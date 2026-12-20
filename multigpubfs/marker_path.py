@@ -1,4 +1,4 @@
-"""Certify shortest words by tracking one occurrence through directed moves."""
+"""Certify shortest words by tracking occurrences through directed moves."""
 
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -12,7 +12,15 @@ class MarkerPath:
     labels: tuple
     marker_position: int
     marker_destination: int
+    extra_positions: tuple = ()
+    extra_destinations: tuple = ()
     backend = "analytic_marker_path"
+
+    def evidence(self):
+        return dict(marker_start_position=self.marker_position,
+                    marker_end_position=self.marker_destination,
+                    marker_start_positions=[self.marker_position, *self.extra_positions],
+                    marker_end_positions=[self.marker_destination, *self.extra_destinations])
 
     def nearest(self, targets, check):
         check()
@@ -28,9 +36,73 @@ class MarkerPath:
         if tuple(state) != self.target or tuple(targets[self.index]) != self.target:
             raise RuntimeError("MARKER_TARGET_MISMATCH")
         return dict(status="COMPLETE", d_min=len(self.labels),
-                    distance_backend=self.backend, marker_start_position=self.marker_position,
-                    marker_end_position=self.marker_destination,
+                    distance_backend=self.backend, **self.evidence(),
                     nearest_witness=dict(target_index=self.index, generator_ids=list(self.labels)))
+
+
+def _refine(start, compatible, gathers, moves, root, failure, end):
+    """Exclude each failed witness by tracking the occurrence it misplaced."""
+    roots = (root,)
+    remaining = 8192
+    while len(roots) < 8 and remaining > 0:
+        labels, mismatch = failure
+        # Follow the incorrect destination backwards to its source. This
+        # works for repeated symbols too, without assigning copies to goals.
+        for label in reversed(labels):
+            mismatch = gathers[label][mismatch]
+        if mismatch in roots or perf_counter() >= end:
+            return None
+        roots += (mismatch,)
+        symbols = tuple(start[i] for i in roots)
+        parent = {roots: None}
+        layer = [roots]
+        best = None
+        while layer and best is None:
+            # Test the whole depth before selecting the earliest target.
+            for index, target in compatible:
+                for positions in layer:
+                    if perf_counter() >= end:
+                        return None
+                    if all(target[pos] == value for pos, value in zip(positions, symbols)):
+                        best = index, target, positions
+                        break
+                if best is not None:
+                    break
+            if best is not None:
+                break
+            following = []
+            for positions in layer:
+                for label, move in enumerate(moves):
+                    if perf_counter() >= end:
+                        return None
+                    child = tuple(move[i] for i in positions)
+                    if child not in parent:
+                        if remaining == 0:
+                            return None
+                        remaining -= 1
+                        parent[child] = positions, label
+                        following.append(child)
+            layer = following
+        if best is None:
+            return None
+        index, target, destinations = best
+        reverse = []
+        pos = destinations
+        while pos != roots:
+            pos, label = parent[pos]
+            reverse.append(label)
+        labels = tuple(reversed(reverse))
+        state = start
+        for label in labels:
+            if perf_counter() >= end:
+                return None
+            state = [state[k] for k in gathers[label]]
+        mismatch = next((i for i, v in enumerate(state) if target[i] != v), None)
+        if mismatch is None:
+            return MarkerPath(index, target, labels, roots[0], destinations[0],
+                              roots[1:], destinations[1:])
+        failure = labels, mismatch
+    return None
 
 
 def marker_path(graph, targets, deadline):
@@ -75,6 +147,7 @@ def marker_path(graph, targets, deadline):
     if not compatible:
         return None
     tried = set()
+    seed = None
     for root in roots:
         if perf_counter() >= end:
             return None
@@ -127,4 +200,8 @@ def marker_path(graph, targets, deadline):
             state = [state[k] for k in action["generators"][label]]
         if tuple(state) == target:
             return MarkerPath(index, target, labels, root, destination)
+        if seed is None or len(labels) > len(seed[1]):
+            seed = root, labels, next(i for i, v in enumerate(state) if target[i] != v)
+    if seed is not None:
+        return _refine(start, compatible, action["generators"], moves, seed[0], seed[1:], end)
     return None

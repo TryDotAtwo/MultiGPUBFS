@@ -24,10 +24,27 @@ def test_nearest_marker_bound_and_full_word(tmp_path, copies):
         assert result.report["marker_end_position"] == (result.report["marker_start_position"] - 23) % 512
         assert list(result.iter_paths()) == [
             {"target_index": 1, "length": 23, "generator_ids": [0] * 23}]
-    # Each projected position has a short witness, but none transports
-    # both pairs of tokens. Do not certify the partial solution.
+    # No one occurrence certifies both swaps. A failed lift identifies
+    # a second position whose joint lower bound is attained.
     graph = GraphDefinition.permutation([[1, 0, 2, 3], [0, 1, 3, 2]], [0, 1, 2, 3])
-    assert marker_path(graph, [(1, 0, 3, 2)], None) is None
+    proof = marker_path(graph, [(1, 0, 3, 2)], None)
+    assert proof.labels == (0, 1) and proof.extra_positions == (2,)
+
+
+def test_joint_marker_repeated_symbols_ties_and_bad_lift():
+    from multigpubfs.marker_path import marker_path
+
+    moves = [[1, 0, 2, 3, 4, 5], [0, 1, 3, 2, 4, 5], [0, 1, 2, 3, 5, 4]]
+    graph = GraphDefinition.permutation(moves, [0, 1] * 3)
+    targets = [(1, 0, 0, 1, 1, 0), (1, 0, 1, 0, 0, 1)]
+    proof = marker_path(graph, targets, None)
+    assert proof.index == 0 and proof.labels == (0, 2)
+    evidence = proof.window_distance(graph, targets)
+    assert evidence["d_min"] == 2 and len(evidence["marker_start_positions"]) == 3
+    assert "completed_through_length" not in evidence
+    # The symbol counts match but the first pair cannot become two zeros.
+    assert marker_path(graph, [(0, 0, 1, 1, 0, 1)], None) is None
+    assert marker_path(graph, targets, 0) is None
 
 
 @pytest.mark.parametrize(

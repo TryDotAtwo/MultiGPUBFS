@@ -1230,8 +1230,7 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
     if product.backend == "analytic_marker_path":
-        report["marker_start_position"] = product.marker_position
-        report["marker_end_position"] = product.marker_destination
+        report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])
         if not projected:
