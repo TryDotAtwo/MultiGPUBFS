@@ -137,7 +137,8 @@ jobs:
                       assert 'multigpubfs/native_assets.json' in archive.namelist()
                       assert not any(name.startswith('multigpubfs/_native/') for name in archive.namelist())
                       index = json.loads(archive.read('multigpubfs/native_assets.json'))
-                      assert set(index['production']) == {'75', '80', '86', '89', '90', '100', '103', '120', 'universal'}
+                      required = {'70', '75', '80', '86', '89', '90', '100', '103', '120', 'universal'}
+                      assert required <= set(index['production']), required - set(index['production'])
               venv = directory / 'venv'
               subprocess.run(['python3', '-m', 'venv', venv], check=True)
               python = venv / 'bin/python'
