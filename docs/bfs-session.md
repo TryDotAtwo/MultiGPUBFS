@@ -1227,6 +1227,12 @@ transforms may exist if that choice exceeds the bounds. Intermediate integer bou
 cycle and the radix decoder still need separate certificates. Route
 targets use the forward transform and archives undo it column by column.
 
+A session keeps one certified matrix radix decoder for reuse by BFS,
+nearest and window, including requests on a cluster coordinator. The
+ordered action and seed must match. The decoder stores no query targets,
+output files or timing decisions. Each request still checks its own
+limits. Closing the session releases the decoder.
+
 When several rows read the phase, the compiler also tries a common
 direction v satisfying G v = a v for every generator G. It searches
 a bounded set of multipliers (including 0, 1, -1 and diagonal entries)

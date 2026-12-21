@@ -9,6 +9,9 @@ in a fresh Python 3.10+ environment. The 784 KiB wheel includes the Python
 selector and its GPU component index. The first native call downloads GPU
 binaries. Git is optional.
 
+If only MultiGPUBFS needs CUDA, [install CPU PyTorch first](docs/install-native-package.md#install-multigpubfs-on-linux).
+Otherwise pip may download a separate CUDA stack for CayleyPy.
+
 ```bash
 python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev55-2ffeccb/multigpubfs-0.2.0.dev55-py3-none-any.whl#sha256=417704bae0b891dfe61964c7b94c2f148e4cc8076f54b5d952997608f28e75c4"
 ```

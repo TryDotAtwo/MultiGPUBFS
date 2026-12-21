@@ -32,4 +32,8 @@ property is `None` if no complete layer was saved.
 
 For repeated-label graphs, the maximum BFS depth is the eccentricity of the supplied start; the `diameter()` compatibility method does not establish the global graph diameter. It rejects INCOMPLETE runs.
 
-One-shot `multigpubfs.bfs(graph)` is available without patching the class. Adapter tests use mocked native execution and do not constitute a new GPU benchmark.
+One-shot `multigpubfs.bfs(graph)` is available without patching the class.
+
+The [published dev55 run](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/0e1dec473ad82d6269dda6854a5e4a5780a7c1f8/docs/acceptance/2026-12-21-session-reuse)
+used CPU PyTorch for the graph object and two RTX 3060 GPUs for the native
+traversal. All 26 archived layers matched an independent enumeration.
