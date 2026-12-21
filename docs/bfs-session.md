@@ -217,6 +217,24 @@ every rank reports a reused resident communicator, and half a second
 for a cold launch. Mixed communicator hits do not qualify for this rule.
 Other completion rules still apply when setup dominates the traversal.
 
+A longer first traversal can also finish the query when every resident
+worker reused its communicator and reported its admitted batch and queue
+sizes. The session verifies the graph, terminal file and rank geometry
+before publishing. An incomplete traversal still needs capacity recovery.
+On [two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/9a15e3e/docs/acceptance/2026-12-21-counts-resident),
+this reduced seven launches to one for 33,554,464 states. API time fell
+from 49.65 to 2.56 seconds. The traversal itself took about 1.85 seconds.
+
+[Later calls](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/c59c116/docs/acceptance/2026-12-21-counts-replay)
+can reuse the admitted recipe after checking the live devices and memory.
+Each call executes a fresh traversal. Its comparison remains UNVERIFIED.
+Production workers do not need to repeat pilot-only communicator metadata.
+
+When full runs agree on layers but their memory baselines cannot be
+compared, the local selector can return the retained ordinary result
+as `COMPLETED_UNRATED_LOCAL_PILOT`. It skips storing a performance profile.
+A reference to the same pilot in two rounds counts as one execution.
+
 When several candidates finish, local and cluster selection can publish
 the actual winner of a full-work comparison. The coordinator checks
 the matched layers, timings, physical memory evidence and selected
