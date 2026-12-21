@@ -385,13 +385,12 @@ def write_state_archive(output, aggregate_report, rank_archives):
     return aggregate_report["state_archive"]
 
 
-def _read_rank_layer(path, rank, depth):
-    """Scan each small JSONL record once, retaining only the requested layer."""
+def _iter_rank_index(path, rank):
+    """Consume to exhaustion before publishing anything. Final checks bind the entire index."""
     index_meta = rank["layers"]
     stride = rank["state_width"] * 8
     digest = hashlib.sha256()
     index_bytes = row_offset = 0
-    selected = None
     with (path.parent / index_meta["file"]).open("rb") as stream:
         for expected in range(rank["completed_through_depth"] + 1):
             line = stream.readline(1025)
@@ -407,13 +406,19 @@ def _read_rank_layer(path, rank, depth):
             row_offset += entry["rows"]
             if row_offset > rank["rows"]:
                 raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_ROW_COUNT")
-            if depth == expected:
-                selected = entry
             digest.update(line)
+            yield entry
         if stream.read(1) or row_offset != rank["rows"] or index_bytes != index_meta["bytes"]:
             raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_COVERAGE")
     if digest.hexdigest() != index_meta["sha256"]:
         raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_DIGEST")
+
+
+def _read_rank_layer(path, rank, depth):
+    selected = None
+    for entry in _iter_rank_index(path, rank):
+        if entry["depth"] == depth:
+            selected = entry
     if selected is None:
         raise RuntimeError("STATE_ARCHIVE_LAYER_INDEX_MISSING_DEPTH")
     return selected

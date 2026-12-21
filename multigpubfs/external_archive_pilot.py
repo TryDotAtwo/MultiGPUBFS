@@ -12,7 +12,7 @@ from .execution_selection import _seconds, confirms_execution
 from .production_selection import NativeSelectionError
 from .traversal_receipt import (
     _ARCHIVE, _CHUNK_BYTES, _JSON_ENCODER, _RANK_MANIFEST, _checked_column_ranks, _digest,
-    _read_rank_layer, _verify_rank_manifest,
+    _iter_rank_index, _verify_rank_manifest,
 )
 
 
@@ -106,23 +106,17 @@ def _verify_local(graph, rank, output, staging, report):
         file = path.parent / item[part]["file"]
         if file.is_symlink() or file.stat().st_size != item[part]["bytes"]:
             raise RuntimeError("EXTERNAL_ARCHIVE_PILOT_PAYLOAD")
-    # _read_rank_layer checks the entire bounded index, offsets and digest.
-    if item["completed_through_depth"] is None:
-        # An empty index has no root record. Both files must be empty and
-        # commit the digest of the empty stream.
-        if item["layers"]["sha256"] != sha256(b"").hexdigest():
-            raise RuntimeError("EXTERNAL_ARCHIVE_PILOT_EMPTY_INDEX")
-    else:
-        root = _read_rank_layer(path, item, 0)
-        expected = struct.pack(f"<{graph.state_elements}q", *graph.start) if root["rows"] else b""
-        if root["rows"] > 1 or sha256(expected).hexdigest() != root["sha256"]:
-            raise RuntimeError("EXTERNAL_ARCHIVE_PILOT_ROOT")
+    empty = item["completed_through_depth"] is None
+    if empty and (item["layers"]["bytes"] or item["layers"]["sha256"] != sha256(b"").hexdigest()):
+        raise RuntimeError("EXTERNAL_ARCHIVE_PILOT_EMPTY_INDEX")
     rows = []
     digest = sha256()
-    with (path.parent / item["states"]["file"]).open("rb") as data, (
-            path.parent / item["layers"]["file"]).open("rb") as index:
-        for line in index:
-            entry = json.loads(line)
+    with (path.parent / item["states"]["file"]).open("rb") as data:
+        for entry in (() if empty else _iter_rank_index(path, item)):
+            if entry["depth"] == 0:
+                expected = struct.pack(f"<{graph.state_elements}q", *graph.start) if entry["rows"] else b""
+                if entry["rows"] > 1 or sha256(expected).hexdigest() != entry["sha256"]:
+                    raise RuntimeError("EXTERNAL_ARCHIVE_PILOT_ROOT")
             rows.append(entry["rows"])
             remaining = entry["bytes"]
             layer = sha256()
