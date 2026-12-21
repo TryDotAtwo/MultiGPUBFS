@@ -138,6 +138,12 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
             assert request['retain_counts'] is True and request['soft_deadline'] is soft
             clock.now += 0.5 if resident else 3
             if compare:
+                if preset == 'maxmemory':
+                    control = variant[0] == 'balanced_default'
+                    return plan, [dict(row, bfs_seconds=2.0 if control else 2.5,
+                        _execution_memory=dict(row['_execution_memory'], peak=(256 if control else 128) + rank),
+                        _execution_counts=dict(row['_execution_counts'], pid=10 * len(launches) + rank))
+                        for rank, row in enumerate(reports)]
                 duration = 0.3 if variant[0] == 'balanced_default' else 0.07
                 return plan, [dict(row, bfs_seconds=duration, _execution_counts=dict(
                     row['_execution_counts'], pid=10 * len(launches) + rank))
@@ -604,3 +610,22 @@ def test_external_quota_prefix_publishes_only_sealed_layers(tmp_path, monkeypatc
         assert sorted(iter_archived_states(output, archive, d)) == list(map(tuple, layer))
     with pytest.raises(IndexError, match='STATE_ARCHIVE_DEPTH_UNAVAILABLE'):
         list(iter_archived_states(output, archive, failed))
+
+
+def test_external_capacity_publishes_slower_low_peak_trial(tmp_path, monkeypatch):
+    graph, output, choice, launches, broadcast = _select_counts(
+        tmp_path, monkeypatch, 'maxmemory', 131101, False, False, compare=True)
+    proof = choice['evidence']
+    assert launches == ['balanced_default', 'capacity_default']
+    assert proof['selected'] == 'capacity_default' and proof['balanced_reference'] == 'balanced_default'
+    held = choice['completed_counts']
+    assert 'states_json' not in json.dumps(broadcast)
+    publish = distributed_launch.publish_external_counts
+    with pytest.raises(NativeSelectionError):
+        publish(graph, output, proof, dict(held, trial=0), rank=0, preset='maxmemory')
+    with pytest.raises(NativeSelectionError):
+        publish(graph, output, dict(proof, balanced_reference_scope=None), held, rank=0, preset='maxmemory')
+    report = publish(graph, output, proof, held, rank=0, preset='maxmemory')
+    assert report == _receipt(output, graph.digest())
+    assert report['rank_worker_pids'] == [20, 21] and report['bfs_seconds'] == 2.5
+    assert report['layer_sizes'] == proof['matched_layer_sizes']

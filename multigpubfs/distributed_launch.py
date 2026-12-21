@@ -583,7 +583,7 @@ def _merge_external_counts(graph, plan, reports, *, archive_staging=None, quota_
     return {'report': report, 'states_json': json.dumps(states)}
 
 
-def _measured_counts_trial(selection, key, index):
+def _measured_counts_trial(selection, key, index, preset='balanced'):
     """A full native timing must identify the actual winning external launch."""
     from .execution_selection import _seconds
     from .preset_policy import _FULL_REASONS
@@ -592,7 +592,8 @@ def _measured_counts_trial(selection, key, index):
     if (selection.get('status') != 'MEASURED' or selection.get('scope') != 'FULL_BFS'
             or selection.get('timing_basis') != 'native_seconds' or selection.get('reused')
             or not key or type(index) is not int or index < 0
-            or selection.get('selected') != key or selection.get('balanced_reference') != key
+            or selection.get('selected') != key or preset not in ('balanced', 'maxmemory')
+            or (preset == 'balanced' and selection.get('balanced_reference') != key)
             or type(selection.get('selected_external_trial')) is not int or selection['selected_external_trial'] != index
             or not isinstance(compared, dict) or len(compared) < 2 or not _seconds(compared.get(key))
             or any(not selection.get(k) for k in ('selected_rank_geometry', 'selected_admitted_batches',
@@ -610,6 +611,23 @@ def _measured_counts_trial(selection, key, index):
             or any(row.get(k) != selection['selected_' + k] for k in (
                 'rank_geometry', 'admitted_batches', 'admitted_queue_capacities'))):
         return None
+    if preset == 'maxmemory':
+        from .preset_policy import _capacity_comparison
+
+        reference = selection.get('balanced_reference')
+        if (selection.get('balanced_reference_scope') != 'MATCHED_PILOT_COHORT'
+                or reference == key or not _seconds(compared.get(reference))):
+            return None
+        controls = [r for r in selection['attempts'] if r.get('candidate') == reference
+                    and r.get('native_seconds') == compared[reference]
+                    and r.get('scope') == 'FULL_BFS' and r.get('layer_sizes') == row['layer_sizes']
+                    and not r.get('comparison_excluded') and not r.get('reused_full_pilot')]
+        if len(controls) != 1:
+            return None
+        comparison = _capacity_comparison(row, controls[0], 'native_seconds')
+        if (not comparison or comparison[0] >= max(controls[0]['physical_peak_bytes_by_rank'])
+                or comparison[1] > comparison[2]):
+            return None
     return row
 
 
@@ -682,8 +700,8 @@ def publish_external_counts(graph, output, selection, completed_counts, *, rank,
     measured = selection.get('status') == 'MEASURED'
     direct = not measured and selection.get('selected') != 'balanced_default'
     if measured:
-        trial = _measured_counts_trial(selection, completed_counts.get('candidate'), completed_counts.get('trial'))
-        if (preset != 'balanced' or trial is None or report.get('status') != 'COMPLETE'
+        trial = _measured_counts_trial(selection, completed_counts.get('candidate'), completed_counts.get('trial'), preset)
+        if (trial is None or report.get('status') != 'COMPLETE'
                 or report.get('reason') != trial['reason'] or report.get('layer_sizes') != trial['layer_sizes']
                 or report.get('backend') != completed_counts.get('backend')):
             raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
@@ -771,7 +789,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     retain_counts = (preset in ('balanced', 'maxmemory') and retained_output is not None
                      and world > 1 and 'balanced_default' in environments
                      and 'MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH' not in environments['balanced_default'])
-    retain_winner = (retain_counts and preset == 'balanced' and not save_all_states
+    retain_winner = (retain_counts and not save_all_states
                      and local_probe is None and not admitted_fallback)
     resident = None
     # Rank placement, worker startup settings and the segmented communicator
@@ -903,6 +921,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         def choose(end, probe):
             nonlocal compact_geometry, coordinator_states
             first_counts = completed_counts = fastest = None
+            # The lowest peak can belong to a slower trial. Keep compact rank
+            # receipts by launch ID under one shared serialized byte limit.
+            capacity_reports = {}
+            remaining_bytes = 64 << 20
             schedule = None
             if preset == 'balanced' and local_probe is None and certified_layers is None:
                 verify = (not save_all_states and fallback == 'balanced_default'
@@ -922,7 +944,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                              and certified_layers is None)
 
             def collect(key, target, depth, arm_end):
-                nonlocal first_counts, fastest, counts_label
+                nonlocal first_counts, fastest, counts_label, remaining_bytes
                 if key not in environments and local_probe is not None:
                     return local_probe(key, target, depth, arm_end)
                 cutoff = time.perf_counter() + max(0.0, arm_end - time.monotonic())
@@ -976,14 +998,17 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                         and (result['status'] == 'COMPLETE'
                              or save_all_states and all(quota_archive_receipt(row) for row in reports))):
                     first_counts = (plan, reports)
-                # One bounded full result, chosen only for retention. The
-                # selector still compares every admissible plan as usual.
                 seconds = result.get('bfs_seconds')
                 if (retain_winner and result['status'] == 'COMPLETE' and seconds is not None
-                        and (fastest is None or seconds < fastest[0])
-                        and all(r.get('_execution_counts') for r in reports)
-                        and len(json.dumps(reports)) <= 64 << 20):
-                    fastest = (seconds, key, result['external_trial'], reports)
+                        and all(r.get('_execution_counts') for r in reports)):
+                    if preset == 'maxmemory' and remaining_bytes:
+                        payload = json.dumps(reports).encode()
+                        if len(payload) <= remaining_bytes:
+                            capacity_reports[key, result['external_trial']] = payload
+                            remaining_bytes -= len(payload)
+                    elif preset == 'balanced' and (fastest is None or seconds < fastest[0]):
+                        if len(json.dumps(reports)) <= 64 << 20:
+                            fastest = (seconds, key, result['external_trial'], reports)
                 # All ranks proved the same backend in _pilot_evidence. A
                 # bitmap launch also carries legacy HASH sizing in rank_plans.
                 trial_plans.append((plan, result.get('backend')))
@@ -1017,7 +1042,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             compare = _compare_execution if schedule else choose_execution
             options = (dict(pull_cohort=schedule) if schedule else
                        dict(pilot_layer_sizes=certified_layers if depth is not None else None,
-                            adaptive_layout_screen=retain_winner))
+                            adaptive_layout_screen=retain_winner and preset == 'balanced'))
             if retain_counts:
                 options['capture_archive' if save_all_states else 'capture_counts'] = capture_counts
             selected, evidence = compare(
@@ -1103,13 +1128,16 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     if (not retain_winner or not geometry or not geometry['bitmap']
                             or _direct_counts_trial(evidence, held) is None):
                         raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
-            elif (fastest is not None and geometry and fastest[1:3] == (selected, selected_trial)
-                  and (_measured_counts_trial(evidence, selected, selected_trial) is not None
+            elif (geometry and ((selected, selected_trial) in capacity_reports
+                                 or fastest is not None and fastest[1:3] == (selected, selected_trial))
+                  and (_measured_counts_trial(evidence, selected, selected_trial, preset) is not None
                        or geometry.get('bitmap') and _verified_counts_trial(
                            evidence, selected, selected_trial) is not None)):
                 # Merge only this exact successful trial, using the original
                 # native plan (including its prelaunch owner map).
-                completed_counts = _merge_external_counts(graph, trial_plans[selected_trial][0], fastest[3])
+                reports = (json.loads(capacity_reports[selected, selected_trial])
+                           if preset == 'maxmemory' else fastest[3])
+                completed_counts = _merge_external_counts(graph, trial_plans[selected_trial][0], reports)
                 evidence.update(completed_pilot_preset=preset, requested_result_contract='LAYER_COUNTS',
                                 pilot_result_contract='LAYER_COUNTS')
                 coordinator_states = completed_counts['states_json']

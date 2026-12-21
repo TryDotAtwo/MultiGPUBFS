@@ -1399,7 +1399,7 @@ class Cluster:
                     if completed_counts is not None:
                         from .distributed_launch import _direct_counts_trial
 
-                        measured_winner = (not save_all_states and preset == "balanced"
+                        measured_winner = (not save_all_states and preset in ("balanced", "maxmemory")
                                            and execution.get("status") == "MEASURED"
                                            and completed_counts.get("candidate") == selected)
                         direct_first = (not save_all_states and preset == "balanced"
