@@ -14,6 +14,13 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 ## Changes in dev58
 
+The [published wheel on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/b393b6d/docs/acceptance/2026-12-21-wheel58)
+ran both presets through CayleyPy 0.2.0. All saved states matched an
+independent traversal on every layer for 7 and 9 positions. In the tested
+Vast image pip downloaded about 3.24 GB of dependencies including GPU
+PyTorch, plus 337 MB for native prefetch. Use the CPU PyTorch option
+above when only MultiGPUBFS needs CUDA.
+
 For counts-only requests in a warm local session, maxmemory can
 [return the first complete traversal](bfs-session.md#when-maxmemory-can-return-a-completed-pilot)
 when every rank confirms its actual allocation. Later requests recheck
