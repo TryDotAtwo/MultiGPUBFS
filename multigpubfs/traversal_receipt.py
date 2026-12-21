@@ -611,6 +611,22 @@ def iter_archived_states(output, state_archive, depth):
         raise RuntimeError("STATE_ARCHIVE_NOT_SAVED")
     if not _count(depth):
         raise ValueError("STATE_ARCHIVE_INVALID_DEPTH")
+    output, manifest, decoder, seed = _archive_context(output, state_archive)
+    last = manifest["completed_through_depth"]
+    if last is None or depth > last:
+        raise IndexError(f"STATE_ARCHIVE_DEPTH_UNAVAILABLE depth={depth} completed_through_depth={last}")
+
+    layers = []
+    for rank, binary, path in _archive_sources(output, manifest):
+        try:
+            layers.append((rank, binary, _read_rank_layer(path, rank, depth)))
+        except FileNotFoundError as error:
+            raise _unavailable(rank) from error
+    yield from _layer_rows(manifest, depth, layers, decoder, seed)
+
+
+def _archive_context(output, state_archive):
+    seed = None
     output = Path(output).resolve()
     manifest = _verified_locator(output, state_archive)
     decoder = None
@@ -625,22 +641,43 @@ def iter_archived_states(output, state_archive, depth):
         seed = tuple(native.start)
     elif manifest.get("schema") != 1 or manifest.get("state_encoding") != _STATE_ENCODING:
         raise RuntimeError("STATE_ARCHIVE_MANIFEST_IDENTITY")
-    last = manifest["completed_through_depth"]
-    if last is None or depth > last:
-        raise IndexError(f"STATE_ARCHIVE_DEPTH_UNAVAILABLE depth={depth} completed_through_depth={last}")
+    return output, manifest, decoder, seed
 
-    layers = []
+
+def _archive_sources(output, manifest):
     for rank in manifest["ranks"]:
         try:
             path = _rank_location(output, rank["path"])
             _verify_rank_manifest(path, rank)
-            layer = _read_rank_layer(path, rank, depth)
             binary = path.parent / rank["states"]["file"]
             if binary.stat().st_size != rank["states"]["bytes"]:
                 raise RuntimeError("STATE_ARCHIVE_STATE_PAYLOAD_SIZE")
         except FileNotFoundError as error:
             raise _unavailable(rank) from error
-        layers.append((rank, binary, layer))
+        yield rank, binary, path
+
+
+def _summarize_archive(output, state_archive, summarize):
+    """Keep one index cursor per rank. Only return after every final digest check."""
+    from contextlib import ExitStack, closing
+
+    output, manifest, decoder, seed = _archive_context(output, state_archive)
+    summaries = []
+    with ExitStack() as stack:
+        sources = list(_archive_sources(output, manifest))
+        indices = [stack.enter_context(closing(_iter_rank_index(path, rank)))
+                   for rank, _, path in sources]
+        for depth, *entries in zip(range(len(manifest["layer_sizes"])), *indices, strict=True):
+            layers = [(rank, binary, entry)
+                      for (rank, binary, _), entry in zip(sources, entries, strict=True)]
+            rows = _layer_rows(manifest, depth, layers, decoder, seed)
+            summaries.append(summarize(depth, rows))
+            if next(rows, None) is not None:
+                raise RuntimeError("STATE_ARCHIVE_INCOMPLETE_CONSUMER")
+    return summaries
+
+
+def _layer_rows(manifest, depth, layers, decoder, seed):
     if sum(item["rows"] for _, _, item in layers) != manifest["layer_sizes"][depth]:
         raise RuntimeError("STATE_ARCHIVE_GLOBAL_LAYER_ROW_COUNT")
 

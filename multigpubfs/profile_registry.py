@@ -1035,7 +1035,7 @@ def _archive_layer_digest(graph, rows, count):
 
 def _archive_witness(directory, graph, report):
     """Read the complete original output while it is still available, never publish host paths."""
-    from .traversal_receipt import completed_archive_rank_bytes, iter_archived_states
+    from .traversal_receipt import _summarize_archive, completed_archive_rank_bytes
 
     archive = report.get("state_archive")
     required = completed_archive_rank_bytes(graph, directory, report)
@@ -1045,11 +1045,11 @@ def _archive_witness(directory, graph, report):
             or archive.get("rows") != sum(report["layer_sizes"])
             or archive.get("completed_through_depth") != len(report["layer_sizes"]) - 1):
         raise ValueError("PROFILE_EVIDENCE_ARCHIVE_INCOMPLETE")
-    digests = []
     try:
-        for depth, size in enumerate(report["layer_sizes"]):
-            digests.append(_archive_layer_digest(graph, iter_archived_states(directory, archive, depth), size))
-    except (OSError, RuntimeError, KeyError, TypeError) as error:
+        digests = _summarize_archive(
+            directory, archive, lambda depth, rows: _archive_layer_digest(graph, rows, report["layer_sizes"][depth])
+        )
+    except (OSError, RuntimeError, KeyError, TypeError, IndexError) as error:
         raise ValueError("PROFILE_EVIDENCE_ARCHIVE_READ") from error
     return dict(layer_sha256=digests, rank_bytes=required)
 
