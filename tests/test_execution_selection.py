@@ -3987,6 +3987,30 @@ def test_maxmemory_does_not_replay_a_fully_measured_portfolio():
     assert evidence["final_round_skipped"] == "FULL_PORTFOLIO_MEASURED"
 
 
+def test_local_capacity_bounds_tuning_after_comparable_full_traversals(monkeypatch):
+    from multigpubfs import execution_selection as selector
+
+    now = [0.0]
+    monkeypatch.setattr(selector, "monotonic", lambda: now[0])
+    plans = ("current", "packed", "other", "retry")
+    calls = []
+
+    def launch(key, target, depth, phase_end):
+        calls.append(key)
+        now[0] += 2.5
+        if key == "retry":
+            raise ProfileBudgetExpired("pilot deadline")
+        peak = 512 if key == "packed" else 1024
+        return _bind_physical_work(dict(_prefix_report(20, 2.0 if key == "current" else 2.2, [peak << 20]),
+                                        status="COMPLETE", reason="FRONTIER_EXHAUSTED"))
+
+    selected, evidence = choose_execution(_binary_graph(20), plans, "maxmemory", 110.0, launch,
+                                          pilot_depth=48, capture_counts=lambda *args: True)
+    assert selected == "packed" and calls == list(plans)
+    assert evidence["final_round_skipped"] == "COMPLETE_CAPACITY_SCREEN_COST"
+    assert evidence["scope"] == "FULL_BFS" and "retry" not in evidence["compared_seconds"]
+
+
 def test_maxmemory_reuses_finished_reference_while_retrying_a_timeout():
     from multigpubfs.process_control import ProfileBudgetExpired
 

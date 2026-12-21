@@ -4975,6 +4975,24 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         # All plans already ran on the entire graph with compatible physical
         # peak evidence. A deeper checkpoint cannot add any comparable work.
         return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_MEASURED")
+    # For an automatic local counts query the ordinary plan already proved
+    # capacity. Bound further tuning by the cost of that actual traversal.
+    # Never cut off a recovery, an archive or an unmatched comparison.
+    if (preset == "maxmemory" and capture_counts is not None and not save_all_states
+            and not admitted_fallback and not has_certified_extension
+            and screening.get("scope") == "FULL_BFS"
+            and screening["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+            and "current" in screening.get("compared_seconds", {})
+            and screening["attempts"]):
+        anchor = screening["attempts"][0]
+        cost = _seconds(anchor.get("wall_seconds"))
+        chosen = [row for row in screening["attempts"] if row["candidate"] == winner]
+        if (anchor["candidate"] == "current" and "external_trial" not in anchor
+                and cost and 0 < (anchor.get("native_seconds") or 0) <= cost
+                and screening["seconds"] >= 4 * cost and len(chosen) == 1
+                and confirmed_capacity_cohort(screening, chosen[0])):
+            return winner, dict(screening, candidates=list(candidates),
+                                final_round_skipped="COMPLETE_CAPACITY_SCREEN_COST")
     # An aligned prefix uses derived timings at the common boundary. The raw
     # attempt timestamps may describe a longer run and cannot rank finalists.
     measured = screening.get("compared_seconds", {})
