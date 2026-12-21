@@ -185,6 +185,7 @@ def test_failed_capacity_retry_keeps_archived_and_computed_depths_separate(tmp_p
 
 @pytest.mark.parametrize("graph", [
     RING,
+    GraphDefinition.matrix(2, 2, [([1, 1, 0, 1], 5)], [1, 0, 0, 1]),
     GraphDefinition.matrix(2, 4, [([1, 1, 0, 1], 5), ([1, 0, 1, 1], 5)], [1, 3, 0, 2, 0, 0, 1, 1]),
     GraphDefinition.matrix(1, 2, [([-1], 0)], [1, I64_MIN]),
     GraphDefinition.matrix(2, 2, [([0, 1, 1, 0], 6)], [1, 1, 2, 2]),

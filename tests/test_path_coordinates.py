@@ -299,3 +299,20 @@ def test_independent_copy_certificate_survives_incomplete_field_probe(limit):
     native, compact, proof = compile_path_coordinates(graph, targets)
     assert proof["kind"] == "matrix_dependent_columns" and native.state_elements == 1
     assert [restore_path_state(t, proof) for t in compact] == targets
+
+
+def test_fixed_matrix_columns_keep_labelled_steps_and_reverse_targets():
+    graph = GraphDefinition.matrix(2, 4, [([1, 1, 0, 1], 5), ([1, -1, 0, 1], 5)],
+                                   [1, 0, 2, 0, 0, 1, 0, 1])
+    target = graph.successor(graph.start, 1)
+    native, roots, proof = compile_path_coordinates(graph, [target], bidirectional=True)
+    assert proof["kind"] == "matrix_fixed_columns"
+    assert proof["representative_columns"] == [1] and native.start == [0, 1]
+    assert restore_path_state(roots[0], proof) == target
+    for label in range(2):
+        child = native.successor(list(roots[0]), label)
+        assert restore_path_state(child, proof) == graph.successor(target, label)
+    target[0] = 4
+    _, other, alternative = compile_path_coordinates(graph, [target], bidirectional=True)
+    assert alternative is None or alternative["kind"] != "matrix_fixed_columns"
+    assert restore_path_state(other[0], alternative) == target

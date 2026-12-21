@@ -111,6 +111,15 @@ def restore_path_state(state, evidence):
             raise ValueError("PATH_COLUMN_LAYOUT")
         return _expand(state, coefficients, modulo, _Unmetered())
     mapping = evidence.get("column_map", ())
+    if evidence["kind"] == "matrix_fixed_columns":
+        constants = evidence["fixed_columns"]
+        if (len(mapping) != original or not constants
+                or any(type(j) is not int or not -len(constants) <= j < width for j in mapping)
+                or any(len(column) != evidence["rows"] or any(not _canonical(x, 0) for x in column)
+                       for column in constants)):
+            raise ValueError("PATH_COLUMN_LAYOUT")
+        return [state[i * width + j] if j >= 0 else constants[-1-j][i]
+                for i in range(evidence["rows"]) for j in mapping]
     if (evidence["kind"] != "matrix_equal_columns" or len(mapping) != original
             or any(type(i) is not int or not 0 <= i < width for i in mapping)):
         raise ValueError("PATH_COLUMN_LAYOUT")
@@ -248,8 +257,45 @@ def compile_native_path_coordinates(graph, targets, *, deadline, byte_planes, bi
     return compile_path_coordinates(graph, targets, **options)
 
 
+def _omit_fixed_columns(graph, targets, representatives, mapping, best, budget):
+    """Each left action preserves a column fixed by every individual label."""
+    rows = graph.action["rows"]
+    width = graph.state_elements // rows
+    seed = graph.start
+    moving = set()
+    for label in range(graph.generator_count):
+        budget.charge(rows * len(seed))
+        child = graph.successor(seed, label)
+        moving.update(i % width for i, value in enumerate(child) if value != seed[i])
+    kept = [j for j in representatives if j in moving]
+    if not kept or len(kept) >= best:
+        return None
+    constants, slots = [], {}
+    for j in representatives:
+        if j in moving:
+            slots[j] = len(slots) - len(constants)
+        else:
+            constants.append(seed[j::width])
+            slots[j] = -len(constants)
+    encoded = [slots[representatives[j]] for j in mapping]
+    projected = []
+    for target in targets:
+        budget.charge(len(seed))
+        if len(target) != len(seed):
+            return None
+        compact = _select(target, width, kept)
+        for index, value in enumerate(target):
+            row, column = divmod(index, width)
+            slot = encoded[column]
+            expected = compact[row * len(kept) + slot] if slot >= 0 else seed[index]
+            if not _canonical(value, 0) or expected != value:
+                return None
+        projected.append(tuple(compact))
+    return kept, projected, dict(kind="matrix_fixed_columns", column_map=encoded, fixed_columns=constants)
+
+
 def compile_path_coordinates(graph, targets, *, maximum_work=None, deadline=None, byte_planes=False,
-                             bidirectional=False):
+                             bidirectional=False, omit_fixed=True):
     """Project a normalized graph and its entire ordered list of flat targets.
 
     Left multiplication applies the same dot product independently to each
@@ -300,8 +346,13 @@ def compile_path_coordinates(graph, targets, *, maximum_work=None, deadline=None
     linear = None
     if distinct > 1 and maximum_work != 0:
         try:
-            linear = _linear_projection(graph, targets, action, start, distinct,
-                                        _Budget(maximum_work, deadline, None))
+            budget = _Budget(maximum_work, deadline, None)
+            linear = _linear_projection(graph, targets, action, start, distinct, budget)
+            if omit_fixed and (linear is None or len(linear[0]) > 1):
+                smaller = _omit_fixed_columns(graph, targets, representatives, mapping,
+                                              distinct if linear is None else len(linear[0]), budget)
+                if smaller is not None:
+                    linear = smaller
         except AffineBudgetExceeded:
             # A partial basis never replaces the independently proven copy map.
             pass
