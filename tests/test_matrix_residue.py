@@ -606,7 +606,7 @@ def test_wide_nonunit_clock_archive_and_paths(tmp_path):
         assert sorted(tuple(row["generator_ids"]) for row in routes.iter_paths()) == [(1,), (2,)]
 
 
-@pytest.mark.parametrize("q,t,pauses", [(21, 1, False), (24, 6, False), (21, 1, True)])
+@pytest.mark.parametrize("q,t,pauses", [(21, 1, False), (24, 6, False), (21, 1, True), (24, 6, "orbit")])
 def test_clock_in_coupled_rows_roundtrips_archive_and_all_words(tmp_path, q, t, pauses):
     from itertools import product
     from multigpubfs import open_session
@@ -617,6 +617,10 @@ def test_clock_in_coupled_rows_roundtrips_archive_and_all_words(tmp_path, q, t, 
              for b in (0, 5, 5)]
     if pauses:
         identity = [int(i % 5 == 0) for i in range(16)]
+        if pauses == "orbit":
+            # x=w-t*z and y=x^2, so (q/2)*(y-x) vanishes for even q.
+            # The same matrix changes e.g. (0,1,0,1) outside this orbit.
+            identity[:3] = [1-q//2, q//2, t*(q//2)]
         moves.insert(0, (identity, q))
         moves.insert(3, ([v + q for v in identity], q))
     graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
@@ -640,6 +644,17 @@ def test_clock_in_coupled_rows_roundtrips_archive_and_all_words(tmp_path, q, t, 
         window = session.solve(graph, targets=[target], goal_mode="window", extra_steps=4)
         assert window.report["completed_through_length"] == 5
         assert sorted(tuple(r["generator_ids"]) for r in window.iter_paths()) == sorted(expected)
+
+
+def test_clock_seed_stabilizer_that_changes_a_later_layer_is_not_idle():
+    from multigpubfs.radix_layers import compile_radix_layers
+
+    q = 24
+    active = [([2,0,0,b, 4*b,4,0,b*b, 0,0,-1,1, 0,0,0,1], q) for b in (0,1)]
+    # y-x vanishes for digit values 0 and 1, but not for 2.
+    change = ([0,1,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], q)
+    graph = GraphDefinition.matrix(4, 1, active + [change], [0,0,0,1])
+    assert compile_radix_layers(graph, lambda: None) is None
 
 
 def test_coupled_clock_large_domain_counts_without_enumeration():

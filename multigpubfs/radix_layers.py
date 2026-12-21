@@ -2,7 +2,7 @@
 
 from bisect import bisect_right
 from dataclasses import dataclass, replace
-from itertools import combinations, product
+from itertools import combinations, islice, product
 from math import comb, gcd
 
 from .graph_definition import I64_MAX
@@ -737,6 +737,34 @@ def session_radix_layers(graph, check, session):
     return plan
 
 
+def _paused_clock(graph, check, moves, origin, paused, unproved):
+    """Certify that re-inserting every omitted label preserves the active orbit."""
+    check()
+    action = graph._data["action"]
+    removed = set(paused)
+    keep = tuple(i for i in range(len(moves)) if i not in removed)
+    reduced = graph.matrix(action["rows"], action["cols"],
+                           [(moves[i]["matrix"], moves[i]["modulo"]) for i in keep], list(origin))
+    plan = compile_radix_layers(reduced, check)
+    # No remaining label fixes the seed, so this reduction cannot recurse.
+    if not isinstance(plan, PhasedRadixLayers):
+        return None
+    if unproved:
+        # A fixed phase and the inverse shears preserve the Newton degree.
+        # On each layer (G-I)X(z) vanishes on the entire interval iff it
+        # vanishes at its first degree+1 points, or all points if shorter.
+        # Consecutive differences need no division in the residue ring.
+        terms = len(plan.base.differences)
+        for depth in range(len(plan.layer_sizes())):
+            check()
+            for state in islice(plan.iter_layer_states(depth), terms):
+                for label in unproved:
+                    check()
+                    if tuple(graph.successor(list(state), label)) != state:
+                        return None
+    return replace(plan, active_labels=keep, paused_labels=paused)
+
+
 def compile_radix_layers(graph, check, *, _phases=True):
     """Prove a periodic Newton decoder and all labelled transitions."""
     if graph.action_kind != "matrix":
@@ -777,20 +805,16 @@ def compile_radix_layers(graph, check, *, _phases=True):
         return (_phase_product(graph, check, q, n, moves, origin)
                 or _mixed_phase_product(graph, check, q, n, moves, origin)
                 or _project_clock(graph, check, q, n, moves, origin))
+    unproved = ()
     if _phases and b >= 3 and origin in groups:
-        # A fixed seed alone does not prove an idle action. All matrices
-        # passed the signed wrap bound above, so congruence suffices here.
-        paused = tuple(label for label in groups[origin] if all(
-            (x - int(i // n == i % n)) % q == 0
+        paused = tuple(groups[origin])
+        unproved = tuple(label for label in paused if any(
+            (x - int(i // n == i % n)) % q
             for i, x in enumerate(moves[label]["matrix"])))
-        if paused and len(paused) == len(groups[origin]):
-            removed = set(paused)
-            keep = tuple(i for i in range(len(moves)) if i not in removed)
-            check()
-            reduced = graph.matrix(n, action["cols"], [(moves[i]["matrix"], q) for i in keep], list(origin))
-            plan = compile_radix_layers(reduced, check)
-            if isinstance(plan, PhasedRadixLayers):
-                return replace(plan, active_labels=keep, paused_labels=paused)
+        if not unproved or b > q:
+            plan = _paused_clock(graph, check, moves, origin, paused, unproved)
+            if plan is not None:
+                return plan
     if b < 2 or b > q or origin not in groups:
         return None
     # Changing projection cannot change the decoder for a fixed digit order.
@@ -879,4 +903,8 @@ def compile_radix_layers(graph, check, *, _phases=True):
                 # values below b**depth, padded by leading zeros, exhaust
                 # the ball. Least representatives give the shortest words.
                 return orbit
+    # Try the cheaper ordinary decoder first when the seed stabilizer
+    # might be a leading zero digit or a reset instead of an idle action.
+    if unproved:
+        return _paused_clock(graph, check, moves, origin, paused, unproved)
     return None
