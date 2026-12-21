@@ -163,7 +163,10 @@ class LocalPilotResult:
         """Keep the first complete, admitted counts result on the output volume."""
         from hashlib import sha256
 
-        if self.started or key != "current" or report.get("state_archive") is not None:
+        from .execution_selection import _RECOVERY_HASH_ARMS
+
+        if (self.started or (key != "current" and key not in _RECOVERY_HASH_ARMS)
+                or "external_trial" in report or report.get("state_archive") is not None):
             return False
         if (report.get("graph_digest") != graph.digest()
                 or sha256((target / "states.json").read_bytes()).hexdigest() != report.get("states_sha256")):

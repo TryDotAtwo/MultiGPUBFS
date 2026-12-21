@@ -568,7 +568,8 @@ def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
 
 
 @pytest.mark.parametrize("n,wall", [(131101, 3.0), (32797, 0.2)])
-def test_maxmemory_counts_publishes_verified_terminal_states_from_one_launch(tmp_path, monkeypatch, n, wall):
+@pytest.mark.parametrize("recover", [False, True])
+def test_maxmemory_counts_publishes_verified_terminal_states(tmp_path, monkeypatch, n, wall, recover):
     from hashlib import sha256
     from time import monotonic
     from multigpubfs import GraphDefinition, execution_selection
@@ -584,6 +585,9 @@ def test_maxmemory_counts_publishes_verified_terminal_states_from_one_launch(tmp
 
     def launch(key, directory, depth, end):
         calls.append(key)
+        if recover and key == "current":
+            return dict(status="INCOMPLETE", reason="RESOURCE_10", layer_sizes=sizes[:12],
+                        segment_memory_by_rank=[dict(resource_detail=dict(reason="segment_budget", completed_depth=11))])
         directory.mkdir()
         (directory / "states.json").write_bytes(snapshot)
         clock[0] += wall
@@ -594,7 +598,7 @@ def test_maxmemory_counts_publishes_verified_terminal_states_from_one_launch(tmp
         output = tmp_path / "result"
         result = LocalPilotResult(stack, output)
         _, proof = execution_selection.choose_execution(
-            graph, ("current", "other"), "maxmemory", clock[0] + 110, launch,
+            graph, ("current", "capacity_default", "other"), "maxmemory", clock[0] + 110, launch,
             pilot_directory=tmp_path, capture_counts=result.capture_counts)
         assert calls == ["current"]
         assert proof["final_round_skipped"] == "CAPACITY_COUNTS_LAUNCH_DOMINATED"
