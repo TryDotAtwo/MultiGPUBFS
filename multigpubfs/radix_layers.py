@@ -452,32 +452,65 @@ class PhasedRadixLayers:
     nearest = RadixLayers.nearest
 
 
-def _unit_solution(equations, width, q, check):
-    """Try unit pivots only. Verify the solution even on composite moduli."""
-    pivots = {}
+def _modular_solution(equations, width, q, check):
+    """Intersect x + span(columns) with one modular equation at a time."""
+    x = [0] * width
+    columns = [[int(i == j) for i in range(width)] for j in range(width)]
     for coeff, rhs in equations:
         check()
-        row = [*coeff, rhs]
-        for j, basis in pivots.items():
-            if row[j] % q:
-                row = [(x-row[j]*y) % q for x, y in zip(row, basis)]
-        j = next((i for i in range(width) if gcd(row[i], q) == 1), None)
-        if j is not None:
-            inv = pow(row[j], -1, q)
-            pivots[j] = [x*inv % q for x in row]
-        elif not any(x % q for x in row[:-1]) and row[-1] % q:
+        terms = [(i, a % q) for i, a in enumerate(coeff) if a % q]
+        residual = (rhs - sum(a*x[i] for i, a in terms)) % q
+        if not terms or not columns:
+            if residual:
+                return None
+            continue
+        # Reduce the functional on free parameters to [g, 0, ...].
+        # Each two-column Bezout transform has determinant one, so even
+        # over a composite modulus it preserves the represented set.
+        pivot = None
+        g = 0
+        for j, col in enumerate(columns):
+            b = sum(a*col[i] for i, a in terms) % q
+            if not b:
+                continue
+            if pivot is None:
+                pivot, g = j, b
+                continue
+            d = gcd(g, b)
+            u = g // d
+            v = b // d
+            left = pow(u, -1, v) if v > 1 else 0
+            right = (1 - left*u) // v
+            old = columns[pivot]
+            columns[pivot] = [(left*r + right*s) % q for r, s in zip(old, col)]
+            columns[j] = [(u*s - v*r) % q for r, s in zip(old, col)]
+            g = d
+        if pivot is None:
+            if residual:
+                return None
+            continue
+        divisor = gcd(g, q)
+        if residual % divisor:
             return None
-    result = [0]*width
-    for j, row in reversed(pivots.items()):
-        result[j] = (row[-1] - sum(x*y for x, y in zip(row, result))) % q
-    if all((sum(x*y for x, y in zip(coeff, result))-rhs) % q == 0 for coeff, rhs in equations):
-        return result
+        step = q // divisor
+        value = (residual // divisor) * pow(g // divisor, -1, step) % step
+        direction = columns[pivot]
+        x = [(r + value*s) % q for r, s in zip(x, direction)]
+        # g*t = residual leaves exactly the multiples of step free.
+        kernel = [step*s % q for s in direction]
+        if any(kernel):
+            columns[pivot] = kernel
+        else:
+            columns.pop(pivot)
+    for coeff, rhs in equations:
+        check()
+        if (sum(a*b for a, b in zip(coeff, x)) - rhs) % q:
+            return None
+    return x
 
 
 def _mixed_phase_product(graph, check, q, n, moves, origin):
     """Find a clock h = z - t X for a sink row z, with other rows X."""
-    if n > 16:
-        return None
     cols = len(origin) // n
     matrices = [move["matrix"] for move in moves]
     fixed = {i for i in range(n) if all(
@@ -501,7 +534,7 @@ def _mixed_phase_product(graph, check, q, n, moves, origin):
                 for j in sorted(fixed):
                     equations.append(([m[i*n+j]-matrices[0][i*n+j] for i in variables],
                                       m[z*n+j]-matrices[0][z*n+j]))
-        solution = _unit_solution(equations, len(variables), q, check)
+        solution = _modular_solution(equations, len(variables), q, check)
         if not solution or not any(solution):
             continue
         terms = [(i, t if 2*t <= q else t-q) for i, t in zip(variables, solution) if t]

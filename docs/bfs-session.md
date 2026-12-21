@@ -214,11 +214,11 @@ In `execution_selection`, `selected_rank_geometry` describes the requested plan.
 
 When an automatic session switches between `balanced` and `maxmemory` after a segmented or bitmap traversal, workers release idle traversal storage before checking available memory. The communicator and workers stay warm. The session records the previous preset in `session_policy.released_idle_storage_from_preset`. Repeating the same preset can reuse its arena on a profile hit.
 
-For automatically sized balanced queues on certified cyclic coordinates, each source needs at most one layer of labelled transitions. The queue cap uses the largest owner’s domain times the original generator count. A smaller native memory limit still applies. Explicit settings and the separate `maxmemory` capacity limit keep their existing semantics.
+For automatically sized balanced queues on certified cyclic coordinates, each source needs at most one layer of labelled transitions. The queue cap uses the largest ownerвЂ™s domain times the original generator count. A smaller native memory limit still applies. Explicit settings and the separate `maxmemory` capacity limit keep their existing semantics.
 
 The same domain certificate also bounds the ordinary balanced HASH and queued bitmap trials. These use the entire domain times the generator count because a single source can own every parent under a different partition. This limit applies to the queue only. Scratch, context and history memory still require live admission.
 
-Traversal uses native segmented storage and live GPU admission. `balanced` uses bounded same-graph pilots when a compatible cached profile is unavailable. `maxmemory` considers compact layouts and may select a lossless permutation bitmap when its domain fits the budget. The selector records its same-backend 4Г— pilot result in `autotune.capacity_slowdown` and exposes it as `same_backend_pilot_slowdown_status`. A measured speed ratio applies to the configurations and graph range in its receipt. The independently selected presets can use different backends, so a same-backend pilot leaves their comparison unverified. `tune="off"` skips performance pilots. `tune="full"` allows the larger existing startup search.
+Traversal uses native segmented storage and live GPU admission. `balanced` uses bounded same-graph pilots when a compatible cached profile is unavailable. `maxmemory` considers compact layouts and may select a lossless permutation bitmap when its domain fits the budget. The selector records its same-backend 4Р“вЂ” pilot result in `autotune.capacity_slowdown` and exposes it as `same_backend_pilot_slowdown_status`. A measured speed ratio applies to the configurations and graph range in its receipt. The independently selected presets can use different backends, so a same-backend pilot leaves their comparison unverified. `tune="off"` skips performance pilots. `tune="full"` allows the larger existing startup search.
 
 The `tune="auto"` selector reserves up to 110 seconds for profile admission and a short screening round followed by deeper comparisons when the backend portfolio has more than three candidates. Small graphs and usable cached profiles can finish selection earlier. Required native startup and worker teardown have their own deadlines. On a cluster catalog miss, the coordinator can try smaller source batches on the admitted segmented backend and transport. Trials run in separate native processes using each rank's physical free VRAM and cold reserve. The selector compares the same committed BFS prefix and admits any selected batch again for the resident workers. A plan with a confirmed pilot prefix can run without a speed comparison. A failed or untested default cannot replace a measured plan after an inconclusive comparison. A refusal raises `NativeSelectionError` with its reason and the candidate evidence in `.selection`. Every trial process must exit before the next trial or production can start. Count-only `balanced` execution trials without a certified layer forecast can request a collective stop ahead of the wall deadline. The selector compares committed layers after receiving reports from every rank. The trial receipt measures a cold batch comparison for its reported prefix. After a complete run confirms that prefix and the measured batch geometry, the same cluster session can reuse the selection. It runs fresh admission against current memory and reports `REUSED_MEASURED_EXTERNAL_BATCH_PROFILE` when it skips the pilots.
 
@@ -290,7 +290,7 @@ certificate when present.
 
 If the variable entries move together, `matrix-residue-span-v1` can
 reduce the domain further. For example, from `(0,0,1)` the moves
-`(x,y,1) → (2x+b,2y+3b,1) mod q` keep `y = 3x mod q`. The projected rank
+`(x,y,1) в†’ (2x+b,2y+3b,1) mod q` keep `y = 3x mod q`. The projected rank
 has one digit and the decoder reconstructs the second entry. The compiler
 closes all seed displacements under all generator matrices and uses only
 pivots coprime to the modulus. It verifies the lifted shifts and linear
@@ -305,7 +305,7 @@ even when the reachable set is smaller.
 For a common modulus `3 <= q < 2^31`, the planner also checks whether one
 entry determines the others by quadratic polynomials. For example, the
 two moves indexed by `b = 0, 1` sending `(x,y,1)` to
-`(2x+b,4y+4bx+b,1) mod q` preserve `y = x² mod q` from `(0,0,1)`.
+`(2x+b,4y+4bx+b,1) mod q` preserve `y = xВІ mod q` from `(0,0,1)`.
 The `matrix-quadratic-v1` plan stores a rank in a domain of size `q`.
 Direct Push computes the new rank and the archive decoder restores all
 original entries. Each rank needs `bitmap_dense_matrix_quadratic_v1`.
@@ -422,7 +422,7 @@ most 0.5 s, `LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE` allows publishing the
 same verified result even when setup is cheap.
 
 An automatic local `balanced` export can also retain the first certified
-direct Push traversal under the same 0.5 s native and 2× overhead limits.
+direct Push traversal under the same 0.5 s native and 2Г— overhead limits.
 `LOCAL_DIRECT_ARCHIVE_SETUP_DOMINATES` requires a complete archive on the
 destination filesystem. Each rank must match the admitted geometry and
 the published layer sizes. A time limit, a partial archive or a failed
@@ -666,7 +666,7 @@ The two-rank measurement covers a single host.
 For external `balanced` queries with at most 65,536 states, a verified first
 reference can also supply the result when time outside the native traversal
 equals or exceeds its duration. The report records
-`EXTERNAL_SETUP_COVERS_SMALL_BFS` when the stricter 16× rule did not apply.
+`EXTERNAL_SETUP_COVERS_SMALL_BFS` when the stricter 16Г— rule did not apply.
 The coordinator checks the preset, original graph, layer counts, rank geometry
 and output contract. Returning the existing result leaves relative speed
 unverified. On [two external ranks](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/81c42b919a69975f852bce6fd4919fc19ad2f0d3/docs/acceptance/2026-12-17-external-balanced-3060)
@@ -1133,7 +1133,7 @@ measurements can establish a full-run slowdown. It never sums asynchronous
 per-device maxima into a simultaneous peak. `UNVERIFIED` means the pair
 cannot support that performance comparison.
 
-When comparing complete traversal plans, `maxmemory` allows up to 10× the balanced time if the measured peak device-wide VRAM is at most half on the same workload, hardware and pressure. The ordinary comparison limit is 4×. For comparable segmented pilots the automatic policy retains the balanced control unless another eligible plan lowers the observed peak. Estimated segment rows alone cannot establish a memory gain. Bounded hash uses device memory for its index by default. A measured `maxmemory` plan can use a bounded pinned host pool for the index. The receipt reports the configured cap and the observed allocation separately.
+When comparing complete traversal plans, `maxmemory` allows up to 10Г— the balanced time if the measured peak device-wide VRAM is at most half on the same workload, hardware and pressure. The ordinary comparison limit is 4Г—. For comparable segmented pilots the automatic policy retains the balanced control unless another eligible plan lowers the observed peak. Estimated segment rows alone cannot establish a memory gain. Bounded hash uses device memory for its index by default. A measured `maxmemory` plan can use a bounded pinned host pool for the index. The receipt reports the configured cap and the observed allocation separately.
 
 When a session reuses a plan, `execution_selection.seconds` and `attempts` describe the original selection. The session reports `execution_comparison_scope=ORIGINAL_PILOT_ONLY` and `execution_selection.pilot_selection_seconds_this_call=0`. The API still spends time on live admission and execution. A change in memory pressure invalidates the earlier archive timing even when the new archive is complete.
 
@@ -1196,14 +1196,16 @@ visit to that phase can exclude representatives from this interval.
 Archives restore the original rows. Route queries enforce the target phase
 at the final length and preserve distinct generator IDs for repeated actions.
 
-For matrices with up to 16 rows, the compiler can also recover a hidden
+Within the radix compiler's input and time budgets, it can also recover a hidden
 phase by subtracting a linear combination of other rows. For a row z that
 no other row reads, write its action as z' = a z + r X and the remaining
 action as X' = A X. The compiler seeks h = z - t X such that
 h' = a h + (r - t(A - aI)) X depends only on h and fixed rows, with
-the same offset for every generator. It tries invertible pivots modulo
-the supplied modulus and checks every equation. This search can miss
-solutions on composite moduli. Intermediate integer bounds, the phase
+the same offset for every generator. It intersects the constraints using invertible
+two-column transformations and retains all solutions to each intermediate
+congruence, including when the coefficients have common factors with the
+modulus. It checks one resulting transform against every equation. Other
+transforms may exist if that choice exceeds the bounds. Intermediate integer bounds, the phase
 cycle and the radix decoder still need separate certificates. Route
 targets use the forward transform and archives undo it column by column.
 
@@ -1392,11 +1394,11 @@ Set `lineage_dir` for scratch storage, `max_lineage_bytes` to cap indexes and te
 
 ## Physical acceptance
 
-- **Exact routes on one host, two RTX 3060 GPUs.** Forward and bidirectional nearest and Window passed on the segmented engine. Each Window mode matched all 364 CPU-oracle words with four owner shards. The pressure run committed 3.37 GB of CSR with a 799 MiB conservative rank-0 RSS bound and 3.01 MB of remote block reads. The result kept full coverage through length 25 after stopping partway through length 26. A separate injected loss of rank 1 during Window lineage closed the generation and the next query was rejected. [Nearest](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/52048f4/docs/acceptance/2026-11-25-segmented-nearest-public) В· [Window and rank loss](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/1ed6651/docs/acceptance/2026-11-25-segmented-window)
-- **Automatic S13 presets on two RTX 3060 GPUs.** Both public Pack4 presets on `d1e6b44` exhausted all 79 exact layers and matched the full last two state sets with 2,048 MiB held on each card. `maxmemory` took 2.585Г— the native BFS time overall and 2.504Г— on depths 34вЂ“44. The sampled full-command peaks were 7,121 and 7,075 MiB per GPU for `balanced` and `maxmemory` respectively. From 30 seconds after the first sample, the corresponding peaks were 7,121 and 5,663 MiB per GPU. The samples include the held memory. A later automatic two-bank startup check covers only depths 0вЂ“20. [Full automatic pair](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/bce7da7/docs/acceptance/2026-11-25-vast-2h/s13-automatic-presets) В· [Two-bank startup](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/5667fbb/docs/acceptance/2026-11-25-vast-2h/s13-two-bank-startup)
+- **Exact routes on one host, two RTX 3060 GPUs.** Forward and bidirectional nearest and Window passed on the segmented engine. Each Window mode matched all 364 CPU-oracle words with four owner shards. The pressure run committed 3.37 GB of CSR with a 799 MiB conservative rank-0 RSS bound and 3.01 MB of remote block reads. The result kept full coverage through length 25 after stopping partway through length 26. A separate injected loss of rank 1 during Window lineage closed the generation and the next query was rejected. [Nearest](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/52048f4/docs/acceptance/2026-11-25-segmented-nearest-public) Р’В· [Window and rank loss](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/1ed6651/docs/acceptance/2026-11-25-segmented-window)
+- **Automatic S13 presets on two RTX 3060 GPUs.** Both public Pack4 presets on `d1e6b44` exhausted all 79 exact layers and matched the full last two state sets with 2,048 MiB held on each card. `maxmemory` took 2.585Р“вЂ” the native BFS time overall and 2.504Р“вЂ” on depths 34РІР‚вЂњ44. The sampled full-command peaks were 7,121 and 7,075 MiB per GPU for `balanced` and `maxmemory` respectively. From 30 seconds after the first sample, the corresponding peaks were 7,121 and 5,663 MiB per GPU. The samples include the held memory. A later automatic two-bank startup check covers only depths 0РІР‚вЂњ20. [Full automatic pair](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/bce7da7/docs/acceptance/2026-11-25-vast-2h/s13-automatic-presets) Р’В· [Two-bank startup](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/5667fbb/docs/acceptance/2026-11-25-vast-2h/s13-two-bank-startup)
 - **Compact transport, Pack4 and bounded hash on two RTX 3060 GPUs.** S12 exact exchange and compact TX3/RX3 both completed. Compact used 8.92 MB of transport allocations per rank versus 25.17 MB and took 53.172 s versus 56.057 s. On full S13, direct-ordinal Pack4 reduced sampled physical peak from 7,404 to 6,268 MiB per GPU and native BFS time from 913.275 to 863.660 s relative to bitmap SoA. On the separate wide hash workload, the measured p95/p99/maximum checked series on misses were 37/45/59 for both the rebuild and append-capable implementations. [Pinned builds and paired runs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/26ff04f/docs/acceptance/2026-11-24-native-core/README.md)
 - **Automatic balanced S13 on two T4 GPUs.** A cold public request selected eight shards, four owner lanes per rank and Pack4. It completed all 79 exact layers and both full terminal sets in 1,204 s of native BFS. Device-wide VRAM peaked at 7,539 MiB per GPU including a 2 GiB held allocation. [Automatic startup acceptance](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/bc0ef76/docs/acceptance/2026-11-25-s13-automatic-kaggle)
-- **S13 exact versus Compact TX3/RX3 on two T4 GPUs.** Both warmed runs committed all 79 exact layers and matched both full terminal sets on `406913f` with 2 GiB held per GPU. Compact took 904.314 s versus 1,149.954 s overall and 432.460 s versus 553.378 s on depths 34вЂ“44. Transport allocations fell from 37.75 to 10.24 MB per rank. Both carousels reached three occupied slots and filling and processing shard buffers overlapped on both ranks. The effective tile ceiling was 4,096 for exact and 8,192 for Compact. [Matched transport recipes and raw receipts](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/92d5bbde35e997582676f5be52a6a9269efe3e1a/docs/acceptance/2026-11-25-s13-transport-t4/README.md)
+- **S13 exact versus Compact TX3/RX3 on two T4 GPUs.** Both warmed runs committed all 79 exact layers and matched both full terminal sets on `406913f` with 2 GiB held per GPU. Compact took 904.314 s versus 1,149.954 s overall and 432.460 s versus 553.378 s on depths 34РІР‚вЂњ44. Transport allocations fell from 37.75 to 10.24 MB per rank. Both carousels reached three occupied slots and filling and processing shard buffers overlapped on both ranks. The effective tile ceiling was 4,096 for exact and 8,192 for Compact. [Matched transport recipes and raw receipts](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/92d5bbde35e997582676f5be52a6a9269efe3e1a/docs/acceptance/2026-11-25-s13-transport-t4/README.md)
 - **Two physical nodes, one RTX 3060 per node.** A pinned `d1e6b44` build verified exact traversal, forward and bidirectional routes, and owner-held Window CSR over NCCL Socket with private SSH forwarding. A focused reconnect check used `2f1ac1c`. Physical multi-host performance and the latest integration revision in that topology remain unverified. [Two-node receipts](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/a061a39/docs/acceptance/2026-11-25-vast-2h/two-node)
 
 ## Reproduce the checks
@@ -1408,6 +1410,6 @@ python -m scripts.benchmark_segmented_presets --n 12 --devices 0,1 \
   --packet-control-addr 127.0.0.1:29761 --output /workspace/s12-transport
 ```
 
-`--pressure-mib` keeps an initialized CUDA allocation on each selected GPU throughout both legs. `--segment-budget-bytes` caps only the segmented storage. Full S13 and depths 34вЂ“44 have separate verdicts. Use `--max-depth 44` for the fixed heavy window only. The benchmark writes native rank receipts and checks exact terminal state sets on exhausted runs. The benchmark exercises explicitly selected recipes. Its verdicts do not change public preset selection.
+`--pressure-mib` keeps an initialized CUDA allocation on each selected GPU throughout both legs. `--segment-budget-bytes` caps only the segmented storage. Full S13 and depths 34РІР‚вЂњ44 have separate verdicts. Use `--max-depth 44` for the fixed heavy window only. The benchmark writes native rank receipts and checks exact terminal state sets on exhausted runs. The benchmark exercises explicitly selected recipes. Its verdicts do not change public preset selection.
 
 `python -m scripts.benchmark_path_lineage_pressure --help` lists the window pressure test. It uses adjacent swaps and a strictly increasing counter. Its independent oracle checks the CSR byte range and the exact route output. The acceptance requires the committed CSR to be at least twice the declared rank 0 RSS budget and the measured rank 0 peak bound to stay within that budget. Run the script through `multigpubfs cluster` to exercise native reads from owner ranks. Put the lineage directory on the GPU host's scratch disk.

@@ -553,3 +553,48 @@ def test_phased_radix_archive_and_labelled_paths(tmp_path, q, scale, offset, mix
     moves[0][0][2] = 1  # The first step is unchanged, but the phase feeds back later.
     coupled = GraphDefinition.matrix(4, 1, moves, [0,0,0,1])
     assert compile_radix_layers(coupled, lambda: None) is None
+
+
+def test_modular_clock_intersections_keep_nonunit_freedom():
+    from multigpubfs.radix_layers import _modular_solution
+
+    # 2x=2 gives x=1 or 7. The next constraint needs the second lift.
+    equations = [([2], 2), ([3], 9)]
+    assert _modular_solution(equations, 1, 12, lambda: None) == [7]
+    assert _modular_solution(equations + [([6], 0)], 1, 12, lambda: None) is None
+    # Neither coefficient is invertible. Compare with the original equations
+    # for all possible right hand sides, including inconsistent intersections.
+    reachable = {((4*x+6*y) % 12, (6*x+8*y) % 12) for x in range(12) for y in range(12)}
+    for a in range(12):
+        for b in range(12):
+            result = _modular_solution([([4,6], a), ([6,8], b)], 2, 12, lambda: None)
+            assert (result is not None) == ((a,b) in reachable)
+            if result is not None:
+                x,y = result
+                assert ((4*x+6*y) % 12, (6*x+8*y) % 12) == (a,b)
+
+
+def test_wide_nonunit_clock_archive_and_paths(tmp_path):
+    from multigpubfs import open_session
+
+    n, q = 17, 12
+    moves = []
+    for h in (0, 2, 2):
+        m = [int(i == j) for i in range(n) for j in range(n)]
+        m[:4] = [2,0,0,h]
+        m[n:n+4] = [4*h,4,0,h*h]
+        m[2*n:2*n+4] = [0,0,2,1+h]
+        moves.append((m,q))
+    seed = [0,0,0,1]+[i % q for i in range(4,n)]
+    graph = GraphDefinition.matrix(n, 1, moves, seed)
+    layers = graph.exact_layers(64)
+    target = graph.successor(seed, 1)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, save_all_states=True)
+        assert result.report["backend"] == "analytic_matrix_phased_radix"
+        assert result.bfs_completed and list(result.layer_sizes) == list(map(len, layers))
+        for depth, layer in enumerate(layers):
+            assert set(result.iter_states(depth)) == set(map(tuple, layer))
+        routes = session.solve(graph, targets=[target], goal_mode="window", extra_steps=3)
+        assert routes.report["completed_through_length"] == 4
+        assert sorted(tuple(row["generator_ids"]) for row in routes.iter_paths()) == [(1,), (2,)]
