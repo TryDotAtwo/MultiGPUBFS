@@ -4882,7 +4882,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     # Even a small portfolio can have just one finished traversal while
     # the other arms exhaust their screening shares. Keep that reference
     # within this request so only unfinished finalists need fresh launches.
-    reuse_single = (not bounded_screen and preset in {"balanced", "maxmemory"} and not save_all_states
+    reuse_single = (not bounded_screen and preset == "balanced" and not save_all_states
                     and not has_certified_extension)
     if bounded_screen or reuse_single:
         options["completed_pilots"] = {}
