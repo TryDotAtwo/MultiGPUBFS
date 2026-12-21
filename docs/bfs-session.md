@@ -464,6 +464,16 @@ rows keep their original coordinates. The proof appears under
 With `save_all_states=True`, use `iter_states(depth)` to decode schema 2
 archives. The raw rank files hold only the retained coordinates.
 
+The coordinator can also merge individual positions within a single
+component. Starting with the seed symbols, it splits each class whenever
+two positions read different classes under any generator. At convergence
+each labelled gather induces a permutation of classes. All positions in
+a class therefore agree after every word. A partial refinement never
+authorizes a merge. The coordinate proof records these equalities in
+`equal_positions`. The reader verifies older block-only proofs against
+the original block projection. Path queries check all targets against
+the equalities before reducing them.
+
 For automatic `maxmemory` traversal, the coordinator can factor a matrix start
 as `X = X[:, J] C`. Each generator multiplies on the left, so the same
 reconstruction applies at every depth when the arithmetic certificate holds.
