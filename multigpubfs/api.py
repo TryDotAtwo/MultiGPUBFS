@@ -554,6 +554,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",
             "analytic_matrix_translation_product": "CERTIFIED_MODULAR_TRANSLATION_PRODUCT",
             "analytic_matrix_block_product": "CERTIFIED_INDEPENDENT_MATRIX_BLOCKS",
+            "analytic_matrix_phased_radix": "CERTIFIED_PERIODIC_RADIX_PRODUCT",
             "analytic_matrix_radix": "CERTIFIED_PERIODIC_RADIX_DECODER",
             "analytic_matrix_scaled_digits": "CERTIFIED_DISJOINT_RADIX_LAYERS",
             "analytic_affine_hamming": "CERTIFIED_SINGLE_AXIS_DISTANCES",

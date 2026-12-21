@@ -1298,14 +1298,14 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
 
 
 def _write_product_window(product, targets, check, report, writer):
-    if product.backend in ("analytic_matrix_radix", "analytic_matrix_scaled_digits"):
+    if product.backend in ("analytic_matrix_radix", "analytic_matrix_scaled_digits", "analytic_matrix_phased_radix"):
         for length in range(report["d_min"], report["max_length"] + 1):
             if product.backend == "analytic_matrix_radix":
                 writer.require_space(length)
             for distance, index, _, value in targets:
                 if distance > length:
                     break
-                if product.backend == "analytic_matrix_scaled_digits":
+                if product.backend in ("analytic_matrix_scaled_digits", "analytic_matrix_phased_radix"):
                     if not product.accepts_length(distance, length):
                         continue
                     writer.require_space(length)

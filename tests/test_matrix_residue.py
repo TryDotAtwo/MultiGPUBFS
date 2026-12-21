@@ -501,3 +501,41 @@ def test_interval_decoder_with_redundant_digits_on_large_layers():
     assert layers.layer_sizes()[:3] == (1, 3, 8)
     assert len(layers.layer_sizes()) == 19 and layers.layer_sizes()[-1] == q
     assert layers.intervals[-1] == ((0, q),)
+
+
+@pytest.mark.parametrize("q,scale,offset", [(17,-1,1), (15,1,5)])
+def test_phased_radix_archive_and_labelled_paths(tmp_path, q, scale, offset):
+    from itertools import product
+    from multigpubfs import open_session
+    from multigpubfs.radix_layers import compile_radix_layers
+
+    moves = [([2,0,0,h, 4*h,4,0,h*h, 0,0,scale,offset, 0,0,0,1], q) for h in (0,2,2)]
+    graph = GraphDefinition.matrix(4, 1, moves, [0,0,0,1])
+    layers = graph.exact_layers(64)
+    goals = [[2,4,0,1], [2,3,0,1]]
+    expected = set()
+    for length in range(7):
+        for word in product(range(3), repeat=length):
+            state = graph.start
+            for label in word:
+                state = graph.successor(state, label)
+            if state in goals:
+                expected.add((goals.index(state), word))
+    distance = min(len(word) for _, word in expected)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, preset="maxmemory", save_all_states=True)
+        assert result.report["backend"] == "analytic_matrix_phased_radix"
+        assert result.bfs_completed and list(result.layer_sizes) == list(map(len, layers))
+        for depth, layer in enumerate(layers):
+            assert set(result.iter_states(depth)) == set(layer)
+        nearest = session.solve(graph, targets=goals, goal_mode="nearest")
+        witness, = nearest.iter_paths()
+        assert witness["length"] == distance and (witness["target_index"], tuple(witness["generator_ids"])) in expected
+        window = session.solve(graph, targets=goals, goal_mode="window", extra_steps=6-distance)
+        words = [(r["target_index"], tuple(r["generator_ids"])) for r in window.iter_paths()]
+        assert window.report["completed_through_length"] == 6
+        assert len(words) == len(expected) and set(words) == expected
+
+    moves[0][0][2] = 1  # The first step is unchanged, but the phase feeds back later.
+    coupled = GraphDefinition.matrix(4, 1, moves, [0,0,0,1])
+    assert compile_radix_layers(coupled, lambda: None) is None

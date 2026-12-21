@@ -116,6 +116,9 @@ class RadixLayers:
             yield self.decode(value)
 
     def archive_blocks(self, depth):
+        yield from self._blocks(*self.interval(depth))
+
+    def _blocks(self, lo, hi):
         # Reconstruct consecutive rows by integrating forward differences.
         # Reduce between scans. At most 32768 terms below 2**31 fit in i64.
         try:
@@ -123,10 +126,9 @@ class RadixLayers:
         except ImportError:
             import struct
             pack = struct.Struct("<" + "q"*len(self.differences[0])).pack
-            for state in self.iter_layer_states(depth):
-                yield pack(*state)
+            for value in range(lo, hi):
+                yield pack(*self.decode(value))
             return
-        lo, hi = self.interval(depth)
         width = len(self.differences[0])
         batch = min(32768, (1 << 18)//width)
         for start in range(lo, hi, batch):
@@ -352,7 +354,126 @@ def _scaled_digits(graph, q, origin, groups, check):
     return None
 
 
-def compile_radix_layers(graph, check):
+@dataclass(frozen=True)
+class PhasedRadixLayers:
+    base: RadixLayers
+    positions: tuple
+    phases: tuple
+    backend = "analytic_matrix_phased_radix"
+
+    @property
+    def domain(self):
+        return self.base.domain * len(self.phases)
+
+    def interval(self, depth):
+        # At length d, leading zeros realize all values below b**d.
+        # Only d-p can have visited this phase most recently.
+        b, p = len(self.base.labels), len(self.phases)
+        return (0 if depth < p else b**(depth-p), min(self.base.domain, b**depth))
+
+    def layer_sizes(self):
+        last = len(self.base.layer_sizes()) + len(self.phases) - 1
+        return tuple(hi-lo for lo, hi in map(self.interval, range(last)))
+
+    def iter_layer_states(self, depth):
+        phase = self.phases[depth % len(self.phases)]
+        for value in range(*self.interval(depth)):
+            state = list(self.base.decode(value))
+            for i, x in zip(self.positions, phase):
+                state[i] = x
+            yield tuple(state)
+
+    def archive_blocks(self, depth):
+        try:
+            import numpy as np
+        except ImportError:
+            import struct
+            pack = struct.Struct("<" + "q"*len(self.base.differences[0])).pack
+            for state in self.iter_layer_states(depth):
+                yield pack(*state)
+            return
+        phase = self.phases[depth % len(self.phases)]
+        for block in self.base._blocks(*self.interval(depth)):
+            rows = np.frombuffer(block, dtype="<i8").reshape(-1, len(self.base.differences[0])).copy()
+            rows[:, self.positions] = phase
+            yield rows.tobytes()
+
+    def path_targets(self, targets, check):
+        indices = {state: i for i, state in enumerate(self.phases)}
+        for index, target in targets:
+            check()
+            phase = indices.get(tuple(target[i] for i in self.positions))
+            if phase is None:
+                continue
+            projected = list(target)
+            for i in self.positions:
+                projected[i] = 0
+            for d, _, _, value in self.base.path_targets([(index, projected)], check):
+                yield d + (phase-d) % len(self.phases), index, target, value
+
+    def accepts_length(self, depth, length):
+        return length >= depth and (length-depth) % len(self.phases) == 0
+
+    def words(self, value, length, check):
+        yield from self.base.words(value, length, check)
+
+    nearest = RadixLayers.nearest
+
+
+def _phase_product(graph, check, q, n, moves, origin):
+    # Greatest closed subsystem with the same linear action for every label.
+    # All integer dot products have already passed the wrap bound.
+    cols = len(origin) // n
+    first = moves[0]["matrix"]
+    common = set(range(n))
+    for g in moves[1:]:
+        check()
+        common = {i for i in common if all((g["matrix"][j]-first[j]) % q == 0
+                                         for j in range(i*n, (i+1)*n))}
+    while common:
+        check()
+        closed = {i for i in common if all(j in common or not first[i*n+j] % q for j in range(n))}
+        if closed == common:
+            break
+        common = closed
+    if not common or len(common) == n:
+        return None
+    indices = tuple(i*cols+j for i in sorted(common) for j in range(cols))
+    state = list(origin)
+    cycle = []
+    for _ in range(256):
+        check()
+        cycle.append(tuple(state[i] for i in indices))
+        state = graph.successor(state, 0)
+        if tuple(state[i] for i in indices) == cycle[0]:
+            break
+    else:
+        return None
+    if len(cycle) < 2:
+        return None
+    changing = {i // cols for i, values in zip(indices, zip(*cycle)) if len(set(values)) > 1}
+    # Keep constant rows, including homogeneous offsets. The remaining
+    # subsystem must never read a changing row, even after the first step.
+    reduced = []
+    for move in moves:
+        check()
+        matrix = list(move["matrix"])
+        for i in range(n):
+            if i in changing:
+                matrix[i*n:(i+1)*n] = [0]*n
+            elif any(matrix[i*n+j] % q for j in changing):
+                return None
+        reduced.append((matrix, q))
+    positions = tuple(i for i in indices if i // cols in changing)
+    seed = [0 if i // cols in changing else x for i, x in enumerate(origin)]
+    base = compile_radix_layers(graph.matrix(n, cols, reduced, seed), check, _phases=False)
+    if not isinstance(base, RadixLayers) or base.domain * len(cycle) > I64_MAX:
+        return None
+    phases = tuple(tuple(x for i, x in zip(indices, row) if i // cols in changing) for row in cycle)
+    return PhasedRadixLayers(base, positions, phases)
+
+
+def compile_radix_layers(graph, check, *, _phases=True):
     """Prove a periodic Newton decoder and all labelled transitions."""
     if graph.action_kind != "matrix":
         return None
@@ -388,6 +509,8 @@ def compile_radix_layers(graph, check):
     scaled = _scaled_digits(graph, q, origin, groups, check)
     if scaled is not None:
         return scaled
+    if _phases and origin not in groups and b >= 2:
+        return _phase_product(graph, check, q, n, moves, origin)
     if b < 2 or b > q or origin not in groups:
         return None
     # Changing projection cannot change the decoder for a fixed digit order.
