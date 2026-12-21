@@ -1025,14 +1025,14 @@ def _path_options(
 
 
 def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested, target_count=None,
-                          targets=None, extra_steps=0):
+                          targets=None, extra_steps=0, session=None):
     if tune != "auto" or native_requested or mode not in ("nearest", "window"):
         return None, {}, None
     distance_proof = None
     deadline = _deadline(max_seconds, started)
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}, None
-    options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count)
+    options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count, session=session)
     if not options and targets:
         from .path_invariants import outside_path_domain
 
@@ -1065,7 +1065,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     return deadline, options, None if options else distance_proof
 
 
-def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
+def analytic_path_options(graph, mode, *, deadline=None, target_count=None, session=None):
     from .permutation_coordinates import StarTranspositionPaths, XorOrbit
     from .workload_geometry import (
         CyclicTranslationLayers, IndependentPermutationLayers, MatrixBlockProductLayers, MatrixTranslationProductLayers,
@@ -1111,9 +1111,9 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None):
                     return {"_analytic_xor": xor_plan}
             product = MatrixTranslationProductLayers.compile(graph, check=deadline_check)
             if product is None:
-                from .radix_layers import compile_radix_layers
+                from .radix_layers import session_radix_layers
 
-                product = compile_radix_layers(graph, check)
+                product = session_radix_layers(graph, check, session)
             if product is None:
                 product = MatrixBlockProductLayers.compile(graph, check=deadline_check)
             if product is None:

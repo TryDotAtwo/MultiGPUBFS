@@ -650,3 +650,27 @@ def test_coupled_clock_large_domain_counts_without_enumeration():
     assert tuple(plan.layer_sizes()) == (1, 2, 3, 6, 12, 24, 48, 96, 192, 384, 768,
         1536, 3072, 6144, 12288, 24576, 49152, 98304, 196608, 393216, 786432,
         1572864, 3145728, 6291456, 11705699, 7511395)
+
+
+def test_session_radix_reuse_separates_seed_and_label_order(tmp_path, monkeypatch):
+    from multigpubfs import open_session, radix_layers
+
+    moves = [([5, 0, -6, 1+2*b, 4*b, 4, -4*b, b*b, 3, 0, -4, 1+b, 0, 0, 0, 1], 21)
+             for b in (0, 5)]
+    graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+    target = graph.successor(graph.start, 1)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.solve(graph, targets=[target])
+        assert next(iter(result.iter_paths()))["generator_ids"] == [1]
+        with monkeypatch.context() as reuse:
+            reuse.setattr(radix_layers, "compile_radix_layers",
+                          lambda *a, **kw: pytest.fail("lost certified decoder"))
+            archived = session.bfs(graph, save_all_states=True)
+            assert set(archived.iter_states(1)) == {tuple(graph.successor(graph.start, i)) for i in (0, 1)}
+        swapped = GraphDefinition.matrix(4, 1, moves[::-1], graph.start)
+        result = session.solve(swapped, targets=[target])
+        assert next(iter(result.iter_paths()))["generator_ids"] == [0]
+        new_seed = [1, 0, 1, 1]
+        shifted = session.bfs(swapped, start=new_seed, save_all_states=True)
+        assert list(shifted.iter_states(0)) == [tuple(new_seed)]
+    assert session._radix_certificate is None

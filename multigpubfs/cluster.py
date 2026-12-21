@@ -2218,7 +2218,7 @@ class Cluster:
                 graph, mode, options.get("max_seconds"), selection_started, tune=session._tune,
                 extra_steps=options.get("extra_steps", 0),
                 native_requested=setting == "1" or path_setting == "1" or os.environ.get(_PATH_COMPACT) == "1",
-                target_count=len(targets), targets=targets,
+                target_count=len(targets), targets=targets, session=session,
             )
             started = selection_started if deadline is not None else None
             if analytic:

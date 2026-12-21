@@ -691,6 +691,29 @@ def _phase_product(graph, check, q, n, moves, origin):
     return plan if plan.domain <= I64_MAX else None
 
 
+def session_radix_layers(graph, check, session):
+    """Reuse one exact decoder, never a result, target list or resource decision."""
+    if session is None or graph.action_kind != "matrix":
+        return compile_radix_layers(graph, check)
+    check()
+    cached = session._radix_certificate
+    if cached is not None:
+        # Compare the complete ordered action and seed. Names are not used
+        # by the decoder, which returns indices in the original label order.
+        action = graph._data["action"]
+        if cached[0] == action and cached[1] == graph.start:
+            check()
+            return cached[2]
+    plan = compile_radix_layers(graph, check)
+    if plan is not None:
+        # GraphDefinition.action and start give independent copies. Only
+        # immutable, fully certified plans enter this session-local slot.
+        entry = graph.action, graph.start, plan
+        check()
+        session._radix_certificate = entry
+    return plan
+
+
 def compile_radix_layers(graph, check, *, _phases=True):
     """Prove a periodic Newton decoder and all labelled transitions."""
     if graph.action_kind != "matrix":

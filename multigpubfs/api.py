@@ -640,6 +640,7 @@ class BfsSession:
         self._path_ran = False
         self._csr_resident_active = False
         self._execution_profiles = {}
+        self._radix_certificate = None
         self._resident_bfs_preset = None
 
     def __enter__(self):
@@ -667,6 +668,7 @@ class BfsSession:
             self._packet_address = None
             self._csr_resident_active = False
             self._execution_profiles.clear()
+            self._radix_certificate = None
             self._resident_bfs_preset = None
             try:
                 return scope.__exit__(*exc)
@@ -1044,9 +1046,9 @@ class BfsSession:
                             if paths is None:
                                 paths = MatrixTranslationProductLayers.compile(graph, check=check_analysis)
                             if paths is None:
-                                from .radix_layers import compile_radix_layers
+                                from .radix_layers import session_radix_layers
 
-                                paths = compile_radix_layers(graph, check_analysis)
+                                paths = session_radix_layers(graph, check_analysis, self)
                             if paths is None:
                                 paths = MatrixBlockProductLayers.compile(graph, check=check_analysis, traversal=True)
                             if paths is None:
@@ -2350,7 +2352,7 @@ class BfsSession:
             deadline, analytic, proof = _select_analytic_path(
                 graph, goal_mode, max_seconds, selection_started, tune=self._tune,
                 extra_steps=extra_steps,
-                native_requested=native_requested, target_count=target_count,
+                native_requested=native_requested, target_count=target_count, session=self,
                 targets=targets if target_count is not None else None,
             )
             started = selection_started if deadline is not None else None

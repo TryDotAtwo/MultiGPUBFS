@@ -2984,6 +2984,21 @@ def test_cluster_analytic_xor_keeps_workers_on_the_same_command(tmp_path, monkey
             assert traversal.report["backend"] == "analytic_xor" and traversal.bfs_completed
             assert traversal.layer_sizes == [1, 1]
             assert [list(traversal.iter_states(depth)) for depth in range(2)] == [[(0, 1)], [(1, 0)]]
+            # A coordinator-only matrix proof also survives a change of
+            # output contract. Neither query may advance worker sequence.
+            from multigpubfs import radix_layers
+            matrix = GraphDefinition.matrix(4, 1, [
+                ([5, 0, -6, 1+2*b, 4*b, 4, -4*b, b*b, 3, 0, -4, 1+b, 0, 0, 0, 1], 21)
+                for b in (0, 5, 5)], [0, 0, 0, 1])
+            counts = session.bfs(matrix, preset="maxmemory", output=tmp_path / "clock")
+            assert counts.report["backend"] == "analytic_matrix_phased_radix"
+            assert sum(counts.layer_sizes) == 42
+            with monkeypatch.context() as reuse:
+                reuse.setattr(radix_layers, "compile_radix_layers",
+                              lambda *a, **kw: pytest.fail("recompiled the same certified action"))
+                clock = session.solve(matrix, targets=[matrix.successor(matrix.start, 1)],
+                                      goal_mode="window", output=tmp_path / "clock-window")
+                assert sorted(row["generator_ids"] for row in clock.iter_paths()) == [[1], [2]]
             assert [peer.sequence for peer in peers] == [0, 0]
             collective = session.traverse(graph, output=tmp_path / "collective",
                                           native_options={"memory_backend": "segmented24"})
