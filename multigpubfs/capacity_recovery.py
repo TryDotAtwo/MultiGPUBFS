@@ -1179,6 +1179,21 @@ def _verify_split_archive(result, budget, quota, trial):
         raise RuntimeError("CAPACITY_RECOVERY_SPLIT_ARCHIVE_MISMATCH")
 
 
+def _prioritize_external_history(pending, execution, attempt):
+    """Preserve the warm admission window after the mapped index fills."""
+    from .memory_admission import COLD_HISTORY_MEDIA
+
+    if (attempt.get("candidate") != "hash_index_mapped"
+            or attempt.get("capacity_stop") != "SEGMENT_MEMORY_BUDGET"
+            or not any(row.get("cold_reserve_shortfall_bytes", 0) > 0
+                       for row in execution.get("resident_admission_by_rank") or ())):
+        return
+    # A later resource failure can retire the communicator. At that point
+    # a fresh process may not fit even the reserve. Keep live readmission
+    # mandatory and preserve all remaining alternatives and their order.
+    pending.sort(key=lambda name: name not in COLD_HISTORY_MEDIA)
+
+
 def local_recovery(output, report, execution, configs, admitted, launch, *, deadline, save_all_states,
                    archive_env=None, readmit=None, generators=None, env=None, archive_graph=None, capabilities=None,
                    preseed_error=None, world=None):
@@ -1309,6 +1324,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             elif readmit is not None and capacity_stop(result):
                 workspace = extend_hash_workspace(
                     workspace, pending, attempts, result, candidate, configs, admitted, generators, env)
+            if readmit is not None and not save_all_states:
+                _prioritize_external_history(pending, execution, attempts[-1])
             if report is None or len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
                 if not output.exists():
                     trial.rename(output)

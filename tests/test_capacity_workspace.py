@@ -582,3 +582,18 @@ def test_mapped_workspace_respects_refusals_and_pins(case):
     )
     assert "hash_index_mapped_geometry" not in arms
     assert "prior" not in pending
+
+
+@pytest.mark.parametrize("shortfall,stop,first", [
+    (1176764416, "SEGMENT_MEMORY_BUDGET", "hash_cold_history"),
+    (0, "SEGMENT_MEMORY_BUDGET", "capacity_default"),
+    (1176764416, "HASH_SERIES_LIMIT", "capacity_default"),
+])
+def test_external_history_before_loss_of_warm_admission(shortfall, stop, first):
+    from multigpubfs.capacity_recovery import _prioritize_external_history
+
+    pending = ["capacity_default", "hash_dedup_alternate", "hash_cold_history"]
+    original = pending.copy()
+    selection = dict(resident_admission_by_rank=[dict(cold_reserve_shortfall_bytes=v) for v in (0, shortfall)])
+    _prioritize_external_history(pending, selection, dict(candidate="hash_index_mapped", capacity_stop=stop))
+    assert pending == [first] + [key for key in original if key != first]
