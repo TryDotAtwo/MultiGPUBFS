@@ -155,6 +155,11 @@ jobs:
               assert digest.hexdigest() == sha
               if mode == 'thin':
                   assert wheel.stat().st_size < 2_000_000
+                  if Path(urlsplit(public).path).name == filename:
+                      with zipfile.ZipFile(wheel) as archive:
+                          revision = json.loads(archive.read('multigpubfs/_package_info.json'))['source_commit']
+                      assert re.fullmatch('[0-9a-f]{40}', revision)
+                      assert f'The wheel pins Python revision `{revision}`.' in Path('docs/install-native-package.md').read_text()
                   with zipfile.ZipFile(wheel) as archive:
                       assert 'multigpubfs/native_assets.json' in archive.namelist()
                       assert not any(name.startswith('multigpubfs/_native/') for name in archive.namelist())
