@@ -1136,8 +1136,8 @@ error from one rank is insufficient. Check `native_path_admission.launched`
 and `retired_ranks` in the first attempt. The new attempt uses a separate
 `mapped-index` or `queue-only` directory. If the intended retry directory
 exists but is empty on any rank, all ranks can agree on a new sibling
-with the `-fresh` suffix. This also applies to `packet-reduced` and
-`packet-floor`. A nonempty directory, a link, an inaccessible location
+with the `-fresh` suffix. This also applies to `packet-reduced`, `packet-floor`,
+`packet-mapped-floor` and `packet-device-floor`. A nonempty directory, a link, an inaccessible location
 or no common free name blocks that retry with
 `PATH_CAPACITY_UNRETIRED_OUTPUT`. Existing files stay untouched.
 When reading window output, the engine follows `replay_directory` for
@@ -1148,18 +1148,31 @@ can also qualify. These cases preserve an unconfirmed depth zero.
 If all retry workers retire before the seed with a confirmed memory
 refusal and their admitted queue exceeded one parent, automatic selection
 can try a smaller queue. It halves the admitted limit once if the result
-still fits at least 32 complete sets of generator labels. A final attempt
+still fits at least 32 complete sets of generator labels. A further attempt
 can reduce the queue to one parent's labels, either directly or after
 another unanimous retirement. Each attempt uses its own directory.
-Before a smaller packet retry with a host index, the ranks refresh
+When a change of placement or packet size is possible, the ranks refresh
 available RAM and agree on the remaining time. Ranks sharing a node
 share its budget. Bidirectional searches divide each rank's allowance
 between two arenas. This step can lower the per-arena request but
 cannot raise it. If a rank cannot confirm available RAM or the shared
 allowance is zero, the engine requests a device index with the smaller
-packet and checks VRAM again.
+packet and checks VRAM again. At minimum packet size the engine can
+still change placement once if the other index has not already been
+tried at that limit. The total is bounded by four retries after the
+initial attempt. The best committed result remains readable during recovery.
+
+If the device plan was chosen because RAM was unverified or insufficient,
+the ranks can admit a mapped index when all nodes report enough RAM.
+Missing runtime support still excludes it. The history keeps the first
+retry's placement in `replay_plan` when it was queue-only. Inspect the
+individual attempts for later placement changes.
 
 The preceding attempt records the change in `next_index_reason`.
+`RAM_BUDGET_RECOVERED` indicates a new mapped budget. In the
+[two-rank recovery example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/586e454/docs/acceptance/2026-12-22-window-ram-return)
+both versions finished at length 22. The new plan requested 512 MiB per
+arena on its third launch. This demonstrates placement recovery only.
 `RAM_BUDGET_REDUCED` indicates a smaller mapped request.
 `NO_VERIFIED_RAM_BUDGET` indicates a switch to the device index.
 See the [two-rank window example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/8a662ed/docs/acceptance/2026-12-22-window-refresh)
