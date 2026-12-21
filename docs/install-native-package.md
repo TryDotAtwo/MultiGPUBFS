@@ -12,6 +12,18 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev57
+
+Upgrade every rank together. The cluster catalog now accepts the same
+certified modular matrix hash plans as local sessions. Automatic
+[completed pilot reuse](bfs-session.md#when-maxmemory-can-return-a-completed-pilot)
+can avoid running the selected BFS again for counts-only maxmemory queries.
+
+The [installed wheel checks](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50892368329)
+ran on CPU. The [two-GPU results](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/53ac376f0563daec1b18ace3d083b50a998e3449/docs/acceptance/2026-12-21-counts-held)
+cover the warm first result and the repaired cluster catalog before packaging.
+Reuse after comparing several complete candidates has contract tests only.
+
 ## Changes in dev56
 
 Local sessions and the cluster coordinator can reuse a certified radix
@@ -33,8 +45,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev56-71f203c/multigpubfs-0.2.0.dev56-py3-none-any.whl#sha256=f74b56d76bc79bdf092a8c3bc6226a7294915da2d7542c36f96471bd56284aee"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev56"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev57-72e22d1/multigpubfs-0.2.0.dev57-py3-none-any.whl#sha256=5312dabb7f586a100c7cd69f1527646735a29abcdfee717c8a1e87ca867f306c"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev57"
 ```
 
 Restart the Python process or notebook kernel. To check the installed Python
@@ -48,7 +60,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `71f203c5bfa2d5d4127cc9e1062281ed87326548`.
+The wheel pins Python revision `72e22d14bc9751af9a233317f3f54fab75f4f0d7`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
