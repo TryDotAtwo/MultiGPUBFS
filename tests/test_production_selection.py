@@ -103,7 +103,8 @@ def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch
     assert plans == [("32768", None), ("2048", "0")]
     if case == "device_first":
         assert evidence["candidate"] == "current" and evidence["deferred_candidate"] == selected
-        assert arm.memory.workers.hash_index_host_bytes and not configs["current"].memory.workers.hash_index_host_bytes
+        assert int(arm.memory.workers.hash_index_host_bytes) == host_budget()
+        assert configs["current"].memory.workers.hash_index_host_bytes == "0"
         assert evidence["deferred_queue_capacity"] == arm.memory.launch_options["queue_capacity"]
         retries = recovery_candidates("current", {**configs, selected: arm}, admitted, {},
                                       save_all_states=True, stop="SEGMENT_MEMORY_BUDGET")
