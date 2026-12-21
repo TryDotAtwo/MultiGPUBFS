@@ -1507,11 +1507,13 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= ratio * native):
         return _CAPACITY_COMPLETIONS[contract]
-    # A subsecond, already complete local counts request met its capacity
-    # objective. Do not reserve further probes or claim a launch-cost win.
+    # A completed counts request already met its capacity objective. A
+    # verified warm group can spend up to one second including launch and
+    # receipt handling. Keep the shorter cold bound and reject partial hits.
+    warm = _reused_direct_group(evidence)
     if (preset == "maxmemory" and local and contract == "LAYER_COUNTS"
-            and ((evidence or {}).get("pilot_launch_mode") != "resident" or _reused_direct_group(evidence))
-            and _seconds(native) and _seconds(wall) and native <= wall <= 0.5):
+            and ((evidence or {}).get("pilot_launch_mode") != "resident" or warm)
+            and _seconds(native) and _seconds(wall) and native <= wall <= (1.0 if warm else 0.5)):
         return _FAST_CAPACITY_COUNTS
     return None
 

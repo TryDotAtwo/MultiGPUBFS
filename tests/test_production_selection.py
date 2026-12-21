@@ -741,3 +741,15 @@ def test_local_capacity_uses_exact_retained_winner(tmp_path, peak, winner, statu
         assert pilot.publish(selection)["bfs_seconds"] == times[winner]
     assert json.loads((pilot.output / "states.json").read_bytes()) == {"candidate": winner}
     assert not list(tmp_path.glob(".bfs-first-*"))
+
+
+def test_warm_capacity_counts_shortcut_needs_complete_group_and_wall_budget():
+    from multigpubfs.execution_selection import _completion_reason, _FAST_CAPACITY_COUNTS
+
+    def decide(wall, hits):
+        return _completion_reason("maxmemory", "current", [1, 1000000], 0.443, wall, "LAYER_COUNTS",
+                                  evidence=dict(pilot_launch_mode="resident", pilot_communicator_reused_by_rank=hits))
+
+    assert decide(0.584, [True, True]) == _FAST_CAPACITY_COUNTS
+    assert decide(0.584, [True, False]) is None
+    assert decide(1.001, [True, True]) is None
