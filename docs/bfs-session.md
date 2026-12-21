@@ -881,6 +881,22 @@ from the identity retains just the second column. The first column stays
 `[1,0]`. A path query must match every omitted value in every target.
 The `matrix_fixed_columns` decoder restores those values for each archived
 row. It stores each distinct fixed column once in the coordinate proof.
+The `matrix_fixed_basis` decoder first inserts any constant columns of
+the selected linear basis, then reconstructs the original matrix.
+
+Even when every column changes, the compiler can detect a fixed offset.
+For the same shear, start with columns `[0,1]` and `[1,1]`. Both advance
+by `[1,0]` at each step. Storing the first column suffices because the
+second is always the first plus `[1,0]` modulo 5.
+
+For a common safe arithmetic domain, stack all initial differences
+`D_g = G X - X` vertically into D. The compiler checks `D = D[:, J] C`
+exactly and computes `K = X - X[:, J] C`. Thus `G K = K` for each label,
+so after any word W the decoder recovers `W X = (W X[:, J]) C + K`.
+The `matrix_affine_columns` plan uses this identity only when it saves
+additional columns and reconstructs every requested target exactly.
+Over composite moduli the search uses invertible pivots and can miss
+valid reductions. A partial factorization cannot authorize compression.
 Existing archives use the decoder selected when they were written.
 `native_path_coordinates` records both graph digests and the reconstruction
 data for the selected layout.
