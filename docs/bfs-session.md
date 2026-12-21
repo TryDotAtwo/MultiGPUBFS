@@ -36,6 +36,22 @@ Compare end-to-end call time separately from `full.report["bfs_seconds"]`.
 Worker reuse saves process startup time and can leave traversal time unchanged
 or increase it.
 
+With `save_all_states=True`, a repeated request still builds a fresh archive.
+The session can skip tuning after a completed `maxmemory` traversal when
+NCCL warms up and every rank retains at least its previous free memory
+after subtracting reserves. The plan must pass live admission again.
+A complete packed affine hash archive can establish the actual capacity
+when only the legacy capacity estimate changed between pilot and traversal.
+The report keeps the pilot geometry in `pilot_original_rank_geometry`.
+
+Check `execution_selection.cache_decision.status` for `HIT` and
+`pilot_selection_seconds_this_call` for time spent tuning this request.
+`cache_pressure_change=COMMUNICATOR_WARMED` leaves `speed_status=UNVERIFIED`
+because the old timing was measured under different memory pressure.
+In one two-GPU run with 362,880 states and an archive, skipping the pilots
+reduced repeat API time from 31.29 to 1.46 seconds. Native traversal times
+were 0.786 and 0.752 seconds. This comparison measures reuse within a session.
+
 Call `paths.verify_paths(cayley_graph)` to replay each saved word with the original CayleyPy graph and compare the endpoint with the reported target. Verification consumes Parquet in batches and returns the number of saved paths checked.
 
 Large path results use numbered Parquet files in `path-parts/`, with up to 1,024 row groups per file. The report records `path_parts`, the combined Parquet byte count, and the SHA-256 of the ordered binary part digests. Small results retain `paths.parquet`. `iter_paths()` and Atlas read both layouts in order.
