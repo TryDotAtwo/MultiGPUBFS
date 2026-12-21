@@ -1298,13 +1298,17 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
 
 
 def _write_product_window(product, targets, check, report, writer):
-    if product.backend == "analytic_matrix_radix":
+    if product.backend in ("analytic_matrix_radix", "analytic_matrix_scaled_digits"):
         for length in range(report["d_min"], report["max_length"] + 1):
-            # The nearest target has a zero-padded witness at every length.
-            writer.require_space(length)
+            if product.backend == "analytic_matrix_radix":
+                writer.require_space(length)
             for distance, index, _, value in targets:
                 if distance > length:
                     break
+                if product.backend == "analytic_matrix_scaled_digits":
+                    if distance < length and distance != len(product.origins)-1:
+                        continue
+                    writer.require_space(length)
                 for word in product.words(value, length, check):
                     writer.add(index, word)
             writer.flush()

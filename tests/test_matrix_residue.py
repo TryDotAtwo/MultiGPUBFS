@@ -414,3 +414,50 @@ def test_quadratic_digit_preserves_each_original_label(q, stride):
     # Fixes the seed but destroys the curve.
     bad = GraphDefinition.matrix(3, 1, actions + [([1,0,0, 1,1,0, 0,0,1], q)], [0,0,1])
     assert compile_quadratic_projection(bad) is None
+
+
+
+def test_scaled_digits_public_archive_and_labelled_windows(tmp_path):
+    from itertools import product
+    from multigpubfs import open_session
+
+    graph = GraphDefinition.matrix(2, 1, [([1, d, 0, 2], 8) for d in (1, 0, 1)], [0, 1])
+    goals = [[3, 4], [5, 0], [7, 4]]
+    expected = set()
+    for length in range(6):
+        for word in product(range(3), repeat=length):
+            state = graph.start
+            for label in word:
+                state = graph.successor(state, label)
+            if state in goals:
+                expected.add((goals.index(state), word))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        bfs = session.bfs(graph, preset="maxmemory", save_all_states=True)
+        assert bfs.report["backend"] == "analytic_matrix_scaled_digits"
+        assert bfs.bfs_completed and list(bfs.layer_sizes) == [1, 2, 4, 8]
+        for depth, layer in enumerate(graph.exact_layers(16)):
+            assert sorted(bfs.iter_states(depth)) == list(map(tuple, layer))
+        nearest = session.solve(graph, targets=goals, goal_mode="nearest")
+        assert list(nearest.iter_paths()) == [
+            {"target_index": 0, "length": 2, "generator_ids": [0, 0]}]
+        window = session.solve(graph, targets=goals, goal_mode="window", extra_steps=3)
+        got = [(r["target_index"], tuple(r["generator_ids"])) for r in window.iter_paths()]
+        assert len(got) == len(expected) and set(got) == expected
+        assert window.report["completed_through_length"] == 5
+        limited = session.solve(graph, targets=goals, goal_mode="window", extra_steps=3, max_paths=5)
+        assert limited.status == "INCOMPLETE" and limited.report["completed_through_length"] == 2
+
+
+def test_scaled_digits_large_counts_and_false_seed_alias(tmp_path):
+    from multigpubfs import open_session
+    from multigpubfs.radix_layers import compile_radix_layers
+
+    q = 1 << 31
+    moves = [([1, d, 0, 2], q) for d in (0, 1)]
+    graph = GraphDefinition.matrix(2, 1, moves, [0, 1])
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, preset="balanced")
+        assert result.bfs_completed and list(result.layer_sizes) == [1 << i for i in range(32)]
+    # Same first image as digit 1, but destroys the common direction.
+    bad = GraphDefinition.matrix(2, 1, moves + [([0, 1, 0, 2], q)], [0, 1])
+    assert compile_radix_layers(bad, lambda: None) is None

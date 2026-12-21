@@ -171,6 +171,122 @@ def _projections(origin, images, q, check):
             yield key
 
 
+@dataclass(frozen=True)
+class ScaledDigitLayers:
+    """At depth d, state z is origins[d] + z*step for 0 <= z < b**d."""
+
+    modulus: int
+    origins: tuple
+    step: tuple
+    pivot: int
+    digit_labels: tuple
+    backend = "analytic_matrix_scaled_digits"
+
+    @property
+    def domain(self):
+        return sum(self.layer_sizes())
+
+    def layer_sizes(self):
+        return tuple(len(self.digit_labels)**d for d in range(len(self.origins)))
+
+    def decode(self, depth, z):
+        return tuple((x + z*h) % self.modulus for x, h in zip(self.origins[depth], self.step))
+
+    def iter_layer_states(self, depth):
+        for z in range(len(self.digit_labels)**depth):
+            yield self.decode(depth, z)
+
+    def archive_blocks(self, depth):
+        try:
+            import numpy as np
+        except ImportError:
+            import struct
+            pack = struct.Struct("<" + "q"*len(self.step)).pack
+            for state in self.iter_layer_states(depth):
+                yield pack(*state)
+            return
+        size = len(self.digit_labels)**depth
+        batch = min(32768, (1 << 18)//len(self.step))
+        for lo in range(0, size, batch):
+            z = np.arange(lo, min(size, lo+batch), dtype="<i8")[:, None]
+            # Both factors are below the certified modulus (at most 2**31).
+            rows = (z*self.step + self.origins[depth]) % self.modulus
+            yield rows.astype("<i8", copy=False).tobytes()
+
+    def path_targets(self, targets, check):
+        p = self.pivot
+        inv = pow(self.step[p], -1, self.modulus)
+        for index, target in targets:
+            for depth, origin in enumerate(self.origins):
+                check()
+                z = (target[p]-origin[p])*inv % self.modulus
+                if z < len(self.digit_labels)**depth and self.decode(depth, z) == tuple(target):
+                    yield depth, index, target, (depth, z)
+                    break
+
+    nearest = RadixLayers.nearest
+
+    def words(self, value, length, check):
+        depth, z = value
+        if length < depth or (length > depth and depth != len(self.origins)-1):
+            return
+        choices = []
+        for _ in range(depth):
+            z, digit = divmod(z, len(self.digit_labels))
+            choices.append(self.digit_labels[digit])
+        # Every label fixes the terminal layer, including action aliases.
+        choices.extend([sum(self.digit_labels, ())] * (length-depth))
+        for word in product(*choices):
+            check()
+            yield word
+
+
+def _scaled_digits(graph, q, origin, groups, check):
+    """Certify each layer by linearity on a common direction, without a BFS."""
+    b = len(groups)
+    power = 1
+    while power < q:
+        power *= b
+    if power != q:
+        return None
+    for zero in groups:
+        for one in groups:
+            check()
+            step = tuple((y-x) % q for x, y in zip(zero, one))
+            pivot = next((i for i, h in enumerate(step) if gcd(h, q) == 1), None)
+            if pivot is None:
+                continue
+            aliases = tuple(tuple(groups.get(tuple((x+j*h) % q for x, h in zip(zero, step)), ()))
+                            for j in range(b))
+            if not all(aliases):
+                continue
+            if any(graph.successor(list(step), g) != list(step) for ids in aliases for g in ids):
+                continue
+            origins = [origin]
+            stride = 1
+            while True:
+                check()
+                parent = origins[-1]
+                base = tuple(graph.successor(list(parent), aliases[0][0]))
+                if stride == q and base != parent:
+                    break
+                if any(tuple(graph.successor(list(parent), g)) !=
+                       tuple((x+j*stride*h) % q for x, h in zip(base, step))
+                       for j, ids in enumerate(aliases) for g in ids):
+                    break
+                if stride == q:
+                    return ScaledDigitLayers(q, tuple(origins), step, pivot, aliases)
+                # A unit pivot gives unique indices within a layer. Reject
+                # intersections even between the full parallel affine lines.
+                inv = pow(step[pivot], -1, q)
+                if any(all((x-y-(base[pivot]-old[pivot])*inv*h) % q == 0
+                           for x, y, h in zip(base, old, step)) for old in origins):
+                    break
+                origins.append(base)
+                stride *= b
+    return None
+
+
 def compile_radix_layers(graph, check):
     """Prove a periodic Newton decoder and all labelled transitions."""
     if graph.action_kind != "matrix":
@@ -204,8 +320,10 @@ def compile_radix_layers(graph, check):
     images = tuple(groups)
     representatives = tuple(ids[0] for ids in groups.values())
     b = len(images)
-    if b < 2 or b > q or origin not in groups:
+    if b < 2 or b > q:
         return None
+    if origin not in groups:
+        return _scaled_digits(graph, q, origin, groups, check)
     # Changing projection cannot change the decoder for a fixed digit order.
     # Cache only the last order to keep the host workspace bounded.
     last_labels = None
