@@ -361,6 +361,8 @@ class PhasedRadixLayers:
     phases: tuple
     cycle_start: int = 0
     shear: tuple = ()
+    active_labels: tuple = ()
+    paused_labels: tuple = ()
     backend = "analytic_matrix_phased_radix"
 
     @property
@@ -436,18 +438,39 @@ class PhasedRadixLayers:
             for d, _, _, value in self.base.path_targets([(index, projected)], check):
                 if phase < self.cycle_start:
                     if d <= phase:
-                        yield phase, index, target, value
+                        yield phase, index, target, (phase, value) if self.paused_labels else value
                     continue
                 first = max(d, phase)
-                yield first + (phase-first) % self.period, index, target, value
+                depth = first + (phase-first) % self.period
+                yield depth, index, target, (depth, value) if self.paused_labels else value
 
     def accepts_length(self, depth, length):
+        if self.paused_labels:
+            return length >= depth
         if depth < self.cycle_start:
             return length == depth
         return length >= depth and (length-depth) % self.period == 0
 
     def words(self, value, length, check):
-        yield from self.base.words(value, length, check)
+        if not self.paused_labels:
+            yield from self.base.words(value, length, check)
+            return
+        # Removing global identities gives a unique active word and set of
+        # positions. Only active letters advance the clock, including aliases.
+        depth, digit = value
+        stop = depth + 1 if depth < self.cycle_start else length + 1
+        for size in range(depth, stop, self.period):
+            check()
+            for word in self.base.words(digit, size, check):
+                active = tuple(self.active_labels[g] for g in word)
+                for positions in combinations(range(length), size):
+                    check()
+                    choices = [self.paused_labels] * length
+                    for pos, label in zip(positions, active):
+                        choices[pos] = (label,)
+                    for expanded in product(*choices):
+                        check()
+                        yield expanded
 
     nearest = RadixLayers.nearest
 
@@ -754,6 +777,20 @@ def compile_radix_layers(graph, check, *, _phases=True):
         return (_phase_product(graph, check, q, n, moves, origin)
                 or _mixed_phase_product(graph, check, q, n, moves, origin)
                 or _project_clock(graph, check, q, n, moves, origin))
+    if _phases and b >= 3 and origin in groups:
+        # A fixed seed alone does not prove an idle action. All matrices
+        # passed the signed wrap bound above, so congruence suffices here.
+        paused = tuple(label for label in groups[origin] if all(
+            (x - int(i // n == i % n)) % q == 0
+            for i, x in enumerate(moves[label]["matrix"])))
+        if paused and len(paused) == len(groups[origin]):
+            removed = set(paused)
+            keep = tuple(i for i in range(len(moves)) if i not in removed)
+            check()
+            reduced = graph.matrix(n, action["cols"], [(moves[i]["matrix"], q) for i in keep], list(origin))
+            plan = compile_radix_layers(reduced, check)
+            if isinstance(plan, PhasedRadixLayers):
+                return replace(plan, active_labels=keep, paused_labels=paused)
     if b < 2 or b > q or origin not in groups:
         return None
     # Changing projection cannot change the decoder for a fixed digit order.

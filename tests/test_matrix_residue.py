@@ -606,8 +606,8 @@ def test_wide_nonunit_clock_archive_and_paths(tmp_path):
         assert sorted(tuple(row["generator_ids"]) for row in routes.iter_paths()) == [(1,), (2,)]
 
 
-@pytest.mark.parametrize("q,t", [(21, 1), (24, 6)])
-def test_clock_in_coupled_rows_roundtrips_archive_and_all_words(tmp_path, q, t):
+@pytest.mark.parametrize("q,t,pauses", [(21, 1, False), (24, 6, False), (21, 1, True)])
+def test_clock_in_coupled_rows_roundtrips_archive_and_all_words(tmp_path, q, t, pauses):
     from itertools import product
     from multigpubfs import open_session
 
@@ -615,12 +615,16 @@ def test_clock_in_coupled_rows_roundtrips_archive_and_all_words(tmp_path, q, t):
     moves = [([2+3*t, 0, -3*t*(1+t), t+(1+t)*b,
                4*b, 4, -4*b*t, b*b, 3, 0, -1-3*t, 1+b, 0, 0, 0, 1], q)
              for b in (0, 5, 5)]
+    if pauses:
+        identity = [int(i % 5 == 0) for i in range(16)]
+        moves.insert(0, (identity, q))
+        moves.insert(3, ([v + q for v in identity], q))
     graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
     layers = graph.exact_layers(64)
-    target = graph.successor(graph.start, 1)
+    target = graph.successor(graph.start, 2 if pauses else 1)
     expected = set()
     for length in range(1, 6):
-        for word in product(range(3), repeat=length):
+        for word in product(range(len(moves)), repeat=length):
             state = graph.start
             for label in word:
                 state = graph.successor(state, label)
