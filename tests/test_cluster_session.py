@@ -720,7 +720,7 @@ def _external_rank_archive(root, graph, rank, report, *, wrong_start=False):
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-disk-longer", "archive-rollback", "archive-stale-ack",
-    "archive-disagree", "next-admission-window",
+    "archive-disagree", "next-admission-window", "counts-stale-ready",
     "archive-preseed-complete", "archive-preseed-quota", "archive-preseed-root", "archive-preseed-unsealed",
     "archive-registry", "counts-registry", "mapped-reuse", "mapped-reuse-mismatch", "preseed-mapped-reuse",
     "preseed-mapped-refused", "preseed-work-deadline",
@@ -997,6 +997,13 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
     peers = [Cluster(Placement(rank, rank % 2, world, "127.0.0.1", port, port + 1, port + 2, "capacity-retry"),
                      stores[rank], tmp_path) for rank in range(world)]
     target = tmp_path / "bfs"
+    if case == "counts-stale-ready":
+        put = stores[1].put
+
+        def stale_generation(label, value, **kwargs):
+            return put(label, "previous" if label.endswith("/counts-ready/1") else value, **kwargs)
+
+        monkeypatch.setattr(stores[1], "put", stale_generation)
     if case == "archive-stale-ack":
         put = stores[1].put
 
@@ -1079,6 +1086,12 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                     assert (tmp_path / "repeat" / "states.json").read_text(encoding="utf-8") == hashed.backend
                     assert not peers[0]._execution_profiles
                     return
+                if case == "counts-stale-ready":
+                    assert "CLUSTER_CAPACITY_COUNTS_READY_MISMATCH" in str(error)
+                    assert (target / "states.json").read_text(encoding="utf-8") == hashed.backend
+                    assert error.capacity_best_prefix["layer_sizes"] == layers[:3]
+                    assert error.capacity_attempts[-1]["stage"] == "PUBLISH"
+                    return
                 if case == "archive-stale-ack":
                     assert "CLUSTER_CAPACITY_ARCHIVE_ACK_MISMATCH" in str(error)
                     assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
@@ -1100,7 +1113,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                     assert best["archive_manifest_sha256"] == locators[1]["manifest_sha256"]
                     assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
                 return
-        assert case not in ("disagree", "archive-disagree", "archive-rollback", "archive-stale-ack", "mapped-reuse-mismatch")
+        assert case not in ("disagree", "counts-stale-ready", "archive-disagree", "archive-rollback", "archive-stale-ack", "mapped-reuse-mismatch")
         if mapped_reuse:
             initial = report["capacity_recovery"]["attempts"][0]
             if preseed:

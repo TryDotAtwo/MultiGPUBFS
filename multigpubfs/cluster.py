@@ -1654,7 +1654,7 @@ class Cluster:
         from .capacity_recovery import (
             annotate_recovery, archive_restart_eligible, archive_retry_guard, attempt_record, capacity_stop, check_overlap,
             check_recovery_reference, counts_retry_evidence, preseed_attempt, preseed_candidates, recovery_portfolio,
-            extend_hash_workspace, _archive_retry_source,
+            extend_hash_workspace, _archive_retry_source, _exchange_generation,
             recovery_selection,
         )
         from .execution_selection import EXECUTION_MEMORY_REFUSALS
@@ -1851,15 +1851,28 @@ class Cluster:
                     archive_guard = None
                     execution = recovery_selection(execution, key, configs[key])
                     continue
-                previous = staging / "previous"
-                if preseed_error is not None and (output / "failure-evidence").is_dir():
-                    shutil.copytree(output / "failure-evidence", target / "failure-evidence")
-                output.rename(previous)
-                try:
-                    target.rename(output)
-                except BaseException:
-                    previous.rename(output)
-                    raise
+                # Counts have no archive locator. Keep rank zero's public
+                # generation intact until all private rank swaps succeed.
+                # An ambiguous commit leaves both directories for recovery.
+                token = proposal["token"]
+                ready = label + "/counts-ready/"
+                committed = label + "/counts-committed"
+                with counts_retry_evidence(attempts[:-1], key, execution["selected"], report,
+                                           evidence_output if rank == 0 else None, stage="PUBLISH"):
+                    if preseed_error is not None and (output / "failure-evidence").is_dir():
+                        shutil.copytree(output / "failure-evidence", target / "failure-evidence")
+                    if rank == 0:
+                        deadline = time.perf_counter() + 30
+                        for peer in range(1, world):
+                            if self.store.get(ready + str(peer), deadline=deadline) != token:
+                                raise RuntimeError("CLUSTER_CAPACITY_COUNTS_READY_MISMATCH")
+                    _exchange_generation(target, output)
+                if rank == 0:
+                    self.store.put(committed, token)
+                else:
+                    self.store.put(ready + str(rank), token)
+                    if self.store.get(committed) != token:
+                        raise RuntimeError("CLUSTER_CAPACITY_COUNTS_COMMIT_MISMATCH")
                 report = trial
                 execution = recovery_selection(execution, key, configs[key])
             shutil.rmtree(staging)
