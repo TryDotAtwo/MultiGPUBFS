@@ -1038,8 +1038,10 @@ actual allocation can be smaller for a short frontier.
 
 After a confirmed `CUDA_MEMORY` stop, `maxmemory` can retry a segmented
 Batch phase once from the original seed. If the host index cannot be
-admitted, `replay_plan=QUEUE_ONLY` can retain the device index and lower
-the automatic queue limit. The ranks still check the remaining time,
+admitted on every rank, `replay_plan=QUEUE_ONLY` keeps or moves the
+index onto the GPUs and tightens the automatic queue limit where possible.
+A single rank losing host RAM can trigger this collective change. At the
+one-parent minimum only a change of placement justifies another attempt. The ranks still check the remaining time,
 live device memory and any required space for retained CSR data. The new plan can tighten the
 packet cap even if the index was already mapped. The initial automatic cap
 is at least 2,048 rows. A retry can go lower but must still hold every

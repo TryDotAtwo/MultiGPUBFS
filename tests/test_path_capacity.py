@@ -358,6 +358,7 @@ def test_wide_path_queue_preserves_shorter_warm_admission():
     ("at-cap", 2, 2, 8192, 1024),
     ("device-only", 2, 2, 8192, 1024),
     ("host-lost", 2, 2, 8192, 1024),
+    ("host-lost-floor", 2, 2, 1, 2),
     ("host-recovers", 2, 2, 1, 2),
     ("short-batch", 3, 5, 335, 279),  # ceil(335 * 5 / 3) = 559 rows, not 2048
     ("one-parent", 2, 2, 1, None),
@@ -379,7 +380,8 @@ def test_preselected_queue_retry_uses_real_packet_bound(
     graph = GraphDefinition.permutation([shift] + [[1, 0, *start[2:]]] * (generators - 1), start)
     jobs = []
     device_first = case in ("device-only", "host-recovers")
-    if case == "host-lost":
+    host_lost = case in ("host-lost", "host-lost-floor")
+    if host_lost:
         monkeypatch.setattr(path_capacity, "mapped_hash_inventory",
                             lambda: None if jobs else ("host", 128 << 20))
     if device_first:
@@ -388,7 +390,7 @@ def test_preselected_queue_retry_uses_real_packet_bound(
 
     def run(graph, folder, **options):
         env = options["_native_env"]
-        if (device_first and (not jobs or case == "device-only")) or (case == "host-lost" and jobs):
+        if (device_first and (not jobs or case == "device-only")) or (host_lost and jobs):
             assert not {"MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES"} & env.keys()
         else:
             assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
@@ -417,7 +419,7 @@ def test_preselected_queue_retry_uses_real_packet_bound(
                                       else "NO_DISTINCT_PACKET_PLAN")
         return
     assert jobs == [0 if case == "uncapped-preseed" else 2048, expected] and history["selected_attempt"] == 1
-    if case == "host-lost":
+    if host_lost:
         assert history["initial_mode"] == "PRESELECT_MAPPED_INDEX"
         assert history["replay_plan"] == "QUEUE_ONLY"
         assert history["mapped_index_blocked"] == "RAM_UNVERIFIED"
@@ -431,9 +433,9 @@ def test_preselected_queue_retry_uses_real_packet_bound(
     if case in ("preseed", "uncapped-preseed"):
         assert first["native_path_admission"]["launched"] is False and "admitted_queue_rows" not in first
     else:
-        assert first["admitted_queue_rows"] == {"short-batch": 559, "host-recovers": 2}.get(case, 2048)
+        assert first["admitted_queue_rows"] == {"short-batch": 559, "host-recovers": 2, "host-lost-floor": 2}.get(case, 2048)
         assert generators <= expected <= first["admitted_queue_rows"]
-        assert (expected == first["admitted_queue_rows"]) == (case == "host-recovers")
+        assert (expected == first["admitted_queue_rows"]) == (case in ("host-recovers", "host-lost-floor"))
     assert result["status"] == "COMPLETE" and result["generator_ids"] == [0]
 
 
@@ -913,7 +915,7 @@ def test_forward_window_deadline_protects_only_emittable_words(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("scenario", [
-    "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop", "cold_risk_drift",
+    "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop", "cold_risk_drift", "cold_risk_ram_lost",
     "cold_risk_expired", "balanced", "pinned", "forward_window", "window_without_proof", "preseed_window",
     "rank_nearest", "rank_window", "rank_relayed", "rank_output", "rank_balanced", "floor_window", "rank_occupied", "floor_occupied", "floor_empty",
 ])
@@ -935,7 +937,8 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         if (key == "production/inventory/1" and not window and not rank_refusal
                 and scenario not in {"complete", "expired_after_admission"}):
             return dict(warm, device=1, free_bytes=1088 << 20)
-        if key in ("path-initial/observation/1", "path-replan/observation/1") and scenario == "no_ram":
+        if ((key in ("path-initial/observation/1", "path-replan/observation/1") and scenario == "no_ram")
+                or (key == "path-replan/observation/1" and scenario == "cold_risk_ram_lost")):
             return dict(records[key[:-1] + "0"], host=None, mapped_index_blocked="RAM_UNVERIFIED")
         if key == "path-replan/observation/1" and scenario == "rank_occupied":
             return dict(records["path-replan/observation/0"], choices={"mapped-index": 0, "queue-only": 3})
@@ -954,7 +957,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
     def query(command, env, **options):
         assert command[1] == "graph-plan"
         admissions.append(env.get("MGBFS_SEGMENT_HASH_HOST_BYTES"))
-        if scenario == "no_ram" and len(admissions) == 2:
+        if scenario in ("no_ram", "cold_risk_ram_lost") and len(admissions) == 2:
             assert "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" not in env
             assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "2048"
         cold = (rank_refusal and len(admissions) > 1) or (floor and len(admissions) == 3)
@@ -1113,8 +1116,9 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
             assert history["blocked"] == "PRESERVE_WINDOW_OUTPUT_DEADLINE"
         return
     if scenario.startswith("cold_risk"):
-        attempts = 2 if scenario == "cold_risk_stop" else 1
-        assert admissions == [str(16 << 20)] * attempts
+        lost = scenario == "cold_risk_ram_lost"
+        attempts = 2 if lost or scenario == "cold_risk_stop" else 1
+        assert admissions == ([str(16 << 20), None] if lost else [str(16 << 20)] * attempts)
         history = result["path_capacity_recovery"]
         assert history.get("initial_mode", history["mode"]) == "PRESELECT_MAPPED_INDEX"
         assert len(history["attempts"]) == attempts and history["selected_attempt"] == attempts - 1

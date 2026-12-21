@@ -677,7 +677,9 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
     queue_only = plan.get("replay_plan") == "QUEUE_ONLY"
     if queue_only:
         history["replay_plan"] = "QUEUE_ONLY"
-    if initial is not None and (queue_only or initial.get("replay_plan") != "QUEUE_ONLY"):
+    # Moving the index in either direction is a distinct plan, even
+    # when a packet is already down to one parent's original labels.
+    if initial is not None and queue_only == (initial.get("replay_plan") == "QUEUE_ONLY"):
         old_cap = plan.get("previous_queue_rows", initial["env"].get(_QUEUE_CAP))
         new_cap = plan["env"].get(_QUEUE_CAP)
         if new_cap is None or (old_cap is not None and int(new_cap) >= int(old_cap)):
