@@ -1228,7 +1228,8 @@ class BfsSession:
                         execution_selection["cache_store"] = dict(status="STORED", reason="COMPLETED_RECOVERY",
                                                                   selected=selected)
                     return
-                if not confirmed or execution_selection["status"] == "COMPLETION_FALLBACK_UNVERIFIED":
+                if not confirmed or execution_selection["status"] in {
+                        "COMPLETION_FALLBACK_UNVERIFIED", "PHYSICAL_PEAK_UNAVAILABLE"}:
                     reason = "UNVERIFIED_SPEED" if confirmed else "PRODUCTION_PREFIX_OR_RECIPE_UNVERIFIED"
                     execution_selection["cache_store"] = {"status": "NOT_STORED", "reason": reason}
                     self._execution_profiles.pop(execution_cache_key, None)
