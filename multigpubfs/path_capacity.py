@@ -17,6 +17,21 @@ _PINNED = ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES
            "MGBFS_SEGMENT_MAX_RANK_STATES", "MGBFS_SEGMENT_TEST_MAX_LOOKUP_SERIES")
 
 
+def _occupied(path):
+    # A dangling symlink or inaccessible location cannot be reused safely.
+    try:
+        Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _packet_directory(trial, rows, generators):
+    return _SHRUNK if trial == 0 and rows // 2 >= 32 * generators else _FLOOR
+
+
 def drained_path_refusal(code, world, window):
     """For the supervisor after unanimous rank retirement before the first layer."""
     from .path_search import _path_preflight_stop
@@ -494,6 +509,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
     refusal = first.get("native_path_admission")
     before_seed = refusal is not None
     drained = False
+    unretired = False
     if before_seed:
         # Only the native supervisor can certify a launched refusal. Never
         # infer it from an error string, missing CSR or an empty directory.
@@ -506,11 +522,12 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                     or first != drained_path_refusal(code, world, window)):
                 return original
             drained = True
-            if not Path(output).is_dir() or any((Path(output) / d).exists() for d in (_REPLAY, _QUEUE_REPLAY)):
-                raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
+            unretired = not Path(output).is_dir() or any(_occupied(Path(output) / d) for d in (_REPLAY, _QUEUE_REPLAY))
         elif code not in _PATH_MEMORY_REFUSALS or first != _path_preflight_stop(code, world, window):
             return original
-        elif Path(output).exists():
+        else:
+            unretired = _occupied(output)
+        if unretired and store is None:
             raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
     history = {"mode": _PRESEED if before_seed else "RESTART_FROM_SEED",
                "attempts": [_attempt(first)], "selected_attempt": 0}
@@ -597,10 +614,17 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
     else:
         # All ranks enter from the same merged receipt and agree on both
         # index placement and packet limits before the next admission.
-        store.put(f"path-replan/observation/{rank}", owner_observation(rank))
+        # A rank-local conflict must not strand peers inside the next collective.
+        vote = dict(owner_observation(rank), unretired=unretired,
+                    occupied=[d for d in (_REPLAY, _QUEUE_REPLAY) if _occupied(Path(output) / d)])
+        store.put(f"path-replan/observation/{rank}", vote)
         if rank == 0:
             rows = [store.get(f"path-replan/observation/{i}") for i in range(world)]
-            store.put("path-replan/plan", _proposal(rows, retained_window, first, bidirectional))
+            decision = _proposal(rows, retained_window, first, bidirectional)
+            directory = _QUEUE_REPLAY if decision.get("replay_plan") == "QUEUE_ONLY" else _REPLAY
+            if any(row["unretired"] or directory in row["occupied"] for row in rows):
+                decision = {"blocked": "PATH_CAPACITY_UNRETIRED_OUTPUT"}
+            store.put("path-replan/plan", decision)
         plan = store.get("path-replan/plan")
     if "mapped_index_blocked" in plan:
         history["mapped_index_blocked"] = plan["mapped_index_blocked"]
@@ -670,14 +694,17 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         seconds = remaining()
         if store is not None:
             key = f"path-replan/packet-{trial}"
-            store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows})
+            occupied = rows is not None and _occupied(Path(output) / _packet_directory(trial, rows, generator_count))
+            store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "occupied": occupied})
             if rank == 0:
                 votes = [store.get(f"{key}/{i}") for i in range(world)]
                 limits = [v["seconds"] for v in votes if v["seconds"] is not None]
-                store.put(f"{key}/budget", dict(seconds=min(limits, default=None),
+                store.put(f"{key}/budget", dict(seconds=min(limits, default=None), occupied=any(v["occupied"] for v in votes),
                           rows=rows if all(v["rows"] == rows for v in votes) else None))
             agreed = store.get(f"{key}/budget")
             seconds, rows = agreed["seconds"], agreed["rows"]
+            if agreed["occupied"]:
+                return blocked("PATH_CAPACITY_UNRETIRED_OUTPUT")
         if rows is None:
             return blocked("PACKET_PLAN_UNVERIFIED")
         attempt["admitted_queue_rows"] = rows
@@ -724,11 +751,11 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # One intermediate step avoids serializing long searches when a
         # transient refusal clears. Keep it only for at least a warp of
         # complete parent label sets. The last attempt always uses the floor.
-        reduced = trial == 0 and rows // 2 >= 32 * generator_count
+        directory = _packet_directory(trial, rows, generator_count)
+        reduced = directory == _SHRUNK
         cap = rows // 2 if reduced else generator_count
-        directory = _SHRUNK if reduced else _FLOOR
         folder = Path(output) / directory
-        if folder.exists():
+        if store is None and _occupied(folder):
             raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
         plan = dict(plan, seconds=seconds, packet_phase="path-reduced" if reduced else "path-floor",
                     env={**plan["env"], _QUEUE_CAP: str(cap)})

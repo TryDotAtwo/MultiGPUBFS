@@ -903,14 +903,15 @@ def test_forward_window_deadline_protects_only_emittable_words(tmp_path, monkeyp
 @pytest.mark.parametrize("scenario", [
     "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop", "cold_risk_drift",
     "cold_risk_expired", "balanced", "pinned", "forward_window", "window_without_proof", "preseed_window",
-    "rank_nearest", "rank_window", "rank_relayed", "rank_output", "rank_balanced", "floor_window",
+    "rank_nearest", "rank_window", "rank_relayed", "rank_output", "rank_balanced", "floor_window", "rank_occupied", "floor_occupied",
 ])
 def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch, resources, scenario):
     from multigpubfs import cluster, distributed_launch, gpu_memory, host_memory
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     records, admissions, jobs = {}, [], []
-    before_seed = scenario in ("preseed_window", "floor_window")
+    floor = scenario in ("floor_window", "floor_occupied")
+    before_seed = scenario == "preseed_window" or floor
     window = before_seed or scenario in {"forward_window", "window_without_proof", "rank_window"}
     rank_refusal = scenario.startswith("rank_")
     code = "SEGMENTED_LANE_ADMISSION_FAILED" if window else "SEGMENTED_BATCH_ROUTE_ADMISSION"
@@ -924,6 +925,10 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
             return dict(warm, device=1, free_bytes=1088 << 20)
         if key in ("path-initial/observation/1", "path-replan/observation/1") and scenario == "no_ram":
             return dict(records[key[:-1] + "0"], host=None, mapped_index_blocked="RAM_UNVERIFIED")
+        if key == "path-replan/observation/1" and scenario == "rank_occupied":
+            return dict(records["path-replan/observation/0"], occupied=["mapped-index"])
+        if key == "path-replan/packet-0/1" and scenario == "floor_occupied":
+            return dict(records["path-replan/packet-0/0"], occupied=True)
         if key == "path-replan/observation/1" and scenario == "cold_risk_drift":
             return dict(records["path-replan/observation/0"], previous_queue_rows=3072)
         if key == "production/remaining/1" and scenario == "cold_risk_expired":
@@ -938,7 +943,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         if scenario == "no_ram" and len(admissions) == 2:
             assert "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" not in env
             assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "2048"
-        cold = (rank_refusal and len(admissions) > 1) or (scenario == "floor_window" and len(admissions) == 3)
+        cold = (rank_refusal and len(admissions) > 1) or (floor and len(admissions) == 3)
         reserve = (2 << 30) if cold else (256 << 20)
         assert env["MGBFS_GENERIC_VRAM_RESERVE_BYTES"] == str(reserve)
         if before_seed and len(admissions) == 1:
@@ -976,7 +981,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert env.get("MGBFS_SEGMENT_QUEUE_CAP") == (None, "2048", "1024")[len(admissions)-1]
         root = Path(command[6])
         root.mkdir()
-        if scenario == "floor_window" and len(jobs) == 1:
+        if floor and len(jobs) == 1:
             return failed_worker(command, root)
         if rank_refusal:
             if len(jobs) == 1:
@@ -999,14 +1004,14 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         return SimpleNamespace(poll=lambda: 0, wait=lambda timeout: 0, returncode=0)
 
     def inventory(*args):
-        if (rank_refusal or scenario == "floor_window") and jobs:
+        if (rank_refusal or floor) and jobs:
             assert resident.worker is None
             resident.worker = "replacement"
             return dict(warm, nccl_warmed=False, additional_reserve_bytes=2 << 30)
         return warm
 
     def exchange(key, vote, *, ranks, deadline):
-        label = "path-replay" if scenario == "floor_window" else "production"
+        label = "path-replay" if floor else "production"
         assert key == label + "/path-preseed-proof/" and deadline and resident.worker is None
         assert (tmp_path / "query" / "failure-evidence" / "summary.json").is_file()
         return [vote, code]
@@ -1047,6 +1052,12 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert jobs == admissions == [None]
         return
     result = run()
+    if scenario in ("rank_occupied", "floor_occupied"):
+        history = result["path_capacity_recovery"]
+        assert history["blocked"] == "PATH_CAPACITY_UNRETIRED_OUTPUT"
+        assert result["status"] == "INCOMPLETE" and history["selected_attempt"] == 0
+        assert len(jobs) == 1
+        return
     if rank_refusal:
         history = result["path_capacity_recovery"]
         assert history["selected_attempt"] == 1 and history["replay_directory"] == "mapped-index"
@@ -1067,7 +1078,7 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         history = result["path_capacity_recovery"]
         if before_seed:
             assert history["mode"] == "REPLAN_BEFORE_SEED"
-            if scenario == "floor_window":
+            if floor:
                 assert admissions == [None, str(16 << 20), str(16 << 20)] and jobs == admissions[1:]
                 assert "path-replay/config" in records and "path-reduced/config" in records
                 assert history["selected_attempt"] == 2 and result["graph_completed_through_depth"] == 1
