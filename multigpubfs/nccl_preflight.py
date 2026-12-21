@@ -127,6 +127,56 @@ def _preflight_cache_key(native, devices, env, graph):
             None if graph is None else graph.digest(), execution_settings)
 
 
+def _archive_key(native, devices, env, graph):
+    # The local pilot injects the native cold default from live inventory.
+    # Keep every non-default reserve and all routing settings distinct.
+    settings = dict(env)
+    reserve = 'MGBFS_GENERIC_VRAM_RESERVE_BYTES'
+    if settings.get(reserve) == str(2 << 30):
+        del settings[reserve]
+    key = _preflight_cache_key(native, devices, settings, graph)
+    if key[0][1] is None or key[0][-1] is None:
+        return None
+    return key
+
+
+def remember_archive_exchange(selection, env, graph, report):
+    """Keep real all-rank exchange evidence separate from calibrated NCCL probes."""
+    pool, generation, workers, native, devices = selection
+    token = _group_token(pool)
+    ranks = report.get('segment_memory_by_rank')
+    if (token is None or pool.generation != generation or tuple(pool.workers) != workers
+            or len(workers) != len(devices) or report.get('status') != 'COMPLETE'
+            or report.get('graph_digest') != graph.digest()
+            or report.get('pilot_communicator_reused_by_rank') != [False] * len(devices)
+            or not isinstance(ranks, list) or len(ranks) != len(devices)
+            or not all(isinstance(row, dict) and type(row.get('remote_records_sent')) is int
+                       and row['remote_records_sent'] > 0 for row in ranks)):
+        return
+    key = _archive_key(native, devices, env, graph)
+    if key is not None:
+        pool.archive_exchange = (token, key)
+
+
+def resident_archive_exchange(native, devices, env, graph):
+    from .generic_session import _active, resident_path_inventory, owner_pilot_selection
+    saved = getattr(_active, 'archive_exchange', None)
+    if (not saved or _group_token(_active) != saved[0]
+            or _archive_key(native, devices, env, graph) != saved[1]):
+        return None
+    started = time.monotonic()
+    live = resident_path_inventory(native, devices, env, 30)
+    if (not live or not owner_pilot_selection(native, devices, env, live, warmed=True)
+            or _group_token(_active) != saved[0]):
+        return None
+    # Keep normal production admission. No synthetic calibration or reserve.
+    return dict(status='VERIFIED', selected='resident_archive_exchange',
+                cache_hit=True, transport_cache_hit=True, source='COMPLETE_RESIDENT_ARCHIVE',
+                rehearsal_graph=graph.digest(), rehearsal_backend='segmented24',
+                production_geometry_status='NOT_VERIFIED_BY_PREFLIGHT',
+                seconds=time.monotonic()-started)
+
+
 def _rehearsal_capacity(env):
     # These plans already admit a fixed arena and stop at a layer or time
     # boundary. A separate cap on layer rows would invalidate their plan.

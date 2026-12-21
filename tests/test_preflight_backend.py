@@ -111,3 +111,35 @@ class TransportReuseTests(unittest.TestCase):
    self.assertEqual(result['attempts'][0]['error'],'BROKEN_PREFIX')
 
 if __name__=='__main__':unittest.main()
+
+
+def test_resident_archive_exchange_requires_all_ranks_and_same_live_group():
+ from multigpubfs import generic_session
+ from multigpubfs.nccl_preflight import remember_archive_exchange, resident_archive_exchange
+ from types import SimpleNamespace
+ pool=_healthy_pool({})
+ pool.workers.append(SimpleNamespace(process=SimpleNamespace(pid=9876,poll=lambda:None),job=None))
+ pool.active_kind='generic'
+ pool.nearest_active=pool.poisoned=False
+ pool.worker_identity=lambda *args:pool.identity
+ env={'MGBFS_EXPERIMENTAL_SEGMENTED24':'1','MGBFS_SEGMENT_EXACT_EXCHANGE':'1'}
+ graph=SimpleNamespace(digest=lambda:'a')
+ group=(pool,pool.generation,tuple(pool.workers),'native',(0,1))
+ receipt=dict(status='COMPLETE',graph_digest='a',pilot_communicator_reused_by_rank=[False,False],
+              segment_memory_by_rank=[dict(remote_records_sent=n) for n in (2,0)])
+ live=[dict(device=i,nccl_warmed=True) for i in range(2)]
+ def use(settings=env,g=graph):
+  return resident_archive_exchange('native',[0,1],settings,g)
+ with patch.object(generic_session,'_active',pool),patch.object(generic_session,'resident_path_inventory',return_value=live),patch('multigpubfs.nccl_preflight._identity',return_value=('native',1,2)):
+  remember_archive_exchange(group,env,graph,receipt)
+  assert use() is None
+  receipt['segment_memory_by_rank'][1]['remote_records_sent']=1
+  remember_archive_exchange(group,dict(env,MGBFS_GENERIC_VRAM_RESERVE_BYTES=str(2<<30)),graph,receipt)
+  assert use()['source']=='COMPLETE_RESIDENT_ARCHIVE'
+  assert use(g=SimpleNamespace(digest=lambda:'b')) is None
+  assert use(dict(env,MGBFS_SEGMENT_STRATEGY='warp')) is None
+  live[1]['nccl_warmed']=False
+  assert use() is None
+  live[1]['nccl_warmed']=True
+  pool.generation+=1
+  assert use() is None

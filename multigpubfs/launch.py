@@ -1063,6 +1063,12 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if not segmented:raise ValueError('INVALID_EXECUTION_PLAN_ENVIRONMENT')
   return dict(native_env,MGBFS_PEER_TRANSPORT=peer_transport)
  communication=None;selected=None
+ archive_exchange_env=None
+ if (save_all_states and memory_preset=='balanced' and memory_backend=='segmented24'
+     and native_env.get('MGBFS_SEGMENT_EXACT_EXCHANGE')=='1' and _PACKET_ADDR not in native_env
+     and transport=='auto' and candidate_order=='auto' and _registry_recipe is None
+     and not external and _path_targets is None):
+  archive_exchange_env=dict(native_env)
  if _profile_layers is None and not external and not backend.startswith('shard_ab_'):
   if Path(output).exists():raise FileExistsError(output)
   selected=devices
@@ -1137,7 +1143,11 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
         or (path_compact and key in _PACKET_ENV)):
      search_limits[key]=preflight_env.pop(key)
   preflight_output=output if _registry_recipe is None else str(output)+'-registry-recipe'
-  native_env,communication=prepare(native,selected,preflight_env,preflight_output,graph)
+  if archive_exchange_env is not None and not search_limits:
+   from .nccl_preflight import resident_archive_exchange
+   communication=resident_archive_exchange(native,selected,native_env,graph)
+  if communication is None:
+   native_env,communication=prepare(native,selected,preflight_env,preflight_output,graph)
   native_env.update(search_limits)
  geometry_bound=None;shard_geometry=None
  if _path_targets is None and capacity is None and _profile_layers is None and not segmented and not backend.startswith('shard_ab_'):
@@ -1216,7 +1226,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    report['owner_layout_selection']=owner_layout_selection
   if communication is not None:
    report['communication_preflight']=communication
-   if communication.get('status')=='VERIFIED':
+   if communication.get('status')=='VERIFIED' and communication.get('source')!='COMPLETE_RESIDENT_ARCHIVE':
     from .generic_session import _active
     from .nccl_preflight import bind_communication_group
     bind_communication_group(_active)
@@ -1610,7 +1620,11 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                   pilot_communicator_reused_by_rank=[hit==1 for hit in hits])
    if profile:report['autotune']=profile;report['profile_status']=profile['status']
    (output/'report.json.tmp').write_text(json.dumps(report,indent=2));(output/'report.json.tmp').replace(output/'report.json')
-   return finish(_receipt(output,digest),admission.get('weighted_dense_owner_ends'),admission.get('bitmap_rotation_rank'))
+   result=finish(_receipt(output,digest),admission.get('weighted_dense_owner_ends'),admission.get('bitmap_rotation_rank'))
+   if archive_exchange_env is not None and getattr(_resident_owner_pilot,'cold_archive_probe_depth',None) is not None:
+    from .nccl_preflight import remember_archive_exchange
+    remember_archive_exchange(selection,archive_exchange_env,graph,result)
+   return result
   except BaseException:
    from .generic_session import invalidate_launch_group
    if _resident_owner_pilot is not None:invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline)
