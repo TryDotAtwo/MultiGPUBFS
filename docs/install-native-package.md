@@ -12,6 +12,27 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev59
+
+This Python update uses the same native GPU components as dev58.
+For a short local traversal with an archive, the selector can keep a
+completed pilot even when starting another worker becomes cheaper.
+If publication fails during maxmemory recovery, check the coverage of
+the archive that remains published. A longer unpublished attempt does
+not extend that coverage.
+
+For nearest and window, maxmemory refreshes the host memory budget
+before another retry with a smaller packet. Ranks on one node share
+that budget. If a rank loses its RAM observation, the next attempt can
+request a device index. The report records each attempt, including
+failed admissions. Recovery can restart from the seed.
+
+The installed source revision was exercised on two RTX 3060 GPUs
+with [nearest](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/6c39bde/docs/acceptance/2026-12-22-path-refresh)
+and [window](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/8a662ed/docs/acceptance/2026-12-22-window-refresh).
+These tests withheld a memory observation on one rank. They cover
+one node and do not establish a speed advantage across workloads.
+
 ## Changes in dev58
 
 The [published wheel on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/b393b6d/docs/acceptance/2026-12-21-wheel58)
@@ -286,4 +307,4 @@ and complete S14 remain unverified. Python 3.10+, Linux x86_64, a compatible
 NVIDIA driver and the GLIBC/GLIBCXX versions in the native manifest are
 required. [Architecture, timings and limitations](experimental-memory-backends.md).
 
-[Pinned dev44 wheel and SHA-256](experimental-segmented.md) · [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)
+[Pinned dev44 wheel and SHA-256](experimental-segmented.md) В· [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)
