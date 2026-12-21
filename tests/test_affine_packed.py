@@ -775,3 +775,28 @@ def test_zero_work_and_canceled_prefix_allow_zero_route_counters(status):
     assert packed.execution_evidence(report, proof) is not None
     report["layer_sizes"].append(1)
     assert packed.execution_evidence(report, proof) is None
+
+
+def test_packed_modular_box_requires_the_cuda_residue_validator():
+    q = 15_900_003
+    graph = GraphDefinition.matrix(4, 1, [
+        ([5, 0, -6, 1+2*b, 4*b, 4, -4*b, b*b, 3, 0, -4, 1+b, 0, 0, 0, 1], q)
+        for b in (0, 5)], [0, 0, 0, 1])
+    features = _features()
+    for enabled in (False, True):
+        if enabled:
+            features[packed.PACKED_RESIDUE_ABI] = True
+        diagnostics = {}
+        arms = policy.automatic_coordinate_arms(graph, "maxmemory", features, {}, {},
+            lambda: [dict(device=i, free_bytes=510 << 20) for i in (0, 1)],
+            compact_allowed=True, diagnostics=diagnostics, deadline=monotonic() + 30)
+        name = "hash_affine_packed_matrix-residue"
+        plans = [a.recipe for a in arms if isinstance(a.recipe, packed.PackedAffineHashRecipe)
+                 and a.recipe.candidate == name]
+        if not enabled:
+            assert not plans and diagnostics[name]["reason"] == "AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE"
+            continue
+        plan, = plans
+        assert plan.certificate["key_bytes"] == 9
+        assert plan.certificate["pivot_columns"] == [0, 1, 2]
+        assert not plan.certificate["full_reachable_orbit_certified"]
