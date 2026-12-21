@@ -604,3 +604,49 @@ def test_wide_nonunit_clock_archive_and_paths(tmp_path):
         routes = session.solve(graph, targets=[target], goal_mode="window", extra_steps=3)
         assert routes.report["completed_through_length"] == 4
         assert sorted(tuple(row["generator_ids"]) for row in routes.iter_paths()) == [(1,), (2,)]
+
+
+@pytest.mark.parametrize("q,t", [(21, 1), (24, 6)])
+def test_clock_in_coupled_rows_roundtrips_archive_and_all_words(tmp_path, q, t):
+    from itertools import product
+    from multigpubfs import open_session
+
+    # x'=2x+b, y=x^2, z=x+(depth mod 2). Only w=x+t*z is stored.
+    moves = [([2+3*t, 0, -3*t*(1+t), t+(1+t)*b,
+               4*b, 4, -4*b*t, b*b, 3, 0, -1-3*t, 1+b, 0, 0, 0, 1], q)
+             for b in (0, 5, 5)]
+    graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+    layers = graph.exact_layers(64)
+    target = graph.successor(graph.start, 1)
+    expected = set()
+    for length in range(1, 6):
+        for word in product(range(3), repeat=length):
+            state = graph.start
+            for label in word:
+                state = graph.successor(state, label)
+            if state == target:
+                expected.add(word)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, save_all_states=True)
+        assert result.report["backend"] == "analytic_matrix_phased_radix"
+        assert result.bfs_completed and sum(result.layer_sizes) == 2*q
+        assert list(result.layer_sizes) == list(map(len, layers))
+        for depth, layer in enumerate(layers):
+            assert set(result.iter_states(depth)) == set(map(tuple, layer))
+        window = session.solve(graph, targets=[target], goal_mode="window", extra_steps=4)
+        assert window.report["completed_through_length"] == 5
+        assert sorted(tuple(r["generator_ids"]) for r in window.iter_paths()) == sorted(expected)
+
+
+def test_coupled_clock_large_domain_counts_without_enumeration():
+    from multigpubfs.radix_layers import compile_radix_layers
+
+    q = 15_900_003
+    graph = GraphDefinition.matrix(4, 1, [
+        ([5, 0, -6, 1+2*b, 4*b, 4, -4*b, b*b, 3, 0, -4, 1+b, 0, 0, 0, 1], q)
+        for b in (0, 5)], [0, 0, 0, 1])
+    plan = compile_radix_layers(graph, lambda: None)
+    assert plan.domain == 31_800_006
+    assert tuple(plan.layer_sizes()) == (1, 2, 3, 6, 12, 24, 48, 96, 192, 384, 768,
+        1536, 3072, 6144, 12288, 24576, 49152, 98304, 196608, 393216, 786432,
+        1572864, 3145728, 6291456, 11705699, 7511395)

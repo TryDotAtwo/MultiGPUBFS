@@ -426,8 +426,8 @@ class PhasedRadixLayers:
             projected = list(target)
             if any(not 0 <= target[dst] < self.base.modulus for dst, _ in self.shear):
                 continue
-            for dst, terms in self.shear:
-                projected[dst] = (target[dst]-sum(t*target[i] for i, t in terms)) % self.base.modulus
+            for dst, terms in reversed(self.shear):
+                projected[dst] = (projected[dst]-sum(t*projected[i] for i, t in terms)) % self.base.modulus
             phase = indices.get(tuple(projected[i] for i in self.positions))
             if phase is None:
                 continue
@@ -565,6 +565,74 @@ def _mixed_phase_product(graph, check, q, n, moves, origin):
             return replace(plan, shear=tuple(shear))
 
 
+def _project_clock(graph, check, q, n, moves, origin):
+    """Expose a hidden clock direction shared by every generator.
+
+    For a common right eigenvector v with v[z]=1, the elementary change
+    y_i=x_i-v_i*x_z (i != z) isolates column z. Its inverse adds the
+    same multiples, even over a ring. A sink alone proves no distances:
+    the transformed graph still needs the full phase and radix proofs.
+    """
+    cols = len(origin) // n
+    matrices = [move["matrix"] for move in moves]
+    fixed = {i for i in range(n) if all(
+        all((m[i*n+j] - int(i == j)) % q == 0 for j in range(n)) for m in matrices)}
+    active = [i for i in range(n) if i not in fixed]
+    # Bound elimination work independently of the number of possible scalars.
+    work = len(moves) * n * len(active)**2
+    if len(active) < 2 or work > 500_000:
+        return None
+    def centered(x):
+        x %= q
+        return x if 2*x <= q else x-q
+
+    remaining = 2_000_000
+    for a in dict.fromkeys([q-1, 1, 0] + [matrices[0][i*n+i] % q for i in active]):
+        for z in active:
+            check()
+            remaining -= work
+            if remaining < 0:
+                return None
+            if all(all(m[i*n+z] % q == 0 for i in active if i != z) for m in matrices):
+                continue
+            other = [i for i in active if i != z]
+            equations = [([m[i*n+j]-a*(i == j) for j in other], a*(i == z)-m[i*n+z])
+                         for m in matrices for i in active]
+            solution = _modular_solution(equations, len(other), q, check)
+            if not solution or not any(solution):
+                continue
+            terms = [(i, centered(t)) for i, t in zip(other, solution) if t]
+            if any((1+abs(t))*(q-1) > I64_MAX for _, t in terms):
+                continue
+            transformed = []
+            for m in matrices:
+                check()
+                # Conjugate by the elementary change. Column z is a*e_z.
+                matrix = list(m)
+                for i, t in terms:
+                    for j in range(n):
+                        matrix[i*n+j] = centered(m[i*n+j]-t*m[z*n+j])
+                for i in range(n):
+                    matrix[i*n+z] = centered(a) if i == z else 0
+                if any(sum(map(abs, matrix[j:j+n]))*(q-1) > I64_MAX for j in range(0, n*n, n)):
+                    break
+                transformed.append((matrix, q))
+            if len(transformed) != len(moves):
+                continue
+            seed, inverse = list(origin), []
+            for i, t in terms:
+                for c in range(cols):
+                    dst, src = i*cols+c, z*cols+c
+                    seed[dst] = (origin[dst]-t*origin[src]) % q
+                    inverse.append((dst, ((src, t),)))
+            changed = graph.matrix(n, cols, transformed, seed)
+            actions = changed._data["action"]["generators"]
+            plan = (_phase_product(changed, check, q, n, actions, seed)
+                    or _mixed_phase_product(changed, check, q, n, actions, seed))
+            if plan is not None:
+                return replace(plan, shear=plan.shear+tuple(inverse))
+
+
 def _phase_product(graph, check, q, n, moves, origin):
     # Greatest closed subsystem with the same linear action for every label.
     # All integer dot products have already passed the wrap bound.
@@ -661,7 +729,8 @@ def compile_radix_layers(graph, check, *, _phases=True):
         return scaled
     if _phases and origin not in groups and b >= 2:
         return (_phase_product(graph, check, q, n, moves, origin)
-                or _mixed_phase_product(graph, check, q, n, moves, origin))
+                or _mixed_phase_product(graph, check, q, n, moves, origin)
+                or _project_clock(graph, check, q, n, moves, origin))
     if b < 2 or b > q or origin not in groups:
         return None
     # Changing projection cannot change the decoder for a fixed digit order.
