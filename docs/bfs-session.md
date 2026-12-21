@@ -208,6 +208,32 @@ For a preallocated cluster, use the [cluster launcher](#existing-gpu-allocations
 
 MGCSR1 uses little-endian `u64` words. Its eight-byte magic `MGCSR1\0\0` is followed by the domain size, source start, exclusive source end, and edge count. Then come the source rows' `vertex_count_in_shard + 1` offsets and the destination IDs. The first offset is zero and the last is the edge count. Duplicate edges and self-loops are valid.
 
+## When maxmemory can return a completed pilot
+
+For automatic counts requests without a full state archive, a complete
+first local reference can satisfy the query immediately. The short-run
+rule includes launch and receipt time. Its limit is one second when
+every rank reports a reused resident communicator, and half a second
+for a cold launch. Mixed communicator hits do not qualify for this rule.
+Other completion rules still apply when setup dominates the traversal.
+
+When several candidates finish, local and cluster selection can publish
+the actual winner of a full-work comparison. The coordinator checks
+the matched layers, timings, physical memory evidence and selected
+launch. The retention budget for these comparisons is 64 MiB across
+local output files or serialized external rank reports. If the winning
+output was not retained, the selected plan still needs to run.
+A prefix, a cached timing and a mean over multiple launches cannot
+replace a complete result for the current request.
+
+Inspect `execution_selection.production_result_source` for
+`COMPLETED_LOCAL_PILOT`, `COMPLETED_EXTERNAL_PILOT`,
+`COMPLETED_MEASURED_PILOT` or `COMPLETED_EXTERNAL_MEASURED_PILOT`.
+A completed first pilot proves the result without establishing that
+the chosen algorithm was fastest. In the [two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/53ac376f0563daec1b18ace3d083b50a998e3449/docs/acceptance/2026-12-21-counts-held),
+the warm first-pilot rule reduced API time from 110.42 to 1.15 seconds
+on 8,388,640 states. Native BFS took about 0.44 seconds in both cases.
+
 ## Memory, tuning and repeated work
 
 In `execution_selection`, `selected_rank_geometry` describes the requested plan. Runtimes that report actual queue sizes also expose `selected_admitted_queue_capacities` and `production_admitted_queue_capacities` in rank order. A change in these capacities invalidates the geometry comparison even when the admitted batches match.
