@@ -1174,6 +1174,18 @@ CPU calculation. With `save_all_states=True` the coordinator reconstructs
 the original vectors in bounded blocks. Use elapsed API time for this
 output. The reported zero native BFS time cannot be used for GPU throughput.
 
+The selector can also identify a periodic group of rows that advances
+identically under every label. It checks that the group returns to its
+initial values within 256 steps and that the other rows never read a
+changing phase row. If the remaining action has a certified radix decoder,
+`analytic_matrix_phased_radix` keeps each phase as a distinct state.
+For period p, radix b and base domain D, the new representatives at depth d
+start at zero for d < p and at b^(d-p) otherwise, ending before min(D, b^d).
+Leading zero digits allow padding to the requested phase. Only the previous
+visit to that phase can exclude representatives from this interval.
+Archives restore the original rows. Route queries enforce the target phase
+at the final length and preserve distinct generator IDs for repeated actions.
+
 The decoder also accepts actions proved to leave every state unchanged
 or to set the accumulator to a single digit. Neither can shorten a path.
 An identity can be deleted and a prefix ending in a reset can be replaced
