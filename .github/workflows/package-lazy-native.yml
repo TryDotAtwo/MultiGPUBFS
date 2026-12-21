@@ -1,6 +1,11 @@
 name: Package automatic selective native delivery
 on:
   workflow_dispatch:
+    inputs:
+      publish_preview:
+        description: Publish the verified Python preview as a GitHub prerelease
+        type: boolean
+        default: false
   workflow_call:
 permissions:
   contents: read
@@ -56,6 +61,12 @@ jobs:
                       if x == 1:
                           expected.append(word)
               assert sorted(tuple(row["generator_ids"]) for row in paths.iter_paths()) == sorted(expected)
+              scaled = mg.GraphDefinition.matrix(2, 2, [
+                  ([1, d, 0, 2], 1 << 18) for d in (0, 1, 3)], [0, 1, 1, 1])
+              counts = session.bfs(scaled, preset="balanced")
+              assert counts.bfs_completed and len(counts.layer_sizes) == 19
+              assert counts.report["backend"] == "analytic_matrix_scaled_digits"
+              assert counts.layer_sizes[-1] == 1 << 18
           PY
       - name: Clean wheel and GitHub source installations without GPU
         run: |
@@ -87,3 +98,30 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  publish-preview:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_preview && github.ref_name == github.event.repository.default_branch
+    needs: package
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish this run's installed preview without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" -n native-pip-wheel -D dist
+          cd dist
+          wheel=$(jq -er '.wheel' manifest.json)
+          [[ "$wheel" =~ ^multigpubfs-0\.2\.0\.(dev[0-9]+)-py3-none-any\.whl$ ]]
+          tag="python-${BASH_REMATCH[1]}-${GITHUB_SHA:0:7}"
+          [[ $(jq -er '.source_commit' manifest.json) == "$GITHUB_SHA" ]]
+          digest=$(jq -er '.sha256' manifest.json)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          echo "$digest  $wheel" | sha256sum -c -
+          gh release create "$tag" "$wheel" manifest.json SHA256SUMS --target "$GITHUB_SHA" \
+            --prerelease --title "MultiGPUBFS $tag" \
+            --notes "Selective Linux native delivery. Installed Python API checks passed. Physical GPU acceptance of this preview is pending. Wheel SHA256: $digest"
