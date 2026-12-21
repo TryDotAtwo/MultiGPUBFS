@@ -508,6 +508,11 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
     assert not _small_action_screen(GraphDefinition.permutation([cycle, swap, swap], list(range(9))), archive=True)
     assert _completion_reason("balanced", "current", [1, 362879], .6, 4, "STATE_ARCHIVE") == "ARCHIVE_SETUP_DOMINATES"
     assert not _completion_reason("balanced", "current", [1, 362879], .6, 1, "STATE_ARCHIVE")
+    resident = dict(pilot_launch_mode="resident")
+    for wall, expected in [(1.0, "RESIDENT_REFERENCE_ARCHIVE_COMPLETE"), (4.0, "ARCHIVE_SETUP_DOMINATES")]:
+        assert _completion_reason("balanced", "current", [1, 362879], .6, wall, "STATE_ARCHIVE",
+                                  evidence=resident) == expected
+    assert not _completion_reason("balanced", "current", [1, 524288], .6, 1, "STATE_ARCHIVE", evidence=resident)
     assert _completion_reason("maxmemory", "current", [1, 362879], .6, 1.3, "STATE_ARCHIVE")
     assert not _completion_reason("maxmemory", "current", [1, 362879], .6, 1, "STATE_ARCHIVE")
     assert _completion_reason("balanced", "current", [1, 2000000], .12, .5, "LAYER_COUNTS") == "LOCAL_COUNTS_SETUP_DOMINATES"

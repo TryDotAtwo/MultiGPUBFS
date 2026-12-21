@@ -110,6 +110,7 @@ _LAUNCH_OVERHEAD_RATIO = 16
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
 _SHORT_LOCAL_COUNTS = "LOCAL_COUNTS_SETUP_DOMINATES"
 _SHORT_ARCHIVE = "ARCHIVE_SETUP_DOMINATES"
+_RESIDENT_REFERENCE_ARCHIVE = "RESIDENT_REFERENCE_ARCHIVE_COMPLETE"
 _SHORT_EXTERNAL_DIRECT_COUNTS = "EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _SHORT_LOCAL_DIRECT_COUNTS = "LOCAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _RESIDENT_DIRECT_COUNTS = "LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE"
@@ -1462,6 +1463,12 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
                 and native is not None and native <= 1 and _seconds(wall)
                 and wall - native >= 2 * native):
             return _SHORT_ARCHIVE
+        # A faster startup must not turn a finished subsecond archive
+        # into a long search. Capture validates the rank manifests.
+        if (not reason and local and contract == "STATE_ARCHIVE" and states <= 1 << 19
+                and _seconds(native) and native <= 1 and _seconds(wall) and native <= wall
+                and (evidence or {}).get("pilot_launch_mode") == "resident"):
+            return _RESIDENT_REFERENCE_ARCHIVE
         if (not reason and candidate == "balanced_default" and external_trial == 0
                 and contract in _CAPACITY_COMPLETIONS and states <= _SMALL_COMPLETE_STATE_LIMIT
                 and native is not None and _seconds(wall) and wall - native >= native):
@@ -2875,7 +2882,7 @@ def confirms_execution(selection, report):
             *_CAPACITY_COMPLETIONS.values(), *_RECOVERED_RESULTS.values(), _FAST_CAPACITY_COUNTS, _RESIDENT_CAPACITY_COUNTS)
         short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_RESULTS
         short_result = short_direct or selection.get("final_round_skipped") in (
-            _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS, _SHORT_ARCHIVE)
+            _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS, _SHORT_ARCHIVE, _RESIDENT_REFERENCE_ARCHIVE)
         retained_reference = capacity_result or short_result or "completed_pilot_preset" in selection
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
@@ -4030,7 +4037,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if held_contract:
                     evidence.update(pilot_result_contract=held_contract, requested_result_contract=held_contract)
                 if small_stop in (_FAST_CAPACITY_COUNTS, _RESIDENT_CAPACITY_COUNTS, *_SHORT_DIRECT_RESULTS,
-                        _SHORT_ARCHIVE, _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS):
+                        _SHORT_ARCHIVE, _RESIDENT_REFERENCE_ARCHIVE, _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS):
                     evidence["completed_pilot_preset"] = preset
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
                                 completed_candidate=candidate, completed_candidate_geometry=geometry,
