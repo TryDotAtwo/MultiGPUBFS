@@ -239,6 +239,13 @@ in `coordinate_layout_comparisons` and lists deferred candidates in
 `screening_deferred_candidates`. No speed ratio applies to a deferred or
 unfinished reference. Archive requests and `maxmemory` keep their own rules.
 
+When every candidate in a `maxmemory` screen reports a verified capacity
+stop at its committed depth, the selector records
+`final_round_skipped="ALL_PILOTS_CAPACITY_STOPPED"`. It keeps the receipts
+for production recovery and leaves relative speed unverified. A timeout,
+an untested candidate or an inconsistent depth cannot trigger this shortcut.
+Production still checks available memory before allocating its own arenas.
+
 For a wide counts portfolio with a measured, reusable complete winner and
 all its controls, each new finalist gets at most twice the winner's wall
 time, with a 5.5 s minimum allowance when the remaining budget permits.
