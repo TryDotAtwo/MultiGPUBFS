@@ -91,6 +91,13 @@ jobs:
             "$python" -m multigpubfs --help
             "$python" -m pip check
           done
+      - name: Load matched SM86 and universal runtimes from the installed preview
+        run: |
+          cp scripts/validation/installed_affine_packed_consumer.py /tmp/preview-consumer.py
+          cd /tmp
+          for sm in 86 75; do
+            python -I preview-consumer.py "$sm"
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: native-pip-wheel

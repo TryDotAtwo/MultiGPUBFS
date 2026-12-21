@@ -30,6 +30,16 @@ def require(value, message):
 
 
 def cases(capabilities):
+    from multigpubfs.matrix_residue import compile_matrix_residue
+    q = 15_900_003
+    graph = GraphDefinition.matrix(4, 1, [
+        ([5, 0, -6, 1+2*b, 4*b, 4, -4*b, b*b, 3, 0, -4, 1+b, 0, 0, 0, 1], q)
+        for b in (0, 5)], [0, 0, 0, 1])
+    yield "modular-box", graph, "matrix-residue", compile_matrix_residue(graph, packed=True), None
+    if len(sys.argv) > 1:
+        # Only the new ABI needs checking on each separately delivered pair.
+        return
+
     width = 67
     graph = GraphDefinition.permutation(
         [list(range(1, width)) + [0]], [7] + [-11] * (width - 1),
@@ -84,11 +94,28 @@ def main():
     prefix = Path(sys.prefix).resolve()
     require(Path(multigpubfs.__file__).resolve().is_relative_to(prefix), "Python must come from the installed wheel")
     require(not (Path.cwd() / "multigpubfs").exists(), "Consumer must run outside the checkout")
-    native, runtime_env = native_runtime()
-    require(Path(native).resolve().is_relative_to(prefix), "CLI must come from the installed wheel")
+    if len(sys.argv) == 1:
+        native, runtime_env = native_runtime()
+        require(Path(native).resolve().is_relative_to(prefix), "CLI must come from the installed wheel")
+    else:
+        from unittest.mock import patch
+        from multigpubfs import native_assets as assets
+        sm = int(sys.argv[1])
+        inventory = dict(driver_api=13020, devices=[
+            dict(logical_id=0, compute_capability=list(divmod(sm, 10)))])
+        # Only hardware discovery is synthetic. Resolve the real published
+        # components through the installed index and load their shared library.
+        with patch.object(assets, "compatible_driver", return_value=(inventory, None)):
+            native, runtime_env = native_runtime()
+        root = assets.current_root()
+        require(root and Path(native).resolve() == (root / "bin/mgbfs").resolve(),
+                "Expected the selected executable from the installed index")
+        index = json.loads(assets.index_path().read_text())
+        require((index["production"][str(sm)] == index["production"]["universal"]) == (sm != 86),
+                "Expected separate SM86 and universal runtime pairs")
     capabilities = json.loads(subprocess.check_output([native, "key-info"], env=runtime_env, text=True, timeout=30))
     required = (packed.PACKED_AFFINE_ABI, packed.PACKED_AFFINE_OUTPUT_ABI,
-                packed.PACKED_AFFINE_ARCHIVE_ABI, packed.PACKED_AFFINE_STRUCTURAL_ABI)
+                packed.PACKED_AFFINE_ARCHIVE_ABI, packed.PACKED_AFFINE_STRUCTURAL_ABI, packed.PACKED_RESIDUE_ABI)
     require(all(capabilities.get(name) is True for name in required), (required, capabilities))
     # Explicit fixture inventory, not observations of physical hardware. The
     # host-only graph-plan path must not invoke device discovery or allocate.

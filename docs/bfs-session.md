@@ -288,6 +288,24 @@ cyclic ownership and three bitmap planes. It decodes the full matrix for
 output. A separate column projection retains its own reconstruction
 certificate when present.
 
+The segmented Batch hash can use the same closure when a scalar Dense
+rank would overflow. The automatic candidate
+`hash_affine_packed_matrix-residue` requires the separate CUDA capability
+`segmented_affine_packed_residue_v1`. Each variable entry takes
+`ceil(log2(q))` bits. The exact key occupies 1 to 24 bytes. The hash
+selects a bucket and equality compares all key bytes. Updates use modular
+products and sums on the original digits, with no field division.
+The fixed coordinates are restored on output.
+
+For example, three variable entries modulo 15,900,003 require a 9-byte
+key. A dense array for the whole box would need more than 64 address
+bits. The packed hash allocates space as states are discovered.
+With `maxmemory`, the selector can combine this representation with a
+host-mapped index when the per-rank host budget allows it. The candidate
+then ends in `_mapped`. Index space, transfer buffers, and scratch still
+count against their respective budgets. Key width alone cannot predict
+the peak or whether the traversal will finish.
+
 If the variable entries move together, `matrix-residue-span-v1` can
 reduce the domain further. For example, from `(0,0,1)` the moves
 `(x,y,1) → (2x+b,2y+3b,1) mod q` keep `y = 3x mod q`. The projected rank
