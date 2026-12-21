@@ -1143,7 +1143,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
         or (path_compact and key in _PACKET_ENV)):
      search_limits[key]=preflight_env.pop(key)
   preflight_output=output if _registry_recipe is None else str(output)+'-registry-recipe'
-  if archive_exchange_env is not None and not search_limits:
+  # Compare the complete request including index limits. Only the
+  # standalone diagnostic prefix removes these limits from its own env.
+  if archive_exchange_env is not None:
    from .nccl_preflight import resident_archive_exchange
    communication=resident_archive_exchange(native,selected,native_env,graph)
   if communication is None:

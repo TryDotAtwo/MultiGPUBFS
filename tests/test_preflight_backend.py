@@ -122,7 +122,7 @@ def test_resident_archive_exchange_requires_all_ranks_and_same_live_group():
  pool.active_kind='generic'
  pool.nearest_active=pool.poisoned=False
  pool.worker_identity=lambda *args:pool.identity
- env={'MGBFS_EXPERIMENTAL_SEGMENTED24':'1','MGBFS_SEGMENT_EXACT_EXCHANGE':'1'}
+ env={'MGBFS_EXPERIMENTAL_SEGMENTED24':'1','MGBFS_SEGMENT_EXACT_EXCHANGE':'1','MGBFS_SEGMENT_HASH_HOST_BYTES':'2048'}
  graph=SimpleNamespace(digest=lambda:'a')
  group=(pool,pool.generation,tuple(pool.workers),'native',(0,1))
  receipt=dict(status='COMPLETE',graph_digest='a',pilot_communicator_reused_by_rank=[False,False],
@@ -136,6 +136,7 @@ def test_resident_archive_exchange_requires_all_ranks_and_same_live_group():
   receipt['segment_memory_by_rank'][1]['remote_records_sent']=1
   remember_archive_exchange(group,dict(env,MGBFS_GENERIC_VRAM_RESERVE_BYTES=str(2<<30)),graph,receipt)
   assert use()['source']=='COMPLETE_RESIDENT_ARCHIVE'
+  assert use(dict(env,MGBFS_SEGMENT_HASH_HOST_BYTES='1024')) is None
   assert use(g=SimpleNamespace(digest=lambda:'b')) is None
   assert use(dict(env,MGBFS_SEGMENT_STRATEGY='warp')) is None
   live[1]['nccl_warmed']=False
