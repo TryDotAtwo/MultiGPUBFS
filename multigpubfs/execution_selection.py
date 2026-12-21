@@ -1475,9 +1475,11 @@ _RECOVERED_ARCHIVE = "CAPACITY_COMPLETED_LOCAL_ARCHIVE"
 
 
 def _archive_recovery_matches(trials, key, sizes):
-    # Only full-generator hash plans with the original local archive contract.
-    if len(trials) < 2 or key not in ("capacity_default", "segmented_exchange_exact",
-                                      "hash_index_mapped", "hash_index_hybrid"):
+    # Duplicate actions preserve traversal layers. Their labels still matter
+    # to path enumeration, which never uses this archive shortcut.
+    if len(trials) < 2 or (key not in HASH_REDUCED_GENERATOR_ARMS - HASH_DEDUP_ARMS
+                           and key not in ("capacity_default", "segmented_exchange_exact",
+                                           "hash_index_mapped", "hash_index_hybrid")):
         return False
     first = trials[0]
     prefix = first.get("capacity_prefix_layer_sizes")
@@ -1497,6 +1499,10 @@ def _completed_reference_result(selection, expected):
         if not _archive_recovery_matches(trials, key, expected):
             return False
         trial = trials[-1]
+        if key in HASH_REDUCED_GENERATOR_ARMS and (
+                not trial.get("archive_pilot_output_verified") or not trial.get("generator_counts")
+                or trial["generator_counts"] != selection.get("selected_generator_counts")):
+            return False
         return (selection.get("completed_pilot_preset") == "maxmemory"
                 and contract == selection.get("pilot_result_contract") == "STATE_ARCHIVE"
                 and trial.get("candidate") == key and trial.get("scope") == "FULL_BFS"
@@ -3415,6 +3421,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                               and "external_trial" not in report and report.get("status") == "COMPLETE"
                               and report.get("reason") in _FULL_REASONS
                               and _archive_recovery_matches(evidence["attempts"], candidate, report["layer_sizes"])
+                              and (candidate not in HASH_REDUCED_GENERATOR_ARMS or (
+                                  (counts := _reduced_generator_counts(report)) is not None
+                                  and counts[0] == graph.generator_count
+                                  and isinstance(report.get("state_archive"), dict)
+                                  and report["state_archive"].get("layer_sizes") == list(report["layer_sizes"])))
                               and capture(graph, candidate, Path(arm) / "result", report)):
                             held_contract = contract
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:

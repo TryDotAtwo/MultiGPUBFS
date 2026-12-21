@@ -5419,10 +5419,14 @@ def test_compiled_grouped_binary_pull_needs_actual_grouped_kernel_and_scalar_con
         assert not isinstance(evidence.get("coordinate_pull_comparisons", {}).get(grouped), dict)
 
 
-def test_maxmemory_retains_complete_local_archive_after_capacity_stop():
+@pytest.mark.parametrize("active", [2, 3])
+def test_maxmemory_retains_complete_local_archive_after_capacity_stop(active):
     from multigpubfs.execution_selection import confirms_execution
 
     calls = []
+    modulus = 1 << 18
+    graph = GraphDefinition.matrix(2, 1, [([2, h, 0, 1], modulus) for h in (0, 1, 1)], [0, 1])
+    reduced = "hash_generator_reduced"
     full = dict(_prefix_report(18, 2.), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
                 state_archive=dict(archive_status="COMPLETE", layer_sizes=_layers(18), completed_through_depth=18))
 
@@ -5432,12 +5436,21 @@ def test_maxmemory_retains_complete_local_archive_after_capacity_stop():
             detail = dict(reason="segment_budget", completed_depth=16)
             return dict(_prefix_report(16, 1.), reason="RESOURCE_10",
                         segment_memory_by_rank=[dict(resource_detail=detail)])
+        if key == reduced:
+            full.update(world=2, segment_memory_by_rank=[
+                dict(traversal_input_generators=3, traversal_active_generators=n) for n in (2, active)])
+            return full
+        full.pop("segment_memory_by_rank", None)
+        full.pop("world", None)
         return full
 
-    key, proof = choose_execution(_binary_graph(18), ("current", "capacity_default", "segmented_exchange_exact"),
+    key, proof = choose_execution(graph, ("current", reduced, "capacity_default"),
                                   "maxmemory", monotonic()+60, probe, save_all_states=True,
                                   capture_archive=lambda *_: True, pilot_depth=32)
-    assert calls == ["current", "capacity_default"] and key == calls[-1]
+    assert calls == (["current", reduced] if active == 2 else ["current", reduced, "capacity_default"])
+    assert key == calls[-1]
+    if active == 2:
+        assert proof["selected_generator_counts"] == [3, 2]
     assert proof["final_round_skipped"] == "CAPACITY_COMPLETED_LOCAL_ARCHIVE"
     assert proof["speed_status"] == "UNVERIFIED" and confirms_execution(proof, full)
     proof["attempts"][0]["capacity_prefix_layer_sizes"][-1] += 1
