@@ -1400,7 +1400,7 @@ class Cluster:
                         from .distributed_launch import _direct_counts_trial
 
                         measured_winner = (not save_all_states and preset in ("balanced", "maxmemory")
-                                           and execution.get("status") == "MEASURED"
+                                           and execution.get("status") in ("MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN")
                                            and completed_counts.get("candidate") == selected)
                         direct_first = (not save_all_states and preset == "balanced"
                                         and admitted.get(selected) is True and geometry and geometry.get("bitmap")

@@ -907,6 +907,11 @@ def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes
     if preset == "balanced":
         return balanced["candidate"], dict(evidence, status="MEASURED")
 
+    return _choose_capacity_cohort(base, comparable, balanced, timing, margin, evidence)
+
+
+def _choose_capacity_cohort(base, comparable, balanced, timing, margin, evidence):
+    """Apply the same capacity policy during selection and full-result publication."""
     # A separately requested Balanced run can select outside this cohort
     # or use different admitted geometry. These measurements guard only
     # this comparison, even when it contains a shared Balanced recipe.

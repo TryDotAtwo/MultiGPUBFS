@@ -141,7 +141,7 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
                 if preset == 'maxmemory':
                     control = variant[0] == 'balanced_default'
                     return plan, [dict(row, bfs_seconds=2.0 if control else 2.5,
-                        _execution_memory=dict(row['_execution_memory'], peak=(256 if control else 128) + rank),
+                        _execution_memory=dict(row['_execution_memory'], peak=(256 if control or compare == 'equal_peak' else 128) + rank),
                         _execution_counts=dict(row['_execution_counts'], pid=10 * len(launches) + rank))
                         for rank, row in enumerate(reports)]
                 duration = 0.3 if variant[0] == 'balanced_default' else 0.07
@@ -628,4 +628,25 @@ def test_external_capacity_publishes_slower_low_peak_trial(tmp_path, monkeypatch
     report = publish(graph, output, proof, held, rank=0, preset='maxmemory')
     assert report == _receipt(output, graph.digest())
     assert report['rank_worker_pids'] == [20, 21] and report['bfs_seconds'] == 2.5
+    assert report['layer_sizes'] == proof['matched_layer_sizes']
+
+
+def test_external_capacity_reuses_fastest_full_launch_when_peaks_tie(tmp_path, monkeypatch):
+    graph, output, choice, launches, _ = _select_counts(
+        tmp_path, monkeypatch, 'maxmemory', 131101, False, False, compare='equal_peak')
+    assert launches == ['balanced_default', 'capacity_default']
+    proof = choice['evidence']
+    assert proof['status'] == 'NO_ADMISSIBLE_MEMORY_GAIN'
+    assert proof['selected'] == proof['balanced_reference'] == 'balanced_default'
+    held = choice['completed_counts']
+    assert held['trial'] == 0
+    publish = distributed_launch.publish_external_counts
+    # A different decision on the same receipts must not be published.
+    with pytest.raises(NativeSelectionError):
+        publish(graph, output, dict(proof, status='MEASURED'), held, rank=0, preset='maxmemory')
+    with pytest.raises(NativeSelectionError):
+        publish(graph, output, dict(proof, attempts=proof['attempts'][:1]), held, rank=0, preset='maxmemory')
+    report = publish(graph, output, proof, held, rank=0, preset='maxmemory')
+    assert report == _receipt(output, graph.digest())
+    assert report['rank_worker_pids'] == [10, 11] and report['bfs_seconds'] == 2.0
     assert report['layer_sizes'] == proof['matched_layer_sizes']

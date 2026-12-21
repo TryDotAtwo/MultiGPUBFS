@@ -589,7 +589,9 @@ def _measured_counts_trial(selection, key, index, preset='balanced'):
     from .preset_policy import _FULL_REASONS
 
     compared = selection.get('compared_seconds', {})
-    if (selection.get('status') != 'MEASURED' or selection.get('scope') != 'FULL_BFS'
+    status = selection.get('status')
+    capacity_hold = preset == 'maxmemory' and status == 'NO_ADMISSIBLE_MEMORY_GAIN'
+    if ((status != 'MEASURED' and not capacity_hold) or selection.get('scope') != 'FULL_BFS'
             or selection.get('timing_basis') != 'native_seconds' or selection.get('reused')
             or not key or type(index) is not int or index < 0
             or selection.get('selected') != key or preset not in ('balanced', 'maxmemory')
@@ -612,21 +614,30 @@ def _measured_counts_trial(selection, key, index, preset='balanced'):
                 'rank_geometry', 'admitted_batches', 'admitted_queue_capacities'))):
         return None
     if preset == 'maxmemory':
-        from .preset_policy import _capacity_comparison
+        from .execution_selection import _choose_capacity_cohort
 
-        reference = selection.get('balanced_reference')
+        names = selection.get('compared_candidates')
         if (selection.get('balanced_reference_scope') != 'MATCHED_PILOT_COHORT'
-                or reference == key or not _seconds(compared.get(reference))):
+                or not isinstance(names, list) or len(names) != len(compared)
+                or set(names) != set(compared)):
             return None
-        controls = [r for r in selection['attempts'] if r.get('candidate') == reference
-                    and r.get('native_seconds') == compared[reference]
-                    and r.get('scope') == 'FULL_BFS' and r.get('layer_sizes') == row['layer_sizes']
-                    and not r.get('comparison_excluded') and not r.get('reused_full_pilot')]
-        if len(controls) != 1:
+        # Rebuild only the original, ordered full-work cohort. Never borrow a
+        # prefix, a cached timing, or a second launch with the same duration.
+        cohort = []
+        for name in names:
+            matches = [r for r in selection['attempts'] if r.get('candidate') == name
+                       and r.get('native_seconds') == compared[name]
+                       and r.get('scope') == 'FULL_BFS' and r.get('layer_sizes') == row['layer_sizes']
+                       and r.get('reason') in _FULL_REASONS
+                       and not r.get('comparison_excluded') and not r.get('reused_full_pilot')]
+            if len(matches) != 1 or not _seconds(compared[name]):
+                return None
+            cohort.append(dict(matches[0]))
+        reference = min(cohort, key=lambda r: r['native_seconds'])
+        if reference['candidate'] != selection.get('balanced_reference'):
             return None
-        comparison = _capacity_comparison(row, controls[0], 'native_seconds')
-        if (not comparison or comparison[0] >= max(controls[0]['physical_peak_bytes_by_rank'])
-                or comparison[1] > comparison[2]):
+        winner, decision = _choose_capacity_cohort(cohort[0], cohort, reference, 'native_seconds', 1.0, {})
+        if winner != key or decision['status'] != status:
             return None
     return row
 
@@ -697,7 +708,7 @@ def publish_external_counts(graph, output, selection, completed_counts, *, rank,
     report = completed_counts['report']
     # Older private handoffs only retained a maxmemory counts result.
     legacy = 'maxmemory' if selection.get('final_round_skipped') == 'CAPACITY_COUNTS_LAUNCH_DOMINATED' else None
-    measured = selection.get('status') == 'MEASURED'
+    measured = selection.get('status') in ('MEASURED', 'NO_ADMISSIBLE_MEMORY_GAIN')
     direct = not measured and selection.get('selected') != 'balanced_default'
     if measured:
         trial = _measured_counts_trial(selection, completed_counts.get('candidate'), completed_counts.get('trial'), preset)
