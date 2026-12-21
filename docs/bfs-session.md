@@ -1125,9 +1125,20 @@ refusal and their admitted queue exceeded one parent, automatic selection
 can try a smaller queue. It halves the admitted limit once if the result
 still fits at least 32 complete sets of generator labels. A final attempt
 can reduce the queue to one parent's labels, either directly or after
-another unanimous retirement. Each attempt uses its own directory and keeps
-the retry's index placement and CSR budget. Each external rank refreshes
-its inventory and agrees on the remaining time before launch. An explicit
+another unanimous retirement. Each attempt uses its own directory.
+Before a smaller packet retry with a host index, the ranks refresh
+available RAM and agree on the remaining time. Ranks sharing a node
+share its budget. Bidirectional searches divide each rank's allowance
+between two arenas. This step can lower the per-arena request but
+cannot raise it. If a rank cannot confirm available RAM or the shared
+allowance is zero, the engine requests a device index with the smaller
+packet and checks VRAM again.
+
+The preceding attempt records the change in `next_index_reason`.
+`RAM_BUDGET_REDUCED` indicates a smaller mapped request.
+`NO_VERIFIED_RAM_BUDGET` indicates a switch to the device index.
+See the [two-rank window example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/8a662ed/docs/acceptance/2026-12-22-window-refresh)
+for the latter case. An explicit
 queue limit disables this step. A failed admission has no committed layer
 and cannot replace the earlier result. All attempts share the work deadline.
 The same packet schedule applies after a retry runs out of GPU memory

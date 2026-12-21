@@ -14,6 +14,8 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 ## Changes in dev59
 
+The [package workflow](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50913065070)
+checked clean installations and installed APIs on CPU.
 This Python update uses the same native GPU components as dev58.
 For a short local traversal with an archive, the selector can keep a
 completed pilot even when starting another worker becomes cheaper.
@@ -87,8 +89,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev58-3d591e4/multigpubfs-0.2.0.dev58-py3-none-any.whl#sha256=39a416513299b0ad5450648e892afdd149d447f2a5b1917600d02545bfb78c0e"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev58"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev59-4e71d8c/multigpubfs-0.2.0.dev59-py3-none-any.whl#sha256=8a445b7960acbc929214d243b8385dd30061f311397b98d4409eb220bd276265"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev59"
 ```
 
 Restart the Python process or notebook kernel. To check the installed Python
@@ -102,7 +104,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `3d591e4bcf4902a49533bddc1435f8b6b95b5825`.
+The wheel pins Python revision `4e71d8c2da63e332e1ff4c0d804a572194f141cb`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
@@ -307,4 +309,4 @@ and complete S14 remain unverified. Python 3.10+, Linux x86_64, a compatible
 NVIDIA driver and the GLIBC/GLIBCXX versions in the native manifest are
 required. [Architecture, timings and limitations](experimental-memory-backends.md).
 
-[Pinned dev44 wheel and SHA-256](experimental-segmented.md) В· [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)
+[Pinned dev44 wheel and SHA-256](experimental-segmented.md) · [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)

@@ -4,8 +4,8 @@ Exact breadth-first traversal on NVIDIA GPUs for implicit Cayley graphs and supp
 
 ## Run
 
-On Linux x86_64, install the [dev58 preview](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/python-dev58-3d591e4)
-in a fresh Python 3.10+ environment. The 787 KiB wheel includes the Python
+On Linux x86_64, install the [dev59 preview](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/python-dev59-4e71d8c)
+in a fresh Python 3.10+ environment. The 788 KiB wheel includes the Python
 selector and its GPU component index. The first native call downloads GPU
 binaries. Git is optional.
 
@@ -13,7 +13,7 @@ If only MultiGPUBFS needs CUDA, [install CPU PyTorch first](docs/install-native-
 Otherwise pip may download a separate CUDA stack for CayleyPy.
 
 ```bash
-python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev58-3d591e4/multigpubfs-0.2.0.dev58-py3-none-any.whl#sha256=39a416513299b0ad5450648e892afdd149d447f2a5b1917600d02545bfb78c0e"
+python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev59-4e71d8c/multigpubfs-0.2.0.dev59-py3-none-any.whl#sha256=8a445b7960acbc929214d243b8385dd30061f311397b98d4409eb220bd276265"
 ```
 
 For `nearest` and `window`, replace `[cayleypy]` with `[cayleypy,search]`
