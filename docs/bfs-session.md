@@ -1180,6 +1180,21 @@ inserts identity labels at every admissible position and expands
 identical actions back to their original generator IDs. The Parquet
 writer confirms a length only after all its words have been flushed.
 
+A second CPU decoder, `analytic_matrix_scaled_digits`, handles disjoint
+layers that accumulate digits from least to most significant. For example,
+start at (0, 1) and use (x, y) -> (x + d y, 2 y) modulo 8 for d in {0, 1}.
+The four layers contain 1, 2, 4 and 8 states. Their second coordinates are
+1, 2, 4 and 0. Every action fixes all eight terminal states.
+
+For modulus q = b^k the selector proposes b digit classes from the seed
+images. It verifies that every original action fixes a common direction
+h with an invertible coordinate. At each depth d below k it checks that
+digit j maps the layer origin to the next origin plus j b^d h. Linearity
+gives the transition for every index in the layer. Disjoint affine lines
+certify first visits. Archiving generates each state in bounded blocks.
+Window output preserves duplicate labels. Only terminal targets can
+accept suffixes after their first visit.
+
 On a supported compact direct-rank backend, the selector can compare adaptive sender deduplication with the same rank plan. Each rank samples two tiles of real work and changes its policy after committing a layer. The receipt reports whether filtering activated, its first committed source depth, and the number of omitted remote rows.
 
 With compact hash or supported direct-ranked Dense Push, measured generation imbalance can trigger bounded parent transfers between disjoint rank pairs at a layer boundary. The exact visited owners stay fixed. Each rank can stage at most one transfer per layer, and the model charges link delay to both participants. For Dense, the helper receives 64-bit local IDs and expands them in the donor's coordinates. The Dense runtime supports this path with fixed ownership, sender filtering off, and no full state archive. Receipts expose `generation_max_pairs_per_layer` and count parent payload bytes separately from child packets.
