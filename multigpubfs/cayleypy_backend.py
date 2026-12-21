@@ -106,7 +106,7 @@ class NativeBfsResult:
 
 _LOCK = threading.RLock()
 _ORIGINAL = _INSTALLED = None
-_SESSION_OPTIONS = ("gpus", "preset", "save_all_states", "atlas_token", "atlas_author")
+_SESSION_OPTIONS = ("session", "gpus", "preset", "save_all_states", "atlas_token", "atlas_author")
 
 
 def _unsupported(kwargs):
@@ -160,8 +160,26 @@ def _search_session(graph, definition, options, output, session_options):
         manual["bitmap_owner_page"] = options.bitmap_owner_page
     if manual:
         session_options["native_options"] = manual
-    with open_session(gpus=gpus, devices=devices, output_root=options.output_root,
-                      tune="auto" if options.autotune else "off") as session:
+    borrowed = session_options.pop("session", None)
+    if borrowed is None:
+        scope = open_session(gpus=gpus, devices=devices, output_root=options.output_root,
+                             tune="auto" if options.autotune else "off")
+    else:
+        from contextlib import nullcontext
+        from . import api
+        if not isinstance(borrowed, api.BfsSession) or borrowed is not api._active_session:
+            raise ValueError("CAYLEYPY_SESSION_NOT_OPEN")
+        if devices is not None and tuple(devices) != borrowed._devices:
+            raise ValueError("CAYLEYPY_SESSION_DEVICE_ORDER_MISMATCH")
+        count = len(borrowed._devices) if borrowed._devices else borrowed._gpus
+        if gpus is not None and (type(gpus) is not int or gpus != count):
+            raise ValueError("CAYLEYPY_SESSION_GPU_COUNT_MISMATCH")
+        if not options.autotune and borrowed._tune != "off":
+            raise ValueError("CAYLEYPY_SESSION_TUNING_MISMATCH")
+        if options.output_root is not None and Path(options.output_root).absolute() != borrowed._output_root.absolute():
+            raise ValueError("CAYLEYPY_SESSION_OUTPUT_ROOT_MISMATCH")
+        scope = nullcontext(borrowed)
+    with scope as session:
         result = session.bfs(definition, output=output, max_seconds=options.max_seconds, **session_options)
     return _native_result(graph, definition, result.output, result.report, result.layer_samples, result)
 
@@ -191,6 +209,8 @@ def _search(original, graph, backend, options, output, kwargs):
     # An omitted preset means balanced, including when the caller does not
     # supply any of the newer session keywords. Legacy and low-level controls
     # still have their original direct launcher.
+    if options.memory_backend == "legacy" and "session" in session_options:
+        raise ValueError("CAYLEYPY_SESSION_LEGACY_UNSUPPORTED")
     if options.memory_backend == "legacy" and session_options:
         from dataclasses import replace
         from .cluster import current_cluster

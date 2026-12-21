@@ -67,6 +67,24 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(result.archived_through_depth, 2)
         self.assertEqual(list(result.iter_states(2)), [(1, 0, 3, 2)])
 
+    def test_cayleypy_borrows_open_session_without_taking_ownership(self):
+        from multigpubfs import open_session
+        api.enable_native()
+        with open_session(devices=(1, 0)) as session:
+            with patch.object(session, "bfs", side_effect=self.traversal) as calls:
+                with self.assertRaisesRegex(ValueError, "GPU_COUNT_MISMATCH"):
+                    self.graph.bfs(session=session, gpus=1)
+                with self.assertRaisesRegex(ValueError, "DEVICE_ORDER_MISMATCH"):
+                    self.graph.bfs(session=session, native_options=api.NativeOptions(devices=(0, 1)))
+                for preset in ("balanced", "maxmemory"):
+                    result = self.graph.bfs(session=session, gpus=2, preset=preset, save_all_states=True)
+                    self.assertEqual(result.layer_sizes, [1, 2, 3])
+                    self.assertEqual(self.options["preset"], preset)
+                    self.assertTrue(self.options["save_all_states"])
+                self.assertEqual(calls.call_count, 2)
+        with self.assertRaisesRegex(ValueError, "SESSION_NOT_OPEN"):
+            self.graph.bfs(session=session)
+
     def test_one_shot_does_not_patch(self):
         with patch("multigpubfs.api.BfsSession.bfs", side_effect=self.traversal):
             api.bfs(self.graph, output=self.root/'one',
