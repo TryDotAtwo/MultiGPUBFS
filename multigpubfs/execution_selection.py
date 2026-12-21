@@ -1511,6 +1511,23 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # verified warm group can spend up to one second including launch and
     # receipt handling. Keep the shorter cold bound and reject partial hits.
     warm = _reused_direct_group(evidence)
+    # A resident first reference with a complete admission record has
+    # answered the capacity query. More pilots cannot improve this answer.
+    # The same predicate runs on the normalized receipt before publication.
+    if (warm and preset == "maxmemory" and local and contract == "LAYER_COUNTS"
+            and _seconds(native) and _seconds(wall) and 1.0 < wall and native <= wall):
+        group = len(evidence["pilot_communicator_reused_by_rank"])
+        if "rank_plans" in evidence:
+            geometry = _rank_geometry(evidence)
+            batches = _admitted_batches(evidence)
+            queues = _admitted_queue_capacities(evidence)
+        else:
+            geometry = evidence.get("rank_geometry")
+            batches = evidence.get("admitted_batches")
+            queues = evidence.get("admitted_queue_capacities")
+        if (geometry and len(geometry) == group and all(plan.get("world") == group for plan in geometry)
+                and batches and queues and len(batches) == len(queues) == group):
+            return _RESIDENT_CAPACITY_COUNTS
     if (preset == "maxmemory" and local and contract == "LAYER_COUNTS"
             and ((evidence or {}).get("pilot_launch_mode") != "resident" or warm)
             and _seconds(native) and _seconds(wall) and native <= wall <= (1.0 if warm else 0.5)):
@@ -1518,6 +1535,7 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     return None
 
 
+_RESIDENT_CAPACITY_COUNTS = "CAPACITY_RESIDENT_REFERENCE_COMPLETE"
 _FAST_CAPACITY_COUNTS = "CAPACITY_COUNTS_SHORT_COMPLETE"
 _RECOVERED_RESULTS = {"STATE_ARCHIVE": "CAPACITY_COMPLETED_LOCAL_ARCHIVE",
                       "LAYER_COUNTS": "CAPACITY_COMPLETED_LOCAL_COUNTS"}
@@ -2854,7 +2872,7 @@ def confirms_execution(selection, report):
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in (
-            *_CAPACITY_COMPLETIONS.values(), *_RECOVERED_RESULTS.values(), _FAST_CAPACITY_COUNTS)
+            *_CAPACITY_COMPLETIONS.values(), *_RECOVERED_RESULTS.values(), _FAST_CAPACITY_COUNTS, _RESIDENT_CAPACITY_COUNTS)
         short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_RESULTS
         short_result = short_direct or selection.get("final_round_skipped") in (
             _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS, _SHORT_ARCHIVE)
@@ -2864,6 +2882,14 @@ def confirms_execution(selection, report):
                 or retained_reference and not _completed_reference_result(selection, expected)
                 or not (capacity_result or short_result) and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
             return False
+        if selection.get("final_round_skipped") == _RESIDENT_CAPACITY_COUNTS:
+            trial = selection["attempts"][0]
+            if (not _reused_direct_group(report)
+                    or trial.get("pilot_communicator_reused_by_rank") != report["pilot_communicator_reused_by_rank"]
+                    or trial.get("rank_geometry") != _rank_geometry(report)
+                    or trial.get("admitted_batches") != _admitted_batches(report)
+                    or trial.get("admitted_queue_capacities") != _admitted_queue_capacities(report)):
+                return False
         if short_direct:
             domain = selection.get("product_rank_domains", {}).get(selected)
             trial = selection["attempts"][0]
@@ -3991,7 +4017,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if small_stop:
                 if held_contract:
                     evidence.update(pilot_result_contract=held_contract, requested_result_contract=held_contract)
-                if small_stop == _FAST_CAPACITY_COUNTS or small_stop in _SHORT_DIRECT_RESULTS or small_stop in (
+                if small_stop in (_FAST_CAPACITY_COUNTS, _RESIDENT_CAPACITY_COUNTS, *_SHORT_DIRECT_RESULTS,
                         _SHORT_ARCHIVE, _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS):
                     evidence["completed_pilot_preset"] = preset
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",

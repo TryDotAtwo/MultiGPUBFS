@@ -3987,6 +3987,29 @@ def test_maxmemory_does_not_replay_a_fully_measured_portfolio():
     assert evidence["final_round_skipped"] == "FULL_PORTFOLIO_MEASURED"
 
 
+def test_resident_maxmemory_keeps_long_complete_reference(monkeypatch):
+    from multigpubfs import execution_selection as selector
+
+    now = [monotonic()]
+    monkeypatch.setattr(selector, "monotonic", lambda: now[0])
+    geometry = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=1 << 21, state_bytes=8)
+    report = dict(_prefix_report(20, 1.86), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                  world=2, rank_plans=[geometry] * 2, pilot_launch_mode="resident",
+                  pilot_communicator_reused_by_rank=[True, True],
+                  segment_memory_by_rank=[dict(admitted_batch=512, actual_queue_capacity=4096)] * 2)
+
+    def launch(key, target, depth, phase_end):
+        assert key == "current"
+        now[0] += 2.05
+        return report
+
+    selected, evidence = choose_execution(_binary_graph(20), ("current", "second", "third", "fourth"),
+                                          "maxmemory", now[0] + 110, launch, capture_counts=lambda *args: True)
+    assert selected == "current" and evidence["final_round_skipped"] == "CAPACITY_RESIDENT_REFERENCE_COMPLETE"
+    assert selector.confirms_execution(evidence, report)
+    assert not selector.confirms_execution(evidence, dict(report, pilot_communicator_reused_by_rank=[True, False]))
+
+
 @pytest.mark.parametrize("drift", [False, True])
 def test_local_capacity_bounds_tuning_after_comparable_full_traversals(monkeypatch, drift):
     from multigpubfs import execution_selection as selector
