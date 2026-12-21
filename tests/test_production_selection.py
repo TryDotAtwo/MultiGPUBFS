@@ -675,7 +675,8 @@ def test_maxmemory_keeps_pilot_then_production_stops_on_completed_restart(tmp_pa
     live = dict.fromkeys(plans, True)
     pilot = dict(candidate="current", reason="RESOURCE_10", capacity_stop="SEGMENT_MEMORY_BUDGET",
                  last_depth=4, capacity_stop_depth=4)
-    decision = dict(selected="current", status="INCONCLUSIVE", attempts=[pilot])
+    decision = dict(selected="current", status="INCONCLUSIVE", attempts=[pilot],
+                    final_round_skipped="ALL_PILOTS_CAPACITY_STOPPED")
     assert select_native_plan(decision, live, plans, "maxmemory") == "hash_index_mapped"
     output = tmp_path / "output"
     output.mkdir()
@@ -690,6 +691,7 @@ def test_maxmemory_keeps_pilot_then_production_stops_on_completed_restart(tmp_pa
     result, plan = local_recovery(output, report, decision, plans, live, launch,
                                   deadline=None, save_all_states=False)
     assert plan["attempts"] == [pilot]
+    assert plan["final_round_skipped"] == "ALL_PILOTS_CAPACITY_STOPPED"
     assert plan["pilot_capacity_replan"] == dict(
         candidate="current", last_depth=4, reason="SEGMENT_MEMORY_BUDGET", selected="hash_index_mapped")
     assert plan["selected"] == "hash_index_hybrid"

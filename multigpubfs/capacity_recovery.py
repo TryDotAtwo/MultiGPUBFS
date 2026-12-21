@@ -668,6 +668,9 @@ def recovery_selection(previous, key, arm):
     fresh = {k: previous[k] for k in ("cpu_prefix", "candidates", "excluded", "attempts", "seconds",
                                       "pilot_capacity_replan")
              if k in previous}
+    # This describes the original portfolio, not a speed or winner claim.
+    if previous.get("final_round_skipped") == "ALL_PILOTS_CAPACITY_STOPPED":
+        fresh["final_round_skipped"] = previous["final_round_skipped"]
     fresh.update(status="CAPACITY_REPLANNED", selected=key,
                  speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED",
                  launch_memory_preset=arm.preset, launch_memory_backend=arm.memory.backend,
