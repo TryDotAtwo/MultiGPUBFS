@@ -654,3 +654,34 @@ def test_declined_device_resize_does_not_veto_host_index_with_same_queue(late):
     assert name not in admitted and "hash_capacity_geometry" not in arms
     assert arms[name].memory.launch_options == limits
     assert arms[name].memory.workers == arms["hash_index_mapped"].memory.workers
+
+
+@pytest.mark.parametrize("invalid", [None, "rx_allocated_bytes", "wire_state_bytes_per_row", "tx_exchange_slots"])
+def test_compact_resize_accounts_for_verified_carousel_only(invalid):
+    from multigpubfs.capacity_recovery import smaller_hash_geometry, attempt_record
+
+    arms, report = _workspace_case()
+    row = report["segment_memory_by_rank"][0]
+    tile = 16 + 1024 * 480
+    pool = 3 * (8 + 1024 * (32 + 448))
+    packet = dict(producer_layout="compact_tile", producer_slots=2, producer_rows=1024,
+                  producer_queue_allocated_bytes=tile, tx_exchange_slots=3, rx_exchange_slots=3,
+                  tx_allocated_bytes=pool, rx_allocated_bytes=pool,
+                  wire_record_bytes_per_row=32, wire_state_bytes_per_row=448)
+    if invalid:
+        packet[invalid] -= 1
+    # The producer alone cannot pay this deficit. All eight buffers can,
+    # but keeping 257 rows would leave the reserve short by one byte.
+    gap = (1024 - 257) * 8 * 480 + 1
+    row.update(packet_transport=packet, queues_allocated_bytes=2 * tile,
+               resource_detail=dict(reason="segment_budget", completed_depth=1,
+                                    requested_bytes=gap, remaining_budget_bytes=0,
+                                    reserve_bytes=0, device_free_bytes=0))
+    arm, evidence = smaller_hash_geometry(report, arms["current"], 8, {})
+    assert arm.memory.launch_options["queue_capacity"] == (512 if invalid else 256)
+    assert arm.memory.launch_options["_batch"] == (64 if invalid else 32)
+    if invalid:
+        assert "segment_deficit_limits" not in evidence
+    else:
+        assert evidence["segment_deficit_limits"][0]["carousel_bytes_per_row"] == 6 * 480
+        assert attempt_record("current", report)["workspace_by_rank"][0]["packet_transport"] == packet

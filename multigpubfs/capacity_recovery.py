@@ -121,6 +121,23 @@ def _segment_deficit(row, depth):
     return max(0, detail["requested_bytes"] - available)
 
 
+_RING_FIELDS = ("tx_exchange_slots", "rx_exchange_slots", "tx_allocated_bytes", "rx_allocated_bytes",
+                "wire_record_bytes_per_row", "wire_state_bytes_per_row")
+
+
+def _carousel_stride(packet, capacity, shards):
+    """Recognize the full TX3/RX3 PacketBytes allocation, excluding headers from savings."""
+    fields = [packet.get(k) for k in _RING_FIELDS]
+    if any(type(value) is not int or value < 0 for value in fields):
+        return 0
+    tx, rx, sent, received, record, payload = fields
+    if tx != 3 or rx != 3 or not record:
+        return 0
+    # One eight-byte ShardRun descriptor per representable shard per slot.
+    size = 8 * min(shards, capacity) + capacity * (record + payload)
+    return (tx + rx) * (record + payload) if sent == received == 3 * size else 0
+
+
 def _queue_deficit_limits(report, generators, shards, *, shard_limits=None):
     """Price the last failed segment against Queue::new or Queue::compact."""
     world = report["world"]
@@ -137,11 +154,23 @@ def _queue_deficit_limits(report, generators, shards, *, shard_limits=None):
             if (any(type(v) is not int or v <= 0 for v in (slots, rows, size))
                     or slots > 2 or rows % generators or slots * size > row["queues_allocated_bytes"]):
                 continue
-            # Per-slot counts include two status words. Do not credit smaller
-            # TX/RX pools or changes to the number of lookahead slots.
+            # Per-slot counts include two status words.
             stride, remainder = divmod(size - 4 * (world * plan["shards"] + 2), rows)
             if remainder or stride < 32:
                 continue
+            capacity = row["actual_queue_capacity"]
+            ring = _carousel_stride(packet, capacity, plan["shards"])
+            if ring and slots == 2:
+                # Both launchers cap batch at floor(queue / generators).
+                # Even if the producer expands to the new queue ceiling,
+                # its two tiles and six wire slots fit this byte envelope.
+                # Ignore decoded rows, headers and any drop in slot count.
+                tile = slots * stride
+                ceiling = (rows * tile + capacity * ring - gap) // (tile + ring)
+                if generators <= ceiling < capacity:
+                    yield dict(rank=row["rank"], deficit_bytes=gap, field="queue_capacity",
+                               limit=ceiling, carousel_bytes_per_row=ring)
+                    continue
             drop = (gap + slots * stride - 1) // (slots * stride)
             field, limit = "batch", (rows - drop) // generators
         else:
@@ -744,7 +773,8 @@ def attempt_record(key, report):
             packet = row.get("packet_transport")
             if isinstance(packet, dict):
                 snapshot["packet_transport"] = {k: packet[k] for k in (
-                    "producer_layout", "producer_slots", "producer_rows", "producer_queue_allocated_bytes")
+                    "producer_layout", "producer_slots", "producer_rows", "producer_queue_allocated_bytes",
+                    *_RING_FIELDS)
                     if k in packet}
             if attempt["capacity_stop"] == "SEGMENT_MEMORY_BUDGET":
                 gap = _segment_deficit(row, attempt["completed_depth"])
