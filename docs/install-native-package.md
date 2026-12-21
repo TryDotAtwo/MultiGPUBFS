@@ -14,6 +14,12 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 ## Changes in dev60
 
+The [published wheel on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/890bde7/docs/acceptance/2026-12-22-wheel60)
+ran balanced, maxmemory on a second graph, then balanced on the first
+graph in a single CayleyPy session. All 135 archived layers matched
+independent BFS. On return the session reused the plan, ran a new
+communication check, and generated a new archive.
+
 The [installed package check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50918051576)
 used the CayleyPy adapter and the same open session for a second graph
 and a labelled window search. The workflow loaded both SM86 and
