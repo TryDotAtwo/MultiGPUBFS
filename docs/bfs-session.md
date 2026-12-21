@@ -875,6 +875,7 @@ When every generator fixes a starting column, induction on the word
 length proves that it stays constant. Native path searches and automatic
 `maxmemory` traversals can omit these columns if at least one column
 changes and this saves space over the other certified column layouts.
+The start must be canonical for each nonzero modulus.
 For example, left multiplication by the shear `[[1,1],[0,1]]` modulo 5
 from the identity retains just the second column. The first column stays
 `[1,0]`. A path query must match every omitted value in every target.

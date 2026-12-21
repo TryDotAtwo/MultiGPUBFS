@@ -259,9 +259,14 @@ def compile_native_path_coordinates(graph, targets, *, deadline, byte_planes, bi
 
 def _omit_fixed_columns(graph, targets, representatives, mapping, best, budget):
     """Each left action preserves a column fixed by every individual label."""
-    rows = graph.action["rows"]
+    action = graph.action
+    rows = action["rows"]
     width = graph.state_elements // rows
     seed = graph.start
+    # Preserve the original native domain for noncanonical modular roots.
+    limit = min((g["modulo"] for g in action["generators"] if g["modulo"]), default=0)
+    if limit and any(not _canonical(x, limit) for x in seed):
+        return None
     moving = set()
     for label in range(graph.generator_count):
         budget.charge(rows * len(seed))
