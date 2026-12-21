@@ -1306,7 +1306,7 @@ def _write_product_window(product, targets, check, report, writer):
                 if distance > length:
                     break
                 if product.backend == "analytic_matrix_scaled_digits":
-                    if distance < length and distance != len(product.origins)-1:
+                    if not product.accepts_length(distance, length):
                         continue
                     writer.require_space(length)
                 for word in product.words(value, length, check):

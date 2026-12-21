@@ -461,3 +461,43 @@ def test_scaled_digits_large_counts_and_false_seed_alias(tmp_path):
     # Same first image as digit 1, but destroys the common direction.
     bad = GraphDefinition.matrix(2, 1, moves + [([0, 1, 0, 2], q)], [0, 1])
     assert compile_radix_layers(bad, lambda: None) is None
+
+
+
+def test_scaled_intervals_wrap_merge_and_defer_first_arrival(tmp_path):
+    from itertools import product
+    from multigpubfs import open_session
+
+    moves = [([1, d, 0, 2], 8) for d in (0, 1, 3, 1)] + [([1, 0, 0, 1], 8)]
+    graph = GraphDefinition.matrix(2, 1, moves, [0, 1])
+    goals = [[0, 1], [2, 2], [3, 2], [5, 0]]
+    expected = set()
+    for length in range(6):
+        for word in product(range(len(moves)), repeat=length):
+            state = graph.start
+            for label in word:
+                state = graph.successor(state, label)
+            if state in goals:
+                expected.add((goals.index(state), word))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, preset="balanced", save_all_states=True)
+        assert result.report["backend"] == "analytic_matrix_scaled_digits"
+        layers = graph.exact_layers(32)
+        assert list(result.layer_sizes) == list(map(len, layers))
+        for depth, layer in enumerate(layers):
+            assert sorted(result.iter_states(depth)) == list(map(tuple, layer))
+        window = session.solve(graph, targets=goals, goal_mode="window", extra_steps=5)
+        got = [(r["target_index"], tuple(r["generator_ids"])) for r in window.iter_paths()]
+        assert len(got) == len(expected) and set(got) == expected
+        assert window.report["completed_through_length"] == 5
+
+
+def test_interval_decoder_with_redundant_digits_on_large_layers():
+    from multigpubfs.radix_layers import compile_radix_layers
+
+    q = 1 << 18
+    graph = GraphDefinition.matrix(2, 2, [([1, d, 0, 2], q) for d in (0, 1, 3)], [0, 1, 1, 1])
+    layers = compile_radix_layers(graph, lambda: None)
+    assert layers.layer_sizes()[:3] == (1, 3, 8)
+    assert len(layers.layer_sizes()) == 19 and layers.layer_sizes()[-1] == q
+    assert layers.intervals[-1] == ((0, q),)

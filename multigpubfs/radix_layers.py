@@ -1,5 +1,6 @@
 """Certified matrix orbits indexed by the value of a radix word."""
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from itertools import combinations, product
 from math import comb, gcd
@@ -173,13 +174,14 @@ def _projections(origin, images, q, check):
 
 @dataclass(frozen=True)
 class ScaledDigitLayers:
-    """At depth d, state z is origins[d] + z*step for 0 <= z < b**d."""
+    """A layer is a disjoint union of index intervals on one affine line."""
 
     modulus: int
     origins: tuple
     step: tuple
     pivot: int
-    digit_labels: tuple
+    intervals: tuple
+    shifts: tuple  # One entry per original action. None means identity.
     backend = "analytic_matrix_scaled_digits"
 
     @property
@@ -187,14 +189,15 @@ class ScaledDigitLayers:
         return sum(self.layer_sizes())
 
     def layer_sizes(self):
-        return tuple(len(self.digit_labels)**d for d in range(len(self.origins)))
+        return tuple(sum(hi-lo for lo, hi in layer) for layer in self.intervals)
 
     def decode(self, depth, z):
         return tuple((x + z*h) % self.modulus for x, h in zip(self.origins[depth], self.step))
 
     def iter_layer_states(self, depth):
-        for z in range(len(self.digit_labels)**depth):
-            yield self.decode(depth, z)
+        for lo, hi in self.intervals[depth]:
+            for z in range(lo, hi):
+                yield self.decode(depth, z)
 
     def archive_blocks(self, depth):
         try:
@@ -205,13 +208,17 @@ class ScaledDigitLayers:
             for state in self.iter_layer_states(depth):
                 yield pack(*state)
             return
-        size = len(self.digit_labels)**depth
         batch = min(32768, (1 << 18)//len(self.step))
-        for lo in range(0, size, batch):
-            z = np.arange(lo, min(size, lo+batch), dtype="<i8")[:, None]
-            # Both factors are below the certified modulus (at most 2**31).
-            rows = (z*self.step + self.origins[depth]) % self.modulus
-            yield rows.astype("<i8", copy=False).tobytes()
+        for start, end in self.intervals[depth]:
+            for lo in range(start, end, batch):
+                z = np.arange(lo, min(end, lo+batch), dtype="<i8")[:, None]
+                rows = (z*self.step + self.origins[depth]) % self.modulus
+                yield rows.astype("<i8", copy=False).tobytes()
+
+    def contains(self, depth, z):
+        layer = self.intervals[depth]
+        i = bisect_right(layer, (z, self.modulus)) - 1
+        return i >= 0 and z < layer[i][1]
 
     def path_targets(self, targets, check):
         p = self.pivot
@@ -220,70 +227,128 @@ class ScaledDigitLayers:
             for depth, origin in enumerate(self.origins):
                 check()
                 z = (target[p]-origin[p])*inv % self.modulus
-                if z < len(self.digit_labels)**depth and self.decode(depth, z) == tuple(target):
+                if self.contains(depth, z) and self.decode(depth, z) == tuple(target):
                     yield depth, index, target, (depth, z)
                     break
 
     nearest = RadixLayers.nearest
 
+    def accepts_length(self, depth, length):
+        return length == depth or (length > depth and (
+            depth == len(self.shifts) or None in self.shifts[0]))
+
     def words(self, value, length, check):
         depth, z = value
-        if length < depth or (length > depth and depth != len(self.origins)-1):
+        if not self.accepts_length(depth, length):
             return
-        choices = []
-        for _ in range(depth):
-            z, digit = divmod(z, len(self.digit_labels))
-            choices.append(self.digit_labels[digit])
-        # Every label fixes the terminal layer, including action aliases.
-        choices.extend([sum(self.digit_labels, ())] * (length-depth))
-        for word in product(*choices):
+        # Walk backwards only through certified reachable intervals. The
+        # explicit stack also handles long terminal suffixes without recursion.
+        def parents(d, index, remaining):
+            if remaining > d:
+                for label, shift in enumerate(self.shifts[0]):
+                    if d == len(self.shifts) or shift is None:
+                        yield label, d, index
+            # Without idle labels the first arrival is exactly at depth d.
+            if d and (remaining == d or None in self.shifts[0]):
+                for label, shift in enumerate(self.shifts[d-1]):
+                    if shift is not None:
+                        parent = (index-shift) % self.modulus
+                        if self.contains(d-1, parent):
+                            yield label, d-1, parent
+
+        if length == 0:
+            yield ()
+            return
+        stack = [parents(depth, z, length)]
+        word = [0] * length
+        while stack:
             check()
-            yield word
+            edge = next(stack[-1], None)
+            if edge is None:
+                stack.pop()
+                continue
+            remaining = length - len(stack)
+            word[remaining], d, index = edge
+            if remaining:
+                stack.append(parents(d, index, remaining))
+            else:
+                yield tuple(word)
+
+
+def _shift_union(layer, shifts, q, check):
+    pieces = []
+    for shift in set(shifts):
+        check()
+        if shift is None:
+            continue
+        for lo, hi in layer:
+            start = (lo+shift) % q
+            end = start + hi-lo
+            pieces.append((start, min(q, end)))
+            if end > q:
+                pieces.append((0, end-q))
+    merged = []
+    for lo, hi in sorted(pieces):
+        if merged and merged[-1][1] >= lo:
+            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
 
 
 def _scaled_digits(graph, q, origin, groups, check):
-    """Certify each layer by linearity on a common direction, without a BFS."""
-    b = len(groups)
-    power = 1
-    while power < q:
-        power *= b
-    if power != q:
+    """Prove every labelled transition on parallel lines by linearity."""
+    active = [image for image in groups if image != origin]
+    if len(active) < 2:
         return None
-    for zero in groups:
-        for one in groups:
-            check()
-            step = tuple((y-x) % q for x, y in zip(zero, one))
-            pivot = next((i for i, h in enumerate(step) if gcd(h, q) == 1), None)
-            if pivot is None:
-                continue
-            aliases = tuple(tuple(groups.get(tuple((x+j*h) % q for x, h in zip(zero, step)), ()))
-                            for j in range(b))
-            if not all(aliases):
-                continue
-            if any(graph.successor(list(step), g) != list(step) for ids in aliases for g in ids):
-                continue
-            origins = [origin]
-            stride = 1
-            while True:
-                check()
-                parent = origins[-1]
-                base = tuple(graph.successor(list(parent), aliases[0][0]))
-                if stride == q and base != parent:
-                    break
-                if any(tuple(graph.successor(list(parent), g)) !=
-                       tuple((x+j*stride*h) % q for x, h in zip(base, step))
-                       for j, ids in enumerate(aliases) for g in ids):
-                    break
-                if stride == q:
-                    return ScaledDigitLayers(q, tuple(origins), step, pivot, aliases)
-                # A unit pivot gives unique indices within a layer. Reject
-                # intersections even between the full parallel affine lines.
-                inv = pow(step[pivot], -1, q)
-                if any(all((x-y-(base[pivot]-old[pivot])*inv*h) % q == 0
-                           for x, y, h in zip(base, old, step)) for old in origins):
-                    break
-                origins.append(base)
-                stride *= b
+    # A unit coordinate of a seed difference makes the index unique.
+    for zero, one in combinations(active, 2):
+        check()
+        step = tuple((y-x) % q for x, y in zip(zero, one))
+        pivot = next((i for i, h in enumerate(step) if gcd(h, q) == 1), None)
+        if pivot is not None:
+            break
+    else:
+        return None
+    inv = pow(step[pivot], -1, q)
+
+    def index_on_line(base, point):
+        z = (point[pivot]-base[pivot])*inv % q
+        if all((x + z*h) % q == y for x, h, y in zip(base, step, point)):
+            return z
+        return None
+
+    labels = range(graph.generator_count)
+    for g in labels:
+        check()
+        if graph.successor(list(step), g) != list(step):
+            return None
+    idle = set(groups.get(origin, ()))
+    origins, intervals, shifts = [origin], [((0, 1),)], []
+    work = 0
+    for _ in range(65):
+        check()
+        parent = origins[-1]
+        images = [tuple(graph.successor(list(parent), g)) for g in labels]
+        if any(images[g] != parent for g in idle):
+            return None
+        if all(image == parent for image in images):
+            return ScaledDigitLayers(q, tuple(origins), step, pivot, tuple(intervals), tuple(shifts))
+        base = images[groups[active[0]][0]]
+        if any(index_on_line(old, base) is not None for old in origins):
+            return None
+        offsets = [None] * len(images)
+        for g in labels:
+            if g not in idle:
+                offsets[g] = index_on_line(base, images[g])
+                if offsets[g] is None:
+                    return None
+        work += len(intervals[-1]) * len(set(offsets))
+        if work > 32768:
+            return None
+        intervals.append(_shift_union(intervals[-1], offsets, q, check))
+        origins.append(base)
+        shifts.append(tuple(offsets))
     return None
 
 
@@ -320,10 +385,11 @@ def compile_radix_layers(graph, check):
     images = tuple(groups)
     representatives = tuple(ids[0] for ids in groups.values())
     b = len(images)
-    if b < 2 or b > q:
+    scaled = _scaled_digits(graph, q, origin, groups, check)
+    if scaled is not None:
+        return scaled
+    if b < 2 or b > q or origin not in groups:
         return None
-    if origin not in groups:
-        return _scaled_digits(graph, q, origin, groups, check)
     # Changing projection cannot change the decoder for a fixed digit order.
     # Cache only the last order to keep the host workspace bounded.
     last_labels = None

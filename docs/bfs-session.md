@@ -1186,14 +1186,19 @@ start at (0, 1) and use (x, y) -> (x + d y, 2 y) modulo 8 for d in {0, 1}.
 The four layers contain 1, 2, 4 and 8 states. Their second coordinates are
 1, 2, 4 and 0. Every action fixes all eight terminal states.
 
-For modulus q = b^k the selector proposes b digit classes from the seed
-images. It verifies that every original action fixes a common direction
-h with an invertible coordinate. At each depth d below k it checks that
-digit j maps the layer origin to the next origin plus j b^d h. Linearity
-gives the transition for every index in the layer. Disjoint affine lines
-certify first visits. Archiving generates each state in bounded blocks.
-Window output preserves duplicate labels. Only terminal targets can
-accept suffixes after their first visit.
+The selector looks for a common direction h with an invertible coordinate
+and proves every action fixes h. For each depth it checks that all actions
+either act as identities throughout the orbit or map the layer origin to
+the next line with a known offset. Linearity gives the exact transition
+for every index on the line. The compiler shifts and merges intervals
+modulo q, preserving gaps and counting overlaps once. This also handles
+redundant digits such as 0, 1 and 3 for base 2. It rejects intersecting
+lines, excessive fragmentation and unconfirmed termination.
+
+Archiving generates each state in bounded blocks. Window enumeration
+uses the original labelled shifts and checks membership in the preceding
+layer. Identity labels can occur between moves, and every label is a
+valid suffix once the terminal layer is reached.
 
 On a supported compact direct-rank backend, the selector can compare adaptive sender deduplication with the same rank plan. Each rank samples two tiles of real work and changes its policy after committing a layer. The receipt reports whether filtering activated, its first committed source depth, and the number of omitted remote rows.
 
