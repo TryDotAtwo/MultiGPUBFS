@@ -11,7 +11,14 @@ PACKED_AFFINE_ARCHIVE_ABI = "segmented_affine_packed_archive_v1"
 PACKED_AFFINE_ENV = "MGBFS_SEGMENT_AFFINE_PACKED"
 PACKED_AFFINE_EXPECTED_ENV = "MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED"
 PACKED_RESIDUE_ABI = "segmented_affine_packed_residue_v1"
-PACKED_AFFINE_ADAPTERS = ("matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue")
+PACKED_AFFINE_PROGRAMS = {
+    "matrix": "matrix-left-gx",
+    "cyclic": "cyclic-complete-local-tables",
+    "permutation": "permutation-symbols",
+    "matrix-structural": "matrix-structural",
+    "matrix-residue": "matrix-residue",
+}
+PACKED_AFFINE_ADAPTERS = tuple(PACKED_AFFINE_PROGRAMS)
 _PACKED_BASE_ARMS = frozenset(f"hash_affine_packed_{adapter}" for adapter in PACKED_AFFINE_ADAPTERS)
 # The mapped variants are composed after a resource stop, outside the pilot catalog.
 PACKED_AFFINE_MAPPED_ARMS = frozenset(f"{name}_mapped" for name in _PACKED_BASE_ARMS)

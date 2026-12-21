@@ -800,3 +800,9 @@ def test_packed_modular_box_requires_the_cuda_residue_validator():
         assert plan.certificate["key_bytes"] == 9
         assert plan.certificate["pivot_columns"] == [0, 1, 2]
         assert not plan.certificate["full_reachable_orbit_certified"]
+        from multigpubfs.traversal_catalog import TraversalCatalog
+        request = policy.TraversalRequest.build(graph, "maxmemory", "auto", policy.TraversalOutput.LAYER_COUNTS,
+            features, {}, {}, world=2, compact_allowed=True, rank_nodes=("a", "b"))
+        chosen = {name: next(a for a in arms if a.recipe == plan)}
+        catalog = TraversalCatalog.freeze(request, None, None, chosen, {}, portfolio=True, resources={}, context={})
+        assert TraversalCatalog.receive(catalog.wire(), request, context={}).plans({})[3] == chosen

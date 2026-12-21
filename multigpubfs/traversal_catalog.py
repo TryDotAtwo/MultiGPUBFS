@@ -101,10 +101,8 @@ def _recipe_from_wire(value, objects):
     if value.get("kind") == "packed-affine-hash":
         if set(value) != {"kind", "adapter", "archive", "certificate_json"}:
             raise ValueError("TRAVERSAL_CATALOG_PACKED_AFFINE_SHAPE")
-        from .affine_packed import validate_certificate
+        from .affine_packed import PACKED_AFFINE_PROGRAMS as adapters, validate_certificate
         certificate = _object(value["certificate_json"], objects)
-        adapters = {"matrix": "matrix-left-gx", "cyclic": "cyclic-complete-local-tables",
-                    "permutation": "permutation-symbols", "matrix-structural": "matrix-structural"}
         if (value["adapter"] not in adapters or type(value["archive"]) is not bool
                 or not isinstance(certificate, str) or not validate_certificate(json.loads(certificate))
                 or json.loads(certificate).get("adapter") != adapters[value["adapter"]]):
