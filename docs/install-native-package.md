@@ -16,7 +16,11 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 The [installed package check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50924024630)
 exercised the public API and loaded SM86 and universal components on a
-CPU runner. Physical GPU results below apply to their stated revisions.
+CPU runner. The [same published wheel on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/f6d2390/docs/acceptance/2026-12-22-wheel61)
+matched all 135 archived layers and all 60 labelled window words in one
+session. Returning to the first graph took 0.872 s including a fresh
+archive. The first call took 6.673 s. Native traversal took about 0.55 s
+both times. This check did not induce a memory refusal.
 
 A live session can reuse a successful archive communication check for a
 matching request on the same warmed workers. A different rank group or
