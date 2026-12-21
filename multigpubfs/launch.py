@@ -1309,10 +1309,19 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   accepted=take_launch_admission(graph,native,native_env,devices,capacity,shards,_batch) if profile is not None and _profile_layers is None else None
   if _resident_owner_pilot is not None:
    archive_pilot=_resident_owner_pilot.save_all_states
-   # Only a fully enumerated archive can start without a warmed communicator.
+   # A proved exhaustion depth and a bounded trial are distinct contracts.
    depth=getattr(_resident_owner_pilot,'enumerated_archive_depth',None)
    bounded_cold=(_resident_owner_pilot.communicator_warm is False and type(depth) is int
                  and depth==_profile_layers and depth>0 and memory_preset=='balanced')
+   trial_depth=getattr(_resident_owner_pilot,'cold_archive_probe_depth',None)
+   if trial_depth is not None:
+    from .execution_selection import _cold_archive_probe
+    if (not archive_pilot or depth is not None or memory_preset!='balanced'
+        or _resident_owner_pilot.communicator_warm is not False
+        or trial_depth!=_profile_layers or type(trial_depth) is not int
+        or not _cold_archive_probe(graph,json.loads(native_env.get('_MGBFS_PROFILE_INVENTORY','[]')),trial_depth)):
+     raise RuntimeError('OWNER_LAYOUT_RESIDENT_PILOT_CONTRACT')
+    bounded_cold=True
    direct_archive=getattr(_resident_owner_pilot,'direct_archive',False)
    if direct_archive and (not archive_pilot or depth is not None or memory_preset!='balanced'
                           or _resident_owner_pilot.communicator_warm is not True or len(devices or ())<2

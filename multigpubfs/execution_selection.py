@@ -4794,6 +4794,21 @@ def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, o
                 selected=min(means, key=means.get), repeat=repeat)
 
 
+def _cold_archive_probe(graph, inventory, depth):
+    """Limit the diagnostic launch, never infer completion from a domain bound."""
+    if (len(inventory) < 2 or type(depth) is not int or not 1 <= depth <= _PILOT_DEPTH
+            or graph.action_kind != "permutation"):
+        return False
+    for row in inventory:
+        reserve = row.get("additional_reserve_bytes")
+        free = row.get("free_bytes")
+        if (row.get("nccl_warmed") is not False or type(reserve) is not int
+                or reserve < 2 << 30 or reserve != row.get("cold_additional_reserve_bytes")
+                or type(free) is not int or free <= reserve):
+            return False
+    return _small_action_screen(graph, archive=True)
+
+
 def _small_action_screen(graph, domain_floor=None, *, archive=False):
     """Bound candidate work without assuming the entire domain is reachable."""
     from collections import Counter

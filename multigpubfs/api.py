@@ -1677,7 +1677,7 @@ class BfsSession:
                             pilot_used = False
                             first_probe_pending = True
 
-                            def resident_setup(key, end):
+                            def resident_setup(key, end, depth):
                                 nonlocal pilot_selection, resident_inventory
 
                                 # Reuse an idle, already calibrated exact-exchange group.
@@ -1719,6 +1719,18 @@ class BfsSession:
                                         if group:
                                             from .nccl_preflight import prepare as preflight
                                             from .nccl_preflight import bind_communication_group
+
+                                            # For a bounded domain the first archived trial can
+                                            # exercise the actual exchange under the cold reserve.
+                                            # Leave competitors and the normal completion checks intact.
+                                            from .execution_selection import _cold_archive_probe
+                                            if (_cold_archive_probe(graph, resident_inventory, depth)
+                                                    and self._tune == "auto" and max_seconds in (None, 0)):
+                                                pilot, fresh = resident_inventory_for(
+                                                    group, settings, end, require_warm=False)
+                                                if _cold_archive_probe(graph, fresh, depth):
+                                                    resident_inventory = fresh
+                                                    return replace(pilot, cold_archive_probe_depth=depth), fresh
 
                                             # Calibrate before this group holds a large arena.
                                             # The prefix is a real graph launch on these ranks.
@@ -1833,7 +1845,7 @@ class BfsSession:
                                         if compact_geometry is not None and key in compact_geometry['arms']:
                                             memory = apply_compact_geometry(memory)
                                         try:
-                                            resident, arm_inventory = resident_setup(key, end)
+                                            resident, arm_inventory = resident_setup(key, end, depth)
                                         finally:
                                             first_probe_pending = False
                                         soft_profile_deadline = (

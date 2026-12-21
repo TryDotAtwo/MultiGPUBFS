@@ -505,6 +505,14 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
     swap = [1, 0] + list(range(2, 9))
     graph = GraphDefinition.permutation([cycle, swap], list(range(9)))
     assert _small_action_screen(graph, archive=True) and not _small_action_screen(graph)
+    from multigpubfs.execution_selection import _cold_archive_probe
+    cold = dict(nccl_warmed=False, cold_additional_reserve_bytes=2 << 30,
+                additional_reserve_bytes=2 << 30, free_bytes=9 << 30)
+    assert _cold_archive_probe(graph, [cold, cold], 32)
+    for change in (dict(nccl_warmed=True), dict(free_bytes=2 << 30),
+                   dict(additional_reserve_bytes=256 << 20), dict(cold_additional_reserve_bytes=None)):
+        assert not _cold_archive_probe(graph, [cold, dict(cold, **change)], 32)
+    assert not _cold_archive_probe(graph, [cold, cold], 0)
     assert not _small_action_screen(GraphDefinition.permutation([cycle, swap, swap], list(range(9))), archive=True)
     assert _completion_reason("balanced", "current", [1, 362879], .6, 4, "STATE_ARCHIVE") == "ARCHIVE_SETUP_DOMINATES"
     assert not _completion_reason("balanced", "current", [1, 362879], .6, 1, "STATE_ARCHIVE")
