@@ -14,7 +14,7 @@ from .host_memory import (
 )
 from .affine_packed import (
     PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI, PACKED_AFFINE_ARCHIVE_ABI,
-    PACKED_AFFINE_STRUCTURAL_ABI,
+    PACKED_AFFINE_STRUCTURAL_ABI, PACKED_RESIDUE_ABI,
     PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV, PackedAffineHashRecipe,
 )
 
@@ -1658,7 +1658,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[codec.candidate] = status
         if arm is not None:
             arms.append(arm)
-        if codec in RESIDUE_COORDINATES:
+        if codec in RESIDUE_COORDINATES and codec is not MATRIX_RESIDUE_COORDINATES:
             continue
         status = {}
         packed = automatic_packed_affine_hash(
@@ -1685,11 +1685,13 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
                                           PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV))
             or env.get("MGBFS_DENSE_PRODUCT_RANK") == "1"):
         return reject("EXPLICIT_CONFIGURATION")
-    if graph.action["kind"] != ("matrix" if adapter in ("matrix", "matrix-structural") else "permutation"):
+    if graph.action["kind"] != ("matrix" if adapter in ("matrix", "matrix-structural", "matrix-residue") else "permutation"):
         return reject("AFFINE_PHYSICAL_ACTION_UNSUPPORTED")
     needed = [PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI]
     if adapter == "matrix-structural":
         needed.append(PACKED_AFFINE_STRUCTURAL_ABI)
+    if adapter == "matrix-residue":
+        needed.append(PACKED_RESIDUE_ABI)
     if save_all_states:
         needed.extend((PACKED_AFFINE_ARCHIVE_ABI, "graph_save_all_states_v1"))
     if not all(capabilities.get(feature) is True for feature in needed):
@@ -1699,7 +1701,13 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
     from .affine_coordinates import AffineBudgetExceeded
     from .affine_packed import certificate, canonical
     try:
-        coordinates, bridge = _compile_affine_semantics(graph, adapter, capabilities, env, deadline, semantic_cache)
+        if adapter == "matrix-residue":
+            # Packed keys need no scalar rank. Ignore cached dense u64 refusals.
+            from .matrix_residue import compile_matrix_residue
+            coordinates = compile_matrix_residue(graph, deadline=deadline, packed=True)
+            bridge = None
+        else:
+            coordinates, bridge = _compile_affine_semantics(graph, adapter, capabilities, env, deadline, semantic_cache)
         if coordinates is None:
             return reject("NO_NATIVE_AFFINE_HULL_CERTIFICATE")
         proof = certificate(graph, coordinates, bridge=bridge)
@@ -1723,7 +1731,7 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
     if diagnostics is not None:
         diagnostics.update(status="CANDIDATE", resident_state_bytes=1, resident_elements=proof["key_bytes"],
             source_state_elements=graph.state_elements, scalar_rank_domain=None,
-            hull_prime=coordinates.prime, hull_dimension=len(coordinates.basis),
+            hull_prime=None if adapter == "matrix-residue" else proof["prime"], modulus=proof["prime"], hull_dimension=len(coordinates.basis),
             reached_capacity="GUARDED_HASH_NATIVE_ADMISSION", coordinate_certificate=proof)
         if bridge is not None:
             diagnostics["canonical_control_exclusion"] = bridge.canonical_exclusion
@@ -2948,7 +2956,7 @@ class WorkerPlan:
     affine_layout: str | None = None
     affine_binary: Literal["1"] | None = None
     affine_sparse: Literal["1"] | None = None
-    affine_packed: Literal["matrix", "cyclic", "permutation", "matrix-structural"] | None = None
+    affine_packed: Literal["matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue"] | None = None
     affine_packed_expected: str | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_grouped: Literal["0", "1"] | None = None

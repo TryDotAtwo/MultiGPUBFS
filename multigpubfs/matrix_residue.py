@@ -273,7 +273,7 @@ def _free_span(q, origin, names, moves, biases, n, m, variable_count, budget):
     return MatrixResidueSpan(q, origin, tuple(names), tuple(pivots), tuple(basis), maps, offsets, q**r)
 
 
-def compile_matrix_residue(graph, *, deadline=None, check=None, span=False):
+def compile_matrix_residue(graph, *, deadline=None, check=None, span=False, packed=False):
     """Return a checked native-sized coordinate plan or None for unsupported inputs.
 
     Work or deadline exhaustion raises AffineBudgetExceeded before publishing
@@ -350,7 +350,7 @@ def compile_matrix_residue(graph, *, deadline=None, check=None, span=False):
     domain = q**r
     # Native AffineRank stores the size itself in u64. Its tagged transition
     # program has four header words and one bias and square map per label.
-    if r >= 64 or domain >= 1 << 64 or 4 + len(moves) * r * (r + 1) > 8192:
+    if (not packed and (r >= 64 or domain >= 1 << 64)) or 4 + len(moves) * r * (r + 1) > 8192:
         return None
     budget.charge(width * r + len(moves) * (1 + r + r*r))
     basis = tuple(tuple(int(j == pos) for j in range(width)) for pos in pivots)

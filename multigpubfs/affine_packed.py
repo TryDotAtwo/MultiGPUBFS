@@ -10,7 +10,8 @@ PACKED_AFFINE_STRUCTURAL_ABI = "segmented_affine_packed_structural_v1"
 PACKED_AFFINE_ARCHIVE_ABI = "segmented_affine_packed_archive_v1"
 PACKED_AFFINE_ENV = "MGBFS_SEGMENT_AFFINE_PACKED"
 PACKED_AFFINE_EXPECTED_ENV = "MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED"
-PACKED_AFFINE_ADAPTERS = ("matrix", "cyclic", "permutation", "matrix-structural")
+PACKED_RESIDUE_ABI = "segmented_affine_packed_residue_v1"
+PACKED_AFFINE_ADAPTERS = ("matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue")
 _PACKED_BASE_ARMS = frozenset(f"hash_affine_packed_{adapter}" for adapter in PACKED_AFFINE_ADAPTERS)
 # The mapped variants are composed after a resource stop, outside the pilot catalog.
 PACKED_AFFINE_MAPPED_ARMS = frozenset(f"{name}_mapped" for name in _PACKED_BASE_ARMS)
@@ -28,9 +29,10 @@ def program_digest(value):
 
 def certificate(graph, coordinates, *, bridge=None):
     """The native no-layout physical metadata from one already proved closure."""
-    prime, width, digits = coordinates.prime, len(coordinates.origin), len(coordinates.basis)
+    width, digits = len(coordinates.origin), len(coordinates.basis)
     adapter = coordinates.adapter_kind
-    if adapter == "matrix-left-gx":
+    prime = coordinates.modulus if adapter == "matrix-residue" else coordinates.prime
+    if adapter in ("matrix-left-gx", "matrix-residue"):
         kind, count, symbols = 0, 0, [0]
     elif adapter == "permutation-symbols":
         symbols = sorted(set(graph.start))
@@ -69,7 +71,7 @@ def certificate(graph, coordinates, *, bridge=None):
         move_deltas=[list(row) for row in coordinates.move_deltas],
         original_generators=graph.generator_names, packing="le-bitstring-bytes-v1",
         full_reachable_orbit_certified=coordinates.full_orbit,
-        domain_kind="invariant-affine-hull", source_graph_digest=graph.digest(),
+        domain_kind=("closed-modular-box" if adapter == "matrix-residue" else "invariant-affine-hull"), source_graph_digest=graph.digest(),
         source_metadata=metadata, source_symbols=symbols)
     value["program_digest"] = program_digest(value)
     return value
@@ -185,6 +187,8 @@ def request_digest(env, capabilities, *, archive=False, path=False):
     needed = [PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI]
     if adapter == "matrix-structural":
         needed.append(PACKED_AFFINE_STRUCTURAL_ABI)
+    if adapter == "matrix-residue":
+        needed.append(PACKED_RESIDUE_ABI)
     if archive:
         needed.extend((PACKED_AFFINE_ARCHIVE_ABI, "graph_save_all_states_v1"))
     if not all(capabilities.get(feature) is True for feature in needed):

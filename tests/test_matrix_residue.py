@@ -333,6 +333,12 @@ def test_free_residue_closes_seed_fixing_actions_before_applying_the_domain_limi
     q = 1 << 24
     graph = GraphDefinition.matrix(4, 1, [(shift[0][:7] + [3] + shift[0][8:], q)], [0, 0, 0, 1])
     assert compile_matrix_residue(graph) is None
+    from multigpubfs.affine_packed import certificate
+    box = compile_matrix_residue(graph, packed=True)
+    proof = certificate(graph, box)
+    assert box.domain == 1 << 72 and proof["key_bytes"] == 9
+    assert proof["domain_kind"] == "closed-modular-box"
+    assert not proof["full_reachable_orbit_certified"]
     compact = compile_matrix_residue(graph, span=True)
     assert compact.domain == q and compact.decode(q-1) == (q-1, q-3, q-1, 1)
 

@@ -32,7 +32,7 @@ impl PackedAffine {
             Ok(value)
                 if matches!(
                     value.as_str(),
-                    "matrix" | "cyclic" | "permutation" | "matrix-structural"
+                    "matrix" | "cyclic" | "permutation" | "matrix-structural" | "matrix-residue"
                 ) =>
             {
                 Ok(Some(value))
@@ -55,7 +55,11 @@ impl PackedAffine {
         Ok(Some(program))
     }
     pub(crate) fn compile(graph: &GraphDefinitionV2, adapter: &str) -> Result<Self, &'static str> {
-        let coordinates = AffineCoordinates::compile(graph, adapter)?;
+        let coordinates = if adapter == "matrix-residue" {
+            AffineCoordinates::residue_coordinates(graph, false)?
+        } else {
+            AffineCoordinates::compile(graph, adapter)?
+        };
         let r = coordinates.basis.len();
         let p = coordinates.prime;
         let digit_bits = 32 - (p - 1).leading_zeros();
@@ -136,8 +140,8 @@ impl PackedAffine {
                 continue;
             }
             let (axis, table) = match &out.coordinates.physical {
-                Physical::Canonical => (Some(position), None),
-                Physical::Residue | Physical::ResidueSpan | Physical::Quadratic(_) => {
+                Physical::Canonical | Physical::Residue => (Some(position), None),
+                Physical::ResidueSpan | Physical::Quadratic(_) => {
                     return Err("BITMAP_MATRIX_RESIDUE_REQUIRES_DIRECT_PUSH")
                 }
                 Physical::Alphabet(symbols) => (Some(position), Some(symbols.clone())),
@@ -207,7 +211,7 @@ impl PackedAffine {
             "move_linear":out.coordinates.move_linear,"move_deltas":out.coordinates.move_deltas,
             "original_generators":graph.generator_names,"packing":"le-bitstring-bytes-v1",
             "full_reachable_orbit_certified":out.coordinates.full_orbit(),
-            "domain_kind":"invariant-affine-hull","source_graph_digest":graph_digest,
+            "domain_kind":if adapter == "matrix-residue" { "closed-modular-box" } else { "invariant-affine-hull" },"source_graph_digest":graph_digest,
             "source_metadata":source_metadata,"source_symbols":source_symbols});
         out.digest = layout::canonical_digest(&out.receipt);
         out.receipt["program_digest"] = out.digest.clone().into();

@@ -301,8 +301,8 @@ impl AffineRank {
 }
 
 impl AffineCoordinates {
-    /// A closed box or free submodule over Z/qZ. Only the dense direct push ABI
-    /// calls this constructor. Never send a composite modulus to field reduction.
+    /// A closed box or free submodule over Z/qZ. Dense direct push and packed hash
+    /// call this constructor. Never send a composite modulus to field reduction.
     fn residue_coordinates(graph: &GraphDefinitionV2, span: bool) -> Result<Self, &'static str> {
         let GraphAction::Matrix {
             rows,
@@ -1958,7 +1958,8 @@ mod tests {
         assert!(plan.sparse_program().is_err());
         assert!(plan.binary_program().is_err());
         assert!(plan.with_layout("{}", 2).is_err());
-        assert!(PackedAffine::compile(&graph, "matrix-residue").is_err());
+        let packed = PackedAffine::compile(&graph, "matrix-residue").unwrap();
+        assert_eq!(packed.receipt["domain_kind"], "closed-modular-box");
         assert!(AffineRank::compile(&graph, "matrix").is_err());
     }
 
