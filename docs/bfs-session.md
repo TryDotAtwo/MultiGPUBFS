@@ -803,6 +803,16 @@ pressure comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/a5d6
 reached depth 27 instead of 20 with this placement. Only the independently
 certified product plan completed that input.
 
+For cluster layer counts, rank zero publishes a recovered result only
+after every worker has installed its local result and acknowledged the
+current attempt token. On Linux the coordinator exchanges the old and new
+directories atomically on the output filesystem. A missing or stale
+acknowledgement leaves the previous public prefix in place. If the
+connection fails during commit, inspect the coordinator's output before
+removing any sibling `mgbfs-capacity-*` directories. They may hold the
+other generation on a worker. The exchange is atomic per filesystem.
+It does not make independent hosts crash-atomic as a group.
+
 For automatic layer counts, a session can remember the recipe that finished
 after a memory stop. On the next identical request it checks the current
 catalog, memory and native launch geometry before running a new BFS.
