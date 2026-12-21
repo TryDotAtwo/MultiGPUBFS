@@ -12,6 +12,20 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev61
+
+A live session can reuse a successful archive communication check for a
+matching request on the same warmed workers. A different rank group or
+incompatible request still needs admission. Each call creates its own output.
+See the [two-GPU source comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/88ef5dd/docs/acceptance/2026-12-22-exchange-reuse).
+
+For nearest and window, maxmemory can move the hash index between GPU
+and host memory when all ranks agree on a new budget, even at the minimum
+packet size. The [recovery report](bfs-session.md)
+records the placement changes. The native component index is unchanged
+from dev60. The comparisons above concern the source revisions in the
+linked reports.
+
 ## Changes in dev60
 
 The [published wheel on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/890bde7/docs/acceptance/2026-12-22-wheel60)
