@@ -43,6 +43,22 @@ def radix_ball_floor(graph, depth):
     # is dropped by the executor.
     maximum = min(q, b ** min(depth, q.bit_length()))
     best = 0
+    # Also try least-significant digit first. For eG=e+r_G and
+    # r_G H=base*r_G on the chosen alphabet, step t adds
+    # base**t * r_G X0. The same progression proof applies in either order.
+    # Diagonal entries only propose bases. Certify every residual below.
+    scales = {}
+    for m in matrices:
+        for base in {m[j*n+j] % q for j in range(n)}:
+            if 2 <= base <= b:
+                scales.setdefault(base, []).append(m)
+    # Keep the additional probe within one all-label pass.
+    remaining = b*b
+    reverse = []
+    for base, group in sorted(scales.items(), reverse=True):
+        if base <= len(group) and len(group)**2 <= remaining:
+            reverse.append((base, group))
+            remaining -= len(group)**2
     for i in range(n):
         groups = {}
         for m in matrices:
@@ -52,12 +68,15 @@ def radix_ball_floor(graph, depth):
         candidates = [(b, matrices)]
         candidates.extend((base, group) for base, group in groups.items()
                           if len(group) >= base and (base != b or len(group) != b))
-        for base, group in candidates:
+        candidates = [(base, group, base, 1) for base, group in candidates]
+        candidates.extend((base, group, 1, base) for base, group in reverse
+                          if all(m[i*n+i] % q == 1 for m in group))
+        for base, group, multiplier, scale in candidates:
             words = min(q, base ** min(depth, q.bit_length()))
             if words <= best:
                 continue
-            residuals = [tuple((m[i*n+j] - base*(j == i)) % q for j in range(n)) for m in group]
-            if any(sum(r[k]*m[k*n+j] for k in range(n)) % q != r[j]
+            residuals = [tuple((m[i*n+j] - multiplier*(j == i)) % q for j in range(n)) for m in group]
+            if any(sum(r[k]*m[k*n+j] for k in range(n)) % q != (scale*r[j]) % q
                    for r in residuals for m in group for j in range(n)):
                 continue
             for col in range(cols):

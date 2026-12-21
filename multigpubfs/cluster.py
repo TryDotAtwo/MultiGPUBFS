@@ -1528,6 +1528,7 @@ class Cluster:
                 if save_all_states:
                     archive = ExternalArchiveRecovery(
                         output, rank, graph.state_elements, preflight, lambda: _archive_volume(output.parent, env),
+                        graph=graph,
                     )
 
                 def admit_retry(key, live, end, quotas, retained):

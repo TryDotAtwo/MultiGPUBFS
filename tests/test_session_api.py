@@ -3248,3 +3248,38 @@ def test_archive_retry_redistributes_unusable_share_without_spending_retained_qu
     assert retry.budgets(report, volumes, arm) == [reserve + 8 * mb, reserve + 3 * mb]
     volumes[1]["free"] = 2 * reserve + 10 * mb - 1
     assert retry.budgets(report, volumes, arm) is None
+
+
+
+def test_archive_retry_requires_certified_next_ball_on_local_and_external(tmp_path, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+    from multigpubfs.capacity_recovery import ExternalArchiveRecovery, _local_archive_limit
+    from multigpubfs.graph_definition import GraphDefinition
+    from multigpubfs.host_memory import archive_finalization_reserve
+    from multigpubfs.matrix_residue import radix_ball_floor
+
+    # Least significant digit first, extra label, nonunit stride.
+    moves = [([1, d, 0, 2], 30) for d in (0, 2, 6)]
+    graph = GraphDefinition.matrix(2, 1, moves, [0, 1])
+    reached = {tuple(graph.start)}
+    for depth in range(1, 6):
+        reached |= {tuple(graph.successor(list(x), g)) for x in reached for g in range(3)}
+        assert radix_ball_floor(graph, depth) == min(15, 2**depth) <= len(reached)
+    moves[1][0][2] = 1
+    assert radix_ball_floor(GraphDefinition.matrix(2, 1, moves, [0, 1]), 4) == 0
+
+    graph = GraphDefinition.matrix(2, 1, [([2, d, 0, 1], 257) for d in (0, 1)], [0, 1])
+    sizes = [1, 1, 2, 4, 8, 16, 32, 64]
+    report = dict(world=2, layer_sizes=sizes, state_archive=dict(
+        layer_sizes=sizes, rows=128, state_width=2, ranks=[
+            dict(states=dict(bytes=1024), layers=dict(bytes=512)) for _ in range(2)]))
+    arm = SimpleNamespace(memory=SimpleNamespace(workers=SimpleNamespace(cold_history=None)))
+    free = 2 * archive_finalization_reserve(2) + 200 * 16
+    volumes = [dict(identity=["shared"], free=free, limit=None) for _ in range(2)]
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=free))
+    plan = dict(archive_volumes=volumes)
+    for source in (None, graph):
+        retry = ExternalArchiveRecovery(tmp_path, 0, 2, plan, None, graph=source)
+        assert (retry.budgets(report, volumes, arm) is None) == (source is graph)
+        assert (_local_archive_limit(tmp_path, report, arm, {}, graph=source) is None) == (source is graph)

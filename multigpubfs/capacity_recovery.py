@@ -917,7 +917,18 @@ def counts_retry_evidence(attempts, candidate, selected, retained, output, *, st
         raise
 
 
-def _archive_restart_limits(width, report, volumes, history):
+def _archive_rows_floor(report, graph):
+    if report is None:
+        return 0
+    from .matrix_residue import radix_ball_floor
+
+    sizes = report["layer_sizes"]
+    # A larger certified ball forces progress beyond the retained layer.
+    # A retry that cannot write it cannot improve the published prefix.
+    return max(sum(sizes), radix_ball_floor(graph, len(sizes)))
+
+
+def _archive_restart_limits(width, report, volumes, history, *, required_rows=None):
     """Keep the retained generation within any user cap and share live free space once."""
     from .host_memory import archive_finalization_reserve
 
@@ -955,14 +966,16 @@ def _archive_restart_limits(width, report, volumes, history):
         available -= limits[rank]
     # A new owner map may redistribute states. Only the aggregate lower
     # bound is known until the new writer actually commits its layers.
-    if report is not None and sum(limits) - world * reserve < sum(report["layer_sizes"]) * width * 8:
+    if required_rows is None:
+        required_rows = _archive_rows_floor(report, None)
+    if sum(limits) - world * reserve < required_rows * width * 8:
         return None
     return limits
 
 class ExternalArchiveRecovery:
     """Retain a full distributed generation until its successor is published."""
 
-    def __init__(self, output, rank, width, preflight, volume):
+    def __init__(self, output, rank, width, preflight, volume, *, graph=None):
         self.output = Path(output)
         self.retained = self.output
         self.rank = rank
@@ -970,6 +983,7 @@ class ExternalArchiveRecovery:
         self.initial = preflight["archive_volumes"]
         self.history = preflight.get("cold_history_budgets")
         self.volume = volume
+        self.graph = graph
 
     @staticmethod
     def require_preseed(directory, error):
@@ -1050,7 +1064,8 @@ class ExternalArchiveRecovery:
                     not history or len(history) != world or any(
                         type(row.get("archive_disk_bytes")) is not int for row in history))):
             return None
-        return _archive_restart_limits(self.width, report, volumes, history)
+        return _archive_restart_limits(self.width, report, volumes, history,
+                                       required_rows=_archive_rows_floor(report, self.graph))
 
     def publish(self, staging, token, store, label, *, first_manifest=None):
         """Keep worker paths stable. Retire old files only after rank zero commits."""
@@ -1107,7 +1122,8 @@ def _local_archive_limit(output, report, arm, env, *, world=None, graph=None):
         archive = report.get("state_archive")
         if not archive or archive.get("layer_sizes") != report["layer_sizes"]:
             return None
-        world, width, rows = report["world"], archive["state_width"], archive["rows"]
+        world, width = report["world"], archive["state_width"]
+        rows = max(archive["rows"], _archive_rows_floor(report, graph))
     cap = parse_archive_disk_budget(env.get(STATE_ARCHIVE_DISK_ENV))
     if STATE_ARCHIVE_DISK_ENV in env and cap is None:
         return None
@@ -1117,7 +1133,8 @@ def _local_archive_limit(output, report, arm, env, *, world=None, graph=None):
         return None
     cold = arm.memory.workers.cold_history
     history = [vars(cold)] * world if cold is not None else None
-    limits = _archive_restart_limits(width, report, [dict(free=free, limit=cap)] * world, history)
+    limits = _archive_restart_limits(width, report, [dict(free=free, limit=cap)] * world, history,
+                                     required_rows=rows)
     # A local launch sets a single environment budget for every rank.
     if limits and world * (min(limits) - archive_finalization_reserve(width)) >= rows * width * 8:
         return min(limits)
