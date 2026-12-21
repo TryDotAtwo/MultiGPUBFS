@@ -189,7 +189,7 @@ def _compact_plan(world, batch, generators):
                 batch=batch, queue_capacity=max(generators, (batch * generators + world - 1) // world))
 
 
-@pytest.mark.parametrize("finish", ["complete", "shallower", "refused", "ram-return"])
+@pytest.mark.parametrize("finish", ["complete", "shallower", "refused", "ram-return", "ram-loss"])
 def test_nearest_preserves_mapped_prefix_at_packet_floor(tmp_path, monkeypatch, resources, finish):
     pytest.importorskip("pyarrow")
     from multigpubfs.process_control import NativeGraphAdmissionError
@@ -197,21 +197,28 @@ def test_nearest_preserves_mapped_prefix_at_packet_floor(tmp_path, monkeypatch, 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     calls = []
     recovered = finish == "ram-return"
-    if recovered:
+    lost = finish == "ram-loss"
+    switched = recovered or lost
+    if switched:
         monkeypatch.setattr(path_capacity, "mapped_hash_inventory",
-                            lambda: ("host", 128 << 20) if len(calls) >= 3 else None)
+                            lambda: ("host", 128 << 20) if (len(calls) >= 3) == recovered else None)
 
     def run(graph, output, **options):
         env = options["_native_env"]
         calls.append(env.get("MGBFS_SEGMENT_QUEUE_CAP"))
         if recovered and len(calls) <= 3:
             assert "MGBFS_SEGMENT_HASH_HOST_BYTES" not in env
-        if len(calls) == (4 if recovered else 3):
+        if len(calls) == (4 if switched else 3):
+            if lost:
+                assert output.name == "packet-device-floor"
+                assert "MGBFS_SEGMENT_HASH_HOST_BYTES" not in env
+                assert "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" not in env
+                return _nearest(found=True)
             assert output.name == ("packet-mapped-floor" if recovered else "packet-floor")
             assert env["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(8 << 20)
             if finish == "refused":
                 raise NativeGraphAdmissionError("refused", "GENERIC_DISTRIBUTED_HEADROOM")
-            if finish == "complete" or recovered:
+            if finish == "complete" or switched:
                 return _nearest(found=True)
             return dict(_nearest(), search_confirmed_through_depth=None)
         output.mkdir()
@@ -223,12 +230,15 @@ def test_nearest_preserves_mapped_prefix_at_packet_floor(tmp_path, monkeypatch, 
     result = path_search.solve(
         graph, targets=[[1, 0]], direction="bidirectional", output=tmp_path, max_seconds=60,
         preset="maxmemory", native=("mgbfs", resources, (0, 1), True))
-    assert calls == [None, "1024", "1"] + (["1"] if recovered else [])
+    assert calls == [None, "1024", "1"] + (["1"] if switched else [])
     history = result.report["path_capacity_recovery"]["nearest"]
-    assert history["selected_attempt"] == (3 if recovered else 2 if finish == "complete" else 1)
+    assert history["selected_attempt"] == (3 if switched else 2 if finish == "complete" else 1)
+    if lost:
+        assert history["attempts"][2]["requested_hash_host_bytes_per_arena"] == 8 << 20
+        assert history["attempts"][2]["next_index_reason"] == "NO_VERIFIED_RAM_BUDGET"
     if recovered:
         assert history["attempts"][2]["next_index_reason"] == "RAM_BUDGET_RECOVERED"
-    if finish == "complete" or recovered:
+    if finish == "complete" or switched:
         assert [row["generator_ids"] for row in result.iter_paths()] == [[0]]
     else:
         assert result.status == "INCOMPLETE" and result.report["search_confirmed_through_depth"] == 0

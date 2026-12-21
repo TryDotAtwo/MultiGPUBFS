@@ -10,6 +10,7 @@ _REPLAY = "mapped-index"
 _QUEUE_REPLAY = "queue-only"
 _FLOOR = "packet-floor"
 _MAPPED_FLOOR = "packet-mapped-floor"
+_DEVICE_FLOOR = "packet-device-floor"
 _SHRUNK = "packet-reduced"
 _PRESEED = "REPLAN_BEFORE_SEED"
 DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
@@ -63,9 +64,9 @@ def _common_directory(choices):
     return "" if mask & 1 else "-fresh" if mask & 2 else None
 
 
-def _packet_directory(trial, rows, generators):
+def _packet_directory(trial, rows, generators, mapped):
     if rows == generators:
-        return _MAPPED_FLOOR
+        return _DEVICE_FLOOR if mapped else _MAPPED_FLOOR
     return _SHRUNK if trial == 0 and rows // 2 >= 32 * generators else _FLOOR
 
 
@@ -90,7 +91,8 @@ def window_root(root, receipt):
     # A local communication rehearsal may already have used its evidence path.
     if history.get("selected_attempt") in (2, 3, 4):
         name = history.get("selected_directory", _FLOOR)
-        if name not in (_SHRUNK, _FLOOR, _MAPPED_FLOOR, _SHRUNK + "-fresh", _FLOOR + "-fresh", _MAPPED_FLOOR + "-fresh"):
+        if not any(name in (base, base + "-fresh")
+                   for base in (_SHRUNK, _FLOOR, _MAPPED_FLOOR, _DEVICE_FLOOR)):
             raise RuntimeError("PATH_CAPACITY_REPLAY_DIRECTORY")
         return Path(root) / name
     if history.get("selected_attempt") == 1:
@@ -744,7 +746,16 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                  if nearest else "graph_completed_through_depth" in replay)
             and replay.get("path_packet_plan") is not None
         )
-        if trial == 3 or (not reconsider and (
+        mapped = "MGBFS_SEGMENT_HASH_HOST_BYTES" in plan["env"]
+        # A device packet with one complete parent cannot shrink further.
+        # Do not revisit it after changing the placement in the other direction.
+        device_floor_seen = any(
+            "requested_hash_host_bytes_per_arena" not in prior
+            and generator_count in (prior.get("admitted_queue_rows"), prior.get("requested_queue_cap_rows"))
+            for prior in history["attempts"][:-1]
+        )
+        can_move = reconsider or (mapped and not device_floor_seen)
+        if trial == 3 or (not can_move and (
                 trial == 2 or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count)):
             break
         if search_stop:
@@ -758,14 +769,13 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         rows = _admitted_packet_rows(folder, {**env, **plan["env"]}, world, generator_count, replay)
         # A drained generation releases its index, but retained output and
         # other jobs may have changed node headroom since the first vote.
-        mapped = "MGBFS_SEGMENT_HASH_HOST_BYTES" in plan["env"]
-        refresh = rows and (reconsider or (mapped and rows > generator_count))
+        refresh = rows and (reconsider or mapped)
         host = mapped_hash_inventory() if refresh else None
         seconds = remaining()
         if store is not None:
             key = f"path-replan/packet-{trial}"
             choices = (0 if rows is None else
-                       _directory_choices(output, _packet_directory(trial, rows, generator_count)))
+                       _directory_choices(output, _packet_directory(trial, rows, generator_count, mapped)))
             store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "choices": choices, "host": host})
             if rank == 0:
                 votes = [store.get(f"{key}/{i}") for i in range(world)]
@@ -783,7 +793,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         attempt["admitted_queue_rows"] = rows
         live = agreed["ram"] if store is not None else _arena_budget([host] * world, bidirectional)
         remap = reconsider and bool(live)
-        if rows < generator_count or (rows == generator_count and not remap):
+        to_device = mapped and not live and not device_floor_seen
+        if rows < generator_count or (rows == generator_count and not (remap or to_device)):
             return blocked("NO_DISTINCT_PACKET_PLAN")
         if seconds is not None and seconds <= 0:
             return blocked("WORK_DEADLINE")
@@ -826,7 +837,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # One intermediate step avoids serializing long searches when a
         # transient refusal clears. Keep it only for at least a warp of
         # complete parent label sets. The last attempt always uses the floor.
-        directory = _packet_directory(trial, rows, generator_count)
+        directory = _packet_directory(trial, rows, generator_count, mapped)
         reduced = directory == _SHRUNK
         cap = rows // 2 if reduced else generator_count
         suffix = agreed["suffix"] if store is not None else _common_directory([_directory_choices(output, directory)])
@@ -852,8 +863,9 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                 next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"] = str(live)
                 attempt["next_index_reason"] = "RAM_BUDGET_REDUCED"
         phase = "path-reduced" if reduced else "path-floor"
-        plan = dict(plan, seconds=seconds, packet_phase="path-mapped-floor" if rows == generator_count else phase,
-                    env=next_env)
+        if rows == generator_count:
+            phase = "path-device-floor" if mapped else "path-mapped-floor"
+        plan = dict(plan, seconds=seconds, packet_phase=phase, env=next_env)
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
         return blocked("WORK_DEADLINE")
     if replay.get("native_path_admission", {}).get("launched") is True:
