@@ -1886,6 +1886,8 @@ class BfsSession:
                                     actual["physical_work_identity"] = physical_work_identity(
                                         graph.digest(), actual, save_all_states=save_all_states,
                                     )
+                                if preset == "maxmemory" and retain_counts:
+                                    local_pilot.capture_capacity(graph, key, target, actual)
                                 if preset == "balanced" and not save_all_states:
                                     local_pilot.capture(key, target, actual, layout_graph=(
                                         graph if self._tune == "auto" and request.automatic else None

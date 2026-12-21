@@ -117,6 +117,28 @@ class LocalPilotResult:
         self._quota_graph = None
         self._direct_counts = None
         self.layouts = {}
+        self._capacity = {}
+        self._capacity_remaining = 64 << 20
+
+    def capture_capacity(self, graph, key, target, report):
+        """Retain complete local counts on the output filesystem without copying."""
+        from .execution_selection import _FULL_REASONS
+
+        if (key in self._capacity or self.started or report.get("status") != "COMPLETE"
+                or report.get("reason") not in _FULL_REASONS or report.get("state_archive") is not None
+                or "external_trial" in report or not report.get("states_sha256")
+                or not (target / "states.json").is_file() or target.is_symlink()):
+            return
+        size = 0
+        for path in target.rglob("*"):
+            if path.is_symlink():
+                return
+            if path.is_file():
+                size += path.stat().st_size
+                if size > self._capacity_remaining:
+                    return
+        self._capacity[key] = (graph.digest(), self._hold(target), report)
+        self._capacity_remaining -= size
 
     def capture(self, key, target, report, *, layout_graph=None):
         if self.started:
@@ -168,10 +190,19 @@ class LocalPilotResult:
         if (self.started or (key != "current" and key not in _RECOVERY_HASH_ARMS)
                 or "external_trial" in report or report.get("state_archive") is not None):
             return False
+        held = self._capacity.get(key)
+        if held is not None:
+            if held[2] is not report or held[0] != graph.digest():
+                return False
+            target = held[1]
         if (report.get("graph_digest") != graph.digest()
                 or sha256((target / "states.json").read_bytes()).hexdigest() != report.get("states_sha256")):
             raise RuntimeError("COMPLETED_PILOT_COUNTS_INVALID")
-        self.capture(key, target, report)
+        if held is not None:
+            self.started = True
+            self.retained = key, target, report
+        else:
+            self.capture(key, target, report)
         return self.retained is not None
 
     def confirm_direct_counts(self, graph, key, target, report):
@@ -289,7 +320,13 @@ class LocalPilotResult:
         else:
             # A mean across rounds or a different invocation of this recipe
             # cannot identify the generation still on disk.
-            if self.retained and self.retained[0] == key and self._first_counts_digest:
+            if key in self._capacity:
+                from .execution_selection import confirmed_capacity_cohort
+
+                if len(trials) != 1 or not confirmed_capacity_cohort(selection, trials[0]):
+                    return None
+                digest, held, report = self._capacity[key]
+            elif self.retained and self.retained[0] == key and self._first_counts_digest:
                 _, held, report = self.retained
                 digest = self._first_counts_digest
             elif self._challenger and self._challenger[0] == key:
@@ -301,7 +338,7 @@ class LocalPilotResult:
             times = selection.get("compared_seconds") or {}
             elapsed = _seconds(report.get("bfs_seconds"))
             if (selection.get("timing_basis") != "native_seconds" or "external_trial" in report
-                    or selection.get("balanced_reference") != key or len(times) < 2
+                    or (key not in self._capacity and selection.get("balanced_reference") != key) or len(times) < 2
                     or not elapsed or times.get(key) != elapsed or len(trials) != 1
                     or trials[0].get("native_seconds") != elapsed or "external_trial" in trials[0]
                     or trials[0].get("reason") != report.get("reason")):
@@ -326,7 +363,8 @@ class LocalPilotResult:
         from copy import deepcopy
         from .execution_selection import _LOCAL_DIRECT_RESULTS, _SHORT_LOCAL_COUNTS, confirms_execution
 
-        measured = selection.get("status") == "MEASURED"
+        measured = selection.get("status") == "MEASURED" or (
+            selection.get("status") == "NO_ADMISSIBLE_MEMORY_GAIN" and selection.get("selected") in self._capacity)
         if measured:
             winner = self._winner(selection)
             if winner is None:
@@ -362,6 +400,7 @@ class LocalPilotResult:
         self._challenger = None
         self._quota_graph = None
         self.layouts.clear()
+        self._capacity.clear()
         selection["production_result_source"] = (
             "QUOTA_LIMITED_LOCAL_ARCHIVE_PILOT" if quota else
             "COMPLETED_MEASURED_PILOT" if measured else "COMPLETED_LOCAL_PILOT")

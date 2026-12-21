@@ -614,30 +614,9 @@ def _measured_counts_trial(selection, key, index, preset='balanced'):
                 'rank_geometry', 'admitted_batches', 'admitted_queue_capacities'))):
         return None
     if preset == 'maxmemory':
-        from .execution_selection import _choose_capacity_cohort
+        from .execution_selection import confirmed_capacity_cohort
 
-        names = selection.get('compared_candidates')
-        if (selection.get('balanced_reference_scope') != 'MATCHED_PILOT_COHORT'
-                or not isinstance(names, list) or len(names) != len(compared)
-                or set(names) != set(compared)):
-            return None
-        # Rebuild only the original, ordered full-work cohort. Never borrow a
-        # prefix, a cached timing, or a second launch with the same duration.
-        cohort = []
-        for name in names:
-            matches = [r for r in selection['attempts'] if r.get('candidate') == name
-                       and r.get('native_seconds') == compared[name]
-                       and r.get('scope') == 'FULL_BFS' and r.get('layer_sizes') == row['layer_sizes']
-                       and r.get('reason') in _FULL_REASONS
-                       and not r.get('comparison_excluded') and not r.get('reused_full_pilot')]
-            if len(matches) != 1 or not _seconds(compared[name]):
-                return None
-            cohort.append(dict(matches[0]))
-        reference = min(cohort, key=lambda r: r['native_seconds'])
-        if reference['candidate'] != selection.get('balanced_reference'):
-            return None
-        winner, decision = _choose_capacity_cohort(cohort[0], cohort, reference, 'native_seconds', 1.0, {})
-        if winner != key or decision['status'] != status:
+        if not confirmed_capacity_cohort(selection, row):
             return None
     return row
 

@@ -910,6 +910,40 @@ def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes
     return _choose_capacity_cohort(base, comparable, balanced, timing, margin, evidence)
 
 
+def confirmed_capacity_cohort(selection, row):
+    """Reproduce the original full-work decision before promoting retained output."""
+    key, status = selection.get("selected"), selection.get("status")
+    compared = selection.get("compared_seconds")
+    if (not isinstance(compared, dict) or len(compared) < 2 or not row.get("layer_sizes")
+            or row.get("candidate") != key or row.get("native_seconds") != compared.get(key)
+            or selection.get("scope") != "FULL_BFS" or selection.get("timing_basis") != "native_seconds"):
+        return False
+    names = selection.get('compared_candidates')
+    if (selection.get('balanced_reference_scope') != 'MATCHED_PILOT_COHORT'
+            or not isinstance(names, list) or len(names) != len(compared)
+            or set(names) != set(compared)):
+        return False
+    # Rebuild only the original, ordered full-work cohort. Never borrow a
+    # prefix, a cached timing, or a second launch with the same duration.
+    cohort = []
+    for name in names:
+        matches = [r for r in selection['attempts'] if r.get('candidate') == name
+                   and r.get('native_seconds') == compared[name]
+                   and r.get('scope') == 'FULL_BFS' and r.get('layer_sizes') == row['layer_sizes']
+                   and r.get('reason') in _FULL_REASONS
+                   and not r.get('comparison_excluded') and not r.get('reused_full_pilot')]
+        if len(matches) != 1 or not _seconds(compared[name]):
+            return False
+        cohort.append(dict(matches[0]))
+    reference = min(cohort, key=lambda r: r['native_seconds'])
+    if reference['candidate'] != selection.get('balanced_reference'):
+        return False
+    winner, decision = _choose_capacity_cohort(cohort[0], cohort, reference, 'native_seconds', 1.0, {})
+    if winner != key or decision['status'] != status:
+        return False
+    return True
+
+
 def _choose_capacity_cohort(base, comparable, balanced, timing, margin, evidence):
     """Apply the same capacity policy during selection and full-result publication."""
     # A separately requested Balanced run can select outside this cohort

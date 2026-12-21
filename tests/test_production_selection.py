@@ -704,3 +704,40 @@ def test_maxmemory_keeps_pilot_then_production_stops_on_completed_restart(tmp_pa
     assert plan["selected"] == "hash_index_hybrid"
     assert [(a["candidate"], a["completed_depth"]) for a in result["capacity_recovery"]["attempts"]] == [
         ("hash_index_mapped", 7), ("hash_index_hybrid", 9)]
+
+
+@pytest.mark.parametrize("peak, winner, status", [
+    (128, "other", "MEASURED"),
+    (256, "current", "NO_ADMISSIBLE_MEMORY_GAIN"),
+])
+def test_local_capacity_uses_exact_retained_winner(tmp_path, peak, winner, status):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    graph = SimpleNamespace(digest=lambda: "same-graph")
+    times = {"current": 0.3, "other": 0.5}
+    attempts = []
+    with ExitStack() as stack:
+        pilot = LocalPilotResult(stack, tmp_path / "out")
+        for key, elapsed in times.items():
+            folder = tmp_path / key
+            folder.mkdir()
+            data = json.dumps({"candidate": key}).encode()
+            (folder / "states.json").write_bytes(data)
+            report = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 2],
+                          graph_digest=graph.digest(), states_sha256=sha256(data).hexdigest(), bfs_seconds=elapsed)
+            attempts.append(dict(candidate=key, native_seconds=elapsed, reason=report["reason"],
+                                 scope="FULL_BFS", layer_sizes=[1, 2], physical_peak_scope="gpu",
+                                 physical_peak_bytes_by_rank=[256 if key == "current" else peak],
+                                 physical_devices_by_rank=["node:0"], physical_work_identity={"graph": "same"},
+                                 physical_baseline_bytes_by_rank=[32]))
+            pilot.capture_capacity(graph, key, folder, report)
+            assert not folder.exists()
+        selection = dict(status=status, selected=winner, balanced_reference="current",
+                         balanced_reference_scope="MATCHED_PILOT_COHORT", compared_candidates=list(times),
+                         timing_basis="native_seconds", compared_seconds=times, scope="FULL_BFS",
+                         matched_layer_sizes=[1, 2], attempts=attempts)
+        assert pilot.publish(dict(selection, attempts=attempts[:1])) is None
+        assert pilot.publish(selection)["bfs_seconds"] == times[winner]
+    assert json.loads((pilot.output / "states.json").read_bytes()) == {"candidate": winner}
+    assert not list(tmp_path.glob(".bfs-first-*"))
