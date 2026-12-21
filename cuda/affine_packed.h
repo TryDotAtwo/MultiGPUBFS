@@ -81,6 +81,9 @@ int mgbfs_segmented_affine_packed_output_abi_v1(void);
  * then publishes READY only if status[0]==0. The host checks the same descriptor
  * shape plus primality before enqueuing. Caller retains status/program arrays.
  * Subsequent kernels wait by ordinary same-stream ordering or a CUDA event. */
+/* Exact modular box over Z/qZ, without field inversion. */
+int mgbfs_segmented_affine_packed_validate_residue_v1(MgbfsAffinePackedProgramV1 program,
+ uint32_t* status, void* stream);
 int mgbfs_segmented_affine_packed_validate_v1(MgbfsAffinePackedProgramV1 program,
  uint32_t* status, void* stream);
 /* Same bounded scratch layout as mgbfs_segmented_batch_route_scratch_bytes.

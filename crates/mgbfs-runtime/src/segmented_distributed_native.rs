@@ -66,6 +66,10 @@ use window::WindowState;
 pub(crate) fn dense_bitmap_capability() -> bool {
     DenseFns::load().is_some()
 }
+pub(crate) fn affine_packed_residue_capability() -> bool {
+    affine_packed::residue_ready()
+}
+
 pub(crate) fn affine_packed_capability() -> bool {
     affine_packed::ready()
 }

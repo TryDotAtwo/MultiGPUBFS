@@ -79,6 +79,7 @@ type Decode = unsafe extern "C" fn(DecodeArgs, u32, *mut c_void) -> i32;
 #[derive(Clone, Copy)]
 struct Functions {
     validate: Validate,
+    residue: Option<Validate>,
     route: Route,
     decode: Decode,
 }
@@ -100,12 +101,16 @@ impl Functions {
                 return None;
             }
             Some(Self {
+                residue: symbol(b"mgbfs_segmented_affine_packed_validate_residue_v1\0"),
                 validate: symbol(b"mgbfs_segmented_affine_packed_validate_v1\0")?,
                 route: symbol(b"mgbfs_segmented_compact_affine_packed_route_v1\0")?,
                 decode: symbol(b"mgbfs_segmented_affine_packed_decode_v1\0")?,
             })
         }
     }
+}
+pub(super) fn residue_ready() -> bool {
+    Functions::load().and_then(|f| f.residue).is_some()
 }
 pub(super) fn ready() -> bool {
     Functions::load().is_some()
@@ -176,9 +181,16 @@ impl Device {
             decode_tables: upload(&host.tables, device, &mut arrays)?,
         };
         let status = Buffer::new(8, device)?;
-        crate::generic_native::checked!(mgbfs_segmented_affine_packed_validate_v1, unsafe {
-            (functions.validate)(program, status.ptr.cast(), stream)
-        })?;
+        if host.receipt["adapter"] == "matrix-residue" {
+            let validate = functions.residue.ok_or("AFFINE_PACKED_RESIDUE_ABI_REQUIRED")?;
+            crate::generic_native::checked!(mgbfs_segmented_affine_packed_validate_residue_v1, unsafe {
+                validate(program, status.ptr.cast(), stream)
+            })?;
+        } else {
+            crate::generic_native::checked!(mgbfs_segmented_affine_packed_validate_v1, unsafe {
+                (functions.validate)(program, status.ptr.cast(), stream)
+            })?;
+        }
         crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
             cudaStreamSynchronize(stream)
         })?;

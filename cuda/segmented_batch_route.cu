@@ -2048,7 +2048,15 @@ extern "C" int mgbfs_segmented_affine_packed_output_abi_v1(void){return MGBFS_AF
 
 extern "C" int mgbfs_segmented_affine_packed_validate_v1(MgbfsAffinePackedProgramV1 program,
  uint32_t* status,void* opaque_stream){
- if(!status||!affine_packed_shape(program)||!affine_packed_prime(program.prime))return int(cudaErrorInvalidValue);
+ if(!affine_packed_prime(program.prime))return int(cudaErrorInvalidValue);
+ return mgbfs_segmented_affine_packed_validate_residue_v1(program,status,opaque_stream);
+}
+
+// Row updates and decoding use modular sums/products only. The coordinate
+// compiler proves closure before upload. Shape and device checks still apply.
+extern "C" int mgbfs_segmented_affine_packed_validate_residue_v1(MgbfsAffinePackedProgramV1 program,
+ uint32_t* status,void* opaque_stream){
+ if(!status||!affine_packed_shape(program))return int(cudaErrorInvalidValue);
  const auto stream=static_cast<cudaStream_t>(opaque_stream);
  cudaError_t rc=cudaMemsetAsync(status,0,2*sizeof(uint32_t),stream);
  if(rc!=cudaSuccess)return int(rc);
