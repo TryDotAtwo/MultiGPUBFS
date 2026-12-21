@@ -738,6 +738,11 @@ def test_local_capacity_uses_exact_retained_winner(tmp_path, peak, winner, statu
                          timing_basis="native_seconds", compared_seconds=times, scope="FULL_BFS",
                          matched_layer_sizes=[1, 2], attempts=attempts)
         assert pilot.publish(dict(selection, attempts=attempts[:1])) is None
+        actual = next(row for row in attempts if row["candidate"] == winner)
+        assert pilot.publish(dict(selection, attempts=[*attempts, dict(actual)])) is None
+        alias = dict(actual, reused_full_pilot=True, wall_seconds=0.0)
+        assert pilot.publish(dict(selection, attempts=[*attempts, dict(alias, layer_sizes=[1])])) is None
+        selection["attempts"] = [*attempts, alias]
         assert pilot.publish(selection)["bfs_seconds"] == times[winner]
     assert json.loads((pilot.output / "states.json").read_bytes()) == {"candidate": winner}
     assert not list(tmp_path.glob(".bfs-first-*"))

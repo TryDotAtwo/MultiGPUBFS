@@ -313,7 +313,16 @@ class LocalPilotResult:
                 or selection.get("requested_result_contract", "LAYER_COUNTS") != "LAYER_COUNTS"
                 or selection.get("pilot_result_contract") == "STATE_ARCHIVE"):
             return None
-        trials = [r for r in selection.get("attempts", ()) if r["candidate"] == key]
+        # The final round may cite a completed screening launch. Only a
+        # fresh launch can own the retained files, and it must be unique.
+        rows = [r for r in selection.get("attempts", ()) if r["candidate"] == key]
+        trials = [r for r in rows if not r.get("reused_full_pilot")]
+        if len(trials) != 1:
+            return None
+        identity = ("scope", "reason", "layer_sizes", "native_seconds")
+        if any(r.get("comparison_excluded") or any(r.get(k) != trials[0].get(k) for k in identity)
+               for r in rows if r.get("reused_full_pilot")):
+            return None
         if (key in self.layouts and key in (pair.get("canonical"), pair.get("layout"))
                 and selection.get("final_round_skipped") == "COMPLETE_LAYOUT_LAUNCH_OVERHEAD"):
             digest, held, report = self.layouts[key]
