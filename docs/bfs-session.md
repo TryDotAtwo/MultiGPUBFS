@@ -641,7 +641,17 @@ the planner can skip directly to a smaller power-of-two subdivision.
 this changes the proposal. For example, starting from eight shards with
 ceilings of four and three on two GPUs allows a two-shard proposal if
 the owner layout permits it. No four-shard trial is needed. This estimate
-does not apply to compact packets. These estimates describe one allocation only.
+does not apply to compact packets.
+
+For compact packets with two producer tiles and three transmit and
+three receive slots, the planner checks both pool allocations against
+the reported wire record width, payload width, queue capacity and shard
+headers. When they match, `carousel_bytes_per_row` in the deficit record
+is the combined wire cost across the six slots. The retry caps both the
+producer batch and the queue. No credit is taken for headers, decode
+buffers or removing slots. If the pool sizes cannot be verified, only
+the independently priced producer tiles can contribute.
+These estimates describe one allocation only.
 The runtime still checks every subsequent segment and preserves the best
 committed prefix if none of the plans completes.
 
