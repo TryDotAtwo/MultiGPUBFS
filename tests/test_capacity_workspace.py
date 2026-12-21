@@ -615,5 +615,10 @@ def test_external_index_charges_history_and_tmpfs_before_mapped_sort(monkeypatch
     result = _external_index_arm(arm, mapped, 2, {})
     assert result.memory.workers.hash_index_host_bytes == str(3*mib)
     assert result.memory.workers.cold_history == history
+    tight = replace(arm, memory=replace(arm.memory, workers=replace(
+        worker, cold_history=replace(history, tmpfs_bytes=7*mib))))
+    resized = _external_index_arm(tight, mapped, 2, {}).memory.workers
+    assert resized.cold_history.tmpfs_bytes < 7*mib
+    assert int(resized.hash_index_host_bytes) + resized.cold_history.tmpfs_bytes <= 7*mib
     assert _external_index_arm(arm, mapped, 4, {}) is arm
     assert _external_index_arm(arm, mapped, 2, {"MGBFS_SEGMENT_HASH_HOST_BYTES": "0"}) is arm

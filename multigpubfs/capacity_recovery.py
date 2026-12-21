@@ -1212,8 +1212,22 @@ def _external_index_arm(arm, mapped, world, env):
         return arm
     # History scratch, tmpfs pages and mapped sort scratch + index must fit
     # together in the same quarter-node allowance, shared across all ranks.
-    pages = (history.tmpfs_bytes + (1 << 20)) if history.tmpfs_bytes is not None else 0
-    budget = min(int(cap), available // (4 * world) - history.ram_bytes - pages)
+    room = available // (4 * world) - history.ram_bytes
+    if history.tmpfs_bytes is not None:
+        # The original volume may consume the entire startup allowance.
+        # Reprice it before launch; native cgroup and mount checks still apply.
+        mib = 1 << 20
+        room -= mib
+        if room < 4 * mib:
+            return arm
+        target = min(int(cap), room // 4)
+        slack = min(32 * mib, room // 16)
+        pages = min(history.tmpfs_bytes, (room - target - slack) // mib * mib)
+        if pages < 2 * mib:
+            return arm
+        workers = replace(workers, cold_history=replace(history, tmpfs_bytes=pages))
+        room -= pages
+    budget = min(int(cap), room)
     if budget <= 0:
         return arm
     return replace(arm, memory=replace(arm.memory, workers=replace(
