@@ -2880,6 +2880,29 @@ def confirms_execution(selection, report):
                 selection.update(speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED")
                 selection.setdefault("live_admission", {}).update(
                     geometry_changed=True, legacy_capacity_changed=True, comparison_scope="ORIGINAL_PILOT_ONLY")
+        # A fully exported segmented traversal supplies its own capacity
+        # witness. Keep pilot timings scoped to the original allocation.
+        if (not matches and same_admission and queues and batches and complete
+                and pilot_contract == "STATE_ARCHIVE" and selection.get("scope") == "FULL_BFS"
+                and selection.get("production_archive_prefix_confirmed") is True
+                and selection.get("production_affine_packed_confirmed") is True
+                and selection.get("selected_affine_packed") is not None
+                and not selection.get("reused") and not allocation and pilot_pin is None
+                and _same_dense_launch_shape(geometry, live)):
+            from .distributed_launch import _live_hash_owner_plan, hash_archive_recipe, hash_recipe_storage
+
+            archive = report["state_archive"]
+            if (archive.get("archive_status") == "COMPLETE" and archived == list(actual)
+                    and archive.get("completed_through_depth") == len(actual) - 1
+                    and _live_hash_owner_plan(report, archive=True) and hash_archive_recipe(report)
+                    and hash_recipe_storage(report)):
+                selection["pilot_original_rank_geometry"] = geometry
+                selection["selected_rank_geometry"] = live
+                selection.update(production_performance_status="UNVERIFIED_AUTO_CAPACITY",
+                                 speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED",
+                                 production_geometry_source="COMPLETED_HASH_ARCHIVE",
+                                 production_pilot_geometry_matched=False)
+                matches = True
         selection["production_geometry_confirmed"] = matches
         if not matches:
             selection["production_performance_status"] = "UNVERIFIED_GEOMETRY"
