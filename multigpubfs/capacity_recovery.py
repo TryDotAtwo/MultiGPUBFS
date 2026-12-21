@@ -1231,7 +1231,7 @@ def _external_index_arm(arm, mapped, world, env):
     if budget <= 0:
         return arm
     return replace(arm, memory=replace(arm.memory, workers=replace(
-        workers, hash_index_host_bytes=str(budget))))
+        workers, hash_index_host_bytes=str(budget), hash_index_vram_bytes="0")))
 
 
 def local_recovery(output, report, execution, configs, admitted, launch, *, deadline, save_all_states,
@@ -1293,6 +1293,16 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 and any(a["candidate"] == "hash_index_mapped" and a.get("capacity_stop") == "SEGMENT_MEMORY_BUDGET"
                         for a in attempts)):
             arm = _external_index_arm(arm, configs.get("hash_index_mapped"), split_world, env or {})
+            if (arm.memory.workers.hash_index_vram_bytes == "0" and generators
+                    and "_batch" not in arm.memory.launch_options):
+                # Bound transient sort/decode buffers only with a mapped
+                # snapshot. The device-only variant is series-limited.
+                rows = next(a.get("workspace_by_rank") or () for a in attempts
+                            if a["candidate"] == "hash_index_mapped")
+                caps = [row.get("actual_queue_capacity") for row in rows]
+                if caps and len(caps) == split_world and all(type(n) is int and n >= generators for n in caps):
+                    options = dict(arm.memory.launch_options, _batch=min(caps))
+                    arm = replace(arm, memory=replace(arm.memory, launch_options=options))
         launch_options = {}
         if save_all_states:
             if archive_env is None:
