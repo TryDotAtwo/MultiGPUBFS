@@ -711,11 +711,22 @@ For small permutation or modular matrix actions, the selector can give
 the first screening round up to 64 layers within the existing deadline.
 It can use the smallest admitted rank domain, separate symbol counts for
 each group of positions connected by moves, or modular ranges with fixed
-entries removed. Groups that move together may have fewer reachable
+entries removed. For left matrix multiplication, each column is independent
+of the other columns. The selector marks entries changed at the start and
+propagates those marks to every row that reads them under any generator.
+Unmarked entries stay fixed under all words. Groups that move together may have fewer reachable
 combinations than this bound. It controls scheduling only. A completed result can be
 retained after checking the requested output. On a [65,536-state example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/e27582e8f1d2548db5a734c3b8ff14a439a58f75/docs/acceptance/2026-12-18-matrix-small)
 both presets finished in one pilot. This reduces selection overhead without
 establishing which untried plan would run fastest.
+
+The decision to reuse a complete first archive uses the observed time
+even when the graph exceeds the size limit for a deeper screening round.
+For a local balanced reference, native time up to 150 ms qualifies when
+the rest of the call took at least twice as long. For an external balanced
+reference the thresholds are 100 ms and four times as long. The same
+local timing rule also allows maxmemory to keep a verified full archive.
+These limits do not override the pilot deadline or extend a partial archive.
 
 A confirmed pilot memory refusal can also trigger a fresh choice, recorded
 in `execution_selection.pilot_capacity_replan`. In `capacity_recovery`,
