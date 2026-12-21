@@ -926,7 +926,7 @@ def _archive_restart_limits(width, report, volumes, history):
         return None
     # Workers can share a filesystem even across hosts. Count the smallest
     # live observation once, including any competing cold-history scratch.
-    share = (min(v["free"] for v in volumes) - sum(h["disk_bytes"] for h in history or ())) // world
+    available = min(v["free"] for v in volumes) - sum(h["disk_bytes"] for h in history or ())
     reserve = archive_finalization_reserve(width)
     limits = []
     for rank in range(world):
@@ -935,7 +935,7 @@ def _archive_restart_limits(width, report, volumes, history):
             row = report["state_archive"]["ranks"][rank]
             held = row["states"]["bytes"] + row["layers"]["bytes"]
         limit = volumes[rank]["limit"]
-        cap = share if limit is None else min(share, limit - held)
+        cap = available if limit is None else min(available, limit - held)
         if history:
             # This is the new writer's allowance, partitioned from scratch
             # at preflight. The retained generation was already charged to
@@ -944,6 +944,15 @@ def _archive_restart_limits(width, report, volumes, history):
         if cap < reserve + 8 * width + 256:
             return None
         limits.append(cap)
+    # Allocate the smallest caps first. A capped writer cannot consume
+    # its equal share, so the other ranks can use that free space without
+    # borrowing its quota. Local launches still take the common minimum.
+    for index, rank in enumerate(sorted(range(world), key=limits.__getitem__)):
+        share = available // (world - index)
+        if share < reserve + 8 * width + 256:
+            return None
+        limits[rank] = min(limits[rank], share)
+        available -= limits[rank]
     # A new owner map may redistribute states. Only the aggregate lower
     # bound is known until the new writer actually commits its layers.
     if report is not None and sum(limits) - world * reserve < sum(report["layer_sizes"]) * width * 8:

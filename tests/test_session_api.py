@@ -3226,3 +3226,25 @@ def test_public_memory_evidence_cannot_replace_capacity_receipt():
     assert compare_preset_runs(dict(b, graph_digest="other"), m)["status"] == "UNVERIFIED"
     m["production_gpu_memory"]["physical_peak_bytes_by_rank"].pop()
     assert compare_preset_runs(b, m)["status"] == "UNVERIFIED"
+
+
+
+def test_archive_retry_redistributes_unusable_share_without_spending_retained_quota():
+    from types import SimpleNamespace
+    from multigpubfs.capacity_recovery import ExternalArchiveRecovery
+    from multigpubfs.host_memory import archive_finalization_reserve
+
+    reserve = archive_finalization_reserve(1)
+    mb = 1 << 20
+    free = 2 * reserve + 11 * mb
+    cap = reserve + 11 * mb + 512
+    volumes = [dict(identity=["shared"], free=free, limit=cap) for _ in range(2)]
+    plan = dict(archive_volumes=volumes)
+    arm = SimpleNamespace(memory=SimpleNamespace(workers=SimpleNamespace(cold_history=None)))
+    retry = ExternalArchiveRecovery(".", 0, 1, plan, None)
+    report = dict(layer_sizes=[1, 10 * mb // 8 - 1], state_archive=dict(ranks=[
+        dict(states=dict(bytes=size * mb), layers=dict(bytes=512)) for size in (2, 8)]))
+    # Equal shares leave only 5.5 + 3 MiB for 10 MiB of already proven rows.
+    assert retry.budgets(report, volumes, arm) == [reserve + 8 * mb, reserve + 3 * mb]
+    volumes[1]["free"] = 2 * reserve + 10 * mb - 1
+    assert retry.budgets(report, volumes, arm) is None
