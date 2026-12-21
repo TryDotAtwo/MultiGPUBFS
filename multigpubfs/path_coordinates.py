@@ -96,6 +96,9 @@ def restore_path_state(state, evidence):
         if any(i >= len(symbols) for i in codes):
             raise ValueError("PATH_SYMBOL_LAYOUT")
         return [symbols[i] for i in codes]
+    if evidence["kind"] == "matrix_fixed_basis":
+        basis = restore_path_state(state, evidence["insert_constants"])
+        return restore_path_state(basis, evidence["expand_basis"])
     width, original = evidence["native_columns"], evidence["original_columns"]
     if evidence["schema"] != 1 or width < 1 or len(state) != evidence["rows"] * width:
         raise ValueError("PATH_COLUMN_LAYOUT")
@@ -300,7 +303,7 @@ def _omit_fixed_columns(graph, targets, representatives, mapping, best, budget):
 
 
 def compile_path_coordinates(graph, targets, *, maximum_work=None, deadline=None, byte_planes=False,
-                             bidirectional=False, omit_fixed=True):
+                             bidirectional=False, omit_fixed=True, combine_fixed=True):
     """Project a normalized graph and its entire ordered list of flat targets.
 
     Left multiplication applies the same dot product independently to each
@@ -354,10 +357,33 @@ def compile_path_coordinates(graph, targets, *, maximum_work=None, deadline=None
             budget = _Budget(maximum_work, deadline, None)
             linear = _linear_projection(graph, targets, action, start, distinct, budget)
             if omit_fixed and (linear is None or len(linear[0]) > 1):
-                smaller = _omit_fixed_columns(graph, targets, representatives, mapping,
-                                              distinct if linear is None else len(linear[0]), budget)
-                if smaller is not None:
-                    linear = smaller
+                fixed = _omit_fixed_columns(graph, targets, representatives, mapping, distinct, budget)
+                basis = linear
+                if fixed and (not basis or len(fixed[0]) < len(basis[0])):
+                    linear = fixed
+                if combine_fixed and fixed and basis:
+                    # Each selected column is itself a column of the original
+                    # state. Constant ones need no storage even inside X[:, J].
+                    selected, _, expansion = basis
+                    changing = set(fixed[0])
+                    live = [j for j in selected if representatives[mapping[j]] in changing]
+                    if live and len(live) < len(linear[0]):
+                        budget.charge(len(start) * (1 + len(targets)))
+                        slots = {j: i for i, j in enumerate(live)}
+                        constants = []
+                        for j in selected:
+                            if j not in slots:
+                                constants.append(start[j::width])
+                                slots[j] = -len(constants)
+                        insert = dict(schema=1, kind="matrix_fixed_columns", rows=rows,
+                                      original_columns=len(selected), native_columns=len(live),
+                                      native_state_elements=rows * len(live), fixed_columns=constants,
+                                      column_map=[slots[j] for j in selected])
+                        expand = dict(schema=1, rows=rows, original_columns=width,
+                                      native_columns=len(selected), native_state_elements=rows * len(selected),
+                                      **expansion)
+                        linear = (live, [tuple(_select(t, width, live)) for t in targets],
+                                  dict(kind="matrix_fixed_basis", insert_constants=insert, expand_basis=expand))
         except AffineBudgetExceeded:
             # A partial basis never replaces the independently proven copy map.
             pass

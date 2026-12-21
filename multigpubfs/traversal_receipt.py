@@ -472,8 +472,10 @@ def _column_graph(original, manifest):
         from .path_coordinates import compile_path_coordinates
 
         coordinates = manifest.get("coordinates")
-        fixed = isinstance(coordinates, dict) and coordinates.get("kind") == "matrix_fixed_columns"
-        native, _, proof = compile_path_coordinates(original, (), omit_fixed=fixed)
+        kind = coordinates.get("kind") if isinstance(coordinates, dict) else None
+        native, _, proof = compile_path_coordinates(
+            original, (), omit_fixed=kind in ("matrix_fixed_columns", "matrix_fixed_basis"),
+            combine_fixed=kind == "matrix_fixed_basis")
         encoding = _COLUMN_ENCODING
     if (proof is None or type(manifest.get("schema")) is not int or manifest["schema"] != 2
             or manifest.get("state_encoding") != encoding or "ranks" in manifest
@@ -553,6 +555,10 @@ def _column_decoder(proof):
 
         return lambda row: tuple(restore_synchronized(row, proof))
 
+    if proof["kind"] == "matrix_fixed_basis":
+        insert = _column_decoder(proof["insert_constants"])
+        expand = _column_decoder(proof["expand_basis"])
+        return lambda row: expand(insert(row))
     width = proof["native_columns"]
     if proof["kind"] == "matrix_fixed_columns":
         constants = proof["fixed_columns"]

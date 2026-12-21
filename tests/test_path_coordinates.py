@@ -316,3 +316,23 @@ def test_fixed_matrix_columns_keep_labelled_steps_and_reverse_targets():
     _, other, alternative = compile_path_coordinates(graph, [target], bidirectional=True)
     assert alternative is None or alternative["kind"] != "matrix_fixed_columns"
     assert restore_path_state(other[0], alternative) == target
+
+
+
+def test_constant_inside_linear_basis_keeps_reverse_roots_and_labels():
+    for modulus in (5, 6):
+        graph = GraphDefinition.matrix(2, 3, [([1, d, 0, 1], modulus) for d in (1, -1, 1)],
+                                       [1, 0, 1, 0, 1, 1])
+        targets = [graph.successor(graph.start, i) for i in range(3)]
+        native, roots, proof = compile_path_coordinates(graph, targets, bidirectional=True)
+        assert native.state_elements == 2 and proof["kind"] == "matrix_fixed_basis"
+        assert compile_path_coordinates(graph, targets, combine_fixed=False)[0].state_elements == 4
+        for i, root in enumerate(roots):
+            assert restore_path_state(root, proof) == targets[i]
+            for label in range(3):
+                child = native.successor(list(root), label)
+                assert restore_path_state(child, proof) == graph.successor(targets[i], label)
+        targets[0][0] = 2
+        targets[0][2] = 3
+        _, _, other = compile_path_coordinates(graph, targets)
+        assert other is None or other["kind"] != "matrix_fixed_basis"
