@@ -16,6 +16,13 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 The [package workflow](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50913065070)
 checked clean installations and installed APIs on CPU.
+The [published wheel on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/3da5a29/docs/acceptance/2026-12-22-wheel59)
+ran both presets through CayleyPy 0.2.0 with CPU Torch 2.8.0+cpu.
+All archived layer sets matched the independent traversal for 5,040 and
+362,880 vertices. Both dev58 and dev59 returned the completed pilot
+in the balanced comparison. The new resident startup condition was
+not needed in that run.
+
 This Python update uses the same native GPU components as dev58.
 For a short local traversal with an archive, the selector can keep a
 completed pilot even when starting another worker becomes cheaper.
