@@ -189,38 +189,46 @@ def _compact_plan(world, batch, generators):
                 batch=batch, queue_capacity=max(generators, (batch * generators + world - 1) // world))
 
 
-@pytest.mark.parametrize("finish", ["complete", "shallower", "refused"])
+@pytest.mark.parametrize("finish", ["complete", "shallower", "refused", "ram-return"])
 def test_nearest_preserves_mapped_prefix_at_packet_floor(tmp_path, monkeypatch, resources, finish):
     pytest.importorskip("pyarrow")
     from multigpubfs.process_control import NativeGraphAdmissionError
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     calls = []
+    recovered = finish == "ram-return"
+    if recovered:
+        monkeypatch.setattr(path_capacity, "mapped_hash_inventory",
+                            lambda: ("host", 128 << 20) if len(calls) >= 3 else None)
 
     def run(graph, output, **options):
         env = options["_native_env"]
         calls.append(env.get("MGBFS_SEGMENT_QUEUE_CAP"))
-        if len(calls) == 3:
-            assert output.name == "packet-floor"
+        if recovered and len(calls) <= 3:
+            assert "MGBFS_SEGMENT_HASH_HOST_BYTES" not in env
+        if len(calls) == (4 if recovered else 3):
+            assert output.name == ("packet-mapped-floor" if recovered else "packet-floor")
             assert env["MGBFS_SEGMENT_HASH_HOST_BYTES"] == str(8 << 20)
             if finish == "refused":
                 raise NativeGraphAdmissionError("refused", "GENERIC_DISTRIBUTED_HEADROOM")
-            if finish == "complete":
+            if finish == "complete" or recovered:
                 return _nearest(found=True)
             return dict(_nearest(), search_confirmed_through_depth=None)
         output.mkdir()
         return dict(_nearest(), search_confirmed_through_depth=None if len(calls) == 1 else 0,
                     path_packet_plan=dict(world=2, generators=1,
-                                          admitted_queue_rows=2048 if len(calls) == 1 else 32))
+                                          admitted_queue_rows={1: 2048, 2: 32}.get(len(calls), 1)))
 
     monkeypatch.setattr(launch, "run_graph", run)
     result = path_search.solve(
         graph, targets=[[1, 0]], direction="bidirectional", output=tmp_path, max_seconds=60,
         preset="maxmemory", native=("mgbfs", resources, (0, 1), True))
-    assert calls == [None, "1024", "1"]
+    assert calls == [None, "1024", "1"] + (["1"] if recovered else [])
     history = result.report["path_capacity_recovery"]["nearest"]
-    assert history["selected_attempt"] == (2 if finish == "complete" else 1)
-    if finish == "complete":
+    assert history["selected_attempt"] == (3 if recovered else 2 if finish == "complete" else 1)
+    if recovered:
+        assert history["attempts"][2]["next_index_reason"] == "RAM_BUDGET_RECOVERED"
+    if finish == "complete" or recovered:
         assert [row["generator_ids"] for row in result.iter_paths()] == [[0]]
     else:
         assert result.status == "INCOMPLETE" and result.report["search_confirmed_through_depth"] == 0

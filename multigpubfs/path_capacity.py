@@ -9,6 +9,7 @@ from .memory_admission import mapped_hash_index_available, mapped_hash_index_bud
 _REPLAY = "mapped-index"
 _QUEUE_REPLAY = "queue-only"
 _FLOOR = "packet-floor"
+_MAPPED_FLOOR = "packet-mapped-floor"
 _SHRUNK = "packet-reduced"
 _PRESEED = "REPLAN_BEFORE_SEED"
 DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
@@ -63,6 +64,8 @@ def _common_directory(choices):
 
 
 def _packet_directory(trial, rows, generators):
+    if rows == generators:
+        return _MAPPED_FLOOR
     return _SHRUNK if trial == 0 and rows // 2 >= 32 * generators else _FLOOR
 
 
@@ -85,9 +88,9 @@ def window_root(root, receipt):
     history = receipt.get("path_capacity_recovery", {})
     # A refused graph plan normally leaves the original location available.
     # A local communication rehearsal may already have used its evidence path.
-    if history.get("selected_attempt") in (2, 3):
+    if history.get("selected_attempt") in (2, 3, 4):
         name = history.get("selected_directory", _FLOOR)
-        if name not in (_SHRUNK, _FLOOR, _SHRUNK + "-fresh", _FLOOR + "-fresh"):
+        if name not in (_SHRUNK, _FLOOR, _MAPPED_FLOOR, _SHRUNK + "-fresh", _FLOOR + "-fresh", _MAPPED_FLOOR + "-fresh"):
             raise RuntimeError("PATH_CAPACITY_REPLAY_DIRECTORY")
         return Path(root) / name
     if history.get("selected_attempt") == 1:
@@ -285,6 +288,9 @@ def _proposal(rows, window, first, bidirectional):
         return {"blocked": "WORK_DEADLINE"}
     # One limit per arena. A bidirectional query keeps both sides live.
     mapped_reason = next((row["mapped_index_blocked"] for row in rows if row.get("mapped_index_blocked")), None)
+    # A missing capability on any rank outranks transient RAM evidence.
+    if any(row.get("mapped_index_blocked") == "MAPPED_INDEX_UNAVAILABLE" for row in rows):
+        mapped_reason = "MAPPED_INDEX_UNAVAILABLE"
     if not mapped_reason:
         budget = _arena_budget([row["host"] for row in rows], bidirectional)
         if not budget:
@@ -712,7 +718,10 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
 
     # A graph-plan refusal already tested minimum storage. A launched
     # generation can instead fail while allocating a larger packet.
-    for trial in range(3):
+    # Allow one placement change at minimum packet size if the original
+    # collective lacked RAM evidence. Never retry an identical mapped plan.
+    reconsider = queue_only and plan.get("mapped_index_blocked") in ("RAM_UNVERIFIED", "RAM_BUDGET")
+    for trial in range(4):
         requested_limits = _requested_limits(plan)
         replay = launch(folder, plan)
         if replay is None:
@@ -735,7 +744,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                  if nearest else "graph_completed_through_depth" in replay)
             and replay.get("path_packet_plan") is not None
         )
-        if trial == 2 or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count:
+        if trial == 3 or (not reconsider and (
+                trial == 2 or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count)):
             break
         if search_stop:
             if _prefer_replay(best, replay, window, target_count, generator_count):
@@ -749,7 +759,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # A drained generation releases its index, but retained output and
         # other jobs may have changed node headroom since the first vote.
         mapped = "MGBFS_SEGMENT_HASH_HOST_BYTES" in plan["env"]
-        host = mapped_hash_inventory() if mapped and rows and rows > generator_count else None
+        refresh = rows and (reconsider or (mapped and rows > generator_count))
+        host = mapped_hash_inventory() if refresh else None
         seconds = remaining()
         if store is not None:
             key = f"path-replan/packet-{trial}"
@@ -770,7 +781,9 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         if rows is None:
             return blocked("PACKET_PLAN_UNVERIFIED")
         attempt["admitted_queue_rows"] = rows
-        if rows <= generator_count:
+        live = agreed["ram"] if store is not None else _arena_budget([host] * world, bidirectional)
+        remap = reconsider and bool(live)
+        if rows < generator_count or (rows == generator_count and not remap):
             return blocked("NO_DISTINCT_PACKET_PLAN")
         if seconds is not None and seconds <= 0:
             return blocked("WORK_DEADLINE")
@@ -822,8 +835,13 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         directory += suffix
         folder = Path(output) / directory
         next_env = {**plan["env"], _QUEUE_CAP: str(cap)}
-        if mapped:
-            live = agreed["ram"] if store is not None else _arena_budget([host] * world, bidirectional)
+        if remap:
+            next_env.update(MGBFS_SEGMENT_HASH_HOST_BYTES=str(live), MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES="0")
+            if initial is not None and _requested_limits(initial) == _requested_limits({"env": next_env}):
+                return blocked("NO_DISTINCT_PACKET_PLAN")
+            queue_only = reconsider = False
+            attempt["next_index_reason"] = "RAM_BUDGET_RECOVERED"
+        elif mapped:
             previous = int(next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"])
             if not live:
                 del next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"]
@@ -833,7 +851,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             elif live < previous:
                 next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"] = str(live)
                 attempt["next_index_reason"] = "RAM_BUDGET_REDUCED"
-        plan = dict(plan, seconds=seconds, packet_phase="path-reduced" if reduced else "path-floor",
+        phase = "path-reduced" if reduced else "path-floor"
+        plan = dict(plan, seconds=seconds, packet_phase="path-mapped-floor" if rows == generator_count else phase,
                     env=next_env)
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
         return blocked("WORK_DEADLINE")
