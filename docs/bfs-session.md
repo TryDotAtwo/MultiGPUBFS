@@ -654,8 +654,12 @@ failed segment, not a prediction of the remaining traversal size.
 If the first run stops before reporting usable hash queue sizes, local
 and cluster maxmemory can derive smaller queues from a later attempt.
 An admitted RAM index can be paired with those queues even when its
-original queues exhausted capacity. The combined plan needs a fresh
-memory check on every rank. Inspect `capacity_recovery.workspace.observed_on`
+original queues exhausted capacity. A rejected GPU-index plan with the
+same queue dimensions does not exclude that combination. In this case
+`capacity_recovery.workspace.resident_resize` reports `NOT_AVAILABLE`.
+An equivalent configuration already admitted under another name can
+supply the plan. A refusal alone cannot. The combined plan needs a
+fresh memory check on every rank. Inspect `capacity_recovery.workspace.observed_on`
 for the source attempt and `mapped_candidate` for the proposed combination.
 Only the attempt history and selected result establish what ran.
 
