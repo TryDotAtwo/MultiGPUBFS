@@ -348,7 +348,7 @@ def test_affine_column_offset_with_no_fixed_input_column(modulus):
     for root, target in zip(roots, targets):
         assert restore_path_state(root, proof) == target
         for label in range(3):
-            child = native.successor(root, label)
+            child = native.successor(list(root), label)
             assert restore_path_state(child, proof) == graph.successor(target, label)
     targets[0][1] += 1
     assert compile_path_coordinates(graph, targets)[2] is None
