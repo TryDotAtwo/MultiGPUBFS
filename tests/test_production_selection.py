@@ -709,6 +709,7 @@ def test_maxmemory_keeps_pilot_then_production_stops_on_completed_restart(tmp_pa
 @pytest.mark.parametrize("peak, winner, status", [
     (128, "other", "MEASURED"),
     (256, "current", "NO_ADMISSIBLE_MEMORY_GAIN"),
+    (None, "current", "PHYSICAL_PEAK_UNAVAILABLE"),
 ])
 def test_local_capacity_uses_exact_retained_winner(tmp_path, peak, winner, status):
     from hashlib import sha256
@@ -728,8 +729,9 @@ def test_local_capacity_uses_exact_retained_winner(tmp_path, peak, winner, statu
                           graph_digest=graph.digest(), states_sha256=sha256(data).hexdigest(), bfs_seconds=elapsed)
             attempts.append(dict(candidate=key, native_seconds=elapsed, reason=report["reason"],
                                  scope="FULL_BFS", layer_sizes=[1, 2], physical_peak_scope="gpu",
-                                 physical_peak_bytes_by_rank=[256 if key == "current" else peak],
-                                 physical_devices_by_rank=["node:0"], physical_work_identity={"graph": "same"},
+                                 physical_peak_bytes_by_rank=[256 if key == "current" else peak or 128],
+                                 physical_devices_by_rank=["node:1" if peak is None and key != "current" else "node:0"],
+                                 physical_work_identity={"graph": "same"},
                                  physical_baseline_bytes_by_rank=[32]))
             pilot.capture_capacity(graph, key, folder, report)
             assert not folder.exists()
@@ -744,6 +746,9 @@ def test_local_capacity_uses_exact_retained_winner(tmp_path, peak, winner, statu
         assert pilot.publish(dict(selection, attempts=[*attempts, dict(alias, layer_sizes=[1])])) is None
         selection["attempts"] = [*attempts, alias]
         assert pilot.publish(selection)["bfs_seconds"] == times[winner]
+        if peak is None:
+            assert selection["production_result_source"] == "COMPLETED_UNRATED_LOCAL_PILOT"
+            assert selection["speed_status"] == selection["production_performance_status"] == "UNVERIFIED"
     assert json.loads((pilot.output / "states.json").read_bytes()) == {"candidate": winner}
     assert not list(tmp_path.glob(".bfs-first-*"))
 

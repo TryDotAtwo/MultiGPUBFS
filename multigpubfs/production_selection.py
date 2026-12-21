@@ -374,7 +374,11 @@ class LocalPilotResult:
 
         measured = selection.get("status") == "MEASURED" or (
             selection.get("status") == "NO_ADMISSIBLE_MEMORY_GAIN" and selection.get("selected") in self._capacity)
-        if measured:
+        # Incompatible device baselines invalidate the memory comparison,
+        # not the exact counts already produced by the ordinary plan.
+        retained_base = (selection.get("status") == "PHYSICAL_PEAK_UNAVAILABLE"
+                         and selection.get("selected") == "current" and "current" in self._capacity)
+        if measured or retained_base:
             winner = self._winner(selection)
             if winner is None:
                 return None
@@ -400,17 +404,23 @@ class LocalPilotResult:
                 self._check_archive(self._quota_graph, held, report)
             except RuntimeError as error:
                 raise NativeSelectionError(selection, "ARCHIVE_QUOTA_OUTPUT_INVALID") from error
-        if key != selection["selected"] or not confirms_execution(deepcopy(selection), report):
+        proof = deepcopy(selection)
+        if retained_base:
+            proof["production_result_source"] = "COMPLETED_UNRATED_LOCAL_PILOT"
+        if key != selection["selected"] or not confirms_execution(proof, report):
             raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
         if self.output.exists():
             raise FileExistsError(self.output)
         held.rename(self.output)
+        if retained_base:
+            selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         self.retained = None
         self._challenger = None
         self._quota_graph = None
         self.layouts.clear()
         self._capacity.clear()
         selection["production_result_source"] = (
+            "COMPLETED_UNRATED_LOCAL_PILOT" if retained_base else
             "QUOTA_LIMITED_LOCAL_ARCHIVE_PILOT" if quota else
             "COMPLETED_MEASURED_PILOT" if measured else "COMPLETED_LOCAL_PILOT")
         return report

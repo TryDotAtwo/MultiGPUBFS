@@ -2892,6 +2892,14 @@ def confirms_execution(selection, report):
                 return False
         elif archive is not None:
             return False
+    elif (selection["status"] == "PHYSICAL_PEAK_UNAVAILABLE"
+          and selection.get("production_result_source") == "COMPLETED_UNRATED_LOCAL_PILOT"):
+        if (selected != "current" or selection.get("reused") or not expected or not complete
+                or selection.get("scope") != "FULL_BFS" or report.get("reason") not in _FULL_REASONS
+                or requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE"
+                or report.get("state_archive") is not None or "external_trial" in report):
+            return False
+        selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
     elif selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
         return False
     domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
