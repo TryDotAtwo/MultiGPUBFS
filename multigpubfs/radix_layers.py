@@ -1,7 +1,7 @@
 """Certified matrix orbits indexed by the value of a radix word."""
 
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations, product
 from math import comb, gcd
 
@@ -360,6 +360,7 @@ class PhasedRadixLayers:
     positions: tuple
     phases: tuple
     cycle_start: int = 0
+    shear: tuple = ()
     backend = "analytic_matrix_phased_radix"
 
     @property
@@ -395,6 +396,8 @@ class PhasedRadixLayers:
             state = list(self.base.decode(value))
             for i, x in zip(self.positions, phase):
                 state[i] = x
+            for dst, terms in self.shear:
+                state[dst] = (state[dst]+sum(t*state[i] for i,t in terms)) % self.base.modulus
             yield tuple(state)
 
     def archive_blocks(self, depth):
@@ -410,16 +413,24 @@ class PhasedRadixLayers:
         for block in self.base._blocks(*self.interval(depth)):
             rows = np.frombuffer(block, dtype="<i8").reshape(-1, len(self.base.differences[0])).copy()
             rows[:, self.positions] = phase
+            for dst, terms in self.shear:
+                for i, t in terms:
+                    rows[:, dst] += t*rows[:, i]
+                rows[:, dst] %= self.base.modulus
             yield rows.tobytes()
 
     def path_targets(self, targets, check):
         indices = {state: i for i, state in enumerate(self.phases)}
         for index, target in targets:
             check()
-            phase = indices.get(tuple(target[i] for i in self.positions))
+            projected = list(target)
+            if any(not 0 <= target[dst] < self.base.modulus for dst, _ in self.shear):
+                continue
+            for dst, terms in self.shear:
+                projected[dst] = (target[dst]-sum(t*target[i] for i, t in terms)) % self.base.modulus
+            phase = indices.get(tuple(projected[i] for i in self.positions))
             if phase is None:
                 continue
-            projected = list(target)
             for i in self.positions:
                 projected[i] = 0
             for d, _, _, value in self.base.path_targets([(index, projected)], check):
@@ -439,6 +450,86 @@ class PhasedRadixLayers:
         yield from self.base.words(value, length, check)
 
     nearest = RadixLayers.nearest
+
+
+def _unit_solution(equations, width, q, check):
+    """Try unit pivots only. Verify the solution even on composite moduli."""
+    pivots = {}
+    for coeff, rhs in equations:
+        check()
+        row = [*coeff, rhs]
+        for j, basis in pivots.items():
+            if row[j] % q:
+                row = [(x-row[j]*y) % q for x, y in zip(row, basis)]
+        j = next((i for i in range(width) if gcd(row[i], q) == 1), None)
+        if j is not None:
+            inv = pow(row[j], -1, q)
+            pivots[j] = [x*inv % q for x in row]
+        elif not any(x % q for x in row[:-1]) and row[-1] % q:
+            return None
+    result = [0]*width
+    for j, row in reversed(pivots.items()):
+        result[j] = (row[-1] - sum(x*y for x, y in zip(row, result))) % q
+    if all((sum(x*y for x, y in zip(coeff, result))-rhs) % q == 0 for coeff, rhs in equations):
+        return result
+
+
+def _mixed_phase_product(graph, check, q, n, moves, origin):
+    """Find a clock h = z - t X for a sink row z, with other rows X."""
+    if n > 16:
+        return None
+    cols = len(origin) // n
+    matrices = [move["matrix"] for move in moves]
+    fixed = {i for i in range(n) if all(
+        all((m[i*n+j] - int(i == j)) % q == 0 for j in range(n)) for m in matrices)}
+    for z in range(n):
+        check()
+        variables = [i for i in range(n) if i != z and i not in fixed]
+        if not variables or z in fixed:
+            continue
+        a = matrices[0][z*n+z] % q
+        if any((m[i*n+z] - (a if i == z else 0)) % q for m in matrices for i in range(n)):
+            continue
+        # For X'=A X and z'=a z+r X require t(A-aI)=r on
+        # variable columns. On fixed columns only the differences
+        # between labels must vanish, allowing a common clock offset.
+        equations = []
+        for m in matrices:
+            for j in variables:
+                equations.append(([m[i*n+j] - a*(i == j) for i in variables], m[z*n+j]))
+            if m is not matrices[0]:
+                for j in sorted(fixed):
+                    equations.append(([m[i*n+j]-matrices[0][i*n+j] for i in variables],
+                                      m[z*n+j]-matrices[0][z*n+j]))
+        solution = _unit_solution(equations, len(variables), q, check)
+        if not solution or not any(solution):
+            continue
+        terms = [(i, t if 2*t <= q else t-q) for i, t in zip(variables, solution) if t]
+        if (1 + sum(abs(t) for _, t in terms))*(q-1) > I64_MAX:
+            continue
+        transformed = []
+        for m in matrices:
+            check()
+            row = [(m[z*n+j]-sum(t*m[i*n+j] for i, t in terms)) % q if j in fixed
+                   else a if j == z else 0 for j in range(n)]
+            if sum(row)*(q-1) > I64_MAX:
+                break
+            matrix = list(m)
+            matrix[z*n:(z+1)*n] = row
+            transformed.append((matrix, q))
+        if len(transformed) != len(matrices):
+            continue
+        seed = list(origin)
+        shear = []
+        for c in range(cols):
+            dst = z*cols+c
+            offsets = tuple((i*cols+c, t) for i, t in terms)
+            seed[dst] = (seed[dst]-sum(t*seed[i] for i, t in offsets)) % q
+            shear.append((dst, offsets))
+        changed = graph.matrix(n, cols, transformed, seed)
+        plan = _phase_product(changed, check, q, n, changed._data["action"]["generators"], seed)
+        if plan is not None:
+            return replace(plan, shear=tuple(shear))
 
 
 def _phase_product(graph, check, q, n, moves, origin):
@@ -536,7 +627,8 @@ def compile_radix_layers(graph, check, *, _phases=True):
     if scaled is not None:
         return scaled
     if _phases and origin not in groups and b >= 2:
-        return _phase_product(graph, check, q, n, moves, origin)
+        return (_phase_product(graph, check, q, n, moves, origin)
+                or _mixed_phase_product(graph, check, q, n, moves, origin))
     if b < 2 or b > q or origin not in groups:
         return None
     # Changing projection cannot change the decoder for a fixed digit order.
