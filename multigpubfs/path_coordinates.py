@@ -154,7 +154,21 @@ def _ring_factor(action, start, distinct, budget, *, differences=None):
     if differences is not None:
         start = differences
         rows = len(start) // width
-    reduced = [[x % q for x in row] for row in _as_rows(start, width)]
+    divisor = 1
+    if differences is not None:
+        # D = g E modulo q. D[:, J] C = D iff E[:, J] C = E mod q/g.
+        # Only the coefficient search changes ring. Keep the original
+        # modulus for verification, offsets, target checks and native steps.
+        budget.charge(len(start))
+        divisor = q
+        for value in start:
+            divisor = gcd(divisor, value)
+            if divisor == 1:
+                break
+        if divisor == q:
+            return None
+        q //= divisor
+    reduced = [[(x // divisor) % q for x in row] for row in _as_rows(start, width)]
     selected = []
     for k in range(rows):
         # A skipped nonunit column can acquire a unit after elimination.

@@ -357,3 +357,21 @@ def test_affine_column_offset_with_no_fixed_input_column(modulus):
 def test_affine_column_relation_must_hold_for_all_labels():
     graph = GraphDefinition.matrix(2, 2, [([1, 1, 0, 1], 5), ([1, 0, 1, 1], 5)], [0, 1, 1, 1])
     assert compile_path_coordinates(graph, [])[2] is None
+
+
+
+@pytest.mark.parametrize("modulus,step", [(6, 2), (12, 4), (0, -2)])
+def test_nonunit_differences_reduce_only_the_coefficient_search(modulus, step):
+    graph = GraphDefinition.matrix(2, 2, [([1, d, 0, 1], modulus) for d in (step, -step)],
+                                   [0, 1, 1, 2])
+    target = graph.successor(graph.start, 0)
+    native, roots, proof = compile_path_coordinates(graph, [target], bidirectional=True)
+    assert proof["kind"] == "matrix_affine_columns" and native.state_elements == 2
+    assert proof["modulo"] == modulus and native.action["generators"] == graph.action["generators"]
+    assert restore_path_state(roots[0], proof) == target
+    for label in range(2):
+        child = native.successor(list(roots[0]), label)
+        assert restore_path_state(child, proof) == graph.successor(target, label)
+    if modulus:
+        target[1] = (target[1] + 3) % modulus
+        assert compile_path_coordinates(graph, [target])[2] is None

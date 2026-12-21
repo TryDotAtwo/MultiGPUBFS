@@ -895,6 +895,10 @@ exactly and computes `K = X - X[:, J] C`. Thus `G K = K` for each label,
 so after any word W the decoder recovers `W X = (W X[:, J]) C + K`.
 The `matrix_affine_columns` plan uses this identity only when it saves
 additional columns and reconstructs every requested target exactly.
+If every entry of D shares a divisor g with the modulus q, the compiler
+searches for coefficients using D/g modulo q/g. It checks the resulting
+identity on D modulo q. Stored states and transitions retain the original
+arithmetic, including signed wrapping for q = 2^64.
 Over composite moduli the search uses invertible pivots and can miss
 valid reductions. A partial factorization cannot authorize compression.
 Existing archives use the decoder selected when they were written.
