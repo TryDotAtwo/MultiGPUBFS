@@ -270,6 +270,12 @@ def _lineage_replay_floor(receipt, charges):
     return floor
 
 
+def _arena_budget(hosts, bidirectional):
+    if any(host is None for host in hosts):
+        return 0
+    return mapped_hash_index_budget(hosts) // (2 if bidirectional else 1)
+
+
 def _proposal(rows, window, first, bidirectional):
     for row in rows:
         if row.get("blocked"):
@@ -280,7 +286,7 @@ def _proposal(rows, window, first, bidirectional):
     # One limit per arena. A bidirectional query keeps both sides live.
     mapped_reason = next((row["mapped_index_blocked"] for row in rows if row.get("mapped_index_blocked")), None)
     if not mapped_reason:
-        budget = mapped_hash_index_budget([row["host"] for row in rows]) // (2 if bidirectional else 1)
+        budget = _arena_budget([row["host"] for row in rows], bidirectional)
         if not budget:
             mapped_reason = "RAM_BUDGET"
     if mapped_reason:
@@ -740,17 +746,22 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         elif code not in DRAINED_PATH_CODES or replay != drained_path_refusal(code, world, plan["window"]):
             break
         rows = _admitted_packet_rows(folder, {**env, **plan["env"]}, world, generator_count, replay)
+        # A drained generation releases its index, but retained output and
+        # other jobs may have changed node headroom since the first vote.
+        mapped = "MGBFS_SEGMENT_HASH_HOST_BYTES" in plan["env"]
+        host = mapped_hash_inventory() if mapped and rows and rows > generator_count else None
         seconds = remaining()
         if store is not None:
             key = f"path-replan/packet-{trial}"
             choices = (0 if rows is None else
                        _directory_choices(output, _packet_directory(trial, rows, generator_count)))
-            store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "choices": choices})
+            store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "choices": choices, "host": host})
             if rank == 0:
                 votes = [store.get(f"{key}/{i}") for i in range(world)]
                 limits = [v["seconds"] for v in votes if v["seconds"] is not None]
                 store.put(f"{key}/budget", dict(seconds=min(limits, default=None),
                           suffix=_common_directory(v["choices"] for v in votes),
+                          ram=_arena_budget([v.get("host") for v in votes], bidirectional),
                           rows=rows if all(v["rows"] == rows for v in votes) else None))
             agreed = store.get(f"{key}/budget")
             seconds, rows = agreed["seconds"], agreed["rows"]
@@ -810,8 +821,20 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             return blocked("PATH_CAPACITY_UNRETIRED_OUTPUT")
         directory += suffix
         folder = Path(output) / directory
+        next_env = {**plan["env"], _QUEUE_CAP: str(cap)}
+        if mapped:
+            live = agreed["ram"] if store is not None else _arena_budget([host] * world, bidirectional)
+            previous = int(next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"])
+            if not live:
+                del next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"]
+                next_env.pop("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", None)
+                queue_only = True
+                attempt["next_index_reason"] = "NO_VERIFIED_RAM_BUDGET"
+            elif live < previous:
+                next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"] = str(live)
+                attempt["next_index_reason"] = "RAM_BUDGET_REDUCED"
         plan = dict(plan, seconds=seconds, packet_phase="path-reduced" if reduced else "path-floor",
-                    env={**plan["env"], _QUEUE_CAP: str(cap)})
+                    env=next_env)
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
         return blocked("WORK_DEADLINE")
     if replay.get("native_path_admission", {}).get("launched") is True:

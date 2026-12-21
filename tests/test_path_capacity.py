@@ -943,7 +943,9 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         if key == "path-replan/observation/1" and scenario == "rank_occupied":
             return dict(records["path-replan/observation/0"], choices={"mapped-index": 0, "queue-only": 3})
         if key == "path-replan/packet-0/1" and scenario == "floor_empty":
-            return dict(records["path-replan/packet-0/0"], choices=2)
+            return dict(records["path-replan/packet-0/0"], choices=2, host=None)
+        if key == "path-replan/packet-0/1" and scenario == "floor_window":
+            return dict(records["path-replan/packet-0/0"], host=("host", 64 << 20))
         if key == "path-replan/packet-0/1" and scenario == "floor_occupied":
             return dict(records["path-replan/packet-0/0"], choices=0)
         if key == "path-replan/observation/1" and scenario == "cold_risk_drift":
@@ -998,6 +1000,8 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         assert env.get("MGBFS_SEGMENT_QUEUE_CAP") == (None, "2048", "1024")[len(admissions)-1]
         root = Path(command[6])
         root.mkdir()
+        if scenario == "floor_empty" and len(jobs) == 2:
+            assert "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" not in env
         if floor and len(jobs) == 1:
             return failed_worker(command, root)
         if rank_refusal:
@@ -1096,7 +1100,8 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         if before_seed:
             assert history["mode"] == "REPLAN_BEFORE_SEED"
             if floor:
-                assert admissions == [None, str(16 << 20), str(16 << 20)] and jobs == admissions[1:]
+                expected = None if scenario == "floor_empty" else str(8 << 20)
+                assert admissions == [None, str(16 << 20), expected] and jobs == admissions[1:]
                 assert "path-replay/config" in records and "path-reduced/config" in records
                 assert history["selected_attempt"] == 2 and result["graph_completed_through_depth"] == 1
                 name = "packet-reduced-fresh" if scenario == "floor_empty" else "packet-reduced"
