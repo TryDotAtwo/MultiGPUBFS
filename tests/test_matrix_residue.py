@@ -527,7 +527,7 @@ def test_phased_radix_archive_and_labelled_paths(tmp_path, q, scale, offset):
         assert result.report["backend"] == "analytic_matrix_phased_radix"
         assert result.bfs_completed and list(result.layer_sizes) == list(map(len, layers))
         for depth, layer in enumerate(layers):
-            assert set(result.iter_states(depth)) == set(layer)
+            assert set(result.iter_states(depth)) == set(map(tuple, layer))
         nearest = session.solve(graph, targets=goals, goal_mode="nearest")
         witness, = nearest.iter_paths()
         assert witness["length"] == distance and (witness["target_index"], tuple(witness["generator_ids"])) in expected
