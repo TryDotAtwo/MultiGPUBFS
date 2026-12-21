@@ -3006,6 +3006,30 @@ def test_maxmemory_remeasures_peaks_at_the_shared_committed_checkpoint(completed
     assert evidence["scope"] == "MATCHED_PREFIX"
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_maxmemory_does_not_repeat_fully_capacity_stopped_screen(timeout):
+    candidates = ("baseline", "fast", "other", "low_peak")
+    launches = []
+
+    def launch(candidate, target, depth, phase_end):
+        launches.append(candidate)
+        if timeout and candidate == "fast":
+            raise ProfileBudgetExpired("no committed capacity evidence")
+        return dict(_prefix_report(16, 1.0), reason="RESOURCE_10",
+                    segment_memory_by_rank=[{"resource_detail": {
+                        "reason": "hash_lookup_series_limit", "completed_depth": 16}}])
+
+    _, evidence = choose_execution(_binary_graph(), candidates, "maxmemory", monotonic() + 30, launch)
+    if timeout:
+        assert len(launches) > len(candidates)
+        assert evidence.get("final_round_skipped") != "ALL_PILOTS_CAPACITY_STOPPED"
+    else:
+        assert sorted(launches) == sorted(candidates)
+        assert evidence["final_round_skipped"] == "ALL_PILOTS_CAPACITY_STOPPED"
+        assert evidence["speed_status"] == "UNVERIFIED"
+        assert all(row["capacity_stop_depth"] == 16 for row in evidence["attempts"])
+
+
 def test_maxmemory_keeps_low_peak_candidate_for_heavier_final_round():
     candidates = ("baseline", "fast", "other", "low_peak")
 

@@ -4821,6 +4821,15 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         screening["screening_deferred_candidates"] = [key for key in candidates if key not in screened]
     if screening["status"] in {"SMALL_EXACT_GRAPH", "SMALL_NATIVE_COMPLETE", "ARCHIVE_QUOTA_PREFIX"}:
         return winner, dict(screening, candidates=list(candidates))
+    if (preset == "maxmemory" and len(screening["attempts"]) == len(candidates)
+            and {row["candidate"] for row in screening["attempts"]} == set(candidates)
+            and all(pilot_capacity_stop(row) for row in screening["attempts"])):
+        # A deeper cap cannot create a timed cohort out of resource stops.
+        # Retain every receipt for live production replanning. A pilot stop
+        # does not prove that a fresh production arena will also fail.
+        return winner, dict(screening, candidates=list(candidates),
+                            final_round_skipped="ALL_PILOTS_CAPACITY_STOPPED",
+                            speed_status="UNVERIFIED")
     options["allow_small_completion"] = False
     if preset == "balanced" and screening.get("scope") == "FULL_BFS" and screening["status"] == "MEASURED":
         times = screening["compared_seconds"]
