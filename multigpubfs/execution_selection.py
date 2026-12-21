@@ -2882,22 +2882,34 @@ def confirms_execution(selection, report):
                 or retained_reference and not _completed_reference_result(selection, expected)
                 or not (capacity_result or short_result) and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
             return False
-        if selection.get("final_round_skipped") == _RESIDENT_CAPACITY_COUNTS:
+        resident_reason = selection.get("final_round_skipped")
+        if resident_reason in (_RESIDENT_CAPACITY_COUNTS, _RESIDENT_DIRECT_COUNTS, _RESIDENT_DIRECT_ARCHIVE):
             trial = selection["attempts"][0]
-            if (not _reused_direct_group(report)
-                    or trial.get("pilot_communicator_reused_by_rank") != report["pilot_communicator_reused_by_rank"]
-                    or trial.get("rank_geometry") != _rank_geometry(report)
+            hits = trial.get("pilot_communicator_reused_by_rank")
+            if not _reused_direct_group(trial) or len(hits) != report.get("world"):
+                return False
+            if selection.get("reused"):
+                # A production replay has no pilot communicator counters.
+                # Bind it to the newly admitted plan. The common checks below
+                # still compare the actual geometry, owner cuts and output.
+                live = selection.get("live_admission") or {}
+                if (live.get("status") not in {"EXACT_SELECTED_PLAN_READMITTED", "HASH_RECIPE_READMITTED"}
+                        or live.get("status") == "HASH_RECIPE_READMITTED" and not live.get("recipe_preserved")
+                        or not selection.get("selected_rank_geometry")
+                        or not selection.get("selected_admitted_batches")
+                        or not selection.get("selected_admitted_queue_capacities")
+                        or "external_trial" in report or "pilot_launch_mode" in report):
+                    return False
+            elif not _reused_direct_group(report) or hits != report["pilot_communicator_reused_by_rank"]:
+                return False
+            elif resident_reason == _RESIDENT_CAPACITY_COUNTS and (
+                    trial.get("rank_geometry") != _rank_geometry(report)
                     or trial.get("admitted_batches") != _admitted_batches(report)
                     or trial.get("admitted_queue_capacities") != _admitted_queue_capacities(report)):
                 return False
         if short_direct:
             domain = selection.get("product_rank_domains", {}).get(selected)
             trial = selection["attempts"][0]
-            if selection.get("final_round_skipped") in (_RESIDENT_DIRECT_COUNTS, _RESIDENT_DIRECT_ARCHIVE):
-                hits = trial.get("pilot_communicator_reused_by_rank")
-                if (not _reused_direct_group(report) or hits != report["pilot_communicator_reused_by_rank"]
-                        or len(hits) != report.get("world")):
-                    return False
             if (not _direct_counts_arm(selected) or selection.get("first_direct_probe") != selected
                     or type(domain) is not int or sum(expected) > domain
                     or any(not trial.get(field) or selection.get("selected_" + field) != trial[field]

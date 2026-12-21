@@ -4008,6 +4008,14 @@ def test_resident_maxmemory_keeps_long_complete_reference(monkeypatch):
     assert selected == "current" and evidence["final_round_skipped"] == "CAPACITY_RESIDENT_REFERENCE_COMPLETE"
     assert selector.confirms_execution(evidence, report)
     assert not selector.confirms_execution(evidence, dict(report, pilot_communicator_reused_by_rank=[True, False]))
+    production = {k: v for k, v in report.items() if not k.startswith("pilot_")}
+    replay = dict(evidence, reused=True)
+    assert not selector.confirms_execution(replay, production)
+    replay["live_admission"] = dict(status="EXACT_SELECTED_PLAN_READMITTED")
+    assert selector.confirms_execution(replay, production)
+    assert replay["production_performance_status"] == "UNVERIFIED"
+    changed = [dict(row, actual_queue_capacity=2048) for row in production["segment_memory_by_rank"]]
+    assert not selector.confirms_execution(replay, dict(production, segment_memory_by_rank=changed))
 
 
 @pytest.mark.parametrize("drift", [False, True])
