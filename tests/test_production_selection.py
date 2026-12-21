@@ -27,7 +27,7 @@ def test_resident_reference_needs_live_generation_and_a_proven_cold_shortfall(mo
     assert choose(True, [ok, dict(low, free_bytes=255)]) is None
 
 
-@pytest.mark.parametrize("case", ["warm", "archive", "narrow", "pinned", "packed", "dense", "retired", "mapped_refused"])
+@pytest.mark.parametrize("case", ["warm", "archive", "device_first", "device_refused", "narrow", "pinned", "packed", "dense", "retired", "mapped_refused"])
 def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch, case):
     from dataclasses import replace
     from time import monotonic
@@ -39,7 +39,7 @@ def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch
     from multigpubfs.production_selection import resident_hash_plan
 
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 96), ([2, 1, 0, 1], 96)], [0, 1])
-    archive = case == "archive"
+    archive = case in ("archive", "device_first", "device_refused")
     caps = dict(segmented_strategies_v1={"batch": True}, segmented_hash_series_v1=True,
                 segmented_packet_transport_v1=True, segmented_exact_exchange_v1=True,
                 graph_save_all_states_v1=archive, graph_profile_state_archive_v1=archive)
@@ -62,7 +62,9 @@ def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch
                       cold_additional_reserve_bytes=2048 << 20) for i in range(2)]
     if case == "narrow":
         inventory[1]["physical_free_bytes"] = 320 << 20
-    if archive:
+    if case == "device_refused":
+        admitted["current"] = False
+    if case == "archive":
         for row in inventory:
             row.update(free_bytes=2112 << 20, physical_free_bytes=2112 << 20)
 
@@ -91,7 +93,7 @@ def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch
     result = resident_hash_plan(graph, configs, admitted, inventory, native="native", devices=[0, 1],
                                 env=env, prepare=prepare, host_budget=host_budget,
                                 deadline=monotonic() + 5, excluded=excluded, save_all_states=archive)
-    if case not in ("warm", "archive"):
+    if case not in ("warm", "archive", "device_first", "device_refused"):
         assert result is None
         if case == "mapped_refused":
             assert excluded["resident_hash_index_mapped"]["reason"] == "MISSING_GRAPH_PLAN"
@@ -99,9 +101,18 @@ def test_resident_hash_window_needs_live_workers_and_mapped_recovery(monkeypatch
     arm, risk, evidence = result
     assert evidence["save_all_states"] is archive
     assert plans == [("32768", None), ("2048", "0")]
+    if case == "device_first":
+        assert evidence["candidate"] == "current" and evidence["deferred_candidate"] == selected
+        assert arm.memory.workers.hash_index_host_bytes and not configs["current"].memory.workers.hash_index_host_bytes
+        assert evidence["deferred_queue_capacity"] == arm.memory.launch_options["queue_capacity"]
+        retries = recovery_candidates("current", {**configs, selected: arm}, admitted, {},
+                                      save_all_states=True, stop="SEGMENT_MEMORY_BUDGET")
+        assert {selected, control} <= set(retries)
+        return
+    assert evidence["candidate"] == selected
     assert evidence["estimated_queue_bytes"] <= evidence["queue_budget_bytes"]
     assert evidence["queue_capacity"] == arm.memory.launch_options["queue_capacity"] == 32768
-    if archive:
+    if case == "archive":
         assert risk[0]["cold_reserve_shortfall_bytes"] == 0
         assert risk[0]["cold_headroom_bytes"] == 64 << 20
         assert risk[0]["isolated_archive_margin_bytes"] == 256 << 20

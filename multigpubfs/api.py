@@ -2049,7 +2049,8 @@ class BfsSession:
                                     )
                                     if proposal is not None:
                                         warm_arm, warm_reference, warm_hash = proposal
-                                        configurations[warm_hash["candidate"]] = warm_arm
+                                        placement = warm_hash.get("deferred_candidate", warm_hash["candidate"])
+                                        configurations[placement] = warm_arm
                             if warm_reference:
                                 execution_cache_key = None
                                 execution_selection = dict(
@@ -2063,6 +2064,7 @@ class BfsSession:
                                 )
                                 if warm_hash:
                                     execution_selection["resident_hash_plan"] = warm_hash
+                                    execution_selection["public_balanced_slowdown_status"] = "UNVERIFIED"
                                 if warm_coordinates:
                                     from .execution_selection import startup_prefix
 

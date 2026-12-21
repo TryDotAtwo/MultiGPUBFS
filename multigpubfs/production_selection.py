@@ -506,6 +506,26 @@ def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, 
     if monotonic() >= deadline or any(
             owner_pilot_selection(native, devices, opts, inventory) != workers for opts in settings.values()):
         return None
+    # An archive preserves committed work for compatible capacity retries.
+    # A cold pilot would lose NCCL, but the admitted device plan can run
+    # directly on this generation. Reserve mapped snapshots for a real stop.
+    current = configs.get("current")
+    if (save_all_states and current is not None and current.preset == "balanced"
+            and admitted.get("current") is True and current.memory.backend == "segmented24"
+            and current.memory.workers.hash_index_host_bytes in (None, "0")
+            and current.memory.workers.cold_history is None
+            and any(row["cold_reserve_shortfall_bytes"] for row in risk)):
+        retries = recovery_candidates("current", arms, admitted, {}, save_all_states=True,
+                                      stop="SEGMENT_MEMORY_BUDGET")
+        if (key in retries and control in retries
+                and owner_pilot_selection(native, devices, prepare(current), inventory) == workers
+                and monotonic() < deadline):
+            return proposal, risk, dict(
+                candidate="current", save_all_states=True, policy="DEVICE_FIRST_ARCHIVE_RECOVERY",
+                deferred_candidate=key, deferred_queue_capacity=cap,
+                recovery_candidate=control, recovery_queue_capacity=_MAXMEMORY_QUEUE_ROWS,
+                host_limit_bytes_per_rank=int(host),
+            )
     return proposal, risk, dict(candidate=key, save_all_states=save_all_states,
                                 queue_capacity=cap, queue_budget_bytes=queue_budget,
                                 estimated_queue_bytes=cap * row_bytes, host_limit_bytes_per_rank=int(host),
