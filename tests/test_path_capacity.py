@@ -357,6 +357,7 @@ def test_wide_path_queue_preserves_shorter_warm_admission():
     ("uncapped-preseed", 8, 1, None, 512),
     ("at-cap", 2, 2, 8192, 1024),
     ("device-only", 2, 2, 8192, 1024),
+    ("host-lost", 2, 2, 8192, 1024),
     ("host-recovers", 2, 2, 1, 2),
     ("short-batch", 3, 5, 335, 279),  # ceil(335 * 5 / 3) = 559 rows, not 2048
     ("one-parent", 2, 2, 1, None),
@@ -378,13 +379,16 @@ def test_preselected_queue_retry_uses_real_packet_bound(
     graph = GraphDefinition.permutation([shift] + [[1, 0, *start[2:]]] * (generators - 1), start)
     jobs = []
     device_first = case in ("device-only", "host-recovers")
+    if case == "host-lost":
+        monkeypatch.setattr(path_capacity, "mapped_hash_inventory",
+                            lambda: None if jobs else ("host", 128 << 20))
     if device_first:
         monkeypatch.setattr(path_capacity, "mapped_hash_inventory",
                             lambda: ("host", 128 << 20) if jobs and case == "host-recovers" else None)
 
     def run(graph, folder, **options):
         env = options["_native_env"]
-        if device_first and (not jobs or case == "device-only"):
+        if (device_first and (not jobs or case == "device-only")) or (case == "host-lost" and jobs):
             assert not {"MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES"} & env.keys()
         else:
             assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
@@ -413,6 +417,11 @@ def test_preselected_queue_retry_uses_real_packet_bound(
                                       else "NO_DISTINCT_PACKET_PLAN")
         return
     assert jobs == [0 if case == "uncapped-preseed" else 2048, expected] and history["selected_attempt"] == 1
+    if case == "host-lost":
+        assert history["initial_mode"] == "PRESELECT_MAPPED_INDEX"
+        assert history["replay_plan"] == "QUEUE_ONLY"
+        assert history["mapped_index_blocked"] == "RAM_UNVERIFIED"
+        assert "requested_hash_host_bytes_per_arena" not in history["attempts"][1]
     if device_first:
         assert history["initial_mode"] == "PRESELECT_QUEUE_ONLY"
         assert "requested_hash_host_bytes_per_arena" not in first

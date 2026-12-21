@@ -640,7 +640,10 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                 observation["remaining"] = remaining()
         if previous is not None and observation["queue_cap"] >= previous:
             observation["queue_cap"] = max(generator_count, previous // 2)
-        if previous is not None and initial.get("replay_plan") == "QUEUE_ONLY":
+        # RAM availability may change after a mapped first attempt. Every
+        # rank must offer the device plan before the collective RAM vote.
+        # A preflight ceiling is not an observed packet size.
+        if previous is not None:
             observation["queue_only"] = dict(cap=observation["queue_cap"],
                                              previous_queue_rows=observation.get("previous_queue_rows"))
     def owner_observation(i):
