@@ -694,7 +694,7 @@ def attempt_record(key, report):
                 raise RuntimeError("CAPACITY_RECOVERY_CHECKPOINT_DEPTH")
             if restored[0] > 0:
                 attempt["archive_restored_through_depth"] = restored[0]
-    fields = ("rank", "admitted_batch", "actual_queue_capacity", "queues_allocated_bytes",
+    fields = ("hash_snapshot_mapped_host_bytes", "rank", "admitted_batch", "actual_queue_capacity", "queues_allocated_bytes",
               "segment_index_allocated_bytes", "hash_snapshot_mapped_host_installations",
               "hash_snapshot_reused_prefix_rows", "hash_snapshot_reused_prefix_rebuilds",
               "packet_capacity_drained")
@@ -1194,6 +1194,32 @@ def _prioritize_external_history(pending, execution, attempt):
     pending.sort(key=lambda name: name not in COLD_HISTORY_MEDIA)
 
 
+def _external_index_arm(arm, mapped, world, env):
+    """Use remaining shared host headroom for lossless snapshot consolidation."""
+    from .host_memory import inventory
+
+    workers = arm.memory.workers
+    history = workers.cold_history
+    if (history is None or not mapped or not world or arm.preset != "maxmemory"
+            or workers.hash_index_host_bytes != "0" or workers.hash_index_vram_bytes is not None
+            or "MGBFS_SEGMENT_HASH_HOST_BYTES" in env or "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" in env):
+        return arm
+    cap = mapped.memory.workers.hash_index_host_bytes
+    if not cap or not cap.isdecimal():
+        return arm
+    available = inventory(require_cgroup=history.tmpfs_bytes is not None)["available_bytes"]
+    if type(available) is not int:
+        return arm
+    # History scratch, tmpfs pages and mapped sort scratch + index must fit
+    # together in the same quarter-node allowance, shared across all ranks.
+    pages = (history.tmpfs_bytes + (1 << 20)) if history.tmpfs_bytes is not None else 0
+    budget = min(int(cap), available // (4 * world) - history.ram_bytes - pages)
+    if budget <= 0:
+        return arm
+    return replace(arm, memory=replace(arm.memory, workers=replace(
+        workers, hash_index_host_bytes=str(budget))))
+
+
 def local_recovery(output, report, execution, configs, admitted, launch, *, deadline, save_all_states,
                    archive_env=None, readmit=None, generators=None, env=None, archive_graph=None, capabilities=None,
                    preseed_error=None, world=None):
@@ -1249,6 +1275,10 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 continue
             configs[candidate] = arm
         arm = configs[candidate]
+        if (not save_all_states and readmit is not None and candidate in COLD_HISTORY_MEDIA
+                and any(a["candidate"] == "hash_index_mapped" and a.get("capacity_stop") == "SEGMENT_MEMORY_BUDGET"
+                        for a in attempts)):
+            arm = _external_index_arm(arm, configs.get("hash_index_mapped"), split_world, env or {})
         launch_options = {}
         if save_all_states:
             if archive_env is None:

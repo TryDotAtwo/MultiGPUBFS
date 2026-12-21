@@ -597,3 +597,23 @@ def test_external_history_before_loss_of_warm_admission(shortfall, stop, first):
     selection = dict(resident_admission_by_rank=[dict(cold_reserve_shortfall_bytes=v) for v in (0, shortfall)])
     _prioritize_external_history(pending, selection, dict(candidate="hash_index_mapped", capacity_stop=stop))
     assert pending == [first] + [key for key in original if key != first]
+
+
+def test_external_index_charges_history_and_tmpfs_before_mapped_sort(monkeypatch):
+    from multigpubfs import host_memory
+    from multigpubfs.capacity_recovery import _external_index_arm
+
+    mib = 1 << 20
+    history = host_memory.ColdHistoryBudget("/dev/shm", 2*mib, 0, tmpfs_bytes=4*mib)
+    worker = WorkerPlan(hash_index_host_bytes="0", cold_history=history)
+    arm = TraversalArm(TraversalMemory("segmented24", "batch", "cold", {}, worker), "maxmemory")
+    mapped = replace(arm, memory=replace(arm.memory, workers=WorkerPlan(hash_index_host_bytes=str(8*mib))))
+    def available(*, require_cgroup):
+        assert require_cgroup
+        return {"available_bytes": 80*mib}
+    monkeypatch.setattr(host_memory, "inventory", available)
+    result = _external_index_arm(arm, mapped, 2, {})
+    assert result.memory.workers.hash_index_host_bytes == str(3*mib)
+    assert result.memory.workers.cold_history == history
+    assert _external_index_arm(arm, mapped, 4, {}) is arm
+    assert _external_index_arm(arm, mapped, 2, {"MGBFS_SEGMENT_HASH_HOST_BYTES": "0"}) is arm
