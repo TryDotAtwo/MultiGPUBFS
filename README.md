@@ -4,13 +4,13 @@ Exact breadth-first traversal on NVIDIA GPUs for implicit Cayley graphs and supp
 
 ## Run
 
-On Linux x86_64, install the [dev52 preview](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/python-dev52-6a324f5)
-in a fresh Python 3.10+ environment. The 771 KiB wheel includes the Python
+On Linux x86_64, install the [dev53 preview](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/python-dev53-eba7014)
+in a fresh Python 3.10+ environment. The 776 KiB wheel includes the Python
 selector and its GPU component index. The first native call downloads GPU
 binaries. Git is optional.
 
 ```bash
-python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev52-6a324f5/multigpubfs-0.2.0.dev52-py3-none-any.whl#sha256=d4f9b4fb856ffc65e4b94ba840d5e351eddf472b8d9aced007c6184d374e970e"
+python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev53-eba7014/multigpubfs-0.2.0.dev53-py3-none-any.whl#sha256=d8a48a5a740529e33669ea67ccc78de0c7f34ae00c069ccf12c71afec11cf9c7"
 ```
 
 For `nearest` and `window`, replace `[cayleypy]` with `[cayleypy,search]`
