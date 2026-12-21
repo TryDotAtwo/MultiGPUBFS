@@ -4,14 +4,17 @@ Exact breadth-first traversal on NVIDIA GPUs for implicit Cayley graphs and supp
 
 ## Run
 
-On Linux x86_64, install the [dev50 preview](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/python-dev50-41b9a64)
-in a fresh Python 3.10+ environment. The 769 KiB wheel includes the Python
+On Linux x86_64, install the [dev51 preview](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/python-dev51-c7c225a)
+in a fresh Python 3.10+ environment. The 770 KiB wheel includes the Python
 selector and its GPU component index. The first native call downloads GPU
 binaries. Git is optional.
 
 ```bash
-python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev50-41b9a64/multigpubfs-0.2.0.dev50-py3-none-any.whl#sha256=4d2d3b5fd95c7ad78535c5154a6d2f32887051c96809c15acd9c279496fbff9e"
+python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev51-c7c225a/multigpubfs-0.2.0.dev51-py3-none-any.whl#sha256=c8b32c8e76f3c24840597cc311210dce0afcf7665d3668724998027c37bfdd90"
 ```
+
+For `nearest` and `window`, replace `[cayleypy]` with `[cayleypy,search]`
+in the same command. This installs PyArrow for the Parquet path output.
 
 For an existing environment, follow the [update instructions](docs/install-native-package.md#update-an-existing-environment).
 Then run the [two-GPU CayleyPy example](docs/cayleypy-native-integration.md).
