@@ -12,6 +12,20 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev60
+
+CayleyPy now accepts an open session through `graph.bfs(session=session)`.
+The caller closes the session after the last request. Each call produces
+a separate result. See the [example](cayleypy-native-integration.md#repeat-calls-in-one-open-session)
+and [two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/550d635/docs/acceptance/2026-12-22-session-api).
+
+For small permutation domains with a full cold memory reserve on each
+GPU, a local balanced archive trial can initialize communication during
+the traversal. The domain bounds the work. Completion still requires
+the actual traversal and verified rank archives. The [cold worker comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/616a729/docs/acceptance/2026-12-22-cold-archive)
+used installed source revisions on two RTX 3060 GPUs. Native components
+are unchanged from dev59.
+
 ## Changes in dev59
 
 The [package workflow](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50913065070)

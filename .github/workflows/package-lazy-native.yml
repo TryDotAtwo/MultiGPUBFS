@@ -44,6 +44,17 @@ jobs:
           moves = [(2, 0), (2, 1), (0, 1), (1, 0)]
           graph = mg.GraphDefinition.matrix(2, 1, [([a,b,0,1], 7) for a,b in moves], [0,1])
           with TemporaryDirectory() as root, mg.open_session(gpus=2, output_root=Path(root)) as session:
+              from cayleypy import CayleyGraph, CayleyGraphDef
+              public = CayleyGraph(CayleyGraphDef.create(
+                  [[1,0,2,3], [0,1,3,2]], central_state=[0,1,2,3]),
+                  device="cpu", bit_encoding_width=None)
+              mg.enable_native(recovery=False)
+              try:
+                  archive = public.bfs(session=session, save_all_states=True)
+                  assert archive.bfs_completed and archive.layer_sizes == [1,2,1]
+                  assert list(archive.iter_states(2)) == [(1,0,3,2)]
+              finally:
+                  mg.disable_native()
               result = session.bfs(graph, preset="maxmemory", save_all_states=True)
               assert result.bfs_completed and list(result.layer_sizes) == [1, 1, 2, 3]
               for depth in range(4):
