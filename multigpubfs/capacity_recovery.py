@@ -1371,20 +1371,37 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             if readmit is not None and not save_all_states:
                 _prioritize_external_history(pending, execution, attempts[-1])
             if report is None or len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
-                if not output.exists():
-                    trial.rename(output)
-                elif report is None and any(output.iterdir()):
-                    # Stage outside TemporaryDirectory so a failed preseed's
-                    # evidence survives even if interrupted just after exchange.
-                    old = output.with_name(trial.parent.name + "-previous")
-                    trial.rename(old)
-                    _exchange_generation(old, output)
-                    attempts[0]["evidence_directory"] = old.name
-                else:
-                    _exchange_generation(trial, output)
+                # Publication can fail after a successful private traversal.
+                # Bind any error to the previous public directory only while
+                # it still has the same identity and verified archive files.
+                from os.path import samestat
+
+                previous_dir = None
+
+                def still_published():
+                    return (previous_dir is not None and samestat(previous_dir, output.stat())
+                            and (archive_guard is None or archive_guard()))
+
+                with counts_retry_evidence(attempts[:-1], candidate, key, report, output,
+                                           stage="PUBLISH", archive_guard=still_published):
+                    if report is not None and output.exists():
+                        previous_dir = output.stat()
+                    if not output.exists():
+                        trial.rename(output)
+                    elif report is None and any(output.iterdir()):
+                        # Stage outside TemporaryDirectory so a failed preseed's
+                        # evidence survives even if interrupted just after exchange.
+                        old = output.with_name(trial.parent.name + "-previous")
+                        trial.rename(old)
+                        _exchange_generation(old, output)
+                        attempts[0]["evidence_directory"] = old.name
+                    else:
+                        _exchange_generation(trial, output)
                 key, report = candidate, result
                 archive_guard = None
                 plan = recovery_selection(execution, key, arm)
+                # Earlier quota refusals remain recorded in attempts.
+                blocked = None
             if not capacity_stop(result):
                 break
     if report is None:
