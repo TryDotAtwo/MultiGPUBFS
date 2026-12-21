@@ -121,7 +121,7 @@ def _segment_deficit(row, depth):
     return max(0, detail["requested_bytes"] - available)
 
 
-def _queue_deficit_limits(report, generators, shards):
+def _queue_deficit_limits(report, generators, shards, *, shard_limits=None):
     """Price the last failed segment against Queue::new or Queue::compact."""
     world = report["world"]
     for plan, row in zip(report["rank_plans"], report["segment_memory_by_rank"]):
@@ -153,6 +153,11 @@ def _queue_deficit_limits(report, generators, shards):
             stride, remainder = divmod(size - 4 * boxes, boxes * row["actual_queue_capacity"])
             if remainder or stride < 32:
                 continue
+            # One complete parent per box is the hard row floor. At that
+            # floor the remaining lever is the number of boxes on this rank.
+            if shard_limits is not None:
+                shard_limits.append(dict(rank=row["rank"], max_shards=max(
+                    0, (size - gap) // (banks * (4 + generators * stride)))))
             field = "queue_capacity"
             limit = ((size - gap) // (banks * shards) - 4) // stride
         # A queue alone cannot cover a larger gap. Keep throughput for
@@ -204,8 +209,21 @@ def smaller_hash_geometry(report, arm, generators, env):
     shards = before["shards"]
     if shards % 2 == 0 and shards // 2 >= lanes:
         shards //= 2
-    limits = (list(_queue_deficit_limits(report, generators, shards))
+    shard_limits = []
+    limits = (list(_queue_deficit_limits(report, generators, shards, shard_limits=shard_limits))
               if report["reason"] == "RESOURCE_10" else [])
+    floor_evidence = {}
+    # Follow the existing halving sequence without launching intermediate
+    # jobs. Preserve owner lanes and avoid changing a compact producer plan.
+    if shard_limits and all(row.get("packet_transport") is None for row in ranks):
+        ceiling = min(item["max_shards"] for item in shard_limits)
+        target = shards
+        while target > ceiling and target % 2 == 0 and target // 2 >= lanes:
+            target //= 2
+        if target < shards and target <= ceiling:
+            shards = target
+            limits = list(_queue_deficit_limits(report, generators, shards))
+            floor_evidence["segment_shard_limits"] = shard_limits
     # At the one-parent floor a rectangular queue can still shrink in
     # the shard dimension. Only count ranks whose allocation arithmetic
     # covers their observed deficit at the proposed shard count.
@@ -215,7 +233,6 @@ def smaller_hash_geometry(report, arm, generators, env):
         or (item["field"] == "batch"
             and ranks[item["rank"]]["packet_transport"]["producer_rows"] > generators)
     }
-    floor_evidence = {}
     if cap == before["queue_capacity"] and report["reason"] == "RESOURCE_10":
         # An unconstrained peer at the one-parent floor must not veto a
         # smaller queue on the ranks that actually ran out of memory.
@@ -231,7 +248,7 @@ def smaller_hash_geometry(report, arm, generators, env):
                 return None, {"reason": "NO_SMALLER_QUEUE", "minimum_observed": before}
             constrained.append(row["rank"])
         if constrained:
-            floor_evidence = dict(constrained_ranks=constrained,
+            floor_evidence.update(constrained_ranks=constrained,
                                   previous_queue_rows_by_rank=[r["actual_queue_capacity"] for r in ranks])
     if cap >= before["queue_capacity"] and not floor_evidence:
         return None, {"reason": "NO_SMALLER_QUEUE", "minimum_observed": before}

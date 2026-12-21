@@ -181,24 +181,32 @@ def test_resident_hash_retry_must_fit_retained_prefix(monkeypatch, external):
     assert admit() == (True, None)
 
 
-@pytest.mark.parametrize("extra_byte", [0, 1])
-def test_one_parent_queue_can_release_a_shard_on_every_constrained_rank(extra_byte):
+@pytest.mark.parametrize("shards,extra_byte,lanes,expected", [
+    (2, 0, 1, 1), (2, 1, 1, None),
+    (8, 0, 1, 4), (8, 1, 1, 2), (8, 1, 4, None),
+])
+def test_one_parent_queue_can_release_a_shard_on_every_constrained_rank(shards, extra_byte, lanes, expected):
     from multigpubfs.capacity_recovery import smaller_hash_geometry
 
     arms, report = _workspace_case()
-    report["rank_plans"] = [dict(shards=2, batch=1) for _ in range(2)]
+    report["rank_plans"] = [dict(shards=shards, batch=1) for _ in range(2)]
     released = 6 * (4 + 8 * 480)
     for i, row in enumerate(report["segment_memory_by_rank"]):
-        row.update(admitted_batch=1, actual_queue_capacity=8, queues_allocated_bytes=2 * released,
+        row.update(admitted_batch=1, actual_queue_capacity=8, queues_allocated_bytes=shards * released,
                    resource_detail=dict(reason="segment_budget", completed_depth=1,
-                                        requested_bytes=released + i * extra_byte,
+                                        requested_bytes=(shards // 2) * released + i * extra_byte,
                                         remaining_budget_bytes=0, reserve_bytes=0, device_free_bytes=0))
-    arm, evidence = smaller_hash_geometry(report, arms["current"], 8, {})
-    if extra_byte:
+    base = arms["current"]
+    if lanes > 1:
+        base = replace(base, memory=replace(base.memory, launch_options=dict(owner_lanes=lanes)))
+    arm, evidence = smaller_hash_geometry(report, base, 8, {})
+    if expected is None:
         assert arm is None and evidence["reason"] == "NO_SMALLER_QUEUE"
     else:
-        assert arm.memory.launch_options == dict(shards=1, _batch=1, queue_capacity=8)
+        assert arm.memory.launch_options == dict(shards=expected, _batch=1, queue_capacity=8)
         assert evidence["constrained_ranks"] == [0, 1]
+        if expected < shards // 2:
+            assert [item["max_shards"] for item in evidence["segment_shard_limits"]] == [4, 3]
 
 
 @pytest.mark.parametrize("compact", [False, True])
