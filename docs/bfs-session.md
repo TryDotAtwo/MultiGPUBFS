@@ -782,6 +782,11 @@ For modular matrix actions the planner can also certify a lower bound
 on the ball through the next depth. It checks for a projected coordinate
 where a subset of the generators appends all digits in a common radix,
 with offsets invariant under that subset and in arithmetic progression.
+The planner also recognizes the opposite digit order. For instance, the
+moves `(x, y) -> (x + d*y, b*y)` for digits d from 0 through b-1 add
+the least significant digit first. The compiler verifies the scaling
+identity for every action in the subset. If the stride shares a factor
+with the modulus, the bound saturates at the shorter residue period.
 Additional actions may reach more states. If that bound exceeds both the retained
 count and the optimistic device capacity, the retry records
 `RESIDENT_NEXT_BALL_EXCEEDS_CAPACITY`. This bound never advances the
@@ -839,7 +844,14 @@ loss of a rank and archive I/O errors do not request another BFS. Distributed
 state archives keep a verified generation on each rank during a retry.
 A second generation needs space for both the retained prefix and new output,
 plus any concurrent history files. Each rank checks its live free space.
-An explicit archive cap includes both generations. The coordinator publishes
+An explicit archive cap includes both generations. For external ranks the
+planner divides the shared free space among writers, returning any unused
+share of a capped writer to the others within their own limits. Local
+launches use the minimum common allowance. If the new generation cannot
+store even the certified number of state rows through the next depth, the
+planner skips that retry. Passing this lower bound does not guarantee
+enough space for the actual owner distribution or layer indices.
+The coordinator publishes
 the replacement only after the ranks agree on it. When the disk quota
 stops a retry during a layer, the engine retains that generation only if
 it has more fully archived layers than the previous one. The recovery
