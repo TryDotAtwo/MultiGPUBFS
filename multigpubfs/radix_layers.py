@@ -359,24 +359,38 @@ class PhasedRadixLayers:
     base: RadixLayers
     positions: tuple
     phases: tuple
+    cycle_start: int = 0
     backend = "analytic_matrix_phased_radix"
 
     @property
+    def period(self):
+        return len(self.phases) - self.cycle_start
+
+    @property
     def domain(self):
-        return self.base.domain * len(self.phases)
+        # Transient phases occur once and can contain fewer than D states.
+        return sum(self.layer_sizes())
+
+    def phase_at(self, depth):
+        if depth < self.cycle_start:
+            return self.phases[depth]
+        return self.phases[self.cycle_start + (depth-self.cycle_start) % self.period]
 
     def interval(self, depth):
-        # At length d, leading zeros realize all values below b**d.
-        # Only d-p can have visited this phase most recently.
-        b, p = len(self.base.labels), len(self.phases)
-        return (0 if depth < p else b**(depth-p), min(self.base.domain, b**depth))
+        # All phases are new until the first repeat. Subsequent visits
+        # exclude exactly the representatives available one period ago.
+        b = len(self.base.labels)
+        lo = 0 if depth < len(self.phases) else b**(depth-self.period)
+        return lo, min(self.base.domain, b**depth)
 
     def layer_sizes(self):
-        last = len(self.base.layer_sizes()) + len(self.phases) - 1
-        return tuple(hi-lo for lo, hi in map(self.interval, range(last)))
+        # Every cyclic phase needs one visit at or beyond saturation.
+        saturation = len(self.base.layer_sizes()) - 1
+        stop = max(self.cycle_start, saturation) + self.period
+        return tuple(hi-lo for lo, hi in map(self.interval, range(stop)))
 
     def iter_layer_states(self, depth):
-        phase = self.phases[depth % len(self.phases)]
+        phase = self.phase_at(depth)
         for value in range(*self.interval(depth)):
             state = list(self.base.decode(value))
             for i, x in zip(self.positions, phase):
@@ -392,7 +406,7 @@ class PhasedRadixLayers:
             for state in self.iter_layer_states(depth):
                 yield pack(*state)
             return
-        phase = self.phases[depth % len(self.phases)]
+        phase = self.phase_at(depth)
         for block in self.base._blocks(*self.interval(depth)):
             rows = np.frombuffer(block, dtype="<i8").reshape(-1, len(self.base.differences[0])).copy()
             rows[:, self.positions] = phase
@@ -409,10 +423,17 @@ class PhasedRadixLayers:
             for i in self.positions:
                 projected[i] = 0
             for d, _, _, value in self.base.path_targets([(index, projected)], check):
-                yield d + (phase-d) % len(self.phases), index, target, value
+                if phase < self.cycle_start:
+                    if d <= phase:
+                        yield phase, index, target, value
+                    continue
+                first = max(d, phase)
+                yield first + (phase-first) % self.period, index, target, value
 
     def accepts_length(self, depth, length):
-        return length >= depth and (length-depth) % len(self.phases) == 0
+        if depth < self.cycle_start:
+            return length == depth
+        return length >= depth and (length-depth) % self.period == 0
 
     def words(self, value, length, check):
         yield from self.base.words(value, length, check)
@@ -441,11 +462,15 @@ def _phase_product(graph, check, q, n, moves, origin):
     indices = tuple(i*cols+j for i in sorted(common) for j in range(cols))
     state = list(origin)
     cycle = []
+    seen = {}
     for _ in range(256):
         check()
-        cycle.append(tuple(state[i] for i in indices))
+        phase = tuple(state[i] for i in indices)
+        seen[phase] = len(cycle)
+        cycle.append(phase)
         state = graph.successor(state, 0)
-        if tuple(state[i] for i in indices) == cycle[0]:
+        cycle_start = seen.get(tuple(state[i] for i in indices))
+        if cycle_start is not None:
             break
     else:
         return None
@@ -467,10 +492,11 @@ def _phase_product(graph, check, q, n, moves, origin):
     positions = tuple(i for i in indices if i // cols in changing)
     seed = [0 if i // cols in changing else x for i, x in enumerate(origin)]
     base = compile_radix_layers(graph.matrix(n, cols, reduced, seed), check, _phases=False)
-    if not isinstance(base, RadixLayers) or base.domain * len(cycle) > I64_MAX:
+    if not isinstance(base, RadixLayers):
         return None
     phases = tuple(tuple(x for i, x in zip(indices, row) if i // cols in changing) for row in cycle)
-    return PhasedRadixLayers(base, positions, phases)
+    plan = PhasedRadixLayers(base, positions, phases, cycle_start)
+    return plan if plan.domain <= I64_MAX else None
 
 
 def compile_radix_layers(graph, check, *, _phases=True):

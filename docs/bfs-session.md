@@ -1175,12 +1175,15 @@ the original vectors in bounded blocks. Use elapsed API time for this
 output. The reported zero native BFS time cannot be used for GPU throughput.
 
 The selector can also identify a periodic group of rows that advances
-identically under every label. It checks that the group returns to its
-initial values within 256 steps and that the other rows never read a
+identically under every label. It checks that the group repeats a tuple
+within 256 steps and that the other rows never read a
 changing phase row. If the remaining action has a certified radix decoder,
 `analytic_matrix_phased_radix` keeps each phase as a distinct state.
-For period p, radix b and base domain D, the new representatives at depth d
-start at zero for d < p and at b^(d-p) otherwise, ending before min(D, b^d).
+For transient length t, period p, radix b and base domain D, the new
+representatives at depth d start at zero for d < t+p and at b^(d-p)
+otherwise, ending before min(D, b^d). A transient phase occurs at only
+one length. Its contribution is limited to the representatives available
+at that length, even if the base domain is larger.
 Leading zero digits allow padding to the requested phase. Only the previous
 visit to that phase can exclude representatives from this interval.
 Archives restore the original rows. Route queries enforce the target phase

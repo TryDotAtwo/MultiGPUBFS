@@ -503,16 +503,22 @@ def test_interval_decoder_with_redundant_digits_on_large_layers():
     assert layers.intervals[-1] == ((0, q),)
 
 
-@pytest.mark.parametrize("q,scale,offset", [(17,-1,1), (15,1,5)])
+@pytest.mark.parametrize("q,scale,offset", [(17,-1,1), (15,1,5), (12,2,1), (16,2,1)])
 def test_phased_radix_archive_and_labelled_paths(tmp_path, q, scale, offset):
     from itertools import product
     from multigpubfs import open_session
     from multigpubfs.radix_layers import compile_radix_layers
 
-    moves = [([2,0,0,h, 4*h,4,0,h*h, 0,0,scale,offset, 0,0,0,1], q) for h in (0,2,2)]
+    moves = [([2,0,0,h, 4*h,4,0,h*h, 0,0,scale,offset, 0,0,0,1], q) for h in ((0,1,1) if scale == 2 else (0,2,2))]
     graph = GraphDefinition.matrix(4, 1, moves, [0,0,0,1])
     layers = graph.exact_layers(64)
     goals = [[2,4,0,1], [2,3,0,1]]
+    if scale == 2:
+        # 0,1,3,7,3,... mod 12 and 0,1,3,7,15,15,... mod 16.
+        # At phase 1 only 0 and 1 are reachable. Phase 3 may occur later.
+        goals = [[1,1,1,1], [2,4,1,1], [1,1,3,1], [5,25%q,3,1], [1,1,15%q,1]]
+        goals = [list(row) for row in dict.fromkeys(map(tuple, goals))]
+        assert compile_radix_layers(graph, lambda: None).domain == sum(map(len, layers))
     expected = set()
     for length in range(7):
         for word in product(range(3), repeat=length):
