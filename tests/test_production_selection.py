@@ -567,7 +567,7 @@ def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
 
 
 
-@pytest.mark.parametrize("n,wall", [(131101, 3.0), (32797, 0.2)])
+@pytest.mark.parametrize("n,wall", [(131101, 3.0), (32797, 0.2), (1048605, 0.09)])
 @pytest.mark.parametrize("recover", [False, True])
 def test_maxmemory_counts_publishes_verified_terminal_states(tmp_path, monkeypatch, n, wall, recover):
     from hashlib import sha256
@@ -602,6 +602,8 @@ def test_maxmemory_counts_publishes_verified_terminal_states(tmp_path, monkeypat
             pilot_directory=tmp_path, capture_counts=result.capture_counts)
         assert calls == (["current", "capacity_default"] if recover else ["current"])
         expected = "CAPACITY_COMPLETED_LOCAL_COUNTS" if recover else "CAPACITY_COUNTS_LAUNCH_DOMINATED"
+        if not recover and wall == 0.09:
+            expected = "CAPACITY_COUNTS_SHORT_COMPLETE"
         assert proof["final_round_skipped"] == expected
         assert result.publish(proof)["layer_sizes"] == sizes
         assert proof["speed_status"] == "UNVERIFIED"

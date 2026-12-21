@@ -1468,9 +1468,15 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= ratio * native):
         return _CAPACITY_COMPLETIONS[contract]
+    # A subsecond, already complete local counts request met its capacity
+    # objective. Do not reserve further probes or claim a launch-cost win.
+    if (preset == "maxmemory" and local and contract == "LAYER_COUNTS"
+            and _seconds(native) and _seconds(wall) and native <= wall <= 0.5):
+        return _FAST_CAPACITY_COUNTS
     return None
 
 
+_FAST_CAPACITY_COUNTS = "CAPACITY_COUNTS_SHORT_COMPLETE"
 _RECOVERED_RESULTS = {"STATE_ARCHIVE": "CAPACITY_COMPLETED_LOCAL_ARCHIVE",
                       "LAYER_COUNTS": "CAPACITY_COMPLETED_LOCAL_COUNTS"}
 _RECOVERY_HASH_ARMS = (HASH_REDUCED_GENERATOR_ARMS - HASH_DEDUP_ARMS) | {
@@ -2806,7 +2812,7 @@ def confirms_execution(selection, report):
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in (
-            *_CAPACITY_COMPLETIONS.values(), *_RECOVERED_RESULTS.values())
+            *_CAPACITY_COMPLETIONS.values(), *_RECOVERED_RESULTS.values(), _FAST_CAPACITY_COUNTS)
         short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_RESULTS
         short_result = short_direct or selection.get("final_round_skipped") in (
             _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS, _SHORT_ARCHIVE)
@@ -3935,7 +3941,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if small_stop:
                 if held_contract:
                     evidence.update(pilot_result_contract=held_contract, requested_result_contract=held_contract)
-                if small_stop in _SHORT_DIRECT_RESULTS or small_stop in (
+                if small_stop == _FAST_CAPACITY_COUNTS or small_stop in _SHORT_DIRECT_RESULTS or small_stop in (
                         _SHORT_ARCHIVE, _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS):
                     evidence["completed_pilot_preset"] = preset
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
