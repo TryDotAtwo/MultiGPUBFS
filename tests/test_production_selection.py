@@ -502,6 +502,28 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
     assert not _completion_reason("balanced", "current", [1, 2000000], .16, .5, "LAYER_COUNTS")
 
 
+@pytest.mark.parametrize("key,external,native,wall", [
+    ("current", None, 0.14, 0.45), ("balanced_default", 0, 0.09, 0.48),
+])
+def test_large_fast_archive_requires_complete_first_reference(key, external, native, wall):
+    from multigpubfs.execution_selection import confirms_execution
+
+    sizes = [1, 2_000_000]
+    trial = dict(candidate=key, scope="FULL_BFS", layer_sizes=sizes, native_seconds=native,
+                 wall_seconds=wall, reason="FRONTIER_EXHAUSTED", external_trial=external)
+    selection = dict(selected=key, completed_candidate=key, status="SMALL_NATIVE_COMPLETE",
+                     scope="FULL_BFS", matched_layer_sizes=sizes, completed_candidate_layer_sizes=sizes,
+                     completed_pilot_preset="balanced", selected_external_trial=external,
+                     pilot_result_contract="STATE_ARCHIVE", requested_result_contract="STATE_ARCHIVE",
+                     final_round_skipped="ARCHIVE_SETUP_DOMINATES", attempts=[trial])
+    archive = dict(archive_status="COMPLETE", layer_sizes=sizes, completed_through_depth=1)
+    result = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes, state_archive=archive)
+    assert confirms_execution(selection, result)
+    for change in (dict(native_seconds=0.2), dict(wall_seconds=2*native), dict(reused_full_pilot=True)):
+        assert not confirms_execution(dict(selection, attempts=[dict(trial, **change)]), result)
+    assert not confirms_execution(selection, dict(result, state_archive=dict(archive, archive_status="INCOMPLETE")))
+
+
 def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
     from multigpubfs import GraphDefinition
     from multigpubfs.execution_selection import _small_action_screen

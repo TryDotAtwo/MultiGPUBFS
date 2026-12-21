@@ -1386,6 +1386,14 @@ def _reused_direct_group(row):
 
 
 def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None, *, evidence=None):
+    # An archive can finish cheaply even when the count screen is large.
+    # Require a fresh first reference and include the writer in the pilot.
+    # Apply the same timing limits as for short count-only traversals.
+    local = candidate == "current" and external_trial is None
+    external = candidate == "balanced_default" and type(external_trial) is int and external_trial == 0
+    fast_archive = (contract == "STATE_ARCHIVE" and _seconds(native) and _seconds(wall)
+                    and ((local and native <= 0.150 and wall - native >= 2 * native)
+                         or (external and native <= 0.100 and wall - native >= 4 * native)))
     if preset == "balanced":
         if _direct_counts_arm(candidate):
             # A cheap first exact rank program already produced this query.
@@ -1407,6 +1415,8 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             return None
         states = sum(sizes)
         reason = _small_completion_reason(states, native, wall)
+        if not reason and fast_archive:
+            return _SHORT_ARCHIVE
         if (not reason and contract == "STATE_ARCHIVE" and states <= 1 << 19
                 and ((candidate == "current" and external_trial is None)
                      or (candidate == "balanced_default" and external_trial == 0))
@@ -1454,7 +1464,7 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             and contract == "LAYER_COUNTS" and _reused_direct_group(evidence)
             and _seconds(native) and native <= 0.150 and _seconds(wall) and native <= wall <= 0.5):
         return _CAPACITY_COMPLETIONS[contract]
-    ratio = 1 if held_external_archive or small_local or cheap_archive else _LAUNCH_OVERHEAD_RATIO
+    ratio = 1 if held_external_archive or small_local or cheap_archive or fast_archive else _LAUNCH_OVERHEAD_RATIO
     if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= ratio * native):
         return _CAPACITY_COMPLETIONS[contract]
