@@ -1249,6 +1249,18 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 continue
             configs[candidate] = arm
         arm = configs[candidate]
+        if (candidate in COLD_HISTORY_MEDIA and not save_all_states and readmit is not None
+                and "_batch" not in arm.memory.launch_options and generators
+                and any(row.get("cold_reserve_shortfall_bytes", 0) > 0
+                        for row in execution.get("resident_admission_by_rank") or ())):
+            # Limit transient workspace to one measured mapped queue per rank.
+            mapped = next((a for a in attempts if a["candidate"] == "hash_index_mapped"
+                           and a.get("capacity_stop") == "SEGMENT_MEMORY_BUDGET"), None)
+            rows = (mapped or {}).get("workspace_by_rank") or ()
+            caps = [row.get("actual_queue_capacity") for row in rows]
+            if caps and len(caps) == split_world and all(type(n) is int and n >= generators for n in caps):
+                options = dict(arm.memory.launch_options, _batch=min(caps))
+                arm = replace(arm, memory=replace(arm.memory, launch_options=options))
         launch_options = {}
         if save_all_states:
             if archive_env is None:
