@@ -1471,6 +1471,7 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # A subsecond, already complete local counts request met its capacity
     # objective. Do not reserve further probes or claim a launch-cost win.
     if (preset == "maxmemory" and local and contract == "LAYER_COUNTS"
+            and ((evidence or {}).get("pilot_launch_mode") != "resident" or _reused_direct_group(evidence))
             and _seconds(native) and _seconds(wall) and native <= wall <= 0.5):
         return _FAST_CAPACITY_COUNTS
     return None
