@@ -3987,7 +3987,8 @@ def test_maxmemory_does_not_replay_a_fully_measured_portfolio():
     assert evidence["final_round_skipped"] == "FULL_PORTFOLIO_MEASURED"
 
 
-def test_local_capacity_bounds_tuning_after_comparable_full_traversals(monkeypatch):
+@pytest.mark.parametrize("drift", [False, True])
+def test_local_capacity_bounds_tuning_after_comparable_full_traversals(monkeypatch, drift):
     from multigpubfs import execution_selection as selector
 
     now = [0.0]
@@ -4001,12 +4002,18 @@ def test_local_capacity_bounds_tuning_after_comparable_full_traversals(monkeypat
         if key == "retry":
             raise ProfileBudgetExpired("pilot deadline")
         peak = 512 if key == "packed" else 1024
-        return _bind_physical_work(dict(_prefix_report(20, 2.0 if key == "current" else 2.2, [peak << 20]),
+        report = _bind_physical_work(dict(_prefix_report(20, 2.0 if key == "current" else 2.2, [peak << 20]),
                                         status="COMPLETE", reason="FRONTIER_EXHAUSTED"))
+
+        if drift and key != "current":
+            report["physical_baseline_bytes_by_rank"] = [256 << 20]
+        return report
 
     selected, evidence = choose_execution(_binary_graph(20), plans, "maxmemory", 110.0, launch,
                                           pilot_depth=48, capture_counts=lambda *args: True)
-    assert selected == "packed" and calls == list(plans)
+    assert selected == ("current" if drift else "packed") and calls == list(plans)
+    if drift:
+        assert evidence["status"] == "PHYSICAL_PEAK_UNAVAILABLE"
     assert evidence["final_round_skipped"] == "COMPLETE_CAPACITY_SCREEN_COST"
     assert evidence["scope"] == "FULL_BFS" and "retry" not in evidence["compared_seconds"]
 

@@ -4985,11 +4985,13 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_MEASURED")
     # For an automatic local counts query the ordinary plan already proved
     # capacity. Bound further tuning by the cost of that actual traversal.
-    # Never cut off a recovery, an archive or an unmatched comparison.
+    # Equal completed work can establish capacity even when the live GPU
+    # baselines differ. In that case keep current with no performance claim.
     if (preset == "maxmemory" and capture_counts is not None and not save_all_states
             and not admitted_fallback and not has_certified_extension
             and screening.get("scope") == "FULL_BFS"
-            and screening["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+            and (screening["status"] in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN"}
+                 or screening["status"] == "PHYSICAL_PEAK_UNAVAILABLE" and winner == "current")
             and "current" in screening.get("compared_seconds", {})
             and screening["attempts"]):
         anchor = screening["attempts"][0]
