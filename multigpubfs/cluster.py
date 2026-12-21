@@ -1234,7 +1234,8 @@ class Cluster:
                                 saved = None
                             if saved is not None and _cache_pressure_policy(
                                     saved.get("pressure"), pressure, preset,
-                                    recovered=saved["evidence"].get("recovery_profile") is not None) == "REFUSE":
+                                    recovered=saved["evidence"].get("recovery_profile") is not None,
+                                    completed=saved.get("completed")) == "REFUSE":
                                 refusal = "MEMORY_PRESSURE_CHANGED"
                                 saved = None
                             if saved is not None and saved["evidence"].get("recovery_profile") is not None:
@@ -1274,7 +1275,8 @@ class Cluster:
                                     raise RuntimeError("RECOVERY_CATALOG_MISMATCH")
                             live = load_inventory(refresh=True, receipt="reuse-inventory")
                             pressure_change = _cache_pressure_policy(
-                                saved["pressure"], execution_pressure(live), preset, recovered=recovery is not None)
+                                saved["pressure"], execution_pressure(live), preset, recovered=recovery is not None,
+                                completed=saved.get("completed"))
                             if rank == 0:
                                 from .process_control import ProfileBudgetExpired, profile_budget
 
@@ -1627,7 +1629,7 @@ class Cluster:
                     )
                     self._execution_profiles[execution_cache_key] = deepcopy({
                         "selected": execution["selected"], "geometry": cached_geometry, "evidence": evidence,
-                        "pressure": pressure,
+                        "pressure": pressure, "completed": report.get("graph_digest") == graph.digest(),
                         "archive_rank_bytes": archive_rank_bytes,
                         "history": history if save_all_states and memory.workers.cold_history is not None else None,
                         "history_limits": (history, tmpfs_history) if separate_limits and

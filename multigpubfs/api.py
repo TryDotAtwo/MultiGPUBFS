@@ -1263,6 +1263,9 @@ class BfsSession:
                     # A user may inspect or mutate the returned report between calls.
                     cached["_execution_cache_geometry"] = deepcopy(geometry)
                     cached["_execution_cache_pressure"] = execution_cache_pressure
+                    cached["_execution_cache_completed"] = (
+                        report.get("status") == "COMPLETE" and report.get("graph_digest") == graph.digest()
+                    )
                     if save_all_states:
                         required = _completed_archive_disk_bytes(graph, output, report)
                         if required is None:
@@ -1937,7 +1940,8 @@ class BfsSession:
                                     inventory = live
                                     pressure_change = cache_pressure_policy(
                                         saved.get("_execution_cache_pressure"), execution_pressure(live), preset,
-                                        recovered=saved.get("recovery_profile") is not None)
+                                        recovered=saved.get("recovery_profile") is not None,
+                                        completed=saved.get("_execution_cache_completed"))
                                     if pressure_change == "REFUSE":
                                         self._execution_profiles.pop(key, None)
                                         execution_cache_decision.update(status="MISS", reason="MEMORY_PRESSURE_CHANGED")

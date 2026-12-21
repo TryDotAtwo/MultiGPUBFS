@@ -93,7 +93,7 @@ def execution_pressure(inventory):
                  for row in inventory)
 
 
-def cache_pressure_policy(previous, current, preset, *, recovered=False):
+def cache_pressure_policy(previous, current, preset, *, recovered=False, completed=False):
     """Decide whether to try live admission. This never admits a plan itself."""
     if not previous or not current or len(previous) != len(current):
         return "REFUSE"
@@ -111,9 +111,11 @@ def cache_pressure_policy(previous, current, preset, *, recovered=False):
         lost_headroom |= now - floor < before - reserve
         if was_warm == is_warm and reserve == floor:
             continue
-        # A capacity witness has no timing claim. A warmed communicator
-        # may readmit it if every rank retains at least the original headroom.
-        if (preset != "balanced" and not recovered) or was_warm or not is_warm or floor >= reserve:
+        # A completed production run witnesses capacity, not speed under
+        # the new pressure. A pilot alone cannot grant maxmemory replay.
+        if preset != "balanced" and not (recovered or (preset == "maxmemory" and completed is True)):
+            return "REFUSE"
+        if was_warm or not is_warm or floor >= reserve:
             return "REFUSE"
         warmed = True
     if warmed:

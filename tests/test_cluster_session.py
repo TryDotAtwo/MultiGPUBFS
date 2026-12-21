@@ -1274,6 +1274,9 @@ def test_external_cache_pressure_requires_live_headroom_on_every_rank():
     assert _cache_pressure_policy([cold] * 2, [warm, (9 << 30, 256 << 20, True)],
                                   "maxmemory", recovered=True) == "REFUSE"
     assert _cache_pressure_policy([cold] * 2, [warm, (9 << 30, 256 << 20, True)], "balanced") == "REFUSE"
+    assert _cache_pressure_policy([cold] * 2, [warm] * 2, "maxmemory", completed=True) == "COMMUNICATOR_WARMED"
+    assert _cache_pressure_policy([cold] * 2, [warm, (9 << 30, 256 << 20, True)],
+                                  "maxmemory", completed=True) == "REFUSE"
     assert _cache_pressure_policy([warm], [cold], "balanced") == "REFUSE"
     assert _cache_pressure_policy([cold, warm], [warm, (9 << 30, 256 << 20, True)], "balanced") == "REFUSE"
     assert _cache_pressure_policy([list(warm)], (warm,), "maxmemory") == "SAME_PRESSURE_CLASS"
