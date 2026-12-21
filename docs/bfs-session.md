@@ -516,6 +516,19 @@ available and can publish only a confirmed archive. In the
 both ranks reported `pilot_communicator_reused_by_rank=[false, false]`
 and the first trial completed all 46 layers.
 
+A completed cold archive trial can also supply communication evidence
+for a later local balanced export. This applies to segmented exact
+exchange when every rank sent data. The session retains one such record.
+It matches the graph and start, runtime, device order, communication
+settings and index limits. Every worker must still belong to the same
+generation and confirm a warm communicator. A miss leaves the ordinary
+communication check in place.
+
+Look for `communication_preflight.source="COMPLETE_RESIDENT_ARCHIVE"`.
+This records a live check of a previous exchange. It supplies no new
+NCCL allocation measurement. Production still needs memory admission
+and runs a fresh BFS. See the [graph and preset switch comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/88ef5dd/docs/acceptance/2026-12-22-exchange-reuse).
+
 A repeated local `balanced` query can readmit a proven plan before compiling
 the full catalog. Check `execution_selection.cache_decision.selected_only`
 and `catalog_rebuilt` for that decision. A hit still performs a new traversal.
