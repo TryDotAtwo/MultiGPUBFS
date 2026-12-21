@@ -573,7 +573,7 @@ def test_window_floor_accounts_for_both_retained_generations(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("case", ["extend", "shallower", "disk-limit", "pinned", "one-parent",
-                                  "mapped", "mapped-floor", "retired-spill", "spill-pressure"])
+                                  "mapped", "mapped-empty", "mapped-floor", "retired-spill", "spill-pressure"])
 def test_window_packet_replan_keeps_one_verified_generation(tmp_path, monkeypatch, resources, case):
     pytest.importorskip("pyarrow")
     resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
@@ -596,6 +596,8 @@ def test_window_packet_replan_keeps_one_verified_generation(tmp_path, monkeypatc
         if len(calls) == 1:
             plan = _compact_plan(2, 1 if floor else 512, graph.generator_count)
             first = _window(output, 1)
+            if case == "mapped-empty":
+                (output / "mapped-index").mkdir()
             if case in ("retired-spill", "spill-pressure"):
                 for row, csr, size in zip(first["ranks"], (48, 8), (80, 8)):
                     row.update(lineage_csr_bytes=csr, lineage_bytes=size)
@@ -605,7 +607,8 @@ def test_window_packet_replan_keeps_one_verified_generation(tmp_path, monkeypatc
             return path_capacity.with_path_packet_geometry(
                 first, {"plan": plan}, dict(env, MGBFS_GENERIC_PATH_MAXMEMORY="1"),
                 graph.generator_count)
-        assert output == calls[0] / ("mapped-index" if mapped else "queue-only")
+        name = "mapped-index" if mapped else "queue-only"
+        assert output == calls[0] / (name + "-fresh" if case == "mapped-empty" else name)
         assert config["disk_budget"] == {"retired-spill": 664, "spill-pressure": 552}.get(case, 3584)
         if mapped:
             assert env["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
@@ -903,14 +906,14 @@ def test_forward_window_deadline_protects_only_emittable_words(tmp_path, monkeyp
 @pytest.mark.parametrize("scenario", [
     "complete", "no_ram", "expired_after_admission", "cold_risk", "cold_risk_stop", "cold_risk_drift",
     "cold_risk_expired", "balanced", "pinned", "forward_window", "window_without_proof", "preseed_window",
-    "rank_nearest", "rank_window", "rank_relayed", "rank_output", "rank_balanced", "floor_window", "rank_occupied", "floor_occupied",
+    "rank_nearest", "rank_window", "rank_relayed", "rank_output", "rank_balanced", "floor_window", "rank_occupied", "floor_occupied", "floor_empty",
 ])
 def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch, resources, scenario):
     from multigpubfs import cluster, distributed_launch, gpu_memory, host_memory
 
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     records, admissions, jobs = {}, [], []
-    floor = scenario in ("floor_window", "floor_occupied")
+    floor = scenario in ("floor_window", "floor_occupied", "floor_empty")
     before_seed = scenario == "preseed_window" or floor
     window = before_seed or scenario in {"forward_window", "window_without_proof", "rank_window"}
     rank_refusal = scenario.startswith("rank_")
@@ -926,9 +929,11 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
         if key in ("path-initial/observation/1", "path-replan/observation/1") and scenario == "no_ram":
             return dict(records[key[:-1] + "0"], host=None, mapped_index_blocked="RAM_UNVERIFIED")
         if key == "path-replan/observation/1" and scenario == "rank_occupied":
-            return dict(records["path-replan/observation/0"], occupied=["mapped-index"])
+            return dict(records["path-replan/observation/0"], choices={"mapped-index": 0, "queue-only": 3})
+        if key == "path-replan/packet-0/1" and scenario == "floor_empty":
+            return dict(records["path-replan/packet-0/0"], choices=2)
         if key == "path-replan/packet-0/1" and scenario == "floor_occupied":
-            return dict(records["path-replan/packet-0/0"], occupied=True)
+            return dict(records["path-replan/packet-0/0"], choices=0)
         if key == "path-replan/observation/1" and scenario == "cold_risk_drift":
             return dict(records["path-replan/observation/0"], previous_queue_rows=3072)
         if key == "production/remaining/1" and scenario == "cold_risk_expired":
@@ -1082,7 +1087,9 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
                 assert admissions == [None, str(16 << 20), str(16 << 20)] and jobs == admissions[1:]
                 assert "path-replay/config" in records and "path-reduced/config" in records
                 assert history["selected_attempt"] == 2 and result["graph_completed_through_depth"] == 1
-                assert path_capacity.window_root(tmp_path / "query", result) == tmp_path / "query" / "packet-reduced"
+                name = "packet-reduced-fresh" if scenario == "floor_empty" else "packet-reduced"
+                assert path_capacity.window_root(tmp_path / "query", result) == tmp_path / "query" / name
+                assert (tmp_path / "query" / name / "rank-0" / "path.json").is_file()
                 return
             assert admissions == [None, str(16 << 20)] and jobs == admissions[1:]
             assert "production/config" not in records and "path-replay/config" in records

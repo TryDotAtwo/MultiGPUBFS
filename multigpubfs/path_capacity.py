@@ -28,6 +28,40 @@ def _occupied(path):
     return True
 
 
+def _directory_choices(root, name):
+    """Bit 0 permits the usual name, bit 1 a fresh sibling. Never reuse a directory."""
+    import os
+    import stat
+
+    path = Path(root) / name
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        choices = 1
+    except OSError:
+        return 0
+    else:
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+            return 0
+        try:
+            with os.scandir(path) as entries:
+                if next(entries, None) is not None:
+                    return 0
+        except OSError:
+            return 0
+        choices = 0
+    if not _occupied(Path(root) / (name + "-fresh")):
+        choices |= 2
+    return choices
+
+
+def _common_directory(choices):
+    mask = 3
+    for choice in choices:
+        mask &= choice
+    return "" if mask & 1 else "-fresh" if mask & 2 else None
+
+
 def _packet_directory(trial, rows, generators):
     return _SHRUNK if trial == 0 and rows // 2 >= 32 * generators else _FLOOR
 
@@ -52,9 +86,14 @@ def window_root(root, receipt):
     # A refused graph plan normally leaves the original location available.
     # A local communication rehearsal may already have used its evidence path.
     if history.get("selected_attempt") in (2, 3):
-        return Path(root) / (_SHRUNK if history.get("selected_directory") == _SHRUNK else _FLOOR)
+        name = history.get("selected_directory", _FLOOR)
+        if name not in (_SHRUNK, _FLOOR, _SHRUNK + "-fresh", _FLOOR + "-fresh"):
+            raise RuntimeError("PATH_CAPACITY_REPLAY_DIRECTORY")
+        return Path(root) / name
     if history.get("selected_attempt") == 1:
         directory = _QUEUE_REPLAY if history.get("replay_plan") == "QUEUE_ONLY" else _REPLAY
+        if history.get("replay_directory") == directory + "-fresh":
+            directory += "-fresh"
         if history.get("mode") != _PRESEED or history.get("replay_directory") == directory:
             return Path(root) / directory
     return root
@@ -522,7 +561,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                     or first != drained_path_refusal(code, world, window)):
                 return original
             drained = True
-            unretired = not Path(output).is_dir() or any(_occupied(Path(output) / d) for d in (_REPLAY, _QUEUE_REPLAY))
+            unretired = (not Path(output).is_dir() or Path(output).is_symlink()
+                         or any(not _directory_choices(output, d) for d in (_REPLAY, _QUEUE_REPLAY)))
         elif code not in _PATH_MEMORY_REFUSALS or first != _path_preflight_stop(code, world, window):
             return original
         else:
@@ -616,13 +656,14 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # index placement and packet limits before the next admission.
         # A rank-local conflict must not strand peers inside the next collective.
         vote = dict(owner_observation(rank), unretired=unretired,
-                    occupied=[d for d in (_REPLAY, _QUEUE_REPLAY) if _occupied(Path(output) / d)])
+                    choices={d: _directory_choices(output, d) for d in (_REPLAY, _QUEUE_REPLAY)})
         store.put(f"path-replan/observation/{rank}", vote)
         if rank == 0:
             rows = [store.get(f"path-replan/observation/{i}") for i in range(world)]
             decision = _proposal(rows, retained_window, first, bidirectional)
             directory = _QUEUE_REPLAY if decision.get("replay_plan") == "QUEUE_ONLY" else _REPLAY
-            if any(row["unretired"] or directory in row["occupied"] for row in rows):
+            decision["suffix"] = _common_directory(row["choices"][directory] for row in rows)
+            if any(row["unretired"] for row in rows) or decision["suffix"] is None:
                 decision = {"blocked": "PATH_CAPACITY_UNRETIRED_OUTPUT"}
             store.put("path-replan/plan", decision)
         plan = store.get("path-replan/plan")
@@ -643,12 +684,15 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
     if before_seed:
         plan = dict(plan, window=window)
     directory = _QUEUE_REPLAY if queue_only else _REPLAY
-    folder = Path(output) if before_seed else Path(output) / directory
-    # Preserve a drained generation and its per-rank evidence. Local NCCL
-    # preflight can also have reserved a sibling directory before launch.
-    if drained or (before_seed and store is None and Path(str(output) + "-communication-evidence").exists()):
-        folder = Path(output) / directory
-        history["replay_directory"] = directory
+    folder = Path(output)
+    if not before_seed or drained or (store is None and Path(str(output) + "-communication-evidence").exists()):
+        suffix = plan["suffix"] if store is not None else _common_directory([_directory_choices(output, directory)])
+        if suffix is None:
+            return blocked("PATH_CAPACITY_UNRETIRED_OUTPUT")
+        directory += suffix
+        folder /= directory
+        if before_seed or suffix:
+            history["replay_directory"] = directory
     if not nearest:
         previous = history["attempts"][0]["lineage_peak_bytes_by_rank"]
         retained = plan.get("retained_lineage_bytes_by_rank", previous)
@@ -694,16 +738,18 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         seconds = remaining()
         if store is not None:
             key = f"path-replan/packet-{trial}"
-            occupied = rows is not None and _occupied(Path(output) / _packet_directory(trial, rows, generator_count))
-            store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "occupied": occupied})
+            choices = (0 if rows is None else
+                       _directory_choices(output, _packet_directory(trial, rows, generator_count)))
+            store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "choices": choices})
             if rank == 0:
                 votes = [store.get(f"{key}/{i}") for i in range(world)]
                 limits = [v["seconds"] for v in votes if v["seconds"] is not None]
-                store.put(f"{key}/budget", dict(seconds=min(limits, default=None), occupied=any(v["occupied"] for v in votes),
+                store.put(f"{key}/budget", dict(seconds=min(limits, default=None),
+                          suffix=_common_directory(v["choices"] for v in votes),
                           rows=rows if all(v["rows"] == rows for v in votes) else None))
             agreed = store.get(f"{key}/budget")
             seconds, rows = agreed["seconds"], agreed["rows"]
-            if agreed["occupied"]:
+            if rows is not None and agreed["suffix"] is None:
                 return blocked("PATH_CAPACITY_UNRETIRED_OUTPUT")
         if rows is None:
             return blocked("PACKET_PLAN_UNVERIFIED")
@@ -754,9 +800,11 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         directory = _packet_directory(trial, rows, generator_count)
         reduced = directory == _SHRUNK
         cap = rows // 2 if reduced else generator_count
+        suffix = agreed["suffix"] if store is not None else _common_directory([_directory_choices(output, directory)])
+        if suffix is None:
+            return blocked("PATH_CAPACITY_UNRETIRED_OUTPUT")
+        directory += suffix
         folder = Path(output) / directory
-        if store is None and _occupied(folder):
-            raise RuntimeError("PATH_CAPACITY_UNRETIRED_OUTPUT")
         plan = dict(plan, seconds=seconds, packet_phase="path-reduced" if reduced else "path-floor",
                     env={**plan["env"], _QUEUE_CAP: str(cap)})
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
