@@ -474,6 +474,13 @@ authorizes a merge. The coordinate proof records these equalities in
 the original block projection. Path queries check all targets against
 the equalities before reducing them.
 
+For an action with a nontrivial orbit, the planner also elides components
+whose seed symbols are all identical. This includes isolated positions.
+Every generator stays within each component, so the decoder restores the
+constant values from the coordinate proof (`constant_positions`, schema 3).
+An action that becomes a loop still has its original label. A target with
+a different constant disables this projection for the path request.
+
 For automatic `maxmemory` traversal, the coordinator can factor a matrix start
 as `X = X[:, J] C`. Each generator multiplies on the left, so the same
 reconstruction applies at every depth when the arithmetic certificate holds.
