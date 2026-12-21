@@ -538,6 +538,22 @@ def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
     assert not fits([0, 1], [65536, 0])
     assert not fits([0, 1], [65536] * 5)
 
+    # One varying entry despite two output columns and a nonidentity
+    # second row. The other column stays zero under all words.
+    graph = GraphDefinition.matrix(2, 2, [([1, 1, 0, -1], 65536)], [0, 0, 32768, 0])
+    assert _small_action_screen(graph)
+    # The first generator fixes the seed, but after the second generator
+    # it can change the first row. Both variable rows count toward work.
+    graph = GraphDefinition.matrix(3, 1, [
+        ([1, 1, 0, 0, 1, 0, 0, 0, 1], 257),
+        ([1, 0, 0, 0, 1, 1, 0, 0, 1], 257),
+    ], [0, 0, 1])
+    assert not _small_action_screen(graph)
+    assert _small_action_screen(graph, archive=True)
+    # A fixed point needs no modulus to bound its orbit.
+    assert _small_action_screen(GraphDefinition.matrix(1, 1, [([-1], 0)], [0]))
+
+
 
 @pytest.mark.parametrize("n,wall", [(131101, 3.0), (32797, 0.2)])
 def test_maxmemory_counts_publishes_verified_terminal_states_from_one_launch(tmp_path, monkeypatch, n, wall):

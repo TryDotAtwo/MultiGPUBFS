@@ -4661,21 +4661,38 @@ def _small_action_screen(graph, domain_floor=None, *, archive=False):
         moves = action["generators"]
         rows, cols = action["rows"], action["cols"]
         modulus = max(g["modulo"] for g in moves)
+        # A row can vary in one column and remain constant in another.
+        # Seed changes use the graph's exact wrap-before-mod semantics.
+        # Propagate along every nonzero dependency, including generators
+        # fixing the seed. Left multiplication never mixes columns.
+        readers = [set() for _ in range(rows)]
+        changing = set()
+        for label, move in enumerate(moves):
+            child = graph.successor(seed, label)
+            changing.update(i for i, x in enumerate(child) if x != seed[i])
+            for index, weight in enumerate(move["matrix"]):
+                if weight:
+                    readers[index % rows].add(index // rows)
+        if not changing:
+            return True
+        if any(not g["modulo"] for g in moves):
+            return False
+        pending = list(changing)
         states, outside = 1, False
-        for i in range(rows):
-            unit = [int(j == i) for j in range(rows)]
-            unchanged = all(g["matrix"][i*rows:(i+1)*rows] == unit for g in moves)
-            for x in seed[i*cols:(i+1)*cols]:
-                if unchanged and all(not g["modulo"] or x % g["modulo"] == x for g in moves):
-                    continue
-                # After any modular step every varying entry is in
-                # [0,max_mod), even if multiplication wrapped first.
-                if any(not g["modulo"] for g in moves):
-                    return False
-                states *= modulus
-                outside |= not 0 <= x < modulus
-                if states > limit:
-                    return False
+        while pending:
+            index = pending.pop()
+            states *= modulus
+            outside |= not 0 <= seed[index] < modulus
+            if states > limit:
+                return False
+            row, column = divmod(index, cols)
+            for reader in readers[row]:
+                dst = reader * cols + column
+                if dst not in changing:
+                    changing.add(dst)
+                    pending.append(dst)
+        # All nonempty words end in the modular box. A noncanonical
+        # seed contributes at most one additional state.
         return states + int(outside) <= limit
     if graph.action_kind != "permutation":
         return False
