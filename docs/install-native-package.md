@@ -19,8 +19,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev53-eba7014/multigpubfs-0.2.0.dev53-py3-none-any.whl#sha256=d8a48a5a740529e33669ea67ccc78de0c7f34ae00c069ccf12c71afec11cf9c7"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev53"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev54-43d0cfd/multigpubfs-0.2.0.dev54-py3-none-any.whl#sha256=1d2b79cf40322b61ac56802d57cea4aa27feabbf73895f89fc9a524ad00f2a11"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev54"
 ```
 
 Restart the Python process or notebook kernel. To check the installed Python
@@ -34,7 +34,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `eba7014c1b9f6e858a6988918d0fe839747b8b8c`.
+The wheel pins Python revision `43d0cfda30388ce0e22e43d62c75f8acc0a6d66d`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
