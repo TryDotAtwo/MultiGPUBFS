@@ -37,3 +37,29 @@ One-shot `multigpubfs.bfs(graph)` is available without patching the class.
 The [published dev55 run](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/0e1dec473ad82d6269dda6854a5e4a5780a7c1f8/docs/acceptance/2026-12-21-session-reuse)
 used CPU PyTorch for the graph object and two RTX 3060 GPUs for the native
 traversal. All 26 archived layers matched an independent enumeration.
+
+## Repeat calls in one open session
+
+The session keyword requires [the source installation](install-native-package.md#run-the-current-checkout-with-prebuilt-gpu-components)
+from revision 69b0eb3 or later. The dev59 wheel predates this option.
+After creating the graph and enabling native execution as above, use
+
+```python
+from multigpubfs import open_session
+
+with open_session(gpus=2) as session:
+    for i in range(2):
+        result = graph.bfs(session=session, preset="balanced", save_all_states=True)
+        print(i, result.layer_sizes, result.output)
+```
+
+The caller owns the session. Closing the context releases its workers.
+Supply GPU placement on the session. A conflicting device order or GPU
+count is rejected. Each call produces a separate result. Use distinct
+directories if passing explicit output paths.
+
+In a [two-GPU comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/0257507/docs/acceptance/2026-12-22-session-api),
+the second archived call on 362,880 states took 0.90 s with a shared
+session and 7.64 s with separate sessions. The shared call ran a new BFS
+using the verified communication setup and selected plan. This comparison
+excludes the first call and final shared session cleanup.
