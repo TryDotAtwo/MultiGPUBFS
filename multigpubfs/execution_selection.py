@@ -1471,6 +1471,21 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     return None
 
 
+_RECOVERED_ARCHIVE = "CAPACITY_COMPLETED_LOCAL_ARCHIVE"
+
+
+def _archive_recovery_matches(trials, key, sizes):
+    # Only full-generator hash plans with the original local archive contract.
+    if len(trials) < 2 or key not in ("capacity_default", "segmented_exchange_exact",
+                                      "hash_index_mapped", "hash_index_hybrid"):
+        return False
+    first = trials[0]
+    prefix = first.get("capacity_prefix_layer_sizes")
+    return (first.get("candidate") == "current" and not first.get("external_trial")
+            and pilot_capacity_stop(first) is not None and isinstance(prefix, list)
+            and len(prefix) == first["last_depth"] + 1 and prefix == list(sizes[:len(prefix)]))
+
+
 def _completed_reference_result(selection, expected):
     # A maxmemory request can run the balanced reference. Its capacity
     # policy cannot justify skipping a balanced comparison on a large graph.
@@ -1478,6 +1493,17 @@ def _completed_reference_result(selection, expected):
     trials = selection.get("attempts", ())
     contract = selection.get("requested_result_contract")
     key = selection.get("selected")
+    if selection.get("final_round_skipped") == _RECOVERED_ARCHIVE:
+        if not _archive_recovery_matches(trials, key, expected):
+            return False
+        trial = trials[-1]
+        return (selection.get("completed_pilot_preset") == "maxmemory"
+                and contract == selection.get("pilot_result_contract") == "STATE_ARCHIVE"
+                and trial.get("candidate") == key and trial.get("scope") == "FULL_BFS"
+                and not selection.get("selected_external_trial") and not trial.get("external_trial")
+                and not trial.get("comparison_excluded") and not trial.get("reused_full_pilot")
+                and trial.get("reason") in _FULL_REASONS
+                and tuple(trial.get("layer_sizes", ())) == expected)
     if (preset not in ("balanced", "maxmemory") or contract not in _CAPACITY_COMPLETIONS
             or not selection.get("final_round_skipped")
             or selection.get("pilot_result_contract") != contract
@@ -2769,7 +2795,7 @@ def confirms_execution(selection, report):
     elif selection["status"] == "SMALL_NATIVE_COMPLETE":
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
-        capacity_result = selection.get("final_round_skipped") in _CAPACITY_COMPLETIONS.values()
+        capacity_result = selection.get("final_round_skipped") in (*_CAPACITY_COMPLETIONS.values(), _RECOVERED_ARCHIVE)
         short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_RESULTS
         short_result = short_direct or selection.get("final_round_skipped") in (
             _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS, _SHORT_ARCHIVE)
@@ -3384,6 +3410,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             if (proof is not None and proof["state_width"] == graph.state_elements
                                     and capture(graph, candidate, Path(arm) / "result", report)):
                                 held_quota = proof
+                        elif (index and allow_small_completion and preset == "maxmemory"
+                              and save_all_states and capture is not None and base == "current"
+                              and "external_trial" not in report and report.get("status") == "COMPLETE"
+                              and report.get("reason") in _FULL_REASONS
+                              and _archive_recovery_matches(evidence["attempts"], candidate, report["layer_sizes"])
+                              and capture(graph, candidate, Path(arm) / "result", report)):
+                            held_contract = contract
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
                     attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
                     if isinstance(getattr(error, "trial_evidence", None), dict):
@@ -3668,6 +3701,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 history_stop = _COLD_STORAGE_LIMITS.get(history_medium)
                 if stop and (stop not in _COLD_STORAGE_LIMITS.values() or stop == history_stop):
                     attempt.update(capacity_stop=stop, capacity_stop_depth=len(sizes) - 1)
+                    if save_all_states and preset == "maxmemory" and not index and candidate == "current":
+                        attempt["capacity_prefix_layer_sizes"] = list(sizes)
                     exercised_placement = (
                         stop == history_stop
                         or candidate == "hash_index_hybrid" and any(attempt["mapped_hash_index_installations_by_rank"])
@@ -3722,6 +3757,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # Only the first real reference launch can short-circuit the search.
             # Reused pilots and finalist probes have separate comparison obligations.
             small_stop = None
+            if (index and held_contract == "STATE_ARCHIVE" and complete
+                    and not attempt.get("comparison_excluded")
+                    and (not report.get("rank_plans") or geometry and _covers_declared_ranks(report, len(geometry)))):
+                small_stop = _RECOVERED_ARCHIVE
+                evidence["completed_pilot_preset"] = preset
             if (allow_small_completion and (preset == "balanced" or held_contract)
                     and complete and index == 0 and (candidate == base or direct_first and held_contract)
                     and (held_contract or (not save_all_states and report.get("state_archive") is None))
