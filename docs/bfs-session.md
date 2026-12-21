@@ -1038,7 +1038,16 @@ Every rank must independently report the same route or lane memory
 refusal and exit before any result or CSR was committed. A forwarded
 error from one rank is insufficient. Check `native_path_admission.launched`
 and `retired_ranks` in the first attempt. The new attempt uses a separate
-`mapped-index` directory. A worker result with explicit null coverage
+`mapped-index` or `queue-only` directory. If the intended retry directory
+exists but is empty on any rank, all ranks can agree on a new sibling
+with the `-fresh` suffix. This also applies to `packet-reduced` and
+`packet-floor`. A nonempty directory, a link, an inaccessible location
+or no common free name blocks that retry with
+`PATH_CAPACITY_UNRETIRED_OUTPUT`. Existing files stay untouched.
+When reading window output, the engine follows `replay_directory` for
+the first retry and `selected_directory` for later retries.
+
+A worker result with explicit null coverage
 can also qualify. These cases preserve an unconfirmed depth zero.
 If all retry workers retire before the seed with a confirmed memory
 refusal and their admitted queue exceeded one parent, automatic selection
