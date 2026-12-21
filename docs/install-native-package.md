@@ -12,6 +12,20 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev58
+
+For counts-only requests in a warm local session, maxmemory can
+[return the first complete traversal](bfs-session.md#when-maxmemory-can-return-a-completed-pilot)
+when every rank confirms its actual allocation. Later requests recheck
+the plan against current resources and run a fresh BFS. An incomplete
+first traversal still goes through capacity recovery.
+
+The [package workflow](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50902856420)
+verified installation and API contracts on CPU. Physical acceptance on
+two RTX 3060 GPUs covered [first completion](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/9a15e3e/docs/acceptance/2026-12-21-counts-resident)
+and [profile reuse](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/c59c116/docs/acceptance/2026-12-21-counts-replay)
+on installed source revisions before packaging. The GPU components are unchanged.
+
 ## Changes in dev57
 
 Upgrade every rank together. The cluster catalog now accepts the same
@@ -45,8 +59,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev57-72e22d1/multigpubfs-0.2.0.dev57-py3-none-any.whl#sha256=5312dabb7f586a100c7cd69f1527646735a29abcdfee717c8a1e87ca867f306c"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev57"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev58-3d591e4/multigpubfs-0.2.0.dev58-py3-none-any.whl#sha256=39a416513299b0ad5450648e892afdd149d447f2a5b1917600d02545bfb78c0e"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev58"
 ```
 
 Restart the Python process or notebook kernel. To check the installed Python
@@ -60,7 +74,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `72e22d14bc9751af9a233317f3f54fab75f4f0d7`.
+The wheel pins Python revision `3d591e4bcf4902a49533bddc1435f8b6b95b5825`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
