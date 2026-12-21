@@ -871,8 +871,18 @@ to the modulus. A nonzero remainder with no such pivot rules out this
 reduction. The same rule works for signed wrapping (`mod=0`) by computing
 modulo 2^64 and restoring signed values. With other moduli, wrapping is
 safe when the modulus divides 2^64 or the dot product cannot overflow.
-`native_path_coordinates` records both graph digests and either the copy
-map or the selected columns, modulus and reconstruction coefficients.
+When every generator fixes a starting column, induction on the word
+length proves that it stays constant. Native path searches and automatic
+`maxmemory` traversals can omit these columns if at least one column
+changes and this saves space over the other certified column layouts.
+For example, left multiplication by the shear `[[1,1],[0,1]]` modulo 5
+from the identity retains just the second column. The first column stays
+`[1,0]`. A path query must match every omitted value in every target.
+The `matrix_fixed_columns` decoder restores those values for each archived
+row. It stores each distinct fixed column once in the coordinate proof.
+Existing archives use the decoder selected when they were written.
+`native_path_coordinates` records both graph digests and the reconstruction
+data for the selected layout.
 The public start, targets, generator IDs, path words and witness check
 retain the submitted coordinates.
 
