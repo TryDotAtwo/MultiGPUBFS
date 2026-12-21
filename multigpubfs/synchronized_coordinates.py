@@ -42,7 +42,26 @@ class _Limit(Exception):
     pass
 
 
-def compile_synchronized(graph, deadline=None):
+def _stable_positions(reps, seed, moves, charge):
+    """Coarsest seed-colour partition respected by every labelled gather."""
+    colours = {i: seed[i] for i in reps}
+    count = len(set(colours.values()))
+    while count < len(reps):
+        charge(len(reps) * (1 + len(moves)))
+        classes = {}
+        refined = {}
+        for i in reps:
+            signature = (colours[i], *(colours[g[i]] for g in moves))
+            refined[i] = classes.setdefault(signature, i)
+        # Refinement never merges. Equal counts therefore certify stability,
+        # including for inverse moves since each induced map is surjective.
+        if len(classes) == count:
+            return {i: j for i, j in refined.items() if i != j}
+        colours, count = refined, len(classes)
+    return {}
+
+
+def compile_synchronized(graph, deadline=None, *, refine=True):
     n = graph.state_elements
     if (graph.action_kind != "permutation" or n < 4 or n > 4096
             or n * graph.generator_count > 100_000):
@@ -73,11 +92,25 @@ def compile_synchronized(graph, deadline=None):
                     break
             else:
                 sources.append(block)
-        if not copies:
-            return graph, None
         removed = {i for copy in copies for i in copy["positions"]}
         reps = [i for i in range(n) if i not in removed]
+        equal = {}
+        if refine:
+            # Reserve enough work to publish any existing block certificate.
+            reserve = min(remaining, len(moves) * len(reps) + 1)
+            remaining -= reserve
+            try:
+                equal = _stable_positions(reps, seed, moves, charge)
+            except _Limit:
+                if not copies:
+                    return graph, None
+                remaining = 0
+            remaining += reserve
+        if not copies and not equal:
+            return graph, None
+        reps = [i for i in reps if i not in equal]
         index = {i: j for j, i in enumerate(reps)}
+        index.update((i, index[j]) for i, j in equal.items())
         charge(len(moves) * len(reps))
         data = graph.to_dict()
         data["start"] = [seed[i] for i in reps]
@@ -87,6 +120,8 @@ def compile_synchronized(graph, deadline=None):
         proof = dict(schema=1, kind="synchronized_permutation", representative_positions=reps,
                      original_graph_sha256=graph.digest(), native_graph_sha256=native.digest(),
                      original_state_elements=n, native_state_elements=len(reps), copies=copies)
+        if equal:
+            proof.update(schema=2, equal_positions=[[i, j] for i, j in equal.items()])
         charge()
         return native, proof
     except _Limit:
@@ -97,6 +132,8 @@ def restore_synchronized(row, proof):
     full = [None] * proof["original_state_elements"]
     for i, value in zip(proof["representative_positions"], row, strict=True):
         full[i] = value
+    for i, j in proof.get("equal_positions", ()):
+        full[i] = full[j]
     for copy in proof["copies"]:
         labels = dict(copy["labels"])
         for i, j in zip(copy["positions"], copy["sources"], strict=True):

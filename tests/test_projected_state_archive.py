@@ -83,6 +83,40 @@ def _publish(folder, graph=RING, *, failed=None):
     return native, dict(report, graph_digest=graph.digest(), state_archive=archive)
 
 
+def test_covering_positions_and_legacy_block_archive(tmp_path):
+    from multigpubfs.synchronized_coordinates import compile_synchronized, restore_synchronized
+    from multigpubfs.path_coordinates import compile_native_path_coordinates
+
+    # A transitive six-cycle covers a three-cycle twice. Its second
+    # synchronised block has a different alphabet and uses the first.
+    graph = GraphDefinition.permutation(
+        [[1,2,3,4,5,0, 7,8,9,10,11,6], [1,0,2,4,3,5, 7,6,8,10,9,11]],
+        [0,1,2]*2 + [-1,8,9]*2)
+    native, report = _publish(tmp_path, graph)
+    proof = report["state_archive"]["coordinates"]
+    assert native.state_elements == 3 and proof["schema"] == 2
+    for d, rows in enumerate(graph.exact_layers(256)):
+        assert sorted(iter_archived_states(tmp_path, report["state_archive"], d)) == sorted(map(tuple, rows))
+        for row in rows:
+            for label in range(2):
+                child = native.successor(list(row[:3]), label)
+                assert restore_synchronized(child, proof) == list(graph.successor(list(row), label))
+    bad = list(graph.start)
+    bad[3], bad[4] = bad[4], bad[3]
+    assert compile_native_path_coordinates(graph, [bad], deadline=None, byte_planes=False,
+                                           bidirectional=True)[2] is None
+    legacy, old = compile_synchronized(graph, refine=False)
+    assert legacy.state_elements == 6 and old["schema"] == 1
+    # A previously published six-position proof remains readable.
+    import multigpubfs.synchronized_coordinates as sync
+    from unittest.mock import patch
+    folder = tmp_path / "legacy"
+    folder.mkdir()
+    with patch.object(sync, "compile_synchronized", return_value=(legacy, old)):
+        _, prior = _publish(folder, graph)
+    assert list(iter_archived_states(folder, prior["state_archive"], 0)) == [tuple(graph.start)]
+
+
 def test_synchronized_archive_restores_labels_and_rejects_rebound_proof(tmp_path):
     graph = GraphDefinition.permutation(
         [[1, 2, 0, 4, 5, 3], [1, 0, 2, 4, 3, 5]], [1, 2, 3, -7, -7, 9])

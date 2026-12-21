@@ -461,7 +461,11 @@ def _column_graph(original, manifest):
     if original.action_kind == "permutation":
         from .synchronized_coordinates import compile_synchronized
 
-        native, proof = compile_synchronized(original)
+        # Legacy archives used block copies only. Rebuild their original
+        # projection even when a smaller position quotient now exists.
+        coordinates = manifest.get("coordinates")
+        native, proof = compile_synchronized(
+            original, refine=isinstance(coordinates, dict) and coordinates.get("schema") == 2)
         encoding = _SYNC_ENCODING
     else:
         from .path_coordinates import compile_path_coordinates
