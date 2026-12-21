@@ -1196,6 +1196,17 @@ visit to that phase can exclude representatives from this interval.
 Archives restore the original rows. Route queries enforce the target phase
 at the final length and preserve distinct generator IDs for repeated actions.
 
+For matrices with up to 16 rows, the compiler can also recover a hidden
+phase by subtracting a linear combination of other rows. For a row z that
+no other row reads, write its action as z' = a z + r X and the remaining
+action as X' = A X. The compiler seeks h = z - t X such that
+h' = a h + (r - t(A - aI)) X depends only on h and fixed rows, with
+the same offset for every generator. It tries invertible pivots modulo
+the supplied modulus and checks every equation. This search can miss
+solutions on composite moduli. Intermediate integer bounds, the phase
+cycle and the radix decoder still need separate certificates. Route
+targets use the forward transform and archives undo it column by column.
+
 The decoder also accepts actions proved to leave every state unchanged
 or to set the accumulator to a single digit. Neither can shorten a path.
 An identity can be deleted and a prefix ending in a reset can be replaced
