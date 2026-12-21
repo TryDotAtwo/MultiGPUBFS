@@ -40,8 +40,7 @@ traversal. All 26 archived layers matched an independent enumeration.
 
 ## Repeat calls in one open session
 
-The session keyword requires [the source installation](install-native-package.md#run-the-current-checkout-with-prebuilt-gpu-components)
-from revision 69b0eb3 or later. The dev59 wheel predates this option.
+The session keyword is available in [dev60](../README.md#run) and later.
 After creating the graph and enabling native execution as above, use
 
 ```python

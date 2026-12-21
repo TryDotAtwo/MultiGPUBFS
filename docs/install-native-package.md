@@ -14,6 +14,11 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 ## Changes in dev60
 
+The [installed package check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50918051576)
+used the CayleyPy adapter and the same open session for a second graph
+and a labelled window search. The workflow loaded both SM86 and
+universal components with synthetic device inventories on CPU.
+
 CayleyPy now accepts an open session through `graph.bfs(session=session)`.
 The caller closes the session after the last request. Each call produces
 a separate result. See the [example](cayleypy-native-integration.md#repeat-calls-in-one-open-session)
@@ -110,8 +115,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev59-4e71d8c/multigpubfs-0.2.0.dev59-py3-none-any.whl#sha256=8a445b7960acbc929214d243b8385dd30061f311397b98d4409eb220bd276265"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev59"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev60-487c2e1/multigpubfs-0.2.0.dev60-py3-none-any.whl#sha256=506d29aba69c11957497a9c13714e7d438f2056959e01f05af09d806a8bce0d2"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev60"
 ```
 
 Restart the Python process or notebook kernel. To check the installed Python
@@ -125,7 +130,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `4e71d8c2da63e332e1ff4c0d804a572194f141cb`.
+The wheel pins Python revision `487c2e10589161603aade9d026751ce7667b1329`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components

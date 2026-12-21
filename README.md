@@ -4,7 +4,7 @@ Exact breadth-first traversal on NVIDIA GPUs for implicit Cayley graphs and supp
 
 ## Run
 
-On Linux x86_64, install the [dev59 preview](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/python-dev59-4e71d8c)
+On Linux x86_64, install the [dev60 preview](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/python-dev60-487c2e1)
 in a fresh Python 3.10+ environment. The 788 KiB wheel includes the Python
 selector and its GPU component index. The first native call downloads GPU
 binaries. Git is optional.
@@ -13,7 +13,7 @@ If only MultiGPUBFS needs CUDA, [install CPU PyTorch first](docs/install-native-
 Otherwise pip may download a separate CUDA stack for CayleyPy.
 
 ```bash
-python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev59-4e71d8c/multigpubfs-0.2.0.dev59-py3-none-any.whl#sha256=8a445b7960acbc929214d243b8385dd30061f311397b98d4409eb220bd276265"
+python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev60-487c2e1/multigpubfs-0.2.0.dev60-py3-none-any.whl#sha256=506d29aba69c11957497a9c13714e7d438f2056959e01f05af09d806a8bce0d2"
 ```
 
 For `nearest` and `window`, replace `[cayleypy]` with `[cayleypy,search]`
@@ -21,6 +21,9 @@ in the same command. This installs PyArrow for the Parquet path output.
 
 For an existing environment, follow the [update instructions](docs/install-native-package.md#update-an-existing-environment).
 Then run the [two-GPU CayleyPy example](docs/cayleypy-native-integration.md).
+
+For repeated requests, [pass an open session to graph.bfs](docs/cayleypy-native-integration.md#repeat-calls-in-one-open-session)
+to reuse GPU workers and communication setup.
 
 Select `preset="balanced"` for a fast traversal. On a storage limit it returns
 the completed layers. With automatic selection, `preset="maxmemory"` can

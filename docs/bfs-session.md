@@ -504,6 +504,18 @@ communicator on a resident worker can still be cold. Paired archive pilots
 sharing workers still require warm ranks. The reference supplies
 layer counts for verification. The native traversal produces the archive.
 
+For larger permutation graphs, the local automatic `balanced` selector
+can also run the first reference archive on cold workers when the
+position orbits and symbol counts certify a small domain. Each rank
+must confirm the full cold reserve of at least 2 GiB and pass memory
+admission. The actual trial initializes communication and retains its
+depth and time limits. Unlike an exhausted CPU traversal, a domain bound
+does not establish the last layer. The engine keeps other candidates
+available and can publish only a confirmed archive. In the
+[cold worker comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/616a729/docs/acceptance/2026-12-22-cold-archive),
+both ranks reported `pilot_communicator_reused_by_rank=[false, false]`
+and the first trial completed all 46 layers.
+
 A repeated local `balanced` query can readmit a proven plan before compiling
 the full catalog. Check `execution_selection.cache_decision.selected_only`
 and `catalog_rebuilt` for that decision. A hit still performs a new traversal.
