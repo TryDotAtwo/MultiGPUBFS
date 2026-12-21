@@ -600,8 +600,9 @@ def test_maxmemory_counts_publishes_verified_terminal_states(tmp_path, monkeypat
         _, proof = execution_selection.choose_execution(
             graph, ("current", "capacity_default", "other"), "maxmemory", clock[0] + 110, launch,
             pilot_directory=tmp_path, capture_counts=result.capture_counts)
-        assert calls == ["current"]
-        assert proof["final_round_skipped"] == "CAPACITY_COUNTS_LAUNCH_DOMINATED"
+        assert calls == (["current", "capacity_default"] if recover else ["current"])
+        expected = "CAPACITY_COMPLETED_LOCAL_COUNTS" if recover else "CAPACITY_COUNTS_LAUNCH_DOMINATED"
+        assert proof["final_round_skipped"] == expected
         assert result.publish(proof)["layer_sizes"] == sizes
         assert proof["speed_status"] == "UNVERIFIED"
     assert (output / "states.json").read_bytes() == snapshot
