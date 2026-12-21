@@ -95,7 +95,9 @@ def compile_synchronized(graph, deadline=None, *, refine=True):
         removed = {i for copy in copies for i in copy["positions"]}
         reps = [i for i in range(n) if i not in removed]
         equal = {}
-        if refine:
+        # With only fixed points no expansion can save work. Preserve
+        # the existing symbol-plane layout for independent reverse roots.
+        if refine and ordered:
             # Reserve enough work to publish any existing block certificate.
             reserve = min(remaining, len(moves) * len(reps) + 1)
             remaining -= reserve
