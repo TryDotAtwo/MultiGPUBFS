@@ -1227,6 +1227,23 @@ transforms may exist if that choice exceeds the bounds. Intermediate integer bou
 cycle and the radix decoder still need separate certificates. Route
 targets use the forward transform and archives undo it column by column.
 
+When several rows read the phase, the compiler also tries a common
+direction v satisfying G v = a v for every generator G. It searches
+a bounded set of multipliers (including 0, 1, -1 and diagonal entries)
+and normalizes one entry v[z] to 1. Subtracting v[i] times row z from
+every other row then isolates column z. This change is reversible even
+for a composite modulus. The transformed actions must still pass the
+integer bounds, phase and radix proofs above. The compiler can miss
+other directions. A failed search gives no evidence of unreachability.
+
+For example, suppose the stored rows are (x+z, y, z, 1), with
+y = x² and z = x + (depth mod 2) modulo q. The direction (1,0,1,0)
+lets the compiler recover x before separating z-x. When the two moves
+give x' = 2x and x' = 2x+5, starting at zero modulo 15,900,003, the two
+phases together cover 31,800,006 states in 26 layers. Counts follow
+from the intervals above. Export still enumerates each original state,
+and route queries apply the inverse sequence of coordinate changes.
+
 The decoder also accepts actions proved to leave every state unchanged
 or to set the accumulator to a single digit. Neither can shorten a path.
 An identity can be deleted and a prefix ending in a reset can be replaced
