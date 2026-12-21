@@ -634,7 +634,14 @@ For a segment budget stop, `segment_deficit_limits` records the shortfall
 on each rank with usable allocation data. The retry can shrink rectangular
 queues or compact producer batches beyond the usual halving when this
 would cover the failed allocation. It accounts for the device reserve and
-the remaining plan budget. These estimates describe one allocation only.
+the remaining plan budget. For rectangular queues, if halving the shard
+count still leaves too little space for one parent's labels per queue,
+the planner can skip directly to a smaller power-of-two subdivision.
+`segment_shard_limits` lists the ceilings from the measured deficits when
+this changes the proposal. For example, starting from eight shards with
+ceilings of four and three on two GPUs allows a two-shard proposal if
+the owner layout permits it. No four-shard trial is needed. This estimate
+does not apply to compact packets. These estimates describe one allocation only.
 The runtime still checks every subsequent segment and preserves the best
 committed prefix if none of the plans completes.
 
