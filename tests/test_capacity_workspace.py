@@ -622,3 +622,27 @@ def test_external_index_charges_history_and_tmpfs_before_mapped_sort(monkeypatch
     assert int(resized.hash_index_host_bytes) + resized.cold_history.tmpfs_bytes <= 7*mib
     assert _external_index_arm(arm, mapped, 4, {}) is arm
     assert _external_index_arm(arm, mapped, 2, {"MGBFS_SEGMENT_HASH_HOST_BYTES": "0"}) is arm
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_declined_device_resize_does_not_veto_host_index_with_same_queue(late):
+    from multigpubfs.capacity_recovery import extend_hash_workspace
+
+    arms, report = _workspace_case()
+    base = arms["current"]
+    limits = dict(shards=1, _batch=64, queue_capacity=512)
+    arms["prior"] = replace(base, memory=replace(base.memory, launch_options=limits))
+    admitted = dict(current=True, prior=False, hash_index_mapped=True)
+    if late:
+        pending = []
+        attempts = [dict(candidate="hash_index_mapped", capacity_stop="SEGMENT_MEMORY_BUDGET")]
+        geometry = extend_hash_workspace(None, pending, attempts, report, "current",
+                                         arms, admitted, 8, {})
+    else:
+        pending, geometry = recovery_portfolio(report, dict(selected="current"), arms, admitted,
+                                               save_all_states=False, generators=8)
+    name = geometry["mapped_candidate"]
+    assert pending == ([] if late else ["hash_index_mapped"]) + [name]
+    assert name not in admitted and "hash_capacity_geometry" not in arms
+    assert arms[name].memory.launch_options == limits
+    assert arms[name].memory.workers == arms["hash_index_mapped"].memory.workers

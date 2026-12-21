@@ -366,12 +366,15 @@ def _workspace_key(configs, admitted, key, arm):
     """Reuse an admitted equivalent or register a new proposal for live admission."""
     # A Registry hit can pin the same geometry as a catalog entry. Never
     # promote a timeout or a previous refusal to a positive admission.
+    known = False
     for name, candidate in configs.items():
         if (_storage(name, candidate) == _storage(key, arm) and all(
                 candidate.memory.launch_options.get(field) == arm.memory.launch_options[field]
                 for field in _WORKSPACE_FIELDS)):
-            return name if admitted.get(name) is True else None
-    if key in configs:
+            if admitted.get(name) is True:
+                return name
+            known = True
+    if known or key in configs or key in admitted:
         return None
     configs[key] = arm
     return key
@@ -397,6 +400,26 @@ def _mapped_workspace(choices, configs, admitted, smaller):
                        launch_options=dict(memory.launch_options, **limits))
     return _workspace_key(configs, admitted, "hash_index_mapped_geometry",
                           replace(base, memory=combined, alternatives=()))
+
+
+def _schedule_mapped_resize(pending, attempts, configs, admitted, arm, resident):
+    """A rejected device resize says nothing about its host-index counterpart."""
+    mapped = "hash_index_mapped"
+    stopped = any(row["candidate"] == mapped and row.get("capacity_stop") for row in attempts)
+    if (mapped not in configs or admitted.get(mapped) is not True
+            or (mapped not in pending and not stopped)
+            or _storage(mapped, configs[mapped]) == _storage("hash_capacity_geometry", arm)):
+        return None
+    combined = _mapped_workspace([mapped], configs, admitted, arm)
+    if combined is None or any(row["candidate"] == combined for row in attempts):
+        return None
+    if combined not in pending:
+        last = max((i for i, k in enumerate(pending) if k in (mapped, resident)), default=None)
+        index = last + 1 if last is not None else next(
+            (i for i, k in enumerate(pending)
+             if k in configs and configs[k].memory.workers.cold_history is not None), len(pending))
+        pending.insert(index, combined)
+    return combined
 
 
 def recovery_portfolio(report, execution, configs, admitted, *, save_all_states, generators=None, env=None):
@@ -450,6 +473,9 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
         arm = replace(arm, memory=replace(arm.memory, reason="SMALLER_REGISTRY_WORKSPACE"))
     key = _workspace_key(configs, admitted, "hash_capacity_geometry", arm)
     if key is None:
+        combined = _schedule_mapped_resize(choices, (), configs, admitted, arm, None)
+        if combined is not None:
+            return choices, dict(geometry, mapped_candidate=combined, resident_resize="NOT_AVAILABLE")
         return choices, dict(geometry, reason="GEOMETRY_NOT_ADMITTED")
     if key not in choices:
         # Prefer a resident queue reduction to moving the index off the GPU
@@ -470,12 +496,8 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
                 index = i
                 break
         choices.insert(index, key)
-    combined = _mapped_workspace(choices, configs, admitted, arm)
-    if combined is not None and combined not in choices:
-        # Preserve the order of the two independent changes. The composite
-        # must pass its own live admission and archive quota in either launcher.
-        index = max(choices.index(key), choices.index("hash_index_mapped")) + 1
-        choices.insert(index, combined)
+    combined = _schedule_mapped_resize(choices, (), configs, admitted, arm, key)
+    if combined is not None:
         geometry["mapped_candidate"] = combined
     return choices, dict(geometry, candidate=key)
 
@@ -525,33 +547,26 @@ def extend_hash_workspace(workspace, pending, attempts, report, key, configs, ad
             if redundant:
                 pending.remove(name)
                 workspace = dict(workspace, mapped_skip_reason="NO_SMALLER_LIVE_WORKSPACE")
-    if generators is None or (workspace or {}).get("candidate") is not None:
+    if generators is None or any((workspace or {}).get(field) is not None
+                                 for field in ("candidate", "mapped_candidate")):
         return workspace
     arm, geometry = smaller_hash_geometry(report, configs[key], generators, env or {})
     if arm is None:
         return workspace
     name = _workspace_key(configs, admitted, "hash_capacity_geometry", arm)
-    if name is None or any(row["candidate"] == name for row in attempts):
-        return workspace
-    if name not in pending:
-        # Keep already scheduled resident alternatives ahead of this new
-        # proposal. Admission still runs on every rank before publication.
+    if any(row["candidate"] == name for row in attempts):
+        name = None
+    if name is not None and name not in pending:
         index = next((i for i, k in enumerate(pending)
                       if k in configs and configs[k].memory.workers.cold_history is not None), len(pending))
         pending.insert(index, name)
-    # A bitmap or pre-seed refusal may have supplied no queue geometry.
-    # Give this late observation the same RAM-index option as the initial
-    # portfolio. Never requeue a refused plan or duplicate a mapped resize.
-    mapped = "hash_index_mapped"
-    mapped_stopped = any(row["candidate"] == mapped and row.get("capacity_stop") for row in attempts)
-    if ((mapped in pending or mapped_stopped) and admitted.get(mapped) is True
-            and _storage(name, arm) != _storage(mapped, configs[mapped])):
-        combined = _mapped_workspace([mapped], configs, admitted, arm)
-        if combined is not None and not any(row["candidate"] == combined for row in attempts):
-            if combined not in pending:
-                last = max(i for i, k in enumerate(pending) if k in (name, mapped))
-                pending.insert(last + 1, combined)
-            geometry["mapped_candidate"] = combined
+    combined = _schedule_mapped_resize(pending, attempts, configs, admitted, arm, name)
+    if combined is not None:
+        geometry["mapped_candidate"] = combined
+    if name is None:
+        if combined is None:
+            return workspace
+        return dict(geometry, resident_resize="NOT_AVAILABLE", observed_on=key)
     return dict(geometry, candidate=name, observed_on=key)
 
 
