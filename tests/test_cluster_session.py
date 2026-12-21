@@ -720,7 +720,7 @@ def _external_rank_archive(root, graph, rank, report, *, wrong_start=False):
 @pytest.mark.parametrize("case", [
     "complete", "shallower", "refused", "native-refusal", "native-refusal-next", "balanced", "timeout", "disagree",
     "archive-complete", "archive-quota", "archive-disk-stop", "archive-disk-longer", "archive-rollback", "archive-stale-ack",
-    "archive-disagree", "next-admission-window", "counts-stale-ready",
+    "archive-disagree", "archive-retire-error", "next-admission-window", "counts-stale-ready",
     "archive-preseed-complete", "archive-preseed-quota", "archive-preseed-root", "archive-preseed-unsealed",
     "archive-registry", "counts-registry", "mapped-reuse", "mapped-reuse-mismatch", "preseed-mapped-reuse",
     "preseed-mapped-refused", "preseed-work-deadline",
@@ -1011,6 +1011,15 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
             return put(label, "previous" if label.endswith("/published/ack/1") else value, **kwargs)
 
         monkeypatch.setattr(stores[1], "put", stale_ack)
+    if case == "archive-retire-error":
+        put = stores[0].put
+
+        def fail_retire(label, value, **kwargs):
+            if label.endswith("/published/retire"):
+                raise OSError("injected retirement failure")
+            return put(label, value, **kwargs)
+
+        monkeypatch.setattr(stores[0], "put", fail_retire)
     if case == "archive-rollback":
         from multigpubfs import capacity_recovery
         exchange = capacity_recovery._exchange_generation
@@ -1041,7 +1050,15 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                 for follower in followers:
                     follower.result(timeout=5)
             except OSError as error:
+                if case == "archive-retire-error":
+                    assert "injected retirement failure" in str(error)
+                    assert error.capacity_attempts[-1]["stage"] == "PUBLISH"
+                    assert error.capacity_best_prefix is None
+                    assert len(list(iter_archived_states(target, locators[2], 3))) == layers[3]
+                    return
                 assert case == "archive-rollback" and "injected archive publication failure" in str(error)
+                assert error.capacity_attempts[-1]["stage"] == "PUBLISH"
+                assert error.capacity_best_prefix["archive_manifest_sha256"] == locators[1]["manifest_sha256"]
                 assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
                 return
             except RuntimeError as error:
@@ -1094,6 +1111,8 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                     return
                 if case == "archive-stale-ack":
                     assert "CLUSTER_CAPACITY_ARCHIVE_ACK_MISMATCH" in str(error)
+                    assert error.capacity_attempts[-1]["stage"] == "PUBLISH"
+                    assert error.capacity_best_prefix["archive_manifest_sha256"] == locators[1]["manifest_sha256"]
                     assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
                     return
                 if case not in ("disagree", "archive-disagree"):
@@ -1113,7 +1132,7 @@ def test_cluster_production_capacity_restart(tmp_path, monkeypatch, case):
                     assert best["archive_manifest_sha256"] == locators[1]["manifest_sha256"]
                     assert len(list(iter_archived_states(target, locators[1], 2))) == layers[2]
                 return
-        assert case not in ("disagree", "counts-stale-ready", "archive-disagree", "archive-rollback", "archive-stale-ack", "mapped-reuse-mismatch")
+        assert case not in ("disagree", "counts-stale-ready", "archive-disagree", "archive-rollback", "archive-stale-ack", "archive-retire-error", "mapped-reuse-mismatch")
         if mapped_reuse:
             initial = report["capacity_recovery"]["attempts"][0]
             if preseed:

@@ -1840,8 +1840,13 @@ class Cluster:
                 break
             if report is None or trial["status"] == "COMPLETE" or len(trial["layer_sizes"]) > len(report["layer_sizes"]):
                 if archive is not None:
-                    evidence_dir = archive.publish(staging, proposal["token"], self.store, label + "/published",
-                                                   first_manifest=candidate if first else None)
+                    # A stale ACK rolls back the locator. A failed retirement
+                    # can leave the new generation visible. Only attest the
+                    # prior prefix if its original locator and files survive.
+                    with counts_retry_evidence(attempts[:-1], key, execution["selected"], report,
+                                               evidence_output, stage="PUBLISH", archive_guard=archive_guard):
+                        evidence_dir = archive.publish(staging, proposal["token"], self.store, label + "/published",
+                                                       first_manifest=candidate if first else None)
                     if first:
                         attempts[0]["evidence_directory"] = evidence_dir
                         first_publication = dict(
