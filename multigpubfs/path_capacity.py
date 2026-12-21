@@ -205,6 +205,17 @@ def _retained_lineage(root, receipt):
     return total if committed <= total <= peak else peak
 
 
+def _lineage_replay_floor(receipt, charges):
+    """Estimate space to reproduce the selected prefix, excluding retired spill."""
+    floor = 0
+    for row, charge in zip(receipt["ranks"], charges, strict=True):
+        committed = row.get("lineage_bytes")
+        if type(committed) is not int or not row.get("lineage_csr_bytes", 0) <= committed <= charge:
+            committed = charge
+        floor = max(floor, committed)
+    return floor
+
+
 def _proposal(rows, window, first, bidirectional):
     for row in rows:
         if row.get("blocked"):
@@ -246,7 +257,7 @@ def _proposal(rows, window, first, bidirectional):
         retained["retained_lineage_bytes_by_rank"] = charges
         disk = min(row["disk_bytes"] for row in rows) // (2 * len(rows))
         quota = min(disk, window["disk_budget"] - reserved)
-        if quota <= 0 or quota < reserved:
+        if quota <= 0 or quota < _lineage_replay_floor(first, charges):
             return {"blocked": "LINEAGE_RESTART_BUDGET"}
         window = dict(window, disk_budget=quota)
     if mapped_reason:
@@ -704,7 +715,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                 return blocked("LINEAGE_VOLUME_UNVERIFIED")
             quota = min(window["disk_budget"] - max(retained), free // (2 * world))
             selected = history["attempts"][history["selected_attempt"]]
-            if quota <= 0 or quota < max(selected["retained_lineage_bytes_by_rank"]):
+            if quota <= 0 or quota < _lineage_replay_floor(best, selected["retained_lineage_bytes_by_rank"]):
                 return blocked("LINEAGE_RESTART_BUDGET")
             seconds = min((v["seconds"] for v in votes if v["seconds"] is not None), default=seconds)
             if seconds is not None and seconds <= 0:

@@ -1002,6 +1002,9 @@ The deepest confirmed prefix survives a shorter or refused final attempt.
 For a window, the same retry first charges each rank for all retained CSR
 generations and refreshes free disk space. It reserves half the free space
 and skips the restart if the remaining quota cannot hold the selected prefix.
+Leftover spill files count against available space. When a rank reports
+valid committed bytes, only those bytes set its estimated minimum for
+rebuilding the prefix. The new writer still enforces its entire quota.
 Under a deadline, a prefix already covering the first requested length
 takes priority for output. Enumeration reads a single selected generation.
 In a [two-rank test on one host](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/40aca9b/docs/acceptance/2026-12-20-path-floor),
