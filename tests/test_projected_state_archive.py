@@ -83,6 +83,31 @@ def _publish(folder, graph=RING, *, failed=None):
     return native, dict(report, graph_digest=graph.digest(), state_archive=archive)
 
 
+def test_constant_components_preserve_archive_and_reverse_roots(tmp_path):
+    from multigpubfs.path_coordinates import compile_native_path_coordinates, restore_path_state
+
+    graph = GraphDefinition.permutation(
+        [[1,2,0,4,5,3,6], [0,1,2,4,3,5,6]], [0,1,2,-7,-7,-7,1 << 50])
+    native, report = _publish(tmp_path, graph)
+    assert native.state_elements == 3
+    assert native.generator_count == 2 and native.successor(native.start, 1) == native.start
+    archive = report["state_archive"]
+    assert archive["coordinates"]["schema"] == 3
+    for depth, rows in enumerate(graph.exact_layers(256)):
+        assert sorted(iter_archived_states(tmp_path, archive, depth)) == sorted(map(tuple, rows))
+    target = graph.successor(graph.start, 0)
+    opts = dict(deadline=None, byte_planes=False, bidirectional=True)
+    reduced, encoded, proof = compile_native_path_coordinates(graph, [target], **opts)
+    assert reduced.digest() == native.digest() and restore_path_state(encoded[0], proof) == target
+    bad = list(target)
+    bad[4] += 1
+    assert compile_native_path_coordinates(graph, [target, bad], **opts)[2] is None
+    archive["coordinates"]["constant_positions"][0][1] += 1
+    _rewrite_locator(tmp_path, archive)
+    with pytest.raises(RuntimeError, match="STATE_ARCHIVE_COLUMN_CERTIFICATE"):
+        list(iter_archived_states(tmp_path, archive, 0))
+
+
 def test_covering_positions_and_legacy_block_archive(tmp_path):
     from multigpubfs.synchronized_coordinates import compile_synchronized, restore_synchronized
     from multigpubfs.path_coordinates import compile_native_path_coordinates

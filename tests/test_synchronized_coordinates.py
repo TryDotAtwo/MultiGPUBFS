@@ -11,7 +11,8 @@ def test_synchronized_repeated_labels_and_conjugate_actions():
         [[1, 2, 0, 4, 5, 3, 6], [1, 0, 2, 3, 5, 4, 6], list(range(7))],
         [-1, -1, 9, 3, 4, 5, 7], generator_names=["cycle", "swap", "loop"])
     native, proof = compile_synchronized(graph)
-    assert proof["representative_positions"] == [3, 4, 5, 6]
+    assert proof["representative_positions"] == [3, 4, 5]
+    assert proof["constant_positions"] == [[6, 7]]
     assert native.generator_names == graph.generator_names
     assert json.loads(json.dumps(proof)) == compile_synchronized(graph)[1]
     pending = [native.start]

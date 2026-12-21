@@ -61,7 +61,7 @@ def _stable_positions(reps, seed, moves, charge):
     return {}
 
 
-def compile_synchronized(graph, deadline=None, *, refine=True):
+def compile_synchronized(graph, deadline=None, *, refine=True, omit_constants=True):
     n = graph.state_elements
     if (graph.action_kind != "permutation" or n < 4 or n > 4096
             or n * graph.generator_count > 100_000):
@@ -78,6 +78,16 @@ def compile_synchronized(graph, deadline=None, *, refine=True):
         charge()
         seed, moves = graph.start, graph.action["generators"]
         blocks = position_components(n, moves, check=charge)
+        # Each component is closed under all gathers and their inverses.
+        # Even moving positions are constant if their whole component is
+        # monochromatic. Keep a nonempty action for singleton orbits.
+        constants = []
+        if refine and omit_constants:
+            active = [b for b in blocks if any(seed[i] != seed[b[0]] for i in b)]
+            if active and len(active) < len(blocks):
+                live = {i for b in active for i in b}
+                constants = [[i, seed[i]] for i in range(n) if i not in live]
+                blocks = active
         # Richer alphabets can determine coarser ones, but not conversely.
         ordered = sorted((b for b in blocks if len(b) > 1),
                          key=lambda b: -len({seed[i] for i in b}))
@@ -93,6 +103,7 @@ def compile_synchronized(graph, deadline=None, *, refine=True):
             else:
                 sources.append(block)
         removed = {i for copy in copies for i in copy["positions"]}
+        removed.update(i for i, _ in constants)
         reps = [i for i in range(n) if i not in removed]
         equal = {}
         # With only fixed points no expansion can save work. Preserve
@@ -104,11 +115,11 @@ def compile_synchronized(graph, deadline=None, *, refine=True):
             try:
                 equal = _stable_positions(reps, seed, moves, charge)
             except _Limit:
-                if not copies:
+                if not copies and not constants:
                     return graph, None
                 remaining = 0
             remaining += reserve
-        if not copies and not equal:
+        if not copies and not equal and not constants:
             return graph, None
         reps = [i for i in reps if i not in equal]
         index = {i: j for j, i in enumerate(reps)}
@@ -124,6 +135,8 @@ def compile_synchronized(graph, deadline=None, *, refine=True):
                      original_state_elements=n, native_state_elements=len(reps), copies=copies)
         if equal:
             proof.update(schema=2, equal_positions=[[i, j] for i, j in equal.items()])
+        if constants:
+            proof.update(schema=3, constant_positions=constants)
         charge()
         return native, proof
     except _Limit:
@@ -133,6 +146,8 @@ def compile_synchronized(graph, deadline=None, *, refine=True):
 def restore_synchronized(row, proof):
     full = [None] * proof["original_state_elements"]
     for i, value in zip(proof["representative_positions"], row, strict=True):
+        full[i] = value
+    for i, value in proof.get("constant_positions", ()):
         full[i] = value
     for i, j in proof.get("equal_positions", ()):
         full[i] = full[j]

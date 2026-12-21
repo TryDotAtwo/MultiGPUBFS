@@ -464,8 +464,9 @@ def _column_graph(original, manifest):
         # Legacy archives used block copies only. Rebuild their original
         # projection even when a smaller position quotient now exists.
         coordinates = manifest.get("coordinates")
+        version = coordinates.get("schema") if isinstance(coordinates, dict) else None
         native, proof = compile_synchronized(
-            original, refine=isinstance(coordinates, dict) and coordinates.get("schema") == 2)
+            original, refine=version in (2, 3), omit_constants=version == 3)
         encoding = _SYNC_ENCODING
     else:
         from .path_coordinates import compile_path_coordinates
