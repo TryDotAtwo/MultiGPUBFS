@@ -96,6 +96,12 @@ def restore_path_state(state, evidence):
         if any(i >= len(symbols) for i in codes):
             raise ValueError("PATH_SYMBOL_LAYOUT")
         return [symbols[i] for i in codes]
+    if evidence["kind"] == "matrix_affine_columns":
+        base = restore_path_state(state, dict(evidence, kind="matrix_ring_columns"))
+        offset, modulus = evidence["offset"], evidence["modulo"]
+        if len(offset) != len(base) or any(not _canonical(x, modulus) for x in offset):
+            raise ValueError("PATH_COLUMN_LAYOUT")
+        return [(x+k) % modulus if modulus else wrap_i64(x+k) for x, k in zip(base, offset)]
     if evidence["kind"] == "matrix_fixed_basis":
         basis = restore_path_state(state, evidence["insert_constants"])
         return restore_path_state(basis, evidence["expand_basis"])
@@ -129,7 +135,7 @@ def restore_path_state(state, evidence):
     return _select(state, width, mapping)
 
 
-def _ring_factor(action, start, distinct, budget):
+def _ring_factor(action, start, distinct, budget, *, differences=None):
     """Reduce X by invertible row operations only, including over Z/2**64."""
     rows, width = action["rows"], action["cols"]
     moves = action["generators"]
@@ -145,6 +151,9 @@ def _ring_factor(action, start, distinct, budget):
     ):
         return None
     q = modulo or 1 << 64
+    if differences is not None:
+        start = differences
+        rows = len(start) // width
     reduced = [[x % q for x in row] for row in _as_rows(start, width)]
     selected = []
     for k in range(rows):
@@ -193,6 +202,43 @@ def _ring_factor(action, start, distinct, budget):
     if _expand(_select(start, width, selected), coefficients, modulo, budget) != start:
         return None
     return selected, coefficients, modulo
+
+
+def _affine_columns(graph, targets, action, start, best, budget):
+    """Factor the stacked (G-I)X. Residual columns then lie in every ker(G-I).
+
+    For any word W, X = X[:, J] C + K implies W X = (W X[:, J]) C + K.
+    The common ring and wrapping checks in _ring_factor apply to X and K.
+    """
+    width = action["cols"]
+    if best <= 1 or len(start) > MAX_MATRIX_SOURCE_ELEMENTS:
+        return None
+    budget.charge(graph.generator_count * len(start) * (action["rows"] + 2))
+    modulo = action["generators"][0]["modulo"]
+    reduce_value = (lambda x: x % modulo) if modulo else wrap_i64
+    delta = []
+    for label in range(graph.generator_count):
+        budget.charge(0)
+        child = graph.successor(start, label)
+        delta.extend(reduce_value(y-x) for x, y in zip(start, child, strict=True))
+    factor = _ring_factor(action, start, best, budget, differences=delta)
+    if factor is None:
+        return None
+    selected, coefficients, modulo = factor
+    base = _expand(_select(start, width, selected), coefficients, modulo, budget)
+    offset = [reduce_value(x-y) for x, y in zip(start, base, strict=True)]
+    compact = []
+    for target in targets:
+        budget.charge(len(start))
+        if len(target) != len(start) or any(not _canonical(x, modulo) for x in target):
+            return None
+        row = _select(target, width, selected)
+        decoded = _expand(row, coefficients, modulo, budget)
+        if any(reduce_value(x+k) != y for x, k, y in zip(decoded, offset, target, strict=True)):
+            return None
+        compact.append(tuple(row))
+    return selected, compact, dict(kind="matrix_affine_columns", coefficients=coefficients,
+                                   modulo=modulo, offset=offset)
 
 
 def _linear_projection(graph, targets, action, start, distinct, budget):
@@ -303,7 +349,7 @@ def _omit_fixed_columns(graph, targets, representatives, mapping, best, budget):
 
 
 def compile_path_coordinates(graph, targets, *, maximum_work=None, deadline=None, byte_planes=False,
-                             bidirectional=False, omit_fixed=True, combine_fixed=True):
+                             bidirectional=False, omit_fixed=True, combine_fixed=True, affine_columns=True):
     """Project a normalized graph and its entire ordered list of flat targets.
 
     Left multiplication applies the same dot product independently to each
@@ -384,6 +430,11 @@ def compile_path_coordinates(graph, targets, *, maximum_work=None, deadline=None
                                       **expansion)
                         linear = (live, [tuple(_select(t, width, live)) for t in targets],
                                   dict(kind="matrix_fixed_basis", insert_constants=insert, expand_basis=expand))
+            if affine_columns and omit_fixed and combine_fixed:
+                better = _affine_columns(graph, targets, action, start,
+                                         len(linear[0]) if linear else distinct, budget)
+                if better is not None:
+                    linear = better
         except AffineBudgetExceeded:
             # A partial basis never replaces the independently proven copy map.
             pass

@@ -230,7 +230,7 @@ def test_unit_elimination_revisits_early_nonunit_columns():
     # the residual of column 0 to 3 - 2 = 1.
     graph = GraphDefinition.matrix(2, 3, [([1, -1, 0, 1], 6)], [2, 1, 0, 3, 1, 1])
     target = graph.successor(graph.start, 0)
-    native, compact, proof = compile_path_coordinates(graph, [target])
+    native, compact, proof = compile_path_coordinates(graph, [target], affine_columns=False)
     assert proof["representative_columns"] == [1, 0]
     assert proof["coefficients"] == [[0, 1, 4], [1, 0, 1]]
     assert restore_path_state(native.start, proof) == graph.start
@@ -336,3 +336,24 @@ def test_constant_inside_linear_basis_keeps_reverse_roots_and_labels():
         targets[0][2] = 3
         _, _, other = compile_path_coordinates(graph, targets)
         assert other is None or other["kind"] != "matrix_fixed_basis"
+
+
+@pytest.mark.parametrize("modulus", [0, 5, 6])
+def test_affine_column_offset_with_no_fixed_input_column(modulus):
+    graph = GraphDefinition.matrix(2, 2, [([1, d, 0, 1], modulus) for d in (1, -1, 1)],
+                                   [0, 1, 1, 1])
+    targets = [graph.successor(graph.start, i) for i in range(3)]
+    native, roots, proof = compile_path_coordinates(graph, targets, bidirectional=True)
+    assert proof["kind"] == "matrix_affine_columns" and native.state_elements == 2
+    for root, target in zip(roots, targets):
+        assert restore_path_state(root, proof) == target
+        for label in range(3):
+            child = native.successor(root, label)
+            assert restore_path_state(child, proof) == graph.successor(target, label)
+    targets[0][1] += 1
+    assert compile_path_coordinates(graph, targets)[2] is None
+
+
+def test_affine_column_relation_must_hold_for_all_labels():
+    graph = GraphDefinition.matrix(2, 2, [([1, 1, 0, 1], 5), ([1, 0, 1, 1], 5)], [0, 1, 1, 1])
+    assert compile_path_coordinates(graph, [])[2] is None

@@ -473,9 +473,10 @@ def _column_graph(original, manifest):
 
         coordinates = manifest.get("coordinates")
         kind = coordinates.get("kind") if isinstance(coordinates, dict) else None
+        affine = kind == "matrix_affine_columns"
         native, _, proof = compile_path_coordinates(
-            original, (), omit_fixed=kind in ("matrix_fixed_columns", "matrix_fixed_basis"),
-            combine_fixed=kind == "matrix_fixed_basis")
+            original, (), omit_fixed=affine or kind in ("matrix_fixed_columns", "matrix_fixed_basis"),
+            combine_fixed=affine or kind == "matrix_fixed_basis", affine_columns=affine)
         encoding = _COLUMN_ENCODING
     if (proof is None or type(manifest.get("schema")) is not int or manifest["schema"] != 2
             or manifest.get("state_encoding") != encoding or "ranks" in manifest
@@ -555,6 +556,12 @@ def _column_decoder(proof):
 
         return lambda row: tuple(restore_synchronized(row, proof))
 
+    if proof["kind"] == "matrix_affine_columns":
+        base = _column_decoder(dict(proof, kind="matrix_ring_columns"))
+        offset, modulus = tuple(proof["offset"]), proof["modulo"]
+        if modulus:
+            return lambda row: tuple((x+k) % modulus for x, k in zip(base(row), offset, strict=True))
+        return lambda row: tuple(wrap_i64(x+k) for x, k in zip(base(row), offset, strict=True))
     if proof["kind"] == "matrix_fixed_basis":
         insert = _column_decoder(proof["insert_constants"])
         expand = _column_decoder(proof["expand_basis"])
