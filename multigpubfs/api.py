@@ -1829,8 +1829,15 @@ class BfsSession:
                                             native, devices, launch_env, fresh, warmed=warmed,
                                         ) != group):
                                     raise FrontierUnavailable("EXECUTION_RESIDENT_PILOT_GROUP_UNAVAILABLE")
+                                # A resident cancel is acknowledged at a collective boundary.
+                                # Leave room for a wide layer and the final rank replies within
+                                # the original slot. Never extend the supervisor deadline.
+                                remaining = end - time.monotonic()
+                                if remaining < 0.8:
+                                    raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
+                                drain = max(0.40, min(3.0, remaining * 0.25))
                                 return _ResidentOwnerPilot(
-                                    None, group, end - 0.40, phase_limit, communicator_warm=warmed,
+                                    None, group, end - drain, phase_limit, communicator_warm=warmed,
                                     save_all_states=save_all_states,
                                     enumerated_archive_depth=len(reference_prefix["layer_sizes"]) if single_export else None,
                                     direct_archive=direct_archive,
