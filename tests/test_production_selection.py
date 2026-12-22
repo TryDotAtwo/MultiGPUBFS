@@ -636,6 +636,44 @@ def test_maxmemory_counts_publishes_verified_terminal_states(tmp_path, monkeypat
     assert (output / "states.json").read_bytes() == snapshot
 
 
+@pytest.mark.parametrize("other", ["warp", "batch"])
+def test_capacity_publishes_only_unanimous_alternate_hash(tmp_path, other):
+    from hashlib import sha256
+    from time import monotonic
+    from multigpubfs import GraphDefinition, execution_selection
+
+    graph = GraphDefinition.matrix(2, 1, [([2, b, 0, 1], 131101) for b in (0, 1)], [0, 1])
+    sizes = [1] + [1 << i for i in range(17)] + [29]
+    calls = []
+    alt = "hash_dedup_alternate"
+
+    def launch(key, directory, depth, end):
+        calls.append(key)
+        if key == "current":
+            return dict(status="INCOMPLETE", reason="RESOURCE_10", layer_sizes=sizes[:12],
+                        segment_memory_by_rank=[dict(resource_detail=dict(reason="segment_budget", completed_depth=11))])
+        directory.mkdir()
+        snapshot = json.dumps({"current": [[x, 1] for x in range(1 << 17, 131101)]}).encode()
+        (directory / "states.json").write_bytes(snapshot)
+        return dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes,
+                    graph_digest=graph.digest(), states_sha256=sha256(snapshot).hexdigest(), bfs_seconds=.07,
+                    world=2, segment_memory_by_rank=[dict(segment_strategy=s) for s in ("warp", other)])
+
+    with ExitStack() as stack:
+        result = LocalPilotResult(stack, tmp_path / "result")
+        key, proof = execution_selection.choose_execution(
+            graph, ("current", alt, "capacity_default"), "maxmemory", monotonic()+110, launch,
+            pilot_directory=tmp_path, capture_counts=result.capture_counts)
+        if other == "warp":
+            assert calls == ["current", alt] and key == alt
+            proof["launch_segment_strategy"] = "warp"
+        else:
+            assert calls == ["current", alt, "capacity_default"] and key == "capacity_default"
+        assert proof["final_round_skipped"] == "CAPACITY_COMPLETED_LOCAL_COUNTS"
+        assert result.publish(proof)["layer_sizes"] == sizes
+        assert proof["speed_status"] == "UNVERIFIED"
+
+
 @pytest.mark.parametrize("fault", ["damaged_manifest", "external_rank"])
 def test_small_archive_rejects_corrupt_or_nonportable_manifest(tmp_path, fault):
     pilot, output = tmp_path / "pilot", tmp_path / "result"

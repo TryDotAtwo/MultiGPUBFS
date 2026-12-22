@@ -1530,7 +1530,7 @@ _RESIDENT_CAPACITY_COUNTS = "CAPACITY_RESIDENT_REFERENCE_COMPLETE"
 _FAST_CAPACITY_COUNTS = "CAPACITY_COUNTS_SHORT_COMPLETE"
 _RECOVERED_RESULTS = {"STATE_ARCHIVE": "CAPACITY_COMPLETED_LOCAL_ARCHIVE",
                       "LAYER_COUNTS": "CAPACITY_COMPLETED_LOCAL_COUNTS"}
-_RECOVERY_HASH_ARMS = (HASH_REDUCED_GENERATOR_ARMS - HASH_DEDUP_ARMS) | {
+_RECOVERY_HASH_ARMS = HASH_REDUCED_GENERATOR_ARMS | HASH_DEDUP_ARMS | {
     "capacity_default", "segmented_exchange_exact", "hash_index_mapped", "hash_index_hybrid",
 }
 
@@ -1558,6 +1558,10 @@ def _completed_reference_result(selection, expected):
         if not _local_recovery_matches(trials, key, expected):
             return False
         trial = trials[-1]
+        if key in HASH_DEDUP_ARMS and (
+                trial.get("recovery_segment_strategy") not in ("atomic", "warp", "batch")
+                or trial["recovery_segment_strategy"] != selection.get("launch_segment_strategy")):
+            return False
         if key in HASH_REDUCED_GENERATOR_ARMS and (
                 (contract == "STATE_ARCHIVE" and not trial.get("archive_pilot_output_verified"))
                 or not trial.get("generator_counts")
@@ -1816,12 +1820,21 @@ def _align_balanced_prefixes(reports, stamps):
     return comparable
 
 
-def check_hash_dedup_receipt(report, strategy):
+def _hash_dedup_strategy(report):
     ranks = report.get("segment_memory_by_rank")
     world = report.get("world")
-    if (strategy not in ("atomic", "warp", "batch") or type(world) is not int or world < 1
-            or not isinstance(ranks, list) or len(ranks) != world
+    if (type(world) is not int or world < 1 or not isinstance(ranks, list)
+            or len(ranks) != world or not isinstance(ranks[0], dict)):
+        return None
+    strategy = ranks[0].get("segment_strategy")
+    if (strategy not in ("atomic", "warp", "batch")
             or any(not isinstance(rank, dict) or rank.get("segment_strategy") != strategy for rank in ranks)):
+        return None
+    return strategy
+
+
+def check_hash_dedup_receipt(report, strategy):
+    if strategy is None or _hash_dedup_strategy(report) != strategy:
         raise RuntimeError("EXECUTION_HASH_DEDUP_STRATEGY_MISMATCH")
 
 
@@ -3511,6 +3524,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                               and "external_trial" not in report and report.get("status") == "COMPLETE"
                               and report.get("reason") in _FULL_REASONS
                               and _local_recovery_matches(evidence["attempts"], candidate, report["layer_sizes"])
+                              and (candidate not in HASH_DEDUP_ARMS
+                                   or (strategy := _hash_dedup_strategy(report)) is not None)
                               and (candidate not in HASH_REDUCED_GENERATOR_ARMS or (
                                   (counts := _reduced_generator_counts(report)) is not None
                                   and counts[0] == graph.generator_count
@@ -3518,6 +3533,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                       isinstance(report.get("state_archive"), dict)
                                       and report["state_archive"].get("layer_sizes") == list(report["layer_sizes"])))))
                               and capture(graph, candidate, Path(arm) / "result", report)):
+                            if candidate in HASH_DEDUP_ARMS:
+                                attempt["recovery_segment_strategy"] = strategy
                             held_contract = contract
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
                     attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
