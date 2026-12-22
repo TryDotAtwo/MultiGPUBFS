@@ -521,6 +521,10 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
         assert _completion_reason("balanced", "current", [1, 362879], .6, wall, "STATE_ARCHIVE",
                                   evidence=resident) == expected
     assert not _completion_reason("balanced", "current", [1, 524288], .6, 1, "STATE_ARCHIVE", evidence=resident)
+    assert _completion_reason("balanced", "current", [1, 524288], .4, .6, "STATE_ARCHIVE",
+                              evidence=resident) == "RESIDENT_REFERENCE_ARCHIVE_COMPLETE"
+    assert _completion_reason("maxmemory", "current", [1, 524288], .4, .9, "STATE_ARCHIVE")
+    assert not _completion_reason("balanced", "balanced_default", [1, 524288], .4, 2, "STATE_ARCHIVE", 1)
     assert _completion_reason("maxmemory", "current", [1, 362879], .6, 1.3, "STATE_ARCHIVE")
     assert not _completion_reason("maxmemory", "current", [1, 362879], .6, 1, "STATE_ARCHIVE")
     assert _completion_reason("balanced", "current", [1, 2000000], .12, .5, "LAYER_COUNTS") == "LOCAL_COUNTS_SETUP_DOMINATES"
@@ -529,6 +533,7 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
 
 @pytest.mark.parametrize("key,external,native,wall", [
     ("current", None, 0.14, 0.45), ("balanced_default", 0, 0.09, 0.48),
+    ("current", None, 0.4, 1.3), ("balanced_default", 0, 0.5, 1.6),
 ])
 def test_large_fast_archive_requires_complete_first_reference(key, external, native, wall):
     from multigpubfs.execution_selection import confirms_execution
@@ -544,7 +549,7 @@ def test_large_fast_archive_requires_complete_first_reference(key, external, nat
     archive = dict(archive_status="COMPLETE", layer_sizes=sizes, completed_through_depth=1)
     result = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes, state_archive=archive)
     assert confirms_execution(selection, result)
-    for change in (dict(native_seconds=0.2), dict(wall_seconds=2*native), dict(reused_full_pilot=True)):
+    for change in (dict(native_seconds=1.01, wall_seconds=4), dict(wall_seconds=2*native), dict(reused_full_pilot=True)):
         assert not confirms_execution(dict(selection, attempts=[dict(trial, **change)]), result)
     assert not confirms_execution(selection, dict(result, state_archive=dict(archive, archive_status="INCOMPLETE")))
 

@@ -1426,14 +1426,12 @@ def _reused_direct_group(row):
 
 
 def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None, *, evidence=None):
-    # An archive can finish cheaply even when the count screen is large.
-    # Require a fresh first reference and include the writer in the pilot.
-    # Apply the same timing limits as for short count-only traversals.
+    # Work is already complete. The state bound for extending a *probe*
+    # says nothing about the cost of replacing this verified archive.
     local = candidate == "current" and external_trial is None
     external = candidate == "balanced_default" and type(external_trial) is int and external_trial == 0
-    fast_archive = (contract == "STATE_ARCHIVE" and _seconds(native) and _seconds(wall)
-                    and ((local and native <= 0.150 and wall - native >= 2 * native)
-                         or (external and native <= 0.100 and wall - native >= 4 * native)))
+    cheap_archive = (contract == "STATE_ARCHIVE" and (local or external)
+                     and _seconds(native) and native <= 1 and _seconds(wall) and native <= wall)
     if preset == "balanced":
         if _direct_counts_arm(candidate):
             # A cheap first exact rank program already produced this query.
@@ -1455,18 +1453,10 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             return None
         states = sum(sizes)
         reason = _small_completion_reason(states, native, wall)
-        if not reason and fast_archive:
+        if not reason and cheap_archive and wall - native >= 2 * native:
             return _SHORT_ARCHIVE
-        if (not reason and contract == "STATE_ARCHIVE" and states <= 1 << 19
-                and ((candidate == "current" and external_trial is None)
-                     or (candidate == "balanced_default" and external_trial == 0))
-                and native is not None and native <= 1 and _seconds(wall)
-                and wall - native >= 2 * native):
-            return _SHORT_ARCHIVE
-        # A faster startup must not turn a finished subsecond archive
-        # into a long search. Capture validates the rank manifests.
-        if (not reason and local and contract == "STATE_ARCHIVE" and states <= 1 << 19
-                and _seconds(native) and native <= 1 and _seconds(wall) and native <= wall
+        # A warm reference can finish without significant setup overhead.
+        if (not reason and local and cheap_archive and (states <= 1 << 19 or native <= 0.5)
                 and (evidence or {}).get("pilot_launch_mode") == "resident"):
             return _RESIDENT_REFERENCE_ARCHIVE
         if (not reason and candidate == "balanced_default" and external_trial == 0
@@ -1503,14 +1493,11 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # The capture callback still verifies the archive or terminal states.
     small_local = (contract in _CAPACITY_COMPLETIONS and external_trial is None
                    and candidate == "current" and sum(sizes) <= _SMALL_COMPLETE_STATE_LIMIT)
-    cheap_archive = (contract == "STATE_ARCHIVE" and external_trial is None
-                     and candidate == "current" and sum(sizes) <= 1 << 19
-                     and native is not None and native <= 1)
     if (preset == "maxmemory" and candidate == "current" and external_trial is None
             and contract == "LAYER_COUNTS" and _reused_direct_group(evidence)
             and _seconds(native) and native <= 0.150 and _seconds(wall) and native <= wall <= 0.5):
         return _CAPACITY_COMPLETIONS[contract]
-    ratio = 1 if held_external_archive or small_local or cheap_archive or fast_archive else _LAUNCH_OVERHEAD_RATIO
+    ratio = 1 if held_external_archive or small_local or cheap_archive else _LAUNCH_OVERHEAD_RATIO
     if (preset == "maxmemory" and reference and native is not None
             and _seconds(wall) and wall - native >= ratio * native):
         return _CAPACITY_COMPLETIONS[contract]
