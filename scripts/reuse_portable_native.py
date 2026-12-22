@@ -68,6 +68,7 @@ def changed_package(git, source, target, *, rebuild_cli=False):
         # a list that breaks whenever an independent check is added.
         if (len(path.parts) > 1 and path.parts[0] in {"docs", "kaggle", "tests"}) or path.parts[:2] in {
             (".github", "workflows"), ("scripts", "validation"),
+            ("benchmarks", "preset-capacity"),
         } or path.as_posix() in {
             "README.md",
             "scripts/benchmark_segmented_presets.py",
