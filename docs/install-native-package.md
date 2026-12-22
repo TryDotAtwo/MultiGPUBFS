@@ -28,6 +28,12 @@ archive contained all 1,048,575 expected states. These measurements
 precede the shared counts and archive eligibility checks. They do not
 establish a counts-only speedup.
 
+A separate [counts-only comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/49efc4c/docs/acceptance/2026-12-22-counts-cache)
+used the released wheels on one host with two RTX 3060 GPUs. The repeated
+API call took 8.03 s on dev68 and 3.22 s on dev69 (2.49x faster).
+Native BFS took 1.94 s in both runs. All 21 layer sizes and returned
+terminal samples matched. This comparison did not check full state sets.
+
 ## Changes in dev68
 
 When a reference hash pilot stops for lack of memory, external
