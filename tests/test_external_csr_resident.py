@@ -13,7 +13,8 @@ from multigpubfs.cluster import Cluster
 from multigpubfs.csr import _BACKEND
 
 
-def test_external_csr_reuses_workers_with_independent_sequences_and_releases_before_solve(tmp_path, monkeypatch):
+@pytest.mark.parametrize("conflict", [None, "WIRE", "ROUTE_POLICY"])
+def test_external_csr_reuses_workers_with_independent_sequences_and_releases_before_solve(tmp_path, monkeypatch, conflict):
     dataset = CsrDataset.from_csr([0, 1, 2], [1, 0], tmp_path / "csr", shards=2)
     artifacts = {"native": "cli", "cuda": "library"}
     hardware = dict(device=0, physical_free_bytes=1 << 30, total_bytes=2 << 30)
@@ -35,7 +36,12 @@ def test_external_csr_reuses_workers_with_independent_sequences_and_releases_bef
 
     def get(key, **kwargs):
         if key.endswith("/preflight/1"):
-            return dict(records[key[:-1] + "0"], inventory=dict(hardware, device=1))
+            peer = dict(records[key[:-1] + "0"], inventory=dict(hardware, device=1))
+            if conflict == "WIRE":
+                peer["csr_wire_plan"] = dict(peer["csr_wire_plan"], headerless=True)
+            if conflict == "ROUTE_POLICY":
+                peer["csr_route_policy"] = "EXPLICIT_LOCAL_CLAIM"
+            return peer
         if key.endswith("/receipt/1"):
             return {"report": report(1), "worker": dict(pid=220, sequence=21 + cluster.sequence, cache={})}
         if key.endswith("/done/1"):
@@ -73,8 +79,15 @@ def test_external_csr_reuses_workers_with_independent_sequences_and_releases_bef
 
     stale = False
     monkeypatch.setattr(cluster, "launch_rank", launch)
+    if conflict:
+        with pytest.raises(RuntimeError, match=f"CSR_CLUSTER_{conflict}_MISMATCH rank=1"):
+            cluster.traverse_csr(session, dataset, 0, tmp_path / "bad", None, False)
+        assert not any(key.endswith("/agreed") for key in records)
+        assert cluster.worker is None
+        return
     for root in (0, 1):
         result = cluster.traverse_csr(session, dataset, root, tmp_path / str(root), None, False)
+        assert result.report["csr_wire_plan"] == dict(headerless=False, tx_slots=3, rx_slots=3)
         assert result.root == root and result.layer_sizes == (1, 1)
         assert result.report["csr_resident_workers"] is True
         assert result.report["rank_worker_pids"] == [120, 220]

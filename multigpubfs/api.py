@@ -839,6 +839,9 @@ class BfsSession:
                 raise RuntimeError(f"{code}: a matching Linux CUDA runtime is required")
             resident = (capabilities.get("segmented_explicit_csr_resident_v1") is True
                         and env.get("MGBFS_CSR_RESIDENT", "1") != "0")
+            from .csr import _csr_wire
+
+            wire_plan = _csr_wire(env, len(devices))
             route_policy = _csr_route_policy(env, len(devices), self._tune, capabilities)
 
             destination = self._output(output)
@@ -876,6 +879,7 @@ class BfsSession:
                 raise
             self._csr_resident_active = resident
             result.report.update(launch)
+            result.report["csr_wire_plan"] = wire_plan
             _record_csr_route(result, route_policy)
             result._write_report()
             return result

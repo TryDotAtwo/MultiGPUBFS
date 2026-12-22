@@ -55,6 +55,21 @@ def _adaptive_packet_environment(env, world):
     return {**env, _PACKET_BATCH_ENV: "auto"}
 
 
+def _csr_wire(env, world):
+    """Normalize the transport settings consumed by both CSR launchers."""
+    headerless = env.get("MGBFS_SEGMENT_CSR_HEADERLESS", "0")
+    if headerless not in ("0", "1"):
+        raise ValueError("CSR_HEADERLESS_OPTION")
+    tx = env.get("MGBFS_SEGMENT_PACKET_RING_SLOTS", "3")
+    rx = env.get("MGBFS_SEGMENT_PACKET_RX_SLOTS", "3")
+    if world > 1 and (tx, rx) not in (("1", "1"), ("3", "1"), ("3", "3")):
+        raise ValueError("CSR_PACKET_SLOT_GEOMETRY")
+    if headerless == "1" and (world < 2 or (tx, rx) != ("3", "3")):
+        raise ValueError("CSR_HEADERLESS_REQUIRES_RANKED_TX3_RX3")
+    return dict(headerless=headerless == "1", tx_slots=int(tx) if world > 1 else 0,
+                rx_slots=int(rx) if world > 1 else 0)
+
+
 def _csr_route_policy(env, world, tune, capabilities):
     """Agree the policy before launch. Each rank admits its own adjacency."""
     # Older local workers silently turn the device sender filter off, and

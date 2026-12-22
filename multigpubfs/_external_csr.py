@@ -10,7 +10,7 @@ import tempfile
 import time
 
 from .csr import (
-    CsrDataset, CsrShard, _csr_batch, _csr_route_environment, _csr_route_policy,
+    CsrDataset, CsrShard, _csr_batch, _csr_route_environment, _csr_route_policy, _csr_wire,
     _record_csr_route, _uint, collect_csr_result,
 )
 from .launch import (
@@ -141,7 +141,8 @@ def run_external_csr_job(cluster, job, output):
     if inventory.get("device") != device or not _uint(free) or not _uint(total) or free > total or total == 0:
         raise RuntimeError(f"CSR_CLUSTER_RANK_INVENTORY_INVALID rank={rank}")
     route_policy = _csr_route_policy(env, world, job.get("tune", "off"), capabilities)
-    local = {"inventory": inventory, "artifacts": artifacts, "packet_address": env[_PACKET_ADDR],
+    wire_plan = _csr_wire(env, world)
+    local = {"csr_wire_plan": wire_plan, "inventory": inventory, "artifacts": artifacts, "packet_address": env[_PACKET_ADDR],
              "csr_route_policy": route_policy, "resident": resident}
     store.put(prefix + f"preflight/{rank}", local, deadline=setup_deadline)
     if rank == 0:
@@ -153,8 +154,11 @@ def run_external_csr_job(cluster, job, output):
         if any(peer.get("resident") is not resident for peer in peers):
             raise RuntimeError("CSR_CLUSTER_RESIDENT_POLICY_MISMATCH")
         inventories = [peer["inventory"] for peer in peers]
-        if any(peer.get("csr_route_policy") != route_policy for peer in peers):
-            route_policy = "RANK_POLICY_MISMATCH"
+        for peer_rank, peer in enumerate(peers):
+            if peer.get("csr_wire_plan") != wire_plan:
+                raise RuntimeError(f"CSR_CLUSTER_WIRE_MISMATCH rank={peer_rank}")
+            if peer.get("csr_route_policy") != route_policy:
+                raise RuntimeError(f"CSR_CLUSTER_ROUTE_POLICY_MISMATCH rank={peer_rank}")
         manifest = dataset._native_manifest(
             root=job["root"], devices=[row["device"] for row in inventories],
             batch=_csr_batch(dataset, route_policy, lambda: inventories),
@@ -164,13 +168,16 @@ def run_external_csr_job(cluster, job, output):
         if archive is None:
             output.mkdir(parents=True, exist_ok=False)
         store.put(prefix + "agreed", {"manifest": manifest, "inventory": inventories, "resident": resident,
-                                      "csr_route_policy": route_policy}, deadline=setup_deadline)
+                                      "csr_route_policy": route_policy, "csr_wire_plan": wire_plan}, deadline=setup_deadline)
     agreed = store.get(prefix + "agreed", deadline=setup_deadline)
     if agreed["inventory"][rank] != inventory:
         raise RuntimeError(f"CSR_CLUSTER_RANK_INVENTORY_MISMATCH rank={rank}")
     if agreed.get("resident") is not resident:
         raise RuntimeError("CSR_CLUSTER_RESIDENT_POLICY_MISMATCH")
-    route_policy = agreed.get("csr_route_policy", "TUNING_DISABLED")
+    if agreed.get("csr_wire_plan") != wire_plan:
+        raise RuntimeError(f"CSR_CLUSTER_WIRE_MISMATCH rank={rank}")
+    if agreed.get("csr_route_policy") != route_policy:
+        raise RuntimeError(f"CSR_CLUSTER_ROUTE_POLICY_MISMATCH rank={rank}")
     env = _csr_route_environment(env, route_policy)
 
     # Each native process receives identical manifest data at a private local path.
@@ -213,7 +220,7 @@ def run_external_csr_job(cluster, job, output):
     result = collect_csr_result(dataset, job["root"], output, reports, archive_layers=archive is not None,
                                 devices=manifest["devices"])
     result.report.update(launch_wall_seconds=time.perf_counter() - started,
-                         csr_resident_workers=resident, rank_worker_pids=[item["pid"] for item in workers],
+                         csr_wire_plan=wire_plan, csr_resident_workers=resident, rank_worker_pids=[item["pid"] for item in workers],
                          rank_inventory=agreed["inventory"], native_artifacts=artifacts)
     if resident:
         if any(not isinstance(row.get("csr_resident"), dict) for row in result.rank_reports):
