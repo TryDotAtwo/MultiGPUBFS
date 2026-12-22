@@ -120,8 +120,15 @@ def _csr_batch(dataset, policy, inventory):
         free = row.get("physical_free_bytes")
         vertices = shard.source_end - shard.source_begin
         planes = 24 * ((vertices + 63) // 64)
-        headroom = (1 << 30) + row.get("additional_reserve_bytes", 0)
-        if not _uint(free) or free < shard._byte_length + planes + headroom + 1024 * window:
+        reserve = row.get("additional_reserve_bytes", 0)
+        if not _uint(free) or not _uint(reserve):
+            return _CSR_BATCH
+        # Bound the same power-of-two window on every rank. A rank that
+        # misses the edge-derived target may still fit a smaller full window.
+        available = free - shard._byte_length - planes - (1 << 30) - reserve
+        while window > _CSR_BATCH // 2 and available < 1024 * window:
+            window //= 2
+        if window <= _CSR_BATCH // 2:
             return _CSR_BATCH
     return 2 * window
 

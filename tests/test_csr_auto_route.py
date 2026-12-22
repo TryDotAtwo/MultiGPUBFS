@@ -121,6 +121,18 @@ def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
     large = dataset(3_000_000)
     combined = _csr_route_policy({}, 2, "auto", CAPS)
     assert _csr_batch(large, combined, lambda: [fast, fast]) == 32_768
+    # Both shards have two vertices. Charge their full rounded planes and
+    # a separate live reserve before budgeting the two-rank compact queue.
+    def constrained(shard, scratch):
+        return dict(physical_free_bytes=shard._byte_length + 24 + (1 << 30) + 777 + scratch,
+                    additional_reserve_bytes=777)
+
+    left = constrained(large.shards[0], 8 << 20)
+    right = constrained(large.shards[1], (8 << 20) - 1)
+    assert _csr_batch(large, combined, lambda: [left, fast]) == 16_384
+    assert _csr_batch(large, combined, lambda: [left, right]) == 8192
+    assert _csr_batch(large, combined, lambda: [fast, constrained(large.shards[1], (4 << 20) - 1)]) == 4096
+    assert _csr_batch(large, combined, lambda: [fast, dict(right, additional_reserve_bytes=-1)]) == 4096
     assert _csr_batch(large, "AUTO_REMOTE_ONLY", lambda: [fast, fast]) == 32_768
     assert _csr_batch(large, "AUTO_REMOTE_ONLY", lambda: [fast, limited]) == 4096
     assert _csr_batch(large, "EXPLICIT_LOCAL_CLAIM", None) == 4096
