@@ -477,7 +477,7 @@ def _implicit_prime_order(block, moves, budget):
     return None
 
 
-def compile_cyclic_phase_coordinates(graph, **limits):
+def compile_cyclic_phase_coordinates(graph, *, implicit_order=True, **limits):
     """Certify all local rotations and every original action on every phase.
 
     Includes affine reflections fixing the seed. Detection requires a recovered
@@ -499,10 +499,10 @@ def compile_cyclic_phase_coordinates(graph, **limits):
         if all(start[position] == start[block[0]] for position in block):
             continue  # Constant physical coordinates are restored by decode.
         order = _recover_cyclic_order(block, moves, budget.charge)
-        if order is None:
+        if order is None and implicit_order:
             order = _implicit_prime_order(block, moves, budget)
-            if order is None:
-                return None
+        if order is None:
+            return None
         seed = tuple(start[position] for position in order)
         rotations = []
         for phase in range(len(seed)):
