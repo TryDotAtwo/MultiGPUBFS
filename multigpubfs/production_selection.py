@@ -593,6 +593,33 @@ def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, 
                                 recovery_candidate=control, recovery_queue_capacity=_MAXMEMORY_QUEUE_ROWS)
 
 
+def warm_archive_choice(configs, admitted, inventory, candidates, excluded, env):
+    """Keep the resident group when an isolated archive pilot cannot even reserve NCCL."""
+    from .capacity_recovery import recovery_selection
+    from .memory_admission import explicit_frontier_environment
+    from .path_capacity import _cold_restart_risk
+
+    key = "hash_index_mapped"
+    arm = configs.get(key)
+    if (arm is None or key not in candidates or admitted.get(key) is not True
+            or arm.preset != "maxmemory" or explicit_frontier_environment(env)
+            or arm.memory.backend != "segmented24" or arm.memory.strategy != "batch"
+            or arm.memory.workers.hash_index_vram_bytes != "0"
+            or not inventory or len(inventory) < 2):
+        return None
+    risk = _cold_restart_risk(inventory)
+    if not risk:
+        return None
+    # Preserve structural plans and their existing selection policy.
+    if any(name not in configs or configs[name].rank_domain is not None
+           or configs[name].memory.backend != "segmented24"
+           or configs[name].memory.workers.affine_packed for name in candidates):
+        return None
+    evidence = recovery_selection(dict(candidates=candidates, excluded=excluded, attempts=[]), key, arm)
+    evidence.update(pilot_skip_reason="COLD_ARCHIVE_RESERVE_UNAVAILABLE", risk_by_rank=risk)
+    return dict(selected=key, evidence=evidence)
+
+
 def warm_capacity_proposal(configs, inventory, *, save_all_states, env):
     """Preflight one joint placement while the current NCCL group is still usable."""
     from .memory_admission import explicit_frontier_environment, mapped_packed_affine_recovery

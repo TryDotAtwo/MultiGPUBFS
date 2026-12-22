@@ -703,6 +703,31 @@ def _capacity_plans():
     }
 
 
+def test_archive_keeps_live_mapped_group_only_when_cold_reserve_cannot_fit():
+    from multigpubfs.production_selection import warm_archive_choice, select_native_plan
+
+    plans = _capacity_plans()
+    live = dict.fromkeys(plans, True)
+    rows = [dict(nccl_warmed=True, free_bytes=m << 20, additional_reserve_bytes=256 << 20,
+                 cold_additional_reserve_bytes=2048 << 20) for m in (510, 3000)]
+
+    def choose():
+        return warm_archive_choice(plans, live, rows, list(plans), {}, {})
+
+    evidence = choose()["evidence"]
+    assert select_native_plan(evidence, live, plans, "maxmemory", save_all_states=True) == "hash_index_mapped"
+    assert evidence["attempts"] == [] and evidence["speed_status"] == "UNVERIFIED"
+    assert evidence["risk_by_rank"][0]["cold_reserve_shortfall_bytes"] == 1538 << 20
+    live["hash_index_mapped"] = False
+    assert choose() is None
+    live["hash_index_mapped"] = True
+    rows[1]["nccl_warmed"] = False
+    assert choose() is None
+    rows[1]["nccl_warmed"] = True
+    rows[0]["free_bytes"] = 3000 << 20
+    assert choose() is None
+
+
 def test_only_maxmemory_can_replan_a_measured_memory_refusal():
     from multigpubfs.production_selection import select_native_plan
 

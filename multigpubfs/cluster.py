@@ -1125,7 +1125,7 @@ class Cluster:
                         key: prepared_baseline if key == default and prepared_baseline is not None else prepare_arm(arm)
                         for key, arm in configs.items()
                     }
-                    from .production_selection import warm_capacity_proposal
+                    from .production_selection import warm_archive_choice, warm_capacity_proposal
 
                     warm_proposal = None
                     if (preset == "maxmemory" and automatic_execution and not prepare_registry_recovery
@@ -1364,6 +1364,11 @@ class Cluster:
                         choice["evidence"].update(reused=True, excluded=excluded)
                         record_pressure_replay(choice["evidence"], pressure_change)
                         execution_admission = reused
+                    elif (can_profile and save_all_states and archive_ready and preset == "maxmemory"
+                          and automatic_execution and not prepare_registry_recovery and len(inventory) == world
+                          and (resident_choice := warm_archive_choice(
+                              configs, admitted, inventory, candidates, excluded, env)) is not None):
+                        choice = resident_choice
                     elif can_profile:
                         # Drop old traversal buffers once before a new portfolio.
                         # Compatible count probes can retain a healthy generation
