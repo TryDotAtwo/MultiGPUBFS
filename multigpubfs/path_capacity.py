@@ -279,10 +279,13 @@ def _lineage_replay_floor(receipt, charges):
     return floor
 
 
-def _arena_budget(hosts, bidirectional):
+def _arena_budget(hosts, bidirectional, *, include_parents=False):
     if any(host is None for host in hosts):
         return 0
-    return mapped_hash_index_budget(hosts) // (2 if bidirectional else 1)
+    # The index snapshot is bounded independently. Parent links grow with
+    # every retained row, so use the rest of the same node allowance.
+    ceiling = (1 << 63) - 1 if include_parents else 512 << 20
+    return mapped_hash_index_budget(hosts, ceiling=ceiling) // (2 if bidirectional else 1)
 
 
 def _proposal(rows, window, first, bidirectional):
@@ -340,15 +343,15 @@ def _proposal(rows, window, first, bidirectional):
     # may split the existing node allowance after a resource refusal.
     # Window's preliminary nearest call uses window=None. The subsequent
     # all-words traversal keeps its own disk lineage and has no ParentLink.
-    parents = (window is None and first is not None and budget >= 8192
-               and all(row.get("parent_host") is True for row in rows))
-    if parents:
-        budget //= 2
+    parent_budget = 0
+    if window is None and first is not None and all(row.get("parent_host") is True for row in rows):
+        parent_budget = _arena_budget([row["host"] for row in rows], bidirectional,
+                                      include_parents=True) - budget
     env = {
         "MGBFS_SEGMENT_HASH_HOST_BYTES": str(budget), "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0",
     }
-    if parents:
-        env[_PARENT_HOST] = str(budget)
+    if parent_budget >= 4096:
+        env[_PARENT_HOST] = str(parent_budget)
     caps = [row["queue_cap"] for row in rows]
     previous = rows[0].get("previous_queue_rows")
     if any(row.get("previous_queue_rows") != previous for row in rows):
@@ -828,16 +831,20 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                 store.put(f"{key}/budget", dict(seconds=min(limits, default=None),
                           suffix=_common_directory(v["choices"] for v in votes),
                           growth_suffix=_common_directory(v["growth"] for v in votes),
-                          ram=_arena_budget([v.get("host") for v in votes], bidirectional),
+                          ram=_arena_budget([v.get("host") for v in votes], bidirectional,
+                                            include_parents=_PARENT_HOST in plan["env"]),
                           rows=rows if all(v["rows"] == rows for v in votes) else None))
             agreed = store.get(f"{key}/budget")
             seconds, rows = agreed["seconds"], agreed["rows"]
         if rows is None:
             return blocked("PACKET_PLAN_UNVERIFIED")
         attempt["admitted_queue_rows"] = rows
-        live = agreed["ram"] if store is not None else _arena_budget([host] * world, bidirectional)
+        live = agreed["ram"] if store is not None else _arena_budget(
+            [host] * world, bidirectional, include_parents=_PARENT_HOST in plan["env"])
         if _PARENT_HOST in plan["env"]:
-            live = live // 2 if live >= 8192 else 0
+            index_budget = min(live, (512 << 20) // (2 if bidirectional else 1))
+            parent_budget = live - index_budget
+            live = index_budget
         remap = reconsider and bool(live)
         to_device = mapped and not live and not device_floor_seen
         grow = can_grow and live >= 2 * max(
@@ -921,7 +928,10 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                 next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"] = str(live)
                 attempt["next_index_reason"] = "RAM_BUDGET_REDUCED"
             if _PARENT_HOST in next_env:
-                next_env[_PARENT_HOST] = next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"]
+                if parent_budget >= 4096:
+                    next_env[_PARENT_HOST] = str(parent_budget)
+                else:
+                    del next_env[_PARENT_HOST]
         phase = "path-reduced" if reduced else "path-floor"
         if rows == generator_count:
             phase = "path-device-floor" if mapped else "path-mapped-floor"

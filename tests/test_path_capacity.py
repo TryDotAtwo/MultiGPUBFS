@@ -191,17 +191,21 @@ def test_parent_host_requires_collective_capability_and_splits_ram(resources, bi
     caps["path_parent_host_v1"] = True
     row = path_capacity._observation("native", resources, ".", window, lambda: 60, 1)
     first = path_capacity.drained_path_refusal("SEGMENTED_LANE_ADMISSION_FAILED", 2, window)
-    # Before seed there is no lineage competing with the replay.
+    # The index must keep its share, even if there is no room for parents.
+    small = path_capacity._proposal([row, row], None, first, bidirectional)
+    assert "MGBFS_PATH_PARENT_HOST_BYTES" not in small["env"]
+    row = dict(row, host=("same-node", 24 << 30))
     plan = path_capacity._proposal([row, row], None, first, bidirectional)
     limits = path_capacity._requested_limits(plan)
-    share = (128 << 20) // 4 // 2 // (2 if bidirectional else 1) // 2
-    assert limits["requested_parent_host_bytes_per_arena"] == share
+    share = (512 << 20) // (2 if bidirectional else 1)
+    total = (24 << 30) // 4 // 2 // (2 if bidirectional else 1)
+    assert limits["requested_parent_host_bytes_per_arena"] == total - share
     assert limits["requested_hash_host_bytes_per_arena"] == share
     assert "MGBFS_PATH_PARENT_HOST_BYTES" not in path_capacity._proposal(
         [row, row], None, None, bidirectional)["env"]
     legacy = path_capacity._proposal([row, dict(row, parent_host=False)], None, first, bidirectional)
     assert "MGBFS_PATH_PARENT_HOST_BYTES" not in legacy["env"]
-    assert int(legacy["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"]) == 2 * share
+    assert int(legacy["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"]) == share
 
 
 @pytest.mark.parametrize("occupied", ["queue-only", "mapped-index"])
