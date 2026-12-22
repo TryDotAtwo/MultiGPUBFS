@@ -281,8 +281,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev67-29f5e91/multigpubfs-0.2.0.dev67-py3-none-any.whl#sha256=a8e4912791b347536a9dc0f981b50314f4593667d7e35496c831f03d25d15734"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev67"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev68-16e9adb/multigpubfs-0.2.0.dev68-py3-none-any.whl#sha256=e5af2935f2db8f2249dd721fdf621b7827b6a9372b888d7b6eda0f6f7f252e16"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev68"
 ```
 
 For route queries, use `[cayleypy,search]` in the second command to include PyArrow.
