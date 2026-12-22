@@ -76,6 +76,14 @@ identifies which ranks refused the reservation.
 
 ## Explicit CSR graphs
 
+For repeated queries, keep the same session open. On two GPUs, automatic
+packet sizing recognizes adjacency already loaded by the same workers.
+It caps the next batch at the previous admitted size and accounts for
+current free memory without subtracting the resident payload twice.
+The native runtime validates shard contents again and can evict a snapshot
+under pressure. Check `csr_resident.shard_reused` in each rank report.
+Include setup time when comparing end-to-end query latency.
+
 Use `traverse_csr()` for a directed graph stored in outgoing CSR shards. The native CSR path takes one SHA-256-pinned MGCSR1 file per selected GPU. The contiguous shard intervals cover vertex IDs `0` through `vertex_count - 1` and determine GPU ownership. Each rank validates and streams its own shard.
 
 ```python
@@ -258,6 +266,16 @@ the warm first-pilot rule reduced API time from 110.42 to 1.15 seconds
 on 8,388,640 states. Native BFS took about 0.44 seconds in both cases.
 
 ## Memory, tuning and repeated work
+
+After a resource stop, segmented nearest search with `maxmemory` can
+place parent links in mapped host RAM if every rank supports
+`path_parent_host_v1`. The planner divides a shared node allowance among
+the ranks and simultaneous search directions, reserves the hash index
+budget first and limits parent links to the remaining share. A replay
+records the requested allowance per arena. Native memory geometry reports
+`path_parent_mapped_host_peak_bytes` for actual allocations. This applies
+to the preliminary nearest search for a window query. The subsequent
+enumeration still needs its labelled edge history and disk budget.
 
 In `execution_selection`, `selected_rank_geometry` describes the requested plan. Runtimes that report actual queue sizes also expose `selected_admitted_queue_capacities` and `production_admitted_queue_capacities` in rank order. A change in these capacities invalidates the geometry comparison even when the admitted batches match.
 
