@@ -5048,6 +5048,10 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         ordered_times = sorted(times.values())
         clear_partial = (
             1 < len(cached) < len(candidates) and screening.get("scope") == "FULL_BFS"
+            # A timed-out reference only supplies a lower bound. Preserve
+            # the independent comparison that carries this proof forward.
+            and not screening.get("completed_faster_than_reference")
+            and candidates[0] in cached
             and screening["status"] == "MEASURED" and set(times) == set(cached)
             and 0 < ordered_times[0] <= ordered_times[1] / 1.5
             and all(row["candidate"] in cached or row.get("reason") in _PILOT_TIMEOUTS
