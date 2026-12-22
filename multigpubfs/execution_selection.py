@@ -2585,15 +2585,36 @@ def completed_external_coordinates(selection):
     if (selected not in DENSE_COORDINATE_RECIPES or selected in _ADAPTATION_REQUIRES_CONTROL
             or selected in DENSE_COLOR_ARMS or selected in _RANK_PREFILTER_CONTROLS
             or selected != selection.get("completed_candidate") or selection.get("speed_status") != "UNVERIFIED"
-            or baseline.get("reason") != "PILOT_DEADLINE" or baseline.get("candidate") == selected
+            or baseline.get("candidate") == selected
             or not sizes or type(trial) is not int or trial < 0
             or not selection.get("selected_cyclic_phase_rank")):
         return False
     attempts = selection.get("attempts") or ()
-    if not any(row.get("candidate") == baseline.get("candidate") and row.get("reason") in _PILOT_TIMEOUTS
-               and (row.get("external_trial_failure") or {}).get("reason") == "NATIVE_DEADLINE"
-               for row in attempts):
-        return False
+    if baseline.get("reason") == "PILOT_DEADLINE":
+        if not any(row.get("candidate") == baseline.get("candidate") and row.get("reason") in _PILOT_TIMEOUTS
+                   and (row.get("external_trial_failure") or {}).get("reason") == "NATIVE_DEADLINE"
+                   for row in attempts):
+            return False
+    else:
+        # A resource refusal can justify reusing a completed direct traversal,
+        # never a speed comparison. Bind the exact committed prefix to a
+        # single distinct external trial, including when the direct ran first.
+        phase = selection["selected_cyclic_phase_rank"]
+        if (baseline.get("candidate") != "balanced_default" or not _direct_counts_arm(selected)
+                or phase.get("generation") not in ("compact-xor", "compact-mixed")
+                or not phase.get("certificate")):
+            return False
+        stops = [row for row in attempts if row.get("candidate") == baseline["candidate"]
+                 and pilot_capacity_stop(row) and row["capacity_stop"] == baseline.get("reason")]
+        if len(stops) != 1:
+            return False
+        stop = stops[0]
+        index = stop.get("external_trial")
+        if (type(index) is not int or index < 0 or index == trial or stop.get("reused_full_pilot")
+                or sum(row.get("external_trial") == index for row in attempts) != 1
+                or stop["last_depth"] >= len(sizes)
+                or stop.get("capacity_prefix_layer_sizes") != list(sizes[:stop["last_depth"] + 1])):
+            return False
     return any(row.get("candidate") == selected and row.get("scope") == "FULL_BFS"
                and row.get("reason") in _FULL_REASONS and row.get("external_trial") == trial
                and row.get("layer_sizes") == sizes and not row.get("comparison_excluded")
@@ -4003,7 +4024,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 history_stop = _COLD_STORAGE_LIMITS.get(history_medium)
                 if stop and (stop not in _COLD_STORAGE_LIMITS.values() or stop == history_stop):
                     attempt.update(capacity_stop=stop, capacity_stop_depth=len(sizes) - 1)
-                    if preset == "maxmemory" and not index and candidate in ("current", "balanced_default"):
+                    if ((preset == "maxmemory" and not index and candidate in ("current", "balanced_default"))
+                            or (preset == "balanced" and candidate == "balanced_default"
+                                and not save_all_states and "external_trial" in report)):
                         attempt["capacity_prefix_layer_sizes"] = list(sizes)
                     exercised_placement = (
                         stop == history_stop

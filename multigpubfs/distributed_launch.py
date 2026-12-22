@@ -625,7 +625,7 @@ def _measured_counts_trial(selection, key, index, preset='balanced'):
 
 
 def _verified_counts_trial(selection, key, index):
-    """Identify the retained full launch when the reference timed out."""
+    """Identify a retained full launch after a reference deadline or capacity stop."""
     from .execution_selection import _seconds, completed_external_coordinates
 
     if (selection.get('status') != 'VERIFIED_FULL_PILOT' or selection.get('scope') != 'FULL_BFS'
@@ -1121,7 +1121,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 from .execution_selection import completed_external_coordinates
 
                 if completed_external_coordinates(evidence):
-                    # The clock expired on a competing pilot before production.
+                    # The reference exhausted its time or capacity.
                     # Pin this actual full traversal. Never infer relative speed.
                     evidence.update(status='VERIFIED_FULL_PILOT', scope='FULL_BFS',
                                     matched_layer_sizes=list(evidence['completed_candidate_layer_sizes']))

@@ -38,6 +38,35 @@ def test_retained_coordinate_counts_require_exact_launch_after_control_timeout()
     assert check(dict(evidence, attempts=[timeout, trial, trial]), held) is None
 
 
+@pytest.mark.parametrize("reference", [0, 1])
+def test_external_direct_after_capacity_requires_bound_resource_prefix(reference):
+    key = "ranked_dense_matrix_structural"
+    sizes = [1, 2, 1]
+    index = 1 - reference
+    proof = dict(rank_geometry=[{"batch": 256}] * 2, admitted_batches=[256] * 2,
+                 admitted_queue_capacities=[8192] * 2,
+                 cyclic_phase_rank=dict(domain=4, generation="compact-mixed", certificate={"domain": 4}))
+    stop = dict(candidate="balanced_default", reason="RESOURCE_10", capacity_stop="SEGMENT_MEMORY_BUDGET",
+                capacity_stop_depth=1, last_depth=1, capacity_prefix_layer_sizes=[1, 2], external_trial=reference)
+    trial = dict(candidate=key, external_trial=index, scope="FULL_BFS", reason="FRONTIER_EXHAUSTED",
+                 layer_sizes=sizes, native_seconds=0.2, **proof)
+    evidence = dict(status="VERIFIED_FULL_PILOT", scope="FULL_BFS", speed_status="UNVERIFIED",
+                    selected=key, completed_candidate=key, selected_external_trial=index,
+                    matched_layer_sizes=sizes, completed_candidate_layer_sizes=sizes,
+                    attempts=sorted([stop, trial], key=lambda row: row["external_trial"]),
+                    unmeasured_baseline=dict(candidate=stop["candidate"], reason=stop["capacity_stop"]),
+                    **{"selected_" + k: v for k, v in proof.items()})
+    backend = "EXPERIMENTAL_PERMUTATION_BITMAP"
+    held = dict(candidate=key, trial=index, backend=backend,
+                report=dict(backend=backend, status="COMPLETE", reason=trial["reason"], layer_sizes=sizes))
+    check = distributed_launch._direct_counts_trial
+    assert check(evidence, held) == trial
+    for change in (dict(capacity_prefix_layer_sizes=[1, 3]), dict(capacity_stop_depth=0),
+                   dict(reason="CANCELLED"), dict(external_trial=index)):
+        assert check(dict(evidence, attempts=[dict(stop, **change), trial]), held) is None
+    assert check(dict(evidence, attempts=[stop, stop, trial]), held) is None
+
+
 def _trial(n=131101):
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], n), ([2, 1, 0, 1], n)], [0, 1])
     plan = dict(world=2, shards=1, batch=64, queue_capacity=128, capacity=n, state_bytes=16,
