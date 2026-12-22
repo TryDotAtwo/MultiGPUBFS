@@ -2421,8 +2421,15 @@ class BfsSession:
                 return cluster.solve(self, graph, output, options)
             if os.environ.get("WORLD_SIZE", "1") != "1":
                 raise RuntimeError("BFS_SESSION_EXTERNAL_RANKS_REQUIRE_CLUSTER_RUNNER")
-            from .path_search import _deadline, _graph_and_targets, _path_options, _select_analytic_path, solve
+            from .path_search import (_auto_nearest_direction, _deadline, _graph_and_targets, _path_options,
+                                      _select_analytic_path, solve)
 
+            selection_started = time.perf_counter()
+            if direction == "auto":
+                graph, targets = _graph_and_targets(graph, None, targets)
+                plan = _auto_nearest_direction(graph, targets, goal_mode)
+                direction = options["direction"] = plan["selected"]
+                options["_direction_selection"] = plan
             devices = self._devices or self._local_devices
             if devices is None and self._gpus is not None:
                 devices = tuple(range(self._gpus))
@@ -2434,7 +2441,6 @@ class BfsSession:
             path_setting = os.environ.get(_PATH_SEGMENTED_WINDOW if goal_mode == "window" else _PATH_SEGMENTED_NEAREST)
             segmented_nearest = path_setting == "1" and goal_mode == "nearest"
             segmented_window = path_setting == "1" and goal_mode == "window"
-            selection_started = time.perf_counter()
             # An explicit distributed request takes precedence when the local
             # runtime can actually launch it. Ordinary auto needs no GPU probe.
             legacy_preflight = (self._tune == "auto" and native_eligible and not compact and path_setting != "1"
@@ -2451,7 +2457,7 @@ class BfsSession:
                 # callers may supply a one-shot iterable rather than a list.
                 _deadline(max_seconds, selection_started)
                 _path_options(**{key: value for key, value in options.items()
-                                 if key not in ("max_seconds", "lineage_dir")})
+                                 if key not in ("max_seconds", "lineage_dir", "_direction_selection")})
                 graph, targets = _graph_and_targets(graph, None, targets)
                 target_count = len(targets)
             deadline, analytic, proof = _select_analytic_path(

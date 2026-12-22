@@ -135,6 +135,36 @@ def _graph_and_targets(graph, start, targets):
     return graph, states
 
 
+def _auto_nearest_direction(graph, targets, goal_mode):
+    """Plan from distinct non-loop successors, preserving all labels for search."""
+    if goal_mode != "nearest":
+        raise ValueError("PATH_AUTO_DIRECTION_REQUIRES_NEAREST")
+    evidence = dict(requested="auto", selected="forward", target_count=len(targets),
+                    branch_threshold=4, inspected_generators=0, distinct_neighbors=0)
+    if len(targets) != 1:
+        return dict(evidence, reason="MULTIPLE_TARGETS")
+    start = tuple(graph.start)
+    if targets[0] == start:
+        return dict(evidence, reason="START_IS_TARGET")
+    neighbors = set()
+    for label in range(min(graph.generator_count, 32)):
+        child = tuple(graph.successor(start, label))
+        if child != start:
+            neighbors.add(child)
+        evidence.update(inspected_generators=label + 1, distinct_neighbors=len(neighbors))
+        if child == targets[0]:
+            return dict(evidence, reason="DIRECT_TARGET")
+    if len(neighbors) < evidence["branch_threshold"]:
+        return dict(evidence, reason="INSUFFICIENT_OBSERVED_BRANCHING")
+    try:
+        inverse_action(graph)
+    except ValueError as error:
+        if str(error) != "PATH_MATRIX_REVERSE_UNSUPPORTED":
+            raise
+        return dict(evidence, reason="REVERSE_ACTION_UNCERTIFIED")
+    return dict(evidence, selected="bidirectional", reason="REVERSIBLE_BRANCHING_SINGLE_TARGET")
+
+
 def _active_path_targets(graph, targets, direction):
     """Keep report IDs while selecting roots in the exact reverse domain."""
     action = graph.action
@@ -1579,7 +1609,7 @@ def solve(
     lineage_cache_bytes=8 << 20, native=None, _native_receipt=None, _started=None, _native_window_data=None,
     _native_window_files=None, _output_reserved=False, _analytic_xor=None, _analytic_swap=False,
     _analytic_product=None, _analytic_stars=None, _selection_timed_out=False, _marker_distance=None,
-    _domain_exclusion=None,
+    _domain_exclusion=None, _direction_selection=None,
 ):
     """Search exact states with NVIDIA CUDA and write a streamed path artifact.
 
@@ -1594,6 +1624,11 @@ def solve(
     """
     started = perf_counter() if _started is None else _started
     deadline = _deadline(max_seconds, started)
+    if direction == "auto":
+        graph, targets = _graph_and_targets(graph, start, targets)
+        start = None
+        _direction_selection = _auto_nearest_direction(graph, targets, goal_mode)
+        direction = _direction_selection["selected"]
     extra, preset, max_paths, max_output_bytes, max_lineage_bytes, lineage_cache_bytes = _path_options(
         direction=direction, goal_mode=goal_mode, extra_steps=extra_steps, preset=preset,
         max_paths=max_paths, max_output_bytes=max_output_bytes, max_lineage_bytes=max_lineage_bytes,
@@ -1678,6 +1713,10 @@ def solve(
         "lineage_committed_csr_bytes": 0,
         "lineage_peak_bytes": 0,
     }
+    if _direction_selection is not None:
+        if _direction_selection["selected"] != direction:
+            raise RuntimeError("PATH_DIRECTION_PLAN_MISMATCH")
+        report["direction_selection"] = _direction_selection
     if native_path and preset == "maxmemory":
         report["capacity_slowdown_status"] = "UNVERIFIED"
     if action["kind"] == "permutation":

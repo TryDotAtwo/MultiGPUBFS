@@ -60,6 +60,17 @@ Omit `gpus` to use all visible devices, or pass `devices=[0, 3]` for explicit lo
 
 `nearest` returns one shortest path to the closest reachable target. `window` emits each distinct sequence of original generator IDs through length `d_min + extra_steps` whose final state is a target. Duplicate generators remain distinct labels. Walks may revisit states and continue through a target. The empty sequence is included when the start is a target. Target indexes refer to the deduplicated target list in the receipt. `INCOMPLETE` means the configured time, output, or memory limit stopped the job. Use `completed_through_length` to identify which lengths are exhaustive. An `UNREACHABLE` result certifies that no target was reached. Bidirectional search needs exact inverse edges. Directed permutation generators provide those edges through inverse permutations. Matrix actions need a supported common domain and invertible generators for the backward search. Forward search also accepts non-invertible actions.
 
+For nearest queries, `session.solve(graph, targets=[target], direction="auto")`
+uses the same policy locally and on the cluster coordinator. It considers
+bidirectional search for one distinct target and at least four distinct
+non-loop successors among the first 32 generators at the start. It requires
+certified inverse actions. A start or direct target found during this check
+uses forward search. The check leaves every original edge label intact.
+The default remains `forward`. Explicit directions bypass this heuristic.
+The report records `direction` and, for auto requests, `direction_selection`
+with the requested and selected directions, reason and observed branching.
+An analytic backend may still resolve the query without GPU traversal.
+
 ```bash
 python -m multigpubfs run graph.json results/traversal --gpus 2 --preset balanced
 python -m multigpubfs run graph.json results/paths --gpus 2 \

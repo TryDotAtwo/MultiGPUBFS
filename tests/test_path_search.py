@@ -26,6 +26,53 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("pyarrow")
 
 
+@pytest.mark.parametrize("external", [False, True])
+def test_auto_nearest_direction_public_receipt(tmp_path, monkeypatch, external):
+    from multigpubfs.cluster import Cluster, Placement, _active
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST
+
+    for key in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, "MGBFS_NATIVE_DISTRIBUTED_NEAREST", "WORLD_SIZE"):
+        monkeypatch.delenv(key, raising=False)
+    start = list(range(6))
+    moves = []
+    for i in range(5):
+        move = start.copy()
+        move[i], move[i+1] = move[i+1], move[i]
+        moves.append(move)
+    graph = GraphDefinition.permutation(moves, start)
+    target = [1, 2, 0, 3, 4, 5]
+    cluster = (Cluster(Placement(0, 0, 2, "127.0.0.1", 33001, 33002, 33003, "direction"),
+                       {}, tmp_path) if external else None)
+    token = _active.set(cluster)
+    try:
+        with open_session(gpus=2, output_root=tmp_path) as session:
+            for mode in ("auto", "forward", "bidirectional"):
+                result = session.solve(graph, direction=mode, targets=iter([target, target]),
+                                       output=tmp_path / mode)
+                assert result.report["d_min"] == 2
+                if mode == "auto":
+                    plan = result.report["direction_selection"]
+                    assert plan["requested"] == "auto" and plan["target_count"] == 1
+                    assert plan["selected"] == result.report["direction"] == "bidirectional"
+                    assert plan["reason"] == "REVERSIBLE_BRANCHING_SINGLE_TARGET"
+                else:
+                    assert result.report["direction"] == mode and "direction_selection" not in result.report
+    finally:
+        _active.reset(token)
+
+
+def test_auto_nearest_requires_distinct_branching_and_certified_inverse():
+    select = path_search._auto_nearest_direction
+    graph = GraphDefinition.matrix(1, 1, [([k], 7) for k in (0, 2, 3, 4)], [1])
+    assert select(graph, [(6,)], "nearest")["reason"] == "REVERSE_ACTION_UNCERTIFIED"
+    assert select(graph, [(5,), (6,)], "nearest")["selected"] == "forward"
+    assert select(graph, [(3,)], "nearest")["reason"] == "DIRECT_TARGET"
+    loops = GraphDefinition.permutation([[0, 1, 2], [1, 0, 2]] * 6, [1, 1, 0])
+    assert select(loops, [(0, 1, 1)], "nearest")["distinct_neighbors"] == 0
+    with pytest.raises(ValueError, match="PATH_AUTO_DIRECTION_REQUIRES_NEAREST"):
+        select(graph, [(6,)], "window")
+
+
 @pytest.mark.parametrize("mode", ["nearest", "window"])
 def test_joint_sign_exclusion_before_gpu_launch(tmp_path, mode):
     # Each block can realize either sign, but no word changes just one sign.

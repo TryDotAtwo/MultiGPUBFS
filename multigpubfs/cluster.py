@@ -2321,7 +2321,7 @@ class Cluster:
         from .native_distribution import native_runtime
         from .path_search import (
             _deadline, _empty_output_dir, _graph_and_targets, _path_options, _reserve_output,
-            _select_analytic_path, inverse_action, solve,
+            _auto_nearest_direction, _select_analytic_path, inverse_action, solve,
         )
 
         self._validate_session(session)
@@ -2331,6 +2331,11 @@ class Cluster:
         mode = options.get("goal_mode", "nearest")
         direction = options.get("direction", "forward")
         _deadline(options.get("max_seconds"), 0.0)
+        selection_started = time.perf_counter()
+        if direction == "auto":
+            plan = _auto_nearest_direction(graph, targets, mode)
+            direction = options["direction"] = plan["selected"]
+            options["_direction_selection"] = plan
         _path_options(**{
             name: options[name] for name in (
                 "direction", "goal_mode", "extra_steps", "preset", "max_paths", "max_output_bytes",
@@ -2342,7 +2347,6 @@ class Cluster:
         started = deadline = None
         proof = None
         if self.placement.rank == 0:
-            selection_started = time.perf_counter()
             deadline, analytic, proof = _select_analytic_path(
                 graph, mode, options.get("max_seconds"), selection_started, tune=session._tune,
                 extra_steps=options.get("extra_steps", 0),
