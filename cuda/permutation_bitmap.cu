@@ -285,6 +285,13 @@ namespace {
 
 using WeightedBitmapInput = MgbfsBoundedIncomingAction<uint8_t, false>;
 
+// Weighted and color kernels consume route IDs only. The original physical
+// width can be a wide i64 affine/matrix state, as in dense_bitmap extraction.
+inline bool valid_rank_packet_shape(const MgbfsBitmapPacketOwnerArgs& a) {
+    return a.elements && ((a.state_bytes == 8 && a.elements <= 256) ||
+                          (a.state_bytes == 1 && a.elements <= 64));
+}
+
 __global__ void accept_weighted_bitmap_packet(
     WeightedBitmapInput input, uint64_t owner_begin, uint64_t owner_len,
     uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
@@ -310,7 +317,7 @@ extern "C" int mgbfs_bitmap_accept_weighted_packet_v1(
     const MgbfsBitmapPacketOwnerArgs* args, uint32_t grouped, uint64_t owner_begin, void* stream) {
     if (!args || grouped) return int(cudaErrorInvalidValue);
     const auto& a = *args;
-    if (!a.elements || a.elements > 64 || (a.state_bytes != 1 && a.state_bytes != 8) || a.packed ||
+    if (!valid_rank_packet_shape(a) || a.packed ||
         a.world < 2 || a.world > 128 || a.owner >= a.world ||
         a.shards != 1 || a.shard || a.raw_begin || a.bank > 1 || a.global_count || a.limit ||
         !a.owner_len || owner_begin >= a.total || a.owner_len > a.total - owner_begin ||
@@ -384,7 +391,7 @@ extern "C" int mgbfs_bitmap_accept_color_packet_v1(const MgbfsBitmapPacketOwnerA
                                                   uint32_t grouped, void* stream) {
     if (!args || grouped) return int(cudaErrorInvalidValue);
     const auto& a = *args;
-    if (!a.elements || a.elements > 64 || (a.state_bytes != 1 && a.state_bytes != 8)
+    if (!valid_rank_packet_shape(a)
         || a.packed > 1 || (a.packed && (a.state_bytes != 1 || a.elements > packed_route_max_elements))
         || !a.world || a.world > 128 || a.owner >= a.world || !a.total
         || a.shards != 1 || a.shard || a.raw_begin || a.bank > 1 || a.global_count || a.limit
