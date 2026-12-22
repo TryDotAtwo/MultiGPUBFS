@@ -12,6 +12,25 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev63
+
+Upgrade every rank together. This version changes the cluster recovery
+messages. The native GPU components are unchanged from dev62.
+
+For counts-only maxmemory, a mapped hash index near its RAM limit can
+now get one larger allowance after a series stop. This also applies if
+an earlier plan ran out of device segments. The lookup bound stays in
+force. A restart begins at the seed and preserves the longest committed
+prefix. A matching subsequent request can reuse the expanded plan after
+fresh admission. Extra free RAM does not require a larger allocation.
+
+The [external rank comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/eedf75b/docs/acceptance/2026-12-22-cluster-snapshot)
+reached 44,000,006 states after two stops. Both GPUs were on one node.
+The [earlier two-node run](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/eedf75b/docs/acceptance/2026-12-17-multinode-3060)
+verified balanced session reuse on four GPUs. It did not exercise the new
+maxmemory retry. Both measurements used source installations.
+See [capacity recovery](bfs-session.md) for the limits and receipt fields.
+
 ## Changes in dev62
 
 The [published wheel check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50934663493)
