@@ -1179,7 +1179,20 @@ def _archive_rows_floor(report, graph):
     return max(sum(sizes), _ball_floor(graph, len(sizes)))
 
 
-def _archive_restart_limits(width, report, volumes, history, *, required_rows=None):
+def _archive_index_floor(layers):
+    """Minimum bytes per rank for the native JSONL index, even on empty ranks."""
+    # state_archive.rs stages an entry at each depth before admitting rows.
+    # Zero is the shortest possible decimal for each unknown owner field.
+    entry = b'{"depth":0,"byte_offset":0,"rows":0,"bytes":0,"sha256":""}\n'
+    total = layers * (len(entry) + 64)
+    power = 10
+    while power < layers:
+        total += layers - power
+        power *= 10
+    return total
+
+
+def _archive_restart_limits(width, report, volumes, history, *, required_rows=None, common=False):
     """Keep the retained generation within any user cap and share live free space once."""
     from .host_memory import archive_finalization_reserve
 
@@ -1209,6 +1222,7 @@ def _archive_restart_limits(width, report, volumes, history, *, required_rows=No
     # Allocate the smallest caps first. A capped writer cannot consume
     # its equal share, so the other ranks can use that free space without
     # borrowing its quota. Local launches still take the common minimum.
+    ceilings = limits.copy()
     for index, rank in enumerate(sorted(range(world), key=limits.__getitem__)):
         share = available // (world - index)
         if share < reserve + 8 * width + 256:
@@ -1219,9 +1233,38 @@ def _archive_restart_limits(width, report, volumes, history, *, required_rows=No
     # bound is known until the new writer actually commits its layers.
     if required_rows is None:
         required_rows = _archive_rows_floor(report, None)
-    if sum(limits) - world * reserve < required_rows * width * 8:
+    retained = report["layer_sizes"] if report is not None else ()
+    layers = len(retained) + int(required_rows > sum(retained))
+    overhead = reserve + _archive_index_floor(layers)
+    if common:
+        limits = [min(limits)] * world
+    # A row cannot straddle two writers. Keep the per-rank remainder
+    # unavailable even if the remainders sum to a full state.
+    if min(limits) < overhead:
         return None
-    return limits
+    stride = width * 8
+    missing = required_rows - sum((cap - overhead) // stride for cap in limits)
+    if missing <= 0:
+        return limits
+    if common:
+        return None
+    # Water filling can strand partial rows. Redistribute only the excess
+    # over whole records, leaving the minimum launch quota on every rank.
+    minimum = reserve + stride + 256
+    aligned = [max(minimum, cap - (cap - overhead) % stride) for cap in limits]
+    spare = sum(limits) - sum(aligned)
+    for rank in sorted(range(world), key=lambda i: (aligned[i] - overhead) % stride, reverse=True):
+        room = ceilings[rank] - aligned[rank]
+        credit = (aligned[rank] - overhead) % stride
+        rows = min(missing, (min(spare, room) + credit) // stride)
+        if rows:
+            charge = rows * stride - credit
+            aligned[rank] += charge
+            spare -= charge
+            missing -= rows
+            if not missing:
+                return aligned
+    return None
 
 class ExternalArchiveRecovery:
     """Retain a full distributed generation until its successor is published."""
@@ -1363,7 +1406,7 @@ class ExternalArchiveRecovery:
 
 def _local_archive_limit(output, report, arm, env, *, world=None, graph=None):
     from shutil import disk_usage
-    from .host_memory import STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, parse_archive_disk_budget
+    from .host_memory import STATE_ARCHIVE_DISK_ENV, parse_archive_disk_budget
 
     if report is None:
         if not world or graph is None:
@@ -1385,11 +1428,8 @@ def _local_archive_limit(output, report, arm, env, *, world=None, graph=None):
     cold = arm.memory.workers.cold_history
     history = [vars(cold)] * world if cold is not None else None
     limits = _archive_restart_limits(width, report, [dict(free=free, limit=cap)] * world, history,
-                                     required_rows=rows)
-    # A local launch sets a single environment budget for every rank.
-    if limits and world * (min(limits) - archive_finalization_reserve(width)) >= rows * width * 8:
-        return min(limits)
-    return None
+                                     required_rows=rows, common=True)
+    return limits[0] if limits else None
 
 
 def _split_archive_arm(graph, capabilities, env, parent, world):

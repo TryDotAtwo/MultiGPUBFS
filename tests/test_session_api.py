@@ -3275,7 +3275,9 @@ def test_archive_retry_requires_certified_next_ball_on_local_and_external(tmp_pa
         layer_sizes=sizes, rows=128, state_width=2, ranks=[
             dict(states=dict(bytes=1024), layers=dict(bytes=512)) for _ in range(2)]))
     arm = SimpleNamespace(memory=SimpleNamespace(workers=SimpleNamespace(cold_history=None)))
-    free = 2 * archive_finalization_reserve(2) + 200 * 16
+    # Leave space for the eight per-rank index records as well as the
+    # original 200 rows. The ninth depth still needs at least 256 rows.
+    free = 2 * (archive_finalization_reserve(2) + 8 * 140) + 200 * 16
     volumes = [dict(identity=["shared"], free=free, limit=None) for _ in range(2)]
     monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=free))
     plan = dict(archive_volumes=volumes)

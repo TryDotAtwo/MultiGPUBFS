@@ -246,3 +246,29 @@ def test_local_archive_restart_with_guarded_tmpfs(tmp_path, monkeypatch, case):
         [(d, 1)] for d in range(7)]
     confirms_execution(selection, result)
     assert selection["production_cold_history_by_rank"][0]["split_archive"]["rank_budget_bytes"] == expected
+
+
+def test_retry_charges_index_for_empty_owners_and_indivisible_rows():
+    import json
+    from multigpubfs.capacity_recovery import _archive_index_floor, _archive_restart_limits
+    from multigpubfs.host_memory import archive_finalization_reserve
+
+    sizes = [1] * 11
+    report = dict(layer_sizes=sizes, state_archive=dict(ranks=[
+        dict(states=dict(bytes=0), layers=dict(bytes=0)) for _ in range(2)]))
+    records = [json.dumps(dict(depth=d, byte_offset=0, rows=0, bytes=0, sha256="0"*64),
+                          separators=(",", ":")) + "\n" for d in range(12)]
+    index = len("".join(records))
+    assert _archive_index_floor(12) == index
+    overhead = archive_finalization_reserve(4) + index
+    # The next certified ball has 13 rows. At 6.5 rows per writer only
+    # twelve whole rows fit. Unequal external caps can fit 6 and 7.
+    free = 2 * overhead + 13 * 32
+    volumes = [dict(free=free, limit=None) for _ in range(2)]
+    assert _archive_restart_limits(4, report, volumes, None, required_rows=13, common=True) is None
+    assert sorted(_archive_restart_limits(4, report, volumes, None, required_rows=13)) == [
+        overhead + 6 * 32, overhead + 7 * 32]
+    volumes[0]["limit"] = overhead + 6 * 32
+    assert _archive_restart_limits(4, report, volumes, None, required_rows=13) == [
+        overhead + 6 * 32, overhead + 7 * 32]
+    assert _archive_restart_limits(4, report, volumes, None, required_rows=13, common=True) is None
