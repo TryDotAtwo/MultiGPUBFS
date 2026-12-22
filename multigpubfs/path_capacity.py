@@ -372,6 +372,13 @@ def _attempt(result):
     return attempt
 
 
+def _no_cold_workspace(ranks):
+    # Older receipts recorded only the shortfall. Zero alone cannot prove
+    # equality unless the remaining headroom was measured too.
+    return any(row.get("cold_reserve_shortfall_bytes", 0) > 0
+               or row.get("cold_headroom_bytes") == 0 for row in ranks or ())
+
+
 def _cold_restart_risk(inventory, *, isolated_archive=False):
     """A stopped packet epoch may retire NCCL. Assess the cold reserve at today's free bytes."""
     ranks = []
@@ -384,8 +391,9 @@ def _cold_restart_risk(inventory, *, isolated_archive=False):
                 or free <= warm or cold <= warm):
             return None
         ranks.append(dict(rank=rank, free_bytes=free, warm_reserve_bytes=warm, cold_reserve_bytes=cold,
-                          warm_headroom_bytes=free - warm, cold_reserve_shortfall_bytes=max(0, cold - free)))
-    if any(row["cold_reserve_shortfall_bytes"] for row in ranks):
+                          warm_headroom_bytes=free - warm, cold_headroom_bytes=free - cold,
+                          cold_reserve_shortfall_bytes=max(0, cold - free)))
+    if _no_cold_workspace(ranks):
         return ranks
     if isolated_archive:
         # An extra isolated CUDA context and route queues still need space
@@ -393,7 +401,6 @@ def _cold_restart_risk(inventory, *, isolated_archive=False):
         # scheduling hint only. Never subtract it from production capacity.
         for row in ranks:
             row["isolated_archive_margin_bytes"] = min(256 << 20, row["warm_reserve_bytes"])
-            row["cold_headroom_bytes"] = row["free_bytes"] - row["cold_reserve_bytes"]
         if any(r["cold_headroom_bytes"] < r["isolated_archive_margin_bytes"] for r in ranks):
             return ranks
     return None

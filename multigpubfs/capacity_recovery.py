@@ -1335,7 +1335,8 @@ def _prioritize_external_history(pending, execution, attempt):
         replan = execution.get("pilot_capacity_replan") or {}
         placement = replan.get("warm_placement") or {}
         risk = placement.get("risk_by_rank")
-    if not any(row.get("cold_reserve_shortfall_bytes", 0) > 0 for row in risk or ()):
+    from .path_capacity import _no_cold_workspace
+    if not _no_cold_workspace(risk):
         return
     # A later resource failure can retire the communicator. At that point
     # a fresh process may not fit even the reserve. Keep live readmission

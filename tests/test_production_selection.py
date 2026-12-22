@@ -21,6 +21,9 @@ def test_resident_reference_needs_live_generation_and_a_proven_cold_shortfall(mo
               free_bytes=2100)
     low = dict(ok, free_bytes=1792)
     assert choose(True, [ok, low])[1]["cold_reserve_shortfall_bytes"] == 256
+    boundary = choose(True, [ok, dict(ok, free_bytes=2048)])[1]
+    assert boundary["cold_headroom_bytes"] == boundary["cold_reserve_shortfall_bytes"] == 0
+    assert choose(True, [ok, dict(ok, free_bytes=2049)]) is None
     assert choose(False, [ok, low]) is None
     assert choose(True, [ok, ok]) is None
     assert choose(True, [dict(ok, nccl_warmed=False), low]) is None

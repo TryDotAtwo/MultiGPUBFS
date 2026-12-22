@@ -505,7 +505,7 @@ def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, 
     from .generic_session import owner_pilot_selection
     from .launch import _MAXMEMORY_QUEUE_ROWS, _PACKET_ADDR
     from .memory_admission import explicit_frontier_environment
-    from .path_capacity import _cold_restart_risk
+    from .path_capacity import _cold_restart_risk, _no_cold_workspace
 
     key, control = "hash_index_hybrid", "hash_index_mapped"
     world = len(devices)
@@ -575,7 +575,7 @@ def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, 
             and admitted.get("current") is True and current.memory.backend == "segmented24"
             and current.memory.workers.hash_index_host_bytes in (None, "0")
             and current.memory.workers.cold_history is None
-            and any(row["cold_reserve_shortfall_bytes"] for row in risk)):
+            and _no_cold_workspace(risk)):
         retries = recovery_candidates("current", arms, admitted, {}, save_all_states=True,
                                       stop="SEGMENT_MEMORY_BUDGET")
         if (key in retries and control in retries
