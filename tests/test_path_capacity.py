@@ -184,6 +184,32 @@ def _nearest(*, found=False, reason="CUDA_MEMORY"):
                 d_min=1 if found else None, target_index=0 if found else None, generator_ids=[0] if found else [])
 
 
+@pytest.mark.parametrize("occupied", ["queue-only", "mapped-index"])
+def test_drained_replay_checks_only_selected_directory(tmp_path, resources, occupied):
+    first = path_capacity.drained_path_refusal("SEGMENTED_BATCH_ROUTE_ADMISSION", 2, None)
+    old = tmp_path / occupied
+    old.mkdir()
+    marker = old / "prior"
+    marker.write_bytes(b"keep")
+    calls = []
+
+    def launch_retry(folder, plan):
+        calls.append(folder)
+        return _nearest(found=True)
+
+    result = path_capacity._recover_path(
+        first, native="native", env=resources, output=tmp_path, window=None, world=2,
+        bidirectional=False, target_count=1, generator_count=1, remaining=lambda: 60,
+        launch=launch_retry)
+    history = result["path_capacity_recovery"]
+    assert marker.read_bytes() == b"keep"
+    if occupied == "queue-only":
+        assert calls == [tmp_path / "mapped-index"]
+        assert result["status"] == "COMPLETE" and history["selected_attempt"] == 1
+    else:
+        assert calls == [] and history["blocked"] == "PATH_CAPACITY_UNRETIRED_OUTPUT"
+
+
 def _compact_plan(world, batch, generators):
     return dict(world=world, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3,
                 batch=batch, queue_capacity=max(generators, (batch * generators + world - 1) // world))

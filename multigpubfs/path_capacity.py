@@ -575,8 +575,9 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                     or first != drained_path_refusal(code, world, window)):
                 return original
             drained = True
-            unretired = (not Path(output).is_dir() or Path(output).is_symlink()
-                         or any(not _directory_choices(output, d) for d in (_REPLAY, _QUEUE_REPLAY)))
+            # Rank retirement is certified above. Only the chosen placement
+            # needs a free sibling, checked after the collective RAM vote.
+            unretired = not Path(output).is_dir() or Path(output).is_symlink()
         elif code not in _PATH_MEMORY_REFUSALS or first != _path_preflight_stop(code, world, window):
             return original
         else:
@@ -680,7 +681,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             decision = _proposal(rows, retained_window, first, bidirectional)
             directory = _QUEUE_REPLAY if decision.get("replay_plan") == "QUEUE_ONLY" else _REPLAY
             decision["suffix"] = _common_directory(row["choices"][directory] for row in rows)
-            if any(row["unretired"] for row in rows) or decision["suffix"] is None:
+            if any(row["unretired"] for row in rows) or (
+                    "blocked" not in decision and decision["suffix"] is None):
                 decision = {"blocked": "PATH_CAPACITY_UNRETIRED_OUTPUT"}
             store.put("path-replan/plan", decision)
         plan = store.get("path-replan/plan")
