@@ -12,7 +12,6 @@ from multigpubfs.gpu_memory import sample_local_peak
 
 
 def main():
-    require(not any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ), "automatic settings only")
     graph = fixture(Q, 1)
     ROOT.mkdir()
     with open_session(gpus=2, output_root=ROOT / "session") as session:
@@ -50,6 +49,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--driver" not in sys.argv:
+        # Check user settings before the launcher injects its own rank environment.
+        require(not any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ), "automatic settings only")
     if "--external" in sys.argv:
         env = dict(os.environ, WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", MASTER_ADDR="127.0.0.1",
                    MASTER_PORT=str(20000 + secrets.randbelow(9000)), TORCHELASTIC_RUN_ID=secrets.token_hex(10))
