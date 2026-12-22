@@ -18,6 +18,16 @@ use mgbfs_cuda::ffi::{cudaMemcpy, cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSy
 use std::{ffi::c_void, ptr};
 
 impl SegmentedDistributedBfs {
+    fn parent_host_bytes(&self) -> u64 {
+        self.segments
+            .iter()
+            .flatten()
+            .chain(self.spare_hash_segment.iter())
+            .filter_map(|segment| segment.mapped_parents.as_ref())
+            .map(RawBuffer::mapped_bytes)
+            .sum()
+    }
+
     pub(super) fn release_spare_hash_segment(&mut self) {
         if let Some(segment) = self.spare_hash_segment.take() {
             self.remaining_bytes += segment.device_bytes;
@@ -28,7 +38,8 @@ impl SegmentedDistributedBfs {
         if max_rows == 0 {
             return Err("SEGMENTED_SEGMENT_RETRY_LIMIT".into());
         }
-        let metadata_bytes = if self.nearest.is_some() {
+        let mapped = self.parent_host_limit != 0;
+        let metadata_bytes = if self.nearest.is_some() && !mapped {
             PATH_PARENT_BYTES
         } else {
             0
@@ -133,6 +144,28 @@ impl SegmentedDistributedBfs {
                 mgbfs_cuda::native_owner::cudaMemGetInfo(&mut free, &mut total)
             })?;
         }
+        // All live parent columns are included. A compatible spare was reused
+        // above and an incompatible one was dropped. A failed device allocation
+        // drops its uncommitted host column before we retry with fewer rows.
+        let host_used = if mapped { self.parent_host_bytes() } else { 0 };
+        let host_row = PATH_PARENT_BYTES * u64::from(self.layout.banks);
+        const PAGE: u64 = 4096;
+        let preferred = if mapped {
+            let remaining = self.parent_host_limit.saturating_sub(host_used);
+            let available_rows = (remaining / PAGE * PAGE) / host_row;
+            if available_rows == 0 {
+                self.last_resource = Some(serde_json::json!({
+                    "reason":"path_parent_host_budget","rank":self.rank,
+                    "completed_depth":self.depth,"shard":shard,
+                    "host_limit_bytes":self.parent_host_limit,"host_used_bytes":host_used,
+                    "requested_bytes":PAGE
+                }));
+                return Ok(false);
+            }
+            preferred.min(available_rows)
+        } else {
+            preferred
+        };
         if sorted {
             let preferred_bytes = SegmentLayout::sorted_with_row_metadata(
                 self.plan.elements,
@@ -186,7 +219,7 @@ impl SegmentedDistributedBfs {
             .remaining_bytes
             .min((free as u64).saturating_sub(self.reserve_bytes));
         let budget = available.saturating_sub(descriptor_peak);
-        let mut upper = self.layout.rows_per_bank.min(max_rows);
+        let mut upper = preferred;
         let dense = self
             .bitmap
             .as_ref()
@@ -237,12 +270,42 @@ impl SegmentedDistributedBfs {
                 );
                 return Ok(false);
             };
+            let mapped_parents = if mapped {
+                let bytes = layout
+                    .rows_per_bank
+                    .checked_mul(host_row)
+                    .and_then(|n| n.div_ceil(PAGE).checked_mul(PAGE))
+                    .filter(|&n| n <= self.parent_host_limit - host_used)
+                    .ok_or("SEGMENT_ALLOCATION_RANGE")?;
+                let allocation = RawBuffer::try_mapped(
+                    usize::try_from(bytes).map_err(|_| "SEGMENT_ALLOCATION_RANGE")?,
+                    self.base.device,
+                )?;
+                if allocation.is_none() {
+                    if bytes > PAGE {
+                        upper = layout.rows_per_bank / 2;
+                        continue;
+                    }
+                    self.last_resource = Some(serde_json::json!({
+                        "reason":"path_parent_host_allocation","rank":self.rank,
+                        "completed_depth":self.depth,"shard":shard,
+                        "host_limit_bytes":self.parent_host_limit,"host_used_bytes":host_used,
+                        "requested_bytes":bytes
+                    }));
+                    return Ok(false);
+                }
+                self.parent_host_peak = self.parent_host_peak.max(host_used + bytes);
+                allocation
+            } else {
+                None
+            };
             match Segment::try_new(
                 layout,
                 self.base.device,
                 self.base.stream.ptr,
                 sorted,
                 self.nearest.is_some(),
+                mapped_parents,
             )? {
                 Some(seg) => {
                     self.remaining_bytes -= layout.device_bytes;

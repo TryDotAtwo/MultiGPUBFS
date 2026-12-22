@@ -722,7 +722,7 @@ fn admit(
         .map_or_else(|| Ok(graph_bytes(g)), |p| p.generator_bytes())
         .map_err(str::to_owned)?;
     let extra_row_bytes = if segmented_nearest {
-        crate::segmented_distributed_native::PATH_PARENT_BYTES
+        crate::segmented_distributed_native::path_parent_device_bytes()?
     } else if path_mode && !window {
         crate::generic_path_native::PARENT_BYTES as u64
     } else {

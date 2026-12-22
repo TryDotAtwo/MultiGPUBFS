@@ -302,7 +302,16 @@ impl SegmentedDistributedBfs {
             TerminalSamples::SignedVectors
         };
         let target_roots = matches!(roots, RootSpec::Targets(_));
-        let metadata_bytes = if path { PATH_PARENT_BYTES } else { 0 };
+        let parent_host_limit = if path {
+            super::path_parent_host_limit()?
+        } else {
+            0
+        };
+        let metadata_bytes = if path && parent_host_limit == 0 {
+            PATH_PARENT_BYTES
+        } else {
+            0
+        };
         let requested_path_cuts = if route_provenance {
             cuts.map(<[u64]>::to_vec)
         } else {
@@ -3498,6 +3507,8 @@ impl SegmentedDistributedBfs {
             .transpose()?;
         let mut result = Self {
             nearest,
+            parent_host_limit,
+            parent_host_peak: 0,
             ownership,
             window: window_state,
             packet,

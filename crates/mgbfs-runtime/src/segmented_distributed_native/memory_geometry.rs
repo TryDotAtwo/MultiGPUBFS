@@ -407,6 +407,10 @@ impl SegmentedDistributedBfs {
         out["remote_nccl_send_calls"] = sends.into();
         out["global_sync"] = serde_json::json!(self.global_sync.get());
         out["hash_lookup_series_limit"] = serde_json::json!(self.hash_lookup_limit);
+        if self.parent_host_limit != 0 {
+            out["path_parent_mapped_host_limit_bytes"] = self.parent_host_limit.into();
+            out["path_parent_mapped_host_peak_bytes"] = self.parent_host_peak.into();
+        }
         out["hash_index_vram_limit_bytes"] =
             serde_json::json!(self.hash_index_placement.vram_limit_bytes);
         out["hash_index_mapped_host_limit_bytes"] =

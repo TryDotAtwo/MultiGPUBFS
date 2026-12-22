@@ -2055,6 +2055,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     identity['path_window']=path_window
     if path_window_d_min is not None:identity['path_window_d_min']=path_window_d_min
     identity['path_maxmemory']=native_env.get('MGBFS_GENERIC_PATH_MAXMEMORY','0')
+    if 'MGBFS_PATH_PARENT_HOST_BYTES' in native_env:
+     identity['path_parent_host_bytes']=native_env['MGBFS_PATH_PARENT_HOST_BYTES']
     identity['path_fused_route']=native_env.get('MGBFS_GENERIC_PATH_FUSED_ROUTE','1')!='0'
     identity['path_exact_exchange']=native_env.get('MGBFS_GENERIC_PATH_EXACT_EXCHANGE')=='1'
     identity['path_targets_sha256']=hashlib.sha256(json.dumps(path_targets,separators=(',',':')).encode()).hexdigest()

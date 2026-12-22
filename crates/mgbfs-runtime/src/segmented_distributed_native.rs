@@ -58,6 +58,27 @@ use dense::{
 use loop_free_route::{LoopFreeRoute, LoopFreeRouteSpec};
 use nearest::{state_hash, NearestFns, NearestState, ParentLink, PathOwnership};
 pub(crate) use nearest::{RootSpec, PATH_PARENT_BYTES};
+
+fn path_parent_host_limit() -> Result<u64> {
+    const ERROR: &str = "SEGMENTED_PATH_PARENT_HOST_BUDGET";
+    match std::env::var("MGBFS_PATH_PARENT_HOST_BYTES") {
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Ok(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|&limit| limit > 0)
+            .ok_or_else(|| ERROR.to_owned()),
+        Err(_) => Err(ERROR.to_owned()),
+    }
+}
+
+pub(crate) fn path_parent_device_bytes() -> Result<u64> {
+    Ok(if path_parent_host_limit()? == 0 {
+        PATH_PARENT_BYTES
+    } else {
+        0
+    })
+}
 use packet::{
     PacketCodec, PacketConfig, PacketOwnerShard, PacketRuntime, PACKET_ROUTE_STATUS_BYTES,
 };
@@ -898,6 +919,8 @@ struct Segment {
     _storage: RawBuffer,
     counts: SegmentCounters,
     parents: *mut ParentLink,
+    // Same lifetime as the physical extent, including reuse as a spare.
+    mapped_parents: Option<RawBuffer>,
     banks: [u64; 3],
     retired: u64,
     device_bytes: u64,
@@ -929,13 +952,14 @@ impl Segment {
         stream: *mut c_void,
         sorted: bool,
         path: bool,
+        mapped_parents: Option<RawBuffer>,
     ) -> Result<Option<Self>> {
         let total = usize::try_from(layout.device_bytes).map_err(|_| "SEGMENT_ALLOCATION_RANGE")?;
         let state_bytes =
             usize::try_from(layout.state_bytes).map_err(|_| "SEGMENT_ALLOCATION_RANGE")?;
         let position_bytes =
             usize::try_from(layout.position_bytes).map_err(|_| "SEGMENT_ALLOCATION_RANGE")?;
-        let parent_bytes = if path {
+        let parent_bytes = if path && mapped_parents.is_none() {
             layout
                 .rows_per_bank
                 .checked_mul(u64::from(layout.banks))
@@ -972,7 +996,9 @@ impl Segment {
         } else {
             storage.at(slot_offset)
         };
-        let parents = if path {
+        let parents = if let Some(buffer) = mapped_parents.as_ref() {
+            buffer.ptr.cast::<ParentLink>()
+        } else if path {
             storage.at(SEGMENT_COUNTER_BYTES)
         } else {
             ptr::null_mut()
@@ -1006,6 +1032,7 @@ impl Segment {
             _storage: storage,
             counts,
             parents,
+            mapped_parents,
             banks: [0; 3],
             retired: 0,
             device_bytes: layout.device_bytes,
@@ -1965,6 +1992,8 @@ fn segment_sizing_memory_info() -> Result<(usize, usize)> {
 
 pub struct SegmentedDistributedBfs {
     nearest: Option<NearestState>,
+    parent_host_limit: u64,
+    parent_host_peak: u64,
     ownership: Option<PathOwnership>,
     window: Option<WindowState>,
     strategy: SegmentStrategy,

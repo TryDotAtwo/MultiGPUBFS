@@ -161,6 +161,7 @@ struct Extent {
     len: u64,
     physical: u64,
     parents: usize,
+    mapped_host: Option<usize>,
     depth: u64,
 }
 
@@ -212,6 +213,10 @@ impl NearestState {
                 len,
                 physical: range.begin,
                 parents,
+                mapped_host: segment
+                    .mapped_parents
+                    .as_ref()
+                    .map(|buffer| buffer.host as usize),
                 depth,
             });
             self.end += len;
@@ -234,7 +239,7 @@ impl NearestState {
         Ok(extent.logical + offset)
     }
 
-    pub(super) fn parent_ptr(&self, row: u64, depth: u64) -> Result<*const ParentLink> {
+    fn parent_ptr(&self, row: u64, depth: u64) -> Result<(*const ParentLink, bool)> {
         let position = self.extents.partition_point(|extent| extent.logical <= row);
         let extent = self.extents[position.checked_sub(1).ok_or("SEGMENTED_PATH_PARENT_ROW")?];
         let row = row - extent.logical;
@@ -243,7 +248,8 @@ impl NearestState {
         }
         let physical =
             usize::try_from(extent.physical + row).map_err(|_| "SEGMENTED_PATH_PARENT_ROW")?;
-        Ok((extent.parents as *const ParentLink).wrapping_add(physical))
+        let base = extent.mapped_host.unwrap_or(extent.parents) as *const ParentLink;
+        Ok((base.wrapping_add(physical), extent.mapped_host.is_some()))
     }
 }
 
@@ -714,16 +720,23 @@ impl SegmentedDistributedBfs {
                 if owner != self.rank as usize || local_stop != 0 {
                     return Ok(None);
                 }
-                let source = self.nearest.as_ref().unwrap().parent_ptr(row, depth)?;
-                let mut link = ParentLink::default();
-                crate::generic_native::checked!(cudaMemcpy, unsafe {
-                    cudaMemcpy(
-                        (&mut link as *mut ParentLink).cast(),
-                        source.cast(),
-                        size_of::<ParentLink>(),
-                        2,
-                    )
-                })?;
+                let (source, mapped) = self.nearest.as_ref().unwrap().parent_ptr(row, depth)?;
+                // Only committed, immutable extents are published. The owner
+                // has drained all writers before the collective trace starts.
+                let link = if mapped {
+                    unsafe { source.read() }
+                } else {
+                    let mut link = ParentLink::default();
+                    crate::generic_native::checked!(cudaMemcpy, unsafe {
+                        cudaMemcpy(
+                            (&mut link as *mut ParentLink).cast(),
+                            source.cast(),
+                            size_of::<ParentLink>(),
+                            2,
+                        )
+                    })?;
+                    link
+                };
                 if link.source >= self.plan.world || link.generator >= self.base.generators {
                     return Err("SEGMENTED_NEAREST_PARENT_LINK".into());
                 }

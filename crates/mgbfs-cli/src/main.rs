@@ -326,6 +326,7 @@ fn key_info() -> serde_json::Value {
         ("graph_path_nearest_v1", Value::from(native_nearest_ready())),
         ("graph_path_nearest_distributed_v1", Value::from(native_nearest_ready())),
         ("graph_path_segmented_nearest_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::segmented_nearest_abi_ready())),
+        ("path_parent_host_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::segmented_nearest_abi_ready())),
         ("graph_path_segmented_nearest_bidirectional_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::segmented_bidirectional_nearest_abi_ready())),
         ("graph_path_nearest_bidirectional_v1", Value::from(native_bidirectional_ready())),
         ("graph_path_window_forward_v1", Value::from(native_nearest_ready())),

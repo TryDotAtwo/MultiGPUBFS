@@ -184,6 +184,26 @@ def _nearest(*, found=False, reason="CUDA_MEMORY"):
                 d_min=1 if found else None, target_index=0 if found else None, generator_ids=[0] if found else [])
 
 
+@pytest.mark.parametrize("bidirectional", [False, True])
+@pytest.mark.parametrize("window", [None, {"max_length": 2, "disk_budget": 1 << 20}])
+def test_parent_host_requires_collective_capability_and_splits_ram(resources, bidirectional, window):
+    caps = launch._native_key_info("native", resources)
+    caps["path_parent_host_v1"] = True
+    row = path_capacity._observation("native", resources, ".", window, lambda: 60, 1)
+    first = path_capacity.drained_path_refusal("SEGMENTED_LANE_ADMISSION_FAILED", 2, window)
+    # Before seed there is no lineage competing with the replay.
+    plan = path_capacity._proposal([row, row], None, first, bidirectional)
+    limits = path_capacity._requested_limits(plan)
+    share = (128 << 20) // 4 // 2 // (2 if bidirectional else 1) // 2
+    assert limits["requested_parent_host_bytes_per_arena"] == share
+    assert limits["requested_hash_host_bytes_per_arena"] == share
+    assert "MGBFS_PATH_PARENT_HOST_BYTES" not in path_capacity._proposal(
+        [row, row], None, None, bidirectional)["env"]
+    legacy = path_capacity._proposal([row, dict(row, parent_host=False)], None, first, bidirectional)
+    assert "MGBFS_PATH_PARENT_HOST_BYTES" not in legacy["env"]
+    assert int(legacy["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"]) == 2 * share
+
+
 @pytest.mark.parametrize("occupied", ["queue-only", "mapped-index"])
 def test_drained_replay_checks_only_selected_directory(tmp_path, resources, occupied):
     first = path_capacity.drained_path_refusal("SEGMENTED_BATCH_ROUTE_ADMISSION", 2, None)

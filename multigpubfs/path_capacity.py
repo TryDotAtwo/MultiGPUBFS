@@ -16,7 +16,8 @@ _SHRUNK = "packet-reduced"
 _PRESEED = "REPLAN_BEFORE_SEED"
 DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
 _QUEUE_CAP = "MGBFS_SEGMENT_QUEUE_CAP"
-_PINNED = ("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES",
+_PARENT_HOST = "MGBFS_PATH_PARENT_HOST_BYTES"
+_PINNED = (_PARENT_HOST, "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", "MGBFS_SEGMENT_HASH_HOST_BYTES",
            "MGBFS_SEGMENT_MAX_RANK_STATES", "MGBFS_SEGMENT_TEST_MAX_LOOKUP_SERIES")
 
 
@@ -115,8 +116,9 @@ def _observation(native, env, output, window, remaining, generator_count):
         return {"blocked": "EXPLICIT_PATH_LIMIT"}
     # Missing host evidence rules out a mapped index. The unchanged device
     # index can still use a strictly smaller packet after a resource stop.
-    row = {}
-    if not mapped_hash_index_available(_native_key_info(native, env), env, save_all_states=False):
+    capabilities = _native_key_info(native, env)
+    row = {"parent_host": capabilities.get("path_parent_host_v1") is True}
+    if not mapped_hash_index_available(capabilities, env, save_all_states=False):
         row["mapped_index_blocked"] = "MAPPED_INDEX_UNAVAILABLE"
     else:
         row["host"] = mapped_hash_inventory()
@@ -334,9 +336,19 @@ def _proposal(rows, window, first, bidirectional):
         return dict(seconds=seconds, window=window, env={_QUEUE_CAP: str(fallback["cap"])},
                     replay_plan="QUEUE_ONLY", mapped_index_blocked=mapped_reason,
                     previous_queue_rows=fallback.get("previous_queue_rows"), **retained)
+    # Preselection passes first=None. Only the maxmemory recovery path
+    # may split the existing node allowance after a resource refusal.
+    # Window's preliminary nearest call uses window=None. The subsequent
+    # all-words traversal keeps its own disk lineage and has no ParentLink.
+    parents = (window is None and first is not None and budget >= 8192
+               and all(row.get("parent_host") is True for row in rows))
+    if parents:
+        budget //= 2
     env = {
         "MGBFS_SEGMENT_HASH_HOST_BYTES": str(budget), "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES": "0",
     }
+    if parents:
+        env[_PARENT_HOST] = str(budget)
     caps = [row["queue_cap"] for row in rows]
     previous = rows[0].get("previous_queue_rows")
     if any(row.get("previous_queue_rows") != previous for row in rows):
@@ -356,6 +368,8 @@ def _requested_limits(plan):
     # allocated queue length or RAM actually touched by the worker.
     env = plan["env"]
     limits = {}
+    if _PARENT_HOST in env:
+        limits["requested_parent_host_bytes_per_arena"] = int(env[_PARENT_HOST])
     if "MGBFS_SEGMENT_HASH_HOST_BYTES" in env:
         limits["requested_hash_host_bytes_per_arena"] = int(env["MGBFS_SEGMENT_HASH_HOST_BYTES"])
     if _QUEUE_CAP in env:
@@ -704,7 +718,9 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         history["replay_plan"] = "QUEUE_ONLY"
     # Moving the index in either direction is a distinct plan, even
     # when a packet is already down to one parent's original labels.
-    if initial is not None and queue_only == (initial.get("replay_plan") == "QUEUE_ONLY"):
+    if _PARENT_HOST in plan["env"]:
+        history["replay_plan"] = "MAPPED_INDEX_AND_PARENTS"
+    elif initial is not None and queue_only == (initial.get("replay_plan") == "QUEUE_ONLY"):
         old_cap = plan.get("previous_queue_rows", initial["env"].get(_QUEUE_CAP))
         new_cap = plan["env"].get(_QUEUE_CAP)
         if new_cap is None or (old_cap is not None and int(new_cap) >= int(old_cap)):
@@ -820,6 +836,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             return blocked("PACKET_PLAN_UNVERIFIED")
         attempt["admitted_queue_rows"] = rows
         live = agreed["ram"] if store is not None else _arena_budget([host] * world, bidirectional)
+        if _PARENT_HOST in plan["env"]:
+            live = live // 2 if live >= 8192 else 0
         remap = reconsider and bool(live)
         to_device = mapped and not live and not device_floor_seen
         grow = can_grow and live >= 2 * max(
@@ -892,6 +910,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             previous = int(next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"])
             if not live:
                 del next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"]
+                next_env.pop(_PARENT_HOST, None)
                 next_env.pop("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", None)
                 queue_only = True
                 attempt["next_index_reason"] = "NO_VERIFIED_RAM_BUDGET"
@@ -901,6 +920,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             elif live < previous:
                 next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"] = str(live)
                 attempt["next_index_reason"] = "RAM_BUDGET_REDUCED"
+            if _PARENT_HOST in next_env:
+                next_env[_PARENT_HOST] = next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"]
         phase = "path-reduced" if reduced else "path-floor"
         if rows == generator_count:
             phase = "path-device-floor" if mapped else "path-mapped-floor"
