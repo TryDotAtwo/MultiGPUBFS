@@ -836,3 +836,22 @@ def test_recovery_permutation_ball_counts_distinct_witnesses():
         assert _archive_rows_floor(retained, graph) == expected <= len(seen)
         options = recovery_geometry_options(key, arms[key], retained, graph)
         assert options.get("resident_next_rows", sum(sizes)) == expected
+
+
+@pytest.mark.parametrize("moves,start,full", [
+    ([[1, 0, 2, 3], [0, 2, 1, 3], [0, 1, 3, 2]], [0, 1, 2, 3], 24),
+    ([[1, 2, 3, 0], [0, 2, 1, 3]], [7, 8, 9, 9], 8),
+])
+def test_anchor_ball_with_overlapping_moves(moves, start, full):
+    from multigpubfs import GraphDefinition
+    from multigpubfs.capacity_recovery import _ball_floor
+
+    graph = GraphDefinition.permutation(moves, start)
+    seen = {tuple(start)}
+    for depth in range(1, 7):
+        seen |= {tuple(graph.successor(list(x), g)) for x in seen for g in range(len(moves))}
+        floor = _ball_floor(graph, depth)
+        assert floor <= len(seen)
+        if full == 24:
+            assert floor == len(seen)
+    assert floor == full

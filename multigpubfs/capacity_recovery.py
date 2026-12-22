@@ -616,6 +616,64 @@ def extend_hash_workspace(workspace, pending, attempts, report, key, configs, ad
     return dict(geometry, candidate=name, observed_on=key)
 
 
+def _anchor_ball_floor(start, generators, depth):
+    """Count injective words from a chain of point stabilizers.
+
+    At each stage keep one word per destination of a unique symbol.
+    Recurse using only generators fixing its seed position. Apply the
+    recursive word FIRST, then the chosen word. The final symbol position
+    identifies that last word, and a permutation preserves distinctions
+    among its inputs. Thus the product counts distinct states even when
+    the moves overlap. We never require inverse edges or a free action.
+    """
+    from collections import Counter, defaultdict
+
+    from .workload_geometry import _convolve_layers
+
+    frequencies = Counter(start)
+    anchors = [i for i, value in enumerate(start) if frequencies[value] == 1]
+    if not anchors:
+        return 0
+    # Gather convention: the token at source travels to destination.
+    edges = defaultdict(list)
+    for label, move in enumerate(generators):
+        for dst, src in enumerate(move):
+            if src != dst:
+                edges[src].append((label, dst))
+    disabled = set()
+    sizes = [1]
+    budget = 32768
+    # Prefer anchors that retire few moves, e.g. leaves of a swap tree.
+    for anchor in sorted((i for i in anchors if i in edges), key=lambda i: len(edges[i])):
+        seen = {anchor}
+        frontier = [anchor]
+        counts = [1]
+        while frontier and len(counts) <= depth:
+            cost = sum(len(edges[i]) for i in frontier)
+            if cost + len(sizes) * (len(counts) + 1) > budget:
+                break
+            budget -= cost
+            frontier = {dst for i in frontier for g, dst in edges[i]
+                        if g not in disabled and dst not in seen}
+            if frontier:
+                seen.update(frontier)
+                counts.append(len(frontier))
+        if len(counts) == 1:
+            if budget <= 0:
+                break
+            continue
+        budget -= len(sizes) * len(counts)
+        if budget < 0:
+            break
+        disabled.update(g for g, _ in edges[anchor])
+        sizes = _convolve_layers(sizes, counts)[:depth + 1]
+        if sum(sizes) >= 1 << 64:
+            return 1 << 64
+        if len(disabled) == len(generators):
+            break
+    return sum(sizes)
+
+
 def _ball_floor(graph, depth):
     """Distinct witnesses reachable within depth, never a forecast of layer size."""
     from .graph_definition import GraphDefinition
@@ -671,7 +729,8 @@ def _ball_floor(graph, depth):
         used.update(support)
         if sum(sizes) >= 1 << 64:
             return 1 << 64
-    return sum(sizes)
+    # Both constructions can witness the same states. Never add them.
+    return max(sum(sizes), _anchor_ball_floor(start, graph._data["action"]["generators"], depth))
 
 
 def recovery_geometry_options(key, arm, retained=None, graph=None):
