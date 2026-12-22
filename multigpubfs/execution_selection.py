@@ -4973,6 +4973,22 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             and first_probe not in candidates and not has_certified_extension):
         cohort = _binary_pull_cohort(candidates, dense_domains or {}, dense_recipes or {},
                                      deadline - started, excluded)
+        if not cohort and _MIXED_PUSH_ARM in candidates[screen_slots:] and _MIXED_PULL_ARM in candidates:
+            domains = dense_domains or {}
+            domain = domains.get(_MIXED_PUSH_ARM)
+            group = _comparison_group(_MIXED_PULL_ARM, _comparison_controls(candidates, excluded=excluded))
+            matched = tuple(dict.fromkeys(("ranked_dense_product", _MIXED_PUSH_ARM, *group)))
+            priority = list(dict.fromkeys((candidates[0], "ranked_dense", *matched)))
+            # A truncated screen would spend the entire first round on
+            # materialized variants. Reserve one comparable direct family.
+            if (type(domain) is int and domain >= _MIN_WORK
+                    and all(k in candidates for k in priority)
+                    and all(domains.get(k) == domain for k in matched)
+                    and _first_direct_counts(candidates, domains, dense_recipes or {}) == _MIXED_PUSH_ARM
+                    and len(priority) * _COLD_PILOT_SLOT_SECONDS + 0.5 <= deadline - started):
+                cohort = dict(evidence_key="mixed_pull_schedule", candidates=priority,
+                              reason="DIRECT_FAMILY_OUTSIDE_SCREEN", domain=domain,
+                              model_status="SCHEDULING_ONLY")
         if cohort:
             # Two short rounds can leave every Pull unfinished, after which
             # the default finalist slots cannot hold the complete control DAG.
