@@ -17,6 +17,25 @@ AUTO = "segmented_compact_csr_remote_only_auto_v1"
 CAPS = {STRICT: True, AUTO: True, "segmented_explicit_csr_v1": True}
 
 
+def test_csr_bulk_matches_scalar_and_rejects_cross_chunk_errors(tmp_path, monkeypatch):
+    from array import array
+    import multigpubfs.csr as csr
+    pytest.importorskip("numpy")
+    monkeypatch.setattr(csr, "_CHUNK_BYTES", 1024)
+    offsets = array("q", range(8193))
+    ids = array("i", reversed(range(8192)))
+    reference = CsrDataset.from_csr(list(offsets), list(ids), tmp_path/"plain", shards=2)
+    result = CsrDataset.from_csr(offsets, memoryview(ids), tmp_path/"fast", shards=2)
+    assert reference.identity == result.identity
+    offsets[4224] = 4222
+    with pytest.raises(ValueError, match="CSR_INPUT_OFFSET index=4224"):
+        CsrDataset.from_csr(offsets, ids, tmp_path/"bad", shards=2)
+    offsets[4224] = 4224
+    ids[4224] = -1
+    with pytest.raises(ValueError, match="CSR_INPUT_DESTINATION index=4224"):
+        CsrDataset.from_csr(offsets, ids, tmp_path/"bad", shards=2)
+
+
 @pytest.mark.parametrize("world,tune,env,caps,reason", [
     (2, "auto", {}, {STRICT: True}, "REMOTE_ONLY_AUTO_ABI_UNAVAILABLE"),
     (2, "auto", {}, {AUTO: True}, "REMOTE_ONLY_AUTO_ABI_UNAVAILABLE"),

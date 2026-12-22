@@ -282,6 +282,46 @@ def _write_words(stream, digest, words, scratch):
         digest.update(tail)
 
 
+def _write_integer_buffer(stream, digest, sequence, begin, end, upper, scratch, *, base=None):
+    """Write contiguous integer arrays in bounded chunks, preserving error indices."""
+    if end - begin < 4096:
+        return False
+    try:
+        view = memoryview(sequence)
+    except TypeError:
+        return False
+    if view.ndim != 1 or not view.c_contiguous or view.format not in tuple("bBhHiIlLqQ"):
+        return False
+    try:
+        import numpy as np
+    except ImportError:
+        return False
+    source = np.asarray(view)
+    words = np.frombuffer(scratch, dtype="<u8")
+    previous = base
+    for start in range(begin, end, len(words)):
+        values = source[start:min(end, start + len(words))]
+        # Copy once. Signed negatives convert to large unsigned values;
+        # check the original sign too, including at the u64 boundary.
+        out = words[:len(values)]
+        out[:] = values
+        bad = out > upper
+        if source.dtype.kind == "i":
+            bad |= values < 0
+        if base is not None:
+            bad[0] |= out[0] < np.uint64(previous)
+            bad[1:] |= out[1:] < out[:-1]
+            previous = int(out[-1])
+            out -= np.uint64(base)
+        if bad.any():
+            error = "CSR_INPUT_OFFSET" if base is not None else "CSR_INPUT_DESTINATION"
+            raise ValueError(f"{error} index={start + int(bad.argmax())}")
+        block = scratch[:out.nbytes]
+        stream.write(block)
+        digest.update(block)
+    return True
+
+
 @dataclass(frozen=True)
 class CsrShard:
     """One immutable MGCSR1 file and the contiguous vertex interval it owns."""
@@ -441,12 +481,14 @@ class CsrDataset:
                 with path.open("xb") as stream:
                     rollback.callback(path.unlink, missing_ok=True)
                     stream.write(header)
-                    _write_words(stream, digest, _local_offsets(offsets, begin, end, first, last), scratch)
-                    ids = (
-                        _csr_integer(destinations[edge], 0, vertex_count - 1, "CSR_INPUT_DESTINATION", edge)
-                        for edge in range(first, last)
-                    )
-                    _write_words(stream, digest, ids, scratch)
+                    if not _write_integer_buffer(stream, digest, offsets, begin, end+1, last, scratch, base=first):
+                        _write_words(stream, digest, _local_offsets(offsets, begin, end, first, last), scratch)
+                    if not _write_integer_buffer(stream, digest, destinations, first, last, vertex_count-1, scratch):
+                        ids = (
+                            _csr_integer(destinations[edge], 0, vertex_count - 1, "CSR_INPUT_DESTINATION", edge)
+                            for edge in range(first, last)
+                        )
+                        _write_words(stream, digest, ids, scratch)
                     stream.flush()
                     if os.fstat(stream.fileno()).st_size != length:
                         raise ValueError(f"CSR_SHARD_LENGTH path={path}")
