@@ -3613,6 +3613,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt[stage] = report[stage]
             sizes = tuple(report.get("layer_sizes", ()))
             reason = report.get("reason")
+            # Only a supervisor-issued resident deadline has timing semantics.
+            # Keep the native cancellation visible. The timed-prefix path
+            # below requires committed stamps and discards partial-layer time.
+            if (reason == "CANCELLED" and report.get("status") == "INCOMPLETE"
+                    and report.get("pilot_launch_mode") == "resident"
+                    and report.get("pilot_cancel_at_budget") is True):
+                attempt["native_stop_reason"] = reason
+                reason = "DEADLINE"
             complete = report.get("status") == "COMPLETE" and reason in _FULL_REASONS
             attempt.update(reason=reason, wall_seconds=monotonic() - now, last_depth=len(sizes) - 1)
             if not sizes or sizes[0] != 1 or any(type(size) is not int or size <= 0 for size in sizes):

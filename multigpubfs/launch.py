@@ -526,6 +526,7 @@ def _supervise_rank_jobs(jobs,output,started,max_seconds,*,deadline=None,deadlin
  if setup_timeout is not None:
   failed=[(rank,1) for rank,phase in enumerate(phases) if phase is None or 'retiring' not in phase['entered']]
   if failed:raise RuntimeError('NATIVE_DISTRIBUTED_RANK_PHASE_MISSING '+repr(failed))
+ return cancel_requested
 
 
 def _capture_rank_failure(jobs,output,error,*,when):
@@ -1493,7 +1494,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      jobs.append(subprocess.Popen(argv,env=env,stdout=log,stderr=subprocess.STDOUT))
     else:
      jobs.append(launch_rank(argv,env,log,devices,_selection=selection))
-   _supervise_rank_jobs(jobs,output,started,max_seconds,deadline=_profile_deadline,
+   pilot_cancel_sent=_supervise_rank_jobs(jobs,output,started,max_seconds,deadline=_profile_deadline,
                         deadline_error=pilot_timeout_error,
                         cancel_at=None if _resident_owner_pilot is None else _resident_owner_pilot.cancel_at,
                         **({'path_admission':True} if path_admission else {}))
@@ -1620,6 +1621,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      raise RuntimeError('OWNER_LAYOUT_RESIDENT_COMMUNICATOR_MISMATCH')
     report.update(pilot_admission_wall_seconds=admission_seconds,pilot_launch_mode='resident',
                   pilot_communicator_reused_by_rank=[hit==1 for hit in hits])
+    if pilot_cancel_sent and report.get('reason')=='CANCELLED':
+     report['pilot_cancel_at_budget']=True
    if profile:report['autotune']=profile;report['profile_status']=profile['status']
    (output/'report.json.tmp').write_text(json.dumps(report,indent=2));(output/'report.json.tmp').replace(output/'report.json')
    result=finish(_receipt(output,digest),admission.get('weighted_dense_owner_ends'),admission.get('bitmap_rotation_rank'))

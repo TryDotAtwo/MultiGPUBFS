@@ -2373,6 +2373,26 @@ def test_timed_balanced_reference_keeps_full_product_and_prefilter_comparison():
     assert confirms_execution(evidence, launch(selected, None, 13, None))
 
 
+@pytest.mark.parametrize("budget,stamped", [(True, True), (False, True), (True, False)])
+def test_resident_cancel_scores_only_supervised_commits(budget, stamped):
+    def launch(candidate, target, depth, phase_end):
+        if candidate == "baseline":
+            return _prefix_report(depth, 9.0) | dict(
+                layer_committed_seconds=[i * .3 for i in range(depth + 1)])
+        return dict(_prefix_report(depth, 50.0), reason="CANCELLED",
+                    pilot_launch_mode="resident", pilot_cancel_at_budget=budget,
+                    layer_committed_seconds=[i * .1 for i in range(depth + 1)] if stamped else [])
+
+    selected, evidence = choose_execution(
+        _binary_graph(), ("baseline", "direct"), "balanced", monotonic()+2, launch, pilot_depth=24)
+    assert selected == ("direct" if budget and stamped else "baseline")
+    if budget and stamped:
+        assert evidence["scope"] == "MATCHED_PREFIX"
+        row = next(x for x in evidence["attempts"] if x["candidate"] == "direct")
+        assert row["native_stop_reason"] == "CANCELLED"
+        assert row["native_seconds"] is None
+
+
 def test_timed_reference_win_survives_a_final_round_without_a_speed_comparison():
     calls = []
 
