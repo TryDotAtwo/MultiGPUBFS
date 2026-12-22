@@ -28,6 +28,11 @@ def target():
         m[n:n+4] = [4*h, 4, -4*h, h*h]
         m[2*n:2*n+4] = [0, 0, 2, 1+h]
         moves.append((m, Q))
+    # Reset x to zero at unchanged clock z-x. That vertex is already
+    # reached by the all-zero word on the first occurrence of the clock.
+    reset = [int(i == j and i >= 3) for i in range(n) for j in range(n)]
+    reset[:3] = reset[2*n:2*n+3] = [-1, 0, 2]
+    moves.append((reset, Q))
     return GraphDefinition.matrix(n, 1, moves, [0, 0, 0, 1] + list(range(4, n)))
 
 
