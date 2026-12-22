@@ -12,6 +12,27 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev71
+
+For a full archive, use `session.bfs(graph, preset="maxmemory", save_all_states=True)`.
+On a warm group with too little space for an isolated NCCL pilot, the
+selector can start directly with packed affine keys and a bounded hash
+index in host RAM. This requires a certified coordinate program and live
+admission on every rank. The archive still contains original states.
+If a capacity retry succeeds, later calls can reuse the completed plan
+after checking live GPU memory, host limits, disk space and the codec.
+Replay runs BFS again. It does not reuse previously computed distances.
+
+On two RTX 3060s, the local control refused the request before layer zero.
+The updated local session completed all 44,000,006 states in 106.94 s,
+then 103.97 s on repeat. In a separate two-rank run on one machine, the
+first call fell from 257.24 s to 110.29 s by avoiding two restarts.
+Both checks used the installed Python code before the version bump and
+verified every archived state across 27 layers. These results cover the
+tested graph and memory pressure. See the
+[measurements and reproduction steps](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/50e8dece21b61aec1ba8382ae817d41ccd30bbd3/docs/acceptance/2026-12-22-archive-snapshot-replay).
+The native binaries and component index are unchanged from dev70.
+
 ## Changes in dev70
 
 The Python planner keeps warm workers eligible when the cold reserve
