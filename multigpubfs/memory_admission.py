@@ -390,7 +390,7 @@ AFFINE_LAYOUT_COORDINATES = tuple(
         "affine-layout-v1", "CERTIFIED_AFFINE_LAYOUT_PROPOSAL", codec.certificate_field, codec.worker_value,
         DENSE_AFFINE_LAYOUT_ENV, "affine_layout", codec.candidate,
         generation_operators=(AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION),
-    ) for codec in AFFINE_COORDINATES
+    ) for codec in (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES)
 )
 
 
@@ -1510,14 +1510,18 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         storage_refusal="AFFINE_PLANES_EXCEED_RANK_VRAM", certificate=certificate,
         metadata_bytes=0 if bridge is None else bridge.metadata_floor_bytes, compilation=compilation,
     )
-    if canonical is None or structural:
+    if canonical is None:
         return canonical
     layout_status = {}
-    layout = _automatic_affine_layout(
-        graph, preset, codec, coordinates, certificate, capabilities, env, ranks,
-        direct=direct, save_all_states=save_all_states, diagnostics=layout_status,
-        deadline=deadline, topology=topology,
-    )
+    if structural:
+        layout = _automatic_central_layout(
+            graph, preset, bridge, capabilities, env, ranks, save_all_states, layout_status, deadline)
+    else:
+        layout = _automatic_affine_layout(
+            graph, preset, codec, coordinates, certificate, capabilities, env, ranks,
+            direct=direct, save_all_states=save_all_states, diagnostics=layout_status,
+            deadline=deadline, topology=topology,
+        )
     if diagnostics is not None:
         diagnostics["layout_proposal"] = layout_status
         diagnostics.setdefault("plans_excluded", {}).update(layout_status.get("plans_excluded", {}))
@@ -1526,6 +1530,72 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
     if layout is None:
         return canonical
     return replace(canonical, alternatives=(*canonical.alternatives, layout, *layout.alternatives))
+
+
+def _structural_layout_certificate(bridge, value, world, *, deadline=None):
+    """Reprove the basis for both pilot construction and the installed consumer."""
+    from .physical_coordinates import certify_affine_basis, native_layout_certificate
+    changed = certify_affine_basis(bridge.coordinates, value["transform"],
+                                   maximum_work=8_000_000, deadline=deadline)
+    certificate = native_layout_certificate(bridge.certificate(), changed, value, world)
+    # Rust source_device_layout appends Q before the structural metadata.
+    certificate["device_metadata_words"] += len(changed.transform) ** 2
+    return changed, certificate
+
+
+def _automatic_central_layout(graph, preset, bridge, capabilities, env, ranks,
+                              save_all_states, diagnostics, deadline):
+    def reject(reason, status="EXCLUDED"):
+        diagnostics.update(status=status, reason=reason)
+        return None
+
+    world = len(ranks)
+    source = bridge.coordinates
+    if source.prime != 2 or world & (world - 1):
+        return reject("CENTRAL_LAYOUT_GEOMETRY")
+    if DENSE_AFFINE_LAYOUT_ENV in env:
+        return reject("EXPLICIT_AFFINE_LAYOUT")
+    if world > 1 and capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is not True:
+        return reject("BITMAP_AFFINE_LAYOUT_CYCLIC_NATIVE_ABI_MISSING")
+    if (capabilities.get(BITMAP_AFFINE_LAYOUT_ABI) is not True
+            or not _binary_generation_available(bridge.certificate(), capabilities, env)):
+        return reject("CENTRAL_LAYOUT_BINARY_ABI_UNAVAILABLE")
+    from time import perf_counter
+    from .affine_coordinates import AffineBudgetExceeded
+    from .central_extension import compile_central_extension
+    from .central_layout import compile_central_layout
+    end = None if deadline is None else perf_counter() + (deadline - monotonic())
+    extension = compile_central_extension(source, deadline=end)
+    if deadline is not None and monotonic() >= deadline:
+        return reject("AFFINE_COMPILE_DEADLINE", "ANALYSIS_UNVERIFIED")
+    if extension is None:
+        return reject("CENTRAL_LAYOUT_NOT_CERTIFIED", "ANALYSIS_UNVERIFIED")
+    try:
+        layout = compile_central_layout(extension.linear_rows, extension.biases,
+                                        extension.center_basis, world)
+        width = len(layout.transform)
+        if all(row == 1 << i for i, row in enumerate(layout.transform)):
+            return reject("NO_NONIDENTITY_MODEL_PROPOSAL")
+        request = layout.native_request(bridge.certificate())
+        changed, certificate = _structural_layout_certificate(
+            bridge, json.loads(request), world, deadline=deadline)
+    except AffineBudgetExceeded as error:
+        return reject(str(error), "ANALYSIS_UNVERIFIED")
+    except ValueError as error:
+        return reject(str(error))
+    codec = next(item for item in AFFINE_LAYOUT_COORDINATES
+                 if item.canonical_candidate == MATRIX_STRUCTURAL_COORDINATES.candidate)
+    proposal = dict(status="MODEL_PROPOSAL_ONLY", model_target="CENTRAL_BINARY_LOCAL_PHASES",
+                    owner_world=world, owner_bits=layout.owner_bits, center_bits=layout.center_bits,
+                    quotient_groups=len(layout.groups), measured_speed_status="UNVERIFIED",
+                    requires_matched_canonical_pilot=True)
+    return _coordinate_dense_catalog(
+        graph, preset, codec, changed, capabilities, env, ranks, direct=True,
+        save_all_states=save_all_states, diagnostics=diagnostics, certificate=certificate,
+        request=request, proposal=proposal,
+        metadata_bytes=bridge.metadata_floor_bytes + 4 * width * width,
+        storage_refusal="AFFINE_LAYOUT_PLANES_AND_METADATA_EXCEED_RANK_VRAM",
+    )
 
 
 def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canonical_certificate,
@@ -1796,7 +1866,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         direct or not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1")
     # A smaller delta program has no predicted benefit for a materialized
     # or fixed-length tagged generator. Only pilot its matched operator.
-    if proposal and proposal.get("model_target") == "AFFINE_DELTA_PROGRAM_WORDS":
+    if proposal and proposal.get("model_target") in ("AFFINE_DELTA_PROGRAM_WORDS", "CENTRAL_BINARY_LOCAL_PHASES"):
         legacy_allowed = False
     raw = [(recipe, recipe.lower(memory))] if legacy_allowed else []
     unavailable = {}

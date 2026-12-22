@@ -2460,8 +2460,13 @@ def _coordinate_xor_pull_evidence(report, grouping=None):
 
 def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
     """Verify the requested coordinates, generation and physical frontier independently."""
-    codec = next((codec for codec in DENSE_COORDINATE_CODECS
-                  if codec.receipt_codec == recipe.get("coordinate_codec")), None)
+    # Layout codecs share the same native receipt name. Bind known candidates
+    # to their own adapter and operator rather than the first matching name.
+    template = DENSE_COORDINATE_RECIPES.get(candidate)
+    codec = template.coordinates if template else next((item for item in DENSE_COORDINATE_CODECS
+                  if item.receipt_codec == recipe.get("coordinate_codec")), None)
+    if template and codec.receipt_codec != recipe.get("coordinate_codec"):
+        return None
     if (codec is None or recipe.get("generation") not in (None, "direct", "materialized")
             or type(recipe.get("frontier_bits")) is not int or recipe["frontier_bits"] not in (2, 3)
             or recipe.get("expansion_policy", "push") not in ("push", "xor-pull-auto")):
@@ -2475,7 +2480,6 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
             return None
     operator = recipe.get("generation_operator")
     interval = recipe.get("owner_layout", "cyclic") == "mixed-rank-interval"
-    template = DENSE_COORDINATE_RECIPES.get(candidate)
     if (recipe.get("owner_layout", "cyclic") != (template.owner_layout if template else "cyclic")
             or interval and (recipe.get("coordinate_plan") != candidate
                              or recipe.get("coordinate_control") != template.coordinate_control
@@ -2538,6 +2542,18 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
         if not isinstance(expected, dict) or expected.get("domain") != domain:
             return None
         proof = expected.get("layout")
+        if codec.canonical_candidate and codec.worker_value == "matrix-structural":
+            if (not isinstance(proof, dict) or expected.get("adapter") != "matrix-structural"
+                    or recipe.get("coordinate_plan") != candidate
+                    or recipe.get("generation") != "direct" or pull
+                    or not isinstance(operator, dict) or operator.get("key") != "affine-binary-v1"):
+                return None
+            canonical = proof.get("canonical")
+            if (not isinstance(canonical, dict) or canonical.get("adapter") != "matrix-structural"
+                    or type(canonical.get("device_metadata_words")) is not int
+                    or expected.get("device_metadata_words") !=
+                    canonical["device_metadata_words"] + len(canonical.get("basis", ())) ** 2):
+                return None
         if isinstance(proof, dict) and proof.get("schema") == 2:
             if (proof.get("owner_mode") != "cyclic_rank" or proof.get("owner_axes") != []
                     or type(proof.get("owner_world")) is not int
@@ -4777,7 +4793,7 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
             plan = DENSE_COORDINATE_RECIPES.get(key)
             proposal = ((dense_recipes or {}).get(key) or {}).get("coordinate_proposal") or {}
             if (key in DENSE_LAYOUT_CONTROLS and plan.frontier_bits == 3 and not plan.color_control
-                    and proposal.get("model_target") == "AFFINE_DELTA_PROGRAM_WORDS"):
+                    and proposal.get("model_target") in ("AFFINE_DELTA_PROGRAM_WORDS", "CENTRAL_BINARY_LOCAL_PHASES")):
                 group = {candidates[0], *_comparison_group(key, controls)}
                 if len(group) <= slots and group.issubset(candidates):
                     order = (key, *order)

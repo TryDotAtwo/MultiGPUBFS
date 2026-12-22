@@ -277,12 +277,17 @@ def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilitie
   codec='affine-coordinates-v1'
  request=environment.get(DENSE_AFFINE_LAYOUT_ENV,'0')
  if request not in ('','0'):
-  if adapter!='matrix':raise RuntimeError('BITMAP_AFFINE_LAYOUT_REQUIRES_CANONICAL_MATRIX')
+  if adapter not in ('matrix','matrix-structural'):raise RuntimeError('BITMAP_AFFINE_LAYOUT_REQUIRES_CANONICAL_MATRIX')
   from .physical_coordinates import certify_affine_basis, native_layout_certificate
   value=json.loads(request)
-  changed=certify_affine_basis(coordinates,value['transform'],maximum_work=8_000_000)
   try:
-   expected=native_layout_certificate(expected,changed,value,len(ranks) if isinstance(ranks,list) else 0)
+   world=len(ranks) if isinstance(ranks,list) else 0
+   if adapter=='matrix-structural':
+    from .memory_admission import _structural_layout_certificate
+    _,expected=_structural_layout_certificate(bridge,value,world)
+   else:
+    changed=certify_affine_basis(coordinates,value['transform'],maximum_work=8_000_000)
+    expected=native_layout_certificate(expected,changed,value,world)
   except ValueError as error:
    raise RuntimeError('BITMAP_AFFINE_LAYOUT_CANONICAL_BINDING') from error
   codec='affine-layout-v1'
