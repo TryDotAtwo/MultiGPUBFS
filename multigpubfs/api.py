@@ -547,6 +547,10 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
         report.update(xor_rank_domain=orbit.domain, xor_maximum_generator_weight=orbit.maximum_weight)
     else:
         report["rank_domain"] = orbit.domain
+        if backend == "analytic_central_binary":
+            report.update(quotient_dimension=orbit.plan.quotient_dimension,
+                          center_dimension=orbit.plan.center_dimension,
+                          noncommuting_pairs=sum(m.bit_count() for m in orbit.plan.conflicts) // 2)
     if archive is not None:
         from .traversal_receipt import write_state_archive
 
@@ -574,6 +578,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_matrix_scaled_digits": "CERTIFIED_DISJOINT_RADIX_LAYERS",
             "analytic_affine_hamming": "CERTIFIED_SINGLE_AXIS_DISTANCES",
             "analytic_affine_phase_product": "CERTIFIED_AFFINE_PHASE_FACTORS",
+            "analytic_central_binary": "CERTIFIED_BINARY_CENTRAL_EXTENSION",
         }[backend],
     })
 
@@ -1090,6 +1095,11 @@ class BfsSession:
                                          XorRelationLayers.compile(binary, check_analysis))
                             if paths is None:
                                 paths = MatrixTranslationProductLayers.compile(graph, check=check_analysis)
+                            if paths is None and not save_all_states:
+                                from .central_traversal import compile_central_traversal
+
+                                paths = compile_central_traversal(
+                                    graph, check_analysis, selection_deadline, deadline)
                             if paths is None:
                                 from .radix_layers import session_radix_layers
 

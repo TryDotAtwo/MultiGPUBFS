@@ -14,6 +14,9 @@ from paired import require, write
 def main():
     arm = sys.argv[-1]
     require(arm in ("before", "after"), "arm")
+    if "--real" in sys.argv:
+        from real_csr import measure
+        return measure(arm, external=True)
     dataset = build() if arm == "before" else CsrDataset.from_files(
         [Path(p) for p in json.loads(Path("before.json").read_text())["files"]])
     root = Path(arm).absolute()
@@ -56,7 +59,7 @@ def main():
 
 
 if __name__ == "__main__":
-    repeat = [sys.argv[-1]]
+    repeat = (["--real"] if "--real" in sys.argv else []) + [sys.argv[-1]]
     if "--external" in sys.argv:
         require(not any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ), "automatic settings only")
         env = dict(os.environ, WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", MASTER_ADDR="127.0.0.1",

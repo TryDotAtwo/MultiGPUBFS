@@ -68,6 +68,7 @@ if __name__ == "__main__":
             wall = perf_counter() - start
         r = result.report
         selection = r.get("execution_selection") or {}
+        analytic = r["backend"].startswith("analytic_")
         exact = result.bfs_completed and result.layer_sizes == expected
         data = dict(n=n, modulo=2, graph=result.graph_definition.digest(),
                     labels=result.graph_definition.generator_count, status=r["status"],
@@ -76,8 +77,12 @@ if __name__ == "__main__":
                     peak=peak, backend=r["backend"], api_s=wall, bfs_s=r.get("bfs_seconds"),
                     layer_committed_seconds=r.get("layer_committed_seconds"),
                     reached=sum(result.layer_sizes),
+                    analytic_count_seconds=r.get("analytic_count_seconds"),
+                    center_dimension=r.get("center_dimension"),
+                    quotient_dimension=r.get("quotient_dimension"),
+                    noncommuting_pairs=r.get("noncommuting_pairs"),
                     states_per_second=((sum(result.layer_sizes)-1) / r["bfs_seconds"]
-                                       if exact and r.get("bfs_seconds") else None),
+                                       if not analytic and exact and r.get("bfs_seconds") else None),
                     plan=selection.get("selected"), selection_status=selection.get("status"),
                     pilot_s=selection.get("pilot_selection_seconds_this_call"),
                     attempts=[{k: a.get(k) for k in ("candidate", "reason", "scope", "last_depth",
@@ -94,3 +99,4 @@ if __name__ == "__main__":
         Path("heisenberg.json").write_text(json.dumps(data))
         print(data, flush=True)
         assert exact and not peak.get("error")
+        assert list(data["terminal"].values()) == ["full", "full"]

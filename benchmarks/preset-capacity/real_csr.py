@@ -62,7 +62,7 @@ def prepare():
     Path("input.json").write_text(json.dumps(metadata))
 
 
-def measure(arm):
+def measure(arm, *, external=False):
     from multigpubfs import CsrDataset, open_session
     from multigpubfs.gpu_memory import sample_local_peak
 
@@ -81,7 +81,8 @@ def measure(arm):
             return session.traverse_csr(dataset, root=data["root"], save_all_states=True, max_seconds=300,
                                         output=output / name)
 
-        require(run("warm").status == "COMPLETE", "warmup failed")
+        warm = run("warm")
+        require(warm.status == "COMPLETE", "warmup failed")
         with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
             t = perf_counter()
             result = run("timed")
@@ -115,6 +116,13 @@ def measure(arm):
                      states_per_second=(sum(expected)-1) / result.bfs_seconds,
                      endpoints=result.report.get("csr_endpoint_selection"),
                      route=result.report.get("csr_packet_batching_selection"))
+        if external:
+            require(result.report["csr_resident_workers"] and
+                    result.report["rank_worker_pids"] == warm.report["rank_worker_pids"],
+                    "resident worker changed")
+            stats.update(external=True, same_workers=True,
+                         warm_route=warm.report.get("csr_packet_batching_selection"),
+                         warm_resident=[r["csr_resident"] for r in warm.rank_reports])
         Path(arm + ".json").write_text(json.dumps(stats, indent=2))
         print(arm, stats["native_teps"], wall, peak.get("peak_bytes_by_rank"), traffic, flush=True)
         require(peak.get("samples", 0) >= 3 and not peak.get("error"), "NVML")
