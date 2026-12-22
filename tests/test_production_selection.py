@@ -528,7 +528,15 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
     assert _completion_reason("maxmemory", "current", [1, 362879], .6, 1.3, "STATE_ARCHIVE")
     assert not _completion_reason("maxmemory", "current", [1, 362879], .6, 1, "STATE_ARCHIVE")
     assert _completion_reason("balanced", "current", [1, 2000000], .12, .5, "LAYER_COUNTS") == "LOCAL_COUNTS_SETUP_DOMINATES"
-    assert not _completion_reason("balanced", "current", [1, 2000000], .16, .5, "LAYER_COUNTS")
+    for arm, trial, label in [("current", None, "LOCAL"), ("balanced_default", 0, "EXTERNAL")]:
+        def reason(native, wall):
+            return _completion_reason("balanced", arm, [1, 2000000], native, wall, "LAYER_COUNTS", trial)
+
+        assert reason(.16, .5) == f"{label}_COUNTS_SETUP_DOMINATES"
+        assert reason(1, 3) == f"{label}_COUNTS_SETUP_DOMINATES"
+        assert not reason(.5, 1.49)
+        assert not reason(1.01, 4)
+    assert not _completion_reason("balanced", "balanced_default", [1, 2000000], .4, 2, "LAYER_COUNTS", 1)
 
 
 @pytest.mark.parametrize("key,external,native,wall", [

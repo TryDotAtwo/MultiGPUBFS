@@ -1430,8 +1430,9 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # says nothing about the cost of replacing this verified archive.
     local = candidate == "current" and external_trial is None
     external = candidate == "balanced_default" and type(external_trial) is int and external_trial == 0
-    cheap_archive = (contract == "STATE_ARCHIVE" and (local or external)
-                     and _seconds(native) and native <= 1 and _seconds(wall) and native <= wall)
+    cheap_reference = ((local or external) and _seconds(native) and native <= 1
+                       and _seconds(wall) and native <= wall)
+    cheap_archive = contract == "STATE_ARCHIVE" and cheap_reference
     if preset == "balanced":
         if _direct_counts_arm(candidate):
             # A cheap first exact rank program already produced this query.
@@ -1469,15 +1470,11 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
         # Rank count and generator cost can make a large traversal finish
         # cheaply. Bound this shortcut by *measured* complete work. It needs
         # a fresh publishable first trial and never certifies another query.
-        if (not reason and candidate == "balanced_default" and external_trial == 0
-                and contract == "LAYER_COUNTS" and native is not None and native <= 0.100
-                and _seconds(wall) and wall - native >= 4 * native):
-            return _SHORT_EXTERNAL_COUNTS
-        if (not reason and candidate == "current" and external_trial is None
-                and contract == "LAYER_COUNTS" and native is not None and native <= 0.150
-                and _seconds(wall) and (wall - native >= 2 * native
-                                        or _reused_direct_group(evidence) and native <= wall <= 0.5)):
-            return _SHORT_LOCAL_COUNTS
+        if not reason and contract == "LAYER_COUNTS" and cheap_reference:
+            if wall - native >= 2 * native:
+                return _SHORT_LOCAL_COUNTS if local else _SHORT_EXTERNAL_COUNTS
+            if local and wall <= 0.5 and _reused_direct_group(evidence):
+                return _SHORT_LOCAL_COUNTS
         return reason
     # A complete, retained result has already met the capacity objective.
     # Compare the cost of a new launch with the entire traversal it could
