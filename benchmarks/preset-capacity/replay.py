@@ -45,8 +45,9 @@ def main():
                 write(ROOT / (name + ".json"), data)
                 print("COVERAGE", data["verified_states"], data["recovery_mode"], data["index_limits"], flush=True)
                 print(name, result.bfs_completed, elapsed, data["cache"], flush=True)
-                if name == "first" and not (result.bfs_completed and any(
-                        a.get("snapshot_retry_limit_bytes_per_rank") for a in data["attempts"])):
+                direct = selection.get("warm_archive_placement")
+                if name == "first" and not (result.bfs_completed and (direct or any(
+                        a.get("snapshot_retry_limit_bytes_per_rank") for a in data["attempts"]))):
                     print("INAPPLICABLE: no successful snapshot expansion", flush=True)
                     break
 

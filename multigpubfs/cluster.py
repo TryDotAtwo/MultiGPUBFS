@@ -1132,6 +1132,7 @@ class Cluster:
                             and "hash_index_mapped" in configs):
                         warm_proposal = warm_capacity_proposal(
                             configs, inventory, save_all_states=save_all_states, env=env,
+                            snapshot_budget=preflight.get("snapshot_replay_budget", 0),
                         )
                     preflight_envs = arm_envs
                     if warm_proposal is not None:
@@ -1384,7 +1385,8 @@ class Cluster:
                     elif (can_profile and save_all_states and archive_ready and preset == "maxmemory"
                           and automatic_execution and not prepare_registry_recovery and len(inventory) == world
                           and (resident_choice := warm_archive_choice(
-                              configs, admitted, inventory, candidates, excluded, env)) is not None):
+                              configs, admitted, inventory, candidates, excluded, env,
+                              admitted_joint=warm_proposal)) is not None):
                         choice = resident_choice
                     elif can_profile:
                         # Drop old traversal buffers once before a new portfolio.

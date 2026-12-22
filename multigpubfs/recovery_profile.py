@@ -281,12 +281,18 @@ def recovery_profile(graph, report, selection, configs, *, preset, save_all_stat
     if (key in PACKED_AFFINE_MAPPED_ARMS
             and selection.get("hash_coordinate_recipes", {}).get(key) != arm.recipe.evidence()):
         return None
+    warm = selection.get("warm_archive_placement") or {}
+    direct_archive = (save_all_states and key in PACKED_AFFINE_MAPPED_ARMS
+                      and warm.get("source") == key.removesuffix("_mapped")
+                      and warm.get("placement") == "hash_index_mapped"
+                      and selection.get("pilot_skip_reason") == "COLD_ARCHIVE_RESERVE_UNAVAILABLE"
+                      and report.get("capacity_recovery") is None)
     if selection.get("reused"):
         previous = selection.get("recovery_profile")
         if (not isinstance(previous, dict) or previous.get("arm_identity") != _identity(arm)
                 or not confirm_recovery_profile(selection, report)):
             return None
-    elif not _recovered(selection, report):
+    elif not direct_archive and not _recovered(selection, report):
         return None
     oracle = selection.get("cpu_prefix") or {}
     if oracle.get("layer_sizes"):
@@ -311,6 +317,8 @@ def recovery_profile(graph, report, selection, configs, *, preset, save_all_stat
                     scope="FULL_BFS")
     if selection.get("reused"):
         expanded = previous.get("expanded_snapshot") is True
+    elif direct_archive:
+        expanded = "snapshot_limit_bytes_per_rank" in warm
     else:
         attempts = (report.get("capacity_recovery") or {}).get("attempts") or ()
         expanded = bool(attempts and "snapshot_retry_limit_bytes_per_rank" in attempts[-1])
@@ -321,6 +329,7 @@ def recovery_profile(graph, report, selection, configs, *, preset, save_all_stat
                 or any(row.get("hash_index_mapped_host_limit_bytes") != int(cap) for row in rows)):
             return None
         expected = (previous.get("snapshot_limit_bytes_per_rank", int(cap)) if selection.get("reused")
+                    else warm["snapshot_limit_bytes_per_rank"] if direct_archive
                     else attempts[-1]["snapshot_retry_limit_bytes_per_rank"])
         if type(expected) is not int or expected != int(cap):
             return None

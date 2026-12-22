@@ -593,7 +593,7 @@ def resident_hash_plan(graph, configs, admitted, inventory, *, native, devices, 
                                 recovery_candidate=control, recovery_queue_capacity=_MAXMEMORY_QUEUE_ROWS)
 
 
-def warm_archive_choice(configs, admitted, inventory, candidates, excluded, env):
+def warm_archive_choice(configs, admitted, inventory, candidates, excluded, env, *, admitted_joint=None):
     """Keep the resident group when an isolated archive pilot cannot even reserve NCCL."""
     from .capacity_recovery import recovery_selection
     from .memory_admission import explicit_frontier_environment
@@ -615,12 +615,25 @@ def warm_archive_choice(configs, admitted, inventory, candidates, excluded, env)
     if any(name not in configs or configs[name].rank_domain is not None
            or configs[name].memory.backend != "segmented24" for name in candidates):
         return None
+    joint = None
+    if admitted_joint is not None:
+        plan, proof = admitted_joint
+        source = proof["source"]
+        if (source in candidates and admitted.get(source) is True and plan.recipe.archive
+                and plan.recipe.candidate not in configs and proof["risk_by_rank"] == risk):
+            key, arm = plan.recipe.candidate, plan
+            configs[key] = arm
+            admitted[key] = True
+            candidates = [*candidates, key]
+            joint = proof
     evidence = recovery_selection(dict(candidates=candidates, excluded=excluded, attempts=[]), key, arm)
+    if joint is not None:
+        evidence["warm_archive_placement"] = joint
     evidence.update(pilot_skip_reason="COLD_ARCHIVE_RESERVE_UNAVAILABLE", risk_by_rank=risk)
     return dict(selected=key, evidence=evidence)
 
 
-def warm_capacity_proposal(configs, inventory, *, save_all_states, env):
+def warm_capacity_proposal(configs, inventory, *, save_all_states, env, snapshot_budget=0):
     """Preflight one joint placement while the current NCCL group is still usable."""
     from .memory_admission import explicit_frontier_environment, mapped_packed_affine_recovery
     from .path_capacity import _cold_restart_risk
@@ -641,7 +654,15 @@ def warm_capacity_proposal(configs, inventory, *, save_all_states, env):
     if not options:
         return None
     _, source, plan = min(options, key=lambda item: item[:2])
-    return plan, dict(source=source, placement="hash_index_mapped", risk_by_rank=risk)
+    proof = dict(source=source, placement="hash_index_mapped", risk_by_rank=risk)
+    if save_all_states and snapshot_budget:
+        from .capacity_recovery import live_snapshot_arm
+
+        expanded = live_snapshot_arm(plan, env, len(inventory), shared_budget=snapshot_budget)
+        if expanded is not None:
+            plan = expanded
+            proof["snapshot_limit_bytes_per_rank"] = int(plan.memory.workers.hash_index_host_bytes)
+    return plan, proof
 
 
 def select_native_plan(selection, admitted, configs, preset, *, save_all_states=False, warm_proposal=None):

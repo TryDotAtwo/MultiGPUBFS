@@ -694,8 +694,8 @@ def test_packed_mapped_is_only_proposed_for_live_readmission_after_vram_stop(fir
         assert pending[0] == key
 
 
-@pytest.mark.parametrize("archive", [False, True])
-def test_packed_mapped_recovery_profile_needs_both_live_inputs_and_both_physical_proofs(archive):
+@pytest.mark.parametrize("archive,direct", [(False, False), (True, False), (True, True)])
+def test_packed_mapped_recovery_profile_needs_both_live_inputs_and_both_physical_proofs(archive, direct):
     from multigpubfs.capacity_recovery import annotate_recovery, attempt_record, recovery_selection
     from multigpubfs.execution_selection import confirms_execution
     from multigpubfs.recovery_profile import recovery_arm, recovery_profile
@@ -725,7 +725,22 @@ def test_packed_mapped_recovery_profile_needs_both_live_inputs_and_both_physical
                    resident_codec="packed", hash_snapshot_mapped_host_installations=0)
     first = dict(candidate=source, status="INCOMPLETE", capacity_stop="SEGMENT_MEMORY_BUDGET",
                  completed_depth=2, states=4)
-    annotate_recovery(report, [first, attempt_record(key, report)]).update(selected=key)
+    if direct:
+        from multigpubfs.production_selection import warm_archive_choice, warm_capacity_proposal
+
+        inventory = [dict(nccl_warmed=True, free_bytes=510 << 20, additional_reserve_bytes=256 << 20,
+                          cold_additional_reserve_bytes=2048 << 20)] * 2
+        proposal = warm_capacity_proposal(arms, inventory, save_all_states=True, env={}, snapshot_budget=128 << 20)
+        catalog = {k: arms[k] for k in (source, mapped)}
+        choice = warm_archive_choice(catalog, dict.fromkeys(catalog, True), inventory, list(catalog),
+                                     {}, {}, admitted_joint=proposal)
+        selection = dict(choice["evidence"], requested_result_contract="STATE_ARCHIVE")
+        assert choice["selected"] == key and not selection["attempts"]
+        arm = catalog[key]
+        for row in rows:
+            row["hash_index_mapped_host_limit_bytes"] = 128 << 20
+    else:
+        annotate_recovery(report, [first, attempt_record(key, report)]).update(selected=key)
 
     def save():
         return recovery_profile(graph, report, selection, {**arms, key: arm}, preset="maxmemory",
@@ -735,12 +750,16 @@ def test_packed_mapped_recovery_profile_needs_both_live_inputs_and_both_physical
     rows[1]["hash_snapshot_mapped_host_installations"] = 2
     profile = json.loads(json.dumps(save()))
     admitted = dict.fromkeys(arms, True)
-    assert recovery_arm(profile, arms, admitted, save_all_states=archive) == arm
+    replay = dict(world=2, env={}, cluster_budget=128 << 20) if direct else {}
+    assert recovery_arm(profile, arms, admitted, save_all_states=archive, **replay) == arm
+    if direct:
+        assert recovery_arm(profile, arms, admitted, save_all_states=True, world=2,
+                            env={}, cluster_budget=64 << 20) is None
     assert recovery_arm(profile, _packed_recovery_arms(32 << 20, archive=archive), admitted, save_all_states=archive) is None
     for dependency in (source, mapped):
         assert recovery_arm(profile, arms, {**admitted, dependency: False}, save_all_states=archive) is None
     warm = dict(deepcopy(profile["evidence"]), reused=True, recovery_profile=profile)
-    report.pop("capacity_recovery")
+    report.pop("capacity_recovery", None)
     assert confirms_execution(warm, report) and warm["speed_status"] == "UNVERIFIED"
     rows[1]["hash_snapshot_mapped_host_installations"] = 0
     assert not confirms_execution(warm, report)
