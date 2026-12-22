@@ -1758,7 +1758,7 @@ class Cluster:
             source = configs.get(key)
             # Each node contributes one shared allowance divided among its ranks.
             offer = None
-            if (expanded is None and refusal is None and archive is None
+            if (expanded is None and refusal is None and (archive is None or archive_capable)
                     and _snapshot_pressure(result, source)):
                 host = mapped_hash_inventory()
                 if host and live_snapshot_arm(source, env or {}, world, shared_budget=1 << 30) is not None:
@@ -1938,6 +1938,7 @@ class Cluster:
                             manifest_sha256=candidate, root_rows_by_rank=roots, quota_bytes_by_rank=proposal["quotas"],
                             completed_through_depth=trial["state_archive"]["completed_through_depth"],
                         )
+                    selected_index = len(attempts) - 1
                     report, locator = trial, candidate
                     archive_guard = None
                     execution = recovery_selection(execution, key, configs[key])
@@ -1994,7 +1995,7 @@ class Cluster:
         if expanded is not None and "snapshot_retry_limit_bytes_per_rank" not in attempts[selected_index]:
             configs[expansion_key] = original
         receipt = annotate_recovery(report, attempts, selected=execution["selected"],
-                                    selected_index=selected_index if archive is None else None)
+                                    selected_index=selected_index)
         if first_publication is not None:
             receipt["first_archive_publication"] = first_publication
         if workspace:

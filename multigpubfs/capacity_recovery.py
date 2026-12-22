@@ -1655,7 +1655,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         _prioritize_external_history(pending, execution, attempts[-1])
     selected_index = 0 if report is not None else None
     expanded = None
-    if report is not None and readmit is not None and not save_all_states:
+    if report is not None and readmit is not None:
         expanded = _larger_snapshot_arm(report, configs.get(key), env or {})
         if expanded is not None:
             pending.insert(0, key)
@@ -1760,11 +1760,14 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                     workspace, pending, attempts, result, candidate, configs, admitted, generators, env)
             if readmit is not None and not save_all_states:
                 _prioritize_external_history(pending, execution, attempts[-1])
-                if expansion_key is None:
-                    expanded = _larger_snapshot_arm(result, arm, env or {})
-                    if expanded is not None:
-                        expansion_key = candidate
-                        pending.insert(0, candidate)
+            # The mapped arena is independent of the archive. A larger
+            # allowance still passes the retained-file quota and live
+            # admission on the next iteration, before restoring any rows.
+            if readmit is not None and expansion_key is None:
+                expanded = _larger_snapshot_arm(result, arm, env or {})
+                if expanded is not None:
+                    expansion_key = candidate
+                    pending.insert(0, candidate)
             if report is None or len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
                 # Publication can fail after a successful private traversal.
                 # Bind any error to the previous public directory only while

@@ -275,3 +275,41 @@ def test_retry_charges_index_for_empty_owners_and_indivisible_rows():
     assert _archive_restart_limits(4, report, volumes, None, required_rows=13) == [
         overhead + 6 * 32, overhead + 7 * 32]
     assert _archive_restart_limits(4, report, volumes, None, required_rows=13, common=True) is None
+
+
+
+@pytest.mark.parametrize("enough_disk", [True, False])
+def test_mapped_series_retry_preserves_archive_until_publication(tmp_path, monkeypatch, enough_disk):
+    from multigpubfs import capacity_recovery as recovery, host_memory
+
+    output = tmp_path / "run"
+    first = _sealed_run(output, 1)
+    key = "hash_index_mapped"
+    workers = WorkerPlan(hash_index_host_bytes="1000000", hash_index_vram_bytes="0")
+    base = TraversalMemory("segmented24", "batch", "base", {})
+    arms = {key: TraversalArm(replace(base, workers=workers), "maxmemory")}
+    first["segment_memory_by_rank"][0].update(
+        rank=0, hash_index_mapped_host_limit_bytes=1000000, hash_snapshot_mapped_peak_bytes=990000,
+        resource_detail=dict(reason="hash_lookup_series_limit", completed_depth=1))
+    monkeypatch.setattr(recovery, "recovery_portfolio", lambda *a, **kw: ([], None))
+    monkeypatch.setattr(host_memory, "inventory", lambda: dict(available_bytes=6000000))
+    env = {} if enough_disk else {host_memory.STATE_ARCHIVE_DISK_ENV: "1"}
+
+    def launch(arm, folder, seconds, *, archive_budget):
+        assert enough_disk and archive_budget > 0
+        assert arm.memory.workers.hash_index_host_bytes == "1500000"
+        assert list(iter_archived_states(output, first["state_archive"], 1)) == [(1, 1)]
+        return _sealed_run(folder, 6, complete=True)
+
+    result, _ = local_recovery(
+        output, first, dict(selected=key), arms, {key: True}, launch,
+        deadline=None, save_all_states=True, archive_env=env, readmit=lambda *args: (True, None))
+    receipt = result["capacity_recovery"]
+    assert receipt["selected_attempt_index"] == int(enough_disk)
+    if enough_disk:
+        assert receipt["attempts"][1]["snapshot_retry_limit_bytes_per_rank"] == 1500000
+        assert result["status"] == "COMPLETE"
+    else:
+        assert receipt["blocked"] == "ARCHIVE_RESTART_BUDGET_UNAVAILABLE"
+    depth = 6 if enough_disk else 1
+    assert list(iter_archived_states(output, result["state_archive"], depth)) == [(depth, 1)]

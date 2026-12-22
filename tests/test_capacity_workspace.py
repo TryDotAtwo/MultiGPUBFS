@@ -752,7 +752,8 @@ def test_mapped_snapshot_retry_preserves_candidate_and_accounts_for_both_runs(tm
 
 
 @pytest.mark.parametrize("peer,expected", [("node-a", 1500000), ("node-b", 2000000), (None, None)])
-def test_cluster_mapped_series_recovery_agrees_on_shared_ram(tmp_path, monkeypatch, peer, expected):
+@pytest.mark.parametrize("with_archive", [False, True])
+def test_cluster_mapped_series_recovery_agrees_on_shared_ram(tmp_path, monkeypatch, peer, expected, with_archive):
     from concurrent.futures import ThreadPoolExecutor
     import threading
     import time
@@ -778,6 +779,8 @@ def test_cluster_mapped_series_recovery_agrees_on_shared_ram(tmp_path, monkeypat
                         ("node-a", 16000000) if not local.rank else (peer, 12000000) if peer else None)
     monkeypatch.setattr(capacity_recovery, "recovery_portfolio", lambda *a, **kw: ([], None))
 
+    monkeypatch.setattr(capacity_recovery, "archive_retry_guard", lambda *a, **kw: lambda: True)
+
     def run(rank):
         local.rank = rank
         output = tmp_path / str(rank)
@@ -791,21 +794,38 @@ def test_cluster_mapped_series_recovery_agrees_on_shared_ram(tmp_path, monkeypat
         report["segment_memory_by_rank"][0]["resource_detail"] = dict(
             reason="hash_lookup_series_limit", completed_depth=1)
 
+        archive = None
+        if with_archive:
+            report["state_archive"] = dict(layer_sizes=[1,7], completed_through_depth=1)
+            archive = SimpleNamespace(
+                verify=lambda *a: "locator", volume=lambda: {"free": 9000},
+                budgets=lambda *a: [6000, 7000], publish=lambda *a, **kw: "published")
+
         def admit(name, live, end, quotas, retained):
+            assert quotas == ([6000, 7000] if with_archive else None)
             assert rank == 0 and arms[name].memory.workers.hash_index_host_bytes == str(expected)
             return True, None
 
         def launch(name, path, live, token, seconds, quota):
             assert arms[name].memory.workers.hash_index_host_bytes == str(expected)
             path.mkdir()
-            return dict(report, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1,7,2])
+            trial = dict(report, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1,7,2])
+            if with_archive:
+                assert quota == [6000, 7000][rank]
+                trial["state_archive"] = dict(layer_sizes=[1,7,2], completed_through_depth=2)
+                trial["segment_memory_by_rank"] = [dict(row, archive_restored_through_depth=1)
+                                                   for row in report["segment_memory_by_rank"]]
+            return trial
 
         result, _ = Cluster._recover_capacity(
             cluster, output, "test/", report, dict(selected=key), arms, {key:True},
-            time.perf_counter(), None, lambda **kw: [], admit, launch)
+            time.perf_counter(), None, lambda **kw: [], admit, launch, archive=archive, archive_capable=with_archive)
         receipt = result["capacity_recovery"]
         assert receipt["selected_attempt_index"] == int(expected is not None)
         assert receipt["attempts"][-1].get("snapshot_retry_limit_bytes_per_rank") == expected
+        if with_archive and expected:
+            assert receipt["mode"] == "ARCHIVE_CHECKPOINT"
+            assert receipt["archive_restored_through_depth"] == 1
         return result["layer_sizes"]
 
     with ThreadPoolExecutor(2) as pool:
