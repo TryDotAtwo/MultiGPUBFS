@@ -1164,33 +1164,45 @@ __global__ void mixed_pull_words(const uint64_t* const* current, uint64_t* visit
     __shared__ Count::TempStorage scratch;
     const uint64_t words = local_rows / 64 + (local_rows % 64 != 0);
     unsigned long long count = 0;
-    for (uint64_t word = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-         word < words; word += uint64_t(gridDim.x) * blockDim.x) {
+    // One warp owns both halves of one destination word. Adjacent lanes
+    // evaluate consecutive local ranks, sharing the inverse program reads.
+    // Keep even invalid and already-seen lanes in both ballots.
+    static_assert(block_size % 32 == 0, "whole pull warps");
+    const unsigned lane = threadIdx.x & 31u;
+    const bool binary_world = (partitions & (partitions - 1u)) == 0;
+    const unsigned shift = __ffs(partitions) - 1;
+    for (uint64_t word = (uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+         word < words; word += uint64_t(gridDim.x) * (blockDim.x / 32)) {
         const uint64_t first = word * 64;
-        const uint64_t remaining = local_rows - first;
-        const uint64_t valid = remaining < 64 ? (1ull << remaining) - 1 : UINT64_MAX;
         const uint64_t previous = visited[word];
         uint64_t found = 0;
-        for (uint64_t unseen = ~previous & valid; unseen; unseen &= unseen - 1) {
-            const uint32_t bit = __ffsll(unseen) - 1;
-            const uint64_t target = (first + bit) * partitions + owner;
-            for (uint32_t move = 0; move < moves; ++move) {
-                const uint64_t source = bitmap_mixed_rank_move(inverse_program, move, target);
-                const uint64_t local = source / partitions;
-                if ((current[source % partitions][local / 64] >> (local % 64)) & 1ull) {
-                    found |= 1ull << bit;
-                    break;
+        #pragma unroll 1
+        for (unsigned half = 0; half < 64; half += 32) {
+            const unsigned bit = half + lane;
+            bool hit = false;
+            if (first + bit < local_rows && !(previous & (1ull << bit))) {
+                const uint64_t target = (first + bit) * partitions + owner;
+                for (uint32_t move = 0; move < moves; ++move) {
+                    const uint64_t source = bitmap_mixed_rank_move(inverse_program, move, target);
+                    const uint64_t local = binary_world ? source >> shift : source / partitions;
+                    const uint32_t peer = binary_world ? source & (partitions - 1u)
+                                                       : source - local * partitions;
+                    if ((current[peer][local / 64] >> (local % 64)) & 1ull) {
+                        hit = true;
+                        break;
+                    }
                 }
             }
+            found |= uint64_t(__ballot_sync(0xffffffffu, hit)) << half;
         }
-        next[word] = found;
-        visited[word] = previous | found;
-        // As in XOR Pull, this lane owns the whole output word. The active
-        // index retains its existing atomic deduplication and overflow path.
-        if (found && next_banks == mgbfs_dense_active_banks) {
-            mgbfs_dense_register_tile(mgbfs_dense_active(next), word / mgbfs_dense_words_per_tile);
+        if (lane == 0) {
+            next[word] = found;
+            visited[word] = previous | found;
+            if (found && next_banks == mgbfs_dense_active_banks) {
+                mgbfs_dense_register_tile(mgbfs_dense_active(next), word / mgbfs_dense_words_per_tile);
+            }
+            count += __popcll(found);
         }
-        count += __popcll(found);
     }
     const auto total = Count(scratch).Sum(count);
     if (threadIdx.x == 0 && total) atomicAdd(accepted, total);
@@ -1254,7 +1266,7 @@ extern "C" int mgbfs_dense_bitmap_mixed_pull_v1(
         return int(cudaErrorInvalidValue);
     }
     const uint64_t words = local_rows / 64 + (local_rows % 64 != 0);
-    mixed_pull_words<<<blocks_for(words), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
+    mixed_pull_words<<<blocks_for(words * 32), block_size, 0, static_cast<cudaStream_t>(stream)>>>(
         current, visited, next, inverse_program, moves, local_rows, partitions, owner, next_banks,
         accepted);
     return int(cudaGetLastError());
