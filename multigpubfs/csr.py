@@ -113,7 +113,7 @@ def _csr_route_policy(env, world, tune, capabilities):
     return "AUTO_REMOTE_ONLY"
 
 
-def _csr_batch(dataset, policy, inventory):
+def _csr_batch(dataset, policy, inventory, *, resident_batch=None):
     """Choose one bounded packet window across the ordered rank inventory.
 
     The stock two-rank compact queue holds half the batch. Use the larger
@@ -129,6 +129,11 @@ def _csr_batch(dataset, policy, inventory):
     # of two. Reserve headroom for communicator, context and route scratch.
     window = min(32768, 1 << (edges.bit_length() - 8))
     rows = inventory()
+    # Inventory already excludes the immutable GPU adjacency of a live
+    # generation. Do not charge it twice or enlarge its admitted window.
+    previous = resident_batch() if resident_batch is not None else None
+    if previous is not None:
+        window = min(window, previous // 2)
     if len(rows) != 2:
         return _CSR_BATCH
     for row, shard in zip(rows, dataset.shards, strict=True):
@@ -140,7 +145,8 @@ def _csr_batch(dataset, policy, inventory):
             return _CSR_BATCH
         # Bound the same power-of-two window on every rank. A rank that
         # misses the edge-derived target may still fit a smaller full window.
-        available = free - shard._byte_length - planes - (1 << 30) - reserve
+        upload = shard._byte_length if previous is None else 0
+        available = free - upload - planes - (1 << 30) - reserve
         while window > _CSR_BATCH // 2 and available < 1024 * window:
             window //= 2
         if window <= _CSR_BATCH // 2:

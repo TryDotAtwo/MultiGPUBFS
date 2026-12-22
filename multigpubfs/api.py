@@ -848,8 +848,15 @@ class BfsSession:
             self._release_path_memory()
             if not resident or not self._csr_resident_active:
                 self._pool.release_memory()
+            def binding():
+                return (dataset.identity, tuple(devices), str(native), route_policy, save_all_states,
+                        self._pool.generation, tuple(self._pool.workers))
+
+            parked = getattr(self, "_csr_parked_batch", None) if self._csr_resident_active else None
+            self._csr_parked_batch = None
             manifest["batch"] = _csr_batch(
                 dataset, route_policy, (lambda: self._live_inventory(native, devices, env)) if resident else None,
+                resident_batch=lambda: parked[1] if parked and parked[0] == binding() else None,
             )
             destination.mkdir(parents=True, exist_ok=False)
             configuration = destination / "launch.json"
@@ -878,6 +885,12 @@ class BfsSession:
                     generic_session.invalidate_launch_group(selection)
                 raise
             self._csr_resident_active = resident
+            if resident and len(result.rank_reports) == len(dataset.shards) and all(
+                (r.get("csr_resident") or {}).get("shard_reused") is True
+                or (r.get("csr_resident") or {}).get("device_payload_upload_bytes", 0) > 0
+                for r in result.rank_reports
+            ):
+                self._csr_parked_batch = (binding(), manifest["batch"])
             result.report.update(launch)
             result.report["csr_wire_plan"] = wire_plan
             _record_csr_route(result, route_policy)
