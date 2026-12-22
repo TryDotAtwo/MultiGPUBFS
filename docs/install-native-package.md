@@ -14,6 +14,11 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 ## Changes in dev62
 
+The [published wheel check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50934663493)
+ran the public archive and labelled window APIs on a CPU runner and
+loaded both SM86 and universal components. The GPU timings below apply
+to the separate source installations.
+
 Balanced can return a completed reference traversal directly when setup
 would dominate another run. On two RTX 3060 GPUs, the
 [counts request](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/1944f4c/docs/acceptance/2026-12-22-counts-cutoff)
@@ -159,8 +164,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev61-cb50622/multigpubfs-0.2.0.dev61-py3-none-any.whl#sha256=f26d22816f16821b7ff0b24f766626ea592d9c74abb26a9560afa1badcb926a0"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev61"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev62-da6006f/multigpubfs-0.2.0.dev62-py3-none-any.whl#sha256=e0145e2f6727d1ca472edcd762ecfdd647942ab056d9f34ae58e4aa828cf6b23"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev62"
 ```
 
 Restart the Python process or notebook kernel. To check the installed Python
@@ -174,7 +179,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `cb506226f5462cdeea71127830a00a6dd588858f`.
+The wheel pins Python revision `da6006f605e53c9a22ac33aa7090e0ac97473024`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
