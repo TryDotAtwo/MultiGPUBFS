@@ -2982,6 +2982,17 @@ def confirms_execution(selection, report):
                 return False
         elif archive is not None:
             return False
+    elif (selection["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+          and selection.get("production_result_source") == "COMPLETED_UNRATED_LOCAL_PILOT"):
+        expected = completed_sizes
+        if (not complete or not expected or selected != selection.get("completed_candidate")
+                or selection.get("reused") or selection.get("speed_status") != "UNVERIFIED"
+                or report.get("reason") not in _FULL_REASONS or actual != expected
+                or requested_contract == "STATE_ARCHIVE" or pilot_contract == "STATE_ARCHIVE"
+                or report.get("state_archive") is not None or "external_trial" in report
+                or selection.get("completed_candidate_geometry") != (_rank_geometry(report) or None)):
+            return False
+        selection["production_performance_status"] = "UNVERIFIED"
     elif (selection["status"] == "PHYSICAL_PEAK_UNAVAILABLE"
           and selection.get("production_result_source") == "COMPLETED_UNRATED_LOCAL_PILOT"):
         if (selected != "current" or selection.get("reused") or not expected or not complete
@@ -3029,7 +3040,8 @@ def confirms_execution(selection, report):
         selection["production_direct_rank_confirmed"] = confirmed
         if not confirmed:
             return False
-    pilot_complete = completion_pull or selection["scope"] == "FULL_BFS"
+    pilot_complete = (completion_pull or selection.get("production_result_source") == "COMPLETED_UNRATED_LOCAL_PILOT"
+                      or selection["scope"] == "FULL_BFS")
     _check_prefix(actual, complete, expected, pilot_complete)
     if pilot_contract == "STATE_ARCHIVE":
         archive = report.get("state_archive")
@@ -3287,7 +3299,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None, capture_counts=None,
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
-                     finalist_seconds=None, product_screen=(), recovery_reference=None):
+                     finalist_seconds=None, product_screen=(), recovery_reference=None,
+                     adaptive_cold_screen=False):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3514,6 +3527,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             now = monotonic()
+            # No usable prefix from either the certified direct launch or
+            # its reference. Spend the remaining time on longer trials.
+            if (adaptive_cold_screen and index == 2 and len(order) > 3
+                    and base in order[:2] and any(_direct_counts_arm(k) for k in order[:2])
+                    and len(evidence["attempts"]) == 2 and all(
+                        a.get("reason") == "PILOT_DEADLINE" and a.get("wall_seconds", 0) >= 2
+                        for a in evidence["attempts"])):
+                evidence["screening_stop"] = "NO_COMMITTED_DIRECT_OR_REFERENCE_PREFIX"
+                evidence["screening_deferred_candidates"] = list(order[index:])
+                break
             if (pull_cohort and pull_cohort.get("evidence_key") == "mixed_pull_schedule"
                     and index == len(priority) and list(order[:index]) == priority):
                 # Once the complete direct family has actually run, stop
@@ -5181,6 +5204,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         screen_depth = pilot_depth or _PILOT_DEPTH
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
+        adaptive_cold_screen=(preset == "balanced" and not save_all_states and not has_certified_extension
+                              and not product_screen and first_probe not in candidates),
         pilot_depth=screen_depth, product_screen=product_screen, adaptive_layout_screen=(
             adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
         ), **options,

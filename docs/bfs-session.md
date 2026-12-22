@@ -186,11 +186,34 @@ reduced send calls from 385 to 87 with identical vertex payloads.
 
 With `segmented_explicit_csr_resident_v1`, local and external sessions can retain
 one verified device CSR shard and its locality index per rank across calls to
-`traverse_csr()`. Each query checks the pinned inputs again and starts with
+`traverse_csr()`. By default each query checks the pinned inputs again and starts with
 fresh visited bits, frontiers, packet identity and output. Changing the graph,
 device layout or working geometry invalidates the snapshot. Switching to a
 different search releases it before admission. Older bundles and
 `MGBFS_CSR_RESIDENT=0` use detached processes.
+
+For repeated roots on a **local Linux session**, opt into an immutable
+host copy when the workers support `segmented_explicit_csr_sealed_snapshot_v1`.
+
+```python
+frozen = dataset.session_snapshot(max_bytes=17 << 30)
+with open_session(gpus=2) as session:
+    first = session.traverse_csr(frozen, root=0)
+    second = session.traverse_csr(frozen, root=1)
+    print([rank["csr_setup"]["sealed_snapshot_reused"] for rank in second.rank_reports])
+```
+
+The example assumes two shards and two valid roots. The cap covers all
+MGCSR file bytes together. Allow extra host memory for page rounding,
+the operating system and other workspace. Each worker copies its shard
+into a Linux memfd, seals it against modification and verifies its
+full SHA-256 and structure before first use. Repeated calls use that
+verified file even if the original payload changes. Keep the original
+files and headers available for preflight and fresh captures. Changing
+the dataset or cap, using a regular CSR request, releasing the workers
+or closing the session discards the copy. A fresh capture again requires
+the pinned SHA-256. Device adjacency reuse is independent of this host
+copy. Detached launches and external clusters reject this option.
 
 All external ranks must agree on resident operation before starting. The
 report exposes `csr_resident_workers`, `rank_worker_pids`, `rank_worker_sequences`

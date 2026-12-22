@@ -823,6 +823,10 @@ class BfsSession:
                 raise RuntimeError("BFS_SESSION_REQUIRES_CONTEXT")
             cluster = current_cluster()
             if cluster is not None:
+                if dataset._snapshot_max_bytes is not None:
+                    # The external command serializes only ordinary source
+                    # paths. Dropping snapshot semantics would change the query.
+                    raise RuntimeError("CSR_SNAPSHOT_REQUIRES_LOCAL_SESSION")
                 return cluster.traverse_csr(self, dataset, root, output, seconds, save_all_states)
 
             native, env = self._native_runtime()
@@ -839,6 +843,11 @@ class BfsSession:
                 raise RuntimeError(f"{code}: a matching Linux CUDA runtime is required")
             resident = (capabilities.get("segmented_explicit_csr_resident_v1") is True
                         and env.get("MGBFS_CSR_RESIDENT", "1") != "0")
+            if dataset._snapshot_max_bytes is not None:
+                if not resident:
+                    raise RuntimeError("CSR_SNAPSHOT_REQUIRES_RESIDENT")
+                if capabilities.get("segmented_explicit_csr_sealed_snapshot_v1") is not True:
+                    raise RuntimeError("CSR_SNAPSHOT_NATIVE_ABI_UNAVAILABLE")
             from .csr import _csr_wire
 
             wire_plan = _csr_wire(env, len(devices))
@@ -849,7 +858,8 @@ class BfsSession:
             if not resident or not self._csr_resident_active:
                 self._pool.release_memory()
             def binding():
-                return (dataset.identity, tuple(devices), str(native), route_policy, save_all_states,
+                return (dataset.identity, dataset._snapshot_max_bytes, tuple(devices), str(native),
+                        route_policy, save_all_states,
                         self._pool.generation, tuple(self._pool.workers))
 
             parked = getattr(self, "_csr_parked_batch", None) if self._csr_resident_active else None

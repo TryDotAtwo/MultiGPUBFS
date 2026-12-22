@@ -140,6 +140,29 @@ def test_session_snapshot_is_explicit_and_charges_all_shards(tmp_path):
     assert "snapshot_max_bytes" not in dataset.native_manifest(*args)
 
 
+@pytest.mark.parametrize("mode,reason", [
+    ("external", "CSR_SNAPSHOT_REQUIRES_LOCAL_SESSION"),
+    ("disabled", "CSR_SNAPSHOT_REQUIRES_RESIDENT"),
+    ("legacy", "CSR_SNAPSHOT_NATIVE_ABI_UNAVAILABLE"),
+])
+def test_snapshot_rejects_incompatible_launch_before_output(tmp_path, monkeypatch, mode, reason):
+    import multigpubfs.cluster as cluster
+
+    dataset = CsrDataset.from_csr([0, 1], [0], tmp_path / "csr", shards=1)
+    frozen = dataset.session_snapshot(max_bytes=1024)
+    env = {"MGBFS_CSR_RESIDENT": "0"} if mode == "disabled" else {}
+    caps = {"segmented_explicit_csr_local_v1": True, "segmented_explicit_csr_resident_v1": True}
+    monkeypatch.setattr(api.BfsSession, "_native_runtime", lambda self: ("mgbfs", env))
+    monkeypatch.setattr(api, "_native_key_info", lambda *args: caps)
+    output = tmp_path / "result"
+    with open_session(devices=(0,), tune="off") as session:
+        if mode == "external":
+            monkeypatch.setattr(cluster, "current_cluster", lambda: object())
+        with pytest.raises(RuntimeError, match=reason):
+            session.traverse_csr(frozen, root=0, output=output)
+    assert not output.exists()
+
+
 def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
     from multigpubfs.csr import CsrShard, _csr_batch
 
