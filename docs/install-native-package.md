@@ -250,8 +250,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev65-7add4d5/multigpubfs-0.2.0.dev65-py3-none-any.whl#sha256=6ae259d73f2c1f31eeefb94acc1d26bc8625401da6dc96571b1198e384cf4ba9"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev65"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev66-56ca0bc/multigpubfs-0.2.0.dev66-py3-none-any.whl#sha256=46fb4e80cf23005fbdff297e9eb82e0afe722c4d8ad1d03c2b3b9f745740a2b2"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev66"
 ```
 
 For route queries, use `[cayleypy,search]` in the second command to include PyArrow.
@@ -471,4 +471,4 @@ and complete S14 remain unverified. Python 3.10+, Linux x86_64, a compatible
 NVIDIA driver and the GLIBC/GLIBCXX versions in the native manifest are
 required. [Architecture, timings and limitations](experimental-memory-backends.md).
 
-[Pinned dev44 wheel and SHA-256](experimental-segmented.md) В· [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)
+[Pinned dev44 wheel and SHA-256](experimental-segmented.md) Р’В· [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)
