@@ -12,6 +12,22 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev62
+
+Balanced can return a completed reference traversal directly when setup
+would dominate another run. On two RTX 3060 GPUs, the
+[counts request](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/1944f4c/docs/acceptance/2026-12-22-counts-cutoff)
+took 1.08 s instead of 20.37 s despite a slower selected native traversal.
+The [archive request](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/d9b470d/docs/acceptance/2026-12-22-archive-cutoff)
+took 1.04 s instead of 42.17 s on a separate workload. These comparisons
+used source installations before packaging.
+
+Maxmemory now accounts for host index queues, shard reductions and
+verified exchange buffers when planning recovery from a capacity stop.
+The modular clock solver recognizes actions that provably leave every
+reachable state unchanged and preserves original labels for word output.
+The GPU binaries are unchanged from dev61.
+
 ## Changes in dev61
 
 The [installed package check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50924024630)
