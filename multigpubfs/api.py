@@ -1397,6 +1397,7 @@ class BfsSession:
                                 or self._pool.poisoned or explicit_frontier_environment(env)):
                             raise
                         previous = options.pop("_batch")
+                        options["_live_batch_retry"] = True
                         result = submit()
                         execution_selection["live_batch_readmission"] = {
                             "reason": exc.native_code, "pilot_batch": previous,

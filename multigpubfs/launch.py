@@ -613,7 +613,7 @@ def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_s
          'csr_resident_workers':resident}
 
 
-def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_path_deadline=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False):
+def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_path_deadline=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_live_batch_retry=False,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False):
  """Launch on all visible GPUs by default, or an explicit device/device list.
 
  Memory is admitted from actual free VRAM. With shards omitted, bounded
@@ -1145,6 +1145,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
         or (path_compact and key in _PACKET_ENV)):
      search_limits[key]=preflight_env.pop(key)
   preflight_output=output if _registry_recipe is None else str(output)+'-registry-recipe'
+  if _live_batch_retry: preflight_output=str(output)+'-live-batch'
   # Compare the complete request including index limits. Only the
   # standalone diagnostic prefix removes these limits from its own env.
   if archive_exchange_env is not None:
