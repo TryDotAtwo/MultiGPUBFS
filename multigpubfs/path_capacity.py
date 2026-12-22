@@ -11,6 +11,7 @@ _QUEUE_REPLAY = "queue-only"
 _FLOOR = "packet-floor"
 _MAPPED_FLOOR = "packet-mapped-floor"
 _DEVICE_FLOOR = "packet-device-floor"
+_GROWN_FLOOR = "packet-grown-floor"
 _SHRUNK = "packet-reduced"
 _PRESEED = "REPLAN_BEFORE_SEED"
 DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
@@ -92,7 +93,7 @@ def window_root(root, receipt):
     if history.get("selected_attempt") in (2, 3, 4):
         name = history.get("selected_directory", _FLOOR)
         if not any(name in (base, base + "-fresh")
-                   for base in (_SHRUNK, _FLOOR, _MAPPED_FLOOR, _DEVICE_FLOOR)):
+                   for base in (_SHRUNK, _FLOOR, _MAPPED_FLOOR, _DEVICE_FLOOR, _GROWN_FLOOR)):
             raise RuntimeError("PATH_CAPACITY_REPLAY_DIRECTORY")
         return Path(root) / name
     if history.get("selected_attempt") == 1:
@@ -776,7 +777,11 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             and generator_count in (prior.get("admitted_queue_rows"), prior.get("requested_queue_cap_rows"))
             for prior in history["attempts"][:-1]
         )
-        can_move = reconsider or (mapped and not device_floor_seen)
+        # Allow one growth decision per request, including a preselected
+        # index. Never reissue an earlier, larger floor after a RAM dip.
+        can_grow = (mapped and search_stop and history.get("replay_plan") != "GROW_MAPPED_INDEX"
+                    and not any(a.get("next_index_reason") == "RAM_BUDGET_GREW" for a in history["attempts"]))
+        can_move = reconsider or (mapped and not device_floor_seen) or can_grow
         if trial == 3 or (not can_move and (
                 trial == 2 or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count)):
             break
@@ -798,25 +803,28 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             key = f"path-replan/packet-{trial}"
             choices = (0 if rows is None else
                        _directory_choices(output, _packet_directory(trial, rows, generator_count, mapped)))
-            store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "choices": choices, "host": host})
+            growth = _directory_choices(output, _GROWN_FLOOR) if can_grow and rows == generator_count else 0
+            store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "choices": choices, "host": host,
+                                       "growth": growth})
             if rank == 0:
                 votes = [store.get(f"{key}/{i}") for i in range(world)]
                 limits = [v["seconds"] for v in votes if v["seconds"] is not None]
                 store.put(f"{key}/budget", dict(seconds=min(limits, default=None),
                           suffix=_common_directory(v["choices"] for v in votes),
+                          growth_suffix=_common_directory(v["growth"] for v in votes),
                           ram=_arena_budget([v.get("host") for v in votes], bidirectional),
                           rows=rows if all(v["rows"] == rows for v in votes) else None))
             agreed = store.get(f"{key}/budget")
             seconds, rows = agreed["seconds"], agreed["rows"]
-            if rows is not None and agreed["suffix"] is None:
-                return blocked("PATH_CAPACITY_UNRETIRED_OUTPUT")
         if rows is None:
             return blocked("PACKET_PLAN_UNVERIFIED")
         attempt["admitted_queue_rows"] = rows
         live = agreed["ram"] if store is not None else _arena_budget([host] * world, bidirectional)
         remap = reconsider and bool(live)
         to_device = mapped and not live and not device_floor_seen
-        if rows < generator_count or (rows == generator_count and not (remap or to_device)):
+        grow = can_grow and live >= 2 * max(
+            a.get("requested_hash_host_bytes_per_arena", 0) for a in history["attempts"])
+        if rows < generator_count or (rows == generator_count and not (remap or to_device or grow)):
             return blocked("NO_DISTINCT_PACKET_PLAN")
         if seconds is not None and seconds <= 0:
             return blocked("WORK_DEADLINE")
@@ -863,10 +871,12 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # One intermediate step avoids serializing long searches when a
         # transient refusal clears. Keep it only for at least a warp of
         # complete parent label sets. The last attempt always uses the floor.
-        directory = _packet_directory(trial, rows, generator_count, mapped)
+        grow_floor = grow and rows == generator_count
+        directory = _GROWN_FLOOR if grow_floor else _packet_directory(trial, rows, generator_count, mapped)
         reduced = directory == _SHRUNK
         cap = rows // 2 if reduced else generator_count
-        suffix = agreed["suffix"] if store is not None else _common_directory([_directory_choices(output, directory)])
+        suffix = (agreed["growth_suffix" if grow_floor else "suffix"] if store is not None
+                  else _common_directory([_directory_choices(output, directory)]))
         if suffix is None:
             return blocked("PATH_CAPACITY_UNRETIRED_OUTPUT")
         directory += suffix
@@ -885,12 +895,17 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                 next_env.pop("MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES", None)
                 queue_only = True
                 attempt["next_index_reason"] = "NO_VERIFIED_RAM_BUDGET"
+            elif grow:
+                next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"] = str(live)
+                attempt["next_index_reason"] = "RAM_BUDGET_GREW"
             elif live < previous:
                 next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"] = str(live)
                 attempt["next_index_reason"] = "RAM_BUDGET_REDUCED"
         phase = "path-reduced" if reduced else "path-floor"
         if rows == generator_count:
             phase = "path-device-floor" if mapped else "path-mapped-floor"
+            if grow_floor:
+                phase = "path-grown-floor"
         plan = dict(plan, seconds=seconds, packet_phase=phase, env=next_env)
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
         return blocked("WORK_DEADLINE")

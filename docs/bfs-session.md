@@ -1187,7 +1187,12 @@ retains that limit and can change index placement. If a running search
 already used a mapped index, a fresh collective RAM vote can also permit
 one retry at that same minimum when the per-arena allowance at least doubles
 (`GROW_MAPPED_INDEX`). This threshold limits retries caused by RAM jitter.
-The allowance does not measure actual usage. For a launched job the workers must agree on
+During packet reduction the same rule applies to the largest allowance
+already tried. The next attempt can combine a smaller packet with a larger
+index or keep the minimum packet and grow the index alone. The preceding
+attempt records `next_index_reason=RAM_BUDGET_GREW`. The four-retry limit
+still applies. The allowance does not measure actual usage.
+For a launched job the workers must agree on
 the prior admitted bound. For a refusal before any worker launches, only
 the requested limit is known. A [two-GPU nearest request](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/49440036a27691c53fc2fa9d83c1465a391d8757/docs/acceptance/2026-12-17-resident-csr-and-path-3060#nearest-after-a-pre-seed-memory-refusal)
 completed with a 1,024-row limit after the initial 2,048-row request saw

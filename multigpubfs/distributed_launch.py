@@ -5,6 +5,9 @@ from .process_control import NativeGraphAdmissionError, query as native_query
 from .network_control import ControlStore, _deadline_remaining
 from .autotune import _dependency_identity,_transport_variants
 
+_PATH_PHASES = ('production', 'path-replay', 'path-reduced', 'path-floor', 'path-mapped-floor',
+                'path-device-floor', 'path-grown-floor')
+
 def _external_profile_choice(pilots, hardware_policy, capacity):
     if not pilots:
         return None
@@ -2119,7 +2122,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if batch is not None:cmd.append(str(batch))
     options={} if resident else {'resident':False}
     p=native_query(cmd,env=admission_env,capture_output=True,text=True,**options)
-    if p.returncode and path_targets is not None and label in ('production','path-replay','path-reduced','path-floor','path-mapped-floor','path-device-floor'):
+    if p.returncode and path_targets is not None and label in _PATH_PHASES:
      from .process_control import check_graph_admission
      check_graph_admission(p)
     if p.returncode:return {'error':'EXTERNAL_GLOBAL_ADMISSION_FAILED '+p.stderr[-2000:]}
@@ -2148,7 +2151,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      initial=local_probe('initial',target);common=min(v['plan']['batch'] for v in initial)
      if batch is not None and common!=batch:raise RuntimeError('REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION')
      parts=local_probe('matched',common);return _merge_local_sorted_plans(parts,digest,requested)
-    if path_targets is not None and label in ('production','path-replay','path-reduced','path-floor','path-mapped-floor','path-device-floor'):
+    if path_targets is not None and label in _PATH_PHASES:
      result=_collective_path_plan(store,label+'/admitted',rank,
                lambda:graph_plan(label,inventory,count,requested,batch,admission_env))
      if 'path_capacity_refusal' in result:return result
@@ -2183,7 +2186,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
                                          remaining=path_remaining,rank=rank,world=world,store=store,
                                          generator_count=graph.generator_count,state_elements=graph.state_elements,graph=graph)
       if initial_index is not None:phase_env.update(initial_index['env'])
-     config=admit(label,inventory,count,requested,batch if label in ('production','path-replay','path-reduced','path-floor','path-mapped-floor','path-device-floor') else None,
+     config=admit(label,inventory,count,requested,batch if label in _PATH_PHASES else None,
                   transport=transport,order=order,history=history,lanes=lanes,generator=generator,path_placement=path_replay or initial_index)
      if path_targets is not None and 'path_capacity_refusal' in config:
       from .path_search import _path_preflight_stop
@@ -2263,7 +2266,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       time.sleep(delay)
      if job.returncode:
       if depth is None and (recover_preseed and label=='production'
-                            or recover_path_rank and label in ('production','path-replay','path-reduced','path-floor','path-mapped-floor','path-device-floor')):
+                            or recover_path_rank and label in _PATH_PHASES):
        from .external_pilots import PILOT_ADMISSION_REFUSAL, _preseed_admission_refusal
        fault=_preseed_admission_refusal(job,folder,rank)
        if fault is not None:refusal=fault[PILOT_ADMISSION_REFUSAL]
