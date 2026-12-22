@@ -1332,11 +1332,24 @@ class Cluster:
                                 if compatible_hardware:
                                     try:
                                         with profile_budget(deadline):
+                                            replay_options = {}
+                                            if (save_all_states and restored_arm is not None
+                                                    and saved["geometry"].get("hash_archive_recipe")):
+                                                replay_options["archive_context"] = dict(
+                                                    save_all_states=True, environment=env,
+                                                    rank_budget_capable=capabilities.get(
+                                                        "graph_state_archive_rank_budget_v1") is True,
+                                                    disk_free_bytes=min(v["free"] for v in volumes),
+                                                )
                                             plan = readmit_external_execution(
                                                 graph, native, (prepare_arm(restored_arm) if restored_arm is not None
                                                                 else arm_envs[saved["selected"]]),
-                                                live, self, saved["geometry"],
+                                                live, self, saved["geometry"], **replay_options,
                                             )
+                                            if replay_options and plan is not None:
+                                                quotas = plan["hash_archive_readmission"]["quota_bytes_per_rank"]
+                                                if not _archive_replay_fits(quotas, volumes):
+                                                    plan = None
                                     except ProfileBudgetExpired:
                                         refusal = "READMISSION_TIMEOUT"
                                 if plan is None or matched_key != execution_cache_key:
@@ -1523,6 +1536,9 @@ class Cluster:
         settings = launch_settings(memory, launch_preset, autotune, launch_env)
         if save_all_states:
             settings["save_all_states"] = True
+            if execution_admission and execution_admission.get("hash_archive_readmission"):
+                quota = execution_admission["hash_archive_readmission"]["quota_bytes_per_rank"][rank]
+                settings["_native_env"] = dict(settings["_native_env"], **{STATE_ARCHIVE_DISK_ENV: str(quota)})
         if (output_contract.allows_layer_count_pilots and job["tune"] == "auto"
                 and recipe is None and execution is None and selection_available
                 and settings.get("bitmap_frontier", env.get("MGBFS_BITMAP_FRONTIER")) == "dense"):

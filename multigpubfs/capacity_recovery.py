@@ -908,7 +908,7 @@ def recovery_selection(previous, key, arm):
     from .memory_admission import bind_traversal_recipe
 
     fresh = {k: previous[k] for k in ("cpu_prefix", "candidates", "excluded", "attempts", "seconds",
-                                      "pilot_capacity_replan")
+                                      "pilot_capacity_replan", "cache_decision", "pilot_skip_reason")
              if k in previous}
     # This describes the original portfolio, not a speed or winner claim.
     if previous.get("final_round_skipped") == "ALL_PILOTS_CAPACITY_STOPPED":

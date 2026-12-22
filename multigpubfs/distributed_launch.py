@@ -1465,7 +1465,7 @@ def record_external_readmission(evidence, geometry, plan):
         evidence['public_balanced_slowdown_status'] = 'UNVERIFIED'
 
 
-def readmit_external_execution(graph, native, env, inventory, cluster, geometry):
+def readmit_external_execution(graph, native, env, inventory, cluster, geometry, *, archive_context=None):
     """Recheck live capacity for the measured launch geometry."""
     from .launch import _pin_segmented_owner_weights
     from .segmented_profile import batch_profile_geometry
@@ -1484,6 +1484,11 @@ def readmit_external_execution(graph, native, env, inventory, cluster, geometry)
         plan = dict(plan, owner_cuts=None)
     if plan is not None and geometry.get('owner_weights') is not None:
         plan = _pin_segmented_owner_weights(plan, geometry['owner_weights'])
+    if plan is not None and archive_context is not None:
+        proof = readmit_hash_archive(geometry, plan, archive_context)
+        if proof is None:
+            return None
+        plan = dict(plan, hash_archive_readmission=proof)
     if (plan is None or not _execution_geometry_matches(
             plan, (geometry['shards'], geometry['batch']), len(inventory))
             or (geometry['admission'] is not None and batch_profile_geometry(plan) != geometry['admission']
