@@ -363,6 +363,43 @@ class LocalPilotResult:
             raise NativeSelectionError(selection, "COMPLETED_PILOT_COUNTS_INVALID")
         return key, held, report
 
+    def _completed_unrated(self, selection):
+        """Reuse a single completed local trial even if its controls timed out."""
+        from hashlib import sha256
+        from .execution_selection import _FULL_REASONS
+
+        key = selection.get("selected")
+        if (not key or key != selection.get("completed_candidate")
+                or selection.get("requested_result_contract", "LAYER_COUNTS") != "LAYER_COUNTS"
+                or selection.get("speed_status") != "UNVERIFIED"):
+            return None
+        if self.retained and self.retained[0] == key:
+            digest = self._first_counts_digest
+            _, held, report = self.retained
+        elif key in self.layouts:
+            digest, held, report = self.layouts[key]
+        elif self._challenger and self._challenger[0] == key:
+            digest, held, report = self._challenger[1:]
+        else:
+            return None
+        trials = [a for a in selection.get("attempts", ()) if a.get("candidate") == key
+                  and a.get("scope") == "FULL_BFS" and not a.get("reused_full_pilot")]
+        if len(trials) != 1 or not digest:
+            return None
+        trial = trials[0]
+        if (trial.get("comparison_excluded") or "external_trial" in trial or "external_trial" in report
+                or report.get("status") != "COMPLETE" or report.get("state_archive") is not None
+                or report.get("reason") not in _FULL_REASONS or report["reason"] != trial.get("reason")
+                or not report.get("layer_sizes") or report["layer_sizes"] != trial.get("layer_sizes")
+                or report["layer_sizes"] != selection.get("completed_candidate_layer_sizes")
+                or trial.get("rank_geometry") != selection.get("completed_candidate_geometry")
+                or not report.get("bfs_seconds") or report["bfs_seconds"] != trial.get("native_seconds")):
+            return None
+        if (digest != report.get("graph_digest") or (held / "states.json").is_symlink()
+                or sha256((held / "states.json").read_bytes()).hexdigest() != report.get("states_sha256")):
+            raise NativeSelectionError(selection, "COMPLETED_PILOT_COUNTS_INVALID")
+        return key, held, report
+
     def publish(self, selection):
         quota = selection is not None and selection.get("status") == "ARCHIVE_QUOTA_PREFIX"
         if quota:
@@ -378,7 +415,12 @@ class LocalPilotResult:
         # not the exact counts already produced by the ordinary plan.
         retained_base = (selection.get("status") == "PHYSICAL_PEAK_UNAVAILABLE"
                          and selection.get("selected") == "current" and "current" in self._capacity)
-        if measured or retained_base:
+        if selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED":
+            winner = self._completed_unrated(selection)
+            if winner is None:
+                return None
+            retained_base = True
+        elif measured or retained_base:
             winner = self._winner(selection)
             if winner is None:
                 return None
@@ -408,6 +450,8 @@ class LocalPilotResult:
         if retained_base:
             proof["production_result_source"] = "COMPLETED_UNRATED_LOCAL_PILOT"
         if key != selection["selected"] or not confirms_execution(proof, report):
+            if selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED":
+                return None  # Run the selected plan when its pilot cannot attest execution.
             raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
         if self.output.exists():
             raise FileExistsError(self.output)

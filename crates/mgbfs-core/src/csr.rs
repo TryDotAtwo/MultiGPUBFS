@@ -125,7 +125,9 @@ impl CsrDataset {
         let asset = self.assets.get(rank).ok_or("CSR_SHARD_RANK")?;
         let mut available = max_bytes;
         for part in self.assets.iter() {
-            available = available.checked_sub(part.spec.file_layout()?.2).ok_or("CSR_SNAPSHOT_BUDGET")?;
+            available = available
+                .checked_sub(part.spec.file_layout()?.2)
+                .ok_or("CSR_SNAPSHOT_BUDGET")?;
         }
         SealedCsrShard::sealed_snapshot(path, asset.spec, asset.sha256)
     }
@@ -231,7 +233,10 @@ impl SealedCsrShard {
         }
         // SAFETY: constant nul-terminated name. Take sole ownership of a successful fd.
         let fd = unsafe {
-            libc::memfd_create(b"csr-shard\0".as_ptr().cast(), libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC)
+            libc::memfd_create(
+                b"csr-shard\0".as_ptr().cast(),
+                libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+            )
         };
         if fd < 0 {
             return Err(io_error(std::io::Error::last_os_error()));
@@ -240,7 +245,8 @@ impl SealedCsrShard {
         if std::io::copy(&mut source.take(length), &mut file).map_err(io_error)? != length {
             return Err("CSR_SHARD_LENGTH".into());
         }
-        let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
         if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
             return Err(io_error(std::io::Error::last_os_error()));
         }
@@ -576,10 +582,12 @@ mod tests {
         assert!(data.sealed_rank(0, &file.0, length).is_err());
         let mut shard = snapshot.reopen_sealed().unwrap();
         let mut payload = Vec::new();
-        shard.stream_payload(&mut [0; 8], |_, bytes| {
-            payload.extend_from_slice(bytes);
-            Ok(())
-        }).unwrap();
+        shard
+            .stream_payload(&mut [0; 8], |_, bytes| {
+                payload.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(&payload[24..], &1u64.to_le_bytes());
     }
 

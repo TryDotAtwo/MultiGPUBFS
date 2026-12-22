@@ -1,9 +1,9 @@
 //! Single-host distributed launch worker. No CPU state generation or dedup.
 mod csr;
-pub(crate) use csr::clear_snapshot as clear_csr_snapshot;
 pub use crate::segmented_distributed_native::{
     explicit_csr_abi_ready, explicit_csr_local_abi_ready,
 };
+pub(crate) use csr::clear_snapshot as clear_csr_snapshot;
 pub use csr::run_rank as run_csr_rank;
 pub(crate) use csr::run_rank_resident as run_csr_rank_resident;
 
