@@ -785,7 +785,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                remote_control_seconds=0.0, counts_output=None, archive_output=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, _direct_counts_arm,
-                                      check_hash_dedup_receipt, choose_execution, execution_trial_bound)
+                                      _retain_fixed_capacity, check_hash_dedup_receipt, choose_execution,
+                                      execution_trial_bound)
     from .external_pilots import (
         ExternalTrialUnavailable, ResidentTrials, launch_trial, quota_archive_receipt, run_execution_trials,
     )
@@ -1101,6 +1102,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 pilot_depth=admission_depth or depth, excluded=excluded, admitted_fallback=admitted_fallback,
                 save_all_states=save_all_states, **options,
             )
+            # Scheduled cold-node cohorts call _compare_execution directly.
+            # Apply the same capacity decision as choose_execution before
+            # looking up the winning native trial and its admission geometry.
+            if schedule and admission_depth is None and not save_all_states:
+                selected, evidence = _retain_fixed_capacity(selected, evidence, dense_domains or {})
             if admission_depth is not None:
                 evidence.update(pilot_bound='EXTERNAL_ADMISSION_DEPTH', pilot_target_depth=admission_depth)
             elif depth is not None:
@@ -1123,7 +1129,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             if selected_plan is not None and (capacity_fallback or evidence.get("scope") == "EXTERNAL_ADMISSION_PREFIX"
                                               or evidence['status'] in {
                 'MEASURED', 'SMALL_NATIVE_COMPLETE', 'ARCHIVE_QUOTA_PREFIX', 'NO_ADMISSIBLE_MEMORY_GAIN',
-                'VERIFIED_FULL_PILOT', 'COMPLETION_FALLBACK_UNVERIFIED', DORMANT_MIXED_PULL_STATUS,
+                'VERIFIED_FULL_PILOT', 'COMPLETION_FALLBACK_UNVERIFIED', 'FIXED_DOMAIN_CAPACITY',
+                DORMANT_MIXED_PULL_STATUS,
             }):
                 from .segmented_profile import batch_profile_geometry
 

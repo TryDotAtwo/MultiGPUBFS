@@ -78,6 +78,48 @@ def test_cold_nodes_share_budget_between_reference_and_certified_push(tmp_path, 
     assert remote["candidates"] == [baseline, sparse] and "admission_depth" not in remote
 
 
+def test_scheduled_prefix_retains_fixed_coordinate_trial_geometry(tmp_path, monkeypatch):
+    import time
+
+    baseline = "balanced_default"
+    dense = "ranked_dense_affine_cyclic_sparse"
+    candidates = (baseline, "ranked_dense_affine_cyclic", dense)
+    inventory = [dict(hostname=name, physical_free_bytes=1024, cold_additional_reserve_bytes=0)
+                 for name in ("node-a", "node-b")]
+    cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=2), scratch=tmp_path,
+                              store=None, sequence=1, _local_device=lambda: 0)
+    graph = GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+    envs = {key: {} for key in candidates}
+    envs[dense] = {"MGBFS_EXPERIMENTAL_BITMAP": "1"}
+
+    def run_trials(_store, _rank, _world, end, _admit, _launch, choose, **_):
+        def probe(variant, cutoff):
+            bitmap = variant[0] == dense
+            plan = dict(shards=1, batch=64 if bitmap else 128, queue_capacity=256)
+            return dict(plan=plan, rank_plans=[plan] * 2, owner_cuts=[0, 1, 2]), dict(
+                status="INCOMPLETE", backend="EXPERIMENTAL_PERMUTATION_BITMAP" if bitmap
+                else "EXPERIMENTAL_SEGMENTED24")
+        return choose(end, probe)
+
+    def compare(graph, keys, preset, deadline, collect, **options):
+        assert options["pull_cohort"]["candidates"] == [baseline, dense]
+        rows = [dict(candidate=key, scope="MATCHED_PREFIX", layer_sizes=[1, 1],
+                     external_trial=collect(key, None, 1, deadline)["external_trial"])
+                for key in (baseline, dense)]
+        rows[1]["fixed_domain"] = dict(scope="RESIDENT_COORDINATE_PLANES", domain=15625)
+        return baseline, dict(attempts=rows, selected=baseline, status="MEASURED")
+
+    monkeypatch.setattr(external_pilots, "run_execution_trials", run_trials)
+    monkeypatch.setattr(distributed_launch, "_execution_prefix", lambda plan, report: report)
+    monkeypatch.setattr(execution_selection, "_compare_execution", compare)
+    result = distributed_launch.profile_external_execution(
+        graph, "native", envs, "balanced", baseline, inventory, cluster, time.perf_counter() + 110,
+        dense_domains=dict.fromkeys(candidates[1:], 15625))
+    assert result["selected"] == dense and result["evidence"]["selected_external_trial"] == 1
+    assert result["geometry"]["bitmap"] and result["geometry"]["batch"] == 64
+    assert result["geometry"]["admission"][0] is None
+
+
 @pytest.mark.parametrize("outcome", ["committed", "deadline", "wrong_prefix", "late"])
 def test_slow_remote_control_verifies_one_real_prefix_or_refuses(tmp_path, monkeypatch, outcome):
     # The observed cold setup and first commit took about 65 + 17 s.
