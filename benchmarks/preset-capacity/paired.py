@@ -64,22 +64,23 @@ def hold():
         available, total, block = ct.c_size_t(), ct.c_size_t(), ct.c_uint64()
         call("cuMemGetInfo_v2", ct.byref(available), ct.byref(total))
         initial = available.value
-        require(initial > TARGET, "Existing load already exceeds the pressure target")
-        held = initial - TARGET
+        held = initial - TARGET if len(sys.argv) == 2 else int(sys.argv[2 + i])
+        require(0 < held < initial, "Existing load already exceeds the pressure target")
         call("cuMemAlloc_v2", ct.byref(block), ct.c_size_t(held))
         call("cuMemsetD8_v2", block, 0, ct.c_size_t(held))
         call("cuCtxSynchronize")
         call("cuMemGetInfo_v2", ct.byref(available), ct.byref(total))
-        require(abs(available.value - TARGET) <= 4*MIB, "Cannot establish target pressure")
+        require(abs(available.value - (initial - held)) <= 4*MIB, "Cannot establish target pressure")
         devices.append(dict(device=i, device_sha256=sha256(uuid.raw).hexdigest(), name=name.value.decode(), pci=pci.value.decode(), total_bytes=total.value,
                             free_before_holder_bytes=initial, allocated_bytes=held, observed_free_bytes=available.value))
-    print(json.dumps(dict(pid=os.getpid(), target_free_bytes=TARGET, devices=devices)), flush=True)
+    print(json.dumps(dict(pid=os.getpid(), target_free_bytes=TARGET if len(sys.argv) == 2 else None, devices=devices)), flush=True)
     sys.stdin.buffer.read(1)
 
 
 @contextmanager
-def pressure():
-    worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--hold"],
+def pressure(allocations=()):
+    require(len(allocations) in (0, 2), "expected two device allocations")
+    worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--hold", *map(str, allocations)],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         line = worker.stdout.readline()
@@ -343,7 +344,7 @@ def measure(label):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--hold"]:
+    if sys.argv[1:2] == ["--hold"] and len(sys.argv) in (2, 4):
         hold()
     else:
         PRESET = sys.argv[1]
