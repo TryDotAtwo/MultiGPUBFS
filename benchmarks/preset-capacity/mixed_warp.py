@@ -41,7 +41,7 @@ if __name__ == "__main__":
                       MGBFS_DENSE_ADJACENT_RANK="0", MGBFS_SEGMENT_DENSE_RANK_PREFILTER="0")
     options = dict(memory_backend="permutation_bitmap", segment_strategy="atomic",
                    bitmap_frontier="dense", bitmap_owner_layout="cyclic", bitmap_pack4=False,
-                   transport="compact", shards=1, packet_slots=3, batch=65536, queue_capacity=524288)
+                   transport="compact", shards=1, packet_slots=3)
     graph, expected, previous, last = workload(6)
     with open_session(devices=(0, 1), tune="off", output_root=Path("session").resolve()) as session:
         warm, counts, _, _ = workload(3)
