@@ -74,15 +74,21 @@ if __name__ == "__main__":
                     reason=r.get("reason"), layers=result.layer_sizes, expected=expected,
                     exact_counts=exact, terminal=verify_terminal(result, n) if exact else {},
                     peak=peak, backend=r["backend"], api_s=wall, bfs_s=r.get("bfs_seconds"),
+                    layer_committed_seconds=r.get("layer_committed_seconds"),
+                    reached=sum(result.layer_sizes),
+                    states_per_second=((sum(result.layer_sizes)-1) / r["bfs_seconds"]
+                                       if exact and r.get("bfs_seconds") else None),
                     plan=selection.get("selected"), selection_status=selection.get("status"),
                     pilot_s=selection.get("pilot_selection_seconds_this_call"),
                     attempts=[{k: a.get(k) for k in ("candidate", "reason", "scope", "last_depth",
                                                      "commit_seconds", "wall_seconds", "comparison_excluded")}
                               for a in selection.get("attempts", [])],
                     ranks=[{k: rank.get(k) for k in ("bitmap_coordinate_codec", "bitmap_domain",
-                           "bitmap_owner_rows", "bitmap_storage_bits_per_state", "dense_pull_layers")} |
+                           "bitmap_owner_rows", "bitmap_storage_bits_per_state", "bitmap_storage_bytes",
+                           "dense_pull_layers", "bitmap_logical_owner")} |
                            {"direct_binary": bool(rank.get("bitmap_affine_binary_generation")),
                             "direct_sparse": bool(rank.get("bitmap_affine_sparse_generation")),
+                            "packets": (rank.get("packet_transport") or {}).get("submitted_packets"),
                             "tx_bytes": (rank.get("packet_transport") or {}).get("submitted_payload_bytes")}
                            for rank in r.get("segment_memory_by_rank", [])])
         Path("heisenberg.json").write_text(json.dumps(data))

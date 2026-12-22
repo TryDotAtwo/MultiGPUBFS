@@ -85,15 +85,22 @@ def measure(arm):
             result = run("timed")
             wall = perf_counter() - t
         require(result.status == "COMPLETE" and list(result.layer_sizes) == expected, "incorrect coverage")
+        # iter_ids validates owner bounds. Membership plus uniqueness and the
+        # exact layer count prove equality without scanning all N IDs per layer.
         for depth, count in enumerate(expected):
             actual = np.fromiter(result.iter_ids(depth), dtype=np.int64)
-            require(actual.size == count and np.array_equal(np.sort(actual), np.flatnonzero(distance == depth)),
+            actual.sort()
+            require(actual.size == count and np.all(actual[1:] > actual[:-1])
+                    and np.all(distance[actual] == depth),
                     f"incorrect set at depth {depth}")
         traffic = []
         for rank in result.rank_reports:
             packet = rank["segment_memory"].get("packet_transport") or {}
-            traffic.append({k: packet.get(k) for k in ("submitted_packets", "submitted_payload_bytes",
-                                                        "submitted_bytes", "submitted_descriptor_bytes")})
+            counters = {k: packet[k] for k in ("submitted_packets", "submitted_payload_bytes",
+                                                "submitted_bytes", "submitted_descriptor_bytes")}
+            require(counters["submitted_bytes"] == counters["submitted_payload_bytes"]
+                    + counters["submitted_descriptor_bytes"], "inconsistent peer traffic")
+            traffic.append(counters)
         stats = dict(source=data, backend=result.backend, layers=expected, exact_sets=True,
                      output_contract=result.report["result_contract"], bfs_s=result.bfs_seconds,
                      setup_s=result.setup_seconds, api_s=wall, peak=peak, sent_by_rank=traffic,
@@ -102,6 +109,7 @@ def measure(arm):
                      native_teps=data["reachable_edges"] / result.bfs_seconds,
                      api_teps=data["reachable_edges"] / wall,
                      states_per_second=(sum(expected)-1) / result.bfs_seconds,
+                     endpoints=result.report.get("csr_endpoint_selection"),
                      route=result.report.get("csr_packet_batching_selection"))
         Path(arm + ".json").write_text(json.dumps(stats, indent=2))
         print(arm, stats["native_teps"], wall, peak.get("peak_bytes_by_rank"), traffic, flush=True)
