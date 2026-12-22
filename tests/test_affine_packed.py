@@ -576,16 +576,19 @@ def test_selection_does_not_confuse_hash_coordinate_proof_with_measured_dense_ra
     assert selection["production_affine_packed_confirmed"] is False
 
 
-def _packed_recovery_arms(budget=64 << 20):
+def _packed_recovery_arms(budget=64 << 20, *, archive=False):
     graph = _matrix()
     caps = _features()
+    if archive:
+        caps.update({packed.PACKED_AFFINE_ARCHIVE_ABI: True, 'graph_save_all_states_v1': True,
+                     'graph_profile_state_archive_v1': True})
     packed_arm = policy.automatic_packed_affine_hash(
         graph, "maxmemory", caps, {}, {}, lambda: [dict(free_bytes=1 << 30)] * 2,
-        adapter="matrix", compact_allowed=True)
+        adapter="matrix", compact_allowed=True, save_all_states=archive)
     baseline = policy.TraversalMemory("segmented24", "batch", "ordinary", {})
     arms = policy.compile_traversal_arms(
         graph, "maxmemory", baseline, lambda _: baseline, caps, {}, balanced_key="current",
-        automatic=True, compact_allowed=True, save_all_states=False, world=2,
+        automatic=True, compact_allowed=True, save_all_states=archive, world=2,
         host_budget=lambda: budget, coordinate_arms=(packed_arm,))
     assert packed.PACKED_AFFINE_MAPPED_ARMS.isdisjoint(arms)
     return arms
@@ -691,23 +694,31 @@ def test_packed_mapped_is_only_proposed_for_live_readmission_after_vram_stop(fir
         assert pending[0] == key
 
 
-def test_packed_mapped_recovery_profile_needs_both_live_inputs_and_both_physical_proofs():
+@pytest.mark.parametrize("archive", [False, True])
+def test_packed_mapped_recovery_profile_needs_both_live_inputs_and_both_physical_proofs(archive):
     from multigpubfs.capacity_recovery import annotate_recovery, attempt_record, recovery_selection
     from multigpubfs.execution_selection import confirms_execution
     from multigpubfs.recovery_profile import recovery_arm, recovery_profile
 
     graph = _matrix()
-    arms = _packed_recovery_arms()
+    arms = _packed_recovery_arms(archive=archive)
     source, mapped = "hash_affine_packed_matrix", "hash_index_mapped"
-    arm = policy.mapped_packed_affine_recovery(arms[source], arms[mapped], save_all_states=False)
+    arm = policy.mapped_packed_affine_recovery(arms[source], arms[mapped], save_all_states=archive)
     key = arm.recipe.candidate
     selection = recovery_selection({}, key, arm)
-    report = dict(_report(arm.recipe.certificate), world=2, graph_digest=graph.digest(),
+    report = dict(_report(arm.recipe.certificate, archive=archive), world=2, graph_digest=graph.digest(),
                   backend="EXPERIMENTAL_SEGMENTED24", segment_strategy="batch",
                   reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 1, 2, 3, 1],
                   owner_cuts=[0, 1 << 31, 1 << 32],
                   rank_plans=[dict(world=2, capacity=256, shards=1, batch=16, queue_capacity=64,
                                    state_bytes=1, history_algorithm="HASH") for _ in range(2)])
+    if archive:
+        selection["requested_result_contract"] = "STATE_ARCHIVE"
+        report["state_archive"] = dict(archive_status="COMPLETE", completed_through_depth=4,
+            graph_digest=graph.digest(), state_encoding="signed_int64_le_vectors",
+            layer_sizes=report["layer_sizes"], state_width=graph.state_elements)
+        for plan in report["rank_plans"]:
+            plan.update(_admission(arm.recipe.certificate)["plan"])
     rows = report["segment_memory_by_rank"]
     for row in rows:
         row.update(admitted_batch=16, actual_queue_capacity=64, segment_strategy="batch",
@@ -718,16 +729,16 @@ def test_packed_mapped_recovery_profile_needs_both_live_inputs_and_both_physical
 
     def save():
         return recovery_profile(graph, report, selection, {**arms, key: arm}, preset="maxmemory",
-                                save_all_states=False, pressure=((1000, 20, True, 950),) * 2)
+                                save_all_states=archive, pressure=((1000, 20, True, 950),) * 2)
 
     assert save() is None
     rows[1]["hash_snapshot_mapped_host_installations"] = 2
     profile = json.loads(json.dumps(save()))
     admitted = dict.fromkeys(arms, True)
-    assert recovery_arm(profile, arms, admitted) == arm
-    assert recovery_arm(profile, _packed_recovery_arms(32 << 20), admitted) is None
+    assert recovery_arm(profile, arms, admitted, save_all_states=archive) == arm
+    assert recovery_arm(profile, _packed_recovery_arms(32 << 20, archive=archive), admitted, save_all_states=archive) is None
     for dependency in (source, mapped):
-        assert recovery_arm(profile, arms, {**admitted, dependency: False}) is None
+        assert recovery_arm(profile, arms, {**admitted, dependency: False}, save_all_states=archive) is None
     warm = dict(deepcopy(profile["evidence"]), reused=True, recovery_profile=profile)
     report.pop("capacity_recovery")
     assert confirms_execution(warm, report) and warm["speed_status"] == "UNVERIFIED"

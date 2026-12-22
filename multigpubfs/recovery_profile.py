@@ -79,7 +79,7 @@ def recovery_arm(profile, configs, admitted, *, world=None, env=None, cluster_bu
         source, mapped = key.removesuffix("_mapped"), "hash_index_mapped"
         if key in admitted or any(k not in configs or admitted.get(k) is not True for k in (source, mapped)):
             return None
-        arm = mapped_packed_affine_recovery(configs[source], configs[mapped], save_all_states=False)
+        arm = mapped_packed_affine_recovery(configs[source], configs[mapped], save_all_states=save_all_states)
         if arm is None or arm.recipe.candidate != key:
             return None
     elif key in _DYNAMIC and key not in configs:
@@ -98,6 +98,8 @@ def recovery_arm(profile, configs, admitted, *, world=None, env=None, cluster_bu
         return None
     if (key in PACKED_AFFINE_MAPPED_ARMS
             and evidence.get("hash_coordinate_recipes", {}).get(key) != arm.recipe.evidence()):
+        return None
+    if save_all_states and not _archive_matches_arm(profile["geometry"], key, arm):
         return None
     if profile.get("expanded_snapshot") is True:
         from .capacity_recovery import live_snapshot_arm
@@ -249,6 +251,16 @@ def confirm_recovery_profile(selection, report):
     return True
 
 
+def _archive_matches_arm(geometry, key, arm):
+    archive = geometry.get("hash_archive_recipe")
+    if not isinstance(archive, dict) or arm.memory.workers.cold_history is not None:
+        return False
+    if not arm.memory.workers.affine_packed:
+        return archive.get("packed_certificate") is None
+    return (key in PACKED_AFFINE_MAPPED_ARMS and arm.recipe.archive
+            and archive.get("packed_certificate") == arm.recipe.certificate)
+
+
 def recovery_profile(graph, report, selection, configs, *, preset, save_all_states, pressure):
     """Return a JSON-safe, non-recursive record of the actual final production attempt."""
     contract = "STATE_ARCHIVE" if save_all_states else "LAYER_COUNTS"
@@ -284,8 +296,7 @@ def recovery_profile(graph, report, selection, configs, *, preset, save_all_stat
     geometry = _cached_launch_geometry(report, arm, selection)
     if not native or not geometry or len(pressure) != report["world"]:
         return None
-    if save_all_states and (not geometry.get("hash_archive_recipe") or arm.memory.workers.cold_history is not None
-                            or key in PACKED_AFFINE_MAPPED_ARMS or arm.memory.workers.affine_packed):
+    if save_all_states and not _archive_matches_arm(geometry, key, arm):
         return None
     template = None
     if key in _DYNAMIC:
