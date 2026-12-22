@@ -1020,6 +1020,55 @@ static_assert(sizeof(DenseProductRankArgs) == 104);
 
 namespace {
 
+// Unfiltered full traversal emits exactly N IDs. Queue zero grows from
+// the left, queue one from the right: after the kernel, count[0] is the
+// first index of queue one. No order within a queue is consumed by Dense.
+// Never use this for filtered batches, where N is only an upper bound.
+template<bool Mixed, bool Interval>
+__global__ void dense_two_bucket_product_ranks(DenseProductRankArgs product) {
+    const auto args = product.base;
+    const uint32_t rows = args.parents * product.generators;  // host checked < INT_MAX
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t begin = Interval
+        ? mgbfs_interval_owner_begin(args.owner, 2, args.domain) : args.owner;
+    for (uint32_t base = blockIdx.x * blockDim.x + (threadIdx.x & ~31u);
+         base < args.parents; base += blockDim.x * gridDim.x) {
+        const uint32_t parent = base + lane;
+        const unsigned active = __ballot_sync(0xffffffffu, parent < args.parents);
+        if (parent >= args.parents) continue;
+        const uint64_t local = args.parent_locals[parent];
+        const bool valid = local < args.owner_rows;
+        const uint64_t rank = valid ? begin + local * (Interval ? 1 : 2) : 0;
+        for (uint32_t gen = 0; gen < product.generators; ++gen) {
+            uint64_t id;
+            if constexpr (Mixed) id = bitmap_mixed_rank_move(product.program, gen, rank);
+            else id = rank ^ product.program[gen];
+            const bool in_domain = id < args.domain;
+            if constexpr (Interval) {
+                if (in_domain) id = mgbfs_interval_owner_id(id, 2, args.domain);
+            }
+            const uint32_t owner = uint32_t(id & 1);
+            const uint32_t target = args.owner_map ? args.owner_map[owner] : owner;
+            // Keep all lanes participating even on a failed wave. Neither
+            // invalid destinations nor queue overflow may index past output.
+            if (!valid || !in_domain || target >= 2) atomicOr(args.error, 8u);
+            const unsigned right = __ballot_sync(active, target == 1);
+            const unsigned group = target == 1 ? right : active ^ right;
+            const uint32_t leader = __ffs(group) - 1;
+            const uint32_t n = __popc(group);
+            uint32_t offset = 0;
+            if (lane == leader) {
+                offset = atomicAdd(args.counts + (target == 1), n);
+                if (offset + n > args.queue_capacity) atomicOr(args.error, 1u);
+            }
+            offset = __shfl_sync(active, offset, leader);
+            const uint32_t start = target == 1 ? rows - offset - n : offset;
+            const uint32_t pos = start + __popc(group & ((1u << lane) - 1));
+            args.output[pos] = {id, 0, 0, 0, 0, 0};
+        }
+    }
+}
+
 template<bool MixedRadix, bool Interval = false, bool Weighted = false>
 __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32_t* keys,
                                            uint32_t* origins, uint64_t* identities,
@@ -1367,7 +1416,9 @@ void launch_rotation_prepare(DenseAdjacentRankArgs args, const uint32_t* program
 template<bool Weighted = false, class Prepare>
 int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, void* scratch,
                             size_t scratch_bytes, uint32_t max_output_rows, void* opaque_stream,
-                            Prepare prepare, DenseRoutePrefilter prefilter = {}) {
+                            Prepare prepare, DenseRoutePrefilter prefilter = {},
+                            const DenseProductRankArgs* binary_product = nullptr,
+                            bool mixed_product = false) {
     if (!generators || !args.world || args.world > 128 ||
         args.owner >= args.world || !args.shards || args.shards > 4096 || !args.queue_capacity ||
         !args.counts || !args.error)
@@ -1400,6 +1451,17 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
         return int(cudaErrorInvalidValue);
     status = cudaMemsetAsync(args.counts, 0, buckets * sizeof(uint32_t), stream);
     if (status != cudaSuccess || !children) return int(status);
+    if (binary_product && !filtered && args.world == 2 && args.shards == 1) {
+        const uint32_t blocks = std::min((args.parents + 255) / 256, 65535u);
+        if (!mixed_product) {
+            dense_two_bucket_product_ranks<false, false><<<blocks, 256, 0, stream>>>(*binary_product);
+        } else if (args.rank_layout == mgbfs_bitmap_mixed_rank_interval) {
+            dense_two_bucket_product_ranks<true, true><<<blocks, 256, 0, stream>>>(*binary_product);
+        } else {
+            dense_two_bucket_product_ranks<true, false><<<blocks, 256, 0, stream>>>(*binary_product);
+        }
+        return int(cudaGetLastError());
+    }
     auto* base = static_cast<char*>(scratch);
     auto* keys = reinterpret_cast<uint32_t*>(base + workspace.keys_in);
     auto* sorted_keys = reinterpret_cast<uint32_t*>(base + workspace.keys_out);
@@ -1485,7 +1547,7 @@ int route_dense_product(
             }
             dense_prepare_product_ranks<Mixed><<<blocks, 256, 0, route_stream>>>(
                 *input, keys, origins, ids, nullptr);
-        }, prefilter);
+        }, prefilter, (input->base.domain & (input->base.domain - 1)) ? nullptr : input, Mixed);
 }
 
 }  // namespace
