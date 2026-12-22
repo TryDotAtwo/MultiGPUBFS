@@ -2983,6 +2983,19 @@ def test_native_window_consensus_rejects_missing_cut_layers():
         path_search._agree_window_receipts([rank, missing])
 
 
+@pytest.mark.parametrize("layers", [
+    dict(layer_rows=[1, 2]),
+    dict(first_cut_length=1, last_cut_length=1, side_layer_rows=[[1, 2], [1, 2]]),
+])
+def test_stopped_window_requires_committed_files_through_claimed_length(layers):
+    rank = dict(status="INCOMPLETE", stop_reason="CUDA_MEMORY", graph_completed_through_depth=2,
+                lineage_peak_bytes=64, lineage_csr_bytes=48, **layers)
+    with pytest.raises(RuntimeError, match="NATIVE_WINDOW_CONSENSUS_MISMATCH"):
+        path_search._agree_window_receipts([rank], max_length=2)
+    exhausted = dict(rank, status="COMPLETE", stop_reason=None)
+    assert path_search._agree_window_receipts([exhausted], max_length=2)["graph_completed_through_depth"] == 2
+
+
 def test_native_window_cannot_report_complete_for_a_short_prefix(tmp_path, monkeypatch):
     from multigpubfs import launch
 

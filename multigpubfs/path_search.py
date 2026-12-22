@@ -813,11 +813,17 @@ def _agree_window_receipts(replies, *, bidirectional=None, max_length=None):
             earliest, last = first["first_cut_length"], first["last_cut_length"]
             if not nonnegative(earliest):
                 raise ValueError
+            # Only a completed run can certify an empty tail by exhaustion.
+            # A stopped run needs a published join for each claimed length.
+            if status == "INCOMPLETE" and confirmed is not None and confirmed >= earliest and last != confirmed:
+                raise ValueError
             if last is not None and (
                 not nonnegative(last) or confirmed is None or not earliest <= last <= confirmed
                 or sizes[0] <= last // 2 or sizes[1] <= (last + 1) // 2
             ):
                 raise ValueError
+        elif status == "INCOMPLETE" and confirmed is not None and sizes[0] <= confirmed:
+            raise ValueError
     except (KeyError, TypeError, ValueError) as error:
         raise RuntimeError("NATIVE_WINDOW_CONSENSUS_MISMATCH") from error
     return {"ranks": replies, **{key: first[key] for key in fields}}
