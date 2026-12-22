@@ -3934,6 +3934,21 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
         assert seen == ["current", "ranked_dense", product, push, pull]
         assert measured["screening_stop"] == "COMPLETE_MIXED_FAMILY"
         assert winner == pull
+
+        # The reference expires before the first pull layer. Its 0.9s
+        # committed prefix beats complete Push (1s) but loses to Pull (0.7s).
+        def timed_reference(key, target, depth, end):
+            if key != "current":
+                return cold(key, target, depth, end)
+            return dict(status="INCOMPLETE", reason="DEADLINE", layer_sizes=sizes[:11],
+                        bfs_seconds=1.4, layer_committed_seconds=[0.09*i for i in range(11)])
+
+        winner, measured = choose_execution(
+            graph, wide, "balanced", monotonic() + 110, timed_reference,
+            dense_domains=dict.fromkeys((product, push, pull), domain),
+        )
+        assert winner == pull and measured["scope"] == "FULL_BFS"
+        assert measured["completed_faster_than_reference"]["completed_native_seconds"] == 0.7
     elif final_pull == "different-owner":
         assert evidence["mixed_pull_comparison"] == "CONTROL_GEOMETRY_UNVERIFIED"
 

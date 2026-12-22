@@ -4271,13 +4271,21 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             faster = [row for row in comparable if row["scope"] == "FULL_BFS"
                       and base not in scoped and row["candidate"] not in scoped
                       and row["native_seconds"] is not None and row["native_seconds"] < lower_bound]
-            if faster:
-                fastest = min(faster, key=lambda row: row["native_seconds"])
+            # A dependent plan may beat the bound even when its own
+            # standalone control does not. Compare the whole family first.
+            # Only the measured winner must beat the timed reference.
+            controls = faster
+            if not faster and evidence.get("screening_stop") == "COMPLETE_MIXED_FAMILY":
+                controls = [row for row in comparable if row["scope"] == "FULL_BFS"
+                            and base not in scoped and row["candidate"] not in scoped
+                            and row["native_seconds"] is not None]
+            if controls:
+                fastest = min(controls, key=lambda row: row["native_seconds"])
                 unmeasured = {"candidate": base, "reason": reference["reason"]}
                 # The elapsed reference is only a lower bound. Among fully
                 # completed trials we can still verify each layout, filter
                 # and transfer against its own measured control. Start with
-                # a standalone plan that has already beaten the bound.
+                # a standalone plan. It is not necessarily the winner.
                 finished = [fastest, *(row for row in comparable
                                       if row is not fastest and row["scope"] == "FULL_BFS"
                                       and row["native_seconds"] is not None
@@ -4285,7 +4293,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                       and row["candidate"] not in archive_reductions
                                       and row["candidate"] != LOOP_FREE_HASH_ARM)]
                 if len(finished) > 1:
-                    selected, decision = _choose_measured(preset, finished, dict(evidence), stamps)
+                    selected, decision = _choose_measured(preset, [dict(row) for row in finished], dict(evidence), stamps)
                     if decision["status"] == "MEASURED" and reports[selected]["native_seconds"] < lower_bound:
                         decision.pop("speed_status", None)
                         decision.update(unmeasured_baseline=unmeasured, completed_faster_than_reference={
@@ -4295,11 +4303,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             "complete_control": fastest["candidate"],
                         })
                         return finish(selected, decision)
-                return finish_completed(fastest, unmeasured, completed_faster_than_reference={
-                    "reference_committed_depth": reference["last_depth"],
-                    "reference_seconds_lower_bound": lower_bound,
-                    "completed_native_seconds": fastest["native_seconds"],
-                })
+                if faster:
+                    return finish_completed(fastest, unmeasured, completed_faster_than_reference={
+                        "reference_committed_depth": reference["last_depth"],
+                        "reference_seconds_lower_bound": lower_bound,
+                        "completed_native_seconds": fastest["native_seconds"],
+                    })
         comparable = _align_balanced_prefixes(comparable, stamps)
     selected, decision = _choose_measured(preset, comparable, evidence, stamps)
     if admitted_fallback and decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE"}:
