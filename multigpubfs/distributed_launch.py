@@ -881,8 +881,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 _rank_launch_config(plan, digest, bitmap=bitmap, depth=depth, save_all_states=save_all_states), env,
             )
             request = {'recipe': key, 'native_config': config, 'soft_deadline': soft_deadline}
-            from .execution_selection import _RECOVERY_HASH_ARMS
-            if ((archive_recovery and key in _RECOVERY_HASH_ARMS and not bitmap
+            from .execution_selection import PACKED_AFFINE_ARMS, _RECOVERY_HASH_ARMS
+            if ((archive_recovery and (key in _RECOVERY_HASH_ARMS or key in PACKED_AFFINE_ARMS) and not bitmap
                  and 'MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH' not in env)
                     or (retain_counts and not trial_plans and key == 'balanced_default')
                     or (retain_winner and 'MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH' not in env)):

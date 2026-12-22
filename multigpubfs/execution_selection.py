@@ -1542,7 +1542,7 @@ _EXTERNAL_ARCHIVE_RECOVERY = "CAPACITY_COMPLETED_EXTERNAL_ARCHIVE"
 def _recovery_matches(trials, key, sizes, *, external=False):
     # Duplicate actions preserve traversal layers. Their labels still matter
     # to path enumeration, which never uses this traversal shortcut.
-    if len(trials) < 2 or key not in _RECOVERY_HASH_ARMS:
+    if len(trials) < 2 or (key not in _RECOVERY_HASH_ARMS and not (external and key in PACKED_AFFINE_ARMS)):
         return False
     first = trials[0]
     prefix = first.get("capacity_prefix_layer_sizes")
@@ -1568,6 +1568,9 @@ def _completed_reference_result(selection, expected):
         if not _recovery_matches(trials, key, expected, external=external):
             return False
         trial = trials[-1]
+        if key in PACKED_AFFINE_ARMS and (not trial.get("affine_packed")
+                or trial["affine_packed"] != selection.get("selected_affine_packed")):
+            return False
         if key in HASH_DEDUP_ARMS and (
                 trial.get("recovery_segment_strategy") not in ("atomic", "warp", "batch")
                 or trial["recovery_segment_strategy"] != selection.get("launch_segment_strategy")):
@@ -3233,7 +3236,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None, capture_counts=None,
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
-                     finalist_seconds=None, product_screen=()):
+                     finalist_seconds=None, product_screen=(), recovery_reference=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3533,7 +3536,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             if (proof is not None and proof["state_width"] == graph.state_elements
                                     and capture(graph, candidate, Path(arm) / "result", report)):
                                 held_quota = proof
-                        elif (index and allow_small_completion and preset == "maxmemory"
+                        elif (index and (allow_small_completion or recovery_reference is not None)
+                              and preset == "maxmemory"
                               and capture is not None and report.get("status") == "COMPLETE"
                               and ((base == "current" and "external_trial" not in report)
                                    or (base == "balanced_default"
@@ -3542,8 +3546,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                        and _rank_geometry(report) and _admitted_batches(report)
                                        and _admitted_queue_capacities(report) and not _partial_admission(report)))
                               and report.get("reason") in _FULL_REASONS
-                              and _recovery_matches(evidence["attempts"], candidate, report["layer_sizes"],
+                              and _recovery_matches(([recovery_reference] if recovery_reference is not None else [])
+                                                    + evidence["attempts"], candidate, report["layer_sizes"],
                                                     external="external_trial" in report)
+                              and (candidate not in PACKED_AFFINE_ARMS or packed_affine_execution_evidence(
+                                  report, hash_recipes.get(candidate, {}).get("coordinate_certificate"),
+                                  archive=save_all_states) is not None)
                               and (candidate not in HASH_DEDUP_ARMS
                                    or (strategy := _hash_dedup_strategy(report)) is not None)
                               and (candidate not in HASH_REDUCED_GENERATOR_ARMS or (
@@ -5287,10 +5295,21 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
         )
         screening["certified_screen_depth"] = screen_depth
         screening["certified_final_depth"] = final_depth
+    # A short screening slot can expire before any alternate finishes.
+    # Preserve the original external stop as the comparison anchor. Only
+    # fresh complete results may own files in the current rank directories.
+    first = next(iter(screening["attempts"]), {})
+    if (preset == "maxmemory" and first.get("candidate") == "balanced_default"
+            and first.get("external_trial") == 0 and pilot_capacity_stop(first)):
+        options["recovery_reference"] = first
     selected, final = _compare_execution(
         graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),
     )
+    if final.get("final_round_skipped") in (_EXTERNAL_RECOVERY, _EXTERNAL_ARCHIVE_RECOVERY):
+        return selected, dict(final, candidates=list(candidates), screening=screening, final_round=final,
+                              attempts=[*screening["attempts"], *final["attempts"]],
+                              seconds=monotonic() - started)
     final_inconclusive = final["status"] in {
         "INCONCLUSIVE", "ADMISSION_ONLY_UNVERIFIED", "PHYSICAL_PEAK_UNAVAILABLE",
     }
