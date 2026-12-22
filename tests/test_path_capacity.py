@@ -588,6 +588,14 @@ def test_path_preseed_admission_has_no_synthetic_layer(tmp_path, monkeypatch, re
     assert sorted(tuple(row["generator_ids"]) for row in result.iter_paths()) == sorted(expected)
 
 
+@pytest.mark.parametrize("committed", [None, 8])
+def test_retained_spill_exceeds_worker_peak(tmp_path, committed):
+    row = dict(lineage_peak_bytes=512, lineage_csr_bytes=8, lineage_bytes=committed)
+    (tmp_path / "edges").write_bytes(bytes(8))
+    (tmp_path / "spill.tmp").write_bytes(bytes(592))
+    assert path_capacity._retained_lineage(tmp_path, row) == 600
+
+
 @pytest.mark.parametrize("case", ["complete", "shorter", "disk"])
 def test_window_floor_accounts_for_both_retained_generations(tmp_path, monkeypatch, resources, case):
     pytest.importorskip("pyarrow")

@@ -239,15 +239,14 @@ def _retained_lineage(root, receipt):
 
     peak = receipt["lineage_peak_bytes"]
     committed = receipt.get("lineage_bytes")
-    if type(committed) is not int or not receipt["lineage_csr_bytes"] <= committed <= peak:
-        return peak
+    verified = type(committed) is int and receipt["lineage_csr_bytes"] <= committed <= peak
     # Native rank output is flat except for per-layer CSR directories.
     # Count logical file lengths, as in native Lineage. Never read the edges.
     total = 0
     pending = [root]
     try:
         if root.is_symlink():
-            return peak
+            return max(peak, total)
         while pending:
             path = pending.pop()
             with os.scandir(path) as entries:
@@ -258,10 +257,12 @@ def _retained_lineage(root, receipt):
                     elif path == root and entry.is_dir(follow_symlinks=False):
                         pending.append(entry.path)
                     else:
-                        return peak
+                        return max(peak, total)
     except OSError:
-        return peak
-    return total if committed <= total <= peak else peak
+        return max(peak, total)
+    # Spill files can outlive the worker's accounting. An observed excess
+    # always counts, even for an older worker without a committed byte count.
+    return total if verified and total >= committed else max(peak, total)
 
 
 def _lineage_replay_floor(receipt, charges):
@@ -718,7 +719,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         previous = history["attempts"][0]["lineage_peak_bytes_by_rank"]
         retained = plan.get("retained_lineage_bytes_by_rank", previous)
         history["attempts"][0]["retained_lineage_bytes_by_rank"] = retained
-        history["lineage_peak_upper_bound_bytes"] = sum(previous)
+        history["lineage_peak_upper_bound_bytes"] = sum(
+            max(charge, peak) for charge, peak in zip(retained, previous, strict=True))
 
     # A graph-plan refusal already tested minimum storage. A launched
     # generation can instead fail while allocating a larger packet.
@@ -824,6 +826,10 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                 votes = store.get(f"{key}/all")
             charges = [v["charge"] for v in votes]
             attempt["retained_lineage_bytes_by_rank"] = charges
+            history["lineage_peak_upper_bound_bytes"] = max(
+                history["lineage_peak_upper_bound_bytes"], sum(retained) + sum(
+                    max(charge, peak) for charge, peak in zip(
+                        charges, attempt["lineage_peak_bytes_by_rank"], strict=True)))
             retained = [a + b for a, b in zip(retained, charges, strict=True)]
             free = min(v["free"] for v in votes)
             if free <= 0:
