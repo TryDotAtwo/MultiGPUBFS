@@ -12,6 +12,27 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev70
+
+The Python planner keeps warm workers eligible when the cold reserve
+would leave zero bytes for the graph. For permutation graphs, maxmemory
+can rule out a retry when even an optimistic storage limit cannot hold
+a proven lower bound on the states reachable through the next depth.
+The planner uses disjoint move supports and chains of fixed symbols or
+symbol sets. It takes the larger bound, since the two counts can overlap.
+Disk and VRAM checks share this calculation for the same graph and depth.
+Live admission still checks the actual resources for every plan.
+
+Before starting external CSR workers, ranks must agree on the packet
+format, TX/RX slot counts and routing policy. For CSR_CLUSTER_WIRE_MISMATCH
+check MGBFS_SEGMENT_CSR_HEADERLESS, MGBFS_SEGMENT_PACKET_RING_SLOTS and
+MGBFS_SEGMENT_PACKET_RX_SLOTS on the reported rank against rank zero.
+For CSR_CLUSTER_ROUTE_POLICY_MISMATCH check the CSR tuning overrides on
+each rank. The result records the requested geometry in csr_wire_plan.
+These checks do not require identical local edge distributions.
+
+The CUDA binaries and component index are unchanged from dev69.
+
 ## Changes in dev69
 
 After a complete external maxmemory recovery, a session can reuse the
