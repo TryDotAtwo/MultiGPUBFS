@@ -340,6 +340,25 @@ def test_complete_allocation_survives_short_prefix_race(preset):
     assert not confirms_execution(selection, production)
 
 
+def test_resident_coordinate_planes_require_full_allocation_on_every_rank():
+    from multigpubfs.execution_selection import _fixed_coordinate_planes, _retain_fixed_capacity
+
+    domain = 1 << 29
+    phase = dict(generation="compact-xor", domain=domain, certificate={"domain": domain})
+    ranks = [dict(bitmap_logical_owner=i, resident_codec="dense-ranked-v1", bitmap_frontier="dense",
+                  bitmap_domain=domain, bitmap_owner_page=0, bitmap_owner_rows=domain // 2,
+                  rows_per_bank=domain // 2, bitmap_storage_bits_per_state=3,
+                  bitmap_storage_bytes=3 * domain // 16, capacity_limit_per_rank=None) for i in (1, 0)]
+    report = dict(world=2, segment_memory_by_rank=ranks)
+    proof = _fixed_coordinate_planes(report, phase)
+    assert proof["owners"] == [1, 0]
+    trial = dict(candidate="dense", fixed_domain=proof, scope="MATCHED_PREFIX", layer_sizes=[1, 28])
+    choice, selection = _retain_fixed_capacity("current", dict(attempts=[trial]), {"dense": domain})
+    assert choice == "dense" and selection["speed_status"] == "UNVERIFIED"
+    ranks[1]["bitmap_storage_bytes"] -= 8
+    assert _fixed_coordinate_planes(report, phase) is None
+
+
 def test_fixed_allocation_cannot_replace_completed_or_proven_plan():
     from multigpubfs.execution_selection import _retain_fixed_capacity
 

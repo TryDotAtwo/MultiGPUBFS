@@ -1153,6 +1153,37 @@ def _same_dense_launch_shape(measured, live):
     return True
 
 
+def _fixed_coordinate_planes(report, phase):
+    """Only certified direct Push with all resident planes and no per-rank cap."""
+    if (not phase or phase.get("generation") not in ("compact-xor", "compact-mixed")
+            or not phase.get("certificate") or phase.get("pull") or phase.get("layout_request_digest")
+            or report.get("state_archive") is not None):
+        return None
+    ranks = report.get("segment_memory_by_rank") or ()
+    domain = phase.get("domain")
+    if type(domain) is not int or not ranks or len(ranks) != report.get("world"):
+        return None
+    owners = []
+    bits = ranks[0].get("bitmap_storage_bits_per_state")
+    if bits not in (2, 3):
+        return None
+    for rank in ranks:
+        owner = rank.get("bitmap_logical_owner")
+        if type(owner) is not int or not 0 <= owner < len(ranks) or owner in owners:
+            return None
+        rows = domain // len(ranks) + (owner < domain % len(ranks))
+        size = 8 * ((rows + 31) // 32 if bits == 2 else 3 * ((rows + 63) // 64))
+        if (rows < 1 or rank.get("resident_codec") != "dense-ranked-v1"
+                or rank.get("bitmap_frontier") != "dense" or rank.get("bitmap_domain") != domain
+                or rank.get("bitmap_owner_layout", "cyclic") != "cyclic" or rank.get("bitmap_owner_page") != 0
+                or rank.get("bitmap_owner_rows") != rows or rank.get("rows_per_bank") != rows
+                or rank.get("bitmap_storage_bits_per_state") != bits or rank.get("bitmap_storage_bytes") != size
+                or rank.get("capacity_limit_per_rank", 0) is not None or rank.get("dense_archive") is not None):
+            return None
+        owners.append(owner)
+    return dict(scope="RESIDENT_COORDINATE_PLANES", domain=domain, bits=bits, owners=owners)
+
+
 def _dense_xor_allocation(report, phase):
     """Bind realized storage, separately from the generic planner's hash row estimate.
 
@@ -2962,6 +2993,10 @@ def confirms_execution(selection, report):
     elif selection["status"] == "FIXED_DOMAIN_CAPACITY":
         proof = selection.get("selected_fixed_domain")
         actual_proof = report.get("orbit_full_domain_allocation")
+        if isinstance(proof, dict) and proof.get("scope") == "RESIDENT_COORDINATE_PLANES":
+            actual_proof = _fixed_coordinate_planes(report, coordinate_phase)
+            if proof != actual_proof:
+                return False
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         if (not expected or not isinstance(proof, dict) or not isinstance(actual_proof, dict)
                 or requested_contract == "STATE_ARCHIVE" or report.get("state_archive") is not None
@@ -3804,6 +3839,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "CYCLIC_PHASE_RANK_PLAN_NOT_VERIFIED"
                     continue
                 attempt["cyclic_phase_rank"] = phase
+                if (not save_all_states and candidate not in _ADAPTATION_REQUIRES_CONTROL
+                        and candidate not in DENSE_COLOR_ARMS and candidate not in _RANK_PREFILTER_CONTROLS
+                        and candidate not in _DENSE_PULL_CONTROLS):
+                    planes = _fixed_coordinate_planes(report, phase)
+                    if planes:
+                        attempt["fixed_domain"] = planes
                 if preset == "balanced" and not save_all_states:
                     allocation = _dense_xor_allocation(report, phase)
                     if allocation:
