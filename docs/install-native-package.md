@@ -14,6 +14,10 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 ## Changes in dev64
 
+The [installed package check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50950414353)
+ran the public archive and window APIs and loaded both SM86 and universal
+components on a CPU runner. Physical GPU measurements below use earlier builds.
+
 Update every rank together. This preview keeps the dev63 native components.
 After all ranks retire before the first layer, maxmemory checks the output
 directory of the selected retry. A busy directory belonging to a different
@@ -206,10 +210,11 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev63-a9f93b0/multigpubfs-0.2.0.dev63-py3-none-any.whl#sha256=b90af1933faddc991817b240c472bdd74726e01ab16f57e3237b79b56c694ffd"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev63"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev64-15a0903/multigpubfs-0.2.0.dev64-py3-none-any.whl#sha256=37ff435744fb455697ded37dc1e7ead30420dfd3f8ee2b179ed3d56b39b21653"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev64"
 ```
 
+For route queries, use `[cayleypy,search]` in the second command to include PyArrow.
 Restart the Python process or notebook kernel. To check the installed Python
 revision independently of the CUDA build, run
 
@@ -221,7 +226,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `a9f93b038d071f892da04c7648b156d0833f5914`.
+The wheel pins Python revision `15a09036e58cdf3d899f37280caa0e6830311484`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components

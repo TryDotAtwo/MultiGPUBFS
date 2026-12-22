@@ -1527,7 +1527,25 @@ For detected exact dihedral ranks, `maxmemory` considers a packed two-bit arena.
 The local selector derives distinct cyclic coordinate systems from the actual permutation generators. It can compare them with ranked Dense and with owner layouts proposed by the common graph sample. The native rotation kernel compiles adjacent exchanges into Lehmer digit updates when the exchange leaves the anchor fixed. All other moves retain the exact decoded step. Set `MGBFS_ORBIT_DIRECT_STEPS=0` to use decoded steps throughout. Ranked Dense with cyclic ownership and compact transport can expand independent position components directly in their exact product coordinates. Binary swap components use XOR masks. Other small components use bounded exact tables for the digits a generator changes. Remote packets carry destination-local IDs. Unsupported coordinate plans use the materialized expansion. On one GPU, eligible direct-ranked plans use the same generation with local owner delivery. They keep the exact bitmap and bounded producer tile, with no peer packet slots or packet control connection. With state archiving enabled, the runtime decodes each committed frontier into the existing bounded archive writer and reports the archived prefix separately if it reaches the disk limit. Set `MGBFS_DENSE_PRODUCT_RANK=0` for a controlled comparison.
 
 
-The executable advertises separate capabilities for forward and bidirectional `nearest` and `window` through `key-info`. For a supported multi-GPU build, the segmented route engine uses compact packet exchange and exact owner indexes. Explicit `MGBFS_SEGMENT_NEAREST_V1=1` and `MGBFS_SEGMENT_WINDOW_V1=1` require those paths and at least two GPUs. A one-rank request for segmented nearest raises `NATIVE_PATH_SEGMENTED_NEAREST_REQUIRES_MULTIPLE_GPUS`, including when the session discovers the device count automatically. Leave the segmented flags unset for automatic selection. Setting `MGBFS_NATIVE_DISTRIBUTED_NEAREST=0` disables distributed native dispatch. A session raises `NATIVE_PATH_NO_COMPATIBLE_PLAN` when no exact path plan is available. If `window` proves the shortest distance but its next native workspace exceeds available VRAM, `INCOMPLETE` preserves the distance and witness with no confirmed output lengths. Both presets use the same exact route engine. The `maxmemory` route preset caps the native batch at 8,192 source rows. The capacity and slowdown comparison for paths is `UNVERIFIED`.
+The executable advertises separate capabilities for forward and bidirectional `nearest` and `window` through `key-info`. For a supported multi-GPU build, the segmented route engine uses compact packet exchange and exact owner indexes. Explicit `MGBFS_SEGMENT_NEAREST_V1=1` and `MGBFS_SEGMENT_WINDOW_V1=1` require those paths and at least two GPUs. A one-rank request for segmented nearest raises `NATIVE_PATH_SEGMENTED_NEAREST_REQUIRES_MULTIPLE_GPUS`, including when the session discovers the device count automatically. Leave the segmented flags unset for automatic selection. Setting `MGBFS_NATIVE_DISTRIBUTED_NEAREST=0` disables distributed native dispatch. A session raises `NATIVE_PATH_NO_COMPATIBLE_PLAN` when no exact path plan is available. If `window` proves the shortest distance but its next native workspace exceeds available VRAM, `INCOMPLETE` preserves the distance and witness with no confirmed output lengths. Both presets use the same exact route engine. The `maxmemory` route preset caps the native batch at 8,192 source rows. The batch limit does not guarantee that a particular query will fit.
+
+A [dev63 comparison on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/a3ab7c45d4c1b8e921e3859b84c5f82f7b8f4887/docs/acceptance/2026-12-22-path-presets)
+measured one warmed forward call per preset and query. The [reproduction script](../benchmarks/preset-capacity/paths.py)
+uses the installed package. Run it from a fresh directory with two visible GPUs and the `search` extra installed.
+
+| Request | Balanced API time | Maxmemory API time | Balanced peak MiB per GPU | Maxmemory peak MiB per GPU |
+|---|---:|---:|---:|---:|
+| Nearest, distance 24 | 0.686 s | 2.210 s | 1347 / 1345 | 1287 / 1285 |
+| Window, distance 22, no extra steps | 3.334 s | 3.938 s | 1041 / 1041 | 823 / 823 |
+
+Both presets found a shortest word in nearest. Both returned exactly the two optimal
+label sequences in window and agreed on every rank's counts at all 23 lengths.
+The measured API time excludes subsequent iteration over the returned paths.
+NVML sampled device-wide usage every 5 ms. After warmup each GPU already held
+885 MiB for balanced and 693 MiB for maxmemory. The difference in peak usage
+therefore includes the cost of keeping the session ready. Neither request needed
+a restart. Capacity beyond balanced and the slowdown of a recovery remain
+`UNVERIFIED` for this comparison.
 
 ## Profile Registry and Atlas
 
