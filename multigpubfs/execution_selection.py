@@ -3494,6 +3494,22 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 reference_reserve = int(not pull_cohort and timed_count >= 5 and base in remaining)
                 weight = 1 + (reference_reserve if candidate == base else 0)
                 phase_end = now + (deadline - now - 0.5) * weight / (len(remaining) + reference_reserve)
+                # A capacity-stopped reference consumed only part of the graph.
+                # Give one fresh replacement up to two weighted shares, bounded
+                # by twice the observed cost. Keep the screen deadline intact.
+                if (index == 1 and timed_count >= 5 and not pull_cohort and preset == "maxmemory"
+                        and allow_small_completion and base == order[0] == "balanced_default"
+                        and (capture_archive if save_all_states else capture_counts) is not None
+                        and (candidate in _RECOVERY_HASH_ARMS or candidate in PACKED_AFFINE_ARMS)):
+                    first = evidence["attempts"][0]
+                    cost = _seconds(first.get("wall_seconds"))
+                    if (cost and first.get("external_trial") == 0 and pilot_capacity_stop(first)
+                            and not first.get("reused_full_pilot")):
+                        limit = min(2 * cost, 2 * (deadline - now - 0.5) / (len(remaining) + 1))
+                        if now + limit > phase_end:
+                            attempt["capacity_reference_wall_seconds"] = cost
+                            phase_end = now + limit
+                            attempt["budget_seconds"] = limit
                 if finalist_seconds is not None:
                     phase_end = min(phase_end, now + finalist_seconds)
                 if pull_cohort or finalist_seconds is not None:

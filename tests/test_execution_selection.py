@@ -5520,3 +5520,33 @@ def test_maxmemory_retains_complete_local_archive_after_capacity_stop(active):
     assert proof["speed_status"] == "UNVERIFIED" and confirms_execution(proof, full)
     proof["attempts"][0]["capacity_prefix_layer_sizes"][-1] += 1
     assert not confirms_execution(proof, full)
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_external_recovery_share_requires_observed_capacity_stop(monkeypatch, stopped):
+    from multigpubfs import execution_selection as selection
+
+    now = [monotonic()]
+    monkeypatch.setattr(selection, "monotonic", lambda: now[0])
+    deadline = now[0] + 30.5
+    arms = ("balanced_default", "capacity_default", "other", "fast", "low_peak")
+
+    class Observed(Exception):
+        pass
+
+    def probe(key, target, depth, cutoff):
+        if key == "balanced_default":
+            now[0] += 6
+            report = dict(_prefix_report(16, 1.), external_trial=0)
+            if stopped:
+                report.update(reason="RESOURCE_10", segment_memory_by_rank=[
+                    dict(resource_detail=dict(reason="segment_budget", completed_depth=16))])
+            return report
+        assert key == "capacity_default"
+        # 24 s remain after control and reserve, shared among four trials.
+        assert cutoff - now[0] == pytest.approx(9.6 if stopped else 6)
+        raise Observed
+
+    with pytest.raises(Observed):
+        selection._compare_execution(_binary_graph(), arms, "maxmemory", deadline, probe,
+                                     pilot_depth=16, capture_counts=lambda *args: False)
