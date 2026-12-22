@@ -639,6 +639,31 @@ def _verified_counts_trial(selection, key, index):
     return rows[0]
 
 
+def _recovered_counts_trial(selection, held):
+    from .execution_selection import _EXTERNAL_RECOVERY, _recovery_matches
+
+    index = held.get('trial')
+    key = held.get('candidate')
+    report = held.get('report') or {}
+    rows = selection.get('attempts') or ()
+    if (selection.get('final_round_skipped') != _EXTERNAL_RECOVERY
+            or selection.get('status') != 'SMALL_NATIVE_COMPLETE' or selection.get('reused')
+            or selection.get('completed_pilot_preset') != 'maxmemory'
+            or selection.get('speed_status') != 'UNVERIFIED'
+            or type(index) is not int or index <= 0 or index != selection.get('selected_external_trial')
+            or key != selection.get('selected') or held.get('backend') != 'EXPERIMENTAL_SEGMENTED24'
+            or report.get('backend') != held['backend'] or report.get('status') != 'COMPLETE'
+            or not _recovery_matches(rows, key, report.get('layer_sizes', []), external=True)):
+        return None
+    row = rows[-1]
+    if (row.get('external_trial') != index or row.get('candidate') != key
+            or row.get('layer_sizes') != report.get('layer_sizes') or row.get('reason') != report.get('reason')
+            or any(not row.get(k) or row[k] != selection.get('selected_' + k) for k in (
+                'rank_geometry', 'admitted_batches', 'admitted_queue_capacities'))):
+        return None
+    return row
+
+
 def _direct_counts_trial(selection, held):
     """A completed Push can own the answer without winning a timing comparison."""
     from .execution_selection import _SHORT_EXTERNAL_DIRECT_COUNTS, _direct_counts_arm, _seconds
@@ -694,6 +719,10 @@ def publish_external_counts(graph, output, selection, completed_counts, *, rank,
         if (trial is None or report.get('status') != 'COMPLETE'
                 or report.get('reason') != trial['reason'] or report.get('layer_sizes') != trial['layer_sizes']
                 or report.get('backend') != completed_counts.get('backend')):
+            raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
+    elif direct and preset == 'maxmemory':
+        trial = _recovered_counts_trial(selection, completed_counts)
+        if trial is None:
             raise NativeSelectionError(selection, 'COMPLETED_PILOT_CONTRACT_MISMATCH')
     elif direct:
         trial = _direct_counts_trial(selection, completed_counts)
@@ -1007,7 +1036,13 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             def capture_counts(graph, key, target, report):
                 nonlocal completed_counts
                 if report.get('external_trial') != 0:
-                    return False
+                    index = report.get('external_trial')
+                    payload = capacity_reports.get((key, index))
+                    if (not payload or save_all_states or preset != 'maxmemory'
+                            or trial_plans[index][1] != 'EXPERIMENTAL_SEGMENTED24'):
+                        return False
+                    completed_counts = _merge_external_counts(graph, trial_plans[index][0], json.loads(payload))
+                    return True
                 if _direct_counts_arm(key):
                     # Reuse the single bounded counts buffer. If any rank did
                     # not retain the first traversal, continue the portfolio.
@@ -1105,7 +1140,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 raise RuntimeError('EXTERNAL_ARCHIVE_PILOT_QUOTA_PREFIX')
             if (quota_prefix or evidence.get('status') == 'SMALL_NATIVE_COMPLETE'
                     and evidence.get('pilot_result_contract') == ('STATE_ARCHIVE' if save_all_states else 'LAYER_COUNTS')):
-                if selected_trial != 0 or completed_counts is None:
+                from .execution_selection import _EXTERNAL_RECOVERY
+                recovery = evidence.get('final_round_skipped') == _EXTERNAL_RECOVERY
+                if (selected_trial != 0 and not recovery) or completed_counts is None:
                     raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
                 # Both public presets can execute this same native recipe.
                 # Bind the early-stop rule to the request, not the recipe.
@@ -1115,7 +1152,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 if selected != 'balanced_default':
                     held = choice['completed_counts']
                     held.update(candidate=selected, trial=selected_trial, backend=backend)
-                    if (not retain_winner or not geometry or not geometry['bitmap']
+                    if recovery:
+                        if (not retain_winner or not geometry or geometry['bitmap']
+                                or _recovered_counts_trial(evidence, held) is None):
+                            raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
+                    elif (not retain_winner or not geometry or not geometry['bitmap']
                             or _direct_counts_trial(evidence, held) is None):
                         raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
             elif (geometry and ((selected, selected_trial) in capacity_reports

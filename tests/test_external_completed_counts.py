@@ -139,6 +139,13 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
             # The winner-publication case needs a competitive second trial.
             # At 3 s wall for 0.3 s native the first result already qualifies.
             clock.now += 0.5 if resident else (0.6 if compare and preset == 'balanced' else 3)
+            if compare == 'recovery' and variant[0] == 'balanced_default':
+                detail = dict(reason='segment_budget', completed_depth=11)
+                return plan, [dict(row, status='INCOMPLETE', reason='RESOURCE_10',
+                                   layer_sizes=row['layer_sizes'][:12], layer_seconds=row['layer_seconds'][:12],
+                                   layer_committed_seconds=row['layer_committed_seconds'][:12],
+                                   segment_memory=dict(row['segment_memory'], resource_detail=detail),
+                                   _execution_counts=None) for row in reports]
             if compare:
                 if preset == 'maxmemory':
                     control = variant[0] == 'balanced_default'
@@ -652,3 +659,25 @@ def test_external_capacity_reuses_fastest_full_launch_when_peaks_tie(tmp_path, m
     assert report == _receipt(output, graph.digest())
     assert report['rank_worker_pids'] == [10, 11] and report['bfs_seconds'] == 2.0
     assert report['layer_sizes'] == proof['matched_layer_sizes']
+
+
+def test_external_recovery_retains_complete_hash_counts(tmp_path, monkeypatch):
+    graph, output, choice, launches, broadcast = _select_counts(
+        tmp_path, monkeypatch, 'maxmemory', 131101, False, False, compare='recovery')
+    assert launches == ['balanced_default', 'capacity_default']
+    proof, held = choice['evidence'], choice['completed_counts']
+    assert proof['final_round_skipped'] == 'CAPACITY_COMPLETED_EXTERNAL_COUNTS'
+    assert proof['selected_external_trial'] == 1 and proof['speed_status'] == 'UNVERIFIED'
+    assert 'states_json' not in json.dumps(broadcast)
+    publish = distributed_launch.publish_external_counts
+    peer = tmp_path / 'peer'
+    publish(graph, peer, broadcast['evidence'], broadcast['completed_counts'], rank=1, preset='maxmemory')
+    assert not peer.exists()
+    forged = json.loads(json.dumps(proof))
+    forged['attempts'][0]['capacity_prefix_layer_sizes'][-1] += 1
+    with pytest.raises(NativeSelectionError):
+        publish(graph, output, forged, held, rank=0, preset='maxmemory')
+    assert not output.exists()
+    result = publish(graph, output, proof, held, rank=0, preset='maxmemory')
+    assert result == _receipt(output, graph.digest())
+    assert sum(result['layer_sizes']) == 131101 and result['rank_worker_pids'] == [20, 21]

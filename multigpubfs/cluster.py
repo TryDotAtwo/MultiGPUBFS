@@ -1405,8 +1405,12 @@ class Cluster:
                         if _same_dense_storage(balanced_env, arm_envs[selected]):
                             balanced_dense_env = balanced_env
                     if completed_counts is not None:
-                        from .distributed_launch import _direct_counts_trial
+                        from .distributed_launch import _direct_counts_trial, _recovered_counts_trial
 
+                        recovered = (not save_all_states and preset == "maxmemory"
+                                     and admitted.get(selected) is True and geometry and not geometry.get("bitmap")
+                                     and selected == execution.get("selected")
+                                     and _recovered_counts_trial(execution, completed_counts) is not None)
                         measured_winner = (not save_all_states and preset in ("balanced", "maxmemory")
                                            and execution.get("status") in ("MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN")
                                            and completed_counts.get("candidate") == selected)
@@ -1415,7 +1419,7 @@ class Cluster:
                                         and selected == execution.get("selected")
                                         and _direct_counts_trial(execution, completed_counts) is not None)
                         if (reused is not None or selected != choice["selected"] or not geometry
-                                or (selected != "balanced_default" and not (measured_winner or direct_first))
+                                or (selected != "balanced_default" and not (measured_winner or direct_first or recovered))
                                 or ("archive_output" if save_all_states else "counts_output") not in geometry_options):
                             raise RuntimeError("EXTERNAL_PILOT_PUBLICATION_MISMATCH")
                     elif reused is None and (geometry is not None or balanced_dense_env is not None):
