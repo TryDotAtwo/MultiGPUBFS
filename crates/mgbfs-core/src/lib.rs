@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod csr;
+pub mod dense_nearest;
 pub mod hash;
 pub mod library_memory;
 pub mod lrx_multiset;
