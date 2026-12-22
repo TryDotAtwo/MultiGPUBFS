@@ -1940,6 +1940,15 @@ class BfsSession:
                                                                 dict(orbit_requests[key], max_seconds=None,
                                                                      pilot_layers=depth + 1),
                                                                 pilot_deadline=end)
+                                        # Only dihedral checks the requested cap immediately
+                                        # after commit, before starting another expansion.
+                                        if (actual.get("backend") == "dihedral_dense_frontier"
+                                                and actual.get("status") == "INCOMPLETE"
+                                                and actual.get("reason") == "LAYER_CAPACITY_LIMIT"
+                                                and len(actual["layer_sizes"]) == depth + 1
+                                                and actual.get("graph_digest") == graph.digest()):
+                                            actual["native_stop_reason"] = actual["reason"]
+                                            actual["reason"] = "PROFILE_LAYER_LIMIT"
                                     else:
                                         arm = configurations[key]
                                         memory = arm.memory

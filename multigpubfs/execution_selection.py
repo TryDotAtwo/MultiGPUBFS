@@ -5225,7 +5225,9 @@ def _diverse_prefix_finalists(screen, ordered, controls, domains, depth):
     reference = screen.get("balanced_reference", screen.get("selected"))
     if reference not in dense or controls.get(orbit) or not admission_only_execution_eligible(orbit):
         return None
-    group = list(dict.fromkeys([orbit, *_comparison_group(reference, controls),
+    # Preserve a materially smaller allocation as well as the early speed leader.
+    compact = min(fixed, key=lambda k: max(rows[k]["fixed_domain"]["allocated_bytes_by_rank"]))
+    group = list(dict.fromkeys([orbit, compact, *_comparison_group(reference, controls),
                                *_comparison_group(screen["selected"], controls)]))
     if len(group) > _FINAL_PILOT_COUNT + 1 or not set(group).issubset(rows):
         return None
