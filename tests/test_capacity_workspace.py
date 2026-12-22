@@ -810,3 +810,29 @@ def test_cluster_mapped_series_recovery_agrees_on_shared_ram(tmp_path, monkeypat
 
     with ThreadPoolExecutor(2) as pool:
         assert list(pool.map(run, range(2))) == [[1,7,2] if expected else [1,7]] * 2
+
+
+def test_recovery_permutation_ball_counts_distinct_witnesses():
+    from multigpubfs import GraphDefinition
+    from multigpubfs.capacity_recovery import _archive_rows_floor
+
+    # Two ternary factors with repeated symbols, a duplicate edge and a
+    # coupled extra move. The coupled edge can only shorten paths.
+    a = [1, 2, 0, 3, 4, 5]
+    b = [0, 1, 2, 4, 5, 3]
+    graph = GraphDefinition.permutation([a, a, b, [1, 2, 0, 4, 5, 3]], [1, 0, 0, 2, 0, 0])
+    seen = {tuple(graph.start)}
+    frontier = seen
+    arms, _ = _workspace_case()
+    key = "hash_index_mapped"
+    sizes = []
+    for floor in (3, 6, 8, 9):
+        sizes.append(len(frontier))
+        frontier = {tuple(graph.successor(x, g)) for x in frontier
+                    for g in range(graph.generator_count)} - seen
+        seen |= frontier
+        retained = dict(layer_sizes=list(sizes))
+        expected = max(sum(sizes), floor)
+        assert _archive_rows_floor(retained, graph) == expected <= len(seen)
+        options = recovery_geometry_options(key, arms[key], retained, graph)
+        assert options.get("resident_next_rows", sum(sizes)) == expected

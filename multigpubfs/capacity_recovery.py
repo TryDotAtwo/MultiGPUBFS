@@ -616,6 +616,64 @@ def extend_hash_workspace(workspace, pending, attempts, report, key, configs, ad
     return dict(geometry, candidate=name, observed_on=key)
 
 
+def _ball_floor(graph, depth):
+    """Distinct witnesses reachable within depth, never a forecast of layer size."""
+    from .graph_definition import GraphDefinition
+    from .matrix_residue import radix_ball_floor
+
+    if not isinstance(graph, GraphDefinition) or graph.action_kind != "permutation":
+        return radix_ball_floor(graph, depth)
+    if depth < 1 or graph.state_elements * graph.generator_count > 250_000:
+        return 0
+    # Choose disjoint supports. Every word in one block leaves all the
+    # others unchanged. Extra edges (even across blocks) can shorten these
+    # witnesses, but cannot remove states from the ball.
+    groups = {}
+    start = graph.start
+    for move in graph._data["action"]["generators"]:
+        support = tuple(i for i, j in enumerate(move) if i != j)
+        if not 2 <= len(support) <= 16:
+            continue
+        index = {j: i for i, j in enumerate(support)}
+        groups.setdefault(support, set()).add(tuple(index[move[i]] for i in support))
+    used = set()
+    sizes = [1]
+    remaining = 16384
+    for support in sorted(groups, key=len):
+        if not used.isdisjoint(support):
+            continue
+        seed = tuple(start[i] for i in support)
+        seen = {seed}
+        frontier = [seed]
+        counts = [1]
+        moves = groups[support]
+        while frontier and len(counts) <= min(depth, 32):
+            cost = len(frontier) * len(moves)
+            if cost > remaining:
+                break
+            remaining -= cost
+            fresh = {tuple(x[j] for j in move) for x in frontier for move in moves} - seen
+            if not fresh:
+                break
+            seen.update(fresh)
+            counts.append(len(fresh))
+            frontier = fresh
+        if len(counts) == 1:
+            continue
+        # Truncating either the local search or the product only drops
+        # witnesses. Bound both the convolution work and integer width.
+        if len(counts) * len(sizes) > remaining:
+            break
+        remaining -= len(counts) * len(sizes)
+        from .workload_geometry import _convolve_layers
+
+        sizes = _convolve_layers(sizes, counts)[:depth + 1]
+        used.update(support)
+        if sum(sizes) >= 1 << 64:
+            return 1 << 64
+    return sum(sizes)
+
+
 def recovery_geometry_options(key, arm, retained=None, graph=None):
     options = arm.memory.launch_options
     shape = options.get("shards"), options.get("_batch")
@@ -625,11 +683,9 @@ def recovery_geometry_options(key, arm, retained=None, graph=None):
             and not workers.affine_packed):
         result["resident_prefix_rows"] = sum(retained["layer_sizes"])
         if graph is not None:
-            from .matrix_residue import radix_ball_floor
-
             # A strictly larger ball also proves the retained frontier
             # cannot terminate the BFS without committing another layer.
-            floor = radix_ball_floor(graph, len(retained["layer_sizes"]))
+            floor = _ball_floor(graph, len(retained["layer_sizes"]))
             if floor > result["resident_prefix_rows"]:
                 result["resident_next_rows"] = floor
     return result
@@ -992,12 +1048,10 @@ def counts_retry_evidence(attempts, candidate, selected, retained, output, *, st
 def _archive_rows_floor(report, graph):
     if report is None:
         return 0
-    from .matrix_residue import radix_ball_floor
-
     sizes = report["layer_sizes"]
     # A larger certified ball forces progress beyond the retained layer.
     # A retry that cannot write it cannot improve the published prefix.
-    return max(sum(sizes), radix_ball_floor(graph, len(sizes)))
+    return max(sum(sizes), _ball_floor(graph, len(sizes)))
 
 
 def _archive_restart_limits(width, report, volumes, history, *, required_rows=None):
