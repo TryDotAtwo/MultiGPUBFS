@@ -69,14 +69,14 @@ def _direction(vector, p):
 def certify_hamming(codec, check, max_work):
     """Certify the distance from the seed even when moves depend on other digits.
 
-    Unconditional translations supply every nonzero displacement on each
-    of n independent lines. Every step must increase support in this basis
+    Seed images supply every nonzero displacement on each of n independent
+    lines. Every step must increase support in this basis
     by at most one. It may permute, merge, or erase many nonzero digits.
-    This gives a lower bound on distance, and the translations attain
-    the number of nonzero digits. No claim about which words are optimal.
+    Matching predecessors certify attainability by induction on support.
+    No claim about which words are optimal.
     """
     n, p = len(codec.basis), codec.prime
-    if n < 2 or codec.full_orbit or n * (p - 1) >= len(codec.M):
+    if n < 2 or codec.full_orbit or n * (p - 1) > len(codec.M):
         return None
     budget = _Budget(max_work, None, check)
     try:
@@ -115,15 +115,20 @@ def _certify(codec, n, p, budget):
     lines = {}
     for matrix, offset in zip(codec.M, codec.c):
         budget.charge(n * (n + 1))
-        if matrix == unit and any(offset):
+        if any(offset):
             axis, scalar = _direction(offset, p)
             lines.setdefault(axis, set()).add(scalar)
+            if len(lines) > n:
+                return None
     if len(lines) != n or any(len(values) != p - 1 for values in lines.values()):
         return None
-    basis = _transpose(tuple(lines))
+    basis = unit if all(axis in lines for axis in unit) else _transpose(tuple(lines))
     if len(_rref(basis, n, p, budget)[1]) != n:
         return None
     inverse = None
+    missing = {offset for matrix, offset in zip(codec.M, codec.c) if any(offset) and matrix != unit}
+    missing.difference_update(offset for matrix, offset in zip(codec.M, codec.c) if matrix == unit)
+    indices = {axis: i for i, axis in enumerate(_transpose(basis))}
     for matrix, offset in zip(codec.M, codec.c):
         budget.charge(n * (n + 1))
         if matrix == unit:
@@ -139,7 +144,8 @@ def _certify(codec, n, p, budget):
                     break
                 direction = axis
         else:
-            continue
+            if offset not in missing:
+                continue
         if basis == unit:
             action, bias = matrix, offset
         else:
@@ -150,5 +156,21 @@ def _certify(codec, n, p, budget):
             bias = tuple(row[0] for row in bias)
         if not _unit_growth(action, bias, budget):
             return None
+        if offset in missing:
+            # For a target y with y[i] = bias[i], produce y-bias by
+            # selecting one distinct input column per remaining active
+            # digit. Each column is a nonzero multiple of just that axis.
+            # The predecessor has exactly wt(y)-1 nonzeros, even when
+            # this generator is singular or the graph is directed.
+            budget.charge(n * n)
+            covered = {indices[_direction(offset, p)[0]]}
+            for column in zip(*action):
+                support = [j for j, value in enumerate(column) if value]
+                if len(support) == 1:
+                    covered.add(support[0])
+            if len(covered) == n:
+                missing.remove(offset)
+    if missing:
+        return None
     axes = _transpose(_product(codec.B, basis, p, budget))
     return _HammingLayers(codec, axes)

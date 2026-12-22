@@ -121,6 +121,32 @@ def test_only_complete_axis_moves_certify_affine_hamming_layers(tmp_path, p):
         assert certify_hamming(code, None, 250_000) is None
 
 
+@pytest.mark.parametrize("p", (2, 3))
+def test_axis_growth_without_any_translation(p, tmp_path):
+    # Every step rotates all three digits and adds one nonzero digit.
+    # None of the labels are unconditional translations.
+    moves = [([0, 1, 0, x, 0, 0, 1, y, 1, 0, 0, z, 0, 0, 0, 1], p)
+             for a in range(1, p) for x, y, z in ((a, 0, 0), (0, a, 0), (0, 0, a))]
+    graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+    oracle = graph.exact_layers(p**3)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph, save_all_states=True)
+    assert result.execution_backend == "analytic_affine_hamming"
+    assert result.layer_sizes == list(map(len, oracle))
+    for depth, layer in enumerate(oracle):
+        assert set(result.iter_states(depth)) == set(map(tuple, layer))
+
+
+def test_axis_seed_images_alone_do_not_prove_reachability():
+    from multigpubfs.affine_coordinates import AffineCoordinates
+    from multigpubfs.affine_hamming import certify_hamming
+
+    # Both labels overwrite the entire state. 11 can never be reached.
+    reset = ((0, 0), (0, 0))
+    codec = AffineCoordinates.compile(2, [reset, reset], [(1, 0), (0, 1)], (0, 0))
+    assert certify_hamming(codec, None, 250_000) is None
+
+
 def test_axis_growth_large_permutation_and_bias(tmp_path):
     from math import comb
 
