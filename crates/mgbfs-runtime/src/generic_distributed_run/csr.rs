@@ -29,6 +29,11 @@ use std::{
 mod archive;
 use archive::LayerArchive;
 
+thread_local! {
+    static VALIDATION: std::cell::RefCell<Option<mgbfs_core::csr::CsrValidation>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -118,6 +123,8 @@ fn run_rank_impl(
     resident_device: Option<u32>,
 ) -> Result<()> {
     let setup = Instant::now();
+    let mut shard_seconds = 0.0;
+    let mut validated_structure_reused = false;
     let manifest: Manifest = serde_json::from_reader(
         File::open(manifest_path).map_err(|error| format!("CSR_MANIFEST_OPEN {error}"))?,
     )
@@ -168,7 +175,19 @@ fn run_rank_impl(
         {
             return Err("CSR_REQUIRES_COMPACT_EXACT_PACKET_TRANSPORT".into());
         }
-        let shard = dataset.open_rank(rank as usize, asset)?;
+        let opening = Instant::now();
+        let shard = if resident_device.is_some() {
+            VALIDATION.with(|slot| -> Result<_> {
+                let (shard, reused) =
+                    dataset.reopen_rank(rank as usize, asset, slot.borrow().as_ref())?;
+                validated_structure_reused = reused;
+                slot.replace(Some(shard.validation()));
+                Ok(shard)
+            })?
+        } else {
+            dataset.open_rank(rank as usize, asset)?
+        };
+        shard_seconds = opening.elapsed().as_secs_f64();
         let identity: String = dataset
             .identity()
             .iter()
@@ -207,6 +226,7 @@ fn run_rank_impl(
             sender_filter,
         ))
     })();
+    let prepared_seconds = setup.elapsed().as_secs_f64();
     ready.agree(
         "arguments",
         &prepared,
@@ -263,6 +283,7 @@ fn run_rank_impl(
             crate::generic_memory::admission_reserve_for_communicator(reused_communicator)?;
         crate::segmented_distributed_native::admit_csr_resident(free, reserve)?;
     }
+    let construction_start = setup.elapsed().as_secs_f64();
     let mut bfs = SegmentedDistributedBfs::new_csr(
         shard,
         &owner_ends,
@@ -323,6 +344,13 @@ fn run_rank_impl(
         "bfs_seconds": evidence.bfs_seconds,
         "layer_committed_seconds": evidence.committed,
         "setup_seconds": setup_seconds,
+        "csr_setup": {
+            "shard_verified_seconds": shard_seconds,
+            "structure_reused": validated_structure_reused,
+            "other_preparation_seconds": prepared_seconds - shard_seconds,
+            "agreement_and_admission_seconds": construction_start - prepared_seconds,
+            "construction_seconds": setup_seconds - construction_start,
+        },
         "segment_memory": bfs.memory_geometry(),
         "plan": descriptor["plan"],
     });

@@ -119,6 +119,57 @@ impl CsrDataset {
         let asset = self.assets.get(rank).ok_or("CSR_SHARD_RANK")?;
         CsrShard::open(path, asset.spec, asset.sha256)
     }
+
+    /// Reuse the range and locality proof only for the same verified byte stream.
+    pub fn reopen_rank(
+        &self,
+        rank: usize,
+        path: impl AsRef<Path>,
+        previous: Option<&CsrValidation>,
+    ) -> Result<(CsrShard, bool)> {
+        let asset = self.assets.get(rank).ok_or("CSR_SHARD_RANK")?;
+        let Some(proof) = previous.filter(|v| v.asset == *asset) else {
+            return self.open_rank(rank, path).map(|s| (s, false));
+        };
+        let (_, edges_at, length) = asset.spec.file_layout()?;
+        let mut file = File::open(path).map_err(io_error)?;
+        let stat = file.metadata().map_err(io_error)?;
+        if !stat.is_file() || stat.len() != length {
+            return Err("CSR_SHARD_LENGTH".into());
+        }
+        // Neither metadata nor a path can certify contents. Hash the fresh
+        // descriptor and retain that same handle for any host reads or upload.
+        let mut sha = Sha256::new();
+        let mut remaining = length;
+        let mut scratch = vec![0u8; 256 * 1024];
+        while remaining != 0 {
+            let n = remaining.min(scratch.len() as u64) as usize;
+            file.read_exact(&mut scratch[..n]).map_err(io_error)?;
+            sha.update(&scratch[..n]);
+            remaining -= n as u64;
+        }
+        let digest: [u8; 32] = sha.finalize().into();
+        if digest != asset.sha256 {
+            return Err("CSR_SHARD_DIGEST".into());
+        }
+        Ok((
+            CsrShard {
+                reader: BufReader::new(file),
+                spec: asset.spec,
+                local_edges: proof.local_edges,
+                digest,
+                edges_at,
+                payload_bytes: length - HEADER_BYTES,
+            },
+            true,
+        ))
+    }
+}
+
+/// Opaque facts produced only after a full structural validation.
+pub struct CsrValidation {
+    asset: CsrShardAsset,
+    local_edges: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,6 +204,16 @@ impl CsrEdgeCursor<'_> {
 }
 
 impl CsrShard {
+    pub fn validation(&self) -> CsrValidation {
+        CsrValidation {
+            asset: CsrShardAsset {
+                spec: self.spec,
+                sha256: self.digest,
+            },
+            local_edges: self.local_edges,
+        }
+    }
+
     /// Check the file in a bounded streaming pass and retain the opened handle.
     /// The storage owner must keep this artifact immutable while it is open.
     pub fn open(
@@ -467,7 +528,36 @@ mod tests {
             (Some(0), Some(1))
         );
         assert_eq!(dataset.owner_of(3), None);
-        assert_eq!(dataset.open_rank(0, &first_file.0).unwrap().spec(), first);
+        let (initial, hit) = dataset.reopen_rank(0, &first_file.0, None).unwrap();
+        assert!(!hit);
+        assert_eq!(initial.spec(), first);
+        let proof = initial.validation();
+        let (mut repeat, hit) = dataset.reopen_rank(0, &first_file.0, Some(&proof)).unwrap();
+        assert!(hit);
+        assert_eq!(repeat.local_edges(), initial.local_edges());
+        let mut payload = Vec::new();
+        repeat
+            .stream_payload(&mut [0; 16], |_, bytes| {
+                payload.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            payload,
+            std::fs::read(&first_file.0).unwrap()[HEADER_BYTES as usize..]
+        );
+        drop(initial);
+        drop(repeat);
+        let mut altered = std::fs::read(&first_file.0).unwrap();
+        altered[HEADER_BYTES as usize + 24] = 1;
+        std::fs::write(&first_file.0, altered).unwrap();
+        assert_eq!(
+            dataset
+                .reopen_rank(0, &first_file.0, Some(&proof))
+                .err()
+                .unwrap(),
+            "CSR_SHARD_DIGEST"
+        );
         assert_eq!(dataset.open_rank(1, &second_file.0).unwrap().spec(), second);
         assert!(dataset.open_rank(0, &second_file.0).is_err());
         assert!(CsrDataset::new(3, vec![assets[1], assets[0]]).is_err());

@@ -97,6 +97,8 @@ def measure(arm):
         stats = dict(source=data, backend=result.backend, layers=expected, exact_sets=True,
                      output_contract=result.report["result_contract"], bfs_s=result.bfs_seconds,
                      setup_s=result.setup_seconds, api_s=wall, peak=peak, sent_by_rank=traffic,
+                     setup_by_rank=[r.get("csr_setup") for r in result.rank_reports],
+                     resident_by_rank=[r.get("csr_resident") for r in result.rank_reports],
                      native_teps=data["reachable_edges"] / result.bfs_seconds,
                      api_teps=data["reachable_edges"] / wall,
                      states_per_second=(sum(expected)-1) / result.bfs_seconds,
