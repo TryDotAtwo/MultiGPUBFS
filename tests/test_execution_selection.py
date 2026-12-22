@@ -3047,8 +3047,10 @@ def test_maxmemory_keeps_low_peak_candidate_for_heavier_final_round():
     assert "low_peak" in evidence["final_round"]["compared_candidates"]
     assert selected == "low_peak"
 
-@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
-def test_single_finished_screen_keeps_trial_and_gives_others_the_final_budget(preset):
+@pytest.mark.parametrize("preset,archive", [
+    ("balanced", False), ("maxmemory", False), ("balanced", True),
+])
+def test_single_finished_screen_keeps_trial_and_gives_others_the_final_budget(preset, archive):
     calls = []
 
     def launch(candidate, target, depth, phase_end):
@@ -3058,11 +3060,13 @@ def test_single_finished_screen_keeps_trial_and_gives_others_the_final_budget(pr
         peak = [128 if candidate == "baseline" else 256] if preset == "maxmemory" else None
         report = dict(_prefix_report(20, 1.0 if candidate == "baseline" else 2.0, peak),
                     status="COMPLETE", reason="FRONTIER_EXHAUSTED", external_trial=len(calls) - 1)
+        if archive:
+            report["state_archive"] = {"layer_sizes": list(report["layer_sizes"])}
         return _bind_physical_work(report) if peak else report
 
     winner, evidence = choose_execution(
         _binary_graph(20), ("baseline", "second", "third", "fourth"),
-        preset, monotonic() + 30, launch, pilot_depth=48)
+        preset, monotonic() + 30, launch, pilot_depth=48, save_all_states=archive)
     assert winner == "baseline" and calls.count(winner) == 1
     assert evidence["selected_external_trial"] == calls.index(winner)
     assert evidence["scope"] == "FULL_BFS" and len(evidence["compared_seconds"]) > 1
