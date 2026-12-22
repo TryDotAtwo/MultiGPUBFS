@@ -12,6 +12,21 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev68
+
+When a reference hash pilot stops for lack of memory, external
+`maxmemory` sessions can give the first compatible alternative a larger
+share of the remaining screening time. The allowance depends on the
+observed reference time and stays within the same selection deadline.
+
+In a [warmed two-rank archive comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/efc7bf4/docs/acceptance/2026-12-22-external-budget)
+on one host with two RTX 3060 GPUs, the alternative completed in the first
+round. API time fell from 63.93 s on dev67 to 14.98 s on the selector
+included in dev68. Both archives matched all 1,048,575 states across 21
+layers at the same peak VRAM. The native traversal took 3.33 s and 3.39 s
+respectively. This comparison measures the time saved by avoiding another
+round of selection on this workload.
+
 ## Changes in dev67
 
 External `maxmemory` sessions now carry a verified capacity stop into the
