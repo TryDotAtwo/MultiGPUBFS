@@ -57,7 +57,7 @@ def _resize(base, limits, reason):
     return replace(base, memory=memory, alternatives=())
 
 
-def recovery_arm(profile, configs, admitted):
+def recovery_arm(profile, configs, admitted, *, local_world=None, env=None):
     """Resolve against *this* catalog. The returned arm still needs live admission."""
     if not isinstance(profile, dict) or profile.get("recovery_version") != 1:
         return None
@@ -98,6 +98,14 @@ def recovery_arm(profile, configs, admitted):
     if (key in PACKED_AFFINE_MAPPED_ARMS
             and evidence.get("hash_coordinate_recipes", {}).get(key) != arm.recipe.evidence()):
         return None
+    if profile.get("expanded_snapshot") is True:
+        from .capacity_recovery import live_snapshot_arm
+
+        if local_world is None or env is None or local_world != len(profile.get("pressure") or ()):
+            return None
+        arm = live_snapshot_arm(arm, env, local_world)
+        if arm is None:
+            return None
     return arm if _identity(arm) == profile.get("arm_identity") else None
 
 
@@ -124,6 +132,8 @@ def _recovered(selection, report):
     attempts = receipt.get("attempts") if isinstance(receipt, dict) else None
     if (not attempts or receipt.get("status") != "COMPLETE" or receipt.get("selected") != key
             or receipt.get("completed_depth") != len(sizes) - 1):
+        return False
+    if receipt.get("selected_attempt_index", len(attempts) - 1) != len(attempts) - 1:
         return False
     last = attempts[-1]
     if (last.get("candidate") != key or last.get("status") != "COMPLETE"
@@ -261,7 +271,19 @@ def recovery_profile(graph, report, selection, configs, *, preset, save_all_stat
                     completed_candidate_layer_sizes=list(report["layer_sizes"]),
                     completed_candidate_geometry=native["selected_rank_geometry"],
                     scope="FULL_BFS")
+    if selection.get("reused"):
+        expanded = previous.get("expanded_snapshot") is True
+    else:
+        attempts = (report.get("capacity_recovery") or {}).get("attempts") or ()
+        expanded = bool(attempts and "snapshot_retry_limit_bytes_per_rank" in attempts[-1])
+    if expanded:
+        cap = arm.memory.workers.hash_index_host_bytes
+        rows = report.get("segment_memory_by_rank") or ()
+        if (not cap or len(rows) != report["world"]
+                or any(str(row.get("hash_index_mapped_host_limit_bytes")) != cap for row in rows)):
+            return None
     return deepcopy(dict(recovery_version=1, selected=key, graph_digest=graph.digest(),
+                         expanded_snapshot=expanded,
                          backend=report["backend"], arm_identity=_identity(arm), template=template,
                          geometry=geometry, pressure=pressure, storage=hash_recipe_storage(report),
                          evidence=evidence))

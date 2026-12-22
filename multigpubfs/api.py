@@ -1972,8 +1972,9 @@ class BfsSession:
                                     if saved.get("recovery_profile") is not None:
                                         from .recovery_profile import recovery_arm
 
-                                        arm = recovery_arm(saved["recovery_profile"], configurations, admitted)
-                                        if arm is not None and selected not in configurations:
+                                        arm = recovery_arm(saved["recovery_profile"], configurations, admitted,
+                                                           local_world=len(devices), env=env)
+                                        if arm is not None and arm is not configurations.get(selected):
                                             restored = True
                                             configure = lambda arm=arm: launch(
                                                 arm.memory, capabilities, target=None, prepare_execution=True,

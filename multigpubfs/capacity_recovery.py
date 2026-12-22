@@ -788,7 +788,7 @@ def attempt_record(key, report):
     return attempt
 
 
-def annotate_recovery(report, attempts, *, selected=None):
+def annotate_recovery(report, attempts, *, selected=None, selected_index=None):
     """Keep the public capacity result separate from timing and pilot evidence."""
     receipt = dict(status="COMPLETE" if report["status"] == "COMPLETE" else "INCOMPLETE",
                    mode="RESTART_FROM_SEED", attempts=list(attempts), speed_status="UNVERIFIED",
@@ -811,7 +811,13 @@ def annotate_recovery(report, attempts, *, selected=None):
         receipt["archive_completed_through_depth"] = archive["completed_through_depth"]
     if selected is not None:
         receipt["selected"] = selected
-        winning = next((row for row in attempts if row["candidate"] == selected), {})
+        if selected_index is not None:
+            winning = attempts[selected_index]
+            if winning["candidate"] != selected or winning.get("completed_depth") != receipt["completed_depth"]:
+                raise RuntimeError("CAPACITY_RECOVERY_SELECTED_ATTEMPT_MISMATCH")
+            receipt["selected_attempt_index"] = selected_index
+        else:
+            winning = next((row for row in attempts if row["candidate"] == selected), {})
         if "archive_restored_through_depth" in winning:
             receipt.update(mode="ARCHIVE_CHECKPOINT",
                            archive_restored_through_depth=winning["archive_restored_through_depth"])
@@ -1244,15 +1250,10 @@ def _verify_split_archive(result, budget, quota, trial):
 
 def _larger_snapshot_arm(report, arm, env):
     """One bounded retry for a full mapped sort arena, preserving the probe cap."""
-    from .host_memory import inventory
-
-    if (arm is None or arm.preset != "maxmemory" or capacity_stop(report) != "HASH_SERIES_LIMIT"
-            or "MGBFS_SEGMENT_HASH_HOST_BYTES" in env or "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" in env):
+    if capacity_stop(report) != "HASH_SERIES_LIMIT" or arm is None:
         return None
-    workers = arm.memory.workers
-    cap = workers.hash_index_host_bytes
-    if (workers.cold_history is not None or workers.hash_index_vram_bytes != "0"
-            or not cap or not cap.isdecimal() or not 0 < int(cap) < 1 << 30):
+    cap = arm.memory.workers.hash_index_host_bytes
+    if not cap or not cap.isdecimal():
         return None
     rows = report.get("segment_memory_by_rank") or ()
     if not rows or len(rows) != report.get("world"):
@@ -1268,10 +1269,26 @@ def _larger_snapshot_arm(report, arm, env):
                and type(peak := row.get("hash_snapshot_mapped_peak_bytes")) is int
                and 9 * limit <= 10 * peak <= 10 * limit for row in rows):
         return None
+    return live_snapshot_arm(arm, env, len(rows))
+
+
+def live_snapshot_arm(arm, env, world):
+    """Recompute from the current local catalog and free RAM, never from a saved quota."""
+    from .host_memory import inventory
+
+    if (arm is None or arm.preset != "maxmemory" or not world
+            or "MGBFS_SEGMENT_HASH_HOST_BYTES" in env or "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" in env):
+        return None
+    workers = arm.memory.workers
+    cap = workers.hash_index_host_bytes
+    if (workers.cold_history is not None or workers.hash_index_vram_bytes != "0"
+            or not cap or not cap.isdecimal() or not 0 < int(cap) < 1 << 30):
+        return None
+    limit = int(cap)
     available = inventory()["available_bytes"]
     if type(available) is not int:
         return None
-    target = min(2 * limit, 1 << 30, available // (4 * len(rows)))
+    target = min(2 * limit, 1 << 30, available // (4 * world))
     if target * 4 < 5 * limit:
         return None
     return replace(arm, memory=replace(arm.memory, workers=replace(
@@ -1395,6 +1412,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
     archive_guard = None
     if readmit is not None and not save_all_states:
         _prioritize_external_history(pending, execution, attempts[-1])
+    selected_index = 0 if report is not None else None
     expanded = None
     if report is not None and readmit is not None and not save_all_states:
         expanded = _larger_snapshot_arm(report, configs.get(key), env or {})
@@ -1529,6 +1547,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                         _exchange_generation(trial, output)
                 if resizing:
                     configs[candidate] = arm
+                selected_index = len(attempts) - 1
                 key, report = candidate, result
                 archive_guard = None
                 plan = recovery_selection(execution, key, arm)
@@ -1541,7 +1560,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         if blocked:
             preseed_error.capacity_blocked = blocked
         raise preseed_error
-    receipt = annotate_recovery(report, attempts, selected=key)
+    receipt = annotate_recovery(report, attempts, selected=key, selected_index=selected_index)
     if workspace:
         receipt["workspace"] = workspace
     if blocked:

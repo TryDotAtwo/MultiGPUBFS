@@ -746,5 +746,6 @@ def test_mapped_snapshot_retry_preserves_candidate_and_accounts_for_both_runs(tm
                                  readmit=lambda *args: (True,None))
     proof = retained["capacity_recovery"]
     assert proof["native_attempts_seconds"] == 7
+    assert proof["selected_attempt_index"] == 1
     assert proof["attempts"][1]["snapshot_retry_limit_bytes_per_rank"] == 1500000
     assert retained["layer_sizes"] == [1,7,2]

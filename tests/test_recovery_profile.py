@@ -118,3 +118,31 @@ def test_reject_unproved_completion_mismatched_contract_or_partial_receipts():
     assert _save(report, dict(selection, attempts=[]), configs) is None
     report["segment_memory_by_rank"][0]["admitted_owner_cuts"] = report["owner_cuts"]
     assert _save(report, selection, configs) is None
+
+
+def test_same_key_retry_rebuilds_only_from_live_local_budget(monkeypatch):
+    from multigpubfs import host_memory
+    from multigpubfs.capacity_recovery import live_snapshot_arm
+
+    available = {"available_bytes": 65536}
+    monkeypatch.setattr(host_memory, "inventory", lambda: available)
+    configs = _catalog()
+    configs[MAPPED] = live_snapshot_arm(configs[MAPPED], {}, 2)
+    report = _report()
+    for row in report["segment_memory_by_rank"]:
+        row["hash_index_mapped_host_limit_bytes"] = 8192
+    selection = recovery_selection({}, MAPPED, configs[MAPPED])
+    attempts = [attempt_record(MAPPED, _report(stopped=True)), attempt_record(MAPPED, report)]
+    attempts[0]["capacity_stop"] = "HASH_SERIES_LIMIT"
+    attempts[1]["snapshot_retry_limit_bytes_per_rank"] = 8192
+    receipt = annotate_recovery(report, attempts, selected=MAPPED, selected_index=1)
+    profile = json.loads(json.dumps(_save(report, selection, configs)))
+    admitted = {MAPPED: True}
+    assert recovery_arm(profile, _catalog(), admitted) is None
+    assert recovery_arm(profile, _catalog(), admitted, local_world=2, env={}) == configs[MAPPED]
+    assert recovery_arm(profile, _catalog(), admitted, local_world=2,
+                        env={"MGBFS_SEGMENT_HASH_HOST_BYTES": "4096"}) is None
+    available["available_bytes"] //= 2
+    assert recovery_arm(profile, _catalog(), admitted, local_world=2, env={}) is None
+    receipt["selected_attempt_index"] = 0
+    assert _save(report, selection, configs) is None
