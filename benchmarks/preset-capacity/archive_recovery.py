@@ -1,6 +1,7 @@
 """One warmed full archive per wheel. Run with --external in separate empty directories.
 
 Use BFS_BENCH_FREE_MIB=2048 for both arms. Only the installed wheel changes.
+Add --repeat for a separate same-session cache experiment under constant pressure.
 """
 import os
 import secrets
@@ -74,43 +75,50 @@ def main():
         require(warm.bfs_completed, "warmup")
         with pressure() as (holder, info):
             free = [r["observed_free_bytes"] for r in info["devices"]]
-            print("BEGIN", free, flush=True)
-            with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
-                start = perf_counter()
-                result = session.bfs(graph, preset="maxmemory", save_all_states=True, output=ROOT / "target")
-                elapsed = perf_counter() - start
-            require(holder.poll() is None and not peak.get("error"), "pressure or sampling failure")
-        report = result.report
-        sel = report.get("execution_selection") or {}
-        require(report["graph_digest"] == graph.digest() and report["world"] == 2 and
-                report["session_policy"]["placement"] == "external_ranks", "execution identity")
-        data = dict(api_s=elapsed, free=free, counts=list(result.layer_sizes),
-                    ranks=counters(report), selection=subset(sel, (
-                        "status", "selected", "selected_external_trial", "production_result_source",
-                        "speed_status", "final_round_skipped", "seconds")),
-                    pilots=[subset(a, ("candidate", "external_trial", "reason", "capacity_stop",
-                                       "last_depth", "native_seconds", "wall_seconds"))
-                            for a in sel.get("attempts", ())],
-                    peak=subset(peak, ("samples", "baseline_bytes_by_rank", "peak_bytes_by_rank",
-                                       "peak_sum_bytes_in_one_poll", "sample_interval_seconds")),
-                    **subset(report, ("graph_digest", "status", "reason", "backend", "bfs_seconds")))
-        write(ROOT / "arm.json", data)
-        data["verified_states"] = verify(result)
-        write(ROOT / "arm.json", data)
-        print("VERIFIED", data["verified_states"], data["selection"], flush=True)
+            names = ("target", "repeat") if "--repeat" in sys.argv else ("target",)
+            for name in names:
+                print("BEGIN", name, free, flush=True)
+                with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
+                    start = perf_counter()
+                    result = session.bfs(graph, preset="maxmemory", save_all_states=True, output=ROOT / name)
+                    elapsed = perf_counter() - start
+                require(holder.poll() is None and not peak.get("error"), "pressure or sampling failure")
+                report = result.report
+                sel = report.get("execution_selection") or {}
+                require(report["graph_digest"] == graph.digest() and report["world"] == 2 and
+                        report["session_policy"]["placement"] == "external_ranks", "execution identity")
+                data = dict(api_s=elapsed, free=free, counts=list(result.layer_sizes),
+                            ranks=counters(report), selection=subset(sel, (
+                                "status", "selected", "selected_external_trial", "production_result_source",
+                                "speed_status", "final_round_skipped", "seconds",
+                                "cache_decision", "reused", "production_prefix_confirmed",
+                                "production_archive_prefix_confirmed", "production_geometry_confirmed",
+                                "production_affine_packed_confirmed")),
+                            pilots=[subset(a, ("candidate", "external_trial", "reason", "capacity_stop",
+                                               "last_depth", "native_seconds", "wall_seconds"))
+                                    for a in sel.get("attempts", ())],
+                            peak=subset(peak, ("samples", "baseline_bytes_by_rank", "peak_bytes_by_rank",
+                                               "peak_sum_bytes_in_one_poll", "sample_interval_seconds")),
+                            **subset(report, ("graph_digest", "status", "reason", "backend", "bfs_seconds")))
+                filename = "arm.json" if name == "target" else "repeat.json"
+                write(ROOT / filename, data)
+                data["verified_states"] = verify(result)
+                write(ROOT / filename, data)
+                print("VERIFIED", data["verified_states"], data["selection"], flush=True)
 
 
 if __name__ == "__main__":
     if "--driver" not in sys.argv:
         # Check user settings before the launcher injects its own rank environment.
         require(not any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ), "automatic settings only")
+    repeat = ["--repeat"] if "--repeat" in sys.argv else []
     if "--external" in sys.argv:
         env = dict(os.environ, WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", MASTER_ADDR="127.0.0.1",
                    MASTER_PORT=str(20000 + secrets.randbelow(9000)), TORCHELASTIC_RUN_ID=secrets.token_hex(10))
         jobs = []
         try:
             for i in range(2):
-                jobs.append(subprocess.Popen([sys.executable, __file__, "--rank"],
+                jobs.append(subprocess.Popen([sys.executable, __file__, "--rank", *repeat],
                                              env=dict(env, RANK=str(i), LOCAL_RANK=str(i))))
             for job in jobs:
                 require(job.wait(timeout=1500) == 0, "external rank failure")
@@ -121,6 +129,6 @@ if __name__ == "__main__":
                     job.wait()
     elif "--rank" in sys.argv:
         from multigpubfs.cluster import main as launch
-        launch(["--idle-timeout", "900", str(Path(__file__).resolve()), "--driver"])
+        launch(["--idle-timeout", "900", str(Path(__file__).resolve()), "--driver", *repeat])
     else:
         main()
