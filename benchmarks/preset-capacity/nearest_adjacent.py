@@ -12,7 +12,7 @@ from multigpubfs.gpu_memory import sample_local_peak
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pancake", action="store_true")
-    parser.add_argument("--direction", choices=("forward", "auto"), default="forward")
+    parser.add_argument("--direction", choices=("forward", "auto", "omit"), default="forward")
     parser.add_argument("--preset", choices=("balanced", "maxmemory"), default="maxmemory")
     args = parser.parse_args()
     if any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ):
@@ -39,7 +39,8 @@ def main():
         assert distance == len(generators)
     with open_session(gpus=2, output_root=Path("session").resolve()) as session:
         def query(goal, name):
-            return session.solve(graph, targets=[goal], direction=args.direction, goal_mode="nearest",
+            options = {} if args.direction == "omit" else {"direction": args.direction}
+            return session.solve(graph, targets=[goal], **options, goal_mode="nearest",
                                  preset=args.preset, max_seconds=420, output=Path(name).resolve())
 
         assert query(generators[0], "warm").report["d_min"] == 1
@@ -71,7 +72,8 @@ def main():
                 "path_capacity_recovery", "native_storage", "native_exchange", "native_workspace",
                 "lineage_storage", "production_gpu_memory", "native_path_admission", "native_search_depths")}
         analytic = result.status == "COMPLETE" and report["backend"].startswith("analytic_")
-        data.update(direction=report["direction"], direction_selection=report.get("direction_selection"),
+        data.update(requested_direction=None if args.direction == "omit" else args.direction,
+                    direction=report["direction"], direction_selection=report.get("direction_selection"),
                     family="pancake" if args.pancake else "adjacent",
                     gpu_measurement="INAPPLICABLE_ANALYTIC" if analytic else "NATIVE_REQUESTED")
         data.update(status=result.status, target=target, expected_distance=distance,

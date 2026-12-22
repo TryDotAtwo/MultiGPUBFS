@@ -671,6 +671,8 @@ class BfsSession:
                 scope = generic_session.persistent_graph_workers()
             self._pool = scope.__enter__()
             self._scope = scope
+            self._session_thread = threading.current_thread()
+            self._session_cluster = current_cluster()
             _active_session = self
         return self
 
@@ -689,6 +691,7 @@ class BfsSession:
                 return scope.__exit__(*exc)
             finally:
                 _active_session = None
+                self._session_thread = self._session_cluster = None
 
     def _release_path_memory(self):
         if self._path_ran:

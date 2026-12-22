@@ -4,6 +4,12 @@ from unittest.mock import patch
 from multigpubfs import GraphDefinition
 from multigpubfs.cli import main
 class CliContract(unittest.TestCase):
+ def test_nearest_auto_direction_reaches_public_session(self):
+  with patch('multigpubfs.api.open_session') as opened:
+   solve=opened.return_value.__enter__.return_value.solve
+   solve.return_value.report={'status':'COMPLETE'}
+   self.assertEqual(main(['run','graph.json','out','--targets','[[1,0]]','--direction','auto']),0)
+   self.assertEqual(solve.call_args.kwargs['direction'],'auto')
  def test_json_and_explicit_devices_preserve_contract(self):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d)/'g.json';g=GraphDefinition.permutation([[1,0]],[-9,1<<40]);p.write_text(g.to_json())

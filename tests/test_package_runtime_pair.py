@@ -89,6 +89,33 @@ class RuntimePairProducer(unittest.TestCase):
         repeated, _ = self.assemble("second-output")
         self.assertEqual(result["files"], repeated["files"])
 
+    def test_parallel_release_merge_preserves_both_profiles_and_checks_manifest(self):
+        from scripts.merge_runtime_indexes import merge
+
+        _, single = self.assemble("sm86")
+        self.files["bin/mgbfs"] = b"universal CLI"
+        self.files["lib/libmgbfs_cuda.so"] = b"universal CUDA"
+        self.manifest.update(architectures=producer.NATIVE_ARCHITECTURES,
+                             ptx_architectures=producer.PTX_ARCHITECTURES)
+        self.manifest["fatbinary_inventory"] = {
+            "modules": ["rank", "route"],
+            "native_module_counts": {str(sm): 2 for sm in producer.NATIVE_ARCHITECTURES},
+            "ptx_module_counts": {str(sm): 2 for sm in producer.PTX_ARCHITECTURES},
+        }
+        _, wide = self.assemble("wide", target="universal")
+        args = self.base_path, self.root / "wide", self.root / "sm86", "merged-pair"
+        merged = merge(*args)
+        for key, index in (("86", single), ("universal", wide)):
+            cuda = index["production"][key]
+            self.assertEqual(merged["production"][key], cuda)
+            self.assertEqual(merged["runtime_profiles"][cuda], index["runtime_profiles"][cuda])
+        receipt = self.root / "sm86" / "runtime-pair-manifest.json"
+        row = json.loads(receipt.read_text())
+        row["base_index_sha256"] = "0" * 64
+        producer.write_json(receipt, row)
+        with self.assertRaisesRegex(ValueError, "MERGE_MANIFEST"):
+            merge(*args)
+
     def test_universal_uses_its_own_cli_and_requires_every_module(self):
         _, single = self.assemble()
         self.base_path.write_text(json.dumps(single))

@@ -53,6 +53,11 @@ with open_session(gpus=2) as session:
 ```
 
 The caller owns the session. Closing the context releases its workers.
+Within the same thread and cluster context, the native wrapper also reuses
+the open session when `session=` is omitted. Opening a nested session still
+raises an error. A local session with `gpus=2` accepts a recovery profile
+for visible devices `(0, 1)`. To use `(1, 0)`, open the session with
+`devices=(1, 0)`. Cluster placement belongs to the launcher.
 Supply GPU placement on the session. A conflicting device order or GPU
 count is rejected. Each call produces a separate result. Use distinct
 directories if passing explicit output paths.

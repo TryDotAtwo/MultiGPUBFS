@@ -17,7 +17,7 @@ def _session_main(argv):
  parser.add_argument('--devices',type=lambda s:tuple(map(int,s.split(','))))
  parser.add_argument('--start',type=json.loads)
  parser.add_argument('--targets',type=json.loads,help='JSON list of target states; omitted performs a full traversal')
- parser.add_argument('--direction',choices=('forward','bidirectional'))
+ parser.add_argument('--direction',choices=('auto','forward','bidirectional'))
  parser.add_argument('--goal-mode',choices=('nearest','window'))
  parser.add_argument('--extra-steps',type=int)
  parser.add_argument('--preset',choices=('balanced','maxmemory'),default='balanced')

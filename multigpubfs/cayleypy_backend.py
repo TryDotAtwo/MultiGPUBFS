@@ -142,7 +142,9 @@ def _native_result(graph, definition, output, report, layer_samples, traversal=N
 
 
 def _search_session(graph, definition, options, output, session_options):
+    from . import api
     from .api import open_session
+    from .cluster import current_cluster
 
     gpus = session_options.pop("gpus", None)
     devices = options.devices
@@ -161,17 +163,38 @@ def _search_session(graph, definition, options, output, session_options):
     if manual:
         session_options["native_options"] = manual
     borrowed = session_options.pop("session", None)
+    cluster = current_cluster()
+    active = api._active_session
+    if (borrowed is None and active is not None and active._session_thread is threading.current_thread()
+            and active._session_cluster is cluster):
+        borrowed = active
     if borrowed is None:
         scope = open_session(gpus=gpus, devices=devices, output_root=options.output_root,
                              tune="auto" if options.autotune else "off")
     else:
         from contextlib import nullcontext
-        from . import api
-        if not isinstance(borrowed, api.BfsSession) or borrowed is not api._active_session:
+        if not isinstance(borrowed, api.BfsSession) or borrowed is not active:
             raise ValueError("CAYLEYPY_SESSION_NOT_OPEN")
-        if devices is not None and tuple(devices) != borrowed._devices:
+        if borrowed._session_thread is not threading.current_thread() or borrowed._session_cluster is not cluster:
+            raise ValueError("CAYLEYPY_SESSION_CONTEXT_MISMATCH")
+        # A count selects visible ordinals 0..count-1, while explicit
+        # devices preserve their order. A cluster count is never a list
+        # of local ordinals, even when a recovery profile has that length.
+        order = borrowed._devices or borrowed._local_devices
+        count = borrowed._gpus
+        if cluster is not None:
+            count = cluster.placement.world
+            order = None
+        elif order is not None:
+            count = len(order)
+        elif count is not None:
+            if devices is not None and len(devices) == count:
+                order = tuple(range(count))
+        elif devices is not None or gpus is not None:
+            order = borrowed._native_devices(*borrowed._native_runtime())
+            count = len(order)
+        if devices is not None and tuple(devices) != order:
             raise ValueError("CAYLEYPY_SESSION_DEVICE_ORDER_MISMATCH")
-        count = len(borrowed._devices) if borrowed._devices else borrowed._gpus
         if gpus is not None and (type(gpus) is not int or gpus != count):
             raise ValueError("CAYLEYPY_SESSION_GPU_COUNT_MISMATCH")
         if not options.autotune and borrowed._tune != "off":

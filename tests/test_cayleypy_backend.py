@@ -85,6 +85,35 @@ class IntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SESSION_NOT_OPEN"):
             self.graph.bfs(session=session)
 
+    def test_recovery_ordinals_match_session_count_and_reuse(self):
+        from multigpubfs import open_session, recovery_registry
+
+        api.enable_native(recovery=False)
+        with open_session(gpus=2) as session, patch.object(session, "bfs", side_effect=self.traversal) as calls:
+            with patch.object(recovery_registry, "_applied", {"devices": [0, 1]}):
+                self.graph.bfs(gpus=2, preset="maxmemory")
+                self.assertEqual(self.options["preset"], "maxmemory")
+                self.graph.bfs(session=session)
+            with patch.object(recovery_registry, "_applied", {"devices": [1, 0]}):
+                with self.assertRaisesRegex(ValueError, "DEVICE_ORDER_MISMATCH"):
+                    self.graph.bfs()
+            self.assertEqual(calls.call_count, 2)
+
+    def test_implicit_session_does_not_cross_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from multigpubfs import open_session
+
+        api.enable_native(recovery=False)
+        with open_session(gpus=2) as session, patch.object(session, "bfs", side_effect=self.traversal) as calls:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with self.assertRaisesRegex(RuntimeError, "BFS_SESSION_ALREADY_OPEN"):
+                    pool.submit(self.graph.bfs).result()
+                with self.assertRaisesRegex(ValueError, "SESSION_CONTEXT_MISMATCH"):
+                    pool.submit(self.graph.bfs, session=session).result()
+            calls.assert_not_called()
+            self.graph.bfs()
+            calls.assert_called_once()
+
     def test_one_shot_does_not_patch(self):
         with patch("multigpubfs.api.BfsSession.bfs", side_effect=self.traversal):
             api.bfs(self.graph, output=self.root/'one',
