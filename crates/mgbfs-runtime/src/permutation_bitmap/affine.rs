@@ -1468,6 +1468,32 @@ mod tests {
         }
         Ok(rank)
     }
+    #[test]
+    fn structural_heisenberg_fits_native_proof_budget() {
+        let mut start = vec![0; 256];
+        for i in 0..16 {
+            start[i * 17] = 1;
+        }
+        let mut generators = Vec::new();
+        for k in 1..15 {
+            for index in [k, 16 * k + 15] {
+                let mut matrix = start.clone();
+                matrix[index] = 1;
+                generators.push(MatrixGeneratorV2 { matrix, modulo: 2 });
+            }
+        }
+        let graph = make_graph(
+            start,
+            GraphAction::Matrix {
+                rows: 16,
+                cols: 16,
+                generators,
+            },
+        );
+        let plan = AffineRank::compile(&graph, "matrix-structural").unwrap();
+        assert_eq!(plan.describe()["matrix_structure"]["ambient_elements"], 29);
+    }
+
     fn compare_original(graph: &GraphDefinitionV2, adapter: &str, count: usize) -> AffineRank {
         graph.validate().unwrap();
         let plan = AffineRank::compile(graph, adapter).unwrap();

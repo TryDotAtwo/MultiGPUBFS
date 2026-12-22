@@ -575,19 +575,26 @@ impl MatrixStructure {
                 return Err("BITMAP_MATRIX_STRUCTURAL_ORIGIN_PROOF");
             }
         }
+        let mut coefficients = vec![0; ambient];
         for (generator, (map, translation)) in generators.iter().zip(maps.iter().zip(translations))
         {
-            budget.charge(width * self.rows * (ambient + 1) + width * ambient * ambient)?;
+            budget.charge(width * (self.rows + ambient))?;
             for target in 0..width {
                 let (row, column) = (target / self.columns, target % self.columns);
-                let actual = (0..self.rows).fold(0, |sum, source| {
-                    addmul(
-                        sum,
-                        generator[row][source],
-                        self.physical_constant[source * self.columns + column],
-                        p,
-                    )
-                });
+                coefficients.fill(0);
+                let mut actual = 0;
+                for (source, &a) in generator[row].iter().enumerate() {
+                    if a == 0 {
+                        continue;
+                    }
+                    let physical = source * self.columns + column;
+                    budget.charge(self.decode[physical].len())?;
+                    actual = addmul(actual, a, self.physical_constant[physical], p);
+                    for &(j, value) in &self.decode[physical] {
+                        coefficients[j] = addmul(coefficients[j], a, value, p);
+                    }
+                }
+                budget.charge(self.decode[target].len() * (ambient + 1))?;
                 let expected = self.decode[target]
                     .iter()
                     .fold(self.physical_constant[target], |sum, &(i, value)| {
@@ -596,15 +603,7 @@ impl MatrixStructure {
                 if actual != expected {
                     return Err("BITMAP_MATRIX_STRUCTURAL_ACTION_PROOF");
                 }
-                for j in 0..ambient {
-                    let actual = (0..self.rows).fold(0, |sum, source| {
-                        addmul(
-                            sum,
-                            generator[row][source],
-                            d[source * self.columns + column][j],
-                            p,
-                        )
-                    });
+                for (j, &actual) in coefficients.iter().enumerate() {
                     let expected = self.decode[target]
                         .iter()
                         .fold(0, |sum, &(i, value)| addmul(sum, value, map[i][j], p));

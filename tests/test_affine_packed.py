@@ -359,6 +359,16 @@ def test_sparse_heisenberg_bridge_fits_default_proof_budget():
     bridge = compile_matrix_structural_bridge(graph, {CAPABILITY: True})
     assert len(bridge.coordinates.origin) == 29
     assert bridge.coordinates.domain == 2**29
+    features = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "bitmap_dense_product_rank_v1",
+        "permutation_bitmap_position_orbits_v1", "segmented_packet_transport_v1",
+        "bitmap_dense_mixed_rank_v1", policy.BITMAP_MIXED_WIDE_ABI, policy.BITMAP_AFFINE_ABI,
+        CAPABILITY, policy.BITMAP_AFFINE_BINARY_ABI,
+    ), True)
+    arm = policy.automatic_affine_coordinates(
+        graph, "balanced", features, {}, {}, lambda: [dict(free_bytes=11 << 30)] * 2,
+        adapter="matrix-structural", compact_allowed=True)
+    assert arm is not None and arm.rank_domain == 2**29
 
 
 def test_structural_bridge_hash_lowering_does_not_require_a_scalar_dense_domain():
