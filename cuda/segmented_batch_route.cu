@@ -766,7 +766,7 @@ __global__ void csr_prepare_split_rank_routes(
                 // This is the same authoritative claim as the RX owner. Only
                 // source-local endpoints can take this path; remote IDs remain
                 // unclaimed until the destination consumes the packet.
-                mgbfs_dense_claim(visited, frontier, banks, id - begin, accepted);
+                mgbfs_csr_claim_word(visited, frontier, banks, id - begin, accepted);
             } else if constexpr (Split == CsrSplit::SinglePeer) {
                 owner = args.owner ^ 1u;
             } else {
