@@ -355,8 +355,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev71-4fa0110/multigpubfs-0.2.0.dev71-py3-none-any.whl#sha256=f4ed41a2c75f1af48a59686f77fe82d31f544cc03d4ea57fda4462db2d6d5fc2"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev71"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev72-80b38c1/multigpubfs-0.2.0.dev72-py3-none-any.whl#sha256=3e6bf54eb4de23e6d0f92b650be528591b132a216a6697355b565d64f9933e41"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev72"
 ```
 
 For route queries, use `[cayleypy,search]` in the second command to include PyArrow.
@@ -371,7 +371,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `4fa0110fbcb9dfd2b373a63e3de475ea65bf4329`.
+The wheel pins Python revision `80b38c126bf21ff7e2c063acaaed4c20b1eddebb`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
