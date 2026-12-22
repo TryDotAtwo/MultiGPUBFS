@@ -1183,7 +1183,11 @@ is at least 2,048 rows. A retry can go lower but must still hold every
 original label of one parent. When a retry first moves the index to host
 memory, a verified 512-row queue can shrink to 256 rows even if the new
 admission allows larger batches. At the one-parent minimum, the retry
-retains that limit and changes only index placement. For a launched job the workers must agree on
+retains that limit and can change index placement. If a running search
+already used a mapped index, a fresh collective RAM vote can also permit
+one retry at that same minimum when the per-arena allowance at least doubles
+(`GROW_MAPPED_INDEX`). This threshold limits retries caused by RAM jitter.
+The allowance does not measure actual usage. For a launched job the workers must agree on
 the prior admitted bound. For a refusal before any worker launches, only
 the requested limit is known. A [two-GPU nearest request](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/49440036a27691c53fc2fa9d83c1465a391d8757/docs/acceptance/2026-12-17-resident-csr-and-path-3060#nearest-after-a-pre-seed-memory-refusal)
 completed with a 1,024-row limit after the initial 2,048-row request saw

@@ -410,6 +410,8 @@ def test_wide_path_queue_preserves_shorter_warm_admission():
     ("host-lost", 2, 2, 8192, 1024),
     ("host-lost-floor", 2, 2, 1, 2),
     ("host-recovers", 2, 2, 1, 2),
+    ("host-grows", 2, 2, 1, 2),
+    ("host-jitter", 2, 2, 1, None),
     ("short-batch", 3, 5, 335, 279),  # ceil(335 * 5 / 3) = 559 rows, not 2048
     ("one-parent", 2, 2, 1, None),
     ("missing-plan", 2, 2, None, None),
@@ -431,6 +433,10 @@ def test_preselected_queue_retry_uses_real_packet_bound(
     jobs = []
     device_first = case in ("device-only", "host-recovers")
     host_lost = case in ("host-lost", "host-lost-floor")
+    if case in ("host-grows", "host-jitter"):
+        after = 256 if case == "host-grows" else 129
+        monkeypatch.setattr(path_capacity, "mapped_hash_inventory",
+                            lambda: ("host", (after if jobs else 128) << 20))
     if host_lost:
         monkeypatch.setattr(path_capacity, "mapped_hash_inventory",
                             lambda: None if jobs else ("host", 128 << 20))
@@ -483,9 +489,13 @@ def test_preselected_queue_retry_uses_real_packet_bound(
     if case in ("preseed", "uncapped-preseed"):
         assert first["native_path_admission"]["launched"] is False and "admitted_queue_rows" not in first
     else:
-        assert first["admitted_queue_rows"] == {"short-batch": 559, "host-recovers": 2, "host-lost-floor": 2}.get(case, 2048)
+        assert first["admitted_queue_rows"] == {"short-batch": 559, "host-recovers": 2, "host-lost-floor": 2,
+                                                "host-grows": 2}.get(case, 2048)
         assert generators <= expected <= first["admitted_queue_rows"]
-        assert (expected == first["admitted_queue_rows"]) == (case in ("host-recovers", "host-lost-floor"))
+        assert (expected == first["admitted_queue_rows"]) == (case in ("host-recovers", "host-lost-floor", "host-grows"))
+        if case == "host-grows":
+            assert history["replay_plan"] == "GROW_MAPPED_INDEX"
+            assert [a["requested_hash_host_bytes_per_arena"] for a in history["attempts"]] == [16 << 20, 32 << 20]
     assert result["status"] == "COMPLETE" and result["generator_ids"] == [0]
 
 

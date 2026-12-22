@@ -707,7 +707,18 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         old_cap = plan.get("previous_queue_rows", initial["env"].get(_QUEUE_CAP))
         new_cap = plan["env"].get(_QUEUE_CAP)
         if new_cap is None or (old_cap is not None and int(new_cap) >= int(old_cap)):
-            return blocked("NO_DISTINCT_PACKET_PLAN")
+            # A mapped snapshot must fit in its entirety. A larger shared
+            # budget can make the next snapshot possible even at the packet
+            # floor. Compare the collective per-arena limits once, before
+            # the retry loop, and ignore small free-memory fluctuations.
+            host_key = "MGBFS_SEGMENT_HASH_HOST_BYTES"
+            old_host = int(initial["env"].get(host_key, 0))
+            if (queue_only or before_seed or not old_host
+                    or plan.get("previous_queue_rows") != generator_count
+                    or new_cap is None or int(new_cap) != generator_count
+                    or int(plan["env"].get(host_key, 0)) < 2 * old_host):
+                return blocked("NO_DISTINCT_PACKET_PLAN")
+            history["replay_plan"] = "GROW_MAPPED_INDEX"
     if plan.get("previous_queue_rows") is not None:
         history["attempts"][0]["admitted_queue_rows"] = plan["previous_queue_rows"]
     if before_seed:
