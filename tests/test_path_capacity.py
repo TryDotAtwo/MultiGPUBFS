@@ -270,7 +270,7 @@ def test_nearest_preserves_mapped_prefix_at_packet_floor(tmp_path, monkeypatch, 
         assert result.status == "INCOMPLETE" and result.report["search_confirmed_through_depth"] == 0
 
 
-@pytest.mark.parametrize("scenario", ["replay", "balanced", "limit", "timeout", "admission", "unprobed"])
+@pytest.mark.parametrize("scenario", ["replay", "balanced", "limit", "timeout", "admission", "unprobed", "cancel"])
 def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch, resources, scenario):
     pytest.importorskip("pyarrow")
     from multigpubfs.process_control import NativeGraphAdmissionError
@@ -293,13 +293,15 @@ def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch
         assert options["_native_env"]["MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES"] == "0"
         if scenario == "admission":
             raise NativeGraphAdmissionError("refused", "GENERIC_DISTRIBUTED_HEADROOM")
+        if scenario == "cancel":
+            return dict(_nearest(reason="CANCELLED"), search_confirmed_through_depth=None)
         return _nearest(found=True)
 
     monkeypatch.setattr(launch, "run_graph", run)
     result = path_search.solve(
         graph, targets=[[1, 0]], direction="bidirectional", output=tmp_path, max_seconds=60,
         preset="balanced" if scenario == "balanced" else "maxmemory", native=("mgbfs", resources, (0, 1), True))
-    assert len(calls) == (2 if scenario in {"replay", "admission", "unprobed"} else 1)
+    assert len(calls) == (2 if scenario in {"replay", "admission", "unprobed", "cancel"} else 1)
     assert "MGBFS_SEGMENT_HASH_HOST_BYTES" not in resources
     if scenario in {"replay", "unprobed"}:
         assert result.status == "COMPLETE" and result.report["d_min"] == 1
@@ -312,6 +314,10 @@ def test_nearest_one_mapped_retry_on_confirmed_memory_only(tmp_path, monkeypatch
         assert history["unselected_phase_wall_seconds"] == elapsed[0]
     else:
         assert result.status == "INCOMPLETE" and result.report["search_confirmed_through_depth"] == 0
+        if scenario == "cancel":
+            history = result.report["path_capacity_recovery"]["nearest"]
+            assert result.report["stop_reason"] == "CANCELLED" and history["selected_attempt"] == 0
+            assert history["attempts"][0]["stop_reason"] == "CUDA_MEMORY"
         if scenario == "admission":
             history = result.report["path_capacity_recovery"]["nearest"]
             assert history["selected_attempt"] == 0
@@ -596,7 +602,7 @@ def test_retained_spill_exceeds_worker_peak(tmp_path, committed):
     assert path_capacity._retained_lineage(tmp_path, row) == 600
 
 
-@pytest.mark.parametrize("case", ["complete", "shorter", "disk"])
+@pytest.mark.parametrize("case", ["complete", "shorter", "disk", "timeout"])
 def test_window_floor_accounts_for_both_retained_generations(tmp_path, monkeypatch, resources, case):
     pytest.importorskip("pyarrow")
     resources["MGBFS_SEGMENT_WINDOW_V1"] = "1"
@@ -613,7 +619,12 @@ def test_window_floor_accounts_for_both_retained_generations(tmp_path, monkeypat
             assert output == calls[0] / "packet-floor"
             assert config["disk_budget"] == 4096 - 2 * 512
             assert env["MGBFS_SEGMENT_QUEUE_CAP"] == "2"
-            return _window(output, 2 if case == "complete" else 0)
+            receipt = _window(output, 2 if case == "complete" else 0)
+            if case == "timeout":
+                receipt["stop_reason"] = "TIME_LIMIT"
+                for rank in receipt["ranks"]:
+                    rank["stop_reason"] = "TIME_LIMIT"
+            return receipt
         return path_capacity.with_path_packet_geometry(
             _window(output, len(calls)-1), {"plan": _compact_plan(2, 64, 2)},
             dict(env, MGBFS_GENERIC_PATH_MAXMEMORY="1"), 2)
@@ -626,6 +637,9 @@ def test_window_floor_accounts_for_both_retained_generations(tmp_path, monkeypat
     assert len(calls) == (2 if case == "disk" else 3)
     assert history["lineage_peak_upper_bound_bytes"] == len(calls) * 1024
     assert history["selected_attempt"] == (2 if case == "complete" else 1)
+    if case == "timeout":
+        assert result.report["stop_reason"] == "TIME_LIMIT"
+        assert history["attempts"][1]["stop_reason"] == "CUDA_MEMORY"
     if case == "disk":
         assert history["blocked"] == "LINEAGE_RESTART_BUDGET"
     words = [(), (0,), (1,)]
@@ -771,6 +785,7 @@ def test_path_preseed_retry_charges_the_second_local_admission(tmp_path, monkeyp
     history = result["path_capacity_recovery"]
     assert history["blocked"] == "WORK_DEADLINE" and history["selected_attempt"] == 0
     assert history["attempts"][1]["stop_reason"] == "TIME_LIMIT"
+    assert path_search._request_stop_reason(result) == "TIME_LIMIT"
     assert history["attempts"][1]["native_path_admission"]["launched"] is False
 
 

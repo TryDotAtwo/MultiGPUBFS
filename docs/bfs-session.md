@@ -1264,6 +1264,12 @@ See `result.report["path_capacity_recovery"]` for the recorded attempts,
 the retained attempt and any reason a restart was blocked. Requested host
 bytes are an upper bound. They do not measure actual RAM use.
 
+If a retry is cancelled or times out, the request's `stop_reason` reports
+`CANCELLED` or `TIME_LIMIT`. The selected attempt can still be an earlier
+one with a longer confirmed prefix. Its own `stop_reason` remains in
+`attempts[selected_attempt]` for that phase. For a window, only
+`completed_through_length` describes complete word export.
+
 Within each reported `nearest` or `window` recovery, rank zero records
 `phase_wall_seconds` per attempt, including admission and collective waits.
 A timed refusal can have positive elapsed time even if no GPU kernel ran.

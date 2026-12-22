@@ -704,10 +704,23 @@ def _validate_native_nearest_receipt(result, target_count, generator_count):
     return status, distance, reason, target, labels, checked_depth
 
 
+def _request_stop_reason(receipt):
+    """Keep the best generation's evidence separate from the final interruption."""
+    history = receipt.get("path_capacity_recovery") or {}
+    if receipt["status"] == "INCOMPLETE" and history:
+        attempts = history.get("attempts") or ()
+        last = attempts[-1].get("stop_reason") if attempts else None
+        if last in ("CANCELLED", "TIME_LIMIT"):
+            return last
+        if history.get("blocked") == "WORK_DEADLINE":
+            return "TIME_LIMIT"
+    return receipt["stop_reason"]
+
+
 def _record_native_nearest(result, graph, targets, check, add, report):
-    status, distance, reason, target, labels, checked_depth = _validate_native_nearest_receipt(
+    status, distance, _, target, labels, checked_depth = _validate_native_nearest_receipt(
         result, len(targets), graph.generator_count)
-    report.update(status=status, stop_reason=reason, d_min=distance, max_length=distance)
+    report.update(status=status, stop_reason=_request_stop_reason(result), d_min=distance, max_length=distance)
     if "native_path_coordinates" in result:
         report["native_path_coordinates"] = result["native_path_coordinates"]
     if "path_capacity_recovery" in result:
@@ -834,7 +847,7 @@ def _read_native_forward_window(root, receipt, distance, limit, target_ids, chec
         item.get("native_process_peak_rss_bytes") for item in rank_receipts
     ]
     report["status"] = receipt["status"]
-    report["stop_reason"] = receipt["stop_reason"]
+    report["stop_reason"] = _request_stop_reason(receipt)
     if confirmed is None:
         return
     for depth in range(min(confirmed, limit) + 1):
@@ -865,7 +878,7 @@ def _read_native_bidirectional_window(root, receipt, distance, limit, target_ids
     roots = [[rank_sizes[side][0] if rank_sizes[side] else 0 for rank_sizes in sizes] for side in range(2)]
     histories = [[Layer([], [])], [Layer([], [])]]
     confirmed = receipt["graph_completed_through_depth"]
-    report["status"], report["stop_reason"] = receipt["status"], receipt["stop_reason"]
+    report["status"], report["stop_reason"] = receipt["status"], _request_stop_reason(receipt)
     report["lineage_peak_bytes"] = sum(item["lineage_peak_bytes"] for item in rank_receipts)
     report["lineage_committed_csr_bytes"] = sum(item["lineage_csr_bytes"] for item in rank_receipts)
     report["native_process_peak_rss_bytes_by_rank"] = [
