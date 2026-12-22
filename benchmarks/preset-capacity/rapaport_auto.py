@@ -8,6 +8,7 @@ from time import perf_counter
 
 from multigpubfs import GraphDefinition, open_session
 from multigpubfs.gpu_memory import sample_local_peak
+from multigpubfs.production_selection import NativeSelectionError
 
 
 # Archived rapaport-m2-layers.csv, case rapaport_m2:n15:r4, depths 0..109.
@@ -51,7 +52,15 @@ def run(preset, seconds):
         assert warm.bfs_completed and warm.num_vertices() == 2520
         with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
             start = perf_counter()
-            result = session.traverse(case, preset=preset, save_all_states=False, max_seconds=seconds)
+            try:
+                result = session.traverse(case, preset=preset, save_all_states=False, max_seconds=seconds)
+            except NativeSelectionError as exc:
+                Path(f"refused-{preset}.json").write_text(json.dumps(dict(
+                    graph=case.digest(), preset=preset, reason=str(exc),
+                    attempts=[{k: a.get(k) for k in ("candidate", "reason", "last_depth",
+                                                      "scope", "fixed_domain", "comparison_excluded")}
+                              for a in exc.selection.get("attempts", [])])))
+                raise
             wall = perf_counter() - start
         report = result.report
         selection = report.get("execution_selection") or {}
@@ -60,6 +69,8 @@ def run(preset, seconds):
         record = dict(
             graph=case.digest(), preset=preset, max_seconds=seconds, api_s=wall, peak=peak,
             plan=selection.get("selected"), selection_status=selection.get("status"),
+            capacity_reason=selection.get("capacity_reason"), prefix_choice=selection.get("prefix_choice"),
+            allocation=report.get("orbit_full_domain_allocation"),
             pilot_s=selection.get("pilot_selection_seconds_this_call"),
             attempts=[{k: a.get(k) for k in ("candidate", "reason", "scope", "last_depth", "commit_seconds")}
                       for a in selection.get("attempts", [])],

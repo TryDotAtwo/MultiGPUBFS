@@ -674,6 +674,39 @@ def _decode_ids(ids, count, labels, rank_layout, rank_domain, request=None):
     return sorted(states)
 
 
+def _fixed_dihedral_allocation(request, native_result, world):
+    """Evidence of successful allocation, independent of depth or orbit reachability."""
+    if (request.get("dihedral_abi") != 2 or request.get("mode") != "dense"
+            or request.get("orbit_kind") != "dihedral"
+            or native_result.get("layer_committed_seconds") is None):
+        return None
+    domain = request.get("allocated_rank_domain")
+    ends = request.get("owner_ends", ())
+    minimum = request.get("guarded_minimum_bytes_by_rank", ())
+    actual = native_result.get("allocated_bytes", ())
+    if (not domain or domain != request["rank_domain"]
+            or not len(ends) == len(minimum) == len(actual) == world
+            or ends[-1] * 2 * request["n"] != domain):
+        return None
+    bits = request.get("dihedral_bits", 3)
+    slots = 32 // (3 if bits == "packed3" else bits)
+    begin = 0
+    for end, required, allocated in zip(ends, minimum, actual):
+        if type(end) is not int or end < begin or type(allocated) is not int:
+            return None
+        rows = (end - begin) * 2 * request["n"]
+        bitmap = 12 * ((rows + 31) // 32) if bits == 3 else 4 * ((rows + slots - 1) // slots)
+        # The guard is headroom, not an allocation. init() allocates the
+        # terminal scratch even for a depth-capped pilot. No device arena
+        # grows during traverse(), including on the largest layer.
+        fixed = bitmap + 40 + 8 * min(rows, _TERMINAL_CAPACITY)
+        if not fixed <= required - _DENSE_CONTEXT_GUARD <= allocated:
+            return None
+        begin = end
+    return dict(scope="FIXED_DEVICE_ARENAS", domain=domain, bits=bits,
+                allocated_bytes_by_rank=list(actual), owner_ends=list(ends))
+
+
 def traverse(graph, output, native, env, devices, request, *, pilot_deadline=None):
     from .traversal_receipt import write_terminal_evidence
 
@@ -758,6 +791,9 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         report["orbit_local_generators"] = request["orbit_local_generators"]
         report["orbit_crossing_generators"] = len(request["rotation_moves"]) - request["orbit_local_generators"]
         report["orbit_full_domain_certified"] = full_domain
+        allocation = _fixed_dihedral_allocation(request, native_result, len(devices))
+        if allocation is not None:
+            report["orbit_full_domain_allocation"] = allocation
         if "owner_ends" in request:
             report["orbit_owner_ends"] = list(request["owner_ends"])
             report["orbit_guarded_minimum_bytes_by_rank"] = list(request["guarded_minimum_bytes_by_rank"])

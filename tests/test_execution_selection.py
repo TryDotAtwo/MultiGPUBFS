@@ -315,6 +315,53 @@ def _prefix_report(depth, seconds, peak=None):
     return report
 
 
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+def test_complete_allocation_survives_short_prefix_race(preset):
+    from multigpubfs.production_selection import require_native_selection
+
+    allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=1 << 30, bits=2,
+                      owner_ends=[1 << 24, 1 << 25], allocated_bytes_by_rank=[150000000] * 2)
+
+    def launch(key, target, depth, end):
+        row = _prefix_report(depth, 0.1 if key == "current" else 1.0)
+        if key == "fixed":
+            row.update(reason="LAYER_CAPACITY_LIMIT", orbit_full_domain_allocation=allocation,
+                       topspin_rank_domain=1 << 30, orbit_full_domain_certified=True)
+        return row
+
+    chosen, selection = choose_execution(_binary_graph(), ("current", "fixed"), preset,
+                                         monotonic() + 30, launch, pilot_depth=20)
+    assert chosen == "fixed" and selection["prefix_choice"] == "current"
+    assert selection["speed_status"] == "UNVERIFIED" and "compared_seconds" not in selection
+    require_native_selection(selection, {"current": True, "fixed": True})
+    production = launch("fixed", None, 21, None)
+    assert confirms_execution(selection, production)
+    production["orbit_full_domain_allocation"] = dict(allocation, bits=3)
+    assert not confirms_execution(selection, production)
+
+
+def test_fixed_allocation_cannot_replace_completed_or_proven_plan():
+    from multigpubfs.execution_selection import _retain_fixed_capacity
+
+    trial = dict(candidate="fixed", fixed_domain={"domain": 32}, layer_sizes=[1, 2],
+                 scope="MATCHED_PREFIX")
+    decision = dict(attempts=[trial, dict(candidate="other", scope="MATCHED_PREFIX")])
+    assert _retain_fixed_capacity("other", decision, {"other": 32})[0] == "other"
+    decision["attempts"].append(dict(candidate="other", scope="FULL_BFS"))
+    assert _retain_fixed_capacity("other", decision, {})[0] == "other"
+
+
+def test_capacity_screen_survives_finalist_timeouts_but_not_a_new_arena_refusal():
+    from multigpubfs.execution_selection import _retain_fixed_capacity
+    trial = dict(candidate="fixed", fixed_domain={"domain": 32}, layer_sizes=[1, 2],
+                 scope="MATCHED_PREFIX")
+    final = dict(candidate="fixed", reason="PILOT_DEADLINE")
+    decision = dict(attempts=[trial, dict(candidate="current", reason="PILOT_DEADLINE"), final])
+    assert _retain_fixed_capacity("current", decision, {})[0] == "fixed"
+    final["admission"] = "DENSE_BITMAP_NO_VRAM"
+    assert _retain_fixed_capacity("current", decision, {})[0] == "current"
+
+
 @pytest.mark.parametrize("seconds", [8, 110])
 def test_cluster_certified_screen_budget_can_reach_later_work(seconds):
     from multigpubfs.distributed_launch import _execution_pilot_bound

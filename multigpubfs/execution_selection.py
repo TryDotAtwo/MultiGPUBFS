@@ -2959,6 +2959,14 @@ def confirms_execution(selection, report):
                 or report.get("state_archive") is not None or "external_trial" in report):
             return False
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
+    elif selection["status"] == "FIXED_DOMAIN_CAPACITY":
+        proof = selection.get("selected_fixed_domain")
+        actual_proof = report.get("orbit_full_domain_allocation")
+        selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
+        if (not expected or not isinstance(proof, dict) or not isinstance(actual_proof, dict)
+                or requested_contract == "STATE_ARCHIVE" or report.get("state_archive") is not None
+                or any(proof.get(k) != actual_proof.get(k) for k in ("scope", "domain", "bits", "owner_ends"))):
+            return False
     elif selection["status"] not in {"MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN", DORMANT_MIXED_PULL_STATUS} or not expected:
         return False
     domain = selection.get("product_rank_domains", {}).get(selection.get("selected"))
@@ -3650,6 +3658,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             for previous, previous_complete in observed:
                 _check_prefix(sizes, complete, previous, previous_complete)
             observed.append((sizes, complete))
+            allocation = report.get("orbit_full_domain_allocation")
+            if (isinstance(allocation, dict) and allocation.get("scope") == "FIXED_DEVICE_ARENAS"
+                    and report.get("orbit_full_domain_certified") is True
+                    and allocation.get("domain") == report.get("topspin_rank_domain")
+                    and type(allocation.get("domain")) is int and allocation["domain"] >= sum(sizes)
+                    and allocation.get("allocated_bytes_by_rank") and allocation.get("owner_ends")):
+                attempt["fixed_domain"] = allocation
             if reason == "STATE_ARCHIVE_LAYER":
                 # Native export failed on the current committed frontier. This
                 # can be a decode or I/O error, even if a different plan already
@@ -4966,7 +4981,52 @@ def _small_action_screen(graph, domain_floor=None, *, archive=False):
     return True
 
 
-def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
+def _retain_fixed_capacity(selected, evidence, domains):
+    """A prefix timing cannot establish that a growing history fits the full graph."""
+    rows = evidence.get("attempts", ())
+    if (evidence.get("scope") == "FULL_BFS" or evidence.get("reused")
+            or any(r.get("scope") == "FULL_BFS" for r in rows)):
+        return selected, evidence
+    latest = {}
+    for row in rows:
+        key = row["candidate"]
+        if (row.get("reason") in {"PILOT_DEADLINE", "STARTUP_BUDGET"}
+                and latest.get(key, {}).get("fixed_domain")
+                and not any(row.get(k) for k in ("admission", "capacity_stop", "comparison_excluded"))):
+            continue
+        latest[key] = row
+    current = latest.get(selected, {})
+    if ((current.get("fixed_domain") or current.get("bitmap_domain_by_rank") or selected in domains)
+            and current.get("scope") and not current.get("admission") and not current.get("capacity_stop")):
+        return selected, evidence
+    eligible = [r for r in latest.values() if r.get("fixed_domain")
+                and r.get("scope") == "MATCHED_PREFIX" and len(r.get("layer_sizes", ())) > 1
+                and not any(r.get(k) for k in ("capacity_stop", "comparison_excluded", "admission"))]
+    if not eligible:
+        return selected, evidence
+    # Use only matched measurements to distinguish equally feasible arenas.
+    times = evidence.get("compared_seconds", {})
+    best = min(eligible, key=lambda r: times.get(r["candidate"]) or float("inf"))
+    key = best["candidate"]
+    decision = dict(evidence, selected=key, status="FIXED_DOMAIN_CAPACITY",
+                    selected_fixed_domain=best["fixed_domain"], scope="MATCHED_PREFIX",
+                    speed_status="UNVERIFIED", matched_layer_sizes=best["layer_sizes"],
+                    prefix_choice=selected, capacity_reason="FULL_ALLOCATION_VS_UNPROVEN_HISTORY")
+    _bind_selected_pilot(decision, best)
+    for field in ("compared_seconds", "compared_candidates", "timing_basis", "balanced_reference"):
+        if field in decision:
+            decision["prefix_" + field] = decision.pop(field)
+    return key, decision
+
+
+def choose_execution(graph, candidates, preset, deadline, launch, **options):
+    selected, evidence = _choose_execution_rounds(graph, candidates, preset, deadline, launch, **options)
+    if options.get("save_all_states"):
+        return selected, evidence
+    return _retain_fixed_capacity(selected, evidence, options.get("dense_domains") or {})
+
+
+def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
                      capture_archive=None, capture_counts=None, direct_enumerated=False, reference_prefix=None):
