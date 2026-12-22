@@ -57,26 +57,20 @@ def _history_group_identity(manifest, separate_limits):
     return groups
 
 
-def _archive_recovery_cache_key(profiles, key, challengers):
-    """Allow additional batch/shard probes only for a completed, unrated recovery."""
-    if not challengers or key in profiles:
+def _archive_recovery_cache_key(key, challengers):
+    """Exclude only optional geometry probes from the recovery identity."""
+    if not challengers:
         return key
     current = json.loads(key)
-    # Compare the complete ordered recipe list without optional new trials.
-    # The winner must exist in the original list and still pass live admission.
     current[7] = [row for row in current[7] if row[0] not in challengers]
-    prior = json.dumps(current, sort_keys=True)
-    saved = profiles.get(prior)
-    if not saved or saved.get("completed") is not True:
-        return key
+    return json.dumps(current, sort_keys=True)
+
+
+def _can_share_archive_recovery(evidence, selected, challengers):
     from .execution_selection import _EXTERNAL_ARCHIVE_RECOVERY
-    evidence = saved["evidence"]
-    if (evidence.get("final_round_skipped") == _EXTERNAL_ARCHIVE_RECOVERY
+    return (evidence.get("final_round_skipped") == _EXTERNAL_ARCHIVE_RECOVERY
             and evidence.get("speed_status") == "UNVERIFIED"
-            and evidence.get("selected") == saved["selected"]
-            and any(row[0] == saved["selected"] for row in current[7])):
-        return prior
-    return key
+            and evidence.get("selected") == selected and selected not in challengers)
 
 
 def _profile_miss_fields(profiles, key):
@@ -1243,12 +1237,15 @@ class Cluster:
                                 _history_group_identity(preflight.get("tmpfs_history_groups"), separate_limits),
                                 hardware,
                             ], sort_keys=True)
-                            if save_all_states and preset == "maxmemory":
-                                matched_key = _archive_recovery_cache_key(
-                                    self._execution_profiles, execution_cache_key, geometry_challengers)
-                            else:
-                                matched_key = execution_cache_key
+                            matched_key = execution_cache_key
                             saved = self._execution_profiles.get(matched_key)
+                            if saved is None and save_all_states and preset == "maxmemory" and geometry_challengers:
+                                stable = _archive_recovery_cache_key(execution_cache_key, geometry_challengers)
+                                prior = self._execution_profiles.get(stable)
+                                if (prior and prior.get("completed") is True and prior["selected"] in candidates
+                                        and _can_share_archive_recovery(
+                                            prior["evidence"], prior["selected"], geometry_challengers)):
+                                    saved, matched_key = prior, stable
                             refusal = None
                             if (saved is not None and separate_limits
                                     and configs[saved["selected"]].memory.workers.cold_history is not None
@@ -1667,6 +1664,9 @@ class Cluster:
                         geometry, execution_admission, report, execution, arm_envs[execution["selected"]],
                         owner_pin_capable=capabilities.get("graph_segmented_owner_pin_v1") is True,
                     )
+                    if (save_all_states and preset == "maxmemory" and _can_share_archive_recovery(
+                            evidence, execution["selected"], geometry_challengers)):
+                        execution_cache_key = _archive_recovery_cache_key(execution_cache_key, geometry_challengers)
                     self._execution_profiles[execution_cache_key] = deepcopy({
                         "selected": execution["selected"], "geometry": cached_geometry, "evidence": evidence,
                         "pressure": pressure, "completed": report.get("graph_digest") == graph.digest(),
