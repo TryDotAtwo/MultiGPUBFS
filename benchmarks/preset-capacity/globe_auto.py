@@ -9,7 +9,25 @@ from cayleypy.puzzles.globe import globe_puzzle
 from multigpubfs import open_session
 from multigpubfs.cayleypy_backend import enable_native, NativeOptions
 from multigpubfs.gpu_memory import sample_local_peak
+from multigpubfs.permutation_coordinates import PermutationCoordinates
 from globe_oracle import oracle
+
+
+def word_model(definition, world):
+    """Static eligibility only. Neither launch evidence nor a traffic counter."""
+    coords = PermutationCoordinates.compile(definition)
+    actions = [tuple(g) for g in definition.action["generators"]]
+    eligible = [i for i, move in enumerate(coords.inverse_moves)
+                if all(c.weight % (64 * world) == 0 for c, _ in move if c.radix > 1)]
+    distinct = set(actions)
+    aligned = {actions[i] for i in eligible}
+    return dict(scope="ordinary mixed predecessor descriptors on SM80+",
+                strides=[c.weight for c in coords.components], domain=coords.domain,
+                partitions=world, aligned_label_indices=eligible,
+                labels=len(actions), aligned_labels=len(eligible),
+                distinct_actions=len(distinct), aligned_distinct=len(aligned),
+                full_words_per_owner=[((coords.domain + world - 1 - i) // world) // 64
+                                      for i in range(world)])
 
 
 if __name__ == "__main__":
@@ -40,6 +58,7 @@ if __name__ == "__main__":
         exact = result.bfs_completed and result.layer_sizes == expected
         ranks = r.get("segment_memory_by_rank", [])
         data = dict(graph=result.graph_definition.digest(), labels=result.graph_definition.generator_count,
+                    word_model=word_model(result.graph_definition, 2),
                     status=r["status"], reason=r.get("reason"), layers=result.layer_sizes,
                     expected=expected, exact_counts=exact, terminal=checks, peak=peak,
                     backend=r["backend"], api_s=wall, bfs_s=r.get("bfs_seconds"),
@@ -51,7 +70,8 @@ if __name__ == "__main__":
                                                       "budget_seconds","wall_seconds","comparison_excluded")}
                               for a in selection.get("attempts", [])],
                     ranks=[{k: rank.get(k) for k in ("dense_pull_action","dense_pull_layers","admitted_batch",
-                            "dense_pull_peer_payload_received_bytes")} |
+                            "dense_pull_peer_payload_received_bytes","product_route_generators",
+                            "bitmap_domain","bitmap_owner_layout","bitmap_owner_rows")} |
                            {"tx_bytes": (rank.get("packet_transport") or {}).get("submitted_payload_bytes")}
                            for rank in ranks])
         Path("globe.json").write_text(json.dumps(data))
