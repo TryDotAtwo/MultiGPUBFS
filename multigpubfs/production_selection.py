@@ -610,10 +610,10 @@ def warm_archive_choice(configs, admitted, inventory, candidates, excluded, env)
     risk = _cold_restart_risk(inventory)
     if not risk:
         return None
-    # Preserve structural plans and their existing selection policy.
+    # A packed hash codec is still a hash alternative for capacity recovery.
+    # Leave dense/orbit portfolios to their dedicated selection policy.
     if any(name not in configs or configs[name].rank_domain is not None
-           or configs[name].memory.backend != "segmented24"
-           or configs[name].memory.workers.affine_packed for name in candidates):
+           or configs[name].memory.backend != "segmented24" for name in candidates):
         return None
     evidence = recovery_selection(dict(candidates=candidates, excluded=excluded, attempts=[]), key, arm)
     evidence.update(pilot_skip_reason="COLD_ARCHIVE_RESERVE_UNAVAILABLE", risk_by_rank=risk)

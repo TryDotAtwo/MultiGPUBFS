@@ -705,8 +705,11 @@ def _capacity_plans():
 
 def test_archive_keeps_live_mapped_group_only_when_cold_reserve_cannot_fit():
     from multigpubfs.production_selection import warm_archive_choice, select_native_plan
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
 
     plans = _capacity_plans()
+    plans["hash_affine_packed_matrix"] = TraversalArm(TraversalMemory(
+        "segmented24", "batch", "packed", {}, WorkerPlan(affine_packed="matrix")), "maxmemory")
     live = dict.fromkeys(plans, True)
     rows = [dict(nccl_warmed=True, free_bytes=m << 20, additional_reserve_bytes=256 << 20,
                  cold_additional_reserve_bytes=2048 << 20) for m in (510, 3000)]
