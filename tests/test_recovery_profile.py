@@ -120,21 +120,22 @@ def test_reject_unproved_completion_mismatched_contract_or_partial_receipts():
     assert _save(report, selection, configs) is None
 
 
-def test_same_key_retry_rebuilds_only_from_live_local_budget(monkeypatch):
+@pytest.mark.parametrize("allowance", [6144, 8192])
+def test_same_key_retry_rebuilds_only_from_live_local_budget(monkeypatch, allowance):
     from multigpubfs import host_memory
     from multigpubfs.capacity_recovery import live_snapshot_arm
 
-    available = {"available_bytes": 65536}
+    available = {"available_bytes": 8 * allowance}
     monkeypatch.setattr(host_memory, "inventory", lambda: available)
     configs = _catalog()
     configs[MAPPED] = live_snapshot_arm(configs[MAPPED], {}, 2)
     report = _report()
     for row in report["segment_memory_by_rank"]:
-        row["hash_index_mapped_host_limit_bytes"] = 8192
+        row["hash_index_mapped_host_limit_bytes"] = allowance
     selection = recovery_selection({}, MAPPED, configs[MAPPED])
     attempts = [attempt_record(MAPPED, _report(stopped=True)), attempt_record(MAPPED, report)]
     attempts[0]["capacity_stop"] = "HASH_SERIES_LIMIT"
-    attempts[1]["snapshot_retry_limit_bytes_per_rank"] = 8192
+    attempts[1]["snapshot_retry_limit_bytes_per_rank"] = allowance
     receipt = annotate_recovery(report, attempts, selected=MAPPED, selected_index=1)
     profile = json.loads(json.dumps(_save(report, selection, configs)))
     admitted = {MAPPED: True}
@@ -142,7 +143,13 @@ def test_same_key_retry_rebuilds_only_from_live_local_budget(monkeypatch):
     assert recovery_arm(profile, _catalog(), admitted, world=2, env={}) == configs[MAPPED]
     assert recovery_arm(profile, _catalog(), admitted, world=2,
                         env={"MGBFS_SEGMENT_HASH_HOST_BYTES": "4096"}) is None
-    available["available_bytes"] //= 2
+    # More free memory must not invalidate the previously sufficient cap.
+    available["available_bytes"] = 8 * 8192
+    assert recovery_arm(profile, _catalog(), admitted, world=2, env={}) == configs[MAPPED]
+    assert recovery_arm(profile, _catalog(), admitted, world=2, env={}, cluster_budget=allowance-1) is None
+    stale = dict(profile, snapshot_limit_bytes_per_rank=allowance-1)
+    assert recovery_arm(stale, _catalog(), admitted, world=2, env={}) is None
+    available["available_bytes"] = 8 * (allowance-1)
     assert recovery_arm(profile, _catalog(), admitted, world=2, env={}) is None
     receipt["selected_attempt_index"] = 0
     assert _save(report, selection, configs) is None

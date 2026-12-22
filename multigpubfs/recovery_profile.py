@@ -103,7 +103,8 @@ def recovery_arm(profile, configs, admitted, *, world=None, env=None, cluster_bu
 
         if world is None or env is None or world != len(profile.get("pressure") or ()):
             return None
-        arm = live_snapshot_arm(arm, env, world, shared_budget=cluster_budget)
+        arm = live_snapshot_arm(arm, env, world, shared_budget=cluster_budget,
+                                replay_limit=profile.get("snapshot_limit_bytes_per_rank"))
         if arm is None:
             return None
     return arm if _identity(arm) == profile.get("arm_identity") else None
@@ -279,11 +280,15 @@ def recovery_profile(graph, report, selection, configs, *, preset, save_all_stat
     if expanded:
         cap = arm.memory.workers.hash_index_host_bytes
         rows = report.get("segment_memory_by_rank") or ()
-        if (not cap or len(rows) != report["world"]
-                or any(str(row.get("hash_index_mapped_host_limit_bytes")) != cap for row in rows)):
+        if (not cap or not cap.isdecimal() or len(rows) != report["world"]
+                or any(row.get("hash_index_mapped_host_limit_bytes") != int(cap) for row in rows)):
+            return None
+        expected = (previous.get("snapshot_limit_bytes_per_rank", int(cap)) if selection.get("reused")
+                    else attempts[-1]["snapshot_retry_limit_bytes_per_rank"])
+        if type(expected) is not int or expected != int(cap):
             return None
     return deepcopy(dict(recovery_version=1, selected=key, graph_digest=graph.digest(),
-                         expanded_snapshot=expanded,
+                         expanded_snapshot=expanded, snapshot_limit_bytes_per_rank=int(cap) if expanded else None,
                          backend=report["backend"], arm_identity=_identity(arm), template=template,
                          geometry=geometry, pressure=pressure, storage=hash_recipe_storage(report),
                          evidence=evidence))

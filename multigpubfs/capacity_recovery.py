@@ -1278,8 +1278,8 @@ def _larger_snapshot_arm(report, arm, env):
     return None
 
 
-def live_snapshot_arm(arm, env, world, *, shared_budget=None):
-    """Recompute from the current local catalog and free RAM, never from a saved quota."""
+def live_snapshot_arm(arm, env, world, *, shared_budget=None, replay_limit=None):
+    """Use live headroom for admission. A saved allowance can only narrow it."""
     from .host_memory import inventory
 
     if (arm is None or arm.preset != "maxmemory" or not world
@@ -1296,7 +1296,13 @@ def live_snapshot_arm(arm, env, world, *, shared_budget=None):
         if type(available) is not int:
             return None
         shared_budget = available // (4 * world)
+    if type(shared_budget) is not int:
+        return None
     target = min(2 * limit, 1 << 30, shared_budget)
+    if replay_limit is not None:
+        if type(replay_limit) is not int or replay_limit > target:
+            return None
+        target = replay_limit
     if target * 4 < 5 * limit:
         return None
     return replace(arm, memory=replace(arm.memory, workers=replace(
