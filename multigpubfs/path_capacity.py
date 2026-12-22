@@ -562,7 +562,7 @@ def recover_path(first, *, first_phase_seconds, launch, rank=0, **options):
         durations.append(perf_counter() - started if receipt is not None else None)
         return receipt
 
-    result = _recover_path(first, launch=measured, rank=rank, **options)
+    result = _recover_path(first, launch=measured, rank=rank, phase_times=durations, **options)
     history = result.get("path_capacity_recovery")
     if history is not None and rank == 0:
         # Rank zero observes collective waits. Summing separate rank clocks
@@ -577,7 +577,8 @@ def recover_path(first, *, first_phase_seconds, launch, rank=0, **options):
 
 
 def _recover_path(first, *, native, env, output, window, world, bidirectional, target_count,
-                 generator_count, remaining, launch, window_d_min=None, rank=0, store=None, initial=None):
+                 generator_count, remaining, launch, window_d_min=None, rank=0, store=None, initial=None,
+                 phase_times=None):
     """Return a single complete generation of search evidence, never a splice."""
     from .launch import _PATH_SEGMENTED_NEAREST, _PATH_SEGMENTED_WINDOW
     from .path_search import _PATH_MEMORY_REFUSALS, _path_preflight_stop, _validate_native_nearest_receipt
@@ -823,17 +824,23 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         refresh = rows and (reconsider or mapped)
         host = mapped_hash_inventory() if refresh else None
         seconds = remaining()
+        elapsed = phase_times[-1] if phase_times else None
+        after_warp = any(a.get("next_queue_reason") == "NEAREST_PREFIX_REPLAY_TIME_FORECAST"
+                         for a in history["attempts"])
         if store is not None:
             key = f"path-replan/packet-{trial}"
             choices = (0 if rows is None else
-                       _directory_choices(output, _packet_directory(trial, rows, generator_count, mapped)))
+                       _directory_choices(output, _MAPPED_FLOOR if after_warp and rows > generator_count
+                                          else _packet_directory(trial, rows, generator_count, mapped)))
             growth = _directory_choices(output, _GROWN_FLOOR) if can_grow and rows == generator_count else 0
             store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "choices": choices, "host": host,
-                                       "growth": growth})
+                                       "growth": growth, "elapsed": elapsed})
             if rank == 0:
                 votes = [store.get(f"{key}/{i}") for i in range(world)]
                 limits = [v["seconds"] for v in votes if v["seconds"] is not None]
                 store.put(f"{key}/budget", dict(seconds=min(limits, default=None),
+                          elapsed=max((v["elapsed"] for v in votes if v.get("elapsed") is not None),
+                                      default=None),
                           suffix=_common_directory(v["choices"] for v in votes),
                           growth_suffix=_common_directory(v["growth"] for v in votes),
                           ram=_arena_budget([v.get("host") for v in votes], bidirectional,
@@ -841,6 +848,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                           rows=rows if all(v["rows"] == rows for v in votes) else None))
             agreed = store.get(f"{key}/budget")
             seconds, rows = agreed["seconds"], agreed["rows"]
+            elapsed = agreed.get("elapsed")
         if rows is None:
             return blocked("PACKET_PLAN_UNVERIFIED")
         attempt["admitted_queue_rows"] = rows
@@ -903,8 +911,37 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # complete parent label sets. The last attempt always uses the floor.
         grow_floor = grow and rows == generator_count
         directory = _GROWN_FLOOR if grow_floor else _packet_directory(trial, rows, generator_count, mapped)
+        if after_warp and rows > generator_count:
+            directory = _MAPPED_FLOOR
         reduced = directory == _SHRUNK
         cap = rows // 2 if reduced else generator_count
+        # A committed nearest prefix already got through packet setup.
+        # Shrinking a packet cannot increase a mapped column's row budget.
+        # If moving both columns lost depth, isolate the parent placement
+        # while retaining the host index and the last admitted packet.
+        retry_device_parents = False
+        if nearest and search_stop and rows > generator_count and mapped and live and not grow:
+            reached = replay.get("search_confirmed_through_depth")
+            prior = best.get("search_confirmed_through_depth")
+            if reached is not None and prior is not None and reached > 0:
+                retry_device_parents = (
+                    reached < prior and reduced and _PARENT_HOST in plan["env"]
+                    and parent_budget < int(plan["env"][_PARENT_HOST]) * 2
+                    and not any(a.get("next_parent_reason") for a in history["attempts"])
+                )
+                if retry_device_parents:
+                    cap = rows
+                    attempt["next_parent_reason"] = "MAPPED_PARENT_PREFIX_REGRESSED"
+                elif (not after_warp and not reduced and rows >= 2 * 32 * generator_count
+                      and seconds is not None and elapsed is not None and elapsed > 0
+                      and seconds * (32 * generator_count) < elapsed * rows
+                      and history["selected_attempt"] != len(history["attempts"]) - 1):
+                    # The floor serializes a long prefix. Keep at least
+                    # one warp of parents when the observed replay cost
+                    # leaves little room for additional packet launches.
+                    cap = 32 * generator_count
+                    attempt.update(replay_seconds_observed=elapsed, remaining_seconds=seconds)
+                    attempt["next_queue_reason"] = "NEAREST_PREFIX_REPLAY_TIME_FORECAST"
         suffix = (agreed["growth_suffix" if grow_floor else "suffix"] if store is not None
                   else _common_directory([_directory_choices(output, directory)]))
         if suffix is None:
@@ -932,12 +969,16 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             elif live < previous:
                 next_env["MGBFS_SEGMENT_HASH_HOST_BYTES"] = str(live)
                 attempt["next_index_reason"] = "RAM_BUDGET_REDUCED"
-            if _PARENT_HOST in next_env:
+            if retry_device_parents:
+                next_env.pop(_PARENT_HOST)
+            elif _PARENT_HOST in next_env:
                 if parent_budget >= 4096:
                     next_env[_PARENT_HOST] = str(parent_budget)
                 else:
                     del next_env[_PARENT_HOST]
         phase = "path-reduced" if reduced else "path-floor"
+        if after_warp and rows > generator_count:
+            phase = "path-mapped-floor"
         if rows == generator_count:
             phase = "path-device-floor" if mapped else "path-mapped-floor"
             if grow_floor:

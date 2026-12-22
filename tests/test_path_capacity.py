@@ -234,6 +234,42 @@ def test_drained_replay_checks_only_selected_directory(tmp_path, resources, occu
         assert calls == [] and history["blocked"] == "PATH_CAPACITY_UNRETIRED_OUTPUT"
 
 
+@pytest.mark.parametrize("remaining, expected", [(90, [2048, 2048, 352, 11]), (900, [2048, 2048, 11])])
+def test_nearest_regressed_parent_placement_keeps_parallel_replay_before_floor(
+        tmp_path, monkeypatch, resources, remaining, expected):
+    launch._native_key_info("native", resources)["path_parent_host_v1"] = True
+    monkeypatch.setattr(path_capacity, "mapped_hash_inventory", lambda: ("host", 24 << 30))
+    times = [80.]
+    calls = []
+
+    def stopped(depth, rows):
+        return dict(_nearest(), search_confirmed_through_depth=depth,
+                    path_packet_plan=dict(world=2, generators=11, admitted_queue_rows=rows))
+
+    def retry(folder, plan):
+        folder.mkdir()
+        env = plan["env"]
+        rows = int(env["MGBFS_SEGMENT_QUEUE_CAP"])
+        assert ("MGBFS_PATH_PARENT_HOST_BYTES" in env) == (not calls)
+        assert int(env["MGBFS_SEGMENT_HASH_HOST_BYTES"]) == 512 << 20
+        calls.append(rows)
+        times.append(60.)
+        if rows == 11:
+            return dict(_nearest(found=True), search_confirmed_through_depth=11, d_min=11,
+                        generator_ids=list(range(11)))
+        return stopped(8 if len(calls) == 1 else 9, rows)
+
+    result = path_capacity._recover_path(
+        stopped(9, 45056), native="native", env=resources, output=tmp_path, window=None, world=2,
+        bidirectional=False, target_count=1, generator_count=11, remaining=lambda: remaining,
+        launch=retry, phase_times=times)
+    assert calls == expected
+    assert result["d_min"] == 11
+    history = result["path_capacity_recovery"]
+    assert history["selected_attempt"] == len(calls)
+    assert history["attempts"][1]["next_parent_reason"] == "MAPPED_PARENT_PREFIX_REGRESSED"
+
+
 def _compact_plan(world, batch, generators):
     return dict(world=world, compact_transport=True, compact_packet_slots=3, compact_receive_slots=3,
                 batch=batch, queue_capacity=max(generators, (batch * generators + world - 1) // world))
