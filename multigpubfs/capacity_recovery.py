@@ -1426,6 +1426,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         expanded = _larger_snapshot_arm(report, configs.get(key), env or {})
         if expanded is not None:
             pending.insert(0, key)
+    expansion_key = key if expanded is not None else None
     while pending:
         candidate = pending.pop(0)
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
@@ -1439,7 +1440,7 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             if arm is None:
                 continue
             configs[candidate] = arm
-        resizing = expanded is not None and candidate == key
+        resizing = expanded is not None and candidate == expansion_key
         arm = expanded if resizing else configs[candidate]
         if resizing:
             expanded = None
@@ -1526,6 +1527,11 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                     workspace, pending, attempts, result, candidate, configs, admitted, generators, env)
             if readmit is not None and not save_all_states:
                 _prioritize_external_history(pending, execution, attempts[-1])
+                if expansion_key is None:
+                    expanded = _larger_snapshot_arm(result, arm, env or {})
+                    if expanded is not None:
+                        expansion_key = candidate
+                        pending.insert(0, candidate)
             if report is None or len(result["layer_sizes"]) > len(report["layer_sizes"]) or result["status"] == "COMPLETE":
                 # Publication can fail after a successful private traversal.
                 # Bind any error to the previous public directory only while

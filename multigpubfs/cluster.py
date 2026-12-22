@@ -1706,7 +1706,7 @@ class Cluster:
         from .host_memory import mapped_hash_inventory
         from .memory_admission import mapped_hash_index_budget
 
-        original = configs.get(selected)
+        expansion_key = original = None
         selected_index = 0 if report is not None else None
         expanded = None
 
@@ -1714,14 +1714,17 @@ class Cluster:
             # run_external returns a merged receipt after closing its store.
             # No rank can publish or reuse a worker before every peer has
             # validated that same result and retired the old native command.
-            nonlocal expanded
-            # Only the first counts stop may request a larger mapped sort arena.
+            nonlocal expanded, expansion_key, original
+            # Spend one expansion on the first eligible stop, including a
+            # composed plan reached after a different resource refusal.
+            source = configs.get(key)
             # Each node contributes one shared allowance divided among its ranks.
             offer = None
-            if label == base + "initial" and archive is None and _snapshot_pressure(result, original):
+            if (expanded is None and refusal is None and archive is None
+                    and _snapshot_pressure(result, source)):
                 host = mapped_hash_inventory()
-                if host and live_snapshot_arm(original, env or {}, world, shared_budget=1 << 30) is not None:
-                    offer = [host, original.memory.workers.hash_index_host_bytes]
+                if host and live_snapshot_arm(source, env or {}, world, shared_budget=1 << 30) is not None:
+                    offer = [host, source.memory.workers.hash_index_host_bytes]
             vote = [key, refusal, locator, workspace]
             if result is not None:
                 vote.extend([result["status"], result.get("reason"), capacity_stop(result),
@@ -1745,8 +1748,8 @@ class Cluster:
                 budget = 0
                 if all(offers) and len({item[1] for item in offers}) == 1:
                     budget = mapped_hash_index_budget([item[0] for item in offers], ceiling=1 << 30)
-                if budget and live_snapshot_arm(original, env or {}, world, shared_budget=budget) is not None:
-                    pending.insert(0, selected)
+                if budget and live_snapshot_arm(source, env or {}, world, shared_budget=budget) is not None:
+                    pending.insert(0, key)
                 else:
                     budget = 0
                 retry = bool(pending and (capacity_stop(result) or result is None and refusal is not None)
@@ -1756,10 +1759,10 @@ class Cluster:
                                deadline=deadline)
             retry, blocked, roots, budget = self.store.get(label, deadline=deadline)
             if budget and retry:
-                expanded = live_snapshot_arm(original, env or {}, world, shared_budget=budget)
+                expanded = live_snapshot_arm(source, env or {}, world, shared_budget=budget)
                 if expanded is None:
                     raise RuntimeError("CLUSTER_CAPACITY_SNAPSHOT_PLAN_MISMATCH")
-                configs[selected] = expanded
+                expansion_key, original = key, source
             return retry, blocked, roots
 
         base = prefix + "capacity-recovery/"
@@ -1771,6 +1774,9 @@ class Cluster:
         if archive is not None and not archive_capable:
             blocked = "ARCHIVE_RANK_BUDGET_UNAVAILABLE"
         while retry:
+            # Keep the original arm through publication of the stopping trial.
+            if expansion_key is not None:
+                configs[expansion_key] = expanded
             if rank == 0 and archive is not None and report is not None and archive_guard is None:
                 archive_guard = archive_retry_guard(output, report, graph_digest, locator=locator)
             label = base + str(len(attempts))
@@ -1850,7 +1856,7 @@ class Cluster:
                     raise RuntimeError("CAPACITY_RECOVERY_PREFIX_MISMATCH")
                 check_recovery_reference(initial, trial)
                 attempts.append(attempt_record(key, trial))
-                if expanded is not None and key == selected:
+                if expanded is not None and key == expansion_key:
                     attempts[-1]["snapshot_retry_limit_bytes_per_rank"] = int(
                         expanded.memory.workers.hash_index_host_bytes)
                 if report is None and capacity_stop(trial):
@@ -1947,8 +1953,8 @@ class Cluster:
                 if str(error) != f"DISTRIBUTED_PEER_ERROR: {preseed_error}":
                     raise
             raise preseed_error
-        if expanded is not None and (selected_index == 0 or execution["selected"] != selected):
-            configs[selected] = original
+        if expanded is not None and "snapshot_retry_limit_bytes_per_rank" not in attempts[selected_index]:
+            configs[expansion_key] = original
         receipt = annotate_recovery(report, attempts, selected=execution["selected"],
                                     selected_index=selected_index if archive is None else None)
         if first_publication is not None:
