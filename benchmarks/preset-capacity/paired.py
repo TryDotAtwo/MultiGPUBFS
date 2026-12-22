@@ -163,7 +163,7 @@ def counters(report):
     return [subset(row, keys) for row in report.get("segment_memory_by_rank") or ()]
 
 
-def details(result, graph, preset, q, width, elapsed):
+def details(result, graph, preset, q, width, elapsed, *, devices=(0, 1)):
     from multigpubfs.capacity_recovery import capacity_stop
 
     report = result.report
@@ -171,7 +171,7 @@ def details(result, graph, preset, q, width, elapsed):
     require(report.get("session_policy", {}).get("preset") == preset
             and report["status"] in ("COMPLETE", "INCOMPLETE"), "unexpected preset or status")
     if not analytic:
-        require(report["world"] == 2 and report["devices"] == [0, 1], "unexpected native rank order")
+        require(report["world"] == len(devices) and report["devices"] == list(devices), "unexpected native rank order")
     obs = verify(result, graph, q, width)
     sel = report.get("execution_selection") or {}
     fields = ("candidate", "status", "reason", "scope", "layer_sizes", "wall_seconds", "native_seconds",
