@@ -3520,6 +3520,21 @@ def test_native_csr_file_handle_cache_evicts_and_closes(tmp_path):
     assert all(stream.closed for stream in live_streams)
 
 
+def test_maxmemory_window_reclaims_pending_word_budget(tmp_path):
+    arrow = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    limit = 40 << 10
+    writer = path_search._ParquetPaths(tmp_path, None, limit, lambda: None,
+                                      arrow, pq, separate_lengths=True)
+    # 136 KiB by logical admission. Distinct labelled words share a long prefix.
+    words = [[0] * 56 + [(k >> i) & 1 for i in range(8)] for k in range(256)]
+    for word in words:
+        writer.add(0, word)
+    artifact = writer.finish()
+    assert artifact["path_bytes"] <= limit
+    assert pq.read_table(tmp_path / artifact["path_file"])["generator_ids"].to_pylist() == words
+
+
 def test_output_limit_is_reported_when_empty_parquet_cannot_fit(tmp_path):
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     result = path_search.solve(

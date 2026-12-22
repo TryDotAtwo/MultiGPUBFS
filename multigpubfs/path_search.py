@@ -443,6 +443,14 @@ class _ParquetPaths:
         size = 32 + 8 * length
         if self.max_bytes is not None:
             estimated = self.path_bytes + self.staged_bytes + 768 + 384 * self.row_groups
+            if (self.separate_lengths and self.pending
+                    and estimated + self.pending_bytes + size > self.max_bytes):
+                # In maxmemory a long shared prefix can compress to a tiny
+                # fraction of the pending Python rows. Charge the flushed
+                # group before refusing more words of the same length.
+                # flush may also seal a part, resetting its footer reserve.
+                self.flush()
+                estimated = self.path_bytes + self.staged_bytes + 768 + 384 * self.row_groups
             if estimated + self.pending_bytes + size > self.max_bytes:
                 raise _Stopped("OUTPUT_LIMIT")
         return size

@@ -3074,6 +3074,26 @@ def test_single_finished_screen_keeps_trial_and_gives_others_the_final_budget(pr
             if r.get("reused_full_pilot")] == [winner]
 
 
+def test_balanced_finished_cohort_leaves_room_for_late_winner():
+    calls = []
+    seconds = {"baseline": 4.0, "winner": 1.0, "third": 2.0, "late": 0.5}
+
+    def launch(candidate, target, depth, phase_end):
+        calls.append(candidate)
+        if candidate == "late" and depth == 32:
+            raise ProfileBudgetExpired("pilot deadline")
+        return dict(_prefix_report(20, seconds[candidate]), status="COMPLETE",
+                    reason="FRONTIER_EXHAUSTED", external_trial=len(calls) - 1)
+
+    winner, evidence = choose_execution(
+        _binary_graph(20), tuple(seconds), "balanced", monotonic() + 30, launch, pilot_depth=48)
+    assert calls == [*seconds, "late"]
+    assert winner == "late" and evidence["selected_external_trial"] == 4
+    assert evidence["scope"] == "FULL_BFS"
+    assert {row["candidate"] for row in evidence["final_round"]["attempts"]
+            if row.get("reused_full_pilot")} == {"baseline", "winner", "third"}
+
+
 @pytest.mark.parametrize("changed_context", [None, "geometry", "communicator"])
 def test_balanced_full_bfs_finalists_use_both_samples(changed_context):
     candidates = ("baseline", "late_fast", "steady", "other")

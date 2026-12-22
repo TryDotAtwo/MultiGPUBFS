@@ -5007,8 +5007,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
     # within this request so only unfinished finalists need fresh launches.
     # For exports this retains timing evidence only. The temporary archive
     # can be gone by the final round, so never infer a held output from it.
-    reuse_single = not bounded_screen and preset == "balanced" and not has_certified_extension
-    if bounded_screen or reuse_single:
+    reuse_finished = not bounded_screen and preset == "balanced" and not has_certified_extension
+    if bounded_screen or reuse_finished:
         options["completed_pilots"] = {}
     product_screen = ()
     if (bounded_screen and adaptive_layout_screen and preset == "balanced" and not save_all_states
@@ -5030,7 +5030,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
         ), **options,
     )
-    if reuse_single:
+    if reuse_finished:
         # Preserve independent second samples for close full-run races.
         cached = options["completed_pilots"]
         archive_matches = not save_all_states or all(
@@ -5038,10 +5038,23 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             and report["state_archive"].get("layer_sizes") == list(report["layer_sizes"])
             for report in cached.values()
         )
-        if len(cached) != 1 or not archive_matches or not any(
-                row["candidate"] in cached and row.get("scope") == "FULL_BFS"
-                and row.get("native_seconds") is not None and not row.get("comparison_excluded")
-                for row in screening["attempts"]):
+        finished = {row["candidate"] for row in screening["attempts"]
+                    if row.get("scope") == "FULL_BFS" and row.get("native_seconds") is not None
+                    and not row.get("comparison_excluded")}
+        # When only some arms finish, the all-complete fast exit below
+        # cannot fire. Apply its same clear-lead rule to the completed
+        # cohort and spend the remaining time on unfinished challengers.
+        times = screening.get("compared_seconds") or {}
+        ordered_times = sorted(times.values())
+        clear_partial = (
+            1 < len(cached) < len(candidates) and screening.get("scope") == "FULL_BFS"
+            and screening["status"] == "MEASURED" and set(times) == set(cached)
+            and 0 < ordered_times[0] <= ordered_times[1] / 1.5
+            and all(row["candidate"] in cached or row.get("reason") in _PILOT_TIMEOUTS
+                    for row in screening["attempts"])
+        )
+        if (not archive_matches or not set(cached).issubset(finished)
+                or len(cached) != 1 and not clear_partial):
             options.pop("completed_pilots")
     if (screening.get("completed_layout_screen") and screening["status"] == "MEASURED"
             and screening.get("scope") == "FULL_BFS" and winner in (
@@ -5201,6 +5214,12 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
                                   and slow.isdisjoint(_comparison_group(key, dependencies)))]
         screening["excluded_from_final_by_elapsed_time"] = sorted(slow)
     finalists = final_order[:_FINAL_PILOT_COUNT]
+    if reuse_finished and len(options.get("completed_pilots", {})) > 1:
+        # Keep the existing cold-launch limit. Previously a complete
+        # reference and two completed rivals could consume every slot.
+        done = options["completed_pilots"]
+        retry = [key for key in final_order if key not in done][:_FINAL_PILOT_COUNT]
+        finalists = [key for key in final_order if key in done or key in retry]
     if bounded_screen and preset == "maxmemory":
         reusable = {key for key, report in options["completed_pilots"].items()
                     if len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
