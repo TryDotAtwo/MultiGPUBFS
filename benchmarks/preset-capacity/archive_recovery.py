@@ -2,6 +2,7 @@
 
 Use BFS_BENCH_FREE_MIB=2048 for both arms. Only the installed wheel changes.
 Add --repeat for a separate same-session cache experiment under constant pressure.
+With --counts, verify every layer size and each available terminal sample only.
 """
 import os
 import secrets
@@ -37,7 +38,7 @@ def target():
     return GraphDefinition.matrix(n, 1, moves, [0, 0, 0, 1] + list(range(4, n)))
 
 
-def verify(result):
+def verify(result, *, archive):
     # At length d the binary word covers [0, 2**d) modulo Q/2.
     # Track the earlier words for each value of the independent clock.
     previous = {}
@@ -52,23 +53,33 @@ def verify(result):
         if d >= len(result.layer_sizes):
             continue
         seen = bytearray(hi - lo)
-        for w, y, z, one, *tail in result.iter_states(d):
+        if archive:
+            rows = result.iter_states(d)
+            expected = hi - lo
+        else:
+            if d < len(result.layer_sizes) - 2:
+                continue
+            rows = result.layer_samples.get(d, [])
+            expected = min(1000, hi - lo) if d == len(result.layer_sizes)-1 else (
+                hi - lo if hi - lo < 1000 else 0)
+        for w, y, z, one, *tail in rows:
             x = (w - z) % Q
             index = x // 2 - lo
             require(0 <= w < Q and not x % 2 and y == x*x % Q and z == (x + clock) % Q
                     and one == 1 and tail == list(range(4, 17))
                     and 0 <= index < len(seen) and not seen[index], "invalid or duplicate row")
             seen[index] = 1
-        require(all(seen), "missing archive rows")
+        require(seen.count(1) == expected, "missing rows")
     counts = list(result.layer_sizes)
     require(sum(sizes) == 1048575 and counts and counts == sizes[:len(counts)]
-            and result.archived_through_depth == len(counts)-1
+            and (result.archived_through_depth == len(counts)-1 if archive else result.state_archive is None)
             and (not result.bfs_completed or counts == sizes), "archive coverage")
     return sum(counts)
 
 
 def main():
     graph = target()
+    archive = "--counts" not in sys.argv
     ROOT.mkdir()
     with open_session(gpus=2, output_root=ROOT / "session") as session:
         warm = session.bfs(fixture(WARM, 1), preset="maxmemory", save_all_states=False)
@@ -82,7 +93,7 @@ def main():
                 print("BEGIN", name, free, flush=True)
                 with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
                     start = perf_counter()
-                    result = session.bfs(graph, preset="maxmemory", save_all_states=True, output=ROOT / name)
+                    result = session.bfs(graph, preset="maxmemory", save_all_states=archive, output=ROOT / name)
                     elapsed = perf_counter() - start
                 require(holder.poll() is None and not peak.get("error"), "pressure or sampling failure")
                 report = result.report
@@ -104,9 +115,10 @@ def main():
                             **subset(report, ("graph_digest", "status", "reason", "backend", "bfs_seconds")))
                 filename = "arm.json" if name == "target" else name + ".json"
                 write(ROOT / filename, data)
-                data["verified_states"] = verify(result)
+                coverage = "verified_states" if archive else "states_from_verified_counts"
+                data[coverage] = verify(result, archive=archive)
                 write(ROOT / filename, data)
-                print("VERIFIED", data["verified_states"], data["selection"], flush=True)
+                print("VERIFIED", coverage, data[coverage], data["selection"], flush=True)
 
 
 if __name__ == "__main__":
@@ -116,6 +128,8 @@ if __name__ == "__main__":
     repeat = ["--repeat"] if "--repeat" in sys.argv else []
     if "--verify-replay" in sys.argv:
         repeat = ["--verify-replay"]
+    if "--counts" in sys.argv:
+        repeat.append("--counts")
     if "--external" in sys.argv:
         env = dict(os.environ, WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", MASTER_ADDR="127.0.0.1",
                    MASTER_PORT=str(20000 + secrets.randbelow(9000)), TORCHELASTIC_RUN_ID=secrets.token_hex(10))
