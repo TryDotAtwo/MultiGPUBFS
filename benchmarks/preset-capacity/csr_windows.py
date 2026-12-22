@@ -52,10 +52,14 @@ def main(arm):
         # The measured public call obtains its own live inventory.
         native, env = session._native_runtime()
         rows = session._live_inventory(native, (0, 1), env)
-        paired.TARGET = max(r["additional_reserve_bytes"] + shard._byte_length
+        target = max(r["additional_reserve_bytes"] + shard._byte_length
                             for r, shard in zip(rows, dataset.shards, strict=True)) + (1 << 30) + (23 << 20)
+        os.environ["BFS_BENCH_FREE_MIB"] = str(target >> 20)
         allocations = [r["allocated_bytes"] for r in previous["pressure"]] if previous else []
         with paired.pressure(allocations) as (holder, info):
+            if not previous:
+                paired.require(info["target_free_bytes"] == (target >> 20) << 20, "pressure target")
+            print("pressure", target, [v["observed_free_bytes"] for v in info["devices"]], flush=True)
             if previous:
                 for a, b in zip(previous["pressure"], info["devices"], strict=True):
                     paired.require(a["device_sha256"] == b["device_sha256"] and
