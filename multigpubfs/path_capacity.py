@@ -648,6 +648,10 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
     # for space or output time. Keep the submitted window budget.
     retained_window = None if before_seed else window
     observation = _observation(native, env, output, retained_window, remaining, generator_count)
+    if not nearest:
+        # A pre-seed window has no retained disk lineage yet, but it still
+        # stores every labelled edge rather than a nearest-parent column.
+        observation["parent_host"] = False
     if initial is None and observation.get("queue_cap") is not None:
         # Each peer offers its fallback even when its own mapped budget is
         # available. Only the collective plan decides whether to use it.
