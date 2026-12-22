@@ -136,7 +136,9 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
             launches.append(variant[0])
             plan, request = admit(variant, cutoff)
             assert request['retain_counts'] is True and request['soft_deadline'] is soft
-            clock.now += 0.5 if resident else 3
+            # The winner-publication case needs a competitive second trial.
+            # At 3 s wall for 0.3 s native the first result already qualifies.
+            clock.now += 0.5 if resident else (0.6 if compare and preset == 'balanced' else 3)
             if compare:
                 if preset == 'maxmemory':
                     control = variant[0] == 'balanced_default'
