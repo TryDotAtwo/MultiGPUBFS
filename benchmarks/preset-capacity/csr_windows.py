@@ -10,7 +10,8 @@ from multigpubfs import CsrDataset, open_session
 from multigpubfs.gpu_memory import sample_local_peak
 import paired
 
-WIDTH = 4096
+CLAIM_PAIR = os.getenv("BFS_BENCH_CSR_CLAIMS") == "1"
+WIDTH = 16384 if CLAIM_PAIR else 4096
 LEVELS = 16
 HALF = WIDTH * LEVELS
 
@@ -31,7 +32,17 @@ def build():
             # A matching edge covers every next-layer vertex. All other
             # endpoints stay in that layer, including duplicates and peers.
             base = 1 + min(i // WIDTH + 1, LEVELS - 1) * WIDTH
-            edges.extend(base + (side ^ (j % 4 == 3)) * HALF + (i + j % 64) % WIDTH for j in range(96))
+            if CLAIM_PAIR:
+                # Rank 0 mixes owners, rank 1 is reached from the root and
+                # claims locally. Vary the row boundary and include singletons,
+                # repeated bits, word crossings and an unaligned hub tail.
+                degree = 65539 if i % WIDTH == 0 else (1, 62, 128, 193)[i % 4]
+                for j in range(degree):
+                    peer = side == 0 and j % 8 == 7
+                    offset = j % 64 if i % 5 else (j * 137) % WIDTH
+                    edges.append(base + (side ^ peer) * HALF + (i + offset) % WIDTH)
+            else:
+                edges.extend(base + (side ^ (j % 4 == 3)) * HALF + (i + j % 64) % WIDTH for j in range(96))
             offsets.append(len(edges))
     return CsrDataset.from_csr(offsets, edges, Path("dataset"), shards=2)
 
@@ -78,7 +89,19 @@ def main(arm):
                       shards=[s.sha256 for s in dataset.shards], api_s=wall, bfs_s=result.bfs_seconds,
                       batch=batch, peak=peak, counts=list(result.layer_sizes), exact_sets=True,
                       route=result.report.get("csr_packet_batching_selection"))
-        paired.write(Path(arm + ".json"), record)
+        if CLAIM_PAIR:
+            endpoint = result.report["csr_endpoint_selection"]
+            record.update(endpoint=endpoint, edges=sum(s.edge_count for s in dataset.shards),
+                          states_per_second=(sum(result.layer_sizes) - 1) / result.bfs_seconds)
+            record["transport"] = [
+                {k: rank["segment_memory"][k] for k in ("remote_candidate_payload_bytes",
+                    "remote_nccl_send_calls", "remote_submitted_nccl_bytes", "remote_submitted_nccl_metadata_bytes")}
+                for rank in result.rank_reports]
+            paired.write(Path(arm + ".json"), record)
+            paired.require(endpoint["ranks"][0]["auto_remote_only_exercised"]
+                           and endpoint["ranks"][1]["auto_local_shard_exercised"], "claim routes not exercised")
+        else:
+            paired.write(Path(arm + ".json"), record)
         print(arm, batch, wall, result.bfs_seconds, peak.get("peak_bytes_by_rank"), flush=True)
         paired.require(peak.get("samples", 0) >= 3 and not peak.get("error"), "NVML")
 
