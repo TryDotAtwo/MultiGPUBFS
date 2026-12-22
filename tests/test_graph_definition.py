@@ -285,6 +285,27 @@ class AffineCoordinateCertificates(unittest.TestCase):
   return GraphDefinition.permutation([rotate,reflect,rotate.copy(),list(range(len(start)))],start,
                                     generator_names=['R','S','same-action','stay'])
 
+ def test_hidden_prime_translation_from_affine_generators(self):
+  from multigpubfs.affine_coordinates import compile_cyclic_phase_coordinates
+  from multigpubfs.affine_packed import certificate
+  # Neither generator is a translation. Two coupled copies share one digit.
+  for p,scale in ((5,-1),(7,2)):
+   order=list(range(p))
+   order[0],order[2]=order[2],order[0]
+   def action(b):
+    move=list(range(2*p))
+    for base in (0,p):
+     for i,j in enumerate(order):
+      move[base+j]=base+order[(scale*i+b)%p]
+    return move
+   seed=[int(i%p==order[0]) for i in range(2*p)]
+   graph=GraphDefinition.permutation([action(0),action(1),action(1)],seed)
+   coordinates=compile_cyclic_phase_coordinates(graph)
+   self.assertEqual(coordinates.domain,p)
+   self.assertEqual(len(coordinates.move_linear),3)
+   self.assert_original_graph(graph,coordinates,p)
+   self.assertTrue(certificate(graph,coordinates)["source_metadata"])
+
  def test_complete_local_phase_tables_keep_seed_fixing_generators(self):
   from multigpubfs.affine_coordinates import compile_cyclic_phase_coordinates
   for prime in (3,5):
