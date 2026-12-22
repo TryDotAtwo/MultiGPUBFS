@@ -453,28 +453,23 @@ def test_external_archive_publishes_coordinator_last(tmp_path, case, monkeypatch
     from multigpubfs import external_archive_pilot
     from multigpubfs.traversal_receipt import iter_archived_states
 
-    graph, outputs, stages, held, proof = _private_archive(tmp_path, wrong_root=case == 'wrong-root')
+    if case == 'recovery':
+        graph, outputs, stages, held, proof = _recover_archive(tmp_path, monkeypatch)
+    else:
+        graph, outputs, stages, held, proof = _private_archive(tmp_path, wrong_root=case == 'wrong-root')
     preset = "maxmemory" if case in ("maxmemory", "recovery") else "balanced"
-    if preset == "maxmemory":
+    if case == "maxmemory":
         proof.update(completed_pilot_preset=preset, final_round_skipped='CAPACITY_ARCHIVE_LAUNCH_DOMINATED')
         # This archive was retained on both ranks. One launch costs as much
         # as a full traversal, below the usual 16x threshold for counts.
         proof['attempts'][0]['wall_seconds'] = 2 * held['report']['bfs_seconds']
-    if case == 'recovery':
-        trial = dict(proof['attempts'][0], candidate='capacity_default', external_trial=1)
-        stop = dict(candidate='balanced_default', external_trial=0, reason='RESOURCE_10',
-                    last_depth=1, capacity_stop_depth=1, capacity_stop='SEGMENT_MEMORY_BUDGET',
-                    capacity_prefix_layer_sizes=[1, 1])
-        proof.update(attempts=[stop, trial], selected='capacity_default', completed_candidate='capacity_default',
-                     speed_status='UNVERIFIED', final_round_skipped='CAPACITY_COMPLETED_EXTERNAL_ARCHIVE')
-        execution_selection._bind_selected_pilot(proof, trial)
     votes = {}
     store = SimpleNamespace(put=votes.__setitem__, get=votes.__getitem__)
 
     def publish(rank, choice):
         part = dict(report=held['report'], staging=stages[rank])
         if case == 'recovery':
-            part.update(candidate='capacity_default', trial=1, backend=held['report']['backend'])
+            part.update({k: held[k] for k in ('candidate', 'trial', 'backend')})
         if not rank:
             part['states_json'] = held['states_json']
         return external_archive_pilot.publish_external_archive(
@@ -695,3 +690,62 @@ def test_external_recovery_retains_complete_hash_counts(tmp_path, monkeypatch):
     result = publish(graph, output, proof, held, rank=0, preset='maxmemory')
     assert result == _receipt(output, graph.digest())
     assert sum(result['layer_sizes']) == 131101 and result['rank_worker_pids'] == [20, 21]
+
+
+def _recover_archive(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from copy import deepcopy
+    from multigpubfs import gpu_memory, host_memory
+
+    graph, admission, reports = _trial(5)
+    outputs = [tmp_path / 'answer', tmp_path / 'worker-1']
+    remote = tmp_path / 'private-1'
+    layers = [[(0, 1)], [(1, 1)], [(2, 1), (3, 1)], [(4, 1)]]
+    launches = []
+
+    def build(rank, stage, complete):
+        row = deepcopy(reports[rank])
+        if not complete:
+            row.update(status='INCOMPLETE', reason='RESOURCE_10')
+            row['segment_memory']['resource_detail'] = dict(reason='segment_budget', completed_depth=1)
+            for field in ('layer_sizes', 'layer_seconds', 'layer_committed_seconds'):
+                row[field] = row[field][:2]
+            row.pop('_execution_counts')
+        row['archive_layer_committed_seconds'] = row['layer_committed_seconds']
+        directory = stage / f'rank-{rank}'
+        item = _rank_archive(graph, directory, rank, [layer[rank::2] for layer in layers[:len(row['layer_sizes'])]],
+                             complete=complete)
+        root = outputs[1] / directory.name if rank and complete else directory
+        row.update(state_archive=item, _execution_archive=dict(item, path=str((root / item['manifest']).resolve())))
+        return row
+
+    def launch_trial(_store, label, config, cutoff, *, temporary, **kw):
+        assert config['save_all_states'] and 'counts_host_memory' in kw
+        return build(0, temporary / label.rsplit('/', 1)[-1], len(launches) == 2)
+
+    def trials(store, rank, world, end, admit, launch, choose, **kw):
+        def probe(variant, cutoff):
+            launches.append(variant[0])
+            plan, request = admit(variant, cutoff)
+            local = launch(f'trial/{len(launches)}', request, cutoff)
+            other = build(1, remote if len(launches) == 2 else tmp_path / 'stopped', len(launches) == 2)
+            return plan, [local, other]
+        return choose(end, probe)
+
+    monkeypatch.setattr(distributed_launch, '_execution_graph_plan', lambda *a, **kw: admission)
+    monkeypatch.setattr(external_pilots, 'run_execution_trials', trials)
+    monkeypatch.setattr(external_pilots, 'launch_trial', launch_trial)
+    monkeypatch.setattr(host_memory, 'admit', lambda *a: {})
+    monkeypatch.setattr(gpu_memory, 'sample_local_peak', lambda *a: nullcontext({}))
+    cluster = SimpleNamespace(placement=SimpleNamespace(rank=0, world=2), scratch=tmp_path, store=None,
+                              sequence=2, _local_device=lambda: 0)
+    envs = dict.fromkeys(('balanced_default', 'capacity_default'), {'MGBFS_EXPERIMENTAL_SEGMENTED24': '1'})
+    inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
+    choice = distributed_launch.profile_external_execution(
+        graph, 'native', envs, 'maxmemory', 'balanced_default', inventory, cluster, monotonic() + 110,
+        dense_domains={}, archive_directory=tmp_path, archive_output=outputs[0],
+        geometry_by_arm=dict.fromkeys(envs, (1, 64)))
+    assert launches == ['balanced_default', 'capacity_default']
+    assert choice['evidence']['final_round_skipped'] == 'CAPACITY_COMPLETED_EXTERNAL_ARCHIVE'
+    held = choice['completed_counts']
+    return graph, outputs, [held['staging'], remote], held, choice['evidence']
