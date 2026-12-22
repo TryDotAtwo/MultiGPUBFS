@@ -195,3 +195,4 @@ def test_checkpoint_recovery_replays_only_as_a_new_full_archive(monkeypatch):
     assert warm["production_archive_prefix_confirmed"] and warm["speed_status"] == "UNVERIFIED"
     report["state_archive"]["archive_status"] = "INCOMPLETE"
     assert not confirm_recovery_profile(warm, report)
+    assert not warm.get("production_archive_prefix_confirmed")

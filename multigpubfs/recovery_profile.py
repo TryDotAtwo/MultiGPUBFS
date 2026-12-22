@@ -202,6 +202,7 @@ def _admission(selection, report):
 
 def confirm_recovery_profile(selection, report):
     """Validate a completed replay, without inheriting a speed comparison."""
+    selection.pop("production_archive_prefix_confirmed", None)
     selection.update(production_recovery_confirmed=False, production_geometry_confirmed=False,
                      speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED")
     profile = selection.get("recovery_profile")
