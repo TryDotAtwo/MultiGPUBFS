@@ -268,6 +268,9 @@ def test_retry_charges_index_for_empty_owners_and_indivisible_rows():
     assert _archive_restart_limits(4, report, volumes, None, required_rows=13, common=True) is None
     assert sorted(_archive_restart_limits(4, report, volumes, None, required_rows=13)) == [
         overhead + 6 * 32, overhead + 7 * 32]
+    extra = [dict(v, free=free + 20) for v in volumes]
+    assert sorted(_archive_restart_limits(4, report, extra, None, required_rows=13)) == [
+        overhead + 6 * 32 + 10, overhead + 7 * 32 + 10]
     volumes[0]["limit"] = overhead + 6 * 32
     assert _archive_restart_limits(4, report, volumes, None, required_rows=13) == [
         overhead + 6 * 32, overhead + 7 * 32]

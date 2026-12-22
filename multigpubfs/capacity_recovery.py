@@ -1263,6 +1263,13 @@ def _archive_restart_limits(width, report, volumes, history, *, required_rows=No
             spare -= charge
             missing -= rows
             if not missing:
+                # Real offsets and counts may need extra decimal digits.
+                # Give unused bytes back without disturbing any whole row.
+                order = sorted(range(world), key=lambda i: ceilings[i] - aligned[i])
+                for index, i in enumerate(order):
+                    extra = min(ceilings[i] - aligned[i], spare // (world - index))
+                    aligned[i] += extra
+                    spare -= extra
                 return aligned
     return None
 
