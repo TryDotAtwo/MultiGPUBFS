@@ -837,11 +837,18 @@ establishing which untried plan would run fastest.
 
 The decision to reuse a complete first archive uses the observed time
 even when the graph exceeds the size limit for a deeper screening round.
-For a local balanced reference, native time up to 150 ms qualifies when
-the rest of the call took at least twice as long. For an external balanced
-reference the thresholds are 100 ms and four times as long. The same
-local timing rule also allows maxmemory to keep a verified full archive.
+For balanced, the first local reference or external trial zero can supply
+the verified archive when native time is at most one second and the rest
+of the call took at least twice as long. A resident local reference can
+also qualify with native time up to half a second, or up to one second
+for at most 524,288 states. For local maxmemory, a verified archive with
+native time up to one second can qualify when the rest of the call took
+at least as long. Completion alone does not establish a speed comparison.
 These limits do not override the pilot deadline or extend a partial archive.
+In a [two-GPU native comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/d9b470d/docs/acceptance/2026-12-22-archive-cutoff)
+with 524,292 states, retaining the first verified archive reduced selection
+from 17 attempts to one. API time fell from 42.17 s to 1.04 s while the
+native BFS took about 0.34 s in both versions.
 
 A confirmed pilot memory refusal can also trigger a fresh choice, recorded
 in `execution_selection.pilot_capacity_replan`. In `capacity_recovery`,
