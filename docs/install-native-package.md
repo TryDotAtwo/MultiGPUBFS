@@ -12,6 +12,22 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev67
+
+External `maxmemory` sessions now carry a verified capacity stop into the
+final round of automatic selection. A completed packed affine hash trial
+can supply the result directly when its coordinate certificate, reference
+prefix, rank geometry and requested output all match.
+
+The [installed-code comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/3ab1781/docs/acceptance/2026-12-22-external-archive-recovery)
+used two external ranks on one host with two RTX 3060 GPUs. In one warmed
+pair with full state export, API time fell from 87.60 s on dev66 to 64.21 s
+on the code included in dev67. The returned native traversal took 3.38 s
+and 3.41 s respectively. Both archives matched all 1,048,575 expected
+states across 21 layers. Peak GPU memory was unchanged. The improvement
+came from avoiding repeated work during selection. This measurement does
+not cover separate machines or counts-only performance.
+
 ## Changes in dev66
 
 With `preset="maxmemory"`, a native capacity stop in the reference hash
@@ -471,4 +487,4 @@ and complete S14 remain unverified. Python 3.10+, Linux x86_64, a compatible
 NVIDIA driver and the GLIBC/GLIBCXX versions in the native manifest are
 required. [Architecture, timings and limitations](experimental-memory-backends.md).
 
-[Pinned dev44 wheel and SHA-256](experimental-segmented.md) Р’В· [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)
+[Pinned dev44 wheel and SHA-256](experimental-segmented.md) Р вЂ™Р’В· [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)
