@@ -76,7 +76,7 @@ def measure(arm):
     output.mkdir()
     with open_session(gpus=2, output_root=output / "session") as session:
         def run(name):
-            return session.traverse_csr(dataset, root=0, save_all_states=True, max_seconds=300,
+            return session.traverse_csr(dataset, root=data["root"], save_all_states=True, max_seconds=300,
                                         output=output / name)
 
         require(run("warm").status == "COMPLETE", "warmup failed")
