@@ -1225,6 +1225,13 @@ class BfsSession:
                 report["execution_selection"] = execution_selection
                 confirmed = confirms_execution(execution_selection, report) and replay_confirmed
                 execution_selection["production_prefix_confirmed"] = confirmed
+                if "live_batch_readmission" in execution_selection:
+                    execution_selection.update(speed_status="UNVERIFIED",
+                                               production_performance_status="UNVERIFIED")
+                    execution_selection["cache_store"] = {"status": "NOT_STORED", "reason": "LIVE_BATCH_CHANGED"}
+                    if execution_cache_key is not None:
+                        self._execution_profiles.pop(execution_cache_key, None)
+                    return
                 if execution_cache_key is None:
                     return
                 if execution_selection["status"] == "CAPACITY_REPLANNED":
@@ -1366,13 +1373,36 @@ class BfsSession:
                     launch_env, capabilities, len(devices), options.pop("transport", None), chosen,
                     autotune, self._local_packet_address, packet_slots=options.pop("packet_slots", None),
                 )
-                def execute():
+                def submit():
                     return run_graph(
                         graph, target, devices=devices, executable=native, backend="generic",
                         autotune=autotune, max_seconds=None if probing else work_seconds,
                         memory_backend=memory.backend, segment_strategy=memory.strategy, memory_preset=chosen,
                         _native_env=launch_env, _profile_options=tuning, _registry_recipe=recipe, **kwargs, **options,
                     )
+
+                def execute():
+                    from .process_control import NativeGraphAdmissionError
+                    try:
+                        return submit()
+                    except NativeGraphAdmissionError as exc:
+                        # A pilot batch is valid for its own free-memory snapshot.
+                        # Before any rank starts, let graph-info size the same
+                        # exact plan once against the live inventory.
+                        if (exc.native_code != "REQUESTED_BATCH_EXCEEDS_ADMISSION"
+                                or probing or prepare_execution or autotune or recipe is not None
+                                or manual or self._tune != "auto" or save_all_states
+                                or memory.backend != "permutation_bitmap" or not options.get("_batch")
+                                or execution_selection is None or Path(target).exists()
+                                or self._pool.poisoned or explicit_frontier_environment(env)):
+                            raise
+                        previous = options.pop("_batch")
+                        result = submit()
+                        execution_selection["live_batch_readmission"] = {
+                            "reason": exc.native_code, "pilot_batch": previous,
+                            "production_batch": (result.get("plan") or {}).get("batch"),
+                        }
+                        return result
 
                 if probing or prepare_execution or autotune:
                     return execute()
