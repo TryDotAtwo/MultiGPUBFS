@@ -1220,6 +1220,10 @@ class BfsSession:
                         graph, report, execution_selection, configurations, preset=preset,
                         save_all_states=save_all_states, pressure=execution_cache_pressure,
                     )
+                    if learned is not None and save_all_states:
+                        required = _completed_archive_disk_bytes(graph, output, report)
+                        if not required:
+                            learned = None
                     if learned is None:
                         execution_selection["cache_store"] = dict(status="NOT_STORED", reason="RECOVERY_UNVERIFIED")
                     else:
@@ -1228,6 +1232,8 @@ class BfsSession:
                                       _execution_cache_arm=_execution_arm_identity(configurations[selected]),
                                       _execution_cache_geometry=learned["geometry"],
                                       _execution_cache_pressure=learned["pressure"])
+                        if save_all_states:
+                            cached["_archive_required_disk_bytes"] = required
                         remember_execution(self._execution_profiles, execution_cache_key, cached)
                         execution_selection["cache_store"] = dict(status="STORED", reason="COMPLETED_RECOVERY",
                                                                   selected=selected)
@@ -1977,7 +1983,7 @@ class BfsSession:
                                         from .recovery_profile import recovery_arm
 
                                         arm = recovery_arm(saved["recovery_profile"], configurations, admitted,
-                                                           world=len(devices), env=env)
+                                                           world=len(devices), env=env, save_all_states=save_all_states)
                                         if arm is not None and arm is not configurations.get(selected):
                                             restored = True
                                             configure = lambda arm=arm: launch(

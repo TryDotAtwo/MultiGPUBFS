@@ -12,7 +12,7 @@ import json
 
 from .affine_packed import PACKED_AFFINE_MAPPED_ARMS
 from .capacity_recovery import _WORKSPACE_FIELDS, pilot_capacity_stop, recovery_selection
-from .distributed_launch import hash_recipe_storage
+from .distributed_launch import hash_archive_recipe, hash_recipe_storage
 from .execution_cache import _cached_launch_geometry
 from .execution_selection import (
     EXECUTION_MEMORY_REFUSALS, _admitted_batches, _admitted_hash_owner_cuts,
@@ -57,7 +57,7 @@ def _resize(base, limits, reason):
     return replace(base, memory=memory, alternatives=())
 
 
-def recovery_arm(profile, configs, admitted, *, world=None, env=None, cluster_budget=None):
+def recovery_arm(profile, configs, admitted, *, world=None, env=None, cluster_budget=None, save_all_states=False):
     """Resolve against *this* catalog. The returned arm still needs live admission."""
     if not isinstance(profile, dict) or profile.get("recovery_version") != 1:
         return None
@@ -65,7 +65,8 @@ def recovery_arm(profile, configs, admitted, *, world=None, env=None, cluster_bu
     evidence = profile.get("evidence")
     if (not isinstance(key, str) or not isinstance(evidence, dict)
             or evidence.get("selected") != key or evidence.get("status") != "CAPACITY_REPLANNED"
-            or evidence.get("requested_result_contract") != "LAYER_COUNTS"
+            or evidence.get("requested_result_contract") != ("STATE_ARCHIVE" if save_all_states else "LAYER_COUNTS")
+            or save_all_states and not (profile.get("geometry") or {}).get("hash_archive_recipe")
             or evidence.get("completed_candidate") != key or not evidence.get("completed_candidate_layer_sizes")
             or not admission_only_execution_eligible(key)):
         return None
@@ -144,6 +145,13 @@ def _recovered(selection, report):
     if receipt.get("mode") == "PILOT_REPLAN":
         return (len(attempts) == 1 and receipt.get("pilot_stop") == selection.get("pilot_capacity_replan")
                 and _pilot_stop(selection))
+    if receipt.get("mode") == "ARCHIVE_CHECKPOINT":
+        depth = receipt.get("archive_restored_through_depth")
+        return (report.get("state_archive") is not None and type(depth) is int and 0 < depth < len(sizes)
+                and last.get("archive_restored_through_depth") == depth
+                and receipt.get("archive_completed_through_depth") == len(sizes) - 1
+                and any(a.get("capacity_stop") and a.get("archive_completed_through_depth") == depth
+                        for a in attempts[:-1]))
     first = attempts[0]
     preseed = (first.get("stage") == "PRE_SEED" and first.get("status") == "REFUSED"
                and first.get("reason") in EXECUTION_MEMORY_REFUSALS
@@ -153,10 +161,11 @@ def _recovered(selection, report):
             and (bool(first.get("capacity_stop")) or preseed))
 
 
-def _counts(report):
+def _complete_output(report, archive):
     sizes = report.get("layer_sizes")
     return (report.get("status") == "COMPLETE" and report.get("reason") in _FULL_REASONS
-            and report.get("state_archive") is None and not report.get("save_all_states")
+            and (hash_archive_recipe(report) is not None if archive else
+                 report.get("state_archive") is None and not report.get("save_all_states"))
             and report.get("path_targets") is None and report.get("path_window") is None
             and isinstance(sizes, (tuple, list)) and bool(sizes) and sizes[0] == 1
             and all(type(n) is int and n > 0 for n in sizes))
@@ -199,7 +208,9 @@ def confirm_recovery_profile(selection, report):
     if (not isinstance(profile, dict) or profile.get("recovery_version") != 1
             or selection.get("status") != "CAPACITY_REPLANNED" or selection.get("reused") is not True
             or selection.get("selected") != profile.get("selected")
-            or selection.get("requested_result_contract") != "LAYER_COUNTS"
+            or not isinstance(profile.get("evidence"), dict)
+            or selection.get("requested_result_contract") not in ("STATE_ARCHIVE", "LAYER_COUNTS")
+            or selection.get("requested_result_contract") != profile["evidence"].get("requested_result_contract")
             or report.get("graph_digest") != profile.get("graph_digest")
             or report.get("backend") != profile.get("backend")
             or report.get("capacity_recovery") is not None):
@@ -207,10 +218,18 @@ def confirm_recovery_profile(selection, report):
     saved = profile["evidence"]
     _check_prefix(tuple(report["layer_sizes"]), report.get("status") == "COMPLETE",
                   tuple(saved["completed_candidate_layer_sizes"]), True)
-    if (not _counts(report) or hash_recipe_storage(report) != profile["storage"]
+    archive = saved["requested_result_contract"] == "STATE_ARCHIVE"
+    if (not _complete_output(report, archive)
+            or archive and hash_archive_recipe(report) != profile["geometry"].get("hash_archive_recipe")
+            or hash_recipe_storage(report) != profile["storage"]
             or report.get("segment_strategy", selection.get("launch_segment_strategy"))
             != selection.get("launch_segment_strategy")):
         return False
+    if profile.get("expanded_snapshot") is True:
+        limit = profile.get("snapshot_limit_bytes_per_rank")
+        if type(limit) is not int or any(row.get("hash_index_mapped_host_limit_bytes") != limit
+                                         for row in report.get("segment_memory_by_rank") or ()):
+            return False
     actual = _admission(selection, report)
     if not actual:
         return False
@@ -223,15 +242,18 @@ def confirm_recovery_profile(selection, report):
             or any(saved.get(k) != selection.get(k) for k in (
                 "launch_memory_backend", "launch_segment_strategy", "launch_memory_preset"))):
         return False
+    if archive:
+        selection["production_archive_prefix_confirmed"] = True
     selection.update(production_geometry_confirmed=True, production_recovery_confirmed=True)
     return True
 
 
 def recovery_profile(graph, report, selection, configs, *, preset, save_all_states, pressure):
     """Return a JSON-safe, non-recursive record of the actual final production attempt."""
-    if (preset != "maxmemory" or save_all_states or not pressure or not _counts(report)
+    contract = "STATE_ARCHIVE" if save_all_states else "LAYER_COUNTS"
+    if (preset != "maxmemory" or not pressure or not _complete_output(report, save_all_states)
             or not isinstance(selection, dict) or selection.get("status") != "CAPACITY_REPLANNED"
-            or selection.get("requested_result_contract", "LAYER_COUNTS") != "LAYER_COUNTS"
+            or selection.get("requested_result_contract", "LAYER_COUNTS") != contract
             or report.get("graph_digest") != graph.digest()):
         return None
     key = selection.get("selected")
@@ -261,6 +283,9 @@ def recovery_profile(graph, report, selection, configs, *, preset, save_all_stat
     geometry = _cached_launch_geometry(report, arm, selection)
     if not native or not geometry or len(pressure) != report["world"]:
         return None
+    if save_all_states and (not geometry.get("hash_archive_recipe") or arm.memory.workers.cold_history is not None
+                            or key in PACKED_AFFINE_MAPPED_ARMS or arm.memory.workers.affine_packed):
+        return None
     template = None
     if key in _DYNAMIC:
         template = _template(arm, configs)
@@ -268,7 +293,7 @@ def recovery_profile(graph, report, selection, configs, *, preset, save_all_stat
             return None
     evidence = recovery_selection({}, key, arm)
     evidence.update(native, candidates=[key], attempts=[], seconds=0.0,
-                    requested_result_contract="LAYER_COUNTS", completed_candidate=key,
+                    requested_result_contract=contract, completed_candidate=key,
                     completed_candidate_layer_sizes=list(report["layer_sizes"]),
                     completed_candidate_geometry=native["selected_rank_geometry"],
                     scope="FULL_BFS")

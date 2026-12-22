@@ -1276,7 +1276,7 @@ class Cluster:
 
                                 if recovery_arm(
                                     saved["evidence"]["recovery_profile"], configs, admitted, env=env,
-                                    cluster_budget=preflight.get("snapshot_replay_budget", 0), world=world,
+                                    cluster_budget=preflight.get("snapshot_replay_budget", 0), world=world, save_all_states=save_all_states,
                                 ) is None:
                                     refusal = "RECOVERY_RECIPE_NOT_ADMITTED"
                                     saved = None
@@ -1308,7 +1308,7 @@ class Cluster:
 
                                 restored_arm = recovery_arm(
                                     recovery, configs, admitted, env=env,
-                                    cluster_budget=preflight.get("snapshot_replay_budget", 0), world=world,
+                                    cluster_budget=preflight.get("snapshot_replay_budget", 0), world=world, save_all_states=save_all_states,
                                 )
                                 if restored_arm is None:
                                     raise RuntimeError("RECOVERY_CATALOG_MISMATCH")
@@ -1644,6 +1644,11 @@ class Cluster:
                         # NCCL generation. Cache the winning live admission.
                         save_all_states=save_all_states, pressure=execution_pressure(inventory),
                     )
+                    if learned is not None and save_all_states:
+                        if not archive_rank_bytes or len(archive_rank_bytes) != world:
+                            learned = None
+                        else:
+                            learned["archive_rank_bytes"] = archive_rank_bytes
                     if learned is None:
                         execution["cache_store"] = dict(status="NOT_STORED", reason="RECOVERY_UNVERIFIED")
                     else:

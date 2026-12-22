@@ -158,3 +158,40 @@ def test_same_key_retry_rebuilds_only_from_live_local_budget(monkeypatch, allowa
     # process has too little RAM for both ranks on one host.
     assert recovery_arm(profile, _catalog(), admitted, world=2, env={}, cluster_budget=8192) == configs[MAPPED]
     assert recovery_arm(profile, _catalog(), admitted, world=2, env={}, cluster_budget=0) is None
+
+
+
+def test_checkpoint_recovery_replays_only_as_a_new_full_archive(monkeypatch):
+    from multigpubfs import host_memory
+    from multigpubfs.capacity_recovery import live_snapshot_arm
+
+    monkeypatch.setattr(host_memory, "inventory", lambda: dict(available_bytes=65536))
+    arms = _catalog()
+    arms[MAPPED] = live_snapshot_arm(arms[MAPPED], {}, 2)
+    selection = recovery_selection({}, MAPPED, arms[MAPPED])
+    selection["requested_result_contract"] = "STATE_ARCHIVE"
+    report = _report()
+    report["save_all_states"] = True
+    for plan in report["rank_plans"]:
+        plan["elements"] = GRAPH.state_elements
+    for row in report["segment_memory_by_rank"]:
+        row.update(hash_index_mapped_host_limit_bytes=8192, archive_restored_through_depth=1)
+    report["state_archive"] = dict(archive_status="COMPLETE", completed_through_depth=2,
+        state_encoding="signed_int64_le_vectors", graph_digest=GRAPH.digest(),
+        layer_sizes=[1, 1, 1], state_width=GRAPH.state_elements)
+    attempts = [attempt_record(MAPPED, _report(stopped=True)), attempt_record(MAPPED, report)]
+    attempts[0].update(capacity_stop="HASH_SERIES_LIMIT", archive_completed_through_depth=1)
+    attempts[1]["snapshot_retry_limit_bytes_per_rank"] = 8192
+    annotate_recovery(report, attempts, selected=MAPPED, selected_index=1)
+    profile = json.loads(json.dumps(_save(report, selection, arms, save_all_states=True)))
+    options = dict(world=2, env={}, cluster_budget=8192)
+    assert recovery_arm(profile, _catalog(), {MAPPED: True}, **options) is None
+    assert recovery_arm(profile, _catalog(), {MAPPED: True}, save_all_states=True, **options) == arms[MAPPED]
+    warm = dict(deepcopy(profile["evidence"]), reused=True, recovery_profile=profile)
+    del report["capacity_recovery"]
+    for row in report["segment_memory_by_rank"]:
+        del row["archive_restored_through_depth"]
+    assert confirm_recovery_profile(warm, report)
+    assert warm["production_archive_prefix_confirmed"] and warm["speed_status"] == "UNVERIFIED"
+    report["state_archive"]["archive_status"] = "INCOMPLETE"
+    assert not confirm_recovery_profile(warm, report)
