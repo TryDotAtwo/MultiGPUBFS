@@ -45,7 +45,10 @@ if __name__ == "__main__":
                     backend=r["backend"], api_s=wall, bfs_s=r.get("bfs_seconds"),
                     plan=selection.get("selected"), selection_status=selection.get("status"),
                     pilot_s=selection.get("pilot_selection_seconds_this_call"),
-                    attempts=[{k: a.get(k) for k in ("candidate","reason","scope","last_depth","commit_seconds")}
+                    screening_stop=selection.get("screening_stop"),
+                    schedule=selection.get("mixed_pull_schedule"),
+                    attempts=[{k: a.get(k) for k in ("candidate","reason","scope","last_depth","commit_seconds",
+                                                      "budget_seconds","wall_seconds","comparison_excluded")}
                               for a in selection.get("attempts", [])],
                     ranks=[{k: rank.get(k) for k in ("dense_pull_action","dense_pull_layers","admitted_batch",
                             "dense_pull_peer_payload_received_bytes")} |
