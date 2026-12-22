@@ -94,3 +94,32 @@ __device__ __forceinline__ void mgbfs_dense_claim(
     if ((threadIdx.x & 31u) == unsigned(__ffs(int(winners)) - 1))
         atomicAdd(reinterpret_cast<unsigned long long*>(accepted), __popc(winners));
 }
+
+// Owner-local CSR reachability only. Coalesce a subset of active lanes;
+// the atomic on the full word still arbitrates across warps and RX streams.
+__device__ __forceinline__ void mgbfs_csr_claim_word(
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t local, uint64_t* accepted) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned lane = threadIdx.x & 31u;
+    const auto index = static_cast<unsigned long long>(local >> 6);
+    const unsigned group = __match_any_sync(__activemask(), index);
+    if ((group & (group - 1u)) != 0) {
+        const auto bit = 1ull << (local & 63u);
+        const unsigned lo = __reduce_or_sync(group, unsigned(bit));
+        const unsigned hi = __reduce_or_sync(group, unsigned(bit >> 32));
+        if (lane != unsigned(__ffs(int(group)) - 1)) return;
+        const auto mask = (static_cast<unsigned long long>(hi) << 32) | lo;
+        const auto fresh = mask & ~atomicOr(reinterpret_cast<unsigned long long*>(visited) + index, mask);
+        if (!fresh) return;
+        const auto old = atomicOr(reinterpret_cast<unsigned long long*>(frontier) + index, fresh);
+        if (!old && banks == mgbfs_dense_active_banks)
+            mgbfs_dense_register_tile(mgbfs_dense_active(frontier), local / mgbfs_dense_bits_per_tile);
+        const unsigned leaders = __activemask();
+        const unsigned count = __reduce_add_sync(leaders, unsigned(__popcll(fresh)));
+        if (lane == unsigned(__ffs(int(leaders)) - 1))
+            atomicAdd(reinterpret_cast<unsigned long long*>(accepted), count);
+        return;
+    }
+#endif
+    mgbfs_dense_claim(visited, frontier, banks, local, accepted);
+}

@@ -136,20 +136,20 @@ __global__ void csr_claim_local(
     uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t* accepted,
     uint32_t* error) {
     const uint64_t total = slab.prefix[slab.parent_rows];
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < rows; i += uint64_t(gridDim.x) * blockDim.x) {
-        const uint64_t edge = slab.edge_begin + i;
-        if (edge >= total) {
-            atomicOr(error, invalid_frontier);
-            continue;
-        }
-        const uint64_t id = mgbfs_csr::scalar_destination(
-            slab.parents, slab.parent_rows, slab.offsets, slab.destinations, slab.prefix, edge);
+    if (slab.edge_begin > total || rows > total - slab.edge_begin) {
+        if (!blockIdx.x && !threadIdx.x) atomicOr(error, invalid_frontier);
+        return;
+    }
+    const uint32_t lane = threadIdx.x & 31u;
+    for (uint64_t base = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x - lane;
+         base < rows; base += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t id = mgbfs_csr::warp_destination(slab, base, rows);
+        if (base + lane >= rows) continue;
         if (id < owner_begin || id >= owner_end) {
             atomicOr(error, invalid_frontier);
             continue;
         }
-        mgbfs_dense_claim(visited, frontier, banks, id - owner_begin, accepted);
+        mgbfs_csr_claim_word(visited, frontier, banks, id - owner_begin, accepted);
     }
 }
 
