@@ -57,7 +57,7 @@ def _resize(base, limits, reason):
     return replace(base, memory=memory, alternatives=())
 
 
-def recovery_arm(profile, configs, admitted, *, local_world=None, env=None):
+def recovery_arm(profile, configs, admitted, *, world=None, env=None, cluster_budget=None):
     """Resolve against *this* catalog. The returned arm still needs live admission."""
     if not isinstance(profile, dict) or profile.get("recovery_version") != 1:
         return None
@@ -101,9 +101,9 @@ def recovery_arm(profile, configs, admitted, *, local_world=None, env=None):
     if profile.get("expanded_snapshot") is True:
         from .capacity_recovery import live_snapshot_arm
 
-        if local_world is None or env is None or local_world != len(profile.get("pressure") or ()):
+        if world is None or env is None or world != len(profile.get("pressure") or ()):
             return None
-        arm = live_snapshot_arm(arm, env, local_world)
+        arm = live_snapshot_arm(arm, env, world, shared_budget=cluster_budget)
         if arm is None:
             return None
     return arm if _identity(arm) == profile.get("arm_identity") else None

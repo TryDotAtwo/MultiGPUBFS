@@ -139,10 +139,15 @@ def test_same_key_retry_rebuilds_only_from_live_local_budget(monkeypatch):
     profile = json.loads(json.dumps(_save(report, selection, configs)))
     admitted = {MAPPED: True}
     assert recovery_arm(profile, _catalog(), admitted) is None
-    assert recovery_arm(profile, _catalog(), admitted, local_world=2, env={}) == configs[MAPPED]
-    assert recovery_arm(profile, _catalog(), admitted, local_world=2,
+    assert recovery_arm(profile, _catalog(), admitted, world=2, env={}) == configs[MAPPED]
+    assert recovery_arm(profile, _catalog(), admitted, world=2,
                         env={"MGBFS_SEGMENT_HASH_HOST_BYTES": "4096"}) is None
     available["available_bytes"] //= 2
-    assert recovery_arm(profile, _catalog(), admitted, local_world=2, env={}) is None
+    assert recovery_arm(profile, _catalog(), admitted, world=2, env={}) is None
     receipt["selected_attempt_index"] = 0
     assert _save(report, selection, configs) is None
+
+    # A cluster must use the node-shared budget even though the local
+    # process has too little RAM for both ranks on one host.
+    assert recovery_arm(profile, _catalog(), admitted, world=2, env={}, cluster_budget=8192) == configs[MAPPED]
+    assert recovery_arm(profile, _catalog(), admitted, world=2, env={}, cluster_budget=0) is None

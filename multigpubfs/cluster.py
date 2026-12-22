@@ -642,6 +642,8 @@ class Cluster:
 
                 rows = [peer.get("host_memory") for peer in peers]
                 agreement["mapped_hash_index_budget"] = mapped_hash_index_budget(rows) if all(rows) else 0
+                agreement["snapshot_replay_budget"] = (
+                    mapped_hash_index_budget(rows, ceiling=1 << 30) if all(rows) else 0)
             if cold_history_storage is not None and "segmented_exact_cold_history_rank_budget_v1" in features:
                 observations = [peer.get("cold_history_storage") for peer in peers]
                 budgets = cold_history_budgets(
@@ -1241,7 +1243,10 @@ class Cluster:
                             if saved is not None and saved["evidence"].get("recovery_profile") is not None:
                                 from .recovery_profile import recovery_arm
 
-                                if recovery_arm(saved["evidence"]["recovery_profile"], configs, admitted) is None:
+                                if recovery_arm(
+                                    saved["evidence"]["recovery_profile"], configs, admitted, env=env,
+                                    cluster_budget=preflight.get("snapshot_replay_budget", 0), world=world,
+                                ) is None:
                                     refusal = "RECOVERY_RECIPE_NOT_ADMITTED"
                                     saved = None
                             if saved is not None and volumes:
@@ -1270,7 +1275,10 @@ class Cluster:
                             if recovery is not None:
                                 from .recovery_profile import recovery_arm
 
-                                restored_arm = recovery_arm(recovery, configs, admitted)
+                                restored_arm = recovery_arm(
+                                    recovery, configs, admitted, env=env,
+                                    cluster_budget=preflight.get("snapshot_replay_budget", 0), world=world,
+                                )
                                 if restored_arm is None:
                                     raise RuntimeError("RECOVERY_CATALOG_MISMATCH")
                             live = load_inventory(refresh=True, receipt="reuse-inventory")

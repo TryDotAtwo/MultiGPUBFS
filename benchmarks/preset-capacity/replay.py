@@ -1,5 +1,9 @@
 """Run with the installed package. Compare a capacity recovery with its next request."""
 import os
+import secrets
+import subprocess
+import sys
+from pathlib import Path
 from time import perf_counter
 
 from paired import Q, ROOT, WARM, details, fixture, pressure, require, subset, write
@@ -25,6 +29,11 @@ def main():
                 require(holder.poll() is None and not peak.get("error"), "pressure or sampling failure")
                 data = details(result, graph, "maxmemory", Q, 1, elapsed)
                 selection = result.report.get("execution_selection") or {}
+                data["placement"] = result.report["session_policy"].get("placement")
+                if "--driver" in sys.argv:
+                    require(data["placement"] == "external_ranks", "external placement")
+                data["selected_attempt_index"] = (result.report.get("capacity_recovery") or {}).get(
+                    "selected_attempt_index")
                 data["cache"] = subset(selection, ("cache_store", "cache_decision", "reused",
                                                    "production_recovery_confirmed", "speed_status"))
                 data["peak"] = subset(peak, ("samples", "baseline_bytes_by_rank", "peak_bytes_by_rank",
@@ -41,4 +50,23 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--external" in sys.argv:
+        env = dict(os.environ, WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", MASTER_ADDR="127.0.0.1",
+                   MASTER_PORT=str(20000 + secrets.randbelow(9000)), TORCHELASTIC_RUN_ID=secrets.token_hex(10))
+        jobs = []
+        try:
+            for i in range(2):
+                jobs.append(subprocess.Popen([sys.executable, __file__, "--rank"],
+                                             env=dict(env, RANK=str(i), LOCAL_RANK=str(i))))
+            for job in jobs:
+                require(job.wait(timeout=1500) == 0, "external rank failure")
+        finally:
+            for job in jobs:
+                if job.poll() is None:
+                    job.kill()
+                    job.wait()
+    elif "--rank" in sys.argv:
+        from multigpubfs.cluster import main as launch
+        launch(["--idle-timeout", "900", str(Path(__file__).resolve()), "--driver"])
+    else:
+        main()

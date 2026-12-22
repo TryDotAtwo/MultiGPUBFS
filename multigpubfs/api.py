@@ -1973,7 +1973,7 @@ class BfsSession:
                                         from .recovery_profile import recovery_arm
 
                                         arm = recovery_arm(saved["recovery_profile"], configurations, admitted,
-                                                           local_world=len(devices), env=env)
+                                                           world=len(devices), env=env)
                                         if arm is not None and arm is not configurations.get(selected):
                                             restored = True
                                             configure = lambda arm=arm: launch(
