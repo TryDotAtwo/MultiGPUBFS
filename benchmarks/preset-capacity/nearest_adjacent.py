@@ -52,9 +52,12 @@ def main():
         words = [list(row["generator_ids"]) for row in result.iter_paths()]
         assert report["graph_sha256"] == graph.digest() and report["preset"] == args.preset
         assert report["goal_mode"] == "nearest"
-        if args.direction == "auto":
+        implicit_auto = args.direction == "omit" and args.preset == "maxmemory"
+        if args.direction == "auto" or implicit_auto:
             decision = report["direction_selection"]
             assert decision["requested"] == "auto" and decision["selected"] == report["direction"]
+            if implicit_auto:
+                assert decision["source"] == "MAXMEMORY_DEFAULT"
         else:
             assert report["direction"] == "forward"
         assert report["path_count"] == len(words)
