@@ -14,6 +14,10 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 ## Changes in dev63
 
+The [installed dev63 wheel check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50944994302)
+exercised public API calls and loaded both GPU runtime variants on a
+CPU runner. Physical measurements below refer to the indicated builds.
+
 Upgrade every rank together. This version changes the cluster recovery
 messages. The native GPU components are unchanged from dev62.
 
@@ -183,8 +187,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev62-da6006f/multigpubfs-0.2.0.dev62-py3-none-any.whl#sha256=e0145e2f6727d1ca472edcd762ecfdd647942ab056d9f34ae58e4aa828cf6b23"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev62"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev63-a9f93b0/multigpubfs-0.2.0.dev63-py3-none-any.whl#sha256=b90af1933faddc991817b240c472bdd74726e01ab16f57e3237b79b56c694ffd"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev63"
 ```
 
 Restart the Python process or notebook kernel. To check the installed Python
@@ -198,7 +202,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `da6006f605e53c9a22ac33aa7090e0ac97473024`.
+The wheel pins Python revision `a9f93b038d071f892da04c7648b156d0833f5914`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components
