@@ -1330,6 +1330,27 @@ visit to that phase can exclude representatives from this interval.
 Archives restore the original rows. Route queries enforce the target phase
 at the final length and preserve distinct generator IDs for repeated actions.
 
+Some labels can leave both the clock and every reachable state unchanged.
+The selector first tests the remaining actions for a certified phased
+radix representation. A matrix congruent to the identity is idle after
+the signed arithmetic checks. For other seed-preserving matrices G, the
+selector checks (G-I)X on each nonempty layer of the reduced graph.
+For fixed phase the restored coordinates X are Newton polynomials of
+degree at most k. Checking the first k+1 consecutive representatives
+(or all if shorter) proves equality on the interval by finite differences,
+including over composite moduli. Since the omitted actions then fix
+every reachable vertex, reinserting them cannot enlarge the orbit.
+
+Archive layers and distances use active steps only. For a window, every
+active word of an admissible length is expanded over all placements of
+the original idle labels. A transient phase can therefore occur at more
+than one output length. Deleting exactly those labels recovers a unique
+active word and its positions. Distinct labels with equal actions remain
+distinct. If the proof fails, this reduction is unavailable.
+In a [two-GPU archive comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/6e3207f/docs/acceptance/2026-12-22-orbit-clock)
+both versions matched all 524292 states. Automatic recognition reduced
+API time from 49.29 s to 0.621 s, primarily by avoiding pilot work.
+
 Within the radix compiler's input and time budgets, it can also recover a hidden
 phase by subtracting a linear combination of other rows. For a row z that
 no other row reads, write its action as z' = a z + r X and the remaining
