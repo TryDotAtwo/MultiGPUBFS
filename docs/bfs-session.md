@@ -1547,6 +1547,16 @@ therefore includes the cost of keeping the session ready. Neither request needed
 a restart. Capacity beyond balanced and the slowdown of a recovery remain
 `UNVERIFIED` for this comparison.
 
+A [separate dev64 window test](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/846f9b689890c33ddbf5a4a4337a31d6ab7777d4/docs/acceptance/2026-12-22-window-pressure-dev64)
+held 11,607,408,640 bytes per GPU in an external process throughout each call.
+Both presets proved distance 22. Balanced stopped with `CUDA_MEMORY` after
+building the window through length 21, with no output length completed.
+Maxmemory selected a RAM-backed index before launch and returned both optimal
+words at length 22. With 96 MiB less external pressure per GPU, both finished
+in 3.764 s (balanced) and 4.219 s (maxmemory). Only this latter pair measures
+the same complete work. These measurements cover forward queries on two RTX
+3060 GPUs. They do not measure the cost of a restart.
+
 ## Profile Registry and Atlas
 
 Pass `profile_registry` and `profile_registry_sha256` to `open_session()`, or use `--profile-registry` and `--profile-registry-sha256` with `multigpubfs run`. A GitHub commit URL or release asset requires a SHA-256 pin. Private GitHub release URLs use the local authenticated `gh` session when anonymous access is denied. The same pin reuses the verified cached bytes in offline mode. Set `MGBFS_PROFILE_REGISTRY_OFFLINE=1` to disable downloads. Explicit native options take precedence.
