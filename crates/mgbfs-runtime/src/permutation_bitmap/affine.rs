@@ -85,6 +85,32 @@ impl Budget {
         Ok(())
     }
 }
+// Same first noncommuting pair as the Python compiler. The resulting
+// permutation orders positions only. It never becomes a graph generator.
+fn implicit_prime_order(
+    block: &[u32],
+    start: &[i64],
+    generators: &[Vec<u32>],
+) -> Option<(Vec<u32>, CyclicPhase)> {
+    let pivot = generators
+        .iter()
+        .find(|g| block.iter().any(|&i| g[i as usize] != i))?;
+    let mut translation: Vec<_> = (0..start.len() as u32).collect();
+    for g in generators {
+        let mut changed = false;
+        for &i in block {
+            let a = *g.get(*pivot.get(i as usize)? as usize)?;
+            let b = *pivot.get(*g.get(i as usize)? as usize)?;
+            *translation.get_mut(a as usize)? = b;
+            changed |= a != b;
+        }
+        if changed {
+            return CyclicPhase::candidate(block, start, &[translation]);
+        }
+    }
+    None
+}
+
 fn is_prime(p: u32) -> bool {
     p >= 2
         && p < 1 << 31
@@ -558,8 +584,12 @@ impl AffineCoordinates {
                     {
                         continue;
                     }
-                    let (order, phase) = CyclicPhase::candidate(&block, &graph.start, generators)
-                        .ok_or("BITMAP_AFFINE_CYCLIC_ORDER")?;
+                    let mut candidate = CyclicPhase::candidate(&block, &graph.start, generators);
+                    if candidate.is_none() && is_prime(block.len() as u32) {
+                        budget.charge(4 * block.len() * generators.len())?;
+                        candidate = implicit_prime_order(&block, &graph.start, generators);
+                    }
+                    let (order, phase) = candidate.ok_or("BITMAP_AFFINE_CYCLIC_ORDER")?;
                     let period = phase.size() as u32;
                     if !is_prime(period) || p.is_some_and(|p| p != period) {
                         return Err("BITMAP_AFFINE_COMMON_PRIME_PERIOD");
@@ -1729,6 +1759,23 @@ mod tests {
             "canonical_digest":layout::canonical_digest(&plan.describe())})
         .to_string()
     }
+    #[test]
+    fn hidden_translation_keeps_all_original_labels() {
+        let graph = make_graph(
+            vec![1, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+            GraphAction::Permutation {
+                degree: 10,
+                generators: vec![
+                    vec![0, 4, 3, 2, 1, 5, 9, 8, 7, 6],
+                    vec![1, 0, 4, 3, 2, 6, 5, 9, 8, 7],
+                    vec![1, 0, 4, 3, 2, 6, 5, 9, 8, 7],
+                ],
+            },
+        );
+        let plan = compare_original(&graph, "cyclic", 5);
+        assert_eq!(plan.basis.len(), 1);
+    }
+
     #[test]
     fn complete_phase_tables_retain_seed_fixing_reflections_and_original_labels() {
         for (p, periodic) in [(2, false), (3, false), (3, true), (5, true), (7, false)] {

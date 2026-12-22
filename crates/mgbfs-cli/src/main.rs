@@ -408,6 +408,7 @@ fn key_info() -> serde_json::Value {
         ("bitmap_dense_affine_layout_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_layout_abi_ready())),
         // V2 changes Rust's ownership proof. Device rank/codec ABI stays V1.
         ("bitmap_dense_affine_cyclic_layout_v2", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_layout_abi_ready())),
+        ("bitmap_affine_implicit_prime_order_v1", Value::from(true)),
         ("bitmap_dense_affine_binary_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_binary_abi_ready())),
         ("bitmap_dense_affine_sparse_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_sparse_abi_ready())),
         ("segmented_compact_csr_split_local_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_compact_csr_split_local_abi_ready())),

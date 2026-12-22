@@ -1369,7 +1369,8 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
 
             coordinates = compile_matrix_residue(graph, deadline=deadline, span=adapter == "matrix-residue-span")
         elif adapter == "cyclic":
-            coordinates = compile_cyclic_phase_coordinates(graph, **limits)
+            coordinates = compile_cyclic_phase_coordinates(
+                graph, implicit_order=capabilities.get("bitmap_affine_implicit_prime_order_v1") is True, **limits)
         else:
             coordinates = compile_permutation_coordinates(graph, **limits)
         result = coordinates, bridge
