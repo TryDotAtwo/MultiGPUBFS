@@ -1536,6 +1536,7 @@ _RECOVERY_HASH_ARMS = HASH_REDUCED_GENERATOR_ARMS | HASH_DEDUP_ARMS | {
 
 
 _EXTERNAL_RECOVERY = "CAPACITY_COMPLETED_EXTERNAL_COUNTS"
+_EXTERNAL_ARCHIVE_RECOVERY = "CAPACITY_COMPLETED_EXTERNAL_ARCHIVE"
 
 
 def _recovery_matches(trials, key, sizes, *, external=False):
@@ -1562,7 +1563,7 @@ def _completed_reference_result(selection, expected):
     trials = selection.get("attempts", ())
     contract = selection.get("requested_result_contract")
     key = selection.get("selected")
-    external = selection.get("final_round_skipped") == _EXTERNAL_RECOVERY
+    external = selection.get("final_round_skipped") in (_EXTERNAL_RECOVERY, _EXTERNAL_ARCHIVE_RECOVERY)
     if external or selection.get("final_round_skipped") in _RECOVERED_RESULTS.values():
         if not _recovery_matches(trials, key, expected, external=external):
             return False
@@ -1578,7 +1579,8 @@ def _completed_reference_result(selection, expected):
             return False
         return (selection.get("completed_pilot_preset") == "maxmemory"
                 and contract == selection.get("pilot_result_contract")
-                and (contract == "LAYER_COUNTS" if external else
+                and (contract == ("STATE_ARCHIVE" if selection["final_round_skipped"] == _EXTERNAL_ARCHIVE_RECOVERY
+                                  else "LAYER_COUNTS") if external else
                      _RECOVERED_RESULTS.get(contract) == selection["final_round_skipped"])
                 and trial.get("candidate") == key and trial.get("scope") == "FULL_BFS"
                 and trial.get("external_trial") == selection.get("selected_external_trial")
@@ -2888,7 +2890,7 @@ def confirms_execution(selection, report):
         selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED")
         archive = report.get("state_archive")
         capacity_result = selection.get("final_round_skipped") in (
-            *_CAPACITY_COMPLETIONS.values(), *_RECOVERED_RESULTS.values(), _EXTERNAL_RECOVERY, _FAST_CAPACITY_COUNTS, _RESIDENT_CAPACITY_COUNTS)
+            *_CAPACITY_COMPLETIONS.values(), *_RECOVERED_RESULTS.values(), _EXTERNAL_RECOVERY, _EXTERNAL_ARCHIVE_RECOVERY, _FAST_CAPACITY_COUNTS, _RESIDENT_CAPACITY_COUNTS)
         short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_RESULTS
         short_result = short_direct or selection.get("final_round_skipped") in (
             _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS, _SHORT_ARCHIVE, _RESIDENT_REFERENCE_ARCHIVE)
@@ -3534,7 +3536,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         elif (index and allow_small_completion and preset == "maxmemory"
                               and capture is not None and report.get("status") == "COMPLETE"
                               and ((base == "current" and "external_trial" not in report)
-                                   or (base == "balanced_default" and not save_all_states
+                                   or (base == "balanced_default"
                                        and type(report.get("external_trial")) is int and report["external_trial"] > 0
                                        and report.get("backend") == "EXPERIMENTAL_SEGMENTED24"
                                        and _rank_geometry(report) and _admitted_batches(report)
@@ -3897,7 +3899,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if (index and held_contract in _RECOVERED_RESULTS and complete
                     and not attempt.get("comparison_excluded")
                     and (not report.get("rank_plans") or geometry and _covers_declared_ranks(report, len(geometry)))):
-                small_stop = (_EXTERNAL_RECOVERY if "external_trial" in report else _RECOVERED_RESULTS[held_contract])
+                small_stop = _RECOVERED_RESULTS[held_contract]
+                if "external_trial" in report:
+                    small_stop = _EXTERNAL_ARCHIVE_RECOVERY if save_all_states else _EXTERNAL_RECOVERY
                 evidence["completed_pilot_preset"] = preset
             if (allow_small_completion and (preset == "balanced" or held_contract)
                     and complete and index == 0 and (candidate == base or direct_first and held_contract)

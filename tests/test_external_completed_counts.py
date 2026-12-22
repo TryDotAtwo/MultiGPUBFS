@@ -448,23 +448,33 @@ def _private_archive(tmp_path, *, wrong_root=False):
     return graph, outputs, stages, held, proof
 
 
-@pytest.mark.parametrize("case", ["complete", "maxmemory", "wrong-root", "corrupt", "stale", "counts", "occupied", "write-error"])
+@pytest.mark.parametrize("case", ["complete", "maxmemory", "recovery", "wrong-root", "corrupt", "stale", "counts", "occupied", "write-error"])
 def test_external_archive_publishes_coordinator_last(tmp_path, case, monkeypatch):
     from multigpubfs import external_archive_pilot
     from multigpubfs.traversal_receipt import iter_archived_states
 
     graph, outputs, stages, held, proof = _private_archive(tmp_path, wrong_root=case == 'wrong-root')
-    preset = "maxmemory" if case == "maxmemory" else "balanced"
+    preset = "maxmemory" if case in ("maxmemory", "recovery") else "balanced"
     if preset == "maxmemory":
         proof.update(completed_pilot_preset=preset, final_round_skipped='CAPACITY_ARCHIVE_LAUNCH_DOMINATED')
         # This archive was retained on both ranks. One launch costs as much
         # as a full traversal, below the usual 16x threshold for counts.
         proof['attempts'][0]['wall_seconds'] = 2 * held['report']['bfs_seconds']
+    if case == 'recovery':
+        trial = dict(proof['attempts'][0], candidate='capacity_default', external_trial=1)
+        stop = dict(candidate='balanced_default', external_trial=0, reason='RESOURCE_10',
+                    last_depth=1, capacity_stop_depth=1, capacity_stop='SEGMENT_MEMORY_BUDGET',
+                    capacity_prefix_layer_sizes=[1, 1])
+        proof.update(attempts=[stop, trial], selected='capacity_default', completed_candidate='capacity_default',
+                     speed_status='UNVERIFIED', final_round_skipped='CAPACITY_COMPLETED_EXTERNAL_ARCHIVE')
+        execution_selection._bind_selected_pilot(proof, trial)
     votes = {}
     store = SimpleNamespace(put=votes.__setitem__, get=votes.__getitem__)
 
     def publish(rank, choice):
         part = dict(report=held['report'], staging=stages[rank])
+        if case == 'recovery':
+            part.update(candidate='capacity_default', trial=1, backend=held['report']['backend'])
         if not rank:
             part['states_json'] = held['states_json']
         return external_archive_pilot.publish_external_archive(
@@ -476,6 +486,10 @@ def test_external_archive_publishes_coordinator_last(tmp_path, case, monkeypatch
                        dict(external_trial=1), dict(scope='MATCHED_PREFIX')):
             with pytest.raises(NativeSelectionError):
                 publish(1, dict(proof, attempts=[dict(trial, **change)]))
+        assert not votes and not outputs[1].exists()
+    if case == 'recovery':
+        with pytest.raises(NativeSelectionError):
+            publish(1, dict(proof, selected_external_trial=0))
         assert not votes and not outputs[1].exists()
     if case == 'complete':
         for override in (dict(reused=True), dict(selected_external_trial=1),
@@ -496,7 +510,7 @@ def test_external_archive_publishes_coordinator_last(tmp_path, case, monkeypatch
 
     publish(1, dict(proof))
     assert len(votes) == 1 and outputs[1].is_dir() and not outputs[0].exists()
-    if case in ('complete', 'maxmemory'):
+    if case in ('complete', 'maxmemory', 'recovery'):
         report = publish(0, proof)
         assert report == _receipt(outputs[0], graph.digest())
         assert proof['production_result_source'] == 'COMPLETED_EXTERNAL_ARCHIVE_PILOT'

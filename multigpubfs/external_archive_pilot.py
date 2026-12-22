@@ -39,7 +39,18 @@ def _rename_directory(source, target, *, exchange):
         raise OSError(code, os.strerror(code), str(target))
 
 
-def _check_selection(graph, selection, preset, report):
+def _check_selection(graph, selection, preset, completed):
+    from .distributed_launch import _recovered_counts_trial
+    from .execution_selection import _EXTERNAL_ARCHIVE_RECOVERY
+
+    report = completed["report"]
+    recovery = selection.get("final_round_skipped") == _EXTERNAL_ARCHIVE_RECOVERY
+    if recovery:
+        trial = _recovered_counts_trial(selection, completed, archive=True)
+        if preset != "maxmemory" or trial is None:
+            raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
+    else:
+        trial = (selection.get("attempts") or [{}])[0]
     # Never infer the public preset from the native reference. Both can
     # execute balanced_default, with different reasons for ending the pilot.
     checked = deepcopy(selection)
@@ -58,8 +69,9 @@ def _check_selection(graph, selection, preset, report):
             raise NativeSelectionError(selection, "EXTERNAL_ARCHIVE_PILOT_QUOTA_PREFIX")
     if (preset not in ("balanced", "maxmemory") or selection.get("completed_pilot_preset") != preset
             or (not quota and selection.get("status") != "SMALL_NATIVE_COMPLETE") or selection.get("reused")
-            or selection.get("selected") != "balanced_default"
-            or type(selection.get("selected_external_trial")) is not int or selection["selected_external_trial"] != 0
+            or (not recovery and (selection.get("selected") != "balanced_default"
+                                  or type(selection.get("selected_external_trial")) is not int
+                                  or selection["selected_external_trial"] != 0))
             or selection.get("pilot_result_contract") != "STATE_ARCHIVE"
             or selection.get("requested_result_contract") != "STATE_ARCHIVE"
             or not selection.get("selected_rank_geometry")
@@ -69,8 +81,8 @@ def _check_selection(graph, selection, preset, report):
             or not confirms_execution(checked, report)
             or checked.get("production_geometry_confirmed") is not True
             or checked.get("production_archive_prefix_confirmed") is not True
-            or selection["attempts"][0].get("native_seconds") != _seconds(report.get("bfs_seconds"))
-            or selection["attempts"][0].get("rank_geometry") != selection["selected_rank_geometry"]):
+            or trial.get("native_seconds") != _seconds(report.get("bfs_seconds"))
+            or trial.get("rank_geometry") != selection["selected_rank_geometry"]):
         raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
 
 
@@ -144,7 +156,7 @@ def _write_new(path, data):
 def publish_external_archive(graph, output, selection, completed, *, rank, preset, store, prefix):
     """A worker ACK certifies the final location of its checked files."""
     report = completed["report"]
-    _check_selection(graph, selection, preset, report)
+    _check_selection(graph, selection, preset, completed)
     output = Path(output)
     output = output.parent.resolve() / output.name
     staging = Path(completed["staging"])
@@ -155,7 +167,8 @@ def publish_external_archive(graph, output, selection, completed, *, rank, prese
     key = prefix + "external-archive-pilot/"
     # Bind the vote to one request, full locator, terminal samples and rank geometry.
     witness = [prefix, preset, report["state_archive"]["manifest_sha256"],
-               report["states_sha256"], selection["selected_rank_geometry"]]
+               report["states_sha256"], selection["selected_rank_geometry"],
+               selection["selected"], selection["selected_external_trial"]]
     quota = selection["status"] == "ARCHIVE_QUOTA_PREFIX"
     if quota:
         witness.extend([selection["archive_quota_prefix"], report["layer_sizes"]])

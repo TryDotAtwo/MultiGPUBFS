@@ -1407,10 +1407,10 @@ class Cluster:
                     if completed_counts is not None:
                         from .distributed_launch import _direct_counts_trial, _recovered_counts_trial
 
-                        recovered = (not save_all_states and preset == "maxmemory"
+                        recovered = (preset == "maxmemory"
                                      and admitted.get(selected) is True and geometry and not geometry.get("bitmap")
                                      and selected == execution.get("selected")
-                                     and _recovered_counts_trial(execution, completed_counts) is not None)
+                                     and _recovered_counts_trial(execution, completed_counts, archive=save_all_states) is not None)
                         measured_winner = (not save_all_states and preset in ("balanced", "maxmemory")
                                            and execution.get("status") in ("MEASURED", "NO_ADMISSIBLE_MEMORY_GAIN")
                                            and completed_counts.get("candidate") == selected)
