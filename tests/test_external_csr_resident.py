@@ -13,7 +13,7 @@ from multigpubfs.cluster import Cluster
 from multigpubfs.csr import _BACKEND
 
 
-@pytest.mark.parametrize("conflict", [None, "WIRE", "ROUTE_POLICY"])
+@pytest.mark.parametrize("conflict", [None, "WIRE", "ROUTE_POLICY", "REPLACED_PEER", "HOST_SHARD"])
 def test_external_csr_reuses_workers_with_independent_sequences_and_releases_before_solve(tmp_path, monkeypatch, conflict):
     dataset = CsrDataset.from_csr([0, 1, 2], [1, 0], tmp_path / "csr", shards=2)
     artifacts = {"native": "cli", "cuda": "library"}
@@ -24,6 +24,14 @@ def test_external_csr_reuses_workers_with_independent_sequences_and_releases_bef
     monkeypatch.setattr(external, "_native_key_info", lambda *a: caps)
     monkeypatch.setattr("multigpubfs.distributed_launch._native_artifact_hashes", lambda *a: dict(artifacts))
     records, events = {}, []
+    votes = []
+    choose_batch = external._csr_batch
+
+    def observe_batch(dataset, policy, inventory, *, resident_batch):
+        votes.append(resident_batch())
+        return choose_batch(dataset, policy, inventory, resident_batch=resident_batch)
+
+    monkeypatch.setattr(external, "_csr_batch", observe_batch)
 
     def report(rank):
         root = records[f"job/{cluster.sequence}/command"]["root"]
@@ -32,7 +40,9 @@ def test_external_csr_reuses_workers_with_independent_sequences_and_releases_bef
                     csr_dataset_identity=dataset.identity, result_contract="layer_counts", plan={},
                     status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 1],
                     visited_count=2, completed_through_depth=1, layer_committed_seconds=[0, 0.1],
-                    bfs_seconds=0.2, setup_seconds=0.1, csr_resident={"schema": 1})
+                    bfs_seconds=0.2, setup_seconds=0.1, csr_resident={
+                        "schema": 1, "device_payload_upload_bytes": 0 if rank and conflict == "HOST_SHARD" else 24,
+                    })
 
     def get(key, **kwargs):
         if key.endswith("/preflight/1"):
@@ -41,6 +51,8 @@ def test_external_csr_reuses_workers_with_independent_sequences_and_releases_bef
                 peer["csr_wire_plan"] = dict(peer["csr_wire_plan"], headerless=True)
             if conflict == "ROUTE_POLICY":
                 peer["csr_route_policy"] = "EXPLICIT_LOCAL_CLAIM"
+            if conflict == "REPLACED_PEER":
+                peer["parked_generation"] = None
             return peer
         if key.endswith("/receipt/1"):
             return {"report": report(1), "worker": dict(pid=220, sequence=21 + cluster.sequence, cache={})}
@@ -79,7 +91,7 @@ def test_external_csr_reuses_workers_with_independent_sequences_and_releases_bef
 
     stale = False
     monkeypatch.setattr(cluster, "launch_rank", launch)
-    if conflict:
+    if conflict in ("WIRE", "ROUTE_POLICY"):
         with pytest.raises(RuntimeError, match=f"CSR_CLUSTER_{conflict}_MISMATCH rank=1"):
             cluster.traverse_csr(session, dataset, 0, tmp_path / "bad", None, False)
         assert not any(key.endswith("/agreed") for key in records)
@@ -95,6 +107,7 @@ def test_external_csr_reuses_workers_with_independent_sequences_and_releases_bef
         assert result.report["rank_worker_cache"][0]["comm_hits"] == root
         assert any(key.startswith(f"job/{root}/csr/") and key.endswith("/nccl-id") for key in records)
     assert events == [(0, 0), (1, 1)]
+    assert votes == [None, 4096 if conflict is None else None]
 
     monkeypatch.setattr(cluster, "_run_external_nearest", lambda *args: events.append("solve"))
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])

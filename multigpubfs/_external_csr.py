@@ -10,11 +10,11 @@ import tempfile
 import time
 
 from .csr import (
-    CsrDataset, CsrShard, _csr_batch, _csr_route_environment, _csr_route_policy, _csr_wire,
+    CsrDataset, CsrShard, _HEADER, _csr_batch, _csr_route_environment, _csr_route_policy, _csr_wire,
     _record_csr_route, _uint, collect_csr_result,
 )
 from .launch import (
-    _PACKET_ADDR, _PACKET_RING, _PACKET_RX, _job_phase, _native_key_info, _rank_environment,
+    _PACKET_ADDR, _PACKET_BIND, _PACKET_RING, _PACKET_RX, _job_phase, _native_key_info, _rank_environment,
     _rank_stage_expired, _stop_rank_jobs,
 )
 from .metadata_io import read_json
@@ -142,8 +142,23 @@ def run_external_csr_job(cluster, job, output):
         raise RuntimeError(f"CSR_CLUSTER_RANK_INVENTORY_INVALID rank={rank}")
     route_policy = _csr_route_policy(env, world, job.get("tune", "off"), capabilities)
     wire_plan = _csr_wire(env, world)
+    # A release or worker change clears _csr_resident_artifacts. Check
+    # after inventory, which itself may have created a different worker.
+    # Every rank must attest to the same previous collective. Rank zero
+    # additionally requires evidence of actual device placement on all GPUs.
+    route_settings = {k: v for k, v in env.items() if k.startswith(("MGBFS_", "NCCL_"))
+                      and not k.startswith("MGBFS_JOB_") and k not in (_PACKET_ADDR, _PACKET_BIND)}
+    binding = (dataset.identity, rank, device, archive is not None, route_policy, wire_plan, route_settings)
+    parked = getattr(cluster, "_csr_parked_generation", None)
+    cluster._csr_parked_generation = None
+    previous = getattr(cluster, "_csr_parked_batch", None)
+    cluster._csr_parked_batch = None
+    token = None
+    if (resident and parked and cluster._csr_resident_artifacts is parked[0]
+            and cluster.worker is parked[1] and binding == parked[2]):
+        token = parked[3]
     local = {"csr_wire_plan": wire_plan, "inventory": inventory, "artifacts": artifacts, "packet_address": env[_PACKET_ADDR],
-             "csr_route_policy": route_policy, "resident": resident}
+             "csr_route_policy": route_policy, "resident": resident, "parked_generation": token}
     store.put(prefix + f"preflight/{rank}", local, deadline=setup_deadline)
     if rank == 0:
         peers = [store.get(prefix + f"preflight/{peer}", deadline=setup_deadline) for peer in range(world)]
@@ -159,9 +174,11 @@ def run_external_csr_job(cluster, job, output):
                 raise RuntimeError(f"CSR_CLUSTER_WIRE_MISMATCH rank={peer_rank}")
             if peer.get("csr_route_policy") != route_policy:
                 raise RuntimeError(f"CSR_CLUSTER_ROUTE_POLICY_MISMATCH rank={peer_rank}")
+        if not token or any(peer.get("parked_generation") != token for peer in peers):
+            previous = None
         manifest = dataset._native_manifest(
             root=job["root"], devices=[row["device"] for row in inventories],
-            batch=_csr_batch(dataset, route_policy, lambda: inventories),
+            batch=_csr_batch(dataset, route_policy, lambda: inventories, resident_batch=lambda: previous),
             max_seconds=wire(job["max_seconds"]), packet_job_token=secrets.token_hex(16),
             archive_layers=archive is not None,
         )
@@ -197,6 +214,8 @@ def run_external_csr_job(cluster, job, output):
 
     if resident:
         cluster._csr_resident_artifacts = dict(artifacts)
+        cluster._csr_parked_generation = (cluster._csr_resident_artifacts, cluster.worker,
+                                          binding, manifest["packet_job_token"])
     receipt_deadline = time.perf_counter() + CSR_CONTROL_DRAIN_SECONDS
     if rank:
         receipt = True if archive is not None else read_json(report)
@@ -229,6 +248,12 @@ def run_external_csr_job(cluster, job, output):
                              rank_worker_cache=[item["cache"] for item in workers])
     _record_csr_route(result, route_policy)
     result._write_report()
+    if resident and len(result.rank_reports) == world and all(
+        r["csr_resident"].get("shard_reused") is True
+        or r["csr_resident"].get("device_payload_upload_bytes") == s._byte_length - _HEADER.size
+        for r, s in zip(result.rank_reports, dataset.shards, strict=True)
+    ):
+        cluster._csr_parked_batch = manifest["batch"]
     return result
 
 
