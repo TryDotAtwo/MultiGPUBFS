@@ -148,7 +148,7 @@ def _auto_nearest_direction(graph, targets, goal_mode):
         return dict(evidence, reason="START_IS_TARGET")
     neighbors = set()
     for label in range(min(graph.generator_count, 32)):
-        child = tuple(graph.successor(start, label))
+        child = tuple(graph.successor(list(start), label))
         if child != start:
             neighbors.add(child)
         evidence.update(inspected_generators=label + 1, distinct_neighbors=len(neighbors))
