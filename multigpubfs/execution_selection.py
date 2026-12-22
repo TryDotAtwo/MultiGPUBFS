@@ -3471,6 +3471,21 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             now = monotonic()
+            if (pull_cohort and pull_cohort.get("evidence_key") == "mixed_pull_schedule"
+                    and index == len(priority) and list(order[:index]) == priority):
+                # Once the complete direct family has actually run, stop
+                # spending startup time on unrelated cold variants. This
+                # only ends exploration. Normal comparison still picks the plan.
+                group = [reports.get(k, {}) for k in priority if k != base]
+                pull = reports.get(_MIXED_PULL_ARM, {})
+                if (group and pull.get("dense_pull_layers_by_rank")
+                        and all(r.get("scope") == "FULL_BFS" and not r.get("comparison_excluded")
+                                and r.get("native_seconds") for r in group)
+                        and all(reports.get(k, {}).get("mixed_push_shape") for k in
+                                ("ranked_dense_product", _MIXED_PUSH_ARM, _MIXED_PULL_ARM))):
+                    evidence["screening_deferred_candidates"] = list(order[index:])
+                    evidence["screening_stop"] = "COMPLETE_MIXED_FAMILY"
+                    break
             held_contract = None
             held_quota = None
             attempt = {"candidate": candidate}
