@@ -3358,7 +3358,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None, capture_counts=None,
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
-                     adaptive_cold_screen=False, retry_direct=None):
+                     adaptive_cold_screen=False, retry_direct=None, fixed_trial=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3643,6 +3643,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 reference_reserve = int(not pull_cohort and timed_count >= 5 and base in remaining)
                 weight = 1 + (reference_reserve if candidate == base else 0)
                 phase_end = now + (deadline - now - 0.5) * weight / (len(remaining) + reference_reserve)
+                trial_depth = depth
+                if fixed_trial and candidate == fixed_trial["selected"]:
+                    # This backend has a bounded native layer array and can
+                    # report exhaustion independently of transport sampling.
+                    from ._topspin import _LAYER_CAPACITY
+
+                    trial_depth = _LAYER_CAPACITY - 1
+                    phase_end = max(phase_end, now + (deadline - now - 0.5) / 2)
+                    attempt.update(capacity_depth=trial_depth, budget_seconds=phase_end - now)
                 # A slow generic reference can supply a committed prefix.
                 # Reserve two cold slots for it, then return the balance to
                 # the direct family. Never extrapolate a prefix to completion.
@@ -3676,7 +3685,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     continue
                 try:
                     with profile_budget(phase_end), TemporaryDirectory(dir=directory, prefix=f"arm-{index}-") as arm:
-                        report = launch(candidate, Path(arm) / "result", depth, phase_end)
+                        report = launch(candidate, Path(arm) / "result", trial_depth, phase_end)
                         # This is the last point before the private pilot directory is
                         # removed. Retain a complete result or an archive at
                         # the proven aggregate limit. Normal checks still follow.
@@ -3783,6 +3792,31 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     and type(allocation.get("domain")) is int and allocation["domain"] >= sum(sizes)
                     and allocation.get("allocated_bytes_by_rank") and allocation.get("owner_ends")):
                 attempt["fixed_domain"] = allocation
+            if fixed_trial and candidate == fixed_trial["selected"]:
+                _check_prefix(sizes, complete, tuple(fixed_trial["matched_layer_sizes"]), False)
+                if complete:
+                    proof = fixed_trial["selected_fixed_domain"]
+                    if (not attempt.get("fixed_domain") or sum(sizes) > proof["domain"]
+                            or any(allocation.get(k) != proof.get(k) for k in ("scope", "domain", "bits", "owner_ends"))
+                            or report.get("graph_digest") != graph.digest()
+                            or report.get("state_archive") is not None or "external_trial" in report):
+                        raise RuntimeError("FIXED_DOMAIN_COMPLETION_MISMATCH")
+                    attempt.update(scope="FULL_BFS", layer_sizes=list(sizes), states=sum(sizes),
+                                   native_seconds=_seconds(report.get("bfs_seconds")))
+                    attempt.update(_observed_memory(report))
+                    evidence.update(status="FIXED_DOMAIN_CAPACITY", scope="FULL_BFS",
+                                    selected_fixed_domain=allocation, matched_layer_sizes=list(sizes),
+                                    speed_status="UNVERIFIED", pilot_result_contract="LAYER_COUNTS",
+                                    requested_result_contract="LAYER_COUNTS",
+                                    capacity_reason="FIXED_ARENA_FRONTIER_EXHAUSTED",
+                                    final_round_skipped="COMPLETE_FIXED_DOMAIN")
+                    return finish(candidate)
+                # A longer timed prefix is coverage evidence only. Keep the
+                # matched screen as the admission witness on a timeout.
+                if reason in _TIME_REASONS:
+                    attempt.update(checkpoint_layer_sizes=list(sizes), native_stop_reason=reason,
+                                   reason="PILOT_DEADLINE")
+                    continue
             if reason == "STATE_ARCHIVE_LAYER":
                 # Native export failed on the current committed frontier. This
                 # can be a decode or I/O error, even if a different plan already
@@ -5175,7 +5209,8 @@ def choose_execution(graph, candidates, preset, deadline, launch, **options):
 def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
-                     capture_archive=None, capture_counts=None, direct_enumerated=False, reference_prefix=None):
+                     capture_archive=None, capture_counts=None, direct_enumerated=False, reference_prefix=None,
+                     fixed_orbits=()):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     # Screening can defer a smaller certified representation. Only
@@ -5541,6 +5576,19 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     # If the product arm already uses one shard, the compiler omits the
     # duplicate push recipe and the product arm itself is the control.
     controls = _comparison_controls(candidates, excluded=excluded)
+    if (fixed_orbits and preset == "maxmemory" and not save_all_states and capture_counts is not None
+            and first_probe is None and pilot_depth is None and not admitted_fallback
+            and candidates[0] == "current" and not options.get("completed_pilots")):
+        # The growing baseline can win a sparse prefix yet lack any proof
+        # for the full history. Give its certified alternative a finalist
+        # slot before spending the budget on unbounded histories.
+        key, trial = _retain_fixed_capacity(candidates[0], screening, dense_domains or {})
+        if (trial.get("status") == "FIXED_DOMAIN_CAPACITY" and key in fixed_orbits
+                and key in final_order and trial["selected_fixed_domain"].get("scope") == "FIXED_DEVICE_ARENAS"):
+            if key not in finalists:
+                finalists.append(key)
+            options.update(first_probe=key, fixed_trial=trial)
+            screening["fixed_domain_finalist"] = key
     for alternate in tuple(finalists):
         for control in _comparison_group(alternate, controls):
             if control in final_order and control not in finalists:
@@ -5620,7 +5668,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),
     )
-    if final.get("final_round_skipped") in (_EXTERNAL_RECOVERY, _EXTERNAL_ARCHIVE_RECOVERY):
+    if final.get("final_round_skipped") in (_EXTERNAL_RECOVERY, _EXTERNAL_ARCHIVE_RECOVERY, "COMPLETE_FIXED_DOMAIN"):
         return selected, dict(final, candidates=list(candidates), screening=screening, final_round=final,
                               attempts=[*screening["attempts"], *final["attempts"]],
                               seconds=monotonic() - started)

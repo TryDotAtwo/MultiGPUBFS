@@ -415,7 +415,21 @@ class LocalPilotResult:
         # not the exact counts already produced by the ordinary plan.
         retained_base = (selection.get("status") == "PHYSICAL_PEAK_UNAVAILABLE"
                          and selection.get("selected") == "current" and "current" in self._capacity)
-        if selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED":
+        if (selection.get("status") == "FIXED_DOMAIN_CAPACITY"
+                and selection.get("final_round_skipped") == "COMPLETE_FIXED_DOMAIN"):
+            from hashlib import sha256
+
+            key = selection["selected"]
+            if key not in self._capacity:
+                return None  # Retention is bounded independently of traversal.
+            digest, held, report = self._capacity[key]
+            if (digest != report.get("graph_digest") or report.get("status") != "COMPLETE"
+                    or selection.get("scope") != "FULL_BFS" or report.get("state_archive") is not None
+                    or sha256((held / "states.json").read_bytes()).hexdigest() != report.get("states_sha256")):
+                raise NativeSelectionError(selection, "COMPLETED_PILOT_COUNTS_INVALID")
+            winner = key, held, report
+            retained_base = True
+        elif selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED":
             winner = self._completed_unrated(selection)
             if winner is None:
                 return None

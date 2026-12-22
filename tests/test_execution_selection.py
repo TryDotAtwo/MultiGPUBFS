@@ -340,6 +340,25 @@ def test_complete_allocation_survives_short_prefix_race(preset):
     assert not confirms_execution(selection, production)
 
 
+def test_fixed_finalist_finishes_without_racing_an_unbounded_history():
+    from multigpubfs.execution_selection import _compare_execution
+    graph = _binary_graph()
+    allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=1 << 30, bits=2,
+                      owner_ends=[1 << 24, 1 << 25], allocated_bytes_by_rank=[150000000] * 2)
+    trial = dict(selected="fixed", selected_fixed_domain=allocation, matched_layer_sizes=_layers(20))
+    def launch(key, target, depth, end):
+        assert key == "fixed" and depth >= 30
+        return dict(_prefix_report(30, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                    graph_digest=graph.digest(), orbit_full_domain_allocation=allocation,
+                    topspin_rank_domain=1 << 30, orbit_full_domain_certified=True)
+    key, selection = _compare_execution(graph, ("current", "fixed"), "maxmemory",
+                                       monotonic() + 30, launch, pilot_depth=20,
+                                       first_probe="fixed", fixed_trial=trial)
+    assert key == "fixed" and selection["scope"] == "FULL_BFS"
+    assert selection["speed_status"] == "UNVERIFIED"
+    assert selection["matched_layer_sizes"] == list(_layers(30))
+
+
 def test_resident_coordinate_planes_require_full_allocation_on_every_rank():
     from multigpubfs.execution_selection import _fixed_coordinate_planes, _retain_fixed_capacity
 

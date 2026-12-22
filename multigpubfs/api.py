@@ -1982,7 +1982,7 @@ class BfsSession:
                                             actual["layer_committed_seconds"] = actual.get(
                                                 "archive_layer_committed_seconds",
                                             )
-                                if (sample_archive or preset == "maxmemory" and key == "current") and (
+                                if (sample_archive or preset == "maxmemory" and (key == "current" or key in orbit_requests)) and (
                                         measured.get("samples") and not measured.get("error")):
                                     actual["production_gpu_memory"] = {
                                         **measured, "measurement_window": "completed_local_pilot",
@@ -2218,6 +2218,8 @@ class BfsSession:
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
                                     capture_archive=local_pilot.capture_archive if self._tune == "auto" else None,
                                     capture_counts=counts_callback,
+                                    fixed_orbits=(tuple(orbit_requests) if retain_counts and (
+                                        not max_seconds or max_seconds >= startup_budget) else ()),
                                     direct_enumerated=request.automatic and admitted.get("current") is True,
                                     reference_prefix=reference_prefix,
                                     adaptive_layout_screen=self._tune == "auto",
