@@ -680,27 +680,37 @@ fresh memory check on every rank. Inspect `capacity_recovery.workspace.observed_
 for the source attempt and `mapped_candidate` for the proposed combination.
 Only the attempt history and selected result establish what ran.
 
-For local counts-only maxmemory, a hash series stop can trigger one
+For counts-only maxmemory, a hash series stop can trigger one
 retry of the same mapped plan. The failing rank must have used at least
 90% of its mapped index allowance. The new cap per rank is at most
 double the original, 1 GiB, and one quarter of currently available host
 memory divided among the GPUs. The smallest of those limits must give
-at least 25% more room. Explicit index limits disable this adjustment.
+at least 25% more room. External ranks sharing a node divide the node
+allowance among themselves. All ranks use the smallest per-rank budget
+across nodes. Missing host evidence disables expansion. Explicit index
+limits also disable this adjustment.
 The number of series allowed per lookup stays unchanged.
 
 In the [two-GPU example](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/36b75d8/docs/acceptance/2026-12-22-mapped-series)
 the first attempt stopped at depth 25. A restart completed all 44,000,006
 states. Total native time was 217.89 seconds including the first attempt.
-Use the zero-based `capacity_recovery.selected_attempt_index` on local
+Use the zero-based `capacity_recovery.selected_attempt_index` on counts-only
 runs to locate the retained result when a candidate name occurs twice.
 The successful retry records `snapshot_retry_limit_bytes_per_rank`.
-A subsequent local counts request can reuse this plan only after the
+A subsequent counts request can reuse this plan only after the
 current catalog and available RAM reproduce its identity and the runtime
 readmits its geometry. Reuse carries no speed certification.
 In a [same-session replay](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/c0426be/docs/acceptance/2026-12-22-snapshot-replay)
 the second request ran one complete traversal with the larger index
 allowance. The first call took 226.64 s and the repeat took 99.64 s.
 The external allocation stayed fixed, but GPU baseline usage differed.
+
+The one expansion can follow an earlier stop for a different reason.
+In the [two external rank comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/eedf75b/docs/acceptance/2026-12-22-cluster-snapshot)
+the first plan exhausted device segments and the second reached the
+series limit. Increasing the mapped budget for the second plan allowed
+a complete BFS on the third attempt. The next request readmitted that
+plan and completed in one traversal. Both ranks ran on the same host.
 
 With `save_all_states=True`, local and external multi-GPU maxmemory can rebuild an
 append-only Batch hash index from the retained rank archives. It needs
