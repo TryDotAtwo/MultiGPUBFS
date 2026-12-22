@@ -3152,14 +3152,14 @@ def _distinct_matrix_actions(graph, rows, generators):
     return unique
 
 
-def mapped_hash_index_budget(rank_hosts):
+def mapped_hash_index_budget(rank_hosts, *, ceiling=512 << 20):
     """Budget the shared host once, then use a common limit on all ranks."""
     nodes = {}
     for host, available in rank_hosts:
         if type(available) is not int or available < 0:
             return 0
         nodes.setdefault(host, []).append(available)
-    return min((min(min(rows) // (4 * len(rows)), 512 << 20) for rows in nodes.values()),
+    return min((min(min(rows) // (4 * len(rows)), ceiling) for rows in nodes.values()),
                default=0)
 
 

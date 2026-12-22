@@ -1248,7 +1248,7 @@ def _verify_split_archive(result, budget, quota, trial):
         raise RuntimeError("CAPACITY_RECOVERY_SPLIT_ARCHIVE_MISMATCH")
 
 
-def _larger_snapshot_arm(report, arm, env):
+def _snapshot_pressure(report, arm):
     """One bounded retry for a full mapped sort arena, preserving the probe cap."""
     if capacity_stop(report) != "HASH_SERIES_LIMIT" or arm is None:
         return None
@@ -1269,10 +1269,16 @@ def _larger_snapshot_arm(report, arm, env):
                and type(peak := row.get("hash_snapshot_mapped_peak_bytes")) is int
                and 9 * limit <= 10 * peak <= 10 * limit for row in rows):
         return None
-    return live_snapshot_arm(arm, env, len(rows))
+    return limit
 
 
-def live_snapshot_arm(arm, env, world):
+def _larger_snapshot_arm(report, arm, env):
+    if _snapshot_pressure(report, arm):
+        return live_snapshot_arm(arm, env, report["world"])
+    return None
+
+
+def live_snapshot_arm(arm, env, world, *, shared_budget=None):
     """Recompute from the current local catalog and free RAM, never from a saved quota."""
     from .host_memory import inventory
 
@@ -1285,10 +1291,12 @@ def live_snapshot_arm(arm, env, world):
             or not cap or not cap.isdecimal() or not 0 < int(cap) < 1 << 30):
         return None
     limit = int(cap)
-    available = inventory()["available_bytes"]
-    if type(available) is not int:
-        return None
-    target = min(2 * limit, 1 << 30, available // (4 * world))
+    if shared_budget is None:
+        available = inventory()["available_bytes"]
+        if type(available) is not int:
+            return None
+        shared_budget = available // (4 * world)
+    target = min(2 * limit, 1 << 30, shared_budget)
     if target * 4 < 5 * limit:
         return None
     return replace(arm, memory=replace(arm.memory, workers=replace(

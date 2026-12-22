@@ -749,3 +749,64 @@ def test_mapped_snapshot_retry_preserves_candidate_and_accounts_for_both_runs(tm
     assert proof["selected_attempt_index"] == 1
     assert proof["attempts"][1]["snapshot_retry_limit_bytes_per_rank"] == 1500000
     assert retained["layer_sizes"] == [1,7,2]
+
+
+@pytest.mark.parametrize("peer,expected", [("node-a", 1500000), ("node-b", 2000000), (None, None)])
+def test_cluster_mapped_series_recovery_agrees_on_shared_ram(tmp_path, monkeypatch, peer, expected):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+    from multigpubfs import capacity_recovery, host_memory
+    from multigpubfs.cluster import Cluster
+
+    local = threading.local()
+    condition = threading.Condition()
+    slots = {}
+
+    class Store:
+        def put(self, key, value, **kwargs):
+            with condition:
+                slots[key] = value
+                condition.notify_all()
+
+        def get(self, key, **kwargs):
+            with condition:
+                assert condition.wait_for(lambda: key in slots, 5), key
+                return slots[key]
+
+    monkeypatch.setattr(host_memory, "mapped_hash_inventory", lambda:
+                        ("node-a", 16000000) if not local.rank else (peer, 12000000) if peer else None)
+    monkeypatch.setattr(capacity_recovery, "recovery_portfolio", lambda *a, **kw: ([], None))
+
+    def run(rank):
+        local.rank = rank
+        output = tmp_path / str(rank)
+        output.mkdir()
+        cluster = SimpleNamespace(placement=SimpleNamespace(rank=rank, world=2), store=Store(),
+                                  _release_traversal_memory=lambda: None)
+        arms, report = _workspace_case()
+        key = "hash_index_mapped"
+        for row in report["segment_memory_by_rank"]:
+            row.update(hash_index_mapped_host_limit_bytes=1000000, hash_snapshot_mapped_peak_bytes=980000)
+        report["segment_memory_by_rank"][0]["resource_detail"] = dict(
+            reason="hash_lookup_series_limit", completed_depth=1)
+
+        def admit(name, live, end, quotas, retained):
+            assert rank == 0 and arms[name].memory.workers.hash_index_host_bytes == str(expected)
+            return True, None
+
+        def launch(name, path, live, token, seconds, quota):
+            assert arms[name].memory.workers.hash_index_host_bytes == str(expected)
+            path.mkdir()
+            return dict(report, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1,7,2])
+
+        result, _ = Cluster._recover_capacity(
+            cluster, output, "test/", report, dict(selected=key), arms, {key:True},
+            time.perf_counter(), None, lambda **kw: [], admit, launch)
+        receipt = result["capacity_recovery"]
+        assert receipt["selected_attempt_index"] == int(expected is not None)
+        assert receipt["attempts"][-1].get("snapshot_retry_limit_bytes_per_rank") == expected
+        return result["layer_sizes"]
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(run, range(2))) == [[1,7,2] if expected else [1,7]] * 2

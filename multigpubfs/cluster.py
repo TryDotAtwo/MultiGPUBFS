@@ -1694,21 +1694,37 @@ class Cluster:
         def remaining():
             return None if end is None else int(end - time.perf_counter())
 
+        from .capacity_recovery import _snapshot_pressure, live_snapshot_arm
+        from .host_memory import mapped_hash_inventory
+        from .memory_admission import mapped_hash_index_budget
+
+        original = configs.get(selected)
+        selected_index = 0 if report is not None else None
+        expanded = None
+
         def agree(label, key, result, *, refusal=None, locator=None, root_rows=None):
             # run_external returns a merged receipt after closing its store.
             # No rank can publish or reuse a worker before every peer has
             # validated that same result and retired the old native command.
+            nonlocal expanded
+            # Only the first counts stop may request a larger mapped sort arena.
+            # Each node contributes one shared allowance divided among its ranks.
+            offer = None
+            if label == base + "initial" and archive is None and _snapshot_pressure(result, original):
+                host = mapped_hash_inventory()
+                if host and live_snapshot_arm(original, env or {}, world, shared_budget=1 << 30) is not None:
+                    offer = [host, original.memory.workers.hash_index_host_bytes]
             vote = [key, refusal, locator, workspace]
             if result is not None:
                 vote.extend([result["status"], result.get("reason"), capacity_stop(result),
                              result.get("states_sha256"), sha256(json.dumps(result["layer_sizes"]).encode()).hexdigest()])
             deadline = time.perf_counter() + 30
-            self.store.put(label + f"/{rank}", [vote, root_rows], deadline=deadline)
+            self.store.put(label + f"/{rank}", [vote, root_rows, offer], deadline=deadline)
             if rank == 0:
                 votes = [self.store.get(label + f"/{peer}", deadline=deadline) for peer in range(world)]
-                if any(peer_vote != vote for peer_vote, _ in votes):
+                if any(peer_vote != vote for peer_vote, _, _ in votes):
                     raise RuntimeError("CLUSTER_CAPACITY_RECOVERY_RECEIPT_MISMATCH")
-                roots = [rows for _, rows in votes]
+                roots = [rows for _, rows, _ in votes]
                 if any(rows is not None for rows in roots):
                     if any(type(rows) is not int or rows not in (0, 1) for rows in roots) or sum(roots) != 1:
                         raise RuntimeError("CLUSTER_CAPACITY_ARCHIVE_ROOT_MISMATCH")
@@ -1717,12 +1733,26 @@ class Cluster:
                 # A unanimous pre-seed memory refusal retires that generation
                 # only. Keep the last committed result and re-admit the next
                 # distinct storage plan under the same work deadline.
+                offers = [item for _, _, item in votes]
+                budget = 0
+                if all(offers) and len({item[1] for item in offers}) == 1:
+                    budget = mapped_hash_index_budget([item[0] for item in offers], ceiling=1 << 30)
+                if budget and live_snapshot_arm(original, env or {}, world, shared_budget=budget) is not None:
+                    pending.insert(0, selected)
+                else:
+                    budget = 0
                 retry = bool(pending and (capacity_stop(result) or result is None and refusal is not None)
                              and (refusal is None or refusal in EXECUTION_MEMORY_REFUSALS))
                 expired = retry and end is not None and remaining() <= 0
-                self.store.put(label, [retry and not expired, "WORK_DEADLINE" if expired else None, roots],
+                self.store.put(label, [retry and not expired, "WORK_DEADLINE" if expired else None, roots, budget],
                                deadline=deadline)
-            return self.store.get(label, deadline=deadline)
+            retry, blocked, roots, budget = self.store.get(label, deadline=deadline)
+            if budget and retry:
+                expanded = live_snapshot_arm(original, env or {}, world, shared_budget=budget)
+                if expanded is None:
+                    raise RuntimeError("CLUSTER_CAPACITY_SNAPSHOT_PLAN_MISMATCH")
+                configs[selected] = expanded
+            return retry, blocked, roots
 
         base = prefix + "capacity-recovery/"
         first_publication = None
@@ -1812,6 +1842,9 @@ class Cluster:
                     raise RuntimeError("CAPACITY_RECOVERY_PREFIX_MISMATCH")
                 check_recovery_reference(initial, trial)
                 attempts.append(attempt_record(key, trial))
+                if expanded is not None and key == selected:
+                    attempts[-1]["snapshot_retry_limit_bytes_per_rank"] = int(
+                        expanded.memory.workers.hash_index_host_bytes)
                 if report is None and capacity_stop(trial):
                     # The first real traversal may stop after a committed layer.
                     # Its workspaces can now be resized using the observed cost.
@@ -1879,6 +1912,7 @@ class Cluster:
                     self.store.put(ready + str(rank), token)
                     if self.store.get(committed) != token:
                         raise RuntimeError("CLUSTER_CAPACITY_COUNTS_COMMIT_MISMATCH")
+                selected_index = len(attempts) - 1
                 report = trial
                 execution = recovery_selection(execution, key, configs[key])
             shutil.rmtree(staging)
@@ -1905,7 +1939,10 @@ class Cluster:
                 if str(error) != f"DISTRIBUTED_PEER_ERROR: {preseed_error}":
                     raise
             raise preseed_error
-        receipt = annotate_recovery(report, attempts, selected=execution["selected"])
+        if expanded is not None and (selected_index == 0 or execution["selected"] != selected):
+            configs[selected] = original
+        receipt = annotate_recovery(report, attempts, selected=execution["selected"],
+                                    selected_index=selected_index if archive is None else None)
         if first_publication is not None:
             receipt["first_archive_publication"] = first_publication
         if workspace:
