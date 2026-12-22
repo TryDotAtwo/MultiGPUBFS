@@ -66,7 +66,11 @@ bidirectional search for one distinct target and at least four distinct
 non-loop successors among the first 32 generators at the start. It requires
 certified inverse actions. A start or direct target found during this check
 uses forward search. The check leaves every original edge label intact.
-The default remains `forward`. Explicit directions bypass this heuristic.
+Omitting the direction enables this policy for `nearest` with
+`preset="maxmemory"` and `tune="auto"` unless native path routing or placement
+is explicitly configured. The report marks this choice with
+`direction_selection.source="MAXMEMORY_DEFAULT"`. Other requests default to
+`forward`. Explicit `forward` and `bidirectional` bypass this heuristic.
 The report records `direction` and, for auto requests, `direction_selection`
 with the requested and selected directions, reason and observed branching.
 An analytic backend may still resolve the query without GPU traversal.

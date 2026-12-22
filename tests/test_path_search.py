@@ -46,19 +46,35 @@ def test_auto_nearest_direction_public_receipt(tmp_path, monkeypatch, external):
     token = _active.set(cluster)
     try:
         with open_session(gpus=2, output_root=tmp_path) as session:
-            for mode in ("auto", "forward", "bidirectional"):
-                result = session.solve(graph, direction=mode, targets=iter([target, target]),
-                                       output=tmp_path / mode)
+            for mode in ("auto", "forward", "bidirectional", "omitted", "balanced-default"):
+                kwargs = {} if mode in ("omitted", "balanced-default") else {"direction": mode}
+                preset = "balanced" if mode in ("auto", "balanced-default") else "maxmemory"
+                result = session.solve(graph, targets=iter([target, target]), preset=preset,
+                                       output=tmp_path / mode, **kwargs)
                 assert result.report["d_min"] == 2
-                if mode == "auto":
+                if mode in ("auto", "omitted"):
                     plan = result.report["direction_selection"]
                     assert plan["requested"] == "auto" and plan["target_count"] == 1
+                    assert (plan.get("source") == "MAXMEMORY_DEFAULT") == (mode == "omitted")
                     assert plan["selected"] == result.report["direction"] == "bidirectional"
                     assert plan["reason"] == "REVERSIBLE_BRANCHING_SINGLE_TARGET"
                 else:
-                    assert result.report["direction"] == mode and "direction_selection" not in result.report
+                    expected = "forward" if mode == "balanced-default" else mode
+                    assert result.report["direction"] == expected and "direction_selection" not in result.report
     finally:
         _active.reset(token)
+
+
+def test_implicit_direction_respects_path_controls_and_window():
+    from multigpubfs.api import _default_path_direction
+    from multigpubfs.launch import _PATH_COMPACT, _PATH_SEGMENTED_NEAREST
+
+    for tuning in ("off", "full"):
+        assert _default_path_direction("maxmemory", "nearest", tuning, {}) == "forward"
+    assert _default_path_direction("maxmemory", "window", "auto", {}) == "forward"
+    for key in (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, "MGBFS_NATIVE_DISTRIBUTED_NEAREST",
+                "MGBFS_SEGMENT_QUEUE_CAP", "MGBFS_PATH_PARENT_HOST_BYTES"):
+        assert _default_path_direction("maxmemory", "nearest", "auto", {key: "0"}) == "forward"
 
 
 def test_auto_nearest_requires_distinct_branching_and_certified_inverse():

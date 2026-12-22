@@ -1449,6 +1449,27 @@ def _first_direct_counts(candidates, domains, recipes):
     return min(eligible, key=lambda k: (domains[k], k != _MIXED_PUSH_ARM), default=None)
 
 
+def _direct_retry_order(screen, finalists, recipes):
+    """Prioritize the certified direct retry over unpacking the same coordinates."""
+    direct = screen.get("first_direct_probe")
+    if (screen.get("screening_stop") != "NO_COMPARABLE_DIRECT_PREFIX"
+            or len(finalists) < 3 or finalists[0] != "current"
+            or direct not in finalists[1:] or not _direct_counts_arm(direct)):
+        return None
+    source = recipes.get(direct) or {}
+    certificate = source.get("coordinate_certificate")
+    if not certificate or not source.get("coordinate_codec") or source.get("generation") != "direct":
+        return None
+    others = [k for k in finalists[1:] if k != direct]
+    for key in others:
+        plan = recipes.get(key) or {}
+        if (plan.get("generation") != "materialized"
+                or plan.get("coordinate_certificate") != certificate
+                or plan.get("coordinate_codec") != source["coordinate_codec"]):
+            return None
+    return [finalists[0], direct, *others]
+
+
 def _reused_direct_group(row):
     if not row or row.get("pilot_launch_mode") != "resident":
         return False
@@ -3300,7 +3321,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None, capture_counts=None,
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
-                     adaptive_cold_screen=False):
+                     adaptive_cold_screen=False, retry_direct=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -4161,6 +4182,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["comparison_excluded"] = "PULL_NOT_EXERCISED"
                 continue
             reports[candidate] = attempt
+            if (retry_direct and index == 1 and candidate == retry_direct and complete
+                    and preset == "balanced" and not save_all_states and base == order[0] == "current"
+                    and "external_trial" not in report and not attempt.get("comparison_excluded")
+                    and attempt.get("scope") == "FULL_BFS" and attempt.get("rank_geometry")
+                    and candidate not in _ADAPTATION_REQUIRES_CONTROL and base not in reports
+                    and pilot_capacity_stop(evidence["attempts"][0])):
+                # The reference could not finish. Keep the ordinary completion
+                # checks below and make no speed claim for the untried variant.
+                evidence["screening_stop"] = "COMPLETE_DIRECT_AFTER_CAPACITY_STOP"
+                evidence["screening_deferred_candidates"] = list(order[index + 1:])
+                break
             if adaptive_layout_screen and preset == "balanced" and not save_all_states and complete:
                 if (product_screen and not index and not small_stop and attempt.get("mixed_push_shape")
                         and attempt.get("external_trial") == 0 and attempt.get("admitted_batches")
@@ -5540,6 +5572,11 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     if (preset == "maxmemory" and first.get("candidate") == "balanced_default"
             and first.get("external_trial") == 0 and pilot_capacity_stop(first)):
         options["recovery_reference"] = first
+    if preset == "balanced" and capture_counts is not None and not save_all_states:
+        retry = _direct_retry_order(screening, finalists, dense_recipes or {})
+        if retry:
+            finalists = retry
+            options["retry_direct"] = retry[1]
     selected, final = _compare_execution(
         graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),

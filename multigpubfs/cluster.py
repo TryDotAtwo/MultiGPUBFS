@@ -2334,6 +2334,8 @@ class Cluster:
         selection_started = time.perf_counter()
         if direction == "auto":
             plan = _auto_nearest_direction(graph, targets, mode)
+            if options.pop("_default_direction", False):
+                plan["source"] = "MAXMEMORY_DEFAULT"
             direction = options["direction"] = plan["selected"]
             options["_direction_selection"] = plan
         _path_options(**{

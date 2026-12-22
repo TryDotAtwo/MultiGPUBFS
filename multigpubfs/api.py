@@ -46,6 +46,21 @@ _active_session = None
 
 # These native planner statuses establish that the requested launch did not
 # fit. A missing/broken planner response and an elapsed deadline do not.
+_DIRECTION_OMITTED = object()
+
+
+def _default_path_direction(preset, goal_mode, tune, env):
+    # Respect explicit native routing and placement controls, including
+    # switches set to zero. Both session launch paths share this decision.
+    if preset == "maxmemory" and goal_mode == "nearest" and tune == "auto":
+        from .path_capacity import _PINNED, _QUEUE_CAP
+        controls = (_PATH_COMPACT, _PATH_SEGMENTED_NEAREST, "MGBFS_NATIVE_DISTRIBUTED_NEAREST",
+                    _QUEUE_CAP, "MGBFS_SEGMENT_TEST_QUEUE_CAP", *_PINNED)
+        if not any(key in env for key in controls):
+            return "auto"
+    return "forward"
+
+
 def _preset(value):
     if value == "max_capacity":
         return "maxmemory"
@@ -2396,7 +2411,7 @@ class BfsSession:
             _record_capacity_policy(policy, report)
         return _traversal_result(graph, output, report, policy)
 
-    def solve(self, graph, *, start=None, targets, direction="forward", goal_mode="nearest",
+    def solve(self, graph, *, start=None, targets, direction=_DIRECTION_OMITTED, goal_mode="nearest",
               extra_steps=0, preset="balanced", output=None, max_seconds=None,
               max_paths=None, max_output_bytes=None, lineage_dir=None,
               lineage_cache_bytes=None, max_lineage_bytes=None):
@@ -2407,6 +2422,9 @@ class BfsSession:
             output = self._output(output)
             from .cluster import current_cluster
             cluster = current_cluster()
+            direction_default = direction is _DIRECTION_OMITTED
+            if direction_default:
+                direction = _default_path_direction(preset, goal_mode, self._tune, os.environ)
             options = {"direction": direction, "goal_mode": goal_mode, "extra_steps": extra_steps,
                        "preset": preset, "max_seconds": max_seconds, "max_paths": max_paths,
                        "max_output_bytes": max_output_bytes}
@@ -2418,6 +2436,8 @@ class BfsSession:
                 options["max_lineage_bytes"] = max_lineage_bytes
             if cluster is not None:
                 options["targets"] = [_flatten(target) for target in targets]
+                if direction_default and direction == "auto":
+                    options["_default_direction"] = True
                 return cluster.solve(self, graph, output, options)
             if os.environ.get("WORLD_SIZE", "1") != "1":
                 raise RuntimeError("BFS_SESSION_EXTERNAL_RANKS_REQUIRE_CLUSTER_RUNNER")
@@ -2428,6 +2448,8 @@ class BfsSession:
             if direction == "auto":
                 graph, targets = _graph_and_targets(graph, None, targets)
                 plan = _auto_nearest_direction(graph, targets, goal_mode)
+                if direction_default:
+                    plan["source"] = "MAXMEMORY_DEFAULT"
                 direction = options["direction"] = plan["selected"]
                 options["_direction_selection"] = plan
             devices = self._devices or self._local_devices
