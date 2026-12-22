@@ -248,7 +248,8 @@ def test_local_measured_first_counts_identify_one_full_launch(tmp_path):
         assert (pilot.output / "states.json").read_bytes() == b"{}"
 
 
-def test_local_retains_only_fastest_complete_challenger(tmp_path):
+@pytest.mark.parametrize("unrated", [False, True])
+def test_local_retains_only_fastest_complete_challenger(tmp_path, unrated):
     from hashlib import sha256
     from types import SimpleNamespace
 
@@ -273,7 +274,16 @@ def test_local_retains_only_fastest_complete_challenger(tmp_path):
         selection = dict(status="MEASURED", selected="third", balanced_reference="third",
                          timing_basis="native_seconds", compared_seconds=times, scope="FULL_BFS",
                          matched_layer_sizes=[1, 2], attempts=trials)
+        if unrated:
+            selection.update(status="COMPLETION_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED",
+                             completed_candidate="third", completed_candidate_layer_sizes=[1, 2],
+                             attempts=[dict(candidate="third", reason="PILOT_DEADLINE"), trials[2]])
+            assert pilot.publish(dict(selection, completed_candidate_layer_sizes=[1, 3])) is None
+            assert pilot.publish(dict(selection, attempts=[trials[2], trials[2]])) is None
         assert pilot.publish(selection)["bfs_seconds"] == 0.2
+        if unrated:
+            assert selection["production_result_source"] == "COMPLETED_UNRATED_LOCAL_PILOT"
+            assert selection["production_performance_status"] == "UNVERIFIED"
     assert json.loads((pilot.output / "states.json").read_bytes()) == {"candidate": "third"}
 
 
