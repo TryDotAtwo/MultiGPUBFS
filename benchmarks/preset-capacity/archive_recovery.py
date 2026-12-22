@@ -76,6 +76,8 @@ def main():
         with pressure() as (holder, info):
             free = [r["observed_free_bytes"] for r in info["devices"]]
             names = ("target", "repeat") if "--repeat" in sys.argv else ("target",)
+            if "--verify-replay" in sys.argv:
+                names = ("target", "repeat", "retained")
             for name in names:
                 print("BEGIN", name, free, flush=True)
                 with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
@@ -100,7 +102,7 @@ def main():
                             peak=subset(peak, ("samples", "baseline_bytes_by_rank", "peak_bytes_by_rank",
                                                "peak_sum_bytes_in_one_poll", "sample_interval_seconds")),
                             **subset(report, ("graph_digest", "status", "reason", "backend", "bfs_seconds")))
-                filename = "arm.json" if name == "target" else "repeat.json"
+                filename = "arm.json" if name == "target" else name + ".json"
                 write(ROOT / filename, data)
                 data["verified_states"] = verify(result)
                 write(ROOT / filename, data)
@@ -112,6 +114,8 @@ if __name__ == "__main__":
         # Check user settings before the launcher injects its own rank environment.
         require(not any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ), "automatic settings only")
     repeat = ["--repeat"] if "--repeat" in sys.argv else []
+    if "--verify-replay" in sys.argv:
+        repeat = ["--verify-replay"]
     if "--external" in sys.argv:
         env = dict(os.environ, WORLD_SIZE="2", LOCAL_WORLD_SIZE="2", MASTER_ADDR="127.0.0.1",
                    MASTER_PORT=str(20000 + secrets.randbelow(9000)), TORCHELASTIC_RUN_ID=secrets.token_hex(10))

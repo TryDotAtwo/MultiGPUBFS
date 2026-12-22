@@ -3049,7 +3049,15 @@ def confirms_execution(selection, report):
                 and selection.get("production_archive_prefix_confirmed") is True
                 and selection.get("production_affine_packed_confirmed") is True
                 and selection.get("selected_affine_packed") is not None
-                and not selection.get("reused") and not allocation and pilot_pin is None
+                and (not selection.get("reused") or (
+                    selection.get("reused") is True
+                    and selection.get("final_round_skipped") == _EXTERNAL_ARCHIVE_RECOVERY
+                    and selection.get("speed_status") == "UNVERIFIED"
+                    and selection.get("requested_result_contract") == "STATE_ARCHIVE"
+                    and selection.get("cache_decision") == {
+                        "status": "HIT", "reason": "ARCHIVE_AND_GEOMETRY_READMITTED"}
+                    and actual == expected))
+                and not allocation and pilot_pin is None
                 and _same_dense_launch_shape(geometry, live)):
             from .distributed_launch import _live_hash_owner_plan, hash_archive_recipe, hash_recipe_storage
 
@@ -3058,7 +3066,7 @@ def confirms_execution(selection, report):
                     and archive.get("completed_through_depth") == len(actual) - 1
                     and _live_hash_owner_plan(report, archive=True) and hash_archive_recipe(report)
                     and hash_recipe_storage(report)):
-                selection["pilot_original_rank_geometry"] = geometry
+                selection.setdefault("pilot_original_rank_geometry", geometry)
                 selection["selected_rank_geometry"] = live
                 selection.update(production_performance_status="UNVERIFIED_AUTO_CAPACITY",
                                  speed_status="UNVERIFIED", public_balanced_slowdown_status="UNVERIFIED",
