@@ -1,0 +1,44 @@
+"""Run with the installed package. Compare a capacity recovery with its next request."""
+import os
+from time import perf_counter
+
+from paired import Q, ROOT, WARM, details, fixture, pressure, require, subset, write
+from multigpubfs import open_session
+from multigpubfs.gpu_memory import sample_local_peak
+
+
+def main():
+    require(not any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ), "automatic settings only")
+    graph = fixture(Q, 1)
+    ROOT.mkdir()
+    with open_session(gpus=2, output_root=ROOT / "session") as session:
+        warm = session.bfs(fixture(WARM, 1), preset="maxmemory", save_all_states=False)
+        require(warm.bfs_completed and not warm.report["backend"].lower().startswith("analytic"), "native warmup")
+        with pressure() as (holder, info):
+            free = [r["observed_free_bytes"] for r in info["devices"]]
+            for name in ("first", "repeat"):
+                print("BEGIN", name, free, flush=True)
+                with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
+                    start = perf_counter()
+                    result = session.bfs(graph, preset="maxmemory", save_all_states=False, output=ROOT / name)
+                    elapsed = perf_counter() - start
+                require(holder.poll() is None and not peak.get("error"), "pressure or sampling failure")
+                data = details(result, graph, "maxmemory", Q, 1, elapsed)
+                selection = result.report.get("execution_selection") or {}
+                data["cache"] = subset(selection, ("cache_store", "cache_decision", "reused",
+                                                   "production_recovery_confirmed", "speed_status"))
+                data["peak"] = subset(peak, ("samples", "baseline_bytes_by_rank", "peak_bytes_by_rank",
+                                             "peak_sum_bytes_in_one_poll", "sample_interval_seconds"))
+                data["free_at_start"] = free
+                data["index_limits"] = [r.get("hash_index_mapped_host_limit_bytes")
+                                        for r in result.report.get("segment_memory_by_rank", [])]
+                write(ROOT / (name + ".json"), data)
+                print(name, result.bfs_completed, elapsed, data["cache"], flush=True)
+                if name == "first" and not (result.bfs_completed and any(
+                        a.get("snapshot_retry_limit_bytes_per_rank") for a in data["attempts"])):
+                    print("INAPPLICABLE: no successful snapshot expansion", flush=True)
+                    break
+
+
+if __name__ == "__main__":
+    main()
