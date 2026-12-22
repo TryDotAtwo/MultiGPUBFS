@@ -755,7 +755,8 @@ def attempt_record(key, report):
                 raise RuntimeError("CAPACITY_RECOVERY_CHECKPOINT_DEPTH")
             if restored[0] > 0:
                 attempt["archive_restored_through_depth"] = restored[0]
-    fields = ("hash_snapshot_mapped_host_bytes", "rank", "admitted_batch", "actual_queue_capacity", "queues_allocated_bytes",
+    fields = ("hash_index_mapped_host_limit_bytes", "hash_snapshot_mapped_peak_bytes",
+              "hash_snapshot_mapped_host_bytes", "rank", "admitted_batch", "actual_queue_capacity", "queues_allocated_bytes",
               "segment_index_allocated_bytes", "hash_snapshot_mapped_host_installations",
               "hash_snapshot_reused_prefix_rows", "hash_snapshot_reused_prefix_rebuilds",
               "packet_capacity_drained")
@@ -1241,6 +1242,42 @@ def _verify_split_archive(result, budget, quota, trial):
         raise RuntimeError("CAPACITY_RECOVERY_SPLIT_ARCHIVE_MISMATCH")
 
 
+def _larger_snapshot_arm(report, arm, env):
+    """One bounded retry for a full mapped sort arena, preserving the probe cap."""
+    from .host_memory import inventory
+
+    if (arm is None or arm.preset != "maxmemory" or capacity_stop(report) != "HASH_SERIES_LIMIT"
+            or "MGBFS_SEGMENT_HASH_HOST_BYTES" in env or "MGBFS_SEGMENT_HASH_INDEX_VRAM_BYTES" in env):
+        return None
+    workers = arm.memory.workers
+    cap = workers.hash_index_host_bytes
+    if (workers.cold_history is not None or workers.hash_index_vram_bytes != "0"
+            or not cap or not cap.isdecimal() or not 0 < int(cap) < 1 << 30):
+        return None
+    rows = report.get("segment_memory_by_rank") or ()
+    if not rows or len(rows) != report.get("world"):
+        return None
+    limit = int(cap)
+    for i, row in enumerate(rows):
+        if (not isinstance(row, dict) or row.get("rank") != i
+                or row.get("hash_index_mapped_host_limit_bytes") != limit):
+            return None
+    if not any(isinstance(detail := row.get("resource_detail"), dict)
+               and detail.get("reason") == "hash_lookup_series_limit"
+               and detail.get("completed_depth") == len(report["layer_sizes"]) - 1
+               and type(peak := row.get("hash_snapshot_mapped_peak_bytes")) is int
+               and 9 * limit <= 10 * peak <= 10 * limit for row in rows):
+        return None
+    available = inventory()["available_bytes"]
+    if type(available) is not int:
+        return None
+    target = min(2 * limit, 1 << 30, available // (4 * len(rows)))
+    if target * 4 < 5 * limit:
+        return None
+    return replace(arm, memory=replace(arm.memory, workers=replace(
+        workers, hash_index_host_bytes=str(target))))
+
+
 def _mapped_segment_stop(attempt):
     from .memory_admission import COLD_HISTORY_MEDIA
 
@@ -1358,6 +1395,11 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
     archive_guard = None
     if readmit is not None and not save_all_states:
         _prioritize_external_history(pending, execution, attempts[-1])
+    expanded = None
+    if report is not None and readmit is not None and not save_all_states:
+        expanded = _larger_snapshot_arm(report, configs.get(key), env or {})
+        if expanded is not None:
+            pending.insert(0, key)
     while pending:
         candidate = pending.pop(0)
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
@@ -1371,7 +1413,10 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
             if arm is None:
                 continue
             configs[candidate] = arm
-        arm = configs[candidate]
+        resizing = expanded is not None and candidate == key
+        arm = expanded if resizing else configs[candidate]
+        if resizing:
+            expanded = None
         if not save_all_states and readmit is not None and candidate in COLD_HISTORY_MEDIA:
             source = next((a["candidate"] for a in reversed(attempts) if _mapped_segment_stop(a)), None)
             if source is not None:
@@ -1434,6 +1479,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 if split and candidate == TMPFS_HISTORY_ARM:
                     _verify_split_archive(result, arm.memory.workers.cold_history, quota, trial)
                 attempts.append(attempt_record(candidate, result))
+                if resizing:
+                    attempts[-1]["snapshot_retry_limit_bytes_per_rank"] = int(arm.memory.workers.hash_index_host_bytes)
             if save_all_states and report is not None and not archive_restart_eligible(report, result):
                 blocked = "ARCHIVE_RESTART_UNSEALED"
                 break
@@ -1480,6 +1527,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                         attempts[0]["evidence_directory"] = old.name
                     else:
                         _exchange_generation(trial, output)
+                if resizing:
+                    configs[candidate] = arm
                 key, report = candidate, result
                 archive_guard = None
                 plan = recovery_selection(execution, key, arm)

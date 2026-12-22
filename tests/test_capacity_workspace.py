@@ -718,3 +718,33 @@ def test_first_composed_stop_uses_live_replan_pressure(tmp_path, monkeypatch, ma
     assert checked == ([cold, "current"] if cold_first else ["current", cold])
     assert donors == ([arms[source]] if mapped else [])
     assert retained["layer_sizes"] == [1, 7]
+
+
+def test_mapped_snapshot_retry_preserves_candidate_and_accounts_for_both_runs(tmp_path, monkeypatch):
+    from multigpubfs import capacity_recovery as recovery, host_memory
+
+    arms, report = _workspace_case()
+    key = "hash_index_mapped"
+    rows = report["segment_memory_by_rank"]
+    for row in rows:
+        row.update(hash_index_mapped_host_limit_bytes=1000000, hash_snapshot_mapped_peak_bytes=950000)
+    rows[0]["resource_detail"] = dict(reason="hash_lookup_series_limit", completed_depth=1)
+    report["bfs_seconds"] = 3
+    monkeypatch.setattr(recovery, "recovery_portfolio", lambda *a, **kw: ([], None))
+    monkeypatch.setattr(host_memory, "inventory", lambda: dict(available_bytes=12000000))
+    assert recovery._larger_snapshot_arm(report, arms[key], {"MGBFS_SEGMENT_HASH_HOST_BYTES":"1000000"}) is None
+    rows[0]["hash_snapshot_mapped_peak_bytes"] = 500000
+    assert recovery._larger_snapshot_arm(report, arms[key], {}) is None
+    rows[0]["hash_snapshot_mapped_peak_bytes"] = 950000
+    def retry(arm, target, seconds):
+        assert arm.memory.workers.hash_index_host_bytes == "1500000"
+        target.mkdir()
+        return dict(report, status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1,7,2], bfs_seconds=4)
+
+    retained, _ = local_recovery(tmp_path / "output", report, dict(selected=key), arms,
+                                 {key:True}, retry, deadline=None, save_all_states=False,
+                                 readmit=lambda *args: (True,None))
+    proof = retained["capacity_recovery"]
+    assert proof["native_attempts_seconds"] == 7
+    assert proof["attempts"][1]["snapshot_retry_limit_bytes_per_rank"] == 1500000
+    assert retained["layer_sizes"] == [1,7,2]
