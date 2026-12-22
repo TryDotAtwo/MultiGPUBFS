@@ -12,6 +12,23 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev65
+
+Automatic two-rank CSR traversal now reduces the packet window by powers of
+two until both ranks have room for the same batch. The selector accounts for
+the adjacency, rounded bitmap planes, per-rank reserve and queue workspace.
+Small shards and explicit route choices retain their existing behavior.
+Local sessions and external ranks use the same calculation. The native
+components are unchanged from dev64.
+
+In a [paired run on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/0891ead5d7882002d82ac0a86089f3a648f552ee/docs/acceptance/2026-12-22-csr-window)
+the installed source revision e4f33b5 selected a batch of 32,768 under
+pressure where dev64 selected 4,096. All 17 archived vertex sets matched
+the construction. BFS took 281 ms versus 713 ms. The public call including
+archive completion took 823 ms versus 1,250 ms. This result applies to the
+[measured graph and memory conditions](../benchmarks/preset-capacity/csr_windows.py).
+The physical pair used the same selector code as dev65.
+
 ## Changes in dev64
 
 The [installed package check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50950414353)
