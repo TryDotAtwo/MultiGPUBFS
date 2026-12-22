@@ -5,7 +5,7 @@ from math import comb
 from struct import Struct
 
 from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _identity
-from .matrix_coordinates import _product, _rref, _transpose
+from .matrix_coordinates import _inverse, _product, _rref, _transpose
 
 
 @dataclass(frozen=True)
@@ -70,9 +70,9 @@ def certify_hamming(codec, check, max_work):
     """Certify the distance from the seed even when moves depend on other digits.
 
     Unconditional translations supply every nonzero displacement on each
-    of n independent lines. Every actual displacement c + (M-I)z must be
-    contained in a single such line, including when c vanishes. Hence any
-    word changes at most one digit per step, and the translations attain
+    of n independent lines. Every step must increase support in this basis
+    by at most one. It may permute, merge, or erase many nonzero digits.
+    This gives a lower bound on distance, and the translations attain
     the number of nonzero digits. No claim about which words are optimal.
     """
     n, p = len(codec.basis), codec.prime
@@ -83,6 +83,31 @@ def certify_hamming(codec, check, max_work):
         return _certify(codec, n, p, budget)
     except AffineBudgetExceeded:
         return None
+
+
+def _unit_growth(matrix, bias, budget):
+    """Exact test for wt(Ax+b) <= wt(x)+1 for all x over the field.
+
+    If b is nonzero it occupies the one free output slot. Each column
+    can supply at most one other slot. Otherwise columns have size <=2
+    and all pairs must intersect. The first pair contributes two slots,
+    subsequent columns at most one each. Violations have witnesses of
+    weight 0, 1 or 2 (two disjoint pairs cannot cancel).
+    """
+    budget.charge(2 * len(bias) ** 2 + len(bias))
+    fixed = {i for i, value in enumerate(bias) if value}
+    if len(fixed) > 1:
+        return False
+    pairs = []
+    for column in zip(*matrix):
+        support = {i for i, value in enumerate(column) if value} | fixed
+        if len(support) > 2:
+            return False
+        if not fixed and len(support) == 2:
+            if any(support.isdisjoint(other) for other in pairs):
+                return False
+            pairs.append(support)
+    return True
 
 
 def _certify(codec, n, p, budget):
@@ -98,17 +123,32 @@ def _certify(codec, n, p, budget):
     basis = _transpose(tuple(lines))
     if len(_rref(basis, n, p, budget)[1]) != n:
         return None
+    inverse = None
     for matrix, offset in zip(codec.M, codec.c):
         budget.charge(n * (n + 1))
         if matrix == unit:
             continue
+        # Keep the cheap single-line certificate on sparse conditional
+        # moves. Only conjugate when that proof fails.
         direction, _ = _direction(offset, p)
         for j, column in enumerate(zip(*matrix)):
             delta = tuple((x - int(j == i)) % p for i, x in enumerate(column))
             axis, _ = _direction(delta, p)
             if axis is not None:
                 if axis not in lines or direction is not None and axis != direction:
-                    return None
+                    break
                 direction = axis
+        else:
+            continue
+        if basis == unit:
+            action, bias = matrix, offset
+        else:
+            if inverse is None:
+                inverse = _inverse(basis, p, budget)
+            action = _product(inverse, _product(matrix, basis, p, budget), p, budget)
+            bias = _product(inverse, _transpose((offset,)), p, budget)
+            bias = tuple(row[0] for row in bias)
+        if not _unit_growth(action, bias, budget):
+            return None
     axes = _transpose(_product(codec.B, basis, p, budget))
     return _HammingLayers(codec, axes)

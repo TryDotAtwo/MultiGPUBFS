@@ -95,8 +95,7 @@ def test_only_complete_axis_moves_certify_affine_hamming_layers(tmp_path, p):
     from multigpubfs.affine_hamming import certify_hamming
     from multigpubfs.workload_geometry import MatrixBlockProductLayers
 
-    # The last move x += y fixes the seed. It is allowed to change a
-    # coordinate conditional on another, but not two at once.
+    # The last move x += y fixes the seed.
     moves = [([1, 0, x, 0, 1, y, 0, 0, 1], p)
              for a in range(1, p) for x, y in ((a, 0), (0, a))]
     shear = ([1, 1, 0, 0, 1, 0, 0, 0, 1], p)
@@ -111,6 +110,43 @@ def test_only_complete_axis_moves_certify_affine_hamming_layers(tmp_path, p):
     # A traversal-only distance proof cannot discard a conditional label
     # for the path solver. The remaining action is not an independent product.
     assert MatrixBlockProductLayers.compile(graph) is None
-    for invalid in (moves[:-1] + [shear], moves + [([1, 0, 1, 1, 1, 0, 0, 0, 1], p)]):
+    # The former negative fixture changes two digits but increases their
+    # weight by at most one. Verify it explicitly against the original BFS.
+    coupled = GraphDefinition.matrix(3, 1, moves + [([1, 0, 1, 1, 1, 0, 0, 0, 1], p)], [0, 0, 1])
+    plan = certify_hamming(compile_matrix_coordinates(coupled, precompress=False), None, 250_000)
+    for d, rows in enumerate(coupled.exact_layers(p**2)):
+        assert set(plan.iter_layer_states(d)) == set(map(tuple, rows))
+    for invalid in (moves[:-1] + [shear], moves + [([1, 0, 1, 1, 1, 1, 0, 0, 1], p)]):
         code = compile_matrix_coordinates(GraphDefinition.matrix(3, 1, invalid, [0, 0, 1]), precompress=False)
         assert certify_hamming(code, None, 250_000) is None
+
+
+def test_axis_growth_large_permutation_and_bias(tmp_path):
+    from math import comb
+
+    n = 24
+    def move(shift, digit):
+        rows = [[int(j == (i + shift) % n) for j in range(n)] + [int(i == digit)] for i in range(n)]
+        return [v for row in rows for v in row] + [0] * n + [1], 2
+
+    # Reverse axis order to exercise basis conjugation. Rotation plus a
+    # toggle couples every coordinate, defeating independent factorization.
+    moves = [move(0, i) for i in reversed(range(n))] + [move(1, 0)]
+    graph = GraphDefinition.matrix(n+1, 1, moves, [0] * n + [1])
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.bfs(graph)
+    assert result.execution_backend == "analytic_affine_hamming"
+    assert result.layer_sizes == [comb(n, d) for d in range(n+1)]
+    assert result.get_layer(n) == [[1] * (n+1)]
+    assert set(map(tuple, result.get_layer(n-1))) == {
+        tuple(int(i != missing) for i in range(n+1)) for missing in range(n)}
+
+
+def test_no_two_disjoint_expansions():
+    from multigpubfs.affine_coordinates import _Budget
+    from multigpubfs.affine_hamming import _unit_growth
+
+    # Each individual input bit can add one output. Together the first
+    # two bits yield four outputs in one step, violating the lower bound.
+    matrix = ((1, 0, 0, 0), (1, 0, 1, 0), (0, 1, 0, 0), (0, 1, 0, 1))
+    assert not _unit_growth(matrix, (0, 0, 0, 0), _Budget(100, None, None))
