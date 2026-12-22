@@ -3481,8 +3481,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if (group and pull.get("dense_pull_layers_by_rank")
                         and all(r.get("scope") == "FULL_BFS" and not r.get("comparison_excluded")
                                 and r.get("native_seconds") for r in group)
-                        and all(reports.get(k, {}).get("mixed_push_shape") for k in
-                                ("ranked_dense_product", _MIXED_PUSH_ARM, _MIXED_PULL_ARM))):
+                        and _matched_mixed_pull_shape(pull, reports.get(_MIXED_PUSH_ARM, {}))
+                        and _matched_rank_geometry(pull, reports[_MIXED_PUSH_ARM])):
                     evidence["screening_deferred_candidates"] = list(order[index:])
                     evidence["screening_stop"] = "COMPLETE_MIXED_FAMILY"
                     break
@@ -3517,6 +3517,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 reference_reserve = int(not pull_cohort and timed_count >= 5 and base in remaining)
                 weight = 1 + (reference_reserve if candidate == base else 0)
                 phase_end = now + (deadline - now - 0.5) * weight / (len(remaining) + reference_reserve)
+                # A slow generic reference can supply a committed prefix.
+                # Reserve two cold slots for it, then return the balance to
+                # the direct family. Never extrapolate a prefix to completion.
+                if (not index and candidate == base == "current" and pull_cohort
+                        and pull_cohort.get("evidence_key") == "mixed_pull_schedule"):
+                    phase_end = min(phase_end, now + 2 * _COLD_PILOT_SLOT_SECONDS)
                 # A capacity-stopped reference consumed only part of the graph.
                 # Give one fresh replacement up to two weighted shares, bounded
                 # by twice the observed cost. Keep the screen deadline intact.
@@ -4996,7 +5002,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, first_probe
             priority = list(dict.fromkeys((candidates[0], "ranked_dense", *matched)))
             # A truncated screen would spend the entire first round on
             # materialized variants. Reserve one comparable direct family.
-            if (type(domain) is int and domain >= _MIN_WORK
+            if (type(domain) is int and domain >= _MIN_WORK and domain == domain_floor
                     and all(k in candidates for k in priority)
                     and all(domains.get(k) == domain for k in matched)
                     and _first_direct_counts(candidates, domains, dense_recipes or {}) == _MIXED_PUSH_ARM

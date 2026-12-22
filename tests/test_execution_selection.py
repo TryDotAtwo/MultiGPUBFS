@@ -3868,6 +3868,25 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
             rank["bitmap_logical_owner"] = 1 - rank["bitmap_logical_owner"]
             rank["packet_transport"]["destination_rank_logical_owner"] = rank["bitmap_logical_owner"]
         assert not confirms_execution(evidence, production)
+        # A wide cold portfolio previously spent nearly the entire deadline
+        # on unrelated variants even after the direct family finished.
+        product = "ranked_dense_product"
+        wide = ("current", "ranked_dense", product, *(f"extra{i}" for i in range(8)), push, pull)
+        seen = []
+
+        def cold(key, target, depth, end):
+            seen.append(key)
+            if key == "current":
+                assert end - monotonic() <= 11.0
+            return launch({product: push, "ranked_dense": "other"}.get(key, key), target, 64, end)
+
+        winner, measured = choose_execution(
+            graph, wide, "balanced", monotonic() + 110, cold,
+            dense_domains=dict.fromkeys((product, push, pull), domain),
+        )
+        assert seen == ["current", "ranked_dense", product, push, pull]
+        assert measured["screening_stop"] == "COMPLETE_MIXED_FAMILY"
+        assert winner == pull
     elif final_pull == "different-owner":
         assert evidence["mixed_pull_comparison"] == "CONTROL_GEOMETRY_UNVERIFIED"
 
