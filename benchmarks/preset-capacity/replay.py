@@ -13,6 +13,7 @@ from multigpubfs.gpu_memory import sample_local_peak
 
 def main():
     graph = fixture(Q, 1)
+    archive = os.environ.get("BFS_BENCH_ARCHIVE") == "1"
     ROOT.mkdir()
     with open_session(gpus=2, output_root=ROOT / "session") as session:
         warm = session.bfs(fixture(WARM, 1), preset="maxmemory", save_all_states=False)
@@ -23,9 +24,10 @@ def main():
                 print("BEGIN", name, free, flush=True)
                 with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
                     start = perf_counter()
-                    result = session.bfs(graph, preset="maxmemory", save_all_states=False, output=ROOT / name)
+                    result = session.bfs(graph, preset="maxmemory", save_all_states=archive, output=ROOT / name)
                     elapsed = perf_counter() - start
                 require(holder.poll() is None and not peak.get("error"), "pressure or sampling failure")
+                print("VERIFYING", name, result.bfs_completed, elapsed, flush=True)
                 data = details(result, graph, "maxmemory", Q, 1, elapsed)
                 selection = result.report.get("execution_selection") or {}
                 data["placement"] = result.report["session_policy"].get("placement")
@@ -41,6 +43,7 @@ def main():
                 data["index_limits"] = [r.get("hash_index_mapped_host_limit_bytes")
                                         for r in result.report.get("segment_memory_by_rank", [])]
                 write(ROOT / (name + ".json"), data)
+                print("COVERAGE", data["verified_states"], data["recovery_mode"], data["index_limits"], flush=True)
                 print(name, result.bfs_completed, elapsed, data["cache"], flush=True)
                 if name == "first" and not (result.bfs_completed and any(
                         a.get("snapshot_retry_limit_bytes_per_rank") for a in data["attempts"])):

@@ -124,6 +124,21 @@ def verify(result, graph, q, width):
     if q == WARM:
         require(counts==sizes and result.bfs_completed, "warm coverage")
         return dict(counts=counts,verified_states=sum(counts),completed_depth=len(counts)-1)
+    if os.environ.get("BFS_BENCH_ARCHIVE") == "1":
+        require(result.report["graph_digest"] == graph.digest() and result.state_archive is not None
+                and result.archived_through_depth == len(counts)-1, "archive coverage")
+        for d, count in enumerate(counts):
+            lo, hi = ranges[d]
+            seen = bytearray(count)
+            for w, y, z, one in result.iter_states(d):
+                x = (w-z) % q
+                n = x*inv % q
+                require(0 <= w < q and y == x*x % q and z == (x+d%2) % q and one == 1
+                        and lo <= n < hi and not seen[n-lo], "archive row")
+                seen[n-lo] = 1
+            require(all(seen), "missing archive rows")
+        return dict(counts=counts, verified_states=sum(counts), completed_depth=len(counts)-1,
+                    graph_digest=graph.digest(), verified_all_sets=True)
     require(result.report["graph_digest"]==graph.digest() and result.state_archive is None
             and result.num_vertices()==sum(counts), "scope")
     raw=(result.output/"states.json").read_bytes()
