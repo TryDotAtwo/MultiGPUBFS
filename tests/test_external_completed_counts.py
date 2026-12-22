@@ -510,6 +510,13 @@ def test_external_archive_publishes_coordinator_last(tmp_path, case, monkeypatch
         assert report == _receipt(outputs[0], graph.digest())
         assert proof['production_result_source'] == 'COMPLETED_EXTERNAL_ARCHIVE_PILOT'
         assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
+        if case == 'recovery':
+            assert report['layer_sizes'] == _trial()[2][0]['layer_sizes']
+            for d in range(len(report['layer_sizes'])):
+                begin = 1 << (d - 1) if d else 0
+                expected = [(x, 1) for x in range(begin, min(1 << d, 131101))]
+                assert sorted(iter_archived_states(outputs[0], report['state_archive'], d)) == expected
+            return
         assert [list(iter_archived_states(outputs[0], report['state_archive'], d)) for d in range(4)] == [
             [(0, 1)], [(1, 1)], [(2, 1), (3, 1)], [(4, 1)]]
         return
@@ -697,19 +704,22 @@ def _recover_archive(tmp_path, monkeypatch):
     from copy import deepcopy
     from multigpubfs import gpu_memory, host_memory
 
-    graph, admission, reports = _trial(5)
+    graph, admission, reports = _trial()
     outputs = [tmp_path / 'answer', tmp_path / 'worker-1']
     remote = tmp_path / 'private-1'
-    layers = [[(0, 1)], [(1, 1)], [(2, 1), (3, 1)], [(4, 1)]]
+    layers = [[(0, 1)]]
+    for size in reports[0]['layer_sizes'][1:]:
+        start = 1 << (len(layers) - 1)
+        layers.append([(x, 1) for x in range(start, start + size)])
     launches = []
 
     def build(rank, stage, complete):
         row = deepcopy(reports[rank])
         if not complete:
             row.update(status='INCOMPLETE', reason='RESOURCE_10')
-            row['segment_memory']['resource_detail'] = dict(reason='segment_budget', completed_depth=1)
+            row['segment_memory']['resource_detail'] = dict(reason='segment_budget', completed_depth=11)
             for field in ('layer_sizes', 'layer_seconds', 'layer_committed_seconds'):
-                row[field] = row[field][:2]
+                row[field] = row[field][:12]
             row.pop('_execution_counts')
         row['archive_layer_committed_seconds'] = row['layer_committed_seconds']
         directory = stage / f'rank-{rank}'
