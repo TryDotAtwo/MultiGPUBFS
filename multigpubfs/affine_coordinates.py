@@ -446,6 +446,37 @@ def compile_permutation_coordinates(graph, *, prime=None, **limits):
                                      adapter_kind="permutation-symbols", **limits)
 
 
+def _implicit_prime_order(block, moves, budget):
+    """Find a translation in a transitive prime-degree affine action."""
+    from .workload_geometry import _position_cycle
+
+    width = len(block)
+    if width < 3 or any(width % k == 0 for k in range(2, isqrt(width) + 1)):
+        return None
+    # With no explicit full cycle, a nonidentity affine map has one
+    # fixed point. Transitivity forces some generator to move that point,
+    # hence not commute with the map. AB(BA)^-1 cancels the scales and
+    # is then a nonzero translation. One pivot suffices, no pair sweep.
+    pivot = None
+    for move in moves:
+        budget.charge(width)
+        if any(move[i] != i for i in block):
+            pivot = move
+            break
+    if pivot is None:
+        return None
+    for move in moves:
+        budget.charge(3 * width)
+        commutator = {move[pivot[i]]: pivot[move[i]] for i in block}
+        if all(i == j for i, j in commutator.items()):
+            continue
+        order = _position_cycle(commutator, block[0])
+        # Only a candidate coordinate order. The caller still proves the
+        # entire action table on each rotation, including seed stabilizers.
+        return order if len(order) == width else None
+    return None
+
+
 def compile_cyclic_phase_coordinates(graph, **limits):
     """Certify all local rotations and every original action on every phase.
 
@@ -469,7 +500,9 @@ def compile_cyclic_phase_coordinates(graph, **limits):
             continue  # Constant physical coordinates are restored by decode.
         order = _recover_cyclic_order(block, moves, budget.charge)
         if order is None:
-            return None
+            order = _implicit_prime_order(block, moves, budget)
+            if order is None:
+                return None
         seed = tuple(start[position] for position in order)
         rotations = []
         for phase in range(len(seed)):
