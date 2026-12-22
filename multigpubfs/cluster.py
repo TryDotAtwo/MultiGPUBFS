@@ -1271,17 +1271,21 @@ class Cluster:
                                     completed=saved.get("completed")) == "REFUSE":
                                 refusal = "MEMORY_PRESSURE_CHANGED"
                                 saved = None
+                            replay_arm = None
                             if saved is not None and saved["evidence"].get("recovery_profile") is not None:
                                 from .recovery_profile import recovery_arm
 
-                                if recovery_arm(
+                                replay_arm = recovery_arm(
                                     saved["evidence"]["recovery_profile"], configs, admitted, env=env,
                                     cluster_budget=preflight.get("snapshot_replay_budget", 0), world=world, save_all_states=save_all_states,
-                                ) is None:
+                                )
+                                if replay_arm is None:
                                     refusal = "RECOVERY_RECIPE_NOT_ADMITTED"
                                     saved = None
                             if saved is not None and volumes:
-                                cold = configs[saved["selected"]].memory.workers.cold_history is not None
+                                # A recovered composite need not exist as a standalone catalog entry.
+                                archive_arm = replay_arm if replay_arm is not None else configs[saved["selected"]]
+                                cold = archive_arm.memory.workers.cold_history is not None
                                 if cold and saved.get("history") != history:
                                     refusal = "HISTORY_BUDGET_CHANGED"
                                     saved = None
