@@ -594,6 +594,40 @@ def _packed_recovery_arms(budget=64 << 20, *, archive=False):
     return arms
 
 
+def test_local_joint_archive_checks_worker_and_node_budget_before_binding(monkeypatch):
+    from multigpubfs import generic_session
+    from multigpubfs.production_selection import resident_archive_choice, warm_capacity_proposal
+
+    arms = _packed_recovery_arms(archive=True)
+    names = ["hash_affine_packed_matrix", "hash_index_mapped"]
+    configs = {name: arms[name] for name in names}
+    admitted = dict.fromkeys(names, True)
+    inventory = [dict(nccl_warmed=True, free_bytes=510 << 20, additional_reserve_bytes=256 << 20,
+                      cold_additional_reserve_bytes=2048 << 20)] * 2
+    proposal = warm_capacity_proposal(configs, inventory, save_all_states=True, env={}, snapshot_budget=128 << 20)
+    key = proposal[0].recipe.candidate
+    live = [dict(row, free_bytes=600 << 20) for row in inventory]
+    available = 64 << 20
+    active = False
+    monkeypatch.setattr(generic_session, "owner_pilot_selection", lambda *args: active)
+
+    def choose():
+        return resident_archive_choice(configs, admitted, live, names, {}, {}, native="native",
+                                       devices=(0, 1), prepare={key: dict}, proposal=proposal,
+                                       host_budget=lambda *, ceiling: min(available, ceiling))
+
+    assert choose() is None
+    available = 128 << 20
+    assert choose() is None and key not in configs and key not in admitted
+    active = True
+    available = 64 << 20
+    assert choose() is None
+    available = 128 << 20
+    choice = choose()
+    assert choice["selected"] == key and configs[key] == proposal[0]
+    assert choice["evidence"]["risk_by_rank"][0]["free_bytes"] == 600 << 20
+
+
 def test_warm_capacity_replan_requires_headroom_evidence_and_fresh_operand_admission():
     from multigpubfs.production_selection import select_native_plan, warm_capacity_proposal
 

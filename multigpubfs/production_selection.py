@@ -633,6 +633,25 @@ def warm_archive_choice(configs, admitted, inventory, candidates, excluded, env,
     return dict(selected=key, evidence=evidence)
 
 
+def resident_archive_choice(configs, admitted, inventory, candidates, excluded, env, *,
+                            native, devices, prepare, proposal, host_budget):
+    """Bind the preflighted composite only while its local worker group is still live."""
+    from .generic_session import owner_pilot_selection
+    from .path_capacity import _cold_restart_risk
+
+    arm, proof = proposal
+    key = arm.recipe.candidate
+    source = proof["source"]
+    if (not inventory or len(inventory) != len(devices) or key not in prepare
+            or source not in candidates or admitted.get(source) is not True
+            or not arm.recipe.archive or not (risk := _cold_restart_risk(inventory))
+            or int(arm.memory.workers.hash_index_host_bytes) > host_budget(ceiling=1 << 30)
+            or not owner_pilot_selection(native, devices, prepare[key](), inventory)):
+        return None
+    return warm_archive_choice(configs, admitted, inventory, candidates, excluded, env,
+                               admitted_joint=(arm, dict(proof, risk_by_rank=risk)))
+
+
 def warm_capacity_proposal(configs, inventory, *, save_all_states, env, snapshot_budget=0):
     """Preflight one joint placement while the current NCCL group is still usable."""
     from .memory_admission import explicit_frontier_environment, mapped_packed_affine_recovery

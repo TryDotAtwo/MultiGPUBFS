@@ -1469,10 +1469,10 @@ class BfsSession:
                     domain, certified = geometry or (None, False)
                     automatic = request.automatic
 
-                    def host_budget():
+                    def host_budget(*, ceiling=512 << 20):
                         from .host_memory import inventory as host_inventory
                         available = host_inventory()["available_bytes"]
-                        return mapped_hash_index_budget([("local", available)] * len(devices))
+                        return mapped_hash_index_budget([("local", available)] * len(devices), ceiling=ceiling)
 
                     def resolve(other_preset):
                         return self._memory_policy(graph, devices, native, env, other_preset, manual,
@@ -1562,6 +1562,7 @@ class BfsSession:
                         if time_for_probe and preset == "maxmemory" and "hash_index_mapped" in configurations:
                             warm_proposal = warm_capacity_proposal(
                                 configurations, load_inventory(), save_all_states=save_all_states, env=env,
+                                snapshot_budget=host_budget(ceiling=1 << 30) if save_all_states else 0,
                             )
                         prepare = {}
                         dense_first = ("ranked_dense", "ranked_dense_product")
@@ -2046,7 +2047,19 @@ class BfsSession:
                             # live profile hits and resident comparisons ahead of
                             # either admission-only plan on the existing workers.
                             warm_reference = warm_hash = warm_coordinates = None
-                            if (saved is None and allow_selected_only
+                            joint_choice = None
+                            if (saved is None and warm_proposal is not None and save_all_states
+                                    and automatic and self._tune == "auto" and registry is None
+                                    and not orbit_requests and not prepare_registry_recovery
+                                    and not selection_budget_expired(phase_limit)):
+                                from .production_selection import resident_archive_choice
+
+                                joint_choice = resident_archive_choice(
+                                    configurations, admitted, resident_inventory, candidates, excluded, env,
+                                    native=native, devices=devices, prepare=prepare, proposal=warm_proposal,
+                                    host_budget=host_budget,
+                                )
+                            if (joint_choice is None and saved is None and allow_selected_only
                                     and default == fallback == "current" and admitted.get("current") is True
                                     and baseline.backend == "segmented24" and "current" in prepare
                                     and not orbit_requests and not any(k in dense_domains for k in candidates)
@@ -2080,7 +2093,11 @@ class BfsSession:
                                         warm_arm, warm_reference, warm_hash = proposal
                                         placement = warm_hash.get("deferred_candidate", warm_hash["candidate"])
                                         configurations[placement] = warm_arm
-                            if warm_reference:
+                            if joint_choice is not None:
+                                selected = joint_choice["selected"]
+                                execution_selection = joint_choice["evidence"]
+                                execution_cache_pressure = execution_pressure(resident_inventory)
+                            elif warm_reference:
                                 execution_cache_key = None
                                 execution_selection = dict(
                                     status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED",
