@@ -828,7 +828,7 @@ def test_recovery_permutation_ball_counts_distinct_witnesses():
     sizes = []
     for floor in (3, 6, 8, 9):
         sizes.append(len(frontier))
-        frontier = {tuple(graph.successor(x, g)) for x in frontier
+        frontier = {tuple(graph.successor(list(x), g)) for x in frontier
                     for g in range(graph.generator_count)} - seen
         seen |= frontier
         retained = dict(layer_sizes=list(sizes))
