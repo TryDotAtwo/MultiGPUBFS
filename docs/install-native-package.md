@@ -12,6 +12,25 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev66
+
+With `preset="maxmemory"`, a native capacity stop in the reference hash
+pilot can be followed by a complete hash traversal under another admitted
+plan. Local and external sessions can now publish that second result without
+running BFS again. The completed layers must agree with the reference prefix.
+This does not establish a speed comparison with the unfinished run.
+
+With `save_all_states=True`, keep the output directory on each rank available
+until publication finishes. Each rank checks its own archive. The coordinator
+publishes the combined manifest only after all ranks confirm the same trial.
+An incomplete disk export cannot count as a complete archive.
+
+The [external recovery check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50957799746)
+used simulated rank launches and real archive files for 131,101 states.
+It covers both counts and archive publication. Physical GPU performance
+for this recovery path is still unverified. The GPU component index is
+unchanged from dev65.
+
 ## Changes in dev65
 
 The [installed dev65 check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50953065115)
@@ -452,4 +471,4 @@ and complete S14 remain unverified. Python 3.10+, Linux x86_64, a compatible
 NVIDIA driver and the GLIBC/GLIBCXX versions in the native manifest are
 required. [Architecture, timings and limitations](experimental-memory-backends.md).
 
-[Pinned dev44 wheel and SHA-256](experimental-segmented.md) · [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)
+[Pinned dev44 wheel and SHA-256](experimental-segmented.md) В· [GPU acceptance and limitations](https://github.com/TryDotAtwo/MultiGPUBFS/blob/72a3e2a0b0521985229823cc6c4c959ec22d81fd/docs/acceptance/2026-11-22-dev44-advisory.md)
