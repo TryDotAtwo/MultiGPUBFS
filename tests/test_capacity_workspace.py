@@ -855,3 +855,35 @@ def test_anchor_ball_with_overlapping_moves(moves, start, full):
         if full == 24:
             assert floor == len(seen)
     assert floor == full
+
+
+
+def test_repeated_color_recovery_shares_certified_depth(monkeypatch):
+    from multigpubfs import GraphDefinition, capacity_recovery as recovery
+
+    # Two copies of each color. The first swap fixes the initial state,
+    # but becomes useful after the middle swap.
+    graph = GraphDefinition.permutation(
+        [[1, 0, 2, 3], [0, 2, 1, 3], [0, 1, 3, 2]], [7, 7, -2, -2])
+    calls = []
+    compute = recovery._compute_ball_floor
+
+    def observe(graph, depth):
+        calls.append(depth)
+        return compute(graph, depth)
+
+    monkeypatch.setattr(recovery, "_compute_ball_floor", observe)
+    arms, _ = _workspace_case()
+    key = "hash_index_mapped"
+    seen = {tuple(graph.start)}
+    frontier = seen
+    sizes = []
+    for depth in range(1, 5):
+        sizes.append(len(frontier))
+        frontier = {tuple(graph.successor(list(x), g)) for x in frontier
+                    for g in range(graph.generator_count)} - seen
+        seen |= frontier
+        retained = dict(layer_sizes=list(sizes))
+        assert recovery._archive_rows_floor(retained, graph) == len(seen)
+        assert recovery_geometry_options(key, arms[key], retained, graph)["resident_next_rows"] == len(seen)
+    assert len(seen) == 6 and calls == [1, 2, 3, 4]

@@ -632,8 +632,6 @@ def _anchor_ball_floor(start, generators, depth):
 
     frequencies = Counter(start)
     anchors = [i for i, value in enumerate(start) if frequencies[value] == 1]
-    if not anchors:
-        return 0
     # Gather convention: the token at source travels to destination.
     edges = defaultdict(list)
     for label, move in enumerate(generators):
@@ -671,15 +669,83 @@ def _anchor_ball_floor(start, generators, depth):
             return 1 << 64
         if len(disabled) == len(generators):
             break
+    # Repeated labels identify sets, not individual tokens. A move that
+    # permutes the seed set internally remains legal in the next factor.
+    # Only project small sets and spend the unused part of the same budget.
+    groups = defaultdict(list)
+    if budget > 0 and len(disabled) < len(generators):
+        for i, value in enumerate(start):
+            if 2 <= frequencies[value] <= 16:
+                groups[value].append(i)
+    for positions in sorted(groups.values(), key=len):
+        seed = frozenset(positions)
+        seen = {seed}
+        frontier = [seed]
+        counts = [1]
+        retired = set()
+        while frontier and len(counts) <= depth:
+            fresh = set()
+            for state in frontier:
+                # Only labels touching an occupied position can change it.
+                # Apply all moves of a label simultaneously, including cycles.
+                changes = defaultdict(dict)
+                budget -= sum(len(edges[i]) for i in state)
+                if budget < 0:
+                    break
+                for i in state:
+                    for label, dst in edges[i]:
+                        if label not in disabled:
+                            changes[label][i] = dst
+                budget -= len(changes) * len(state)
+                if budget < 0:
+                    break
+                for label, mapping in changes.items():
+                    child = frozenset(mapping.get(i, i) for i in state)
+                    if state == seed and child != seed:
+                        retired.add(label)
+                    if child not in seen:
+                        fresh.add(child)
+            if budget < 0 or not fresh:
+                break
+            seen.update(fresh)
+            counts.append(len(fresh))
+            frontier = fresh
+        if len(counts) > 1:
+            # Even if a later wave exhausted the budget, the first wave
+            # was complete and certified every remaining seed stabilizer.
+            if len(sizes) * len(counts) > 32768:
+                break
+            budget -= len(sizes) * len(counts)
+            disabled.update(retired)
+            sizes = _convolve_layers(sizes, counts)[:depth + 1]
+            if sum(sizes) >= 1 << 64:
+                return 1 << 64
+        if budget <= 0 or len(disabled) == len(generators):
+            break
     return sum(sizes)
 
 
 def _ball_floor(graph, depth):
-    """Distinct witnesses reachable within depth, never a forecast of layer size."""
+    """Reuse one certified bound across disk and per-plan VRAM admission."""
     from .graph_definition import GraphDefinition
+
+    if not isinstance(graph, GraphDefinition):
+        return 0
+    cached = getattr(graph, "_recovery_ball", None)
+    if cached is not None and cached[0] == depth:
+        return cached[1]
+    floor = _compute_ball_floor(graph, depth)
+    # GraphDefinition owns a validated deep copy. Publish a single tuple
+    # so concurrent requests cannot mix a depth and another call's bound.
+    graph._recovery_ball = (depth, floor)
+    return floor
+
+
+def _compute_ball_floor(graph, depth):
+    """Distinct witnesses reachable within depth, never a forecast of layer size."""
     from .matrix_residue import radix_ball_floor
 
-    if not isinstance(graph, GraphDefinition) or graph.action_kind != "permutation":
+    if graph.action_kind != "permutation":
         return radix_ball_floor(graph, depth)
     if depth < 1 or graph.state_elements * graph.generator_count > 250_000:
         return 0
