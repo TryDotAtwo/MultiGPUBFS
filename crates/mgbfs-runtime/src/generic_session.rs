@@ -54,6 +54,7 @@ pub fn run(root: &Path, rank: u32, device: u32) -> Result<()> {
             if !crate::session_protocol::keep_csr_snapshot(command.as_deref()) {
                 // Other jobs must retire the graph before using its memory.
                 crate::segmented_distributed_native::clear_csr_resident();
+                crate::generic_distributed_run::clear_csr_snapshot();
             }
             match command.as_deref() {
                 Some("release-memory") => {

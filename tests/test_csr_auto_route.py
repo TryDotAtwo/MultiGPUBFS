@@ -128,6 +128,18 @@ def test_public_csr_reports_device_execution_separately_from_per_rank_fallback(
         assert device_packets["committed_shadow_packets"] == 8
 
 
+def test_session_snapshot_is_explicit_and_charges_all_shards(tmp_path):
+    dataset = CsrDataset.from_csr([0, 1, 2], [1, 0], tmp_path / "csr", shards=2)
+    total = sum(shard.path.stat().st_size for shard in dataset.shards)
+    with pytest.raises(ValueError, match="CSR_SNAPSHOT_BUDGET"):
+        dataset.session_snapshot(max_bytes=total - 1)
+    frozen = dataset.session_snapshot(max_bytes=total)
+    args = (0, (0, 1), 4096, 60, "a" * 32, False)
+    assert frozen.identity == dataset.identity
+    assert frozen.native_manifest(*args)["snapshot_max_bytes"] == total
+    assert "snapshot_max_bytes" not in dataset.native_manifest(*args)
+
+
 def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
     from multigpubfs.csr import CsrShard, _csr_batch
 

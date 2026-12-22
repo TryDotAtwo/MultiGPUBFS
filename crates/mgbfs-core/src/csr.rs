@@ -120,6 +120,16 @@ impl CsrDataset {
         CsrShard::open(path, asset.spec, asset.sha256)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn sealed_rank(&self, rank: usize, path: &Path, max_bytes: u64) -> Result<SealedCsrShard> {
+        let asset = self.assets.get(rank).ok_or("CSR_SHARD_RANK")?;
+        let mut available = max_bytes;
+        for part in self.assets.iter() {
+            available = available.checked_sub(part.spec.file_layout()?.2).ok_or("CSR_SNAPSHOT_BUDGET")?;
+        }
+        SealedCsrShard::sealed_snapshot(path, asset.spec, asset.sha256)
+    }
+
     /// Reuse the range and locality proof only for the same verified byte stream.
     pub fn reopen_rank(
         &self,
@@ -200,6 +210,57 @@ pub struct CsrEdgeCursor<'a> {
 impl CsrEdgeCursor<'_> {
     pub fn is_finished(&self) -> bool {
         self.source_index == self.sources.len()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct SealedCsrShard(CsrShard);
+
+#[cfg(target_os = "linux")]
+impl SealedCsrShard {
+    /// Capture exactly the requested bytes, then verify the immutable copy.
+    /// A concurrent writer can cause rejection, never a new accepted graph.
+    #[cfg(target_os = "linux")]
+    pub fn sealed_snapshot(path: &Path, spec: CsrShardSpec, digest: [u8; 32]) -> Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let (_, _, length) = spec.file_layout()?;
+        let source = File::open(path).map_err(io_error)?;
+        let stat = source.metadata().map_err(io_error)?;
+        if !stat.is_file() || stat.len() != length {
+            return Err("CSR_SHARD_LENGTH".into());
+        }
+        // SAFETY: constant nul-terminated name. Take sole ownership of a successful fd.
+        let fd = unsafe {
+            libc::memfd_create(b"csr-shard\0".as_ptr().cast(), libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC)
+        };
+        if fd < 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        if std::io::copy(&mut source.take(length), &mut file).map_err(io_error)? != length {
+            return Err("CSR_SHARD_LENGTH".into());
+        }
+        let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        CsrShard::open(format!("/proc/self/fd/{}", file.as_raw_fd()), spec, digest).map(Self)
+    }
+
+    /// Reopen the still-live sealed descriptor with an independent seek cursor.
+    #[cfg(target_os = "linux")]
+    pub fn reopen_sealed(&self) -> Result<CsrShard> {
+        use std::os::fd::AsRawFd;
+        let fd = self.0.reader.get_ref().as_raw_fd();
+        let file = File::open(format!("/proc/self/fd/{fd}")).map_err(io_error)?;
+        Ok(CsrShard {
+            reader: BufReader::new(file),
+            spec: self.0.spec,
+            local_edges: self.0.local_edges,
+            digest: self.0.digest,
+            edges_at: self.0.edges_at,
+            payload_bytes: self.0.payload_bytes,
+        })
     }
 }
 
@@ -492,6 +553,34 @@ mod tests {
         drop(writer);
         written.unwrap();
         (file, Sha256::digest(bytes).into())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_snapshot_keeps_verified_bytes_but_new_capture_rechecks() {
+        let spec = CsrShardSpec {
+            vertex_count: 2,
+            source_begin: 0,
+            source_end: 2,
+            edge_count: 1,
+        };
+        let (file, sha256) = shard_file(spec, &[0, 1, 1], &[1]);
+        let data = CsrDataset::new(2, vec![CsrShardAsset { spec, sha256 }]).unwrap();
+        let length = spec.file_layout().unwrap().2;
+        assert!(data.sealed_rank(0, &file.0, length - 1).is_err());
+        let snapshot = data.sealed_rank(0, &file.0, length).unwrap();
+        let mut changed = fs::read(&file.0).unwrap();
+        changed[length as usize - 8] = 0;
+        fs::write(&file.0, changed).unwrap();
+        assert!(data.open_rank(0, &file.0).is_err());
+        assert!(data.sealed_rank(0, &file.0, length).is_err());
+        let mut shard = snapshot.reopen_sealed().unwrap();
+        let mut payload = Vec::new();
+        shard.stream_payload(&mut [0; 8], |_, bytes| {
+            payload.extend_from_slice(bytes);
+            Ok(())
+        }).unwrap();
+        assert_eq!(&payload[24..], &1u64.to_le_bytes());
     }
 
     #[test]

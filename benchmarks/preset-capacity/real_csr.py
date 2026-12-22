@@ -70,6 +70,8 @@ def measure(arm):
     data = json.loads(Path("input.json").read_text())
     dataset = CsrDataset.from_files([Path(f"dataset/rank-{i}.mgcsr") for i in range(2)])
     require(data["shards"] == [s.sha256 for s in dataset.shards], "input changed")
+    if arm == "snapshot":
+        dataset = dataset.session_snapshot(max_bytes=17 << 30)
     distance = np.load("distance.npy")
     expected = np.bincount(distance[distance >= 0]).tolist()
     output = Path(arm).resolve()
@@ -95,6 +97,8 @@ def measure(arm):
                     f"incorrect set at depth {depth}")
         traffic = []
         for rank in result.rank_reports:
+            if arm == "snapshot":
+                require(rank["csr_setup"]["sealed_snapshot_reused"], "snapshot not reused")
             packet = rank["segment_memory"].get("packet_transport") or {}
             counters = {k: packet[k] for k in ("submitted_packets", "submitted_payload_bytes",
                                                 "submitted_bytes", "submitted_descriptor_bytes")}
@@ -118,7 +122,7 @@ def measure(arm):
 
 if __name__ == "__main__":
     mode, = sys.argv[1:]
-    require(mode in ("prepare", "before", "after"), "expected prepare, before or after")
+    require(mode in ("prepare", "before", "after", "snapshot"), "unknown CSR benchmark mode")
     if mode == "prepare":
         prepare()
     else:

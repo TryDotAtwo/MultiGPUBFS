@@ -379,6 +379,24 @@ class CsrDataset:
     shards: tuple[CsrShard, ...]
     edge_count: int = field(init=False)
     identity: str = field(init=False)
+    _snapshot_max_bytes: int | None = field(default=None, init=False, repr=False)
+
+    def session_snapshot(self, *, max_bytes):
+        """Request one sealed Linux memfd per local resident worker.
+
+        The bound covers the sum of MGCSR file lengths, not page rounding,
+        scratch or GPU storage. Reserve that much additional host RAM.
+        First access copies and fully verifies the files. Subsequent calls
+        with the same ordered dataset and cap use those immutable bytes,
+        even if source contents change. Keep files and headers available
+        for local preflight and reconstruction after eviction. Replacing
+        the dataset, releasing workers or closing the session drops the copy.
+        """
+        if not _uint(max_bytes) or max_bytes < sum(s._byte_length for s in self.shards):
+            raise ValueError("CSR_SNAPSHOT_BUDGET")
+        frozen = CsrDataset(self.vertex_count, self.shards)
+        object.__setattr__(frozen, "_snapshot_max_bytes", max_bytes)
+        return frozen
 
     def __post_init__(self):
         if not _uint(self.vertex_count) or self.vertex_count == 0:
@@ -547,6 +565,7 @@ class CsrDataset:
                 for shard in self.shards
             ],
             "archive_layers": archive_layers,
+            **({"snapshot_max_bytes": self._snapshot_max_bytes} if self._snapshot_max_bytes is not None else {}),
         }
 
 
@@ -736,6 +755,9 @@ def collect_csr_result(dataset, root, output, rank_paths, archive_layers, *, dev
                 or report.get("backend") != _BACKEND
                 or report.get("result_contract") != contract):
             raise RuntimeError(f"CSR_RANK_IDENTITY rank={rank}")
+        if (dataset._snapshot_max_bytes is not None
+                and (report.get("csr_setup") or {}).get("sealed_snapshot") is not True):
+            raise RuntimeError(f"CSR_SNAPSHOT_NOT_CONFIRMED rank={rank}")
 
         layers = report.get("layer_sizes")
         visited = report.get("visited_count")

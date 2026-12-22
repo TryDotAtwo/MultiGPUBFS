@@ -30,8 +30,14 @@ mod archive;
 use archive::LayerArchive;
 
 thread_local! {
+    static SEALED: std::cell::RefCell<Option<([u8; 32], u32, u64, mgbfs_core::csr::SealedCsrShard)>> =
+        const { std::cell::RefCell::new(None) };
     static VALIDATION: std::cell::RefCell<Option<mgbfs_core::csr::CsrValidation>> =
         const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn clear_snapshot() {
+    SEALED.with(|slot| slot.borrow_mut().take());
 }
 
 #[derive(Deserialize)]
@@ -47,6 +53,8 @@ struct Manifest {
     assets: Vec<Asset>,
     #[serde(default)]
     archive_layers: bool,
+    #[serde(default)]
+    snapshot_max_bytes: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -176,7 +184,26 @@ fn run_rank_impl(
             return Err("CSR_REQUIRES_COMPACT_EXACT_PACKET_TRANSPORT".into());
         }
         let opening = Instant::now();
-        let shard = if resident_device.is_some() {
+        let shard = if let Some(limit) = manifest.snapshot_max_bytes {
+            if resident_device.is_none() {
+                return Err("CSR_SNAPSHOT_REQUIRES_RESIDENT".into());
+            }
+            SEALED.with(|slot| -> Result<_> {
+                let mut cached = slot.borrow_mut();
+                if let Some((id, owner, cap, file)) = cached.as_ref() {
+                    if *id == dataset.identity() && *owner == rank && *cap == limit {
+                        validated_structure_reused = true;
+                        return file.reopen_sealed();
+                    }
+                }
+                *cached = None;
+                let file = dataset.sealed_rank(rank as usize, asset, limit)?;
+                let shard = file.reopen_sealed()?;
+                *cached = Some((dataset.identity(), rank, limit, file));
+                Ok(shard)
+            })?
+        } else if resident_device.is_some() {
+            clear_snapshot();
             VALIDATION.with(|slot| -> Result<_> {
                 let (shard, reused) =
                     dataset.reopen_rank(rank as usize, asset, slot.borrow().as_ref())?;
@@ -199,6 +226,7 @@ fn run_rank_impl(
             "kind": "explicit-outgoing-csr",
             "runtime": crate::segmented_host_ready::runtime_identity()?,
             "csr_dataset_identity": identity,
+            "snapshot_max_bytes": manifest.snapshot_max_bytes,
             "vertex_count": manifest.vertex_count,
             "edge_count": dataset.edge_count(),
             "owner_ends": owner_ends,
@@ -245,6 +273,7 @@ fn run_rank_impl(
         let key = json!({
             "schema": 1,
             "dataset": descriptor["csr_dataset_identity"],
+            "sealed": manifest.snapshot_max_bytes.is_some(),
             "runtime": descriptor["runtime"],
             "plan": descriptor["plan"],
             "archive_layers": manifest.archive_layers,
@@ -347,6 +376,8 @@ fn run_rank_impl(
         "csr_setup": {
             "shard_verified_seconds": shard_seconds,
             "structure_reused": validated_structure_reused,
+            "sealed_snapshot": manifest.snapshot_max_bytes.is_some(),
+            "sealed_snapshot_reused": manifest.snapshot_max_bytes.is_some() && validated_structure_reused,
             "other_preparation_seconds": prepared_seconds - shard_seconds,
             "agreement_and_admission_seconds": construction_start - prepared_seconds,
             "construction_seconds": setup_seconds - construction_start,
