@@ -12,6 +12,22 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev69
+
+After a complete external maxmemory recovery, a session can reuse the
+selected hash plan even if the next automatic search proposes different
+optional batch and shard sizes. The selected plan must remain available,
+and each call still checks its resources and produces fresh output.
+Counts and full archives use separate profiles. Changes to the selected
+recipe, output contract or hardware still invalidate the match.
+
+In the [archive replay experiment](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/1eb0b7f/docs/acceptance/2026-12-22-archive-cache)
+on one host with two RTX 3060 GPUs, the second call fell from 14.93 s on
+dev68 to 4.31 s with the archive fix. A third call took 4.35 s. Each
+archive contained all 1,048,575 expected states. These measurements
+precede the shared counts and archive eligibility checks. They do not
+establish a counts-only speedup.
+
 ## Changes in dev68
 
 When a reference hash pilot stops for lack of memory, external

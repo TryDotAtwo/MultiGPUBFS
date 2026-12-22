@@ -684,6 +684,15 @@ def test_external_recovery_retains_complete_hash_counts(tmp_path, monkeypatch):
     proof, held = choice['evidence'], choice['completed_counts']
     assert proof['final_round_skipped'] == 'CAPACITY_COMPLETED_EXTERNAL_COUNTS'
     assert proof['selected_external_trial'] == 1 and proof['speed_status'] == 'UNVERIFIED'
+    from multigpubfs.cluster import _can_share_external_recovery
+
+    key = proof['selected']
+    assert _can_share_external_recovery(proof, key, {'optional'}, save_all_states=False)
+    assert not _can_share_external_recovery(proof, key, {key}, save_all_states=False)
+    assert not _can_share_external_recovery(proof, key, set(), save_all_states=True)
+    for change in (dict(scope='MATCHED_PREFIX'), dict(speed_status='MEASURED'),
+                   dict(pilot_result_contract='STATE_ARCHIVE'), dict(completed_pilot_preset='balanced')):
+        assert not _can_share_external_recovery(dict(proof, **change), key, set(), save_all_states=False)
     assert 'states_json' not in json.dumps(broadcast)
     publish = distributed_launch.publish_external_counts
     peer = tmp_path / 'peer'
@@ -757,5 +766,9 @@ def _recover_archive(tmp_path, monkeypatch):
         geometry_by_arm=dict.fromkeys(envs, (1, 64)))
     assert launches == ['balanced_default', 'capacity_default']
     assert choice['evidence']['final_round_skipped'] == 'CAPACITY_COMPLETED_EXTERNAL_ARCHIVE'
+    from multigpubfs.cluster import _can_share_external_recovery
+
+    assert _can_share_external_recovery(choice['evidence'], choice['selected'], set(), save_all_states=True)
+    assert not _can_share_external_recovery(choice['evidence'], choice['selected'], set(), save_all_states=False)
     held = choice['completed_counts']
     return graph, outputs, [held['staging'], remote], held, choice['evidence']

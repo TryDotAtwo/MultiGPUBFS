@@ -57,7 +57,7 @@ def _history_group_identity(manifest, separate_limits):
     return groups
 
 
-def _archive_recovery_cache_key(key, challengers):
+def _external_recovery_cache_key(key, challengers):
     """Exclude only optional geometry probes from the recovery identity."""
     if not challengers:
         return key
@@ -66,9 +66,15 @@ def _archive_recovery_cache_key(key, challengers):
     return json.dumps(current, sort_keys=True)
 
 
-def _can_share_archive_recovery(evidence, selected, challengers):
-    from .execution_selection import _EXTERNAL_ARCHIVE_RECOVERY
-    return (evidence.get("final_round_skipped") == _EXTERNAL_ARCHIVE_RECOVERY
+def _can_share_external_recovery(evidence, selected, challengers, *, save_all_states):
+    from .execution_selection import _EXTERNAL_ARCHIVE_RECOVERY, _EXTERNAL_RECOVERY
+
+    contract = "STATE_ARCHIVE" if save_all_states else "LAYER_COUNTS"
+    reason = _EXTERNAL_ARCHIVE_RECOVERY if save_all_states else _EXTERNAL_RECOVERY
+    return (evidence.get("final_round_skipped") == reason
+            and evidence.get("requested_result_contract") == evidence.get("pilot_result_contract") == contract
+            and evidence.get("completed_pilot_preset") == "maxmemory"
+            and evidence.get("scope") == "FULL_BFS"
             and evidence.get("speed_status") == "UNVERIFIED"
             and evidence.get("selected") == selected and selected not in challengers)
 
@@ -1239,12 +1245,13 @@ class Cluster:
                             ], sort_keys=True)
                             matched_key = execution_cache_key
                             saved = self._execution_profiles.get(matched_key)
-                            if saved is None and save_all_states and preset == "maxmemory" and geometry_challengers:
-                                stable = _archive_recovery_cache_key(execution_cache_key, geometry_challengers)
+                            if saved is None and preset == "maxmemory" and geometry_challengers:
+                                stable = _external_recovery_cache_key(execution_cache_key, geometry_challengers)
                                 prior = self._execution_profiles.get(stable)
                                 if (prior and prior.get("completed") is True and prior["selected"] in candidates
-                                        and _can_share_archive_recovery(
-                                            prior["evidence"], prior["selected"], geometry_challengers)):
+                                        and _can_share_external_recovery(
+                                            prior["evidence"], prior["selected"], geometry_challengers,
+                                            save_all_states=save_all_states)):
                                     saved, matched_key = prior, stable
                             refusal = None
                             if (saved is not None and separate_limits
@@ -1664,9 +1671,9 @@ class Cluster:
                         geometry, execution_admission, report, execution, arm_envs[execution["selected"]],
                         owner_pin_capable=capabilities.get("graph_segmented_owner_pin_v1") is True,
                     )
-                    if (save_all_states and preset == "maxmemory" and _can_share_archive_recovery(
-                            evidence, execution["selected"], geometry_challengers)):
-                        execution_cache_key = _archive_recovery_cache_key(execution_cache_key, geometry_challengers)
+                    if (preset == "maxmemory" and _can_share_external_recovery(
+                            evidence, execution["selected"], geometry_challengers, save_all_states=save_all_states)):
+                        execution_cache_key = _external_recovery_cache_key(execution_cache_key, geometry_challengers)
                     self._execution_profiles[execution_cache_key] = deepcopy({
                         "selected": execution["selected"], "geometry": cached_geometry, "evidence": evidence,
                         "pressure": pressure, "completed": report.get("graph_digest") == graph.digest(),
