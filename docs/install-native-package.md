@@ -12,6 +12,25 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev64
+
+Update every rank together. This preview keeps the dev63 native components.
+After all ranks retire before the first layer, maxmemory checks the output
+directory of the selected retry. A busy directory belonging to a different
+plan no longer prevents the restart. The selected plan still needs a free
+directory on every rank.
+
+Window retries now charge retained files above the worker's reported peak
+against the remaining lineage budget, including for workers without a
+committed byte count. A tighter budget can preserve the earlier result
+instead of allowing another launch. Check `path_capacity_recovery` for
+the selected attempt and `completed_through_length` for output coverage.
+
+The [warmed public path comparisons](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/a3ab7c45d4c1b8e921e3859b84c5f82f7b8f4887/docs/acceptance/2026-12-22-path-presets)
+used dev63 on two RTX 3060 GPUs. Both presets completed without restarting.
+The [recovery checks](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50948901785)
+exercise the changes above with simulated worker observations.
+
 ## Changes in dev63
 
 The [installed dev63 wheel check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50944994302)
