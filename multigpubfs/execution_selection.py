@@ -5199,6 +5199,39 @@ def _retain_fixed_capacity(selected, evidence, domains):
     return key, decision
 
 
+def _diverse_prefix_finalists(screen, ordered, controls, domains, depth):
+    """Recheck distinct execution families when a growing prefix barely samples the arena."""
+    if screen.get("scope") != "MATCHED_PREFIX":
+        return None
+    sizes = screen.get("matched_layer_sizes") or ()
+    if len(sizes) < 3 or len(sizes) > depth or sizes[-1] <= sizes[-2]:
+        return None
+    times = screen.get("compared_seconds", {})
+    rows = {r["candidate"]: r for r in screen["attempts"]
+            if r["candidate"] in times and r["candidate"] in ordered
+            and r.get("scope") == "MATCHED_PREFIX"
+            and not any(r.get(k) for k in ("comparison_excluded", "admission", "capacity_stop"))}
+    fixed = []
+    dense = []
+    for key, row in rows.items():
+        proof = row.get("fixed_domain") or {}
+        if proof.get("scope") == "FIXED_DEVICE_ARENAS" and proof.get("domain", 0) > 100 * sum(sizes):
+            fixed.append(key)
+        elif key in domains or row.get("bitmap_domain_by_rank"):
+            dense.append(key)
+    if not fixed or not dense:
+        return None
+    orbit = min(fixed, key=times.get)
+    reference = screen.get("balanced_reference", screen.get("selected"))
+    if reference not in dense or controls.get(orbit) or not admission_only_execution_eligible(orbit):
+        return None
+    group = list(dict.fromkeys([orbit, *_comparison_group(reference, controls),
+                               *_comparison_group(screen["selected"], controls)]))
+    if len(group) > _FINAL_PILOT_COUNT + 1 or not set(group).issubset(rows):
+        return None
+    return group
+
+
 def choose_execution(graph, candidates, preset, deadline, launch, **options):
     selected, evidence = _choose_execution_rounds(graph, candidates, preset, deadline, launch, **options)
     if options.get("save_all_states"):
@@ -5576,7 +5609,16 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     # If the product arm already uses one shard, the compiler omits the
     # duplicate push recipe and the product arm itself is the control.
     controls = _comparison_controls(candidates, excluded=excluded)
-    if (fixed_orbits and preset == "maxmemory" and not save_all_states and capture_counts is not None
+    diverse = None
+    if (not save_all_states and not admitted_fallback and pilot_depth is None
+            and not options.get("completed_pilots") and late_probe is None):
+        diverse = _diverse_prefix_finalists(screening, final_order, controls,
+                                            dense_domains or {}, final_depth or _PILOT_DEPTH)
+    if diverse and _cold_pilot_slots(deadline - monotonic()) >= len(diverse):
+        finalists = diverse
+        options["first_probe"] = diverse[0]
+        screening["diverse_prefix_finalists"] = list(diverse)
+    elif (fixed_orbits and preset == "maxmemory" and not save_all_states and capture_counts is not None
             and first_probe is None and pilot_depth is None and not admitted_fallback
             and candidates[0] == "current" and not options.get("completed_pilots")):
         # The growing baseline can win a sparse prefix yet lack any proof
