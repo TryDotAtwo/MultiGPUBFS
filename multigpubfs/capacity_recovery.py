@@ -1241,14 +1241,33 @@ def _verify_split_archive(result, budget, quota, trial):
         raise RuntimeError("CAPACITY_RECOVERY_SPLIT_ARCHIVE_MISMATCH")
 
 
+def _mapped_segment_stop(attempt):
+    from .memory_admission import COLD_HISTORY_MEDIA
+
+    key = attempt.get("candidate")
+    if attempt.get("capacity_stop") != "SEGMENT_MEMORY_BUDGET" or key in COLD_HISTORY_MEDIA:
+        return False
+    # Legacy attempts may lack counters. Composed plans must demonstrate
+    # actual mapped storage, independently of their codec or recipe name.
+    return key == "hash_index_mapped" or any(
+        type(n) is int and n > 0 for n in (
+            row.get("hash_snapshot_mapped_host_bytes") for row in attempt.get("workspace_by_rank") or ()
+        )
+    )
+
+
 def _prioritize_external_history(pending, execution, attempt):
     """Preserve the warm admission window after the mapped index fills."""
     from .memory_admission import COLD_HISTORY_MEDIA
 
-    if (attempt.get("candidate") != "hash_index_mapped"
-            or attempt.get("capacity_stop") != "SEGMENT_MEMORY_BUDGET"
-            or not any(row.get("cold_reserve_shortfall_bytes", 0) > 0
-                       for row in execution.get("resident_admission_by_rank") or ())):
+    if not _mapped_segment_stop(attempt):
+        return
+    risk = execution.get("resident_admission_by_rank")
+    if risk is None and not execution.get("reused"):
+        replan = execution.get("pilot_capacity_replan") or {}
+        placement = replan.get("warm_placement") or {}
+        risk = placement.get("risk_by_rank")
+    if not any(row.get("cold_reserve_shortfall_bytes", 0) > 0 for row in risk or ()):
         return
     # A later resource failure can retire the communicator. At that point
     # a fresh process may not fit even the reserve. Keep live readmission
@@ -1337,6 +1356,8 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
         schedule_split(pending)
     split_refusal = None
     archive_guard = None
+    if readmit is not None and not save_all_states:
+        _prioritize_external_history(pending, execution, attempts[-1])
     while pending:
         candidate = pending.pop(0)
         remaining = 0 if deadline is None else int(deadline - time.perf_counter())
@@ -1351,10 +1372,10 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
                 continue
             configs[candidate] = arm
         arm = configs[candidate]
-        if (not save_all_states and readmit is not None and candidate in COLD_HISTORY_MEDIA
-                and any(a["candidate"] == "hash_index_mapped" and a.get("capacity_stop") == "SEGMENT_MEMORY_BUDGET"
-                        for a in attempts)):
-            arm = _external_index_arm(arm, configs.get("hash_index_mapped"), split_world, env or {})
+        if not save_all_states and readmit is not None and candidate in COLD_HISTORY_MEDIA:
+            source = next((a["candidate"] for a in reversed(attempts) if _mapped_segment_stop(a)), None)
+            if source is not None:
+                arm = _external_index_arm(arm, configs.get(source), split_world, env or {})
         launch_options = {}
         if save_all_states:
             if archive_env is None:

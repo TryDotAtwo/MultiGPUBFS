@@ -685,3 +685,36 @@ def test_compact_resize_accounts_for_verified_carousel_only(invalid):
     else:
         assert evidence["segment_deficit_limits"][0]["carousel_bytes_per_row"] == 6 * 480
         assert attempt_record("current", report)["workspace_by_rank"][0]["packet_transport"] == packet
+
+
+@pytest.mark.parametrize("mapped,reused,cold_first", [(0, False, False), (4096, True, False), (4096, False, True)])
+def test_first_composed_stop_uses_live_replan_pressure(tmp_path, monkeypatch, mapped, reused, cold_first):
+    from multigpubfs import capacity_recovery as recovery
+
+    arms, report = _workspace_case()
+    source = "composed"
+    arms[source] = arms.pop("hash_index_mapped")
+    report["segment_memory_by_rank"][1]["hash_snapshot_mapped_host_bytes"] = mapped
+    selection = dict(selected=source, reused=reused, pilot_capacity_replan=dict(
+        selected=source, warm_placement=dict(risk_by_rank=[dict(cold_reserve_shortfall_bytes=42)])))
+    cold = "hash_cold_history"
+    arms[cold] = replace(arms["current"], preset="maxmemory")
+    monkeypatch.setattr(recovery, "recovery_portfolio", lambda *a, **kw: (["current", cold], None))
+    donors = []
+
+    def combine(arm, donor, world, env):
+        donors.append(donor)
+        return arm
+
+    monkeypatch.setattr(recovery, "_external_index_arm", combine)
+    checked = []
+
+    def refuse(candidate, arm, budget, retained):
+        checked.append(candidate)
+        return False, "NO_HEADROOM"
+
+    retained, _ = local_recovery(tmp_path, report, selection, arms, dict.fromkeys(arms, True),
+                                 None, deadline=None, save_all_states=False, readmit=refuse)
+    assert checked == ([cold, "current"] if cold_first else ["current", cold])
+    assert donors == ([arms[source]] if mapped else [])
+    assert retained["layer_sizes"] == [1, 7]
