@@ -14,6 +14,10 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2
 
 ## Changes in dev65
 
+The [installed dev65 check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/50953065115)
+exercised the public archive and labelled window APIs and loaded both SM86
+and universal components on a CPU runner.
+
 Automatic two-rank CSR traversal now reduces the packet window by powers of
 two until both ranks have room for the same batch. The selector accounts for
 the adjacency, rounded bitmap planes, per-rank reserve and queue workspace.
@@ -227,8 +231,8 @@ without reinstalling PyTorch or other existing dependencies, run the following
 from outside any checkout in the environment used by your job.
 
 ```bash
-python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev64-15a0903/multigpubfs-0.2.0.dev64-py3-none-any.whl#sha256=37ff435744fb455697ded37dc1e7ead30420dfd3f8ee2b179ed3d56b39b21653"
-python -m pip install "multigpubfs[cayleypy]==0.2.0.dev64"
+python -m pip install --force-reinstall --no-deps "multigpubfs @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/python-dev65-7add4d5/multigpubfs-0.2.0.dev65-py3-none-any.whl#sha256=6ae259d73f2c1f31eeefb94acc1d26bc8625401da6dc96571b1198e384cf4ba9"
+python -m pip install "multigpubfs[cayleypy]==0.2.0.dev65"
 ```
 
 For route queries, use `[cayleypy,search]` in the second command to include PyArrow.
@@ -243,7 +247,7 @@ info = json.loads(files("multigpubfs").joinpath("_package_info.json").read_text(
 print(info["source_commit"])
 ```
 
-The wheel pins Python revision `15a09036e58cdf3d899f37280caa0e6830311484`.
+The wheel pins Python revision `7add4d546327ad3b1e8f7b1470678b62d4038451`.
 For a different revision, install a checkout as shown below.
 
 ## Run the current checkout with prebuilt GPU components

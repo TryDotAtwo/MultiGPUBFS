@@ -154,7 +154,12 @@ preserves the input, timing scopes and build identity.
 For the two-rank device-resident CSR route with one remote peer, the runtime
 can admit an edge window of up to 32,768 entries. A parent prefix still
 contains at most 4,096 rows. The larger window requires matching native
-support and enough memory on each rank. Inspect `admitted_batch` and
+support and enough memory on each rank. Starting with dev65, if the
+edge-based target exceeds one rank's available memory, the selector halves
+the window until it fits or reaches the standard batch. For example, a
+requested batch of 32,768 corresponds to a 16,384-entry compact queue
+before native admission on two ranks. The requested batch in `launch.json`
+is a planning limit. Inspect `admitted_batch` and
 `actual_queue_capacity` in the rank reports. On the
 [98,305-vertex mixed CSR graph](https://github.com/TryDotAtwo/MultiGPUBFS-archive/blob/7e578591053ea1eff5226ebe4fed71fce46207bd/docs/acceptance/2026-12-17-public-bfs-3060/README.md#automatic-csr-windows-for-one-remote-peer)
 it reduced submissions from 3,028 to 385 on two RTX 3060 GPUs.
