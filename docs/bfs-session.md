@@ -781,11 +781,12 @@ unverified. On [two external ranks](https://github.com/TryDotAtwo/MultiGPUBFS-ar
 the 32,797-state counts query took 8.44 s with 11 full traversals and
 1.76 s with one. The selected plans sent different amounts of data.
 
-For larger external count queries, a complete first `balanced_default`
-trial can also end selection if native traversal takes at most 100 ms
-and measured overhead is at least four times the native duration.
-`EXTERNAL_COUNTS_SETUP_DOMINATES` records this decision. The coordinator
-checks the same publication contract. A partial result, a cached trial
+For larger counts-only queries, balanced can reuse a complete local
+`current` trial or the first external `balanced_default` trial when the
+native traversal takes at most one second and measured overhead is at
+least twice the native duration. The decision appears as
+`LOCAL_COUNTS_SETUP_DOMINATES` or `EXTERNAL_COUNTS_SETUP_DOMINATES`.
+The coordinator checks the same publication contract. A partial result, a cached trial
 or a request to archive every state cannot take this shortcut.
 
 With `save_all_states=True`, each external rank holds its first complete
