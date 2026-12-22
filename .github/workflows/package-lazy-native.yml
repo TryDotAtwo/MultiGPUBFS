@@ -32,7 +32,9 @@ jobs:
       - name: Run the installed wheel's public archive and labelled window APIs
         run: |
           python -m pip install --no-deps --force-reinstall dist-native/*.whl
+          cp tests/test_path_capacity.py /tmp/test_installed_path_capacity.py
           cd /tmp
+          python -I -m pytest -q test_installed_path_capacity.py -k 'test_nearest_preserves_mapped_prefix_at_packet_floor or test_preselected_queue_retry_uses_real_packet_bound'
           python -I - <<'PY'
           from itertools import product
           from pathlib import Path

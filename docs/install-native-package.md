@@ -12,6 +12,16 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## Changes in dev72
+
+With `preset="maxmemory"`, nearest and window searches can use a larger
+host hash index during packet reduction or at the smallest legal packet.
+This requires a fresh collective RAM allowance at least twice the previous
+maximum. The retry budget stays fixed. A cancelled or timed-out retry
+reports the interruption while preserving the best committed prefix.
+Interrupted window receipts must cover every claimed length with committed
+rows or joins. See [path recovery](bfs-session.md) for the report fields.
+
 ## Changes in dev71
 
 For a full archive, use `session.bfs(graph, preset="maxmemory", save_all_states=True)`.
