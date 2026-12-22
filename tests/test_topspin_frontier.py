@@ -6,6 +6,21 @@ import pytest
 from multigpubfs import GraphDefinition, _topspin
 
 
+def test_packed_dihedral_survives_bounded_capacity_screen_with_reference():
+    from multigpubfs.execution_selection import _screening_cohort
+
+    plans = ["balanced_default", "ranked_dense", "capacity_default", "dihedral_dense", "dihedral_dense_3bit"]
+    requests = {"dihedral_dense": {"dihedral_bits": 2}, "dihedral_dense_3bit": {"dihedral_bits": 3}}
+    order = _topspin.prioritize_dihedral_capacity
+    scheduled = order(plans, requests, "maxmemory", {})
+    assert _screening_cohort(scheduled, 3, "maxmemory") == (
+        "balanced_default", "dihedral_dense", "dihedral_dense_3bit")
+    assert sorted(scheduled) == sorted(plans)
+    assert order(plans, requests, "balanced", {}) == plans
+    assert order(plans, requests, "maxmemory", {"MGBFS_DIHEDRAL_BITS": "2"}) == plans
+    assert order(plans[:-1], requests, "maxmemory", {}) == [plans[0], plans[3], *plans[1:3]]
+
+
 @pytest.mark.parametrize("preset,free_gib,override,flags,expected", [
     ("balanced", 270, None, 16, 2),
     ("balanced", 500, None, 16, 3),

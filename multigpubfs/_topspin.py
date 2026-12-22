@@ -382,6 +382,21 @@ def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=
     raise last_refusal
 
 
+def prioritize_dihedral_capacity(candidates, requests, preset, env):
+    """Screen the admitted packed arena and its ordinary peer before tuning variants."""
+    if (preset != "maxmemory" or _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env
+            or (requests.get("dihedral_dense") or {}).get("dihedral_bits") != 2
+            or "dihedral_dense" not in candidates):
+        return candidates
+    # The first slot anchors the timing and memory comparison. Keep it even
+    # if it is neither orbit plan. Only reorder plans that passed live admission.
+    early = [candidates[0], "dihedral_dense"]
+    if ("dihedral_dense_3bit" in candidates
+            and requests.get("dihedral_dense_3bit", {}).get("dihedral_bits") == 3):
+        early.append("dihedral_dense_3bit")
+    return list(dict.fromkeys((*early, *candidates)))
+
+
 def dihedral_storage_candidates(graph, native, env, devices, orbit, inventory, modes, deadline):
     if _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env:
         return

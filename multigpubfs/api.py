@@ -1438,7 +1438,7 @@ class BfsSession:
                             execution_selection["launch_segment_strategy"] = memory.strategy
                 if request is not None and execution_selection is None and not selection_budget_expired(selection_deadline):
                     from ._topspin import (FrontierUnavailable, admit_frontier, rotation_execution_candidates,
-                                           dihedral_request, dihedral_storage_candidates,
+                                           dihedral_request, dihedral_storage_candidates, prioritize_dihedral_capacity,
                                            traverse as orbit_traverse)
                     from .distributed_launch import (_cold_profile_inventory, _execution_geometry_matches,
                                                      compact_hash_group_geometry, execution_geometry_arms,
@@ -1654,6 +1654,7 @@ class BfsSession:
                             certified_dense=certified, excluded=excluded,
                         )
                         candidates = order_execution_candidates(candidates, rotations, preset=preset)
+                        candidates = prioritize_dihedral_capacity(candidates, orbit_requests, preset, env)
                         selected = fallback
                         compact_geometry = None
                         if (single_export or len(candidates) > 1) and time_for_probe and time.monotonic() < phase_limit:

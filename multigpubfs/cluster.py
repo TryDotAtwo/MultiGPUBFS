@@ -536,7 +536,8 @@ class Cluster:
             policy_env["packet_bind_configured"] = _PACKET_BIND in env
         strategies = capabilities.get("segmented_strategies_v1")
         artifacts = _native_artifact_hashes(native, env) if world > 1 else None
-        from ._topspin import dihedral_request, dihedral_storage_candidates, rotation_execution_candidates
+        from ._topspin import (dihedral_request, dihedral_storage_candidates, prioritize_dihedral_capacity,
+                               rotation_execution_candidates)
 
         automatic_execution = (job["tune"] == "auto" and not manual and transport is None and packet_slots is None
                                and not policy_env["explicit_frontier_policy"])
@@ -1172,6 +1173,7 @@ class Cluster:
                         certified_dense=certified is not None, excluded=excluded,
                     )
                     candidates = order_execution_candidates(candidates, rotations, preset=preset)
+                    candidates = prioritize_dihedral_capacity(candidates, orbit_requests, preset, env)
                     if orbit_requests:
                         from ._topspin import traverse as orbit_traverse
                         from .gpu_memory import sample_local_peak
