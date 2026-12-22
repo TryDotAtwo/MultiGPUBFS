@@ -51,7 +51,7 @@ def compile_central_traversal(graph, check, selection_deadline, query_deadline):
         return None
     if coords is None or coords.prime != 2:
         return None
-    plan = compile_central_extension(coords, deadline=monotonic() + (end - perf_counter()))
+    plan = compile_central_extension(coords, deadline=end)
     if plan is None or plan.conflicts is None:
         return None
     counts = central_layers(plan.conflicts, deadline=end)
