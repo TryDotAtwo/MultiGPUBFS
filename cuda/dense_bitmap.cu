@@ -1171,18 +1171,57 @@ __global__ void mixed_pull_words(const uint64_t* const* current, uint64_t* visit
     const unsigned lane = threadIdx.x & 31u;
     const bool binary_world = (partitions & (partitions - 1u)) == 0;
     const unsigned shift = __ffs(partitions) - 1;
+    // A digit whose stride is divisible by 64*P is constant across all
+    // lanes of an aligned destination word. Its inverse update adds a
+    // multiple of 64*P, preserving both logical owner and bit position.
+    // Read only ordinary mixed digit programs, never affine descriptors.
+    unsigned aligned_moves = 0;
+#if __CUDA_ARCH__ >= 800
+    if (binary_world && moves <= 32 && inverse_program[0] < UINT64_MAX - 2) {
+        bool aligned = lane < moves;
+        if (aligned) {
+            const uint64_t mask = uint64_t(partitions) * 64 - 1;
+            for (uint64_t at = inverse_program[lane]; at < inverse_program[lane + 1]; at += 3) {
+                if (inverse_program[at] & mask) {
+                    aligned = false;
+                    break;
+                }
+            }
+        }
+        const unsigned eligible = __ballot_sync(0xffffffffu, aligned);
+        if (__popc(eligible) >= 4) aligned_moves = eligible;
+    }
+#endif
     for (uint64_t word = (uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
          word < words; word += uint64_t(gridDim.x) * (blockDim.x / 32)) {
         const uint64_t first = word * 64;
         const uint64_t previous = visited[word];
         uint64_t found = 0;
+        unsigned skip = 0;
+#if __CUDA_ARCH__ >= 800
+        if (aligned_moves && local_rows - first >= 64 && previous != UINT64_MAX) {
+            uint64_t incoming = 0;
+            if ((aligned_moves >> lane) & 1u) {
+                const uint64_t source = bitmap_mixed_rank_move(
+                    inverse_program, lane, first * partitions + owner);
+                incoming = current[owner][(source >> shift) / 64];
+            }
+            const unsigned lo = __reduce_or_sync(0xffffffffu, unsigned(incoming));
+            const unsigned hi = __reduce_or_sync(0xffffffffu, unsigned(incoming >> 32));
+            found = (uint64_t(lo) | (uint64_t(hi) << 32)) & ~previous;
+            skip = aligned_moves;
+        }
+#endif
         #pragma unroll 1
         for (unsigned half = 0; half < 64; half += 32) {
             const unsigned bit = half + lane;
             bool hit = false;
-            if (first + bit < local_rows && !(previous & (1ull << bit))) {
+            if (first + bit < local_rows && !((previous | found) & (1ull << bit))) {
                 const uint64_t target = (first + bit) * partitions + owner;
-                for (uint32_t move = 0; move < moves; ++move) {
+                uint32_t pending = skip ? (0xffffffffu >> (32 - moves)) & ~skip : 0;
+                for (uint32_t i = 0; skip ? pending != 0 : i < moves; ++i) {
+                    const uint32_t move = skip ? uint32_t(__ffs(pending) - 1) : i;
+                    pending &= pending - 1;
                     const uint64_t source = bitmap_mixed_rank_move(inverse_program, move, target);
                     const uint64_t local = binary_world ? source >> shift : source / partitions;
                     const uint32_t peer = binary_world ? source & (partitions - 1u)
