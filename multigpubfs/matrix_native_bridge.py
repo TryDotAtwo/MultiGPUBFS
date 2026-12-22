@@ -179,24 +179,32 @@ def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, chec
         raise ValueError("MATRIX_STRUCTURAL_PHYSICAL_INVERSE_PROOF")
     if any(sum(a * b for a, b in zip(row, constant)) % p for row in projection):
         raise ValueError("MATRIX_STRUCTURAL_PHYSICAL_ORIGIN_PROOF")
+    budget.charge(width * m)
+    d = _sparse(reconstruction)
     for generator, linear, translation in zip(graph.action["generators"], coordinates.linear_maps,
                                                coordinates.translations):
-        budget.charge(width * n * (m + 1) + width * m * m)
+        budget.charge(n * n + width * (m + 1))
+        rows = _sparse(tuple(generator["matrix"][i:i+n] for i in range(0, n*n, n)))
         for target in range(width):
             row, column = divmod(target, columns)
-            actual_constant = sum(generator["matrix"][row * n + source] * constant[source * columns + column]
-                                  for source in range(n)) % p
-            expected_constant = (constant[target] + sum(a * b for a, b in
-                                                       zip(reconstruction[target], translation))) % p
-            if actual_constant != expected_constant:
+            # Prove G(Dz+c) = D(Lz+t)+c coefficient by coefficient.
+            # Accumulate both sides, including outputs whose D row is empty.
+            budget.charge(len(rows[row]) + len(d[target]) * (m + 1))
+            delta = [0] * m
+            bias = -constant[target]
+            for source, a in rows[row]:
+                physical = source * columns + column
+                bias += a * constant[physical]
+                budget.charge(len(d[physical]))
+                for digit, b in d[physical]:
+                    delta[digit] += a * b
+            for source, a in d[target]:
+                bias -= a * translation[source]
+                for digit, b in enumerate(linear[source]):
+                    delta[digit] -= a * b
+            if bias % p or any(value % p for value in delta):
                 raise ValueError("MATRIX_STRUCTURAL_PHYSICAL_ACTION_PROOF")
-            for digit in range(m):
-                actual = sum(generator["matrix"][row * n + source] * reconstruction[source * columns + column][digit]
-                             for source in range(n)) % p
-                expected = sum(a * linear[source][digit] for source, a in enumerate(reconstruction[target])) % p
-                if actual != expected:
-                    raise ValueError("MATRIX_STRUCTURAL_PHYSICAL_ACTION_PROOF")
-    e, d = _sparse(projection), _sparse(reconstruction)
+    e = _sparse(projection)
     auxiliary = (1, width, sum(map(len, e)), sum(map(len, d)), *constant, *_csr(e), *_csr(d))
     if len(auxiliary) > MAX_AUX_WORDS:
         raise ValueError("MATRIX_STRUCTURAL_NATIVE_METADATA_LIMIT")

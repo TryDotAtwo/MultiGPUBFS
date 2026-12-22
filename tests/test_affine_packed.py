@@ -344,6 +344,23 @@ def test_structural_hash_catalog_keeps_exact_dependent_columns_constants_labels_
     assert packed.execution_evidence(_report(proof, archive=True), proof, archive=True) is not None
 
 
+def test_sparse_heisenberg_bridge_fits_default_proof_budget():
+    from multigpubfs.matrix_native_bridge import CAPABILITY, compile_matrix_structural_bridge
+    n = 16
+    identity = [int(i == j) for i in range(n) for j in range(n)]
+    moves = []
+    for k in range(1, n - 1):
+        for i, j in ((0, k), (k, n - 1)):
+            move = identity.copy()
+            move[i*n+j] = 1
+            moves.append((move, 2))
+    graph = GraphDefinition.matrix(n, n, moves, identity,
+                                   generator_names=[str(i) for i in range(len(moves))])
+    bridge = compile_matrix_structural_bridge(graph, {CAPABILITY: True})
+    assert len(bridge.coordinates.origin) == 29
+    assert bridge.coordinates.domain == 2**29
+
+
 def test_structural_bridge_hash_lowering_does_not_require_a_scalar_dense_domain():
     from multigpubfs.matrix_native_bridge import CAPABILITY, compile_matrix_structural_bridge
 
