@@ -57,6 +57,28 @@ def _history_group_identity(manifest, separate_limits):
     return groups
 
 
+def _archive_recovery_cache_key(profiles, key, challengers):
+    """Allow additional batch/shard probes only for a completed, unrated recovery."""
+    if not challengers or key in profiles:
+        return key
+    current = json.loads(key)
+    # Compare the complete ordered recipe list without optional new trials.
+    # The winner must exist in the original list and still pass live admission.
+    current[7] = [row for row in current[7] if row[0] not in challengers]
+    prior = json.dumps(current, sort_keys=True)
+    saved = profiles.get(prior)
+    if not saved or saved.get("completed") is not True:
+        return key
+    from .execution_selection import _EXTERNAL_ARCHIVE_RECOVERY
+    evidence = saved["evidence"]
+    if (evidence.get("final_round_skipped") == _EXTERNAL_ARCHIVE_RECOVERY
+            and evidence.get("speed_status") == "UNVERIFIED"
+            and evidence.get("selected") == saved["selected"]
+            and any(row[0] == saved["selected"] for row in current[7])):
+        return prior
+    return key
+
+
 def _profile_miss_fields(profiles, key):
     """Report changed dimensions without exposing paths or environment values."""
     fields = ("graph", "expected_states", "coordinates", "preset", "deadline", "default",
@@ -1221,7 +1243,12 @@ class Cluster:
                                 _history_group_identity(preflight.get("tmpfs_history_groups"), separate_limits),
                                 hardware,
                             ], sort_keys=True)
-                            saved = self._execution_profiles.get(execution_cache_key)
+                            if save_all_states and preset == "maxmemory":
+                                matched_key = _archive_recovery_cache_key(
+                                    self._execution_profiles, execution_cache_key, geometry_challengers)
+                            else:
+                                matched_key = execution_cache_key
+                            saved = self._execution_profiles.get(matched_key)
                             refusal = None
                             if (saved is not None and separate_limits
                                     and configs[saved["selected"]].memory.workers.cold_history is not None
@@ -1304,8 +1331,8 @@ class Cluster:
                                             )
                                     except ProfileBudgetExpired:
                                         refusal = "READMISSION_TIMEOUT"
-                                if plan is None:
-                                    self._execution_profiles.pop(execution_cache_key, None)
+                                if plan is None or matched_key != execution_cache_key:
+                                    self._execution_profiles.pop(matched_key, None)
                                 if not compatible_hardware:
                                     # A later cold comparison uses the new budget.
                                     execution_cache_key = None
