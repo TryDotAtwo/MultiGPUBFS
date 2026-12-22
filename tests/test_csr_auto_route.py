@@ -140,6 +140,11 @@ def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
     large = dataset(3_000_000)
     combined = _csr_route_policy({}, 2, "auto", CAPS)
     assert _csr_batch(large, combined, lambda: [fast, fast]) == 32_768
+    parked = {"physical_free_bytes": (1 << 30) + 24 + (16 << 20)}
+    assert _csr_batch(large, combined, lambda: [parked, parked]) == 4096
+    assert _csr_batch(large, combined, lambda: [parked, parked], resident_batch=lambda: 32_768) == 32_768
+    assert _csr_batch(large, combined, lambda: [fast, fast], resident_batch=lambda: 8192) == 8192
+    assert _csr_batch(large, combined, lambda: [fast, limited], resident_batch=lambda: 32_768) == 4096
     # Both shards have two vertices. Charge their full rounded planes and
     # a separate live reserve before budgeting the two-rank compact queue.
     def constrained(shard, scratch):

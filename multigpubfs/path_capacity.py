@@ -284,8 +284,9 @@ def _arena_budget(hosts, bidirectional, *, include_parents=False):
         return 0
     # The index snapshot is bounded independently. Parent links grow with
     # every retained row, so use the rest of the same node allowance.
-    ceiling = (1 << 63) - 1 if include_parents else 512 << 20
-    return mapped_hash_index_budget(hosts, ceiling=ceiling) // (2 if bidirectional else 1)
+    available = (mapped_hash_index_budget(hosts, ceiling=(1 << 63) - 1)
+                 if include_parents else mapped_hash_index_budget(hosts))
+    return available // (2 if bidirectional else 1)
 
 
 def _proposal(rows, window, first, bidirectional):
