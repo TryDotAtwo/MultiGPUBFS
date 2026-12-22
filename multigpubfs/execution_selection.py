@@ -3527,14 +3527,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             now = monotonic()
-            # No usable prefix from either the certified direct launch or
-            # its reference. Spend the remaining time on longer trials.
+            # A committed reference prefix by itself cannot be compared
+            # against a direct launch that never returned a layer. Keep
+            # the prefix as evidence and give finalists longer trials.
             if (adaptive_cold_screen and index == 2 and len(order) > 3
-                    and base in order[:2] and any(_direct_counts_arm(k) for k in order[:2])
-                    and len(evidence["attempts"]) == 2 and all(
-                        a.get("reason") == "PILOT_DEADLINE" and a.get("wall_seconds", 0) >= 2
-                        for a in evidence["attempts"])):
-                evidence["screening_stop"] = "NO_COMMITTED_DIRECT_OR_REFERENCE_PREFIX"
+                    and direct_first and order[1] == base and not product_screen
+                    and len(evidence["attempts"]) == 2
+                    and evidence["attempts"][0].get("reason") == "PILOT_DEADLINE"
+                    and all(a.get("reason") in _PILOT_TIMEOUTS and (a.get("wall_seconds") or 0) >= 2
+                            for a in evidence["attempts"])):
+                evidence["screening_stop"] = "NO_COMPARABLE_DIRECT_PREFIX"
                 evidence["screening_deferred_candidates"] = list(order[index:])
                 break
             if (pull_cohort and pull_cohort.get("evidence_key") == "mixed_pull_schedule"
@@ -5247,7 +5249,10 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         return winner, dict(screening, candidates=list(candidates),
                             screening_deferred_candidates=[key for key in candidates if key not in tried],
                             final_round_skipped="COMPLETE_LAYOUT_LAUNCH_OVERHEAD")
-    if bounded_screen:
+    if bounded_screen and screening.get("screening_stop") == "NO_COMPARABLE_DIRECT_PREFIX":
+        tried = {a["candidate"] for a in screening["attempts"]}
+        screening["screening_deferred_candidates"] = [key for key in candidates if key not in tried]
+    elif bounded_screen:
         screened = product_screen if screening.get("completed_product_screen") else screen_candidates
         screening["screening_deferred_candidates"] = [key for key in candidates if key not in screened]
     if screening["status"] in {"SMALL_EXACT_GRAPH", "SMALL_NATIVE_COMPLETE", "ARCHIVE_QUOTA_PREFIX"}:
