@@ -255,3 +255,36 @@ separately at 5535e6c with 2,520 states. The two archives include the
 actual benchmark scripts, the first policy's regressions and the retry
 decisions for [matching and chord](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/0c6e05e592dd62edcf27da64396aff12ecd67376/runs/bayes-852f8a2-a-20261224)
 and [reflection and two swaps](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/d02848d71a6f56574230e157c542b29609fdbaf4/runs/bayes-852f8a2-b-20261224).
+
+### Keeping a live traversal at the observation deadline
+
+In local balanced counts, a certified fixed allocation with a synchronous
+commit callback can price an extension before releasing its frontier.
+The callback uses two committed blocks and charges replay to the stop
+branch. Only a positive estimated gain under both noise assumptions
+extends the soft deadline, once, inside the original screening budget.
+The estimate assumes the remaining domain is reachable. Its probability
+calibration is unverified. Explicit depth, archive, cluster and capacity
+recovery paths do not use this extension.
+
+One warm installed API pair per case compared 0ab4e78 to ef0b919 on
+the same host within each family, with the same SM86 r2 runtime and two
+RTX 3060 devices. Times include selection and result reuse.
+
+| Action | n,k | API seconds | Native seconds | Committed layers at extension |
+| --- | --- | --- | --- | --- |
+| Matching | 17,8 | 14.434 → 9.052 | 7.417 → 7.438 | 90 |
+| Matching | 15,5 | 15.416 → 10.076 | 8.186 → 8.230 | 80 |
+| Matching | 17,9 | 2.303 → 2.273 | 0.872 → 0.883 | none |
+| Chord | 17,8 | 15.675 → 10.314 | 8.080 → 8.120 | 85 |
+| Chord | 15,5 | 16.903 → 11.663 | 9.164 → 9.181 | 75 |
+| Chord | 17,9 | 2.859 → 2.853 | 0.919 → 0.913 | none |
+
+All pairs matched layer counts, n!/k!, per-device sampled peaks and bytes
+sent. Five matched terminal hashes. Matching (17,8) matched saved samples
+only. All six selected the same backend, so these measurements establish
+avoided replay within that backend. They do not validate cross-backend
+ranking or speed transfer to different hardware.
+Archived inputs and measurements are available for
+[matching](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/17639082630785bacff76735abf1eab4d90ca5dd/runs/transfer-ef0b919-a-20261224)
+and [chord](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/8dfc081e69a1c65020a298cd112a90cb56fbe288/runs/transfer-ef0b919-b-20261224).
