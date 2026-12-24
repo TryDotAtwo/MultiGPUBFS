@@ -120,11 +120,11 @@ class LocalPilotResult:
         self._capacity = {}
         self._capacity_remaining = 64 << 20
 
-    def capture_capacity(self, graph, key, target, report):
+    def capture_capacity(self, graph, key, target, report, *, fixed_completion=False):
         """Retain complete local counts on the output filesystem without copying."""
         from .execution_selection import _FULL_REASONS
 
-        if (key in self._capacity or self.started or report.get("status") != "COMPLETE"
+        if (key in self._capacity or (self.started and not fixed_completion) or report.get("status") != "COMPLETE"
                 or report.get("reason") not in _FULL_REASONS or report.get("state_archive") is not None
                 or "external_trial" in report or not report.get("states_sha256")
                 or not (target / "states.json").is_file() or target.is_symlink()):

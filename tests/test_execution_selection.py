@@ -340,6 +340,50 @@ def test_complete_allocation_survives_short_prefix_race(preset):
     assert not confirms_execution(selection, production)
 
 
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_path, preset):
+    from contextlib import ExitStack
+    from hashlib import sha256
+    from multigpubfs.production_selection import LocalPilotResult, require_native_selection
+    from multigpubfs._topspin import _LAYER_CAPACITY
+
+    graph = _binary_graph(40)
+    allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=1 << 40, bits=3,
+                      owner_ends=[1 << 34, 1 << 35], allocated_bytes_by_rank=[1 << 34] * 2)
+    calls = []
+    with ExitStack() as stack:
+        pilot = LocalPilotResult(stack, tmp_path / "out")
+
+        def launch(key, target, depth, end):
+            calls.append((key, depth))
+            if key == "current":
+                return _prefix_report(depth, 0.01)
+            assert key == "fixed"
+            complete = depth == _LAYER_CAPACITY - 1
+            row = dict(_prefix_report(40 if complete else depth, 0.2),
+                       graph_digest=graph.digest(), orbit_full_domain_allocation=allocation,
+                       topspin_rank_domain=1 << 40, orbit_full_domain_certified=True)
+            if complete:
+                target.mkdir()
+                (target / "states.json").write_bytes(b"[]")
+                row.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED", states_sha256=sha256(b"[]").hexdigest())
+                pilot.capture_capacity(graph, key, target, row, fixed_completion=preset == "balanced")
+            elif preset == "balanced":
+                pilot.capture(key, target, row)
+            return row
+
+        candidates = ("current", "fixed", "cold1", "cold2")
+        selected, decision = choose_execution(
+            graph, candidates, preset, monotonic() + 110, launch, fixed_orbits=("fixed",),
+            first_probe="fixed" if preset == "balanced" else None, capture_counts=pilot.capture_counts,
+        )
+        assert selected == "fixed" and decision["speed_status"] == "UNVERIFIED"
+        require_native_selection(decision, dict.fromkeys(candidates, True))
+        assert pilot.publish(decision)["layer_sizes"] == _layers(40)
+        assert calls[-2:] == [("fixed", 32), ("fixed", _LAYER_CAPACITY - 1)]
+        assert (tmp_path / "out" / "states.json").read_bytes() == b"[]"
+
+
 def test_fixed_finalist_finishes_without_racing_an_unbounded_history():
     from multigpubfs.execution_selection import _compare_execution
     graph = _binary_graph()

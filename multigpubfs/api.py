@@ -2009,6 +2009,12 @@ class BfsSession:
                                     actual["physical_work_identity"] = physical_work_identity(
                                         graph.digest(), actual, save_all_states=save_all_states,
                                     )
+                                if preset == "balanced" and retain_counts and key in orbit_requests:
+                                    from ._topspin import _LAYER_CAPACITY
+
+                                    if depth == _LAYER_CAPACITY - 1:
+                                        local_pilot.capture_capacity(graph, key, target, actual, fixed_completion=True)
+                                        return actual
                                 if preset == "maxmemory" and retain_counts:
                                     local_pilot.capture_capacity(graph, key, target, actual)
                                 if preset == "balanced" and not save_all_states:

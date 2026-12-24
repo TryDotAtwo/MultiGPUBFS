@@ -3358,7 +3358,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None, capture_counts=None,
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
-                     adaptive_cold_screen=False, retry_direct=None, fixed_trial=None):
+                     adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=()):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3792,6 +3792,49 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     and type(allocation.get("domain")) is int and allocation["domain"] >= sum(sizes)
                     and allocation.get("allocated_bytes_by_rank") and allocation.get("owner_ends")):
                 attempt["fixed_domain"] = allocation
+            # A cheap, fully allocated arm may exhaust the graph for the
+            # price of one cold challenger. Preserve its original timing if the
+            # extra launch times out. Never rank that longer prefix as a peer.
+            if (candidate in early_arenas and attempt.get("fixed_domain")
+                    and "early_completion" not in evidence and not any(done for _, done in observed)
+                    and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == depth + 1
+                    and report.get("status") == "INCOMPLETE" and not cpu_full
+                    and report.get("graph_digest") == graph.digest()
+                    and 0 < attempt["wall_seconds"] <= _COLD_PILOT_SLOT_SECONDS / 3
+                    and deadline - monotonic() >= 3 * _COLD_PILOT_SLOT_SECONDS):
+                from ._topspin import _LAYER_CAPACITY
+
+                begin = monotonic()
+                end = begin + _COLD_PILOT_SLOT_SECONDS
+                probe = evidence["early_completion"] = dict(candidate=candidate, budget_seconds=end - begin)
+                try:
+                    with profile_budget(end), TemporaryDirectory(dir=directory, prefix="exhaust-") as arm:
+                        full = launch(candidate, Path(arm) / "result", _LAYER_CAPACITY - 1, end)
+                except (ProfileBudgetExpired, TimeoutExpired, PilotWallDeadline):
+                    probe["reason"] = "PILOT_DEADLINE"
+                except (NativeGraphAdmissionError, FrontierUnavailable) as error:
+                    probe["reason"] = type(error).__name__
+                else:
+                    probe["reason"] = full.get("reason")
+                    if full.get("status") == "COMPLETE" and full.get("reason") in _FULL_REASONS:
+                        layers = tuple(full["layer_sizes"])
+                        if (not layers or any(type(n) is not int or n <= 0 for n in layers)
+                                or sum(layers) != allocation["domain"]
+                                or full.get("orbit_full_domain_certified") is not True
+                                or full.get("topspin_rank_domain") != allocation["domain"]
+                                or full.get("orbit_full_domain_allocation") != allocation):
+                            raise RuntimeError("FIXED_DOMAIN_COMPLETION_MISMATCH")
+                        _check_prefix(layers, True, known, cpu_full)
+                        for prefix, exhausted in observed:
+                            _check_prefix(layers, True, prefix, exhausted)
+                        fixed_trial = dict(selected=candidate, matched_layer_sizes=sizes,
+                                           selected_fixed_domain=allocation)
+                        report, sizes, complete = full, layers, True
+                        attempt = dict(candidate=candidate, reason=full["reason"], fixed_domain=allocation,
+                                       wall_seconds=monotonic() - begin, last_depth=len(layers) - 1)
+                        evidence["attempts"].append(attempt)
+                finally:
+                    probe["wall_seconds"] = monotonic() - begin
             if fixed_trial and candidate == fixed_trial["selected"]:
                 _check_prefix(sizes, complete, tuple(fixed_trial["matched_layer_sizes"]), False)
                 if complete:
@@ -5347,12 +5390,18 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         screen_depth = pilot_depth or _PILOT_DEPTH
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
+        early_arenas=(fixed_orbits if capture_counts is not None and not save_all_states
+                      and (first_probe is None or first_probe in fixed_orbits)
+                      and pilot_depth is None and not admitted_fallback
+                      and not product_screen and len(screen_candidates) >= 4 else ()),
         adaptive_cold_screen=(preset == "balanced" and not save_all_states and not has_certified_extension
                               and not product_screen and first_probe not in candidates),
         pilot_depth=screen_depth, product_screen=product_screen, adaptive_layout_screen=(
             adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
         ), **options,
     )
+    if screening.get("final_round_skipped") == "COMPLETE_FIXED_DOMAIN":
+        return winner, dict(screening, candidates=list(candidates), seconds=monotonic() - started)
     if reuse_finished:
         # Preserve independent second samples for close full-run races.
         cached = options["completed_pilots"]
