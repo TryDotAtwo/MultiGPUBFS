@@ -124,7 +124,14 @@ jobs:
                 row['native_binary_source_commit'], row['cuda_library_source_commit'])
           print('GPU acceptance is separate from this artifact publication.')
           PY
+          # A pre-pushed lightweight tag already binds the checked package.
+          # Avoid asking the release API to create a ref on an older commit.
+          target_args=(--target "$PACKAGE_SOURCE")
+          if tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha)"; then
+            [[ "$tag_sha" == "$PACKAGE_SOURCE" ]]
+            target_args=(--verify-tag)
+          fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --target "$PACKAGE_SOURCE" --title "Matched $TARGET runtime candidate" \
+            "${target_args[@]}" --title "Matched $TARGET runtime candidate" \
             --notes-file "$RUNNER_TEMP/runtime-pair-notes.md" --prerelease
           gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist-runtime-pair/*
