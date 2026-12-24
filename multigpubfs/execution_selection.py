@@ -5485,7 +5485,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     # round can be reordered or supply evidence for an early decision.
     pressure_orbits = tuple(k for k in (fixed_orbits or local_orbits) if k in screen_candidates)
     if (not save_all_states and not admitted_fallback and pilot_depth is None
-            and not product_screen and screen_candidates[0] == candidates[0]
+            and not product_screen and domain_floor == (dense_domains or {}).get("ranked_dense")
             and first_probe in (None, "dihedral_dense") and "dihedral_dense" in pressure_orbits):
         pressure = _orbit_pressure_order(screen_candidates, pressure_orbits, dense_domains or {}, capacity_inventory)
     winner, screening = _compare_execution(

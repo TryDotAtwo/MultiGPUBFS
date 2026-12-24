@@ -459,15 +459,21 @@ def test_pressure_screen_measures_arena_and_reference_before_deferring_variants(
 
     candidates = (base, "dihedral_dense", "hash_affine_packed_permutation",
                   "ranked_dense", "ranked_dense_grouped")
-    kw = {"fixed_orbits" if base == "current" else "local_orbits": ("dihedral_dense",)}
+    if base == "current":
+        # Seven cold slots. The remaining orbits are catalogued but
+        # cannot be required to have measurements in this round.
+        candidates += ("ranked_dense_owner", "hash_dedup_alternate_compact",
+                       "dihedral_dense_2bit", "dihedral_dense_packed3bit")
+    kw = {"fixed_orbits" if base == "current" else "local_orbits":
+          tuple(k for k in candidates if k.startswith("dihedral_dense"))}
     selected, report = choose_execution(
         graph, candidates, preset, monotonic() + 110, launch, **kw,
         first_probe="dihedral_dense" if preset == "balanced" else None,
-        dense_domains={"ranked_dense": domain, "ranked_dense_grouped": domain},
+        dense_domains={k: domain for k in candidates if k.startswith("ranked_dense")},
         capacity_inventory=[{"free_bytes": 1 << 62}] * 2, capture_counts=lambda *args: False)
     assert selected == "dihedral_dense" and report["speed_status"] == "UNVERIFIED"
     assert len(calls) == 3 and calls[-1] == "ranked_dense"
-    assert report["screening_deferred_candidates"] == ["hash_affine_packed_permutation", "ranked_dense_grouped"]
+    assert report["screening_deferred_candidates"] == [k for k in candidates if k not in calls]
     require_native_selection(report, dict.fromkeys(candidates, True))
 
 
