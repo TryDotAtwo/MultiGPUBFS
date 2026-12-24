@@ -3611,6 +3611,23 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             now = monotonic()
+            # Avoid setting the API peak with a wider pilot when a packed
+            # arena already covers this domain. Keep the wider trial next
+            # unless the ordinary bitmap actually refuses admission.
+            if (pressure_screen and preset == "maxmemory" and candidate == "dihedral_dense_3bit"
+                    and index + 1 < len(order) and order[index + 1] == "ranked_dense"
+                    and base in reports and "dihedral_dense" in reports):
+                packed = reports["dihedral_dense"]
+                proof = packed.get("fixed_domain") or {}
+                layers = packed.get("layer_sizes") or ()
+                if (proof.get("bits") == 2 and proof.get("domain") == pressure_screen["domain"]
+                        and layers == reports[base].get("layer_sizes") and len(layers) >= 3
+                        and layers[-1] > layers[-2] and proof["domain"] > 100 * sum(layers)
+                        and all(r.get("scope") == "MATCHED_PREFIX" and not r.get("comparison_excluded")
+                                for r in (packed, reports[base]))):
+                    order[index:index + 2] = ["ranked_dense", candidate]
+                    candidate = order[index]
+                    evidence["bitmap_before_wide_arena"] = True
             # A committed reference prefix by itself cannot be compared
             # against a direct launch that never returned a layer. Keep
             # the prefix as evidence and give finalists longer trials.

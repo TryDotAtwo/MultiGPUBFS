@@ -464,6 +464,9 @@ def test_pressure_screen_measures_arena_and_reference_before_deferring_variants(
         # cannot be required to have measurements in this round.
         candidates += ("ranked_dense_owner", "hash_dedup_alternate_compact",
                        "dihedral_dense_2bit", "dihedral_dense_packed3bit")
+    if preset == "maxmemory":
+        allocation.update(bits=2, allocated_bytes_by_rank=[2 << 60] * 2)
+        candidates = (*candidates[:2], "dihedral_dense_3bit", *candidates[2:])
     kw = {"fixed_orbits" if base == "current" else "local_orbits":
           tuple(k for k in candidates if k.startswith("dihedral_dense"))}
     selected, report = choose_execution(
@@ -473,6 +476,8 @@ def test_pressure_screen_measures_arena_and_reference_before_deferring_variants(
         capacity_inventory=[{"free_bytes": 1 << 62}] * 2, capture_counts=lambda *args: False)
     assert selected == "dihedral_dense" and report["speed_status"] == "UNVERIFIED"
     assert len(calls) == 3 and calls[-1] == "ranked_dense"
+    if preset == "maxmemory":
+        assert report["bitmap_before_wide_arena"]
     assert report["screening_deferred_candidates"] == [k for k in candidates if k not in calls]
     require_native_selection(report, dict.fromkeys(candidates, True))
 
