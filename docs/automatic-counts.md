@@ -345,3 +345,43 @@ semicircle. Its position and the rank of the remaining multiset fill
 exactly half a normal separation block. The other separations keep their
 ordinary rank. Older libraries lack the antipodal capability and cannot
 admit this plan. The table above predates the codec.
+
+## Antipodal codec and conditional continuation on two RTX 3060s
+
+All rows used the same physical host and the SM86 dev75 candidate manifest
+(native-runtime-sm86-20261224-r3), installed from GitHub with automatic
+balanced counts. Each traversal used a fresh session with a warmup. The API
+timer includes selection. A returned pilot also contributes its BFS time to
+selection. Each row is one full traversal, with no uncertainty interval.
+
+| Graph (16,6) | Revision | API s | Selection s | Native BFS s | Peak bytes by GPU | Candidate bytes |
+|---|---|---:|---:|---:|---|---:|
+| Chord | 815b0db | 35.855 | 33.536 | 1.438 | 10737811456 / 10737811456 | 1436774400 |
+| Chord | 83d0653 | 3.344 | 2.714 | 1.819 | 6396641280 / 6396641280 | 45158400 |
+| Matching | 815b0db | 299.673 | 63.434 | 235.265 | 7327776768 / 7338262528 | 247973806032 |
+| Matching | 83d0653 | 76.611 | 52.841 | 22.200 | 6778322944 / 6778322944 | 8492252144 |
+| Matching | 324aa44 | 23.679 | 23.001 | 22.040 | 6396641280 / 6396641280 | 8492252144 |
+| Reflection | 83d0653 | 20.509 | 19.738 | 18.788 | 6396641280 / 6396641280 | 8451717104 |
+| Reflection | 324aa44 | 20.450 | 19.692 | 18.834 | 6396641280 / 6396641280 | 8451717104 |
+
+The [codec comparison](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/5f385705c0e924f9ecfaccfc43e6c0c365011f3e/runs/transfer-83d0653-a-20261224)
+matched every layer and the complete final sets on Chord and Matching.
+The baseline used generic bitmap execution. The new route used the
+antipodal codec. CUDA hashes matched. The orbit backend did not report
+an executable hash. Traffic counts logical candidate bytes from the
+returned traversal only. The baseline counters were extracted from the
+matching per-rank reports after execution. NCCL metadata is separate.
+These are sampled per-device memory peaks, not simultaneous sums.
+
+The [Matching continuation comparison](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/260afcad946bea4a0fd257f3f512d239fd6bc594/runs/extension-324aa44-20261224)
+used the same 83d0653 observation as its reference. Both decisions saw
+25,164,988,589 expanded states at layer count 98. The older policy stopped
+on a 0.460 s layer against a 0.421 s threshold, then repeated the traversal.
+The revised model prices false stops under two noise assumptions and uses
+the remaining live window without reserving time twice. It extended the
+existing traversal by up to 7.49 s. Returning this result saved 52.93 s
+of API time, including avoided alternative pilots. The modeled gain of
+19.09–19.44 s covered replay only. This single observation cannot calibrate
+the forecast. On the [Reflection comparison](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/1bf0969aa7dbe9ae88e0b96333eaf7d5cb7046f6/runs/reflection-324aa44-20261224)
+both runs finished before the extension decision. Both comparisons matched
+layer sizes, complete terminal set hashes, candidate bytes and CUDA hashes.
