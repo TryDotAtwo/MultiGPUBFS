@@ -103,6 +103,17 @@ _WIDE_PORTFOLIO_MIN = 8
 # Isolated two-rank pilots can spend about five seconds in admission and
 # worker startup on a 3060 host before the BFS has reported comparable work.
 _COLD_PILOT_SLOT_SECONDS = 5.5
+
+
+def _growing_beyond_block(sizes, domain):
+    """Would another observed block still leave unvisited address space?"""
+    if len(sizes) < 3 or sizes[-1] <= sizes[-2]:
+        return False
+    width = len(sizes) // 2
+    earlier, later = sum(sizes[-2 * width:-width]), sum(sizes[-width:])
+    return earlier > 0 and (domain - sum(sizes)) * earlier > later * later
+
+
 # Below the comparison floor no timing pair can qualify. For larger, still
 # small traversals stop only when the observed launch dominates a full BFS.
 _SMALL_COMPLETE_STATE_LIMIT = 1 << 16
@@ -3622,7 +3633,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 layers = packed.get("layer_sizes") or ()
                 if (proof.get("bits") == 2 and proof.get("domain") == pressure_screen["domain"]
                         and layers == reports[base].get("layer_sizes") and len(layers) >= 3
-                        and layers[-1] > layers[-2] and proof["domain"] > 100 * sum(layers)
+                        and _growing_beyond_block(layers, proof["domain"])
                         and all(r.get("scope") == "MATCHED_PREFIX" and not r.get("comparison_excluded")
                                 for r in (packed, reports[base]))):
                     order[index:index + 2] = ["ranked_dense", candidate]
@@ -3805,8 +3816,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                              == pressure_screen["domain"])
                                         for k, r in reports.items())):
                             sizes = reports[base]["layer_sizes"]
-                            if (len(sizes) >= 3 and sizes[-1] > sizes[-2]
-                                    and pressure_screen["domain"] > 100 * sum(sizes)):
+                            if _growing_beyond_block(sizes, pressure_screen["domain"]):
                                 evidence["screening_stop"] = "SPARSE_FIXED_ARENA_BITMAP_REFUSED"
                                 evidence["screening_deferred_candidates"] = list(order[index + 1:])
                                 break
@@ -3863,31 +3873,23 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     and deadline - monotonic() >= 3 * _COLD_PILOT_SLOT_SECONDS):
                 from .pilot_value import completion_decision
 
-                completion_budget = not (pressure_screen and allocation["domain"] == pressure_screen["domain"]
-                                         and allocation["domain"] > 100 * sum(sizes))
+                cold = sum(k not in reusable for k in order[index + 1:])
                 forecast = completion_decision(sizes, report.get("layer_committed_seconds"),
                                                allocation["domain"], attempt["wall_seconds"],
-                                               _COLD_PILOT_SLOT_SECONDS)
+                                               _COLD_PILOT_SLOT_SECONDS, remaining=deadline - monotonic(),
+                                               screening_cost=cold * attempt["wall_seconds"])
+                window = (forecast or {}).get("window") if preset == "balanced" else None
+                completion_budget = not pressure_screen or bool(forecast and forecast["decision"] == "TRY_COMPLETION")
                 if forecast is not None:
                     # Sparse rates alone cannot rule out a fast dense phase.
                     # Keep the first bounded observation until calibrated.
                     attempt["bayesian_completion"] = dict(forecast, scheduled=completion_budget,
-                                                          policy="OBSERVE_FIRST")
+                                                          policy="CONDITIONAL_WINDOW")
+                if window and completion_budget:
+                    attempt["bayesian_window"] = window
             if completion_budget:
                 from ._topspin import _LAYER_CAPACITY
 
-                window = None
-                if (preset == "balanced" and candidate == "dihedral_dense"
-                        and len(allocation["allocated_bytes_by_rank"]) == 2
-                        and not save_all_states and capture_counts is not None):
-                    from .pilot_value import completion_window
-
-                    cold = sum(k not in reusable for k in order[index + 1:])
-                    window = completion_window(allocation["domain"], attempt["wall_seconds"],
-                                               _COLD_PILOT_SLOT_SECONDS, deadline - monotonic(),
-                                               cold * attempt["wall_seconds"])
-                    if window:
-                        attempt["bayesian_window"] = window
                 begin = monotonic()
                 end = min(deadline, begin + (window["seconds"] if window else _COLD_PILOT_SLOT_SECONDS))
                 probe = evidence["early_completion"] = dict(candidate=candidate, budget_seconds=end - begin)
@@ -4335,6 +4337,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 commit = _seconds(committed[-1] - committed[0])
                 if commit is not None:
                     stamps[candidate] = committed
+                    if not complete and len(sizes) >= 5:
+                        mid = len(sizes) // 2
+                        attempt["commit_blocks"] = [committed[mid] - committed[0],
+                                                    committed[-1] - committed[mid]]
             timed = reason in _TIME_REASONS and commit is not None and preset == "balanced"
             if not complete and (report.get("status") != "INCOMPLETE" or not (capped or timed)):
                 continue
@@ -5392,7 +5398,7 @@ def _prefer_allocated_history(screen, winner, finalists, orbits, domains, *, cap
     proof = decision["selected_fixed_domain"]
     sizes = decision["matched_layer_sizes"]
     if (proof.get("scope") != "FIXED_DEVICE_ARENAS" or len(sizes) < 3
-            or sizes[-1] <= sizes[-2] or proof["domain"] <= 100 * sum(sizes)):
+            or not _growing_beyond_block(sizes, proof["domain"])):
         return None
     if capacity:
         # Skip the timed completion retry only if the prefix choice also
@@ -5428,7 +5434,7 @@ def _diverse_prefix_finalists(screen, ordered, controls, domains, depth):
     dense = []
     for key, row in rows.items():
         proof = row.get("fixed_domain") or {}
-        if proof.get("scope") == "FIXED_DEVICE_ARENAS" and proof.get("domain", 0) > 100 * sum(sizes):
+        if proof.get("scope") == "FIXED_DEVICE_ARENAS" and _growing_beyond_block(sizes, proof.get("domain", 0)):
             fixed.append(key)
         elif key in domains or row.get("bitmap_domain_by_rank"):
             dense.append(key)
@@ -5779,6 +5785,22 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         final_order = [control, *(key for key in final_order if key != control
                                   and slow.isdisjoint(_comparison_group(key, dependencies)))]
         screening["excluded_from_final_by_elapsed_time"] = sorted(slow)
+    if (preset == "balanced" and not save_all_states and not admitted_fallback
+            and pilot_depth is None and late_probe is None and not product_screen
+            and not options.get("completed_pilots") and not has_certified_extension
+            and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"):
+        from .pilot_value import rank_challengers
+
+        dependencies = _comparison_controls(candidates, excluded=excluded)
+        protected = set(_comparison_group(winner, dependencies)) | {candidates[0], winner}
+        optional = [k for k in final_order if k not in protected and not dependencies.get(k)
+                    and not any(k in group for group in dependencies.values())]
+        scores = rank_challengers(screening["attempts"], winner, optional)
+        if len(scores) > 1:
+            ranked_probes = sorted(scores, key=lambda k: -scores[k]["saving_per_second"])
+            queue = iter(ranked_probes)
+            final_order = [next(queue) if k in scores else k for k in final_order]
+            screening["bayesian_challengers"] = dict(anchor=winner, scores=scores, order=ranked_probes)
     finalists = final_order[:_FINAL_PILOT_COUNT]
     if reuse_finished and len(options.get("completed_pilots", {})) > 1:
         # Keep the existing cold-launch limit. Previously a complete

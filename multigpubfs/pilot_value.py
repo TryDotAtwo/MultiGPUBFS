@@ -85,7 +85,40 @@ def choose_probe(weights, losses, probes, budget, *, horizon=2):
     return solve([i for i in range(n) if prior[i]], tuple(probes), budget, horizon)
 
 
-def completion_decision(sizes, stamps, domain, wall, slot):
+def rank_challengers(rows, winner, ordered):
+    """Price one equal-work comparison against the measured leader.
+
+    Model log relative time as persistent but noisy. The first half
+    sets the prior, the second updates it. Price a further block at the
+    observed launch cost. This ranks optional probes only.
+    """
+    arms = {r["candidate"]: r for r in rows if r.get("commit_blocks")
+            and r.get("scope") == "MATCHED_PREFIX" and not r.get("comparison_excluded")
+            and not r.get("capacity_stop") and not r.get("admission")}
+    anchor = arms.get(winner)
+    if not anchor or min(anchor["commit_blocks"]) <= 0:
+        return {}
+    first, last = anchor["commit_blocks"]
+    scores = {}
+    for key in ordered:
+        row = arms.get(key)
+        if not row or key == winner or row["layer_sizes"] != anchor["layer_sizes"]:
+            continue
+        a, b = row["commit_blocks"]
+        wall = row.get("wall_seconds")
+        if min(a, b) <= 0 or not wall or wall < a + b:
+            continue
+        before, now = log(a / first), log(b / last)
+        spread = max(log(2), abs(now - before))
+        grid = (before - spread, before, before + spread)
+        weights = posterior((1, 2, 1), [exp(-.5 * ((now - x) / spread) ** 2) for x in grid])
+        saving = fsum(p * max(0., last * (1 - exp(x))) for p, x in zip(weights, grid))
+        scores[key] = dict(expected_block_saving=saving, launch_seconds=wall,
+                           saving_per_second=saving / wall)
+    return scores
+
+
+def completion_decision(sizes, stamps, domain, wall, slot, *, remaining=None, screening_cost=None):
     """Price one optional reusable counts launch from a certified arena.
 
     Condition on the earlier block to set the scale. The later block is
@@ -129,11 +162,13 @@ def completion_decision(sizes, stamps, domain, wall, slot):
     # Compare two noise scales and both frontier priors. If the sign is
     # unstable, preserve the pre-existing schedule.
     decisions = []
+    scenarios = []
     for noise in (log(1.5), log(3)):
         likelihood = [exp(-0.5 * (delta / noise) ** 2) for delta in residuals]
         mixture = posterior([1.] * len(fractions), likelihood)
         for weight in (0.25, 0.75):
             weights = tuple(p * q for p in mixture for q in (weight, 1 - weight))
+            scenarios.append(weights)
             done = tuple(t <= slot for t in times)
             probe = Probe("complete", done, tuple(min(t, slot) for t in times), done)
             # Cancel the common subsequent execution cost on failure.
@@ -144,10 +179,15 @@ def completion_decision(sizes, stamps, domain, wall, slot):
             decisions.append(dict(reuse_probability=success, probe=choice["probe"],
                                   gain_seconds=success * wall - (1 - success) * slot))
     actions = {d["probe"] for d in decisions}
+    window = None
+    if remaining and screening_cost and remaining >= 4 * slot:
+        # Use the same posterior under both noise scales. Keep a bounded
+        # observation even when a sparse prefix predicts no dense speedup.
+        window = completion_window(times, scenarios, slot, remaining, screening_cost)
     return dict(model="frontier_cost_v1", calibration="UNVERIFIED",
                 decision=("KEEP_SCHEDULE" if len(actions) > 1 else
                           "TRY_COMPLETION" if "complete" in actions else "CONTINUE_SCREEN"),
-                block_layers=width, input_rows=[x, y], seconds=[early, late],
+                window=window, block_layers=width, input_rows=[x, y], seconds=[early, late],
                 slot_seconds=slot, assumed_next_launch_seconds=wall,
                 reuse_probability_range=[min(d["reuse_probability"] for d in decisions),
                                          max(d["reuse_probability"] for d in decisions)],
@@ -155,21 +195,21 @@ def completion_decision(sizes, stamps, domain, wall, slot):
                                    max(d["gain_seconds"] for d in decisions)])
 
 
-def completion_window(domain, wall, slot, remaining, screening_cost):
+def completion_window(predictions, scenarios, slot, remaining, screening_cost):
     """Compare first deadlines including the option of a fresh, conditional retry.
 
-    Weak throughput prior from the two-rank fixed dihedral counts trials.
     Model a noisy rate estimate after censoring. Reprice the actual restart
     from measured blocks, never from the predicted observation.
     """
     if remaining < 4 * slot or screening_cost <= 0:
         return None
-    rates = (.25, .5, 1., 2., 4., 8.)
-    times = tuple(wall + domain * r * 1e-9 for r in rates for _ in range(3))
-    signals = tuple(i + error for i in range(len(rates)) for error in (-1, 0, 1))
+    # Beyond the deadline every action falls back. Cancel the common
+    # production tail there to avoid numerical loss in the comparison.
+    times = tuple(min(t, remaining) for t in predictions for _ in range(3))
+    signals = tuple(round(log(t / slot, 2)) + error for t in predictions for error in (-1, 0, 1))
     caps = (slot, 2 * slot, min(3 * slot, remaining / 3))
     rows = []
-    for prior in ((1, 4, 8, 3, 1, 1), (1, 2, 5, 5, 2, 1)):
+    for prior in scenarios:
         weights = tuple(p * q for p in prior for q in (1, 2, 1))
         costs = []
         for cap in caps:
@@ -177,7 +217,7 @@ def completion_window(domain, wall, slot, remaining, screening_cost):
             cost = fsum(w * (t if ok else cap) for w, t, ok in zip(weights, times, done))
             left = (remaining - cap) / 2
             for signal in set(signals):
-                ids = [i for i, s in enumerate(signals) if s == signal and not done[i]]
+                ids = [i for i, s in enumerate(signals) if s == signal and weights[i] and not done[i]]
                 if not ids:
                     continue
                 # A failed launch loses the entire cap. Screen only if
@@ -195,9 +235,16 @@ def completion_window(domain, wall, slot, remaining, screening_cost):
         rows.append(costs)
     gains = [min(row[0] - row[i] for row in rows) for i in range(len(caps))]
     best = max(range(len(caps)), key=gains.__getitem__)
+    # If every scenario misses the observation window, the prefix
+    # cannot distinguish a fast dense phase from a long tail. Bound the
+    # extra spend by one slot and the cost of the pending launches.
+    # A restart can waste the first cap; a miss wastes the extension.
+    uncertain = min(predictions) > max(caps)
+    seconds = min(2 * slot, slot + screening_cost) if uncertain else caps[best]
     return dict(model="conditional_window_v1", calibration="UNVERIFIED",
-                seconds=caps[best], caps=list(caps), expected_seconds=rows,
-                min_gain_seconds=gains[best], assumed_screen_seconds=screening_cost)
+                seconds=seconds, caps=list(caps), expected_seconds=rows,
+                unsupported_tail=uncertain, min_gain_seconds=None if uncertain else gains[best],
+                assumed_screen_seconds=screening_cost)
 
 
 def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost):
