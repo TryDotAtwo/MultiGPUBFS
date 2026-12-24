@@ -64,6 +64,11 @@ def measure(family, n, k, preset, reference):
             assert earlier["status"] == "COMPLETE"
             for field in ("graph", "preset", "layer_sizes"):
                 assert row[field] == earlier[field], field
+            hashes = (row["terminal_states_sha256"], earlier["terminal_states_sha256"])
+            if all(hashes):
+                assert hashes[0] == hashes[1], "terminal states"
+            else:
+                print(key, "TERMINAL_HASH_UNAVAILABLE", flush=True)
 
 
 if __name__ == "__main__":

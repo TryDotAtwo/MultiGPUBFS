@@ -205,3 +205,53 @@ Both traversals matched all 110 reference counts and agreed on the
 29 terminal states, 10,532 messages and 18,360,483,832 transmitted
 bytes. The lower physical peak applies to the whole API call. Both
 versions completed, so this pair cannot establish increased capacity.
+
+### Pricing a retry after a time limit
+
+The balanced and maxmemory selectors can try to finish a counts-only
+pilot in a certified, fully allocated arena. In 852f8a2 the initial
+5.5 s attempt keeps the previous eligibility rules. Early estimates
+in `bayesian_completion` are diagnostic. At db9a341 an early prediction
+suppressed cheap completions on two matching graphs, increasing API
+time from 2.86 to 58.62 s and from 5.40 to 45.17 s. Sparse layers were
+poor predictors of dense traversal speed.
+
+A soft timeout can return actual committed layers. Given a matching
+certified domain, `completion_retry` divides that work into two blocks
+of roughly equal numbers of expanded states. The first sets the time
+scale. The second updates a discrete distribution of per-state costs.
+An optional fresh launch must have positive expected savings under two
+noise assumptions and use at most half the remaining screening time.
+The model charges the whole restart. Only verified exhaustion can
+replace production. The price of continuing the screen is estimated
+from remaining cold slots and the measured first launch. This estimate
+is uncalibrated. No graph names, benchmark answers or GPU names enter
+the decision. Production currently uses one-step decisions. Conditional
+two-probe planning is covered by model tests only.
+
+The table gives elapsed seconds for the public balanced counts API on
+two RTX 3060s. Each comparison used the same physical host, warm-up,
+graph and SM86 r2 runtime with 09f11fa and 852f8a2. Each cell is one pair.
+Matching and reflection were development inputs. The policy was frozen
+before running chord and two swaps. All four families use the same
+dihedral arena implementation.
+
+| n, k | Matching | Reflection | Chord | Two swaps |
+| --- | --- | --- | --- | --- |
+| 12, 1 | 2.19 → 2.28 | 1.58 → 1.69 | — | — |
+| 13, 1 | 5.40 → 5.33 | 4.43 → 4.46 | — | — |
+| 13, 2 | — | — | 4.45 → 4.55 | 4.80 → 4.79 |
+| 13, 3 | 2.86 → 2.87 | 2.17 → 2.12 | — | — |
+| 15, 6 | — | — | 3.63 → 3.61 | 3.41 → 3.48 |
+| 15, 5 | 50.19 → 15.87 | 87.53 → 14.38 | 56.65 → 17.05 | 90.49 → 18.21 |
+
+Only the final row needed the extra launch. All 14 pairs matched every
+layer count and the expected total n!/k!. Seven pairs had matching
+nonempty terminal hashes. Six more had matching saved state samples on
+the reflection/two-swaps host. Matching (13,1) lacks a terminal check.
+For two swaps, the original small warm-up was refused. Both timed builds
+used the reflection warm-up instead. The original warm-up completed
+separately at 5535e6c with 2,520 states. The two archives include the
+actual benchmark scripts, the first policy's regressions and the retry
+decisions for [matching and chord](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/0c6e05e592dd62edcf27da64396aff12ecd67376/runs/bayes-852f8a2-a-20261224)
+and [reflection and two swaps](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/d02848d71a6f56574230e157c542b29609fdbaf4/runs/bayes-852f8a2-b-20261224).
