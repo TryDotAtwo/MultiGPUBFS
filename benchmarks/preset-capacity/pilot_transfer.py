@@ -19,6 +19,13 @@ def make(family, n, k):
     # The cycle and the swap generate every permutation. The reflection
     # and direction of the cycle change the search layers.
     moves = [base[1:] + base[:1], base[::-1], [1, 0, *base[2:]]]
+    if family == "chord":
+        # Reflections i -> -i and i -> 1-i generate all translations.
+        # The chord spans two positions, coprime to the odd degrees here.
+        moves = [[(axis - i) % n for i in base] for axis in (0, 1)]
+        moves.append([2, 1, 0, *base[3:]])
+    elif family == "two_swaps":
+        moves.extend([base[-1:] + base[:-1], [0, 2, 1, *base[3:]]])
     return GraphDefinition.permutation(moves, base[:n-k] + [n-k] * k)
 
 
@@ -61,11 +68,13 @@ def measure(family, n, k, preset, reference):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("family", choices=["matching", "reflection"])
+    parser.add_argument("family", choices=["matching", "reflection", "chord", "two_swaps"])
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--preset", choices=["balanced", "maxmemory"], default="balanced")
     args = parser.parse_args()
     if any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ):
         raise RuntimeError("Clear native overrides")
-    for n, k in ((12, 1), (13, 3), (13, 1), (15, 5)):
+    cases = (((13, 2), (15, 6), (15, 5)) if args.family in ("chord", "two_swaps")
+             else ((12, 1), (13, 3), (13, 1), (15, 5)))
+    for n, k in cases:
         measure(args.family, n, k, args.preset, args.reference)

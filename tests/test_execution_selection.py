@@ -508,6 +508,21 @@ def test_optional_completion_uses_only_observed_work_and_preserves_uncertainty()
     assert completion_decision(sizes, stamps, 20000, 1., 5.5)["decision"] == "CONTINUE_SCREEN"
 
 
+def test_completion_after_timeout_charges_restart_and_preserves_screen_budget():
+    from multigpubfs.pilot_value import completion_retry
+
+    sizes = [1] * 81
+    stamps = [i / 20 for i in range(81)]
+    # Four seconds of committed work, one of startup. Without a checkpoint
+    # the proposed deadline must pay that same cost again.
+    decision = completion_retry(sizes, stamps, 100, 5., 32., 6.)
+    assert 5. < decision["seconds"] <= 16.
+    assert min(decision["net_seconds_range"]) > 0
+    assert completion_retry(sizes, stamps, 100, 5., 9., 6.) is None
+    assert completion_retry(sizes, stamps, 100, 5., 32., 0.) is None
+    assert completion_retry(sizes, stamps, 10000, 5., 32., 6.) is None
+
+
 def test_sparse_history_shortcut_requires_memory_refusal_and_no_dense_finalist():
     from multigpubfs.execution_selection import _prefer_allocated_history
 
