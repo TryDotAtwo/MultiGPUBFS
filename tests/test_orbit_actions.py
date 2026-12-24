@@ -163,3 +163,43 @@ def test_reachable_blocks_match_direct_orbit_and_keep_allocation(start):
     request.update(dihedral_abi=2, owner_ends=[request["rank_domain"] // (2*n)],
                    guarded_minimum_bytes_by_rank=[1024])
     assert admitted_live_domains(["arbitrary"], {"arbitrary": request}) == {"arbitrary": len(seen)}
+
+
+@pytest.mark.parametrize("start,stride", [
+    ([0, 1, 2, 3, 4, 4], 2),
+    ([0, 1, 2, 3, 4, 5, 6, 6], 2),
+    (list(range(9)), 3),
+    ([0, 1, 2, 3, 4, 4, 5, 5], 4),
+])
+def test_block_codec_matches_every_reachable_state(start, stride, monkeypatch):
+    from multigpubfs import _topspin
+    n = len(start)
+    moves = [[(axis - i) % n for i in range(n)] for axis in (0, 1)]
+    moves.append(_transposition(n, 0, stride))
+    graph = GraphDefinition.permutation(moves, start)
+    request = _topspin.dihedral_request(graph, None)
+    monkeypatch.setattr(_topspin, "_frontier_dependency", lambda *_: (None, "cuda"))
+    probe = dict(dihedral_abi=2, block_codec=False)
+    monkeypatch.setattr(_topspin, "_invoke", lambda *_: probe)
+    args = graph, None, {}, (0, 1), request, [dict(free_bytes=1 << 30)] * 2
+    ordinary = _topspin.admit_frontier(*args, v2_available=True)
+    assert ordinary["rank_domain"] == request["rank_domain"]
+    probe["block_codec"] = True
+    compact = _topspin.admit_frontier(*args, v2_available=True)
+    domain = compact["rank_domain"]
+    assert compact["block_codec"]["stride"] == stride
+    assert compact["owner_ends"][-1] * 2*n == domain < ordinary["rank_domain"]
+    assert compact["guarded_minimum_bytes_by_rank"] < ordinary["guarded_minimum_bytes_by_rank"]
+    pending = [tuple(start[i] for i in request["coordinates"])]
+    seen = set(pending)
+    while pending:
+        state = pending.pop()
+        for move in request["rotation_moves"]:
+            target = tuple(state[i] for i in move)
+            if target not in seen:
+                seen.add(target)
+                pending.append(target)
+    decoded = _topspin._decode_ids(list(range(domain)), domain, start,
+                                   compact["rank_layout"], domain, compact)
+    assert domain == len(seen)
+    assert set(map(tuple, decoded)) == seen

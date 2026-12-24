@@ -195,6 +195,9 @@ def dihedral_request(graph, max_seconds):
                "ring_capacity": 0, "max_seconds": normalize(max_seconds)}
     if orbit.start_tokens is not None:
         request.update(rank_layout="dihedral_multiset", start_tokens=orbit.start_tokens, token_labels=orbit.labels)
+    blocks = orbit.block_codec(graph.start)
+    if blocks is not None:
+        request["block_candidate"] = blocks
     return request
 
 
@@ -284,6 +287,11 @@ _Cancel = ct.CFUNCTYPE(ct.c_int, ct.c_void_p)
 
 
 def _dihedral_function(library, request):
+    if request.get("block_codec"):
+        function = getattr(library, "mgbfs_dihedral_blocks_v1", None)
+        if function is None:
+            raise FrontierUnavailable("DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: missing residue block codec")
+        return function, 2
     if (request.get("start_tokens") is not None and request["n"] % 2 == 0
             and not hasattr(library, "mgbfs_dihedral_antipodal_v1")):
         raise FrontierUnavailable("DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: missing antipodal codec")
@@ -386,7 +394,7 @@ def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=
     widths = ((_ORBIT_WIDTH_OPTIONS[explicit],) if explicit is not None else
               (2, 3) if memory_preset == "maxmemory" else (3, 2))
     needs_antipodal = request.get("start_tokens") is not None and request["n"] % 2 == 0
-    if v2_available and not needs_antipodal:
+    if v2_available and not needs_antipodal and not request.get("block_candidate"):
         # key-info already loaded and queried this CUDA library. The actual
         # traversal verifies the selected ABI again before it allocates.
         abi = 2
@@ -394,6 +402,13 @@ def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=
         _, library = _frontier_dependency(native, env)
         probe = _invoke(dict(request, library=library, devices=devices, probe_abi=True), env, deadline)
         abi, dihedral_modes = probe["dihedral_abi"], probe.get("dihedral_modes", 0)
+        blocks = request.get("block_candidate")
+        if blocks and probe.get("block_codec") and abi == 2:
+            domain = request["orbit_reachable_states"]
+            request = dict(request, rank_layout="dihedral_blocks", block_codec=blocks,
+                           start_tokens=blocks["start_tokens"], token_labels=blocks["token_labels"],
+                           ambient_rank_domain=request["rank_domain"], rank_domain=domain,
+                           allocated_rank_domain=domain, rotation_full_domain=True)
     return _admit_widths(request, inventory, widths, abi, dihedral_modes)
 
 
@@ -524,7 +539,8 @@ def _native_call(request):
         if orbit == "dihedral":
             function, abi = _dihedral_function(library, request)
             if request.get("probe_abi"):
-                return {"dihedral_abi": abi, "dihedral_modes": _arena_flags(library) if abi >= 2 else 0}
+                return {"dihedral_abi": abi, "dihedral_modes": _arena_flags(library) if abi >= 2 else 0,
+                        "block_codec": hasattr(library, "mgbfs_dihedral_blocks_v1")}
             if abi < request.get("dihedral_abi", 1):
                 raise FrontierUnavailable("DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: live library changed after planning")
         else:
@@ -545,6 +561,9 @@ def _native_call(request):
                 committed = (u64 * request.get("pilot_layers", _LAYER_CAPACITY))()
                 rotation_types.extend((ct.POINTER(u64), ct.POINTER(u64)))
                 rotation_args.extend((owner_ends, committed))
+                if request.get("block_codec"):
+                    rotation_types.append(u32)
+                    rotation_args.append(request["block_codec"]["stride"])
     v3 = function is not None
     if not v3:
         function = getattr(library, "mgbfs_topspin_traverse_v2", None)
@@ -737,6 +756,11 @@ def _decode_ids(ids, count, labels, rank_layout, rank_domain, request=None):
         raise RuntimeError("TOPSPIN_FRONTIER_INVALID_TERMINAL_IDS")
     states = []
     for identifier in ids:
+        if rank_layout == "dihedral_blocks":
+            from .orbit_actions import decode_block_id
+
+            states.append(list(decode_block_id(identifier, request["block_codec"])))
+            continue
         if rank_layout == "dihedral_multiset":
             from .orbit_actions import decode_dihedral_multiset_id
 
@@ -902,6 +926,9 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         report["orbit_crossing_generators"] = len(request["rotation_moves"]) - request["orbit_local_generators"]
         report["orbit_full_domain_certified"] = full_domain
         report["orbit_reachable_states"] = reachable
+        if request.get("block_codec"):
+            report["orbit_block_stride"] = request["block_codec"]["stride"]
+            report["ambient_rank_domain"] = request["ambient_rank_domain"]
         allocation = _fixed_dihedral_allocation(request, native_result, len(devices))
         if allocation is not None:
             report["orbit_full_domain_allocation"] = allocation

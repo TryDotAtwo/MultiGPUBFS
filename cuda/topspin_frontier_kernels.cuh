@@ -35,6 +35,14 @@ struct DihedralMultiset {
     uint64_t suffix_count = 0;
 };
 
+struct DihedralBlocks {
+    static constexpr Word capacity = dihedral_degree_limit / 2;
+    Word stride = 0, distances = 0;
+    uint64_t size = 1;
+    uint64_t counts[capacity]{};
+    Word radix[capacity]{};
+};
+
 template<Layout layout>
 constexpr bool alternating_layout = layout == Layout::alternating || layout == Layout::alternating_even;
 
@@ -632,12 +640,12 @@ struct DihedralTokens {
     using Storage = std::conditional_t<(N <= 16), uint64_t, uint8_t[N]>;
     Storage values{};
 
-    __device__ __forceinline__ void set(int position, Word token) {
+    __host__ __device__ __forceinline__ void set(int position, Word token) {
         if constexpr (N <= 16) values |= uint64_t(token) << (4 * position);
         else values[position] = uint8_t(token);
     }
 
-    __device__ __forceinline__ Word get(Word position) const {
+    __host__ __device__ __forceinline__ Word get(Word position) const {
         if constexpr (N <= 16) return (values >> (4 * position)) & 15;
         else return values[position];
     }
@@ -672,7 +680,7 @@ __device__ __forceinline__ DihedralTokens<N> decode_dihedral_ring(Ring<N, Layout
 }
 
 template<int N>
-__device__ __forceinline__ Word dihedral_token(const DihedralTokens<N>& packed, Word position,
+__host__ __device__ __forceinline__ Word dihedral_token(const DihedralTokens<N>& packed, Word position,
                                               Word anchor, bool reversed) {
     const Word slot = reversed ? (N + anchor - position) % N : (N + position - anchor) % N;
     return packed.get(slot);
@@ -842,10 +850,74 @@ __device__ __forceinline__ Word rotate_mask_left(Word mask, Word shift) {
     return ((mask << shift) | (mask >> (N - shift))) & all_phases<N>;
 }
 
-template<int N, bool Multiset = false, bool Colored = false>
+// The canonical frame fixes token zero at the origin. Exactly one of
+// the two signs of the separation occurs in the distance mask. The
+// remaining coordinates are independent multiset digits, one per block.
+template<int N>
+__host__ __device__ inline uint64_t block_destination(
+    const DihedralTokens<N>& packed, Word phase, Word distance, const uint8_t* move,
+    const uint8_t* inverse, const DihedralBlocks& blocks) {
+    const Word anchor = phase % N;
+    const Word second = (anchor + (phase >= N ? N - distance : distance)) % N;
+    const Word origin = inverse[anchor];
+    const Word delta = (N + inverse[second] - origin) % N;
+    const bool reverse = !(blocks.distances & (1u << delta));
+    const Word next = reverse ? N - delta : delta;
+    Word lower = blocks.distances & ((1u << next) - 1);
+    Word ordinal = 0;
+    for (; lower; lower &= lower - 1) ++ordinal;
+    uint64_t ring = ordinal;
+    for (Word b = blocks.stride; b-- > 0;) {
+        uint64_t counts = blocks.counts[b], span = blocks.radix[b], digit = 0;
+        Word left = N / blocks.stride - (b == 0) - (b == next % blocks.stride);
+        for (Word pos = b; pos < N && left > 1; pos += blocks.stride) {
+            if (!pos || pos == next) continue;
+            const Word physical = (origin + (reverse ? N - pos : pos)) % N;
+            const Word token = dihedral_token<N>(packed, move[physical], anchor, phase >= N);
+            dihedral_rank_digit(token, left--, counts, span, digit);
+        }
+        ring = ring * blocks.radix[b] + digit;
+    }
+    return ring * (2 * N) + origin + (reverse ? N : 0);
+}
+
+template<int N>
+__device__ inline DihedralTokens<N> decode_block_ring(uint64_t ring, const DihedralBlocks& blocks,
+                                                     Word& distance) {
+    Word choices = blocks.distances;
+    for (Word index = Word(ring / blocks.size); index; --index) choices &= choices - 1;
+    distance = __ffs(choices) - 1;
+    DihedralTokens<N> packed;
+    packed.set(distance, 1);
+    for (Word b = 0; b < blocks.stride; ++b) {
+        Word span = blocks.radix[b], digit = Word(ring % span);
+        ring /= span;
+        uint64_t counts = blocks.counts[b];
+        Word left = N / blocks.stride - (b == 0) - (b == distance % blocks.stride);
+        for (Word pos = b; pos < N; pos += blocks.stride) {
+            if (!pos || pos == distance) continue;
+            for (uint64_t mask = counts; mask;) {
+                const Word shift = (__ffsll(mask) - 1) & ~3u;
+                const Word width = span * Word((counts >> shift) & 15) / left;
+                if (digit < width) {
+                    packed.set(pos, 2 + shift / 4);
+                    counts -= uint64_t{1} << shift;
+                    span = width;
+                    --left;
+                    break;
+                }
+                digit -= width;
+                mask &= ~(uint64_t{15} << shift);
+            }
+        }
+    }
+    return packed;
+}
+
+template<int N, bool Multiset = false, bool Colored = false, bool Blocked = false>
 __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* current_bits,
                                 Ring<N, Layout::dihedral> offset, Word count, RotationMoves moves,
-                                DihedralMultiset multiset) {
+                                DihedralMultiset multiset, DihedralBlocks blocks) {
     constexpr auto layout = Layout::dihedral;
     using Mask = PhaseMask<2 * N>;
     const Word thread = blockIdx.x * block_size + threadIdx.x;
@@ -876,13 +948,17 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
             }
             discovered = admit<N, false, layout, Colored>(owner, ring, within);
             if (moves.count) {
-                const Word distance = Multiset ? Word(ring / multiset.suffix_count) + 1 : 0;
-                const auto packed = Multiset ? decode_dihedral_multiset_ring<N>(ring, multiset, distance)
+                Word distance = Multiset ? Word(ring / multiset.suffix_count) + 1 : 0;
+                const auto packed = Blocked ? decode_block_ring<N>(ring, blocks, distance)
+                                    : Multiset ? decode_dihedral_multiset_ring<N>(ring, multiset, distance)
                                              : decode_dihedral_ring<N>(ring);
                 while (phases) {
                     const Word phase = first_phase(phases);
                     for (Word move = 0; move < moves.count; ++move) {
-                        const auto id = Multiset
+                        const auto id = Blocked
+                            ? Identity<N, layout>(block_destination<N>(packed, phase, distance, moves.move[move],
+                                                                       moves.inverse[move], blocks))
+                            : Multiset
                             ? dihedral_multiset_destination<N>(packed, phase, distance, moves.move[move],
                                                                 moves.inverse[move], multiset)
                             : dihedral_destination<N>(packed, phase, moves.move[move], moves.inverse[move]);

@@ -149,6 +149,18 @@ MGBFS_TOPSPIN_EXPORT int mgbfs_dihedral_traverse_v2(
     uint32_t move_count, const uint32_t* start_tokens, const uint64_t* owner_ends,
     uint64_t* committed_ns);
 
+// Like v2 with a certified residue-class product instead of an ambient
+// multiset rank. The first two tokens are unique orientation anchors.
+MGBFS_TOPSPIN_EXPORT int mgbfs_dihedral_blocks_v1(
+    uint32_t n, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity_per_device, uint64_t* layer_counts,
+    uint32_t layer_capacity, uint64_t* penultimate_ids, uint64_t* terminal_ids,
+    uint32_t terminal_capacity, MgbfsTopspinResultV1* result, int (*cancel)(void*),
+    void* cancel_context, char* error, size_t error_capacity, uint64_t* allocated_bytes_by_rank,
+    uint64_t* sampled_used_bytes_by_rank, uint32_t metric_capacity, const uint32_t* permutations,
+    uint32_t move_count, const uint32_t* start_tokens, const uint64_t* owner_ends,
+    uint64_t* committed_ns, uint32_t stride);
+
 #ifdef __cplusplus
 }
 #endif

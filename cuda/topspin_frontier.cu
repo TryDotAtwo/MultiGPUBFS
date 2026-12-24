@@ -58,6 +58,8 @@ struct Request {
     Word slot_capacity = transport_capacity;
     const RotationMoves* rotation = nullptr;
     DihedralMultiset multiset;
+    DihedralBlocks blocks;
+    const Word* block_start = nullptr;
     uint64_t root_id = 0;
     const uint64_t* owner_ends = nullptr;
     OwnerIntervals owner_intervals{};
@@ -291,16 +293,17 @@ struct Rank {
         if (amount) {
             if constexpr (layout == Layout::dihedral) {
                 static_assert(!Sparse, "dihedral traversal uses a Dense frontier");
-                const bool multiset = request.multiset.suffix_count != 0;
-                if constexpr (N >= 5) {
-                    if (multiset) {
+                if (request.blocks.stride) {
+                    expand_dihedral<N, false, TwoBit, true><<<grid(amount), block_size, 0, stream>>>(
+                        owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, request.blocks);
+                } else if (request.multiset.suffix_count) {
+                    if constexpr (N >= 5) {
                         expand_dihedral<N, true, TwoBit><<<grid(amount), block_size, 0, stream>>>(
-                            owner(), bitmaps[current_bank], offset, amount, *request.rotation, request.multiset);
+                            owner(), bitmaps[current_bank], offset, amount, *request.rotation, request.multiset, {});
                     }
-                }
-                if (!multiset) {
+                } else {
                     expand_dihedral<N, false, TwoBit><<<grid(amount), block_size, 0, stream>>>(
-                        owner(), bitmaps[current_bank], offset, amount, *request.rotation, {});
+                        owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, {});
                 }
             } else if (request.rotation) {
                 if constexpr (!Sparse && N >= 3 && N <= rotation_degree_limit
@@ -1021,13 +1024,73 @@ void dispatch_parity(Word n, bool two_bit, Request request, uint64_t* layers, Wo
 }
 
 template<int N>
+uint64_t prepare_dihedral_blocks(Request& request) {
+    auto& blocks = request.blocks;
+    const Word stride = blocks.stride;
+    const Word* start = request.block_start;
+    if (!start || stride < 2 || stride >= N || N % stride || !request.rotation->count)
+        throw std::invalid_argument("Invalid dihedral block stride");
+    // A move must take entire classes to classes, inducing only a shift
+    // or a reflection on them. The built-in dihedral steps do so already.
+    for (Word m = 0; m < request.rotation->count; ++m) {
+        const auto* row = request.rotation->move[m];
+        bool forward = true, backward = true;
+        for (Word i = 0; i < N; ++i) {
+            forward &= row[i] % stride == (row[0] + i) % stride;
+            backward &= row[i] % stride == (row[0] + N - i) % stride;
+        }
+        if (!forward && !backward) throw std::invalid_argument("Non-dihedral block action");
+    }
+    Word first = 0, second = 0;
+    Word multiplicity[N]{};
+    for (Word i = 0; i < N; ++i) {
+        if (start[i] >= N) throw std::invalid_argument("Invalid block token");
+        ++multiplicity[start[i]];
+        if (!start[i]) first = i;
+        if (start[i] == 1) second = i;
+    }
+    if (multiplicity[0] != 1 || multiplicity[1] != 1)
+        throw std::invalid_argument("Block anchors must be unique");
+    const Word distance = (N + second - first) % N;
+    const Word residue = distance % stride;
+    const bool symmetric = 2 * residue % stride == 0;
+    if (symmetric && N % 2 == 0 && (N / 2) % stride == residue)
+        throw std::invalid_argument("Block anchors can become antipodal");
+    DihedralTokens<N> packed;
+    uint8_t identity[N];
+    for (Word i = 0; i < N; ++i) {
+        identity[i] = uint8_t(i);
+        const Word token = start[(first + i) % N];
+        packed.set(i, token);
+        if (token >= 2) blocks.counts[i % stride] += uint64_t{1} << dihedral_label_shift(token);
+    }
+    Word choices = 0;
+    for (Word i = 1; i < N; ++i) {
+        if (i % stride != residue || (symmetric && 2*i >= N)) continue;
+        blocks.distances |= 1u << i;
+        ++choices;
+    }
+    for (Word b = 0; b < stride; ++b) {
+        if (symmetric && blocks.counts[b] != blocks.counts[(stride - b) % stride])
+            throw std::invalid_argument("Ambiguous block orientation");
+        Word radix = Word(factorial(N / stride - (b == 0) - (b == residue)));
+        for (Word t = 2; t < N; ++t) radix /= Word(factorial(dihedral_label_count(blocks.counts[b], t)));
+        blocks.radix[b] = radix;
+        blocks.size *= radix;
+    }
+    request.root_id = block_destination<N>(packed, first, distance, identity, identity, blocks);
+    return choices * blocks.size;
+}
+
+template<int N>
 void dispatch_dihedral(Request request, uint64_t* layers, Word capacity,
                        MgbfsTopspinResultV1& result) {
     constexpr uint64_t rings = ring_count<N, Layout::dihedral>;
     static_assert(rings <= UINT64_MAX / max_devices);
     static_assert(factorial(N) <= UINT64_MAX / rotation_off_ring_limit);
     const auto multiset = request.multiset.suffix_count;
-    const auto ambient_rings = multiset ? (N - 1) * multiset / 2 : rings;
+    const auto ambient_rings = request.blocks.stride ? prepare_dihedral_blocks<N>(request)
+                               : multiset ? (N - 1) * multiset / 2 : rings;
     request.rings = request.rotation->count ? ambient_rings : 1;
     if (request.owner_ends) {
         bool uniform = true;
@@ -1229,7 +1292,7 @@ static int traverse_native(
     uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity, bool modern,
     const uint32_t* permutations = nullptr, uint32_t move_count = 0, bool dihedral = false,
     const uint32_t* multiset_start = nullptr, const uint64_t* owner_ends = nullptr,
-    uint64_t* committed_ns = nullptr) {
+    uint64_t* committed_ns = nullptr, uint32_t block_stride = 0) {
     using namespace mgbfs::topspin;
     if (error && error_capacity) error[0] = '\0';
     try {
@@ -1271,7 +1334,10 @@ static int traverse_native(
             RotationMoves rotation;
             const bool even = parse_rotations(n, permutations, move_count, rotation, dihedral);
             request.rotation = &rotation;
-            if (multiset_start) parse_dihedral_multiset(n, multiset_start, request);
+            if (block_stride) {
+                request.blocks.stride = block_stride;
+                request.block_start = multiset_start;
+            } else if (multiset_start) parse_dihedral_multiset(n, multiset_start, request);
             switch (n) {
                 case 3: dispatch_rotations<3>(request, even, dihedral, layers, layer_capacity, *result); break;
                 case 4: dispatch_rotations<4>(request, even, dihedral, layers, layer_capacity, *result); break;
@@ -1409,6 +1475,25 @@ extern "C" int mgbfs_dihedral_traverse_v2(
                            penultimate_ids, terminal_ids, terminal_capacity, result, cancel, context, error,
                            error_capacity, allocated_by_rank, sampled_by_rank, metric_capacity, true,
                            permutations, move_count, true, start_tokens, owner_ends, committed_ns);
+}
+
+extern "C" int mgbfs_dihedral_blocks_v1(
+    uint32_t n, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint64_t* penultimate_ids, uint64_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity,
+    uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity,
+    const uint32_t* permutations, uint32_t move_count, const uint32_t* start_tokens,
+    const uint64_t* owner_ends, uint64_t* committed_ns, uint32_t stride) {
+    if (!permutations || !move_count || !start_tokens || !stride ||
+        (mode != MGBFS_TOPSPIN_DENSE && packed_field_bits(mode) == 1)) {
+        if (error && error_capacity) std::snprintf(error, error_capacity, "invalid dihedral block parameters");
+        return 1;
+    }
+    return traverse_native(n, 1, mode, devices, device_count, warmups, ring_capacity, layers, layer_capacity,
+                           penultimate_ids, terminal_ids, terminal_capacity, result, cancel, context, error,
+                           error_capacity, allocated_by_rank, sampled_by_rank, metric_capacity, true,
+                           permutations, move_count, true, start_tokens, owner_ends, committed_ns, stride);
 }
 
 extern "C" int mgbfs_topspin_traverse_v1(
