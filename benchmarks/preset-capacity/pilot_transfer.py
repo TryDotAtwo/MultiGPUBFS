@@ -1,0 +1,70 @@
+"""Cross-family, unforced API comparison. Run in separate baseline and candidate directories."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+from time import perf_counter
+
+from multigpubfs import GraphDefinition, open_session
+from multigpubfs.gpu_memory import sample_local_peak
+from rapaport_auto import graph
+
+
+def make(family, n, k):
+    if family == "matching":
+        return graph(n, k)
+    base = list(range(n))
+    # The cycle and the swap generate every permutation. The reflection
+    # and direction of the cycle change the search layers.
+    moves = [base[1:] + base[:1], base[::-1], [1, 0, *base[2:]]]
+    return GraphDefinition.permutation(moves, base[:n-k] + [n-k] * k)
+
+
+def measure(family, n, k, preset, reference):
+    g = make(family, n, k)
+    key = f"{family}-{n}-{k}-{preset}"
+    with open_session(gpus=2, output_root=Path(key).resolve()) as session:
+        def run(case):
+            return session.traverse(case, preset=preset, save_all_states=False, max_seconds=240)
+
+        assert sum(run(make(family, 7, 2)).report["layer_sizes"]) == 2520
+        with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
+            start = perf_counter()
+            result = run(g)
+            wall = perf_counter() - start
+        report = result.report
+        selection = report.get("execution_selection") or {}
+        peak.pop("pci_bus_ids_by_rank", None)
+        row = dict(graph=g.digest(), preset=preset, api_s=wall, peak=peak,
+                   pilot_s=selection.get("pilot_selection_seconds_this_call"),
+                   selected=selection.get("selected"), skipped=selection.get("final_round_skipped"),
+                   attempts=[{k: a.get(k) for k in ("candidate", "reason", "wall_seconds", "bayesian_completion")}
+                             for a in selection.get("attempts", [])],
+                   **{k: report.get(k) for k in ("status", "layer_sizes", "bfs_seconds", "sent_bytes",
+                                                 "sent_messages", "terminal_states_sha256")})
+        path = Path(key + ".json")
+        path.write_text(json.dumps(row))
+        print(key, wall, row["pilot_s"], row["skipped"],
+              [a["bayesian_completion"]["decision"] for a in row["attempts"] if a["bayesian_completion"]],
+              flush=True)
+        assert result.bfs_completed and sum(row["layer_sizes"]) == math.factorial(n) // math.factorial(k)
+        assert not peak.get("error")
+        if reference:
+            earlier = json.loads((reference / path).read_text())
+            assert earlier["status"] == "COMPLETE"
+            for field in ("graph", "preset", "layer_sizes"):
+                assert row[field] == earlier[field], field
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("family", choices=["matching", "reflection"])
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--preset", choices=["balanced", "maxmemory"], default="balanced")
+    args = parser.parse_args()
+    if any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ):
+        raise RuntimeError("Clear native overrides")
+    for n, k in ((12, 1), (13, 3), (13, 1), (15, 5)):
+        measure(args.family, n, k, args.preset, args.reference)
