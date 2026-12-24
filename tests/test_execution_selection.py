@@ -347,9 +347,9 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
     from multigpubfs.production_selection import LocalPilotResult, require_native_selection
     from multigpubfs._topspin import _LAYER_CAPACITY
 
-    graph = _binary_graph(40)
-    allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=1 << 40, bits=3,
-                      owner_ends=[1 << 34, 1 << 35], allocated_bytes_by_rank=[1 << 34] * 2)
+    graph = _binary_graph(None)
+    allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=1 << 64, bits=3,
+                      owner_ends=[1 << 58, 1 << 59], allocated_bytes_by_rank=[1 << 58] * 2)
     calls = []
     with ExitStack() as stack:
         pilot = LocalPilotResult(stack, tmp_path / "out")
@@ -360,9 +360,9 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
                 return _prefix_report(depth, 0.01)
             assert key == "fixed"
             complete = depth == _LAYER_CAPACITY - 1
-            row = dict(_prefix_report(40 if complete else depth, 0.2),
+            row = dict(_prefix_report(64 if complete else depth, 0.2),
                        graph_digest=graph.digest(), orbit_full_domain_allocation=allocation,
-                       topspin_rank_domain=1 << 40, orbit_full_domain_certified=True)
+                       topspin_rank_domain=1 << 64, orbit_full_domain_certified=True)
             if complete:
                 target.mkdir()
                 (target / "states.json").write_bytes(b"[]")
@@ -379,7 +379,7 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
         )
         assert selected == "fixed" and decision["speed_status"] == "UNVERIFIED"
         require_native_selection(decision, dict.fromkeys(candidates, True))
-        assert pilot.publish(decision)["layer_sizes"] == _layers(40)
+        assert pilot.publish(decision)["layer_sizes"] == _layers(64)
         assert calls[-2:] == [("fixed", 32), ("fixed", _LAYER_CAPACITY - 1)]
         assert (tmp_path / "out" / "states.json").read_bytes() == b"[]"
 
