@@ -385,13 +385,30 @@ constexpr uint64_t factorial(uint32_t n) {
     return n < 2 ? 1 : n * factorial(n - 1);
 }
 
-template<uint32_t Position, uint32_t StateBytes>
-__device__ __forceinline__ void unrank_13(uint64_t rank, uint32_t remaining,
-                                         const int64_t* symbols, Output<StateBytes>& output) {
-    constexpr uint64_t ways = factorial(12 - Position);
-    const uint32_t symbol = select_bit(remaining, uint32_t(rank / ways));
-    output.write(Position, symbols[symbol]);
-    if constexpr (Position < 12) unrank_13<Position + 1>(rank % ways, remaining ^ (1u << symbol), symbols, output);
+__device__ __forceinline__ uint32_t relative_order_digit(
+    uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t&);
+
+// 20! is the largest factorial representable by an unsigned 64-bit
+// ordinal. Share the constant-divisor suffix across all supported degrees.
+template<bool Relative, uint32_t Places, uint32_t StateBytes>
+__device__ __forceinline__ bool unrank_distinct(
+    uint32_t elements, uint64_t rank, uint32_t remaining, uint32_t owner,
+    const int64_t* symbols, Output<StateBytes>& output) {
+    if (Places <= elements) {
+        constexpr uint64_t ways = factorial(Places - 1);
+        uint32_t symbol;
+        if constexpr (Relative) {
+            symbol = relative_order_digit(elements, Places, ways, remaining, owner, rank);
+        } else {
+            symbol = select_bit(remaining, uint32_t(rank / ways));
+            rank %= ways;
+        }
+        output.write(elements - Places, symbols[symbol]);
+        remaining ^= 1u << symbol;
+    }
+    if constexpr (Places > 1)
+        return unrank_distinct<Relative, Places - 1>(elements, rank, remaining, owner, symbols, output);
+    return rank == 0;
 }
 
 template<uint32_t StateBytes>
@@ -556,9 +573,10 @@ __device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateByt
         rank = expanded;
         if (rank >= domain.total) return false;
     }
-    if (domain.distinct == 13 && domain.elements == 13 && domain.total == factorial(13)) {
-        unrank_13<0>(rank, (1u << 13) - 1, domain.symbols, output);
-        return true;
+    if (domain.distinct == domain.elements && domain.elements && domain.elements <= 20 &&
+        domain.total == mgbfs_bitmap_factorials[domain.elements]) {
+        return unrank_distinct<false, 20>(domain.elements, rank, (1u << domain.elements) - 1,
+                                          0, domain.symbols, output);
     }
     if (!(domain.distinct & 0x80000000u)) return unrank_component(domain, rank, nullptr, output);
     const uint32_t components = domain.distinct & 0x7fffffffu;
@@ -613,35 +631,12 @@ __device__ __forceinline__ uint32_t relative_order_digit(
     return symbol;
 }
 
-template<uint32_t Position, uint32_t StateBytes>
-__device__ __forceinline__ void unrank_relative_order_13(
-    uint64_t rank, uint32_t remaining, uint32_t owner,
-    const int64_t* symbols, Output<StateBytes>& output) {
-    constexpr uint32_t places = 13 - Position;
-    const uint32_t symbol = relative_order_digit(13, places, factorial(places - 1), remaining, owner, rank);
-    output.write(Position, symbols[symbol]);
-    if constexpr (Position < 12) {
-        unrank_relative_order_13<Position + 1>(rank, remaining ^ (1u << symbol), owner, symbols, output);
-    }
-}
-
 template<uint32_t StateBytes>
 __device__ bool unrank_relative_order(BitmapDeviceDomain domain, uint64_t rank,
                                       uint32_t owner, Output<StateBytes>& output) {
-    if (rank >= domain.total / 2) return false;
-    uint32_t remaining = (1u << domain.elements) - 1;
-    if (domain.elements == 13) {
-        unrank_relative_order_13<0>(rank, remaining, owner, domain.symbols, output);
-        return true;
-    }
-    for (uint32_t position = 0; position < domain.elements; ++position) {
-        const uint32_t places = domain.elements - position;
-        const uint32_t symbol = relative_order_digit(domain.elements, places,
-            mgbfs_bitmap_factorials[places - 1], remaining, owner, rank);
-        remaining ^= 1u << symbol;
-        output.write(position, domain.symbols[symbol]);
-    }
-    return rank == 0;
+    if (domain.elements < 2 || domain.elements > 20 || rank >= domain.total / 2) return false;
+    return unrank_distinct<true, 20>(domain.elements, rank, (1u << domain.elements) - 1,
+                                     owner, domain.symbols, output);
 }
 
 template<uint32_t StateBytes, bool Colored>

@@ -52,6 +52,13 @@ def test_optional_route_never_overrides_existing_settings(world, tune, env, caps
     assert _csr_route_environment(env, reason) is env
 
 
+def test_packet_batch_for_multiple_remote_destinations_keeps_stock_route():
+    env = {"MGBFS_SEGMENT_CSR_SENDER_FILTER": "device"}
+    policy = _csr_route_policy(env, 3, "auto", CAPS)
+    assert policy == "AUTO_PACKET_BATCH"
+    assert _csr_route_environment(env, policy) == {**env, PACKET: "auto"}
+
+
 @pytest.mark.parametrize("env", [
     {PACKET: "0"},
     {"MGBFS_SEGMENT_PACKET_ROUTE_LOOKAHEAD": "1"},

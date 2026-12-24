@@ -972,6 +972,29 @@ void dispatch(Word mode, const Request& request, uint64_t* layers, Word capacity
     throw std::invalid_argument("TopSpin factorial rank domain is unsupported beyond n=13");
 }
 
+constexpr bool parity_ring_fits(Word n) {
+    uint64_t rings = 1;
+    for (Word i = 2; i <= n / 2; ++i) {
+        if (i > 2) rings *= i;
+        if (i > 2 && i < n / 2) rings *= i;
+        if (rings > UINT32_MAX) return false;
+    }
+    return true;
+}
+
+constexpr bool parity_arena_supported(Word n, Word k) {
+    // The two colour classes have odd length. A reversal of 8m+1
+    // positions acts by an even permutation in each. Beyond half=9
+    // the two alternating factorials overflow the ring index.
+    return n % 4 == 2 && k > 1 && k < n - 1 && k % 8 == 1 && parity_ring_fits(n);
+}
+
+constexpr bool has_parity_action(Word n) {
+    for (Word k = 2; k < n - 1; ++k)
+        if (parity_arena_supported(n, k)) return true;
+    return false;
+}
+
 template<int N, bool TwoBit>
 void dispatch_parity_dense(Request request, uint64_t* layers, Word capacity,
                            MgbfsTopspinResultV1& result) {
@@ -979,6 +1002,22 @@ void dispatch_parity_dense(Request request, uint64_t* layers, Word capacity,
     static_assert(ring_count<N, layout> <= UINT32_MAX);
     request.rings = ring_count<N, layout>;
     run<N, false, layout, TwoBit>(request, layers, capacity, result);
+}
+
+template<int N = 2>
+void dispatch_parity(Word n, bool two_bit, Request request, uint64_t* layers, Word capacity,
+                     MgbfsTopspinResultV1& result) {
+    if constexpr (has_parity_action(N)) {
+        if (n == N) {
+            if (two_bit) dispatch_parity_dense<N, true>(request, layers, capacity, result);
+            else dispatch_parity_dense<N, false>(request, layers, capacity, result);
+            return;
+        }
+    }
+    if constexpr (parity_ring_fits(N + 4))
+        dispatch_parity<N + 4>(n, two_bit, request, layers, capacity, result);
+    else
+        throw std::invalid_argument("unsupported TopSpin parity ring width");
 }
 
 template<int N>
@@ -1198,8 +1237,8 @@ static int traverse_native(
             throw std::invalid_argument("TOPSPIN_DEVICE_CAPACITY: rank count exceeds ABI limit");
         if (modern && (!allocated_by_rank || !sampled_by_rank || metric_capacity < device_count))
             throw std::invalid_argument("invalid TopSpin per-rank telemetry buffers");
-        if (compressed && (k != 9 || (n != 14 && n != 18)))
-            throw std::invalid_argument("TopSpin parity-compressed dense requires (n,k)=(14,9) or (18,9)");
+        if (compressed && !parity_arena_supported(n, k))
+            throw std::invalid_argument("TopSpin parity compression requires two even actions and uint32 rings");
         if (n == 18 && !compressed)
             throw std::invalid_argument("TopSpin(18,9) requires parity-compressed dense");
         if (n == 18 && !modern && device_count != 2)
@@ -1243,13 +1282,7 @@ static int traverse_native(
             return 0;
         }
         if (compressed) {
-            if (n == 14) {
-                if (two_bit) dispatch_parity_dense<14, true>(request, layers, layer_capacity, *result);
-                else dispatch_parity_dense<14, false>(request, layers, layer_capacity, *result);
-            } else {
-                if (two_bit) dispatch_parity_dense<18, true>(request, layers, layer_capacity, *result);
-                else dispatch_parity_dense<18, false>(request, layers, layer_capacity, *result);
-            }
+            dispatch_parity(n, two_bit, request, layers, layer_capacity, *result);
             return 0;
         }
         switch (n) {

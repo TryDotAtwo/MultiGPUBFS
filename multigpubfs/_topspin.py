@@ -19,7 +19,17 @@ _ORBIT_MODES = {2: 16, 3: 0, 4: 32, 8: 64, "packed3": 128, 5: 256, 6: 512, 7: 10
 _ORBIT_WIDTH_OPTIONS = {str(width): width for width in _ORBIT_MODES}
 _DIHEDRAL_BITS_ENV = "MGBFS_DIHEDRAL_BITS"
 _ORBIT_BITS_ENV = "MGBFS_ORBIT_BITS"
-_ARENA_FAMILIES = {(14, 9), (18, 9)}
+def _parity_arena_supported(n, k):
+    # A two-place rotation is even on each odd-length colour class.
+    # The reversal must also be even within BOTH classes. Exclude
+    # cyclic/dihedral actions and respect the uint32 ring index.
+    if n % 4 != 2 or not 1 < k < n - 1 or k % 8 != 1:
+        return False
+    half = n // 2
+    return math.factorial(half - 1) * math.factorial(half) // 4 < 1 << 32
+
+
+_MAX_PARITY_DEGREE = 18  # Next odd half has more than 2**32 rings.
 _MAX_DEGREE = 16
 _MAX_ROTATION_DEGREE = 13
 _MAX_OFF_RING_MOVES = 16
@@ -48,7 +58,7 @@ def _rotation_reversal(graph):
     n = len(active)
     if not n:
         return (0,), 1
-    if n > max(_MAX_DEGREE, *(degree for degree, _ in _ARENA_FAMILIES)):
+    if n > max(_MAX_DEGREE, _MAX_PARITY_DEGREE):
         return None
     if len({graph.start[index] for index in active}) != n:
         return None
@@ -208,10 +218,10 @@ def prepare(graph, max_seconds, options):
         raise ValueError(unsupported)
     coordinates, k = relation
     n = len(coordinates)
-    if not (n <= _MAX_DEGREE or (n, k) in _ARENA_FAMILIES and arena is not None):
+    if n > _MAX_DEGREE and not (arena is not None and _parity_arena_supported(n, k)):
         raise ValueError(unsupported)
-    if arena is not None and (n, k) not in _ARENA_FAMILIES:
-        raise ValueError("TOPSPIN_ARENA_UNSUPPORTED_GRAPH: expected TopSpin(14,9) or TopSpin(18,9)")
+    if arena is not None and not _parity_arena_supported(n, k):
+        raise ValueError("TOPSPIN_ARENA_UNSUPPORTED_GRAPH: requires two even actions and uint32 ring index")
     layout, rings = _rank_layout(n, k, arena)
     if n > 13 and layout in {"permutations", "even_permutations"}:
         raise ValueError("TOPSPIN_FRONTIER_RANK_DOMAIN_TOO_LARGE: factorial layouts require n <= 13")

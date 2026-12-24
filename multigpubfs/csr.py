@@ -42,7 +42,7 @@ def _uint(value, maximum=_U64_MAX):
 def _adaptive_packet_environment(env, world):
     # Keep the measured device-filter recipe independent of other transport arms.
     if (
-        world != 2 or _PACKET_BATCH_ENV in env
+        world < 2 or _PACKET_BATCH_ENV in env
         or env.get("MGBFS_SEGMENT_CSR_SENDER_FILTER") != "device"
         or env.get("MGBFS_SEGMENT_CSR_ADJACENCY", "auto") not in ("auto", "device")
         or env.get("MGBFS_SEGMENT_CSR_GATHER", "scalar") != "scalar"
@@ -86,12 +86,16 @@ def _csr_route_policy(env, world, tune, capabilities):
         raise ValueError("CSR_BINARY_PARTITION_REQUIRES_TWO_RANKS")
     if tune != "auto":
         return "TUNING_DISABLED"
-    if world != 2:
+    if world < 2:
         return "UNMEASURED_GEOMETRY"
     if _LOCAL_CLAIM_ENV in env:
         return "EXPLICIT_LOCAL_CLAIM"
     if _adaptive_packet_environment(env, world) is not None:
         return "AUTO_PACKET_BATCH"
+    # The remaining route uses a single remote endpoint. The stock
+    # partition above supports independent destinations on each rank.
+    if world != 2:
+        return "UNMEASURED_GEOMETRY"
     compatible = {
         "CSR_SENDER_FILTER": "0", "CSR_GATHER": "scalar", "CSR_FILL": "staged",
         "CSR_PARTITION": "stock", "CSR_HEADERLESS": "0", "CSR_PACKET_BATCH": "0",

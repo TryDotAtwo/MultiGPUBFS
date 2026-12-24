@@ -34,7 +34,7 @@ pub(crate) fn successor_offer_enabled(
     parent_transport: bool,
     override_value: Option<&str>,
 ) -> bool {
-    override_value.map_or(world == 2 && !parent_transport, |value| value == "1")
+    override_value.map_or(world > 1 && !parent_transport, |value| value == "1")
 }
 
 /// Independent of the CUDA-calling thread, which can stall during a local
@@ -1409,11 +1409,12 @@ mod tests {
     }
 
     #[test]
-    fn default_successor_offer_covers_two_rank_traversal() {
+    fn default_successor_offer_covers_remote_traversal() {
         assert!(super::successor_offer_enabled(2, false, None));
         assert!(!super::successor_offer_enabled(2, false, Some("0")));
         assert!(!super::successor_offer_enabled(2, true, None));
-        assert!(!super::successor_offer_enabled(4, false, None));
+        assert!(super::successor_offer_enabled(4, false, None));
+        assert!(!super::successor_offer_enabled(1, false, None));
         assert!(super::successor_offer_enabled(4, false, Some("1")));
     }
 

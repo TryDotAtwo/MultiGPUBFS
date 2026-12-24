@@ -60,9 +60,10 @@ constexpr uint32_t mgbfs_bitmap_relative_order = 1u << 31;
 constexpr uint64_t mgbfs_bitmap_order_domain(uint32_t n) {
     return n < 2 ? 1 : n * mgbfs_bitmap_order_domain(n - 1);
 }
-static __device__ __constant__ uint64_t mgbfs_bitmap_factorials[17] = {
+static __device__ __constant__ uint64_t mgbfs_bitmap_factorials[21] = {
     1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880, 3628800, 39916800,
-    479001600, 6227020800ull, 87178291200ull, 1307674368000ull, 20922789888000ull
+    479001600, 6227020800ull, 87178291200ull, 1307674368000ull, 20922789888000ull,
+    355687428096000ull, 6402373705728000ull, 121645100408832000ull, 2432902008176640000ull
 };
 
 // A permutation of [0,total): full stripes are rotated among owners; the
