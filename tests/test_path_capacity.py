@@ -234,9 +234,12 @@ def test_drained_replay_checks_only_selected_directory(tmp_path, resources, occu
         assert calls == [] and history["blocked"] == "PATH_CAPACITY_UNRETIRED_OUTPUT"
 
 
-@pytest.mark.parametrize("remaining, expected", [(90, [2048, 2048, 352, 11]), (900, [2048, 2048, 11])])
+@pytest.mark.parametrize("remaining, initial_rows, expected", [
+    (90, 45056, [2048, 2048, 352, 11]), (900, 45056, [2048, 2048, 11]),
+    (90, 11, [11, 11]), (90, 88, [44, 44, 11]),
+])
 def test_nearest_regressed_parent_placement_keeps_parallel_replay_before_floor(
-        tmp_path, monkeypatch, resources, remaining, expected):
+        tmp_path, monkeypatch, resources, remaining, initial_rows, expected):
     launch._native_key_info("native", resources)["path_parent_host_v1"] = True
     monkeypatch.setattr(path_capacity, "mapped_hash_inventory", lambda: ("host", 24 << 30))
     times = [80.]
@@ -254,13 +257,16 @@ def test_nearest_regressed_parent_placement_keeps_parallel_replay_before_floor(
         assert int(env["MGBFS_SEGMENT_HASH_HOST_BYTES"]) == 512 << 20
         calls.append(rows)
         times.append(60.)
-        if rows == 11:
+        if len(calls) == 2:
+            assert folder.name == "device-parents"
+            assert plan["packet_phase"] == "path-device-parents"
+        if rows == 11 and len(calls) > 1:
             return dict(_nearest(found=True), search_confirmed_through_depth=11, d_min=11,
                         generator_ids=list(range(11)))
         return stopped(8 if len(calls) == 1 else 9, rows)
 
     result = path_capacity._recover_path(
-        stopped(9, 45056), native="native", env=resources, output=tmp_path, window=None, world=2,
+        stopped(9, initial_rows), native="native", env=resources, output=tmp_path, window=None, world=2,
         bidirectional=False, target_count=1, generator_count=11, remaining=lambda: remaining,
         launch=retry, phase_times=times)
     assert calls == expected

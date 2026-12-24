@@ -12,6 +12,7 @@ _FLOOR = "packet-floor"
 _MAPPED_FLOOR = "packet-mapped-floor"
 _DEVICE_FLOOR = "packet-device-floor"
 _GROWN_FLOOR = "packet-grown-floor"
+_DEVICE_PARENTS = "device-parents"
 _SHRUNK = "packet-reduced"
 _PRESEED = "REPLAN_BEFORE_SEED"
 DRAINED_PATH_CODES = frozenset(("SEGMENTED_BATCH_ROUTE_ADMISSION", "SEGMENTED_LANE_ADMISSION_FAILED"))
@@ -827,6 +828,15 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         elapsed = phase_times[-1] if phase_times else None
         after_warp = any(a.get("next_queue_reason") == "NEAREST_PREFIX_REPLAY_TIME_FORECAST"
                          for a in history["attempts"])
+        # Returning just the parent column to the GPU is a distinct
+        # placement even when the packet is already one parent wide.
+        reached = replay.get("search_confirmed_through_depth")
+        prior = best.get("search_confirmed_through_depth")
+        parent_regression = (
+            nearest and search_stop and mapped and _PARENT_HOST in plan["env"]
+            and reached is not None and prior is not None and 0 < reached < prior
+            and not any(a.get("next_parent_reason") for a in history["attempts"])
+        )
         if store is not None:
             key = f"path-replan/packet-{trial}"
             choices = (0 if rows is None else
@@ -834,6 +844,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                                           else _packet_directory(trial, rows, generator_count, mapped)))
             growth = _directory_choices(output, _GROWN_FLOOR) if can_grow and rows == generator_count else 0
             store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "choices": choices, "host": host,
+                                       "parents": _directory_choices(output, _DEVICE_PARENTS) if parent_regression else 0,
                                        "growth": growth, "elapsed": elapsed})
             if rank == 0:
                 votes = [store.get(f"{key}/{i}") for i in range(world)]
@@ -843,6 +854,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                                       default=None),
                           suffix=_common_directory(v["choices"] for v in votes),
                           growth_suffix=_common_directory(v["growth"] for v in votes),
+                          parent_suffix=_common_directory(v.get("parents", 0) for v in votes),
                           ram=_arena_budget([v.get("host") for v in votes], bidirectional,
                                             include_parents=_PARENT_HOST in plan["env"]),
                           rows=rows if all(v["rows"] == rows for v in votes) else None))
@@ -862,7 +874,16 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         to_device = mapped and not live and not device_floor_seen
         grow = can_grow and live >= 2 * max(
             a.get("requested_hash_host_bytes_per_arena", 0) for a in history["attempts"])
-        if rows < generator_count or (rows == generator_count and not (remap or to_device or grow)):
+        retry_device_parents = (
+            parent_regression and live and not grow
+            and parent_budget < int(plan["env"][_PARENT_HOST]) * 2
+            and not any(
+                a.get("requested_hash_host_bytes_per_arena") == min(live, int(plan["env"]["MGBFS_SEGMENT_HASH_HOST_BYTES"]))
+                and "requested_parent_host_bytes_per_arena" not in a
+                and a.get("admitted_queue_rows", a.get("requested_queue_cap_rows")) == rows
+                for a in history["attempts"][:-1])
+        )
+        if rows < generator_count or (rows == generator_count and not (remap or to_device or grow or retry_device_parents)):
             return blocked("NO_DISTINCT_PACKET_PLAN")
         if seconds is not None and seconds <= 0:
             return blocked("WORK_DEADLINE")
@@ -919,20 +940,13 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # Shrinking a packet cannot increase a mapped column's row budget.
         # If moving both columns lost depth, isolate the parent placement
         # while retaining the host index and the last admitted packet.
-        retry_device_parents = False
-        if nearest and search_stop and rows > generator_count and mapped and live and not grow:
-            reached = replay.get("search_confirmed_through_depth")
-            prior = best.get("search_confirmed_through_depth")
+        if retry_device_parents:
+            directory = _DEVICE_PARENTS
+            cap = rows
+            attempt["next_parent_reason"] = "MAPPED_PARENT_PREFIX_REGRESSED"
+        elif nearest and search_stop and rows > generator_count and mapped and live and not grow:
             if reached is not None and prior is not None and reached > 0:
-                retry_device_parents = (
-                    reached < prior and reduced and _PARENT_HOST in plan["env"]
-                    and parent_budget < int(plan["env"][_PARENT_HOST]) * 2
-                    and not any(a.get("next_parent_reason") for a in history["attempts"])
-                )
-                if retry_device_parents:
-                    cap = rows
-                    attempt["next_parent_reason"] = "MAPPED_PARENT_PREFIX_REGRESSED"
-                elif (not after_warp and not reduced and rows >= 2 * 32 * generator_count
+                if (not after_warp and not reduced and rows >= 2 * 32 * generator_count
                       and seconds is not None and elapsed is not None and elapsed > 0
                       and seconds * (32 * generator_count) < elapsed * rows
                       and history["selected_attempt"] != len(history["attempts"]) - 1):
@@ -942,7 +956,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
                     cap = 32 * generator_count
                     attempt.update(replay_seconds_observed=elapsed, remaining_seconds=seconds)
                     attempt["next_queue_reason"] = "NEAREST_PREFIX_REPLAY_TIME_FORECAST"
-        suffix = (agreed["growth_suffix" if grow_floor else "suffix"] if store is not None
+        suffix_key = "parent_suffix" if retry_device_parents else "growth_suffix" if grow_floor else "suffix"
+        suffix = (agreed[suffix_key] if store is not None
                   else _common_directory([_directory_choices(output, directory)]))
         if suffix is None:
             return blocked("PATH_CAPACITY_UNRETIRED_OUTPUT")
@@ -983,6 +998,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             phase = "path-device-floor" if mapped else "path-mapped-floor"
             if grow_floor:
                 phase = "path-grown-floor"
+        if retry_device_parents:
+            phase = "path-device-parents"
         plan = dict(plan, seconds=seconds, packet_phase=phase, env=next_env)
     if replay.get("native_path_admission", {}).get("native_code") == "WORK_DEADLINE":
         return blocked("WORK_DEADLINE")

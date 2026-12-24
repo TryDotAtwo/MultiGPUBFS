@@ -6,7 +6,7 @@ from .network_control import ControlStore, _deadline_remaining
 from .autotune import _dependency_identity,_transport_variants
 
 _PATH_PHASES = ('production', 'path-replay', 'path-reduced', 'path-floor', 'path-mapped-floor',
-                'path-device-floor', 'path-grown-floor')
+                'path-device-floor', 'path-grown-floor', 'path-device-parents')
 
 def _external_profile_choice(pilots, hardware_policy, capacity):
     if not pilots:
