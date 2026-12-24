@@ -371,7 +371,7 @@ template<uint32_t StateBytes> struct Output {
     uint64_t packed = 0;
 
     __device__ void write(uint32_t column, int64_t symbol) {
-        if constexpr (StateBytes == 0) packed |= uint64_t(symbol) << (4 * column);
+        if constexpr (StateBytes == 0) packed |= uint64_t(symbol) << (mgbfs_pack4_bits * column);
         if constexpr (StateBytes == 1) static_cast<uint8_t*>(data)[uint64_t(column) * rows + row] = uint8_t(symbol);
         if constexpr (StateBytes == 8) static_cast<int64_t*>(data)[uint64_t(column) * rows + row] = symbol;
     }
@@ -381,21 +381,16 @@ template<uint32_t StateBytes> struct Output {
     }
 };
 
-constexpr uint64_t factorial(uint32_t n) {
-    return n < 2 ? 1 : n * factorial(n - 1);
-}
-
 __device__ __forceinline__ uint32_t relative_order_digit(
     uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t&);
 
-// 20! is the largest factorial representable by an unsigned 64-bit
-// ordinal. Share the constant-divisor suffix across all supported degrees.
+// Share the constant-divisor suffix across all representable degrees.
 template<bool Relative, uint32_t Places, uint32_t StateBytes>
 __device__ __forceinline__ bool unrank_distinct(
     uint32_t elements, uint64_t rank, uint32_t remaining, uint32_t owner,
     const int64_t* symbols, Output<StateBytes>& output) {
     if (Places <= elements) {
-        constexpr uint64_t ways = factorial(Places - 1);
+        constexpr uint64_t ways = mgbfs_bitmap_order_domain(Places - 1);
         uint32_t symbol;
         if constexpr (Relative) {
             symbol = relative_order_digit(elements, Places, ways, remaining, owner, rank);
@@ -419,7 +414,7 @@ __device__ bool unrank_component(BitmapDeviceDomain domain, uint64_t rank,
         return false;
     uint64_t ways = domain.total;
     if (domain.distinct == domain.elements) {
-        if (domain.elements > 20) return false;
+        if (domain.elements > mgbfs_rank_elements) return false;
         uint32_t remaining = (1u << domain.elements) - 1;
         for (uint32_t position = 0; position < domain.elements; ++position) {
             ways /= domain.elements - position;
@@ -573,9 +568,9 @@ __device__ bool unrank(BitmapDeviceDomain domain, uint64_t rank, Output<StateByt
         rank = expanded;
         if (rank >= domain.total) return false;
     }
-    if (domain.distinct == domain.elements && domain.elements && domain.elements <= 20 &&
+    if (domain.distinct == domain.elements && domain.elements && domain.elements <= mgbfs_rank_elements &&
         domain.total == mgbfs_bitmap_factorials[domain.elements]) {
-        return unrank_distinct<false, 20>(domain.elements, rank, (1u << domain.elements) - 1,
+        return unrank_distinct<false, mgbfs_rank_elements>(domain.elements, rank, (1u << domain.elements) - 1,
                                           0, domain.symbols, output);
     }
     if (!(domain.distinct & 0x80000000u)) return unrank_component(domain, rank, nullptr, output);
@@ -634,8 +629,8 @@ __device__ __forceinline__ uint32_t relative_order_digit(
 template<uint32_t StateBytes>
 __device__ bool unrank_relative_order(BitmapDeviceDomain domain, uint64_t rank,
                                       uint32_t owner, Output<StateBytes>& output) {
-    if (domain.elements < 2 || domain.elements > 20 || rank >= domain.total / 2) return false;
-    return unrank_distinct<true, 20>(domain.elements, rank, (1u << domain.elements) - 1,
+    if (domain.elements < 2 || domain.elements > mgbfs_rank_elements || rank >= domain.total / 2) return false;
+    return unrank_distinct<true, mgbfs_rank_elements>(domain.elements, rank, (1u << domain.elements) - 1,
                                      owner, domain.symbols, output);
 }
 
@@ -789,14 +784,14 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
     } else if (domain.total <= owner || owner_len != 1 + (domain.total - 1 - owner) / world) {
         return int(cudaErrorInvalidValue);
     } else if (page == mgbfs_bitmap_relative_order) {
-        if (world != 2 || boundary || domain.elements < 2 || domain.elements > 16 ||
+        if (world != 2 || boundary || domain.elements < 2 || domain.elements > mgbfs_pack4_elements ||
             domain.elements != domain.distinct ||
             domain.total != mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);
     } else if (page == mgbfs_bitmap_mixed_rank_interval) {
         if (boundary || (domain.distinct & bitmap_xor_span_flag))
             return int(cudaErrorInvalidValue);
     } else if (mgbfs_bitmap_has_rank_interval(page)) {
-        if (boundary || domain.elements < 2 || domain.elements > 16 ||
+        if (boundary || domain.elements < 2 || domain.elements > mgbfs_pack4_elements ||
             !domain.distinct || domain.distinct > domain.elements ||
             (page & mgbfs_bitmap_suffix_mask) > domain.elements ||
             domain.total > mgbfs_bitmap_order_domain(domain.elements)) return int(cudaErrorInvalidValue);
@@ -809,7 +804,7 @@ static int launch_materialize(const uint64_t* bits, uint64_t owner_len, const ui
     const uint32_t blocks = blocks_for(rows);
     const cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
     const bool wide = !active_tiles && (grouped || uses_wide_prefix(tiles));
-    if (state_bytes == 0 && domain.elements <= 16) {
+    if (state_bytes == 0 && domain.elements <= mgbfs_pack4_elements) {
         materialize<0, Colored><<<blocks, block_size, 0, cuda_stream>>>(
             bits, owner_len, prefix, active_tiles, tiles, start, rows, domain, world, owner, page, boundary, wide, soa, error, bank);
     } else if (state_bytes == 1) {

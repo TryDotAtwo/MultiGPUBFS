@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <limits.h>
 
 // Internal layout tags reserved above the maximum ordinary owner page.
 constexpr uint32_t mgbfs_bitmap_weighted_rank_interval = 1u << 28;
@@ -60,11 +61,28 @@ constexpr uint32_t mgbfs_bitmap_relative_order = 1u << 31;
 constexpr uint64_t mgbfs_bitmap_order_domain(uint32_t n) {
     return n < 2 ? 1 : n * mgbfs_bitmap_order_domain(n - 1);
 }
-static __device__ __constant__ uint64_t mgbfs_bitmap_factorials[21] = {
-    1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880, 3628800, 39916800,
-    479001600, 6227020800ull, 87178291200ull, 1307674368000ull, 20922789888000ull,
-    355687428096000ull, 6402373705728000ull, 121645100408832000ull, 2432902008176640000ull
+constexpr uint32_t mgbfs_pack4_bits = 4;
+constexpr uint32_t mgbfs_pack4_elements = sizeof(uint64_t) * CHAR_BIT / mgbfs_pack4_bits;
+
+constexpr uint32_t mgbfs_factorial_degree_limit() {
+    uint64_t product = 1;
+    uint32_t degree = 1;
+    while (product <= UINT64_MAX / (degree + 1)) product *= ++degree;
+    return degree;
+}
+constexpr uint32_t mgbfs_rank_elements = mgbfs_factorial_degree_limit();
+static_assert(mgbfs_rank_elements < sizeof(uint32_t) * CHAR_BIT, "distinct symbol mask too narrow");
+struct MgbfsFactorials {
+    uint64_t values[mgbfs_rank_elements + 1];
+    __device__ __forceinline__ uint64_t operator[](uint32_t i) const { return values[i]; }
 };
+constexpr MgbfsFactorials mgbfs_make_factorials() {
+    MgbfsFactorials table{};
+    table.values[0] = 1;
+    for (uint32_t i = 1; i <= mgbfs_rank_elements; ++i) table.values[i] = table.values[i - 1] * i;
+    return table;
+}
+static __device__ __constant__ MgbfsFactorials mgbfs_bitmap_factorials = mgbfs_make_factorials();
 
 // A permutation of [0,total): full stripes are rotated among owners; the
 // final incomplete stripe keeps its original cyclic ordering. Each bit and

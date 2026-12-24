@@ -71,7 +71,7 @@ struct BitmapPack4Action {
     // half as many completions as in the ordinary Lehmer order.
     __device__ __forceinline__ bool rank_relative_order(uint32_t child, uint64_t* out) const {
         const uint64_t word = parents[child / generators];
-        if (elements < 16 && (word >> (4 * elements)) != 0) return false;
+        if (elements < mgbfs_pack4_elements && (word >> (mgbfs_pack4_bits * elements)) != 0) return false;
         const uint32_t* permutation = permutations + uint64_t(child % generators) * elements;
         uint32_t used = 0;
         uint32_t owner = 0;
@@ -125,10 +125,10 @@ struct BitmapPack4Action {
 #else
         const auto reject = [](const char*, uint64_t, uint32_t, uint32_t, uint64_t) { return false; };
 #endif
-        if (elements <= 16 && elements == dictionary.distinct && domain.distinct == elements) {
+        if (elements <= mgbfs_pack4_elements && elements == dictionary.distinct && domain.distinct == elements) {
             const uint64_t word = parents[child / generators];
-            if (elements < 16 && (word >> (4 * elements)) != 0)
-                return reject("padding", word, elements, elements, word >> (4 * elements));
+            if (elements < mgbfs_pack4_elements && (word >> (mgbfs_pack4_bits * elements)) != 0)
+                return reject("padding", word, elements, elements, word >> (mgbfs_pack4_bits * elements));
             const uint32_t* permutation = permutations + uint64_t(child % generators) * elements;
             uint32_t used = 0;
             uint64_t rank = 0, total = 1;

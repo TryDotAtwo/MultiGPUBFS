@@ -533,13 +533,13 @@ extern "C" int mgbfs_pack4_compact_route_v1(MgbfsPack4RouteArgs a,void* scratch,
   !a.world||a.world>128||a.source>=a.world||!a.shards||a.shards>4096||!a.capacity||
   (a.state_bytes!=1&&a.state_bytes!=8)||!a.records||!a.counts||!a.error||((a.state_bytes==8||a.dictionary.elements>packed_route_max_elements)&&!a.payload))return int(cudaErrorInvalidValue);
  if(relative_order){
-  if(a.world!=2||a.owner_boundary||a.dictionary.elements<2||a.dictionary.elements>16||
+  if(a.world!=2||a.owner_boundary||a.dictionary.elements<2||a.dictionary.elements>mgbfs_pack4_elements||
      a.dictionary.distinct!=a.dictionary.elements||a.domain.distinct!=a.dictionary.distinct||
      a.domain.total!=mgbfs_bitmap_order_domain(a.dictionary.elements))return int(cudaErrorInvalidValue);
   for(uint32_t symbol=0;symbol<a.dictionary.distinct;++symbol)
    if(a.dictionary.symbols[symbol]!=symbol)return int(cudaErrorInvalidValue);
  }else if(interval){
-  if(a.owner_boundary||a.dictionary.elements<2||a.dictionary.elements>16||a.state_bytes!=1||
+  if(a.owner_boundary||a.dictionary.elements<2||a.dictionary.elements>mgbfs_pack4_elements||a.state_bytes!=1||
      (a.owner_page&mgbfs_bitmap_suffix_mask)>a.dictionary.elements||
      a.domain.distinct!=a.dictionary.distinct||
      a.domain.total>mgbfs_bitmap_order_domain(a.dictionary.elements))return int(cudaErrorInvalidValue);
