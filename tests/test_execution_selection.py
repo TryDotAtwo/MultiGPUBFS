@@ -482,6 +482,32 @@ def test_pressure_screen_measures_arena_and_reference_before_deferring_variants(
     require_native_selection(report, dict.fromkeys(candidates, True))
 
 
+def test_joint_pilot_value_keeps_complementary_measurements_and_branch_deadlines():
+    from multigpubfs.pilot_value import Probe, choose_probe, posterior
+
+    # Neither signal alone changes the best execution. Together they
+    # distinguish the two worlds in which the alternative saves 40 s.
+    plans = {"safe": (60,) * 4, "alternative": (20, 120, 120, 20)}
+    probes = [Probe("frontier", (0, 0, 1, 1), (3,) * 4),
+              Probe("exchange", (0, 1, 0, 1), (4,) * 4)]
+    weights = (1,) * 4
+    assert choose_probe(weights, plans, probes, 7, horizon=1)["probe"] is None
+    assert choose_probe(weights, plans, probes, 6)["probe"] is None
+    assert choose_probe(weights, plans, probes, 7)["expected_seconds"] == pytest.approx(47)
+    assert posterior(weights, (1, 0, 0, 1)) == (0.5, 0, 0, 0.5)
+    assert posterior(weights, (0,) * 4) is None
+
+
+def test_optional_completion_uses_only_observed_work_and_preserves_uncertainty():
+    from multigpubfs.pilot_value import completion_decision
+
+    sizes = (1,) * 17
+    stamps = [i / 32 for i in range(17)]
+    assert completion_decision(sizes, None, 30, 1., 5.5) is None
+    assert completion_decision(sizes, stamps, 30, 1., 5.5)["decision"] == "TRY_COMPLETION"
+    assert completion_decision(sizes, stamps, 20000, 1., 5.5)["decision"] == "CONTINUE_SCREEN"
+
+
 def test_sparse_history_shortcut_requires_memory_refusal_and_no_dense_finalist():
     from multigpubfs.execution_selection import _prefer_allocated_history
 

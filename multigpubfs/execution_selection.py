@@ -3853,15 +3853,26 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # A cheap, fully allocated arm may exhaust the graph for the
             # price of one cold challenger. Preserve its original timing if the
             # extra launch times out. Never rank that longer prefix as a peer.
+            completion_budget = False
             if (candidate in early_arenas and attempt.get("fixed_domain")
-                    and not (pressure_screen and allocation["domain"] == pressure_screen["domain"]
-                             and allocation["domain"] > 100 * sum(sizes))
                     and "early_completion" not in evidence and not any(done for _, done in observed)
                     and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == depth + 1
                     and report.get("status") == "INCOMPLETE" and not cpu_full
                     and report.get("graph_digest") == graph.digest()
                     and 0 < attempt["wall_seconds"] <= _COLD_PILOT_SLOT_SECONDS / 3
                     and deadline - monotonic() >= 3 * _COLD_PILOT_SLOT_SECONDS):
+                from .pilot_value import completion_decision
+
+                completion_budget = not (pressure_screen and allocation["domain"] == pressure_screen["domain"]
+                                         and allocation["domain"] > 100 * sum(sizes))
+                forecast = completion_decision(sizes, report.get("layer_committed_seconds"),
+                                               allocation["domain"], attempt["wall_seconds"],
+                                               _COLD_PILOT_SLOT_SECONDS)
+                if forecast is not None:
+                    if forecast["decision"] != "KEEP_SCHEDULE":
+                        completion_budget = forecast["decision"] == "TRY_COMPLETION"
+                    attempt["bayesian_completion"] = dict(forecast, scheduled=completion_budget)
+            if completion_budget:
                 from ._topspin import _LAYER_CAPACITY
 
                 begin = monotonic()
@@ -5564,7 +5575,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         return winner, dict(screening, candidates=list(candidates),
                             screening_deferred_candidates=[key for key in candidates if key not in tried],
                             final_round_skipped="COMPLETE_LAYOUT_LAUNCH_OVERHEAD")
-    if bounded_screen and screening.get("screening_stop") == "NO_COMPARABLE_DIRECT_PREFIX":
+    if bounded_screen and screening.get("screening_stop") in {
+            "NO_COMPARABLE_DIRECT_PREFIX", "SPARSE_FIXED_ARENA_BITMAP_REFUSED"}:
         tried = {a["candidate"] for a in screening["attempts"]}
         screening["screening_deferred_candidates"] = [key for key in candidates if key not in tried]
     elif bounded_screen:

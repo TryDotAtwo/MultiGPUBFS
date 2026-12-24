@@ -1,0 +1,155 @@
+"""Finite joint scenarios for optional pilots after hard admission.
+
+Columns are joint worlds, not independent samples for each implementation.
+Each pilot partitions those worlds by the observation available to the
+caller. Include noise in the worlds when measurements are not deterministic.
+"""
+
+from dataclasses import dataclass
+from math import exp, fsum, isfinite, log
+
+
+@dataclass(frozen=True)
+class Probe:
+    name: str
+    outcomes: tuple
+    seconds: tuple
+    # Only an exact result satisfying the request can end a branch.
+    reusable: tuple = ()
+
+
+def posterior(prior, likelihood):
+    """Condition once per observation. An unsupported outcome invalidates the model."""
+    if any(not isfinite(p) or p < 0 for row in (prior, likelihood) for p in row):
+        raise ValueError("INVALID_PILOT_WEIGHT")
+    mass = tuple(p * q for p, q in zip(prior, likelihood, strict=True))
+    total = fsum(mass)
+    return tuple(p / total for p in mass) if total else None
+
+
+def choose_probe(weights, losses, probes, budget, *, horizon=2):
+    """Minimize expected remaining API seconds including pilot expenditure.
+
+    A loss row describes an admissible execution strategy, potentially
+    including recovery. Production time is not charged to the tuning clock.
+    The budget must cover every live branch, including a conditional second
+    measurement. The caller replans on actual observations.
+    """
+    n = len(weights)
+    prior = posterior(weights, (1,) * n)
+    if prior is None or not losses or horizon not in (1, 2):
+        raise ValueError("INVALID_PILOT_SCENARIOS")
+    if len({p.name for p in probes}) != len(probes):
+        raise ValueError("DUPLICATE_PILOT")
+    for row in (*losses.values(), *(p.seconds for p in probes)):
+        if len(row) != n or any(not isfinite(x) or x < 0 for x in row):
+            raise ValueError("INVALID_PILOT_SECONDS")
+    for p in probes:
+        if len(p.outcomes) != n or (p.reusable and len(p.reusable) != n):
+            raise ValueError("INVALID_PILOT_OUTCOMES")
+
+    def solve(ids, available, left, depth):
+        mass = fsum(prior[i] for i in ids)
+
+        def mean(row):
+            return fsum(prior[i] * row[i] for i in ids) / mass
+
+        stop = min(losses, key=lambda k: mean(losses[k]))
+        base = best = mean(losses[stop])
+        choice = None
+        branches = {}
+        if depth:
+            perfect = fsum(prior[i] * min(row[i] for row in losses.values()) for i in ids) / mass
+            # A reusable result can beat even the best production plan.
+            floor = 0 if any(p.reusable and any(p.reusable[i] for i in ids) for p in available) else perfect
+            for p in available:
+                cost = mean(p.seconds)
+                if cost + floor >= best or max(p.seconds[i] for i in ids) > left:
+                    continue
+                groups = {}
+                for i in ids:
+                    if not p.reusable or not p.reusable[i]:
+                        groups.setdefault(p.outcomes[i], []).append(i)
+                rest = tuple(other for other in available if other is not p)
+                follow = {}
+                for outcome, group in groups.items():
+                    remaining = left - max(p.seconds[i] for i in group)
+                    child = solve(group, rest, remaining, depth - 1)
+                    cost += child["expected_seconds"] * fsum(prior[i] for i in group) / mass
+                    follow[outcome] = child["probe"]
+                if cost < best:
+                    best, choice, branches = cost, p.name, follow
+        return dict(probe=choice, stop_plan=stop, stop_seconds=base, expected_seconds=best,
+                    net_seconds=base - best, next_probe=branches)
+
+    return solve([i for i in range(n) if prior[i]], tuple(probes), budget, horizon)
+
+
+def completion_decision(sizes, stamps, domain, wall, slot):
+    """Price one optional reusable counts launch from a certified arena.
+
+    Condition on the earlier block to set the scale. The later block is
+    the only likelihood observation. Time per layer is modelled as a
+    mixture of fixed and frontier-proportional work. The frontier is the
+    *input* to each transition, not the population it discovers.
+    """
+    if (len(sizes) < 9 or not isinstance(stamps, (tuple, list)) or len(stamps) != len(sizes)
+            or not all(type(t) in (int, float) and isfinite(t) for t in stamps)
+            or any(a > b for a, b in zip(stamps, stamps[1:]))
+            or not 0 < stamps[-1] - stamps[0] <= wall or sum(sizes) >= domain):
+        return None
+    width = (len(sizes) - 1) // 2
+    x = sum(sizes[-2 * width - 1:-width - 1])
+    y = sum(sizes[-width - 1:-1])
+    early = stamps[-width - 1] - stamps[-2 * width - 1]
+    late = stamps[-1] - stamps[-width - 1]
+    if min(early, late) <= 0 or not x or not y:
+        return None
+    # Cold assumptions, deliberately exposed for held-out calibration.
+    # No historical winner, graph identifier or device model enters here.
+    fractions = (0.0, 0.01, 0.1, 0.5, 1.0)
+    ratios = [(1 - f) + f * (y / x) for f in fractions]
+    residuals = [log(late) - log(early) - log(r) for r in ratios]
+    if min(map(abs, residuals)) > log(4):
+        return None
+    # The remaining expansion includes the last committed frontier.
+    # Model both continued growth and a plateau. Never infer that the
+    # addressable domain proves reachability or successful completion.
+    unexpanded = domain - sum(sizes[:-1])
+    plateau = unexpanded / sizes[-1]
+    growth = max(0., log(y / x) / width)
+    rising = log(1 + plateau * (exp(growth) - 1)) / growth if growth > 1e-6 else plateau
+    layers = (max(1., rising), max(1., plateau))
+    times = tuple(wall + early * ((1 - f) * count / width + f * unexpanded / x)
+                  for f in fractions for count in layers)
+    if not all(isfinite(t) for t in times):
+        return None
+    # Continuing screening costs at least one alternative in the model.
+    # A successful launch replaces production. A timeout buys no result.
+    # Compare two noise scales and both frontier priors. If the sign is
+    # unstable, preserve the pre-existing schedule.
+    decisions = []
+    for noise in (log(1.5), log(3)):
+        likelihood = [exp(-0.5 * (delta / noise) ** 2) for delta in residuals]
+        mixture = posterior([1.] * len(fractions), likelihood)
+        for weight in (0.25, 0.75):
+            weights = tuple(p * q for p in mixture for q in (weight, 1 - weight))
+            done = tuple(t <= slot for t in times)
+            probe = Probe("complete", done, tuple(min(t, slot) for t in times), done)
+            # Cancel the common subsequent execution cost on failure.
+            # This avoids numerical cancellation for very large domains.
+            loss = tuple(t + wall if ok else 0. for t, ok in zip(times, done))
+            choice = choose_probe(weights, {"continue": loss}, [probe], slot, horizon=1)
+            success = fsum(p for p, ok in zip(weights, done) if ok)
+            decisions.append(dict(reuse_probability=success, probe=choice["probe"],
+                                  gain_seconds=success * wall - (1 - success) * slot))
+    actions = {d["probe"] for d in decisions}
+    return dict(model="frontier_cost_v1", calibration="UNVERIFIED",
+                decision=("KEEP_SCHEDULE" if len(actions) > 1 else
+                          "TRY_COMPLETION" if "complete" in actions else "CONTINUE_SCREEN"),
+                block_layers=width, input_rows=[x, y], seconds=[early, late],
+                slot_seconds=slot, assumed_next_launch_seconds=wall,
+                reuse_probability_range=[min(d["reuse_probability"] for d in decisions),
+                                         max(d["reuse_probability"] for d in decisions)],
+                net_seconds_range=[min(d["gain_seconds"] for d in decisions),
+                                   max(d["gain_seconds"] for d in decisions)])
