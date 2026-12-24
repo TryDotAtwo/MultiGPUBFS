@@ -124,3 +124,11 @@ slot against all packed prefix sums at once. With two anchors and degree
 at most 17, the cumulative count fits in four bits. M2(17,14) exercised
 the limit with two-bit storage and matched a CPU enumeration of all 45
 layer sizes and the five terminal states.
+
+The [two-bit pair](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/ccf2f533476ca321e7b556f59d7fc2ac090eacf2/runs/dihedral-two-bit-ae95628-20261224)
+on the same M2(15,4) input took 95.48 s at c753805 and 58.49 s at
+ae95628. It used the same compiler flags, owner boundaries and warm-up.
+Each version peaked at 7,438,991,360 bytes per GPU and matched the
+three-bit reference counts, terminal IDs and transmitted byte count.
+Both pairs measure the standalone native function. Public API timings
+require a package containing the new CUDA library.
