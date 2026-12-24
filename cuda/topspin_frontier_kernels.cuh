@@ -747,13 +747,20 @@ __device__ __forceinline__ DihedralTokens<N> decode_dihedral_multiset_ring(
         if (position == distance) continue;
         // A label with c copies owns c consecutive slots of equal weight
         // in the lexicographic partition, even if a single slot is fractional.
-        const auto slot = rank * remaining / completions;
-        Word before = 0, token = 2;
-        Word count = dihedral_label_count(counts, token);
-        while (slot >= before + count) {
-            before += count;
-            count = dihedral_label_count(counts, ++token);
-        }
+        const Word threshold = Word(rank * remaining / completions) + 1;
+        // Each nibble holds a cumulative count, at most N-2 <= 15. Compare
+        // all prefixes to the one-based slot in parallel. Setting the top
+        // bit prevents borrow across nibbles in the low-three-bit comparison.
+        constexpr uint64_t ones = 0x1111111111111111ull;
+        constexpr uint64_t high = 8 * ones;
+        const uint64_t prefix = counts * ones;
+        const uint64_t ge_low = (prefix | high) - (threshold & 7u) * ones;
+        const uint64_t matches = high & (threshold < 8 ? prefix | ge_low : prefix & ge_low);
+        // The last prefix is the total, so at least one lane must match.
+        const Word shift = __ffsll(matches) - 4;
+        const Word token = 2 + shift / 4;
+        const Word count = (counts >> shift) & 15;
+        const Word before = ((prefix >> shift) & 15) - count;
         rank -= completions * before / remaining;
         completions = completions * count / remaining;
         --remaining;
