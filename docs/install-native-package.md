@@ -12,6 +12,41 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## dev73 candidate
+
+The [installed package checks](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51519762201)
+cover the wheel and GitHub source installation. The SM86 and universal
+runtimes include parallel verification of large CSR files reopened in
+the same session. Ordinary files are still read in full. A sealed snapshot
+remains opt-in. See [measurements and limits](automatic-counts.md).
+
+For either installation below, if CayleyPy runs on CPU and only the native
+workers use CUDA, install CPU PyTorch first to avoid a second CUDA stack.
+The dev73 wheel was exercised with this version on Linux and Python 3.11.
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0+cpu"
+```
+
+For a pinned source install on Linux with Python 3.10 or later, run
+
+```bash
+python -m pip install "multigpubfs[cayleypy,search] @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@c753805ca79b0d5edf951e4a9bf7b11a56773a12"
+```
+
+The candidate wheel is also available without Git. Save it under the
+standard wheel name before installing.
+
+```bash
+wheel=multigpubfs-0.2.0.dev73-py3-none-any.whl
+curl -fLsS -o "$wheel" "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-sm86-20261224-r1/dev73-$wheel" &&
+echo "7295f24f8a6ee01bb207d9ed7da69f774fca90aa7424064d7e0393e6b2a8b0bf  $wheel" | sha256sum -c - &&
+python -m pip install "./${wheel}[cayleypy,search]"
+```
+
+The release tag identifies the storage location. The wheel selects the
+runtime using the visible GPU architecture and cluster placement.
+
 ## Changes in dev72
 
 With `preset="maxmemory"`, nearest and window searches can use a larger
