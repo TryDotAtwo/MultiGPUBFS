@@ -553,13 +553,14 @@ def test_completion_after_timeout_charges_restart_and_preserves_screen_budget():
 def test_live_observation_must_pay_for_the_next_committed_layer():
     from multigpubfs.pilot_value import _live_policy, completion_retry
 
-    # Spending 4.5s unconditionally loses under the first prior. Observing
-    # a 4% frontier costs 1.6s on the slow branch and changes the choice.
-    args = ((4., 40.), ((.4, .6), (.5, .5)), (4.5,), 5.)
-    choice = _live_policy(*args, .04, .4)
+    # Spending 6.5s unconditionally loses under the first prior. Observing
+    # a 4% frontier costs about 1.6s on the slow branch and changes the choice.
+    args = ((4., 40.), ((.4, .6), (.5, .5)), (6.5,), 5.)
+    choice = _live_policy(*args, .04, (.05, .1))
     assert choice["decision"] == "CHECK_NEXT_LAYER"
-    assert choice["net_seconds_range"] == pytest.approx([1.04, 1.7])
-    assert _live_policy(*args, .4, 2.) is None
+    assert choice["next_layer_limit_seconds"] == pytest.approx(.24)
+    assert choice["net_seconds_range"] == pytest.approx([1.04, 1.7], abs=.01)
+    assert _live_policy(*args, .4, (.05, .1)) is None
 
     sizes = [1] * 81
     stamps = [i / 20 for i in range(81)]
@@ -570,6 +571,7 @@ def test_live_observation_must_pay_for_the_next_committed_layer():
     assert reason["decision"] == "NO_FEASIBLE_DEADLINE"
     live = completion_retry(sizes, stamps, 100, 5., 32., 0., live=True)
     assert live["decision"] == "EXTEND" and live["replay_seconds"] == 5.
+    assert .75 < completion_retry(sizes, stamps, 100, 5., 1.5, 0., live=True)["seconds"] <= 1.5
 
 
 def test_sparse_history_shortcut_requires_memory_refusal_and_no_dense_finalist():

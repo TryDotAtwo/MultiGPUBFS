@@ -6,7 +6,7 @@ caller. Include noise in the worlds when measurements are not deterministic.
 """
 
 from dataclasses import dataclass
-from math import exp, fsum, isfinite, log
+from math import erf, exp, fsum, isfinite, log, sqrt
 
 
 @dataclass(frozen=True)
@@ -268,7 +268,7 @@ def completion_window(predictions, scenarios, slot, remaining, screening_cost):
                 assumed_screen_seconds=screening_cost)
 
 
-def _live_policy(times, priors, limits, saving, fraction, recent_seconds):
+def _live_policy(times, priors, limits, saving, fraction, noises):
     """Choose one deadline and optionally stop at the next committed layer.
 
     Under each rate scenario the current frontier consumes a known share
@@ -277,21 +277,35 @@ def _live_policy(times, priors, limits, saving, fraction, recent_seconds):
     """
     best, value = None, 0.
     for cap in limits:
+        if cap <= 0.5:
+            continue
+        # Project the next layer's rate onto the remaining work. A layer
+        # slower than the last block can still finish inside the deadline.
+        threshold = (cap - 0.5) * fraction
         for conditional in (False, True):
-            payoffs = []
-            for t in times:
-                observation = t * fraction
-                if conditional and observation > recent_seconds:
-                    payoffs.append(-min(cap, observation))
-                else:
-                    payoffs.append(saving if t + 0.5 <= cap else -cap)
-            gains = [fsum(p * v for p, v in zip(weights, payoffs)) for weights in priors]
+            gains = []
+            for weights, noise in zip(priors, noises, strict=True):
+                payoffs = []
+                for t in times:
+                    value_if_kept = saving if t + 0.5 <= cap else -cap
+                    if not conditional:
+                        payoffs.append(value_if_kept)
+                        continue
+                    # A noisy next layer is an imperfect observation of
+                    # the remaining rate. Price false stops on viable paths
+                    # and integrate the cost of the stopped layer (lognormal).
+                    median = t * fraction
+                    z = log(threshold / median) / noise
+                    keep = (1 + erf(z / sqrt(2))) / 2
+                    stop_cost = median * exp(noise**2 / 2) * (1 - erf((z - noise) / sqrt(2))) / 2
+                    payoffs.append(keep * value_if_kept - stop_cost)
+                gains.append(fsum(p * v for p, v in zip(weights, payoffs)))
             if min(gains) > value:
                 value = min(gains)
                 best = dict(seconds=cap, net_seconds_range=[value, max(gains)],
                             decision="CHECK_NEXT_LAYER" if conditional else "EXTEND")
                 if conditional:
-                    best["next_layer_limit_seconds"] = recent_seconds
+                    best["next_layer_limit_seconds"] = threshold
     return best
 
 
@@ -333,23 +347,27 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, 
     # forfeits the committed prefix and production must replay it.
     replay = wall if live else 0.
     times = tuple(wall - replay + (domain - expanded) * (t1 / first) * f for f in factors)
-    limits = sorted({min(remaining / 2, t + 0.5) for t in times})
+    # A live caller already reserved the other pilots before giving us
+    # the hard deadline. Only a new process needs a separate retry reserve.
+    budget = remaining if live else remaining / 2
+    limits = sorted({min(budget, t + 0.5) for t in times} | ({budget} if live else set()))
     if limits[-1] < times[0] + 0.5:
         if diagnostics is not None:
             diagnostics.update(decision="NO_FEASIBLE_DEADLINE")
         return None
+    noises = (log(1.5), log(2))
     priors = [posterior((1.,) * len(factors), [exp(-0.5 * (log(ratio / f) / noise) ** 2)
-                                              for f in factors]) for noise in (log(1.5), log(2))]
+                                              for f in factors]) for noise in noises]
     if live:
         if not 0 < sizes[-1] < domain - expanded:
             return None
         policy = _live_policy(times, priors, limits, screening_cost + replay,
-                              sizes[-1] / (domain - expanded), sizes[-1] * t2 / second)
+                              sizes[-1] / (domain - expanded), noises)
         if not policy:
             if diagnostics is not None:
                 diagnostics.update(decision="NO_ROBUST_GAIN")
             return None
-        return dict(policy, model="live_frontier_v2", calibration="UNVERIFIED",
+        return dict(policy, model="live_frontier_v3", calibration="UNVERIFIED",
                     replay_seconds=replay, assumed_screen_seconds=screening_cost,
                     expanded=expanded, domain=domain, block_states=[first, second], block_seconds=[t1, t2])
     # More than one deadline for the same launch is a set of mutually
