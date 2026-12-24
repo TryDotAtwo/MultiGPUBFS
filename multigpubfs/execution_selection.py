@@ -4756,7 +4756,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         decision.pop("speed_status", None)
     return finish(selected, decision)
 
-def order_execution_candidates(candidates, rotations, *, preset="balanced"):
+def order_execution_candidates(candidates, rotations, *, preset="balanced", live_domains=None):
     """Keep the comparison reference and give different execution strategies pilot time."""
     candidates = list(dict.fromkeys(candidates))
     if LOCAL_DIRECT_RANK_ARM not in candidates:
@@ -4790,7 +4790,8 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced"):
             key for key, request in rotations.items()
             if key.endswith("_decoded") or request.get("coordinates") != coordinates
         ]
-    structural = ["dihedral_dense", DENSE_WEIGHTED_ROTATION_ARM, *DENSE_COORDINATE_RECIPES,
+    leading_arena = next((k for k in live_domains or () if k in candidates), None)
+    structural = [leading_arena, DENSE_WEIGHTED_ROTATION_ARM, *DENSE_COORDINATE_RECIPES,
                   *sorted(PACKED_AFFINE_ARMS), "ranked_dense",
                   DENSE_WEIGHTED_INTERVAL_ARM, CYCLIC_ADJACENT_PREFILTER_ARM,
                   "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, LOCAL_XOR_PULL_ARM, LOCAL_MIXED_PULL_ARM,

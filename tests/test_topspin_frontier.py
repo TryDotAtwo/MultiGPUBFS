@@ -10,7 +10,8 @@ def test_packed_dihedral_survives_bounded_capacity_screen_with_reference():
     from multigpubfs.execution_selection import _screening_cohort
 
     plans = ["balanced_default", "ranked_dense", "capacity_default", "dihedral_dense", "dihedral_dense_3bit"]
-    requests = {"dihedral_dense": {"dihedral_bits": 2}, "dihedral_dense_3bit": {"dihedral_bits": 3}}
+    requests = {"dihedral_dense": {"dihedral_bits": 2, "guarded_minimum_bytes_by_rank": [200, 210]},
+                "dihedral_dense_3bit": {"dihedral_bits": 3, "guarded_minimum_bytes_by_rank": [300, 310]}}
     order = _topspin.prioritize_dihedral_capacity
     scheduled = order(plans, requests, "maxmemory", {})
     assert _screening_cohort(scheduled, 3, "maxmemory") == (
@@ -19,6 +20,28 @@ def test_packed_dihedral_survives_bounded_capacity_screen_with_reference():
     assert order(plans, requests, "balanced", {}) == plans
     assert order(plans, requests, "maxmemory", {"MGBFS_DIHEDRAL_BITS": "2"}) == plans
     assert order(plans[:-1], requests, "maxmemory", {}) == [plans[0], plans[3], *plans[1:3]]
+    renamed = {"control": requests[plans[4]], "compact": requests[plans[3]]}
+    assert order(["base", "control", "compact"], renamed, "maxmemory", {}) == ["base", "compact", "control"]
+
+
+def test_storage_variants_share_one_antipodal_probe_and_reprice_memory(monkeypatch):
+    calls = []
+    monkeypatch.setattr(_topspin, "_frontier_dependency", lambda *_: (None, "cuda"))
+
+    def probe(request, *_):
+        calls.append(request["probe_abi"])
+        return dict(dihedral_abi=2, dihedral_modes=16 | 32)
+
+    monkeypatch.setattr(_topspin, "_invoke", probe)
+    request = dict(n=8, start_tokens=[0, 1, 2, 3, 4, 5, 6, 6], allocated_rank_domain=20160,
+                   rotation_moves=(0, 1, 2), orbit_local_generators=2)
+    args = (None, None, {}, (0, 1))
+    inventory = [dict(free_bytes=1 << 30)] * 2
+    parent = _topspin.admit_frontier(*args, request, inventory, v2_available=True)
+    variants = list(_topspin.dihedral_storage_candidates(*args, parent, inventory, 16 | 32, None))
+    assert calls == [True]
+    minima = {r["dihedral_bits"]: r["guarded_minimum_bytes_by_rank"] for r in [parent, *variants]}
+    assert minima[2] < minima[3] < minima[4]
 
 
 @pytest.mark.parametrize("preset,free_gib,override,flags,expected", [

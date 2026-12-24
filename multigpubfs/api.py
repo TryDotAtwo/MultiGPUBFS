@@ -1744,7 +1744,10 @@ class BfsSession:
                             configurations, admitted, candidates, rotations, default=default, balanced_key="current",
                             certified_dense=certified, excluded=excluded,
                         )
-                        candidates = order_execution_candidates(candidates, rotations, preset=preset)
+                        from ._topspin import admitted_live_domains
+                        live_domains = admitted_live_domains(candidates, orbit_requests)
+                        candidates = order_execution_candidates(candidates, rotations, preset=preset,
+                                                                live_domains=live_domains)
                         candidates = prioritize_dihedral_capacity(candidates, orbit_requests, preset, env)
                         selected = fallback
                         compact_geometry = None
@@ -2032,8 +2035,7 @@ class BfsSession:
                                     ))
                                 return actual
 
-                            from ._topspin import admitted_live_domains
-                            probe.live_domains = admitted_live_domains(candidates, orbit_requests)
+                            probe.live_domains = live_domains
                             pilot_directory = archive_directory
                             retain_counts = (self._tune == "auto" and not save_all_states
                                              and request.automatic and not safe_fallback and admitted.get("current") is True)

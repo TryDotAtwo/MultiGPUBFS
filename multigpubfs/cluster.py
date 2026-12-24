@@ -1172,7 +1172,10 @@ class Cluster:
                         configs, admitted, candidates, rotations, default=default, balanced_key="balanced_default",
                         certified_dense=certified is not None, excluded=excluded,
                     )
-                    candidates = order_execution_candidates(candidates, rotations, preset=preset)
+                    from ._topspin import admitted_live_domains
+                    live_domains = admitted_live_domains(candidates, orbit_requests)
+                    candidates = order_execution_candidates(candidates, rotations, preset=preset,
+                                                            live_domains=live_domains)
                     candidates = prioritize_dihedral_capacity(candidates, orbit_requests, preset, env)
                     if orbit_requests:
                         from ._topspin import traverse as orbit_traverse
@@ -1193,8 +1196,7 @@ class Cluster:
                                     physical_baseline_bytes_by_rank=measured["baseline_bytes_by_rank"],
                                 )
                             return report
-                        from ._topspin import admitted_live_domains
-                        local_probe.live_domains = admitted_live_domains(candidates, orbit_requests)
+                        local_probe.live_domains = live_domains
                     else:
                         local_probe = None
                     can_profile = (pilot_refusal is None and len(candidates) > 1 and enough_time

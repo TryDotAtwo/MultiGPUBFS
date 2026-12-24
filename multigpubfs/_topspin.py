@@ -385,7 +385,8 @@ def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=
         raise FrontierUnavailable("Orbit status width must be 2 through 8 or packed3")
     widths = ((_ORBIT_WIDTH_OPTIONS[explicit],) if explicit is not None else
               (2, 3) if memory_preset == "maxmemory" else (3, 2))
-    if v2_available and not (request.get("start_tokens") is not None and request["n"] % 2 == 0):
+    needs_antipodal = request.get("start_tokens") is not None and request["n"] % 2 == 0
+    if v2_available and not needs_antipodal:
         # key-info already loaded and queried this CUDA library. The actual
         # traversal verifies the selected ABI again before it allocates.
         abi = 2
@@ -393,6 +394,10 @@ def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=
         _, library = _frontier_dependency(native, env)
         probe = _invoke(dict(request, library=library, devices=devices, probe_abi=True), env, deadline)
         abi, dihedral_modes = probe["dihedral_abi"], probe.get("dihedral_modes", 0)
+    return _admit_widths(request, inventory, widths, abi, dihedral_modes)
+
+
+def _admit_widths(request, inventory, widths, abi, dihedral_modes):
     last_refusal = None
     for bits in widths:
         if bits != 3 and (abi < 2 or not ((dihedral_modes or 0) & _ORBIT_MODES[bits])):
@@ -427,29 +432,39 @@ def admitted_live_domains(candidates, requests):
 
 def prioritize_dihedral_capacity(candidates, requests, preset, env):
     """Screen the admitted packed arena and its ordinary peer before tuning variants."""
-    if (preset != "maxmemory" or _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env
-            or (requests.get("dihedral_dense") or {}).get("dihedral_bits") != 2
-            or "dihedral_dense" not in candidates):
+    if preset != "maxmemory" or _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env:
         return candidates
     # The first slot anchors the timing and memory comparison. Keep it even
     # if it is neither orbit plan. Only reorder plans that passed live admission.
-    early = [candidates[0], "dihedral_dense"]
-    if ("dihedral_dense_3bit" in candidates
-            and requests.get("dihedral_dense_3bit", {}).get("dihedral_bits") == 3):
-        early.append("dihedral_dense_3bit")
+    arenas = [key for key in candidates if "dihedral_bits" in requests.get(key, {})
+              and requests[key].get("guarded_minimum_bytes_by_rank")]
+    if not arenas:
+        return candidates
+
+    def footprint(key):
+        required = requests[key]["guarded_minimum_bytes_by_rank"]
+        return max(required), sum(required)
+
+    packed = min(arenas, key=footprint)
+    early = [candidates[0], packed]
+    # The separate three-plane representation is the throughput control.
+    control = next((key for key in arenas if requests[key]["dihedral_bits"] == 3
+                    and requests[key].get("coordinates") == requests[packed].get("coordinates")), None)
+    if control is not None:
+        early.append(control)
     return list(dict.fromkeys((*early, *candidates)))
 
 
 def dihedral_storage_candidates(graph, native, env, devices, orbit, inventory, modes, deadline):
-    if _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env:
+    if _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env or orbit.get("dihedral_abi") != 2:
         return
     for width, flag in _ORBIT_MODES.items():
         if width == orbit["dihedral_bits"] or flag and not (modes & flag):
             continue
         try:
-            yield admit_frontier(graph, native, dict(env, MGBFS_DIHEDRAL_BITS=str(width)),
-                                 devices, orbit, inventory, deadline=deadline,
-                                 v2_available=True, dihedral_modes=modes)
+            # Same ABI, codec and inventory as the admitted parent. Storage
+            # changes require a new per-rank fit, not another loader process.
+            yield _admit_widths(orbit, inventory, (width,), orbit["dihedral_abi"], modes)
         except FrontierUnavailable:
             continue
 
