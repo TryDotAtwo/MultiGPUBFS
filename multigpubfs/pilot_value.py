@@ -153,3 +153,67 @@ def completion_decision(sizes, stamps, domain, wall, slot):
                                          max(d["reuse_probability"] for d in decisions)],
                 net_seconds_range=[min(d["gain_seconds"] for d in decisions),
                                    max(d["gain_seconds"] for d in decisions)])
+
+
+def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost):
+    """Price restarting a censored completion probe. No checkpoint assumed.
+
+    Use two consecutive blocks containing similar work, not equal layer
+    counts. Sparse startup and the latest dense wave need not have the
+    same rate. A late commit only bounds the full traversal from below.
+    """
+    if (not isinstance(stamps, (tuple, list)) or len(stamps) != len(sizes)
+            or len(sizes) < 5 or not 0 < screening_cost or remaining <= 2 * wall
+            or not all(type(t) in (int, float) and isfinite(t) for t in stamps)
+            or any(a > b for a, b in zip(stamps, stamps[1:]))):
+        return None
+    expanded = sum(sizes[:-1])
+    if not 0 < expanded < domain:
+        return None
+    split, first = 0, 0
+    while first * 2 < expanded:
+        first += sizes[split]
+        split += 1
+    second = expanded - first
+    t1, t2 = stamps[split] - stamps[0], stamps[-1] - stamps[split]
+    if not second or min(t1, t2) <= 0 or t1 + t2 > wall:
+        return None
+    # The first block sets a time scale. Condition once on the second
+    # block's per-state cost. Sensitivity to the noise model must not
+    # change the decision to spend another launch.
+    ratio = (t2 / second) / (t1 / first)
+    factors = (0.125, 0.25, 0.5, 1., 2., 4., 8.)
+    if not factors[0] <= ratio <= factors[-1]:
+        return None
+    times = tuple(wall + (domain - expanded) * (t1 / first) * f for f in factors)
+    limits = sorted({min(remaining / 2, t + 0.5) for t in times})
+    if limits[-1] < times[0] + 0.5:
+        return None
+    # More than one deadline for the same launch is a set of mutually
+    # exclusive actions. Success returns the result, timeout resumes the
+    # existing portfolio with its original unexpired deadline.
+    probes = []
+    for i, cap in enumerate(limits):
+        done = tuple(t + 0.5 <= cap for t in times)
+        probes.append(Probe(str(i), done, tuple(t if ok else cap for t, ok in zip(times, done)), done))
+    decisions = []
+    for noise in (log(1.5), log(2)):
+        weights = posterior((1.,) * len(factors), [exp(-0.5 * (log(ratio / f) / noise) ** 2)
+                                                  for f in factors])
+        decisions.append(choose_probe(weights, {"screen": tuple(t + screening_cost for t in times)},
+                                      probes, remaining, horizon=1))
+    if any(d["probe"] is None for d in decisions):
+        return None
+    # Only accept a common deadline profitable under both assumptions.
+    cap = max(limits[int(d["probe"])] for d in decisions)
+    gains = []
+    for noise in (log(1.5), log(2)):
+        weights = posterior((1.,) * len(factors), [exp(-0.5 * (log(ratio / f) / noise) ** 2)
+                                                  for f in factors])
+        gains.append(fsum(p * (screening_cost if t + 0.5 <= cap else -cap)
+                          for p, t in zip(weights, times)))
+    if min(gains) <= 0:
+        return None
+    return dict(model="censored_frontier_v1", calibration="UNVERIFIED", seconds=cap,
+                net_seconds_range=[min(gains), max(gains)], assumed_screen_seconds=screening_cost,
+                expanded=expanded, domain=domain, block_states=[first, second], block_seconds=[t1, t2])

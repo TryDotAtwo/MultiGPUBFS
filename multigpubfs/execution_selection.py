@@ -3869,9 +3869,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                                allocation["domain"], attempt["wall_seconds"],
                                                _COLD_PILOT_SLOT_SECONDS)
                 if forecast is not None:
-                    if forecast["decision"] != "KEEP_SCHEDULE":
-                        completion_budget = forecast["decision"] == "TRY_COMPLETION"
-                    attempt["bayesian_completion"] = dict(forecast, scheduled=completion_budget)
+                    # Sparse rates alone cannot rule out a fast dense phase.
+                    # Keep the first bounded observation until calibrated.
+                    attempt["bayesian_completion"] = dict(forecast, scheduled=completion_budget,
+                                                          policy="OBSERVE_FIRST")
             if completion_budget:
                 from ._topspin import _LAYER_CAPACITY
 
@@ -3887,6 +3888,38 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     probe["reason"] = type(error).__name__
                 else:
                     probe["reason"] = full.get("reason")
+                    if (full.get("status") == "INCOMPLETE" and full.get("reason") == "TIME_LIMIT"
+                            and full.get("graph_digest") == graph.digest()
+                            and full.get("orbit_full_domain_certified") is True
+                            and full.get("topspin_rank_domain") == allocation["domain"]
+                            and full.get("orbit_full_domain_allocation") == allocation
+                            and not save_all_states and capture_counts is not None):
+                        from .pilot_value import completion_retry
+
+                        partial = tuple(full["layer_sizes"])
+                        if any(type(x) is not int or x <= 0 for x in partial):
+                            raise RuntimeError("EXECUTION_PILOT_INVALID_LAYERS")
+                        _check_prefix(partial, False, tuple(sizes), False)
+                        cold = sum(k not in reusable for k in order[index + 1:])
+                        retry = completion_retry(partial, full.get("layer_committed_seconds"),
+                                                 allocation["domain"], monotonic() - begin,
+                                                 deadline - monotonic(), cold * attempt["wall_seconds"])
+                        if retry:
+                            attempt["bayesian_retry"] = retry
+                            retry_start = monotonic()
+                            retry_end = min(deadline, retry_start + retry["seconds"])
+                            try:
+                                with profile_budget(retry_end), TemporaryDirectory(dir=directory, prefix="retry-") as arm:
+                                    full = launch(candidate, Path(arm) / "result", _LAYER_CAPACITY - 1, retry_end)
+                                retry["reason"] = full.get("reason")
+                                if full.get("status") == "COMPLETE":
+                                    _check_prefix(tuple(full["layer_sizes"]), True, partial, False)
+                            except (ProfileBudgetExpired, TimeoutExpired, PilotWallDeadline):
+                                retry["reason"] = "PILOT_DEADLINE"
+                            except (NativeGraphAdmissionError, FrontierUnavailable) as error:
+                                retry["reason"] = type(error).__name__
+                            finally:
+                                retry["wall_seconds"] = monotonic() - retry_start
                     if full.get("status") == "COMPLETE" and full.get("reason") in _FULL_REASONS:
                         layers = tuple(full["layer_sizes"])
                         if (not layers or any(type(n) is not int or n <= 0 for n in layers)
@@ -3902,7 +3935,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                            selected_fixed_domain=allocation)
                         report, sizes, complete = full, layers, True
                         attempt = dict(candidate=candidate, reason=full["reason"], fixed_domain=allocation,
-                                       wall_seconds=monotonic() - begin, last_depth=len(layers) - 1)
+                                       wall_seconds=monotonic() - (retry_start if "bayesian_retry" in attempt else begin),
+                                       last_depth=len(layers) - 1)
                         evidence["attempts"].append(attempt)
                 finally:
                     probe["wall_seconds"] = monotonic() - begin
