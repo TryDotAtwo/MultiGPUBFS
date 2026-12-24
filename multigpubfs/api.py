@@ -2032,13 +2032,8 @@ class BfsSession:
                                     ))
                                 return actual
 
-                            probe.live_domains = {
-                                key: spec["rank_domain"] for key, spec in orbit_requests.items()
-                                if spec.get("rotation_full_domain") is True
-                                and spec.get("allocated_rank_domain") == spec.get("rank_domain")
-                                and spec.get("dihedral_abi") == 2 and spec.get("owner_ends")
-                                and spec.get("guarded_minimum_bytes_by_rank")
-                            }
+                            from ._topspin import admitted_live_domains
+                            probe.live_domains = admitted_live_domains(candidates, orbit_requests)
                             pilot_directory = archive_directory
                             retain_counts = (self._tune == "auto" and not save_all_states
                                              and request.automatic and not safe_fallback and admitted.get("current") is True)
@@ -2243,7 +2238,7 @@ class BfsSession:
                             elif saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
-                                    first_probe="dihedral_dense" if preset == "balanced" else None,
+                                    first_probe=next(iter(probe.live_domains), None) if preset == "balanced" else None,
                                     dense_domains=dense_domains, dense_recipes=dense_recipes,
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,

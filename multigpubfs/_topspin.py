@@ -188,6 +188,7 @@ def dihedral_request(graph, max_seconds):
         return None
     request = {"n": len(orbit.coordinates), "rank_layout": "dihedral_permutations",
                "rank_domain": orbit.rank_domain, "allocated_rank_domain": orbit.allocated_rank_domain,
+               "orbit_reachable_states": orbit.reachable_states,
                "mode": "dense", "coordinates": orbit.coordinates,
                "rotation_moves": orbit.moves, "orbit_kind": "dihedral",
                "orbit_local_generators": orbit.local_generators, "rotation_full_domain": orbit.full_domain,
@@ -408,6 +409,22 @@ def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=
     raise last_refusal
 
 
+def admitted_live_domains(candidates, requests):
+    """Order certified arenas by off-orbit work; preserve ties in catalog order."""
+    domains = {}
+    costs = {}
+    for key in candidates:
+        spec = requests.get(key, {})
+        domain = spec.get("rank_domain")
+        reachable = domain if spec.get("rotation_full_domain") is True else spec.get("orbit_reachable_states")
+        if (type(reachable) is int and type(domain) is int and 0 < reachable <= domain
+                and spec.get("allocated_rank_domain") == domain and spec.get("dihedral_abi") == 2
+                and spec.get("owner_ends") and spec.get("guarded_minimum_bytes_by_rank")):
+            domains[key] = reachable
+            costs[key] = reachable * (len(spec["rotation_moves"]) - spec["orbit_local_generators"])
+    return {key: domains[key] for key in sorted(domains, key=costs.get)}
+
+
 def prioritize_dihedral_capacity(candidates, requests, preset, env):
     """Screen the admitted packed arena and its ordinary peer before tuning variants."""
     if (preset != "maxmemory" or _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env
@@ -594,7 +611,7 @@ def _native_call(request):
             try:
                 count = result.layer_count
                 if (committed is not None and count <= len(layers)
-                        and config["domain"] == request["rank_domain"]
+                        and config["domain"] == (request.get("orbit_reachable_states") or request["rank_domain"])
                         and result.states == sum(layers[:count])):
                     diagnostics = {}
                     decision = completion_retry(
@@ -816,6 +833,9 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     period = request["n"] * (2 if dihedral else 1)
     if status == "COMPLETE" and (total % period or (full_domain and total != rank_domain)):
         raise RuntimeError("TOPSPIN_FRONTIER_INCOMPLETE_ROTATION_ORBIT")
+    reachable = request.get("orbit_reachable_states")
+    if reachable is not None and (total > reachable or (status == "COMPLETE" and total != reachable)):
+        raise RuntimeError("ORBIT_REACHABILITY_MISMATCH")
 
     coordinates = request["coordinates"]
     labels = [graph.start[index] for index in coordinates]
@@ -866,6 +886,7 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         report["orbit_local_generators"] = request["orbit_local_generators"]
         report["orbit_crossing_generators"] = len(request["rotation_moves"]) - request["orbit_local_generators"]
         report["orbit_full_domain_certified"] = full_domain
+        report["orbit_reachable_states"] = reachable
         allocation = _fixed_dihedral_allocation(request, native_result, len(devices))
         if allocation is not None:
             report["orbit_full_domain_allocation"] = allocation

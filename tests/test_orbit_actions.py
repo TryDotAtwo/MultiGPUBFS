@@ -138,3 +138,28 @@ def test_nonfree_odd_multiset_without_two_singletons_stays_on_generic_path():
     moves = [_pair_swaps(degree, index) for index in (0, 1)]
     graph = GraphDefinition.permutation(moves, [7, 7, 2, 2, 3, 3, 1])
     assert discover_dihedral_orbit(graph) is None
+
+
+@pytest.mark.parametrize("start", [[0, 1, 2, 3, 4, 4], [4, 1, 4, 3, 2, 0]])
+def test_reachable_blocks_match_direct_orbit_and_keep_allocation(start):
+    from multigpubfs._topspin import admitted_live_domains, dihedral_request
+
+    n = len(start)
+    moves = [[(axis - i) % n for i in range(n)] for axis in (0, 1)]
+    moves.append(_transposition(n, 0, 2))
+    graph = GraphDefinition.permutation(moves, start)
+    pending = [tuple(start)]
+    seen = set(pending)
+    while pending:
+        state = pending.pop()
+        for move in moves:
+            target = tuple(state[i] for i in move)
+            if target not in seen:
+                seen.add(target)
+                pending.append(target)
+    request = dihedral_request(graph, None)
+    assert request["orbit_reachable_states"] == len(seen) < request["allocated_rank_domain"]
+    assert request["allocated_rank_domain"] == factorial(n) // 2
+    request.update(dihedral_abi=2, owner_ends=[request["rank_domain"] // (2*n)],
+                   guarded_minimum_bytes_by_rank=[1024])
+    assert admitted_live_domains(["arbitrary"], {"arbitrary": request}) == {"arbitrary": len(seen)}

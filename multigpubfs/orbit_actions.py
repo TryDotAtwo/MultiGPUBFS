@@ -29,6 +29,34 @@ class DihedralOrbit:
     def allocated_rank_domain(self):
         return self.rank_domain if self.local_generators < len(self.moves) else 2 * len(self.coordinates)
 
+    @property
+    def reachable_states(self):
+        """Exact work domain when the induced block action is dihedral."""
+        if self.full_domain:
+            return self.rank_domain
+        n = len(self.coordinates)
+        # Conjugating each transposition by the certified cycle gives
+        # every translate. Connected edges generate all permutations
+        # independently within each residue class.
+        stride = n
+        for move in self.moves:
+            support = [i for i, j in enumerate(move) if i != j]
+            if len(support) == 2:
+                stride = gcd(stride, support[1] - support[0])
+        # The cycle and reflection attain every dihedral image of the
+        # class histograms. Require that no other generator escapes them.
+        for move in self.moves:
+            quotient = tuple(j % stride for j in move[:stride])
+            if not _is_dihedral_move(quotient) or any(
+                    j % stride != quotient[i % stride] for i, j in enumerate(move)):
+                return None
+        tokens = self.start_tokens or tuple(range(n))
+        blocks = tuple(tuple(sorted(tokens[i::stride])) for i in range(stride))
+        images = {tuple(blocks[(origin + step * i) % stride] for i in range(stride))
+                  for origin in range(stride) for step in (1, -1)}
+        return len(images) * prod(factorial(len(block)) // prod(
+            factorial(c) for c in Counter(block).values()) for block in blocks)
+
 
 def _product_cycle(left, right, *, anchor=0):
     """Number positions by successive applications of the product left∘right."""

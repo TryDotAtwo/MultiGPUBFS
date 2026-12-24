@@ -1100,7 +1100,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     options['local_orbits'] = tuple(k for k in candidates if k not in environments)
             selected, evidence = compare(
                 graph, candidates, preset, time.monotonic() + max(0.0, end - time.perf_counter()), collect,
-                first_probe='dihedral_dense' if preset == 'balanced' else None,
+                first_probe=next(iter(getattr(local_probe, "live_domains", ())), None)
+                if preset == 'balanced' else None,
                 dense_domains=dense_domains, dense_recipes=dense_recipes, fallback=fallback,
                 pilot_depth=admission_depth or depth, excluded=excluded, admitted_fallback=admitted_fallback,
                 save_all_states=save_all_states, **options,

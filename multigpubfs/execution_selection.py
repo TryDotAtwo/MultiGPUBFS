@@ -3899,7 +3899,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             observed.append((sizes, complete))
             allocation = report.get("orbit_full_domain_allocation")
             if (isinstance(allocation, dict) and allocation.get("scope") == "FIXED_DEVICE_ARENAS"
-                    and report.get("orbit_full_domain_certified") is True
+                    and (report.get("orbit_full_domain_certified") is True or
+                         (live_domain and complete and report.get("orbit_reachable_states") == live_domain))
                     and allocation.get("domain") == report.get("topspin_rank_domain")
                     and type(allocation.get("domain")) is int and allocation["domain"] >= sum(sizes)
                     and allocation.get("allocated_bytes_by_rank") and allocation.get("owner_ends")):
@@ -3908,11 +3909,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if report.get("live_decision"):
                     attempt["live_decision"] = report["live_decision"]
                 if complete:
-                    if (not attempt.get("fixed_domain") or allocation["domain"] != live_domain
+                    expected = (allocation["domain"] if attempt.get("fixed_domain")
+                                and report.get("orbit_full_domain_certified") is True
+                                else report.get("orbit_reachable_states"))
+                    if (not attempt.get("fixed_domain") or expected != live_domain
                             or sum(sizes) != live_domain or report.get("graph_digest") != graph.digest()):
                         raise RuntimeError("FIXED_DOMAIN_COMPLETION_MISMATCH")
                     fixed_trial = dict(selected=candidate, matched_layer_sizes=sizes,
                                        selected_fixed_domain=allocation)
+                    evidence["certified_reachable_states"] = live_domain
             # A cheap, fully allocated arm may exhaust the graph for the
             # price of one cold challenger. Preserve its original timing if the
             # extra launch times out. Never rank that longer prefix as a peer.

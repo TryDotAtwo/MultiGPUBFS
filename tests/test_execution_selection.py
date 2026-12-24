@@ -351,8 +351,8 @@ def test_complete_allocation_survives_short_prefix_race(preset):
     assert not confirms_execution(selection, production)
 
 
-@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
-def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_path, preset, monkeypatch):
+@pytest.mark.parametrize("preset,full", [("balanced", True), ("balanced", False), ("maxmemory", True)])
+def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_path, preset, full, monkeypatch):
     from contextlib import ExitStack
     from hashlib import sha256
     from multigpubfs.production_selection import LocalPilotResult, require_native_selection
@@ -362,8 +362,10 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
     clock = [monotonic()]
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
     graph = _binary_graph(33)
-    allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=1 << 33, bits=3,
-                      owner_ends=[1 << 27, 1 << 28], allocated_bytes_by_rank=[1 << 31] * 2)
+    reachable = 1 << 33
+    domain = reachable if full else 2 * reachable
+    allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=domain, bits=3,
+                      owner_ends=[domain // 64, domain // 32], allocated_bytes_by_rank=[domain // 4] * 2)
     calls = []
     with ExitStack() as stack:
         pilot = LocalPilotResult(stack, tmp_path / "out")
@@ -375,12 +377,13 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
                 return _prefix_report(depth, 0.01)
             assert key == "fixed"
             if preset == "balanced":
-                assert live_budget["domain"] == allocation["domain"]
+                assert live_budget["domain"] == reachable
                 assert live_budget["observe"] < end
             complete = depth == _LAYER_CAPACITY - 1
             row = dict(_prefix_report(33 if complete else depth, 0.2),
                        graph_digest=graph.digest(), orbit_full_domain_allocation=allocation,
-                       topspin_rank_domain=1 << 33, orbit_full_domain_certified=True)
+                       topspin_rank_domain=domain, orbit_full_domain_certified=full,
+                       orbit_reachable_states=reachable)
             row["layer_committed_seconds"] = [i / 200 for i in range(len(row["layer_sizes"]))]
             if complete:
                 target.mkdir()
@@ -391,7 +394,7 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
                 pilot.capture(key, target, row)
             return row
 
-        launch.live_domains = {"fixed": allocation["domain"]}
+        launch.live_domains = {"fixed": reachable}
         candidates = ("current", "fixed", "cold1", "cold2")
         selected, decision = choose_execution(
             graph, candidates, preset, monotonic() + 110, launch, fixed_orbits=("fixed",),

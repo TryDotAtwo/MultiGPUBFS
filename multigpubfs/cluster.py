@@ -1193,6 +1193,8 @@ class Cluster:
                                     physical_baseline_bytes_by_rank=measured["baseline_bytes_by_rank"],
                                 )
                             return report
+                        from ._topspin import admitted_live_domains
+                        local_probe.live_domains = admitted_live_domains(candidates, orbit_requests)
                     else:
                         local_probe = None
                     can_profile = (pilot_refusal is None and len(candidates) > 1 and enough_time
