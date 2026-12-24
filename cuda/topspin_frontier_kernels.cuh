@@ -720,8 +720,17 @@ __host__ __device__ __forceinline__ void dihedral_rank_digit(Word token, Word re
     // Prefix sums of the lower nibbles cannot carry: their total is <= 15.
     const auto lower_counts = counts & ((uint64_t{1} << shift) - 1);
     const auto lower_total = (lower_counts * 0x1111111111111111ull) >> 60;
-    rank += completions * lower_total / remaining;
-    completions = completions * dihedral_label_count(counts, token) / remaining;
+    // At most r! distinct strings remain and each multiplier is <= r.
+    // 11! * 11 fits in a word, even when the full rank needs 64 bits.
+    const Word copies = dihedral_label_count(counts, token);
+    if (remaining <= 11) {
+        const Word span = Word(completions);
+        rank += span * Word(lower_total) / remaining;
+        completions = span * copies / remaining;
+    } else {
+        rank += completions * lower_total / remaining;
+        completions = completions * copies / remaining;
+    }
     counts -= uint64_t{1} << shift;
 }
 
@@ -769,12 +778,15 @@ __device__ __forceinline__ Identity<N, Layout::dihedral> dihedral_multiset_desti
     auto counts = multiset.counts;
     auto completions = multiset.suffix_count;
     uint64_t rank = 0;
-    Word remaining = N - 2;
-    for (Word position = 1; position < N; ++position) {
-        if (position == next_distance) continue;
+    // Iterate suffix digits rather than physical positions. Skipping the
+    // second anchor in the index keeps every radix a compile-time constant.
+    // The final token is forced and cannot increase the lexicographic rank.
+    #pragma unroll
+    for (Word digit = 0; digit < N - 3; ++digit) {
+        const Word position = digit + 1 + Word(digit + 1 >= next_distance);
         const Word coordinate = (next + (next_reversed ? N - position : position)) % N;
         const Word token = dihedral_token<N>(packed, move[coordinate], anchor, reversed);
-        dihedral_rank_digit(token, remaining--, counts, completions, rank);
+        dihedral_rank_digit(token, N - 2 - digit, counts, completions, rank);
     }
     return Id(((next_distance - 1) * multiset.suffix_count + rank) * (2 * N)
               + next + (next_reversed ? N : 0));
