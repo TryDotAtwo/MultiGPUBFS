@@ -3352,13 +3352,35 @@ def prefer_admitted_orbit(preset, selection, orbit, world):
     return selection["selected"]
 
 
+def _orbit_pressure_order(candidates, orbits, domains, inventory):
+    """Schedule a capacity comparison, without inferring any admission result."""
+    if not inventory or not orbits or not set(orbits) <= set(candidates) or "ranked_dense" not in candidates:
+        return None
+    free = [row.get("free_bytes") for row in inventory]
+    if any(type(n) is not int or n <= 0 for n in free):
+        return None
+    # Only defer alternative growing histories and layouts of this bitmap.
+    # Independent coordinate systems, transports and other direct arms still
+    # receive their ordinary screen.
+    variants = {"ranked_dense_grouped", "ranked_dense_owner"}
+    allowed = {*orbits, *variants, "ranked_dense", *HASH_DEDUP_ARMS, *PACKED_AFFINE_ARMS}
+    if candidates[0] not in ("current", "balanced_default") or set(candidates[1:]) - allowed:
+        return None
+    domain = domains.get("ranked_dense")
+    if (type(domain) is not int or domain <= sum(free)
+            or any(domains.get(k) != domain for k in variants.intersection(candidates))):
+        return None
+    return dict(domain=domain, free_bytes_by_rank=free, orbits=list(orbits))
+
+
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
                      allow_small_completion=True, adaptive_layout_screen=False, capture_archive=None, capture_counts=None,
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
-                     adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=()):
+                     adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
+                     pressure_screen=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3582,6 +3604,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         if len(report["layer_sizes"]) <= depth
     }
     timed_count = sum(candidate not in reusable for candidate in order)
+    if pressure_screen:
+        priority = [k for k in order if k == base or k in pressure_screen["orbits"]]
+        order = list(dict.fromkeys((*priority, "ranked_dense", *order)))
+        evidence["orbit_pressure_screen"] = pressure_screen
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             now = monotonic()
@@ -3752,6 +3778,21 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         attempt["admission"] = error.native_code
                         if candidate == base and error.native_code in EXECUTION_MEMORY_REFUSALS:
                             baseline_refusal = error.native_code
+                        if (pressure_screen and candidate == "ranked_dense"
+                                and error.native_code in {"BITMAP_DOMAIN_NO_VRAM", "DENSE_BITMAP_NO_VRAM"}
+                                and len(reports) == index and base in reports
+                                and all(r.get("scope") == "MATCHED_PREFIX"
+                                        and not r.get("comparison_excluded")
+                                        and r.get("reason") in _PREFIX_REASONS
+                                        and (k == base or (r.get("fixed_domain") or {}).get("domain")
+                                             == pressure_screen["domain"])
+                                        for k, r in reports.items())):
+                            sizes = reports[base]["layer_sizes"]
+                            if (len(sizes) >= 3 and sizes[-1] > sizes[-2]
+                                    and pressure_screen["domain"] > 100 * sum(sizes)):
+                                evidence["screening_stop"] = "SPARSE_FIXED_ARENA_BITMAP_REFUSED"
+                                evidence["screening_deferred_candidates"] = list(order[index + 1:])
+                                break
                     continue
                 except RuntimeError as error:
                     if str(error) != "AUTOTUNE_PILOT_WALL_DEADLINE" and not str(error).startswith(
@@ -3796,6 +3837,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # price of one cold challenger. Preserve its original timing if the
             # extra launch times out. Never rank that longer prefix as a peer.
             if (candidate in early_arenas and attempt.get("fixed_domain")
+                    and not (pressure_screen and allocation["domain"] == pressure_screen["domain"]
+                             and allocation["domain"] > 100 * sum(sizes))
                     and "early_completion" not in evidence and not any(done for _, done in observed)
                     and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == depth + 1
                     and report.get("status") == "INCOMPLETE" and not cpu_full
@@ -5337,7 +5380,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
                      capture_archive=None, capture_counts=None, direct_enumerated=False, reference_prefix=None,
-                     fixed_orbits=()):
+                     fixed_orbits=(), capacity_inventory=None, local_orbits=()):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     # Screening can defer a smaller certified representation. Only
@@ -5437,8 +5480,15 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and (pilot_depth or _PILOT_DEPTH) > screen_depth
             and _small_action_screen(graph, domain_floor, archive=save_all_states)):
         screen_depth = pilot_depth or _PILOT_DEPTH
+    pressure = None
+    pressure_orbits = fixed_orbits or local_orbits
+    if (not save_all_states and not admitted_fallback and pilot_depth is None
+            and not product_screen and screen_candidates == candidates
+            and first_probe in (None, "dihedral_dense") and "dihedral_dense" in pressure_orbits):
+        pressure = _orbit_pressure_order(candidates, pressure_orbits, dense_domains or {}, capacity_inventory)
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
+        pressure_screen=pressure,
         early_arenas=(fixed_orbits if capture_counts is not None and not save_all_states
                       and (first_probe is None or first_probe in fixed_orbits)
                       and pilot_depth is None and not admitted_fallback
@@ -5451,6 +5501,11 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     )
     if screening.get("final_round_skipped") == "COMPLETE_FIXED_DOMAIN":
         return winner, dict(screening, candidates=list(candidates), seconds=monotonic() - started)
+    if screening.get("screening_stop") == "SPARSE_FIXED_ARENA_BITMAP_REFUSED":
+        capacity = _prefer_allocated_history(screening, winner, [candidates[0]], pressure_orbits,
+                                             dense_domains or {}, capacity=preset == "maxmemory")
+        if capacity:
+            return capacity[0], dict(capacity[1], candidates=list(candidates), seconds=monotonic() - started)
     if reuse_finished:
         # Preserve independent second samples for close full-run races.
         cached = options["completed_pilots"]

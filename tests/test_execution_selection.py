@@ -433,6 +433,44 @@ def test_fixed_allocation_cannot_replace_completed_or_proven_plan():
     assert _retain_fixed_capacity("other", decision, {})[0] == "other"
 
 
+@pytest.mark.parametrize("preset,base", [("balanced", "current"), ("maxmemory", "current"),
+                                        ("balanced", "balanced_default")])
+def test_pressure_screen_measures_arena_and_reference_before_deferring_variants(preset, base):
+    from multigpubfs.process_control import NativeGraphAdmissionError
+    from multigpubfs.production_selection import require_native_selection
+
+    graph = _binary_graph(None)
+    domain = 1 << 64
+    allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=domain, bits=3,
+                      owner_ends=[1 << 58, 1 << 59], allocated_bytes_by_rank=[3 << 60] * 2)
+    calls = []
+
+    def launch(key, target, depth, end):
+        calls.append(key)
+        assert depth == 32
+        if key == "ranked_dense":
+            raise NativeGraphAdmissionError("no room", "BITMAP_DOMAIN_NO_VRAM")
+        if key == base:
+            return _prefix_report(depth, 0.01)
+        assert key == "dihedral_dense"
+        return dict(_prefix_report(depth, 0.3), graph_digest=graph.digest(),
+                    orbit_full_domain_allocation=allocation, topspin_rank_domain=domain,
+                    orbit_full_domain_certified=True)
+
+    candidates = (base, "dihedral_dense", "hash_affine_packed_permutation",
+                  "ranked_dense", "ranked_dense_grouped")
+    kw = {"fixed_orbits" if base == "current" else "local_orbits": ("dihedral_dense",)}
+    selected, report = choose_execution(
+        graph, candidates, preset, monotonic() + 110, launch, **kw,
+        first_probe="dihedral_dense" if preset == "balanced" else None,
+        dense_domains={"ranked_dense": domain, "ranked_dense_grouped": domain},
+        capacity_inventory=[{"free_bytes": 1 << 62}] * 2, capture_counts=lambda *args: False)
+    assert selected == "dihedral_dense" and report["speed_status"] == "UNVERIFIED"
+    assert len(calls) == 3 and calls[-1] == "ranked_dense"
+    assert report["screening_deferred_candidates"] == ["hash_affine_packed_permutation", "ranked_dense_grouped"]
+    require_native_selection(report, dict.fromkeys(candidates, True))
+
+
 def test_sparse_history_shortcut_requires_memory_refusal_and_no_dense_finalist():
     from multigpubfs.execution_selection import _prefer_allocated_history
 

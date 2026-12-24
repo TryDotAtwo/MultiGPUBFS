@@ -1095,6 +1095,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                             adaptive_layout_screen=retain_winner and preset == 'balanced'))
             if retain_counts:
                 options['capture_archive' if save_all_states else 'capture_counts'] = capture_counts
+                if local_probe is not None and not schedule and not save_all_states:
+                    options['capacity_inventory'] = inventory
+                    options['local_orbits'] = tuple(k for k in candidates if k not in environments)
             selected, evidence = compare(
                 graph, candidates, preset, time.monotonic() + max(0.0, end - time.perf_counter()), collect,
                 first_probe='dihedral_dense' if preset == 'balanced' else None,
