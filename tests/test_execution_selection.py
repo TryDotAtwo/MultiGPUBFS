@@ -2799,6 +2799,26 @@ def test_screening_can_promote_a_candidate_beyond_the_first_three():
     assert "packed5" in evidence["final_round"]["candidates"]
 
 
+def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch):
+    from multigpubfs import execution_selection
+
+    clock = [0.]
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+    candidates = ("reference", "leader", "expensive", "cheap")
+    calls = []
+
+    def launch(candidate, target, depth, phase_end):
+        calls.append((candidate, depth))
+        duration = {"reference": 3., "leader": 1., "expensive": 1.5, "cheap": 1.5}[candidate]
+        clock[0] += duration + (2. if candidate == "expensive" else .25)
+        return dict(_prefix_report(depth, duration),
+                    layer_committed_seconds=[duration * i / depth for i in range(depth + 1)])
+
+    _, result = choose_execution(_binary_graph(), candidates, "balanced", 110., launch)
+    assert result["screening"]["bayesian_challengers"]["order"] == ["cheap", "expensive"]
+    assert {k for k, d in calls if d > calls[0][1]} == {"reference", "leader", "cheap"}
+
+
 def test_screening_ranks_finalists_using_aligned_commit_times():
     candidates = ("generic", "slow", "other", "runner_up", "winner")
     rates = dict(zip(candidates, (4.0, 5.0, 6.0, 2.0, 1.0)))
@@ -2817,6 +2837,8 @@ def test_screening_ranks_finalists_using_aligned_commit_times():
     )
     assert evidence["screening"]["selected"] == "winner"
     assert evidence["screening"]["matched_depth"] == 31
+    anchor = next(a for a in evidence["screening"]["attempts"] if a["candidate"] == "generic")
+    assert anchor["matched_commit_blocks"] == [60., 64.]
     assert evidence["final_round"]["candidates"] == ["generic", "winner", "runner_up"]
     assert selected == "runner_up"
 

@@ -85,36 +85,46 @@ def choose_probe(weights, losses, probes, budget, *, horizon=2):
     return solve([i for i in range(n) if prior[i]], tuple(probes), budget, horizon)
 
 
-def rank_challengers(rows, winner, ordered):
+def rank_challengers(rows, winner, ordered, matched, budget):
     """Price one equal-work comparison against the measured leader.
 
     Model log relative time as persistent but noisy. The first half
-    sets the prior, the second updates it. Price a further block at the
-    observed launch cost. This ranks optional probes only.
+    sets the prior, the second updates it. Compare the net cost for one
+    further block under plateau and continued growth. A disagreement
+    leaves the original order intact. No extrapolation to the domain.
     """
-    arms = {r["candidate"]: r for r in rows if r.get("commit_blocks")
+    arms = {r["candidate"]: r for r in rows if r.get("matched_commit_blocks")
             and r.get("scope") == "MATCHED_PREFIX" and not r.get("comparison_excluded")
             and not r.get("capacity_stop") and not r.get("admission")}
     anchor = arms.get(winner)
-    if not anchor or min(anchor["commit_blocks"]) <= 0:
+    if not anchor or not matched or min(anchor["matched_commit_blocks"]) <= 0 or budget <= 0:
         return {}
-    first, last = anchor["commit_blocks"]
+    first, last = anchor["matched_commit_blocks"]
+    mid = (len(matched) - 1) // 2
+    earlier = sum(matched[:mid])
+    later = sum(matched[mid:-1])
+    if not earlier or not later:
+        return {}
+    growth = later / earlier
     scores = {}
     for key in ordered:
         row = arms.get(key)
-        if not row or key == winner or row["layer_sizes"] != anchor["layer_sizes"]:
+        if not row or key == winner:
             continue
-        a, b = row["commit_blocks"]
+        a, b = row["matched_commit_blocks"]
         wall = row.get("wall_seconds")
-        if min(a, b) <= 0 or not wall or wall < a + b:
+        if min(a, b) <= 0 or not wall or not a + b <= wall <= budget:
             continue
         before, now = log(a / first), log(b / last)
         spread = max(log(2), abs(now - before))
         grid = (before - spread, before, before + spread)
         weights = posterior((1, 2, 1), [exp(-.5 * ((now - x) / spread) ** 2) for x in grid])
         saving = fsum(p * max(0., last * (1 - exp(x))) for p, x in zip(weights, grid))
+        # The next pilot must replay its prefix and run the additional
+        # block. Only the subsequent execution can recover those costs.
+        net = [scale * (saving - b) - wall for scale in (1., growth)]
         scores[key] = dict(expected_block_saving=saving, launch_seconds=wall,
-                           saving_per_second=saving / wall)
+                           net_seconds=net)
     return scores
 
 

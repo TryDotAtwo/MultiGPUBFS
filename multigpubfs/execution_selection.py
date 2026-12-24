@@ -4347,10 +4347,6 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 commit = _seconds(committed[-1] - committed[0])
                 if commit is not None:
                     stamps[candidate] = committed
-                    if not complete and len(sizes) >= 5:
-                        mid = len(sizes) // 2
-                        attempt["commit_blocks"] = [committed[mid] - committed[0],
-                                                    committed[-1] - committed[mid]]
             timed = reason in _TIME_REASONS and commit is not None and preset == "balanced"
             if not complete and (report.get("status") != "INCOMPLETE" or not (capped or timed)):
                 continue
@@ -4662,6 +4658,18 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     })
         comparable = _align_balanced_prefixes(comparable, stamps)
     selected, decision = _choose_measured(preset, comparable, evidence, stamps)
+    if preset == "balanced" and decision.get("scope") == "MATCHED_PREFIX":
+        layers = decision.get("matched_layer_sizes") or []
+        last = len(layers) - 1
+        if last >= 4:
+            # Keep raw wall cost but condition only on the shared prefix.
+            for row in decision["attempts"]:
+                key = row["candidate"]
+                ts = stamps.get(key)
+                if (key in decision.get("compared_seconds", {}) and ts and len(ts) > last
+                        and row.get("layer_sizes", [])[:last + 1] == layers):
+                    mid = last // 2
+                    row["matched_commit_blocks"] = [ts[mid] - ts[0], ts[last] - ts[mid]]
     if admitted_fallback and decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE"}:
         decision.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
     if decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE", "ADMISSION_ONLY_UNVERIFIED"}:
@@ -5803,11 +5811,20 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
 
         dependencies = _comparison_controls(candidates, excluded=excluded)
         protected = set(_comparison_group(winner, dependencies)) | {candidates[0], winner}
-        optional = [k for k in final_order if k not in protected and not dependencies.get(k)
+        optional = [k for k in final_order if k in measured and k not in protected and not dependencies.get(k)
                     and not any(k in group for group in dependencies.values())]
-        scores = rank_challengers(screening["attempts"], winner, optional)
+        scores = rank_challengers(screening["attempts"], winner, optional,
+                                  screening.get("matched_layer_sizes"), deadline - monotonic())
         if len(scores) > 1:
-            ranked_probes = sorted(scores, key=lambda k: -scores[k]["saving_per_second"])
+            # Preserve the measured order when the preferred probe
+            # depends on unobserved future frontier growth.
+            ranked_probes = list(scores)
+            for i in range(1, len(ranked_probes)):
+                for j in range(i, 0, -1):
+                    left, right = ranked_probes[j - 1:j + 1]
+                    if not all(x > y for x, y in zip(scores[right]["net_seconds"], scores[left]["net_seconds"])):
+                        break
+                    ranked_probes[j - 1:j + 1] = [right, left]
             queue = iter(ranked_probes)
             final_order = [next(queue) if k in scores else k for k in final_order]
             screening["bayesian_challengers"] = dict(anchor=winner, scores=scores, order=ranked_probes)
