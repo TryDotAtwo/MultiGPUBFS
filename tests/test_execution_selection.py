@@ -451,6 +451,16 @@ def test_sparse_history_shortcut_requires_memory_refusal_and_no_dense_finalist()
     assert decision["prefix_choice"] == "current" and "compared_seconds" not in decision
     assert choose("current", "bitmap") is None
     assert choose("current", "fixed") is None
+    screen["status"] = "PHYSICAL_PEAK_UNAVAILABLE"
+    fixed["fixed_domain"]["allocated_bytes_by_rank"] = [100, 100]
+    peer = dict(fixed, candidate="wide", fixed_domain=dict(fixed["fixed_domain"],
+                                                           allocated_bytes_by_rank=[140, 140]))
+    screen["attempts"].append(peer)
+    args = (screen, "current", ["current", "hash"], ("fixed", "wide"), {})
+    assert _prefer_allocated_history(*args, capacity=True)[0] == "fixed"
+    peer["fixed_domain"]["allocated_bytes_by_rank"][1] = 90
+    assert _prefer_allocated_history(*args, capacity=True) is None
+    screen["status"] = "MEASURED"
     refusal["admission"] = "PILOT_DEADLINE"
     assert choose("current", "hash") is None
 

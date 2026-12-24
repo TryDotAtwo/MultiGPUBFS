@@ -5242,13 +5242,16 @@ def _retain_fixed_capacity(selected, evidence, domains):
     return key, decision
 
 
-def _prefer_allocated_history(screen, winner, finalists, orbits, domains):
+def _prefer_allocated_history(screen, winner, finalists, orbits, domains, *, capacity=False):
     """Stop a sparse race when only growing histories made the final.
 
     A faster prefix does not prove that a growing visited set fits. This
     is a capacity preference, never an extrapolated speed measurement.
     """
-    if screen.get("scope") != "MATCHED_PREFIX" or screen.get("status") != "MEASURED":
+    statuses = {"MEASURED"}
+    if capacity:
+        statuses.update(("PHYSICAL_PEAK_UNAVAILABLE", "NO_ADMISSIBLE_MEMORY_GAIN"))
+    if screen.get("scope") != "MATCHED_PREFIX" or screen.get("status") not in statuses:
         return None
     rows = screen["attempts"]
     if not any(r.get("admission") in {"BITMAP_DOMAIN_NO_VRAM", "DENSE_BITMAP_NO_VRAM"}
@@ -5267,6 +5270,20 @@ def _prefer_allocated_history(screen, winner, finalists, orbits, domains):
     if (proof.get("scope") != "FIXED_DEVICE_ARENAS" or len(sizes) < 3
             or sizes[-1] <= sizes[-2] or proof["domain"] <= 100 * sum(sizes)):
         return None
+    if capacity:
+        # Skip the timed completion retry only if the prefix choice also
+        # minimizes allocation on every rank. This does not prove a physical
+        # peak or a slowdown ratio against a different execution plan.
+        chosen = proof["allocated_bytes_by_rank"]
+        for row in rows:
+            other = row.get("fixed_domain")
+            if not other or row["candidate"] == key:
+                continue
+            peer = other.get("allocated_bytes_by_rank", ())
+            if (other.get("domain") != proof["domain"] or len(peer) != len(chosen)
+                    or any(a > b for a, b in zip(chosen, peer))):
+                return None
+        decision["public_balanced_slowdown_status"] = "UNVERIFIED"
     return key, dict(decision, final_round_skipped="SPARSE_GROWING_HISTORY_ONLY",
                      deferred_finalists=list(finalists))
 
@@ -5707,6 +5724,10 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         key, trial = _retain_fixed_capacity(candidates[0], screening, dense_domains or {})
         if (trial.get("status") == "FIXED_DOMAIN_CAPACITY" and key in fixed_orbits
                 and key in final_order and trial["selected_fixed_domain"].get("scope") == "FIXED_DEVICE_ARENAS"):
+            capacity = _prefer_allocated_history(screening, winner, finalists, fixed_orbits,
+                                                  dense_domains or {}, capacity=True)
+            if capacity and capacity[0] == key:
+                return key, dict(capacity[1], candidates=list(candidates), seconds=monotonic() - started)
             if key not in finalists:
                 finalists.append(key)
             options.update(first_probe=key, fixed_trial=trial)
