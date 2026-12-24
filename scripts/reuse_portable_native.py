@@ -75,6 +75,7 @@ def changed_package(git, source, target, *, rebuild_cli=False):
             "scripts/segmented_benchmark_gpu.py",
             "scripts/build_count_trace_cli.py",
             "scripts/package_runtime_pair.py",
+            "scripts/merge_runtime_indexes.py",
             "scripts/reuse_portable_native.py",
         }:
             continue
