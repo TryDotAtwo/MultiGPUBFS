@@ -55,3 +55,45 @@ The M2 gains came from selection. The Globe gain came from analytic counting.
 On [Globe(15,1)](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/f992eee108e86d1fa7fd41206be0d82d5adda9d3/runs/globe15-2874273-20261224)
 the same solver matched all 23 reference counts in a 0.337 s call. Neither
 terminal set was independently checked at that size.
+
+## Phased radix actions with resets
+
+An action fixing the seed can still change a later layer. For each omitted
+label the decoder proves either identity or return to the seed on every
+reachable layer. Both properties are polynomial equalities in the decoded
+index. Testing the first degree plus one consecutive values per layer
+(or the entire shorter layer) suffices by finite differences over the
+residue ring. The property must be consistent across all layers.
+
+A shortest path never needs a reset. Longer labelled words split uniquely
+at their last reset into an arbitrary prefix, the reset label and a suffix
+starting at the seed without further resets. Identity labels in the suffix
+leave the phase unchanged.
+
+On the [capacity fixture](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/7c5696e48efea04934ca5202ae581db589eba24f/runs/capacity-4ae2-20261224)
+at 4ae2376, balanced stopped at 12,582,912 states and maxmemory reached
+31,800,006 using a mapped index. A separate [same-host comparison](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/efc405785a6bf71aa11883e3a4a5fb0f8cfea907/runs/phased-reset-f539-20261224)
+of installed maxmemory builds c4b17a2 and f539fc4 took 60.95 s and
+0.0147 s respectively. Both used a 510 MiB free target per GPU. Observed
+free bytes differed by 917,504 per device. The same smaller warm-up graph
+also switched to analytic execution. All 26 sizes and 1,000 terminal
+samples passed the formula checks. Only one NVML sample was captured on
+the CPU analytic call, so peak savings remain unverified.
+
+## Explicit CSR measurements
+
+The [SK-2005 results](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/84b2cba106c54951a4077a02cc808677036ade0a/runs/sk2005-csr-2ff5-20261224)
+use the graph and CPU oracle described in
+[sk2005.py](../benchmarks/preset-capacity/sk2005.py). The repeat traversal
+checked all 57 sets covering 50,542,646 vertices. Development CLIs built
+from 2874273 and 2ff5208 shared the same CUDA library. API time fell from
+46.23 s to 10.51 s, including 41.67 s and 6.41 s respectively for the
+slowest rank to verify its shard. Native traversal took 4.22 s and 3.80 s.
+Simultaneous peak VRAM stayed at 17,591,304,192 bytes. Release integration
+of the new CLI remains to be verified.
+
+Separately, constructing the dataset from files took 38.16 s at 2ff5208
+and 19.38 s at c4b17a2 with identical shard digests and dataset identity.
+These times are outside the traversal calls. The existing opt-in sealed
+snapshot took 4.05 s for a repeat traversal with the r28 runtime and
+requires dedicated host memory.
