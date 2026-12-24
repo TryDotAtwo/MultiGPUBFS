@@ -4300,7 +4300,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                                     held_contract, report.get("external_trial"), evidence=report)
                 else:
                     small_stop = _small_completion_reason(states, native, attempt["wall_seconds"])
-            if (direct_first and index > 0 and candidate == base and complete and states < _MIN_WORK
+            reordered_reference = (preset == "balanced" and first_probe in candidates
+                                   and not admitted_fallback and not save_all_states and base == "current"
+                                   and not report.get("state_archive") and "external_trial" not in report
+                                   and not attempt.get("comparison_excluded"))
+            if ((direct_first or reordered_reference) and index > 0 and candidate == base and complete and states < _MIN_WORK
                     and not attempt.get("reused_full_pilot") and monotonic() <= deadline):
                 # A rank domain bounds capacity, not reachability. The first
                 # trial could not be retained. A tiny complete reference is

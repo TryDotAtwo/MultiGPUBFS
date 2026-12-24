@@ -2237,6 +2237,20 @@ def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halve
         assert not any(row.get("slowdown_limit") == 10 for row in evidence["attempts"])
 
 
+def test_exact_small_reference_after_an_orbit_probe_needs_no_speed_claim():
+    from multigpubfs.production_selection import require_native_selection
+
+    def launch(key, target, depth, end):
+        return dict(_prefix_report(11, .01), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    selected, receipt = choose_execution(
+        _binary_graph(11), ("current", "dihedral_dense"), "balanced", monotonic() + 20, launch,
+        first_probe="dihedral_dense", reference_prefix={"layer_sizes": [1, 1], "stop": "WORK_LIMIT"})
+    assert selected == "current" and receipt["status"] == "SMALL_EXACT_GRAPH"
+    assert receipt["speed_status"] == "UNVERIFIED"
+    require_native_selection(receipt, {"current": True, "dihedral_dense": True})
+
+
 def test_small_complete_graph_uses_baseline_without_gpu_pilots():
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
 
