@@ -43,17 +43,34 @@ def graph(n, k):
     )
 
 
-def run(preset, seconds):
+def run(preset, seconds, cayleypy=False):
     if any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ):
         raise RuntimeError("Clear native tuning overrides before acceptance")
     case = graph(15, 4)
+    small = graph(7, 2)
+    if cayleypy:
+        from cayleypy import CayleyGraph, CayleyGraphDef
+        from multigpubfs.cayleypy_backend import NativeOptions, enable_native
+
+        enable_native(NativeOptions(max_seconds=seconds))
+
+        def convert(g):
+            definition = CayleyGraphDef.create(g.action["generators"], central_state=g.start)
+            return CayleyGraph(definition, device="cpu", bit_encoding_width=None)
+
+        small, case = convert(small), convert(case)
     with open_session(gpus=2, output_root=Path("session-" + preset).resolve()) as session:
-        warm = session.traverse(graph(7, 2), preset=preset, save_all_states=False, max_seconds=seconds)
+        def traverse(g):
+            if cayleypy:
+                return g.bfs(session=session, gpus=2, preset=preset, save_all_states=False)
+            return session.traverse(g, preset=preset, save_all_states=False, max_seconds=seconds)
+
+        warm = traverse(small)
         assert warm.bfs_completed and warm.num_vertices() == 2520
         with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
             start = perf_counter()
             try:
-                result = session.traverse(case, preset=preset, save_all_states=False, max_seconds=seconds)
+                result = traverse(case)
             except NativeSelectionError as exc:
                 Path(f"refused-{preset}.json").write_text(json.dumps(dict(
                     graph=case.digest(), preset=preset, reason=str(exc),
@@ -65,9 +82,13 @@ def run(preset, seconds):
         report = result.report
         selection = report.get("execution_selection") or {}
         sizes = list(result.layer_sizes)
-        terminal = result.layers.get(109) or result.layer_samples.get(109) or []
+        terminal = result.layers.get(109, result.layer_samples.get(109, []))
+        if hasattr(terminal, "tolist"):
+            terminal = terminal.tolist()
+        definition = result.graph_definition if cayleypy else case
         record = dict(
-            graph=case.digest(), preset=preset, max_seconds=seconds, api_s=wall, peak=peak,
+            graph=definition.digest(), preset=preset, max_seconds=seconds, api_s=wall, peak=peak,
+            entry_point="CayleyGraph.bfs" if cayleypy else "session.traverse",
             plan=selection.get("selected"), selection_status=selection.get("status"),
             capacity_reason=selection.get("capacity_reason"), prefix_choice=selection.get("prefix_choice"),
             allocation=report.get("orbit_full_domain_allocation"),
@@ -92,7 +113,7 @@ def run(preset, seconds):
         other = Path("rapaport-" + ("balanced" if preset == "maxmemory" else "maxmemory") + ".json")
         if other.exists():
             control = json.loads(other.read_text())
-            assert control["graph"] == case.digest() and control["max_seconds"] == seconds
+            assert control["graph"] == definition.digest() and control["max_seconds"] == seconds
             if len(terminal) == len(control["terminal_109"]) == 29:
                 assert sorted(terminal) == control["terminal_109"]
 
@@ -101,5 +122,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("preset", choices=("balanced", "maxmemory"))
     parser.add_argument("--seconds", type=int, default=2400)
+    parser.add_argument("--cayleypy", action="store_true")
     args = parser.parse_args()
-    run(args.preset, args.seconds)
+    run(args.preset, args.seconds, args.cayleypy)
