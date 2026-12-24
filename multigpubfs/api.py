@@ -568,6 +568,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_transposition_paths": "CERTIFIED_TRANSPOSITION_PATHS",
             "analytic_star_transpositions": "CERTIFIED_STAR_TRANSPOSITIONS",
             "analytic_independent_permutation": "CERTIFIED_INDEPENDENT_PERMUTATION_FACTORS",
+            "analytic_coupled_permutation": "CERTIFIED_SHARED_GENERATOR_DISTANCES",
             "analytic_prime_translation": "CERTIFIED_PRIME_TRANSLATION_FACTORS",
             "analytic_cyclic_translation": "CERTIFIED_CYCLIC_TRANSLATION_FACTORS",
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",
@@ -1112,6 +1113,14 @@ class BfsSession:
                                 paths = compile_affine_phase_product(graph, check=check_analysis, traversal=True)
                             if paths is not None:
                                 backend = getattr(paths, "backend", "analytic_xor")
+                        except ProfileBudgetExpired:
+                            paths = None
+                    if paths is None and not save_all_states and analysis_available():
+                        from .coupled_layers import compile_coupled_layers
+
+                        try:
+                            paths = compile_coupled_layers(graph, check_analysis)
+                            backend = "analytic_coupled_permutation"
                         except ProfileBudgetExpired:
                             paths = None
                     if paths is not None and analysis_available() and (not save_all_states or paths.domain * graph.state_elements * 8 < 1 << 64):

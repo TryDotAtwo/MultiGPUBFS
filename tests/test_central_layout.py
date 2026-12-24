@@ -29,6 +29,22 @@ def test_central_owner_and_phase_positions_match_original_labeled_action():
                 assert target >> 1 == (local >> 1) ^ group.quotient_xor
 
 
+def test_owner_cut_hidden_in_sum_of_two_quotient_forms():
+    # Both input forms cross on three common labels. Their sum crosses
+    # only on the independent translation. The two shears act in Z.
+    moves = ((1, 2, 5), (1, 2, 6), (1, 2, 4), (1, 2, 5))
+    biases = (3, 3, 1, 3)
+    layout = compile_central_layout(moves, biases, (4,), 2)
+    assert layout.transform[0] == 3
+    for x in range(8):
+        rank = layout.encode(x)
+        for label, (matrix, bias) in enumerate(zip(moves, biases)):
+            target = layout.step(rank, label)
+            assert (target ^ rank) & 1 == int(label == 2)
+            assert layout.decode(target) == bias ^ sum(
+                ((row & x).bit_count() & 1) << i for i, row in enumerate(matrix))
+
+
 def test_non_axis_center_and_explicit_logical_owners():
     # Toggle both low bits from the third bit; Z spans 0011.
     moves = ((5, 6, 4, 8),)

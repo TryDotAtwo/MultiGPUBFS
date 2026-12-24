@@ -134,6 +134,53 @@ class CentralLayout:
         return request
 
 
+def _owner_basis(quotient, biases, k):
+    """Compare the original basis with a basis reduced in label space."""
+    if not k:
+        return (), quotient
+    # Each bit identifies a label, including duplicates. Row XOR is the
+    # corresponding change of linear form because each form annihilates Z.
+    rows = [(f, sum(((f & b).bit_count() & 1) << g for g, b in enumerate(biases)))
+            for f in quotient]
+
+    def choose(basis):
+        remaining = list(basis)
+        cut = 0
+        owners = []
+        for _ in range(k):
+            row = min(remaining, key=lambda r: ((r[1] & ~cut).bit_count(), r[0].bit_count(), r[0]))
+            remaining.remove(row)
+            owners.append(row[0])
+            cut |= row[1]
+        return cut.bit_count(), tuple(owners)
+
+    cost, owners = choose(rows)
+    if cost > k:
+        # At full quotient rank at least k independent label columns must
+        # cross. Eliminate shared columns to expose cuts hidden by the
+        # input basis. Rank deficiency can hide invariant owner bits and
+        # leave devices idle, so keep the old policy in that case.
+        reduced = rows.copy()
+        for i in range(len(rows)):
+            form, mask = reduced[i]
+            if not mask:
+                break
+            pivot = mask & -mask
+            for j, (other, hits) in enumerate(reduced):
+                if j != i and hits & pivot:
+                    reduced[j] = other ^ form, hits ^ mask
+        else:
+            alternative, candidate = choose(reduced)
+            if alternative < cost:
+                owners = candidate
+    # Complete with the original forms to avoid gratuitous changes to
+    # within-rank addresses. The subsequent inverse checks the whole basis.
+    pivots = {}
+    for form in owners:
+        _insert(pivots, form)
+    return owners, [f for f in quotient if _insert(pivots, f)]
+
+
 def compile_central_layout(row_masks, biases, center_basis, world, *, owner_forms=None):
     """Rows are full M, not M-I. Center vectors are columns in canonical ranks."""
     moves = tuple(tuple(matrix) for matrix in row_masks)
@@ -169,16 +216,7 @@ def compile_central_layout(row_masks, biases, center_basis, world, *, owner_form
     # greedily minimize newly remote labels, counting their union only once.
     quotient = list(dual[z:])
     if owners is None:
-        costs = {form: sum(((form & b).bit_count() & 1) << g for g, b in enumerate(biases))
-                 for form in quotient}
-        selected = []
-        cut = 0
-        for _ in range(k):
-            form = min(quotient, key=lambda f: ((costs[f] & ~cut).bit_count(), f.bit_count(), f))
-            selected.append(form)
-            quotient.remove(form)
-            cut |= costs[form]
-        owners = tuple(selected)
+        owners, quotient = _owner_basis(quotient, biases, k)
     else:
         pivots = {}
         for form in owners:

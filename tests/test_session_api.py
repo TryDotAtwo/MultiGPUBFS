@@ -7,6 +7,24 @@ import multigpubfs.api as api
 from multigpubfs import GraphDefinition, open_session
 
 
+def test_shared_label_distances_match_directed_bfs_with_duplicate_labels():
+    from multigpubfs.coupled_layers import compile_coupled_layers
+
+    start = (1, 1, 2, 3, 4, 5, 6)
+    moves = [(1, 2, 0, 3, 4, 5, 6), (0, 1, 2, 4, 3, 5, 6),
+             (1, 0, 2, 4, 5, 3, 6), (1, 0, 2, 4, 5, 3, 6)]
+    graph = GraphDefinition.permutation([list(m) for m in moves], list(start))
+    plan = compile_coupled_layers(graph, lambda: None)
+    frontier, seen, sizes = {start}, set(), []
+    while frontier:
+        rows = list(plan.iter_layer_states(len(sizes)))
+        assert len(rows) == len(frontier) and set(rows) == frontier
+        sizes.append(len(rows))
+        seen.update(frontier)
+        frontier = {tuple(row[i] for i in move) for row in frontier for move in moves} - seen
+    assert tuple(sizes) == plan.layer_sizes()
+
+
 @pytest.mark.parametrize("copies", [1, 2])
 def test_nearest_marker_bound_and_full_word(tmp_path, copies):
     from multigpubfs.marker_path import marker_path
