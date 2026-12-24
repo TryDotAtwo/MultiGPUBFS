@@ -5257,13 +5257,16 @@ def _prefer_allocated_history(screen, winner, finalists, orbits, domains, *, cap
     if not any(r.get("admission") in {"BITMAP_DOMAIN_NO_VRAM", "DENSE_BITMAP_NO_VRAM"}
                for r in rows):
         return None
-    if (any(k in orbits or k in domains for k in finalists)
-            or any(r.get("fixed_domain") or r.get("bitmap_domain_by_rank")
-                   for r in rows if r["candidate"] in finalists)):
-        return None
     key, decision = _retain_fixed_capacity(winner, screen, domains)
     if (key not in orbits or decision.get("status") != "FIXED_DOMAIN_CAPACITY"
             or key not in screen.get("compared_seconds", {})):
+        return None
+    # In capacity mode the same arena can already have qualified as a
+    # finalist by time. Only a distinct allocation is a competitor.
+    challengers = [k for k in finalists if not capacity or k != key]
+    if (any(k in orbits or k in domains for k in challengers)
+            or any(r.get("fixed_domain") or r.get("bitmap_domain_by_rank")
+                   for r in rows if r["candidate"] in challengers)):
         return None
     proof = decision["selected_fixed_domain"]
     sizes = decision["matched_layer_sizes"]
@@ -5285,7 +5288,7 @@ def _prefer_allocated_history(screen, winner, finalists, orbits, domains, *, cap
                 return None
         decision["public_balanced_slowdown_status"] = "UNVERIFIED"
     return key, dict(decision, final_round_skipped="SPARSE_GROWING_HISTORY_ONLY",
-                     deferred_finalists=list(finalists))
+                     deferred_finalists=challengers)
 
 
 def _diverse_prefix_finalists(screen, ordered, controls, domains, depth):
