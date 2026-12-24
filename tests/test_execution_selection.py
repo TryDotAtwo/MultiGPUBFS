@@ -351,7 +351,8 @@ def test_complete_allocation_survives_short_prefix_race(preset):
     assert not confirms_execution(selection, production)
 
 
-@pytest.mark.parametrize("preset,full", [("balanced", True), ("balanced", False), ("maxmemory", True)])
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+@pytest.mark.parametrize("full", [True, False])
 def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_path, preset, full, monkeypatch):
     from contextlib import ExitStack
     from hashlib import sha256
@@ -376,9 +377,8 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
             if key == "current":
                 return _prefix_report(depth, 0.01)
             assert key == "fixed"
-            if preset == "balanced":
-                assert live_budget["domain"] == reachable
-                assert live_budget["observe"] < end
+            assert live_budget["domain"] == reachable
+            assert live_budget["observe"] < end
             complete = depth == _LAYER_CAPACITY - 1
             row = dict(_prefix_report(33 if complete else depth, 0.2),
                        graph_digest=graph.digest(), orbit_full_domain_allocation=allocation,
@@ -389,7 +389,7 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
                 target.mkdir()
                 (target / "states.json").write_bytes(b"[]")
                 row.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED", states_sha256=sha256(b"[]").hexdigest())
-                pilot.capture_capacity(graph, key, target, row, fixed_completion=preset == "balanced")
+                pilot.capture_capacity(graph, key, target, row, fixed_completion=True)
             elif preset == "balanced":
                 pilot.capture(key, target, row)
             return row
@@ -406,7 +406,7 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
         if preset == "balanced":
             assert calls == [("fixed", _LAYER_CAPACITY - 1)]
         else:
-            assert calls[-2:] == [("fixed", 32), ("fixed", _LAYER_CAPACITY - 1)]
+            assert calls == [("current", 32), ("fixed", _LAYER_CAPACITY - 1)]
         assert (tmp_path / "out" / "states.json").read_bytes() == b"[]"
 
 

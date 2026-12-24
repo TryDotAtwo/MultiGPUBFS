@@ -3751,7 +3751,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         break
                     continue
                 launch_options = {}
-                if (candidate in early_arenas and preset == "balanced" and not pressure_screen
+                # Capacity mode keeps its reference first. Once an arena
+                # is admitted, both modes can finish the same live traversal
+                # instead of discarding it to measure unrelated storage.
+                if (candidate in early_arenas and preset in ("balanced", "maxmemory") and not pressure_screen
                         and not save_all_states and capture_counts is not None and not cpu_full
                         and "live_screen" not in evidence and not any(done for _, done in observed)):
                     live_domain = getattr(launch, "live_domains", {}).get(candidate)

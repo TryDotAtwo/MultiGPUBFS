@@ -2021,7 +2021,7 @@ class BfsSession:
                                     actual["physical_work_identity"] = physical_work_identity(
                                         graph.digest(), actual, save_all_states=save_all_states,
                                     )
-                                if preset == "balanced" and retain_counts and key in orbit_requests:
+                                if retain_counts and key in orbit_requests and (preset == "balanced" or live_budget):
                                     from ._topspin import _LAYER_CAPACITY
 
                                     if depth == _LAYER_CAPACITY - 1:
