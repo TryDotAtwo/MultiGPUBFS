@@ -7,6 +7,38 @@ import multigpubfs.api as api
 from multigpubfs import GraphDefinition, open_session
 
 
+@pytest.mark.parametrize("suffix", [False, True])
+def test_reversal_distance_and_all_labelled_window_words(tmp_path, suffix):
+    from itertools import product
+
+    start = list(range(5))
+    moves = [start[:k][::-1] + start[k:] for k in (2, 3, 4, 5, 2, 1)]
+    if suffix:
+        moves = [[4 - i for i in row[::-1]] for row in moves]
+    graph = GraphDefinition.permutation(moves, start)
+
+    def apply(word):
+        state = start
+        for label in word:
+            state = [state[i] for i in moves[label]]
+        return state
+
+    target = apply([3, 2, 1, 0])
+    expected = [word for length in range(6) for word in product(range(len(moves)), repeat=length)
+                if apply(word) == target]
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        result = session.solve(graph, targets=[target], preset="maxmemory", goal_mode="window",
+                               direction="forward", extra_steps=1)
+        assert result.report["backend"] == "analytic_reversal_window"
+        assert result.report["d_min"] == len(expected[0]) == 4
+        assert result.report["exact_window_word_count"] == len(expected)
+        assert sorted(tuple(r["generator_ids"]) for r in result.iter_paths()) == sorted(expected)
+        nearest = session.solve(graph, targets=[target], preset="maxmemory")
+        assert nearest.report["backend"] == "analytic_reversal_path"
+        assert nearest.report["d_min"] == 4
+        assert apply(next(iter(nearest.iter_paths()))["generator_ids"]) == target
+
+
 def test_shared_label_distances_match_directed_bfs_with_duplicate_labels():
     from multigpubfs.coupled_layers import compile_coupled_layers
 

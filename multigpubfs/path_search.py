@@ -1110,6 +1110,10 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
         end = perf_counter() + 0.1
         if deadline is not None:
             end = min(end, deadline)
+        from .reversal_path import reversal_paths
+        reversal = reversal_paths(graph, targets, operator.index(extra_steps) if mode == "window" else None, end)
+        if reversal is not None:
+            return deadline, {"_analytic_product": reversal}, None
         witness = marker_path(graph, targets, end)
         if witness is not None and mode == "window":
             # A refused suffix table does not invalidate the exact distance.
@@ -1301,7 +1305,7 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
-    if product.backend == "analytic_marker_window":
+    if product.backend in ("analytic_marker_window", "analytic_reversal_window"):
         proof = product.proof
         distance, _, _, _ = proof.nearest(targets, check)
         report.update(proof.evidence(), projected_word_count=product.count,
@@ -1326,7 +1330,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
             writer.flush()
             report["completed_through_length"] = length
         return
-    if product.backend == "analytic_marker_path":
+    if product.backend in ("analytic_marker_path", "analytic_reversal_path"):
         report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])
