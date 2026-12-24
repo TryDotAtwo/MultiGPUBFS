@@ -288,3 +288,33 @@ ranking or speed transfer to different hardware.
 Archived inputs and measurements are available for
 [matching](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/17639082630785bacff76735abf1eab4d90ca5dd/runs/transfer-ef0b919-a-20261224)
 and [chord](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/8dfc081e69a1c65020a298cd112a90cb56fbe288/runs/transfer-ef0b919-b-20261224).
+
+## First live arena, installed API comparison
+
+Compared 793064a with 58d6ed0 (selector 82408a9) using the same dev74
+manifest from 58d6ed0. The benchmark used a warmed open_session, automatic
+balanced counts and two RTX 3060s on one host per family. Each row is one
+paired observation in seconds. Pilot time includes the returned traversal
+when it finished during selection.
+
+| Family | n,k | API | Selection | Native BFS |
+|---|---|---:|---:|---:|
+| Matching | 15,5 | 15.953 → 9.623 | 15.309 → 8.973 | 8.028 → 8.052 |
+| Matching | 17,8 | 9.749 → 8.715 | 9.215 → 8.227 | 7.448 → 7.437 |
+| Matching | 17,9 | 2.932 → 2.124 | 2.449 → 1.655 | 0.870 → 0.869 |
+| Chord | 15,5 | 45.583 → 11.450 | 34.198 → 11.176 | 10.609 → 10.631 |
+| Chord | 17,8 | 10.296 → 9.591 | 10.049 → 9.340 | 8.807 → 8.810 |
+| Chord | 17,9 | 2.251 → 1.753 | 2.000 → 1.500 | 0.974 → 0.983 |
+
+All six completed in one candidate attempt without triggering the live
+extension decision. Chord (15,5) previously ran seven prefix trials before
+production. The sampled peak fell by 216 MiB per GPU there and stayed
+unchanged elsewhere. Sent bytes, layer sizes, n!/k! totals and reported
+CUDA library hashes matched within each pair. Matching (17,8) had equal
+saved samples only. The other five pairs had equal terminal hashes.
+The reports lacked native executable hashes. These runs measure avoided
+selection work. Bayesian extension, cross-backend ranking and the newer
+CUDA source remain unverified by this comparison.
+
+[Matching archive](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/e787c44fa2d04b00f09e233af98df4fb63d888bc/runs/transfer-58d6ed0-a-20261224)
+and [Chord archive](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/fb49a0b22a67468da443b3544c04dd5a7d7a5954/runs/transfer-58d6ed0-b-20261224).
