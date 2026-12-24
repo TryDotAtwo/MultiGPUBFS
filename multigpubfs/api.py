@@ -2032,7 +2032,13 @@ class BfsSession:
                                     ))
                                 return actual
 
-                            probe.live_budget_keys = frozenset(orbit_requests)
+                            probe.live_domains = {
+                                key: spec["rank_domain"] for key, spec in orbit_requests.items()
+                                if spec.get("rotation_full_domain") is True
+                                and spec.get("allocated_rank_domain") == spec.get("rank_domain")
+                                and spec.get("dihedral_abi") == 2 and spec.get("owner_ends")
+                                and spec.get("guarded_minimum_bytes_by_rank")
+                            }
                             pilot_directory = archive_directory
                             retain_counts = (self._tune == "auto" and not save_all_states
                                              and request.automatic and not safe_fallback and admitted.get("current") is True)

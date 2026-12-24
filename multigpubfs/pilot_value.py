@@ -276,7 +276,8 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, 
     same rate. A late commit only bounds the full traversal from below.
     """
     if (not isinstance(stamps, (tuple, list)) or len(stamps) != len(sizes)
-            or len(sizes) < 5 or not 0 < screening_cost or remaining <= (0 if live else 2 * wall)
+            or len(sizes) < 5 or screening_cost < 0 or (not live and screening_cost == 0)
+            or remaining <= (0 if live else 2 * wall)
             or not all(type(t) in (int, float) and isfinite(t) for t in stamps)
             or any(a > b for a, b in zip(stamps, stamps[1:]))):
         return None

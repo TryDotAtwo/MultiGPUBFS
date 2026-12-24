@@ -3697,6 +3697,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             attempt = {"candidate": candidate}
             evidence["attempts"].append(attempt)
             previous = reusable.get(candidate)
+            live_domain = None
             if previous is not None:
                 report = previous
                 attempt["reused_full_pilot"] = True
@@ -3761,9 +3762,26 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if not reusable:
                         break
                     continue
+                launch_options = {}
+                if (candidate in early_arenas and preset == "balanced" and not pressure_screen
+                        and not save_all_states and capture_counts is not None and not cpu_full
+                        and "live_screen" not in evidence and not any(done for _, done in observed)):
+                    live_domain = getattr(launch, "live_domains", {}).get(candidate)
+                    if live_domain:
+                        from ._topspin import _LAYER_CAPACITY
+
+                        # Spend the original pilot share once. Only the live
+                        # callback may extend it, without replaying a prefix.
+                        trial_depth = _LAYER_CAPACITY - 1
+                        observe = phase_end - .25
+                        phase_end += max(0., deadline - phase_end) / 2
+                        launch_options["live_budget"] = dict(start=now, observe=observe,
+                                                            screening_cost=0., domain=live_domain)
+                        evidence["live_screen"] = dict(candidate=candidate, observation_seconds=observe - now,
+                                                       hard_seconds=phase_end - now)
                 try:
                     with profile_budget(phase_end), TemporaryDirectory(dir=directory, prefix=f"arm-{index}-") as arm:
-                        report = launch(candidate, Path(arm) / "result", trial_depth, phase_end)
+                        report = launch(candidate, Path(arm) / "result", trial_depth, phase_end, **launch_options)
                         # This is the last point before the private pilot directory is
                         # removed. Retain a complete result or an archive at
                         # the proven aggregate limit. Normal checks still follow.
@@ -3884,6 +3902,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     and type(allocation.get("domain")) is int and allocation["domain"] >= sum(sizes)
                     and allocation.get("allocated_bytes_by_rank") and allocation.get("owner_ends")):
                 attempt["fixed_domain"] = allocation
+            if live_domain:
+                if report.get("live_decision"):
+                    attempt["live_decision"] = report["live_decision"]
+                if complete:
+                    if (not attempt.get("fixed_domain") or allocation["domain"] != live_domain
+                            or sum(sizes) != live_domain or report.get("graph_digest") != graph.digest()):
+                        raise RuntimeError("FIXED_DOMAIN_COMPLETION_MISMATCH")
+                    fixed_trial = dict(selected=candidate, matched_layer_sizes=sizes,
+                                       selected_fixed_domain=allocation)
             # A cheap, fully allocated arm may exhaust the graph for the
             # price of one cold challenger. Preserve its original timing if the
             # extra launch times out. Never rank that longer prefix as a peer.
@@ -3892,7 +3919,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # A speculative traversal gets one share of the remaining
             # screen. Reserve the other launches and a recovery share.
             slot = (deadline - monotonic()) / (cold + 2)
-            if (candidate in early_arenas and attempt.get("fixed_domain")
+            if (candidate in early_arenas and not live_domain and attempt.get("fixed_domain")
                     and "early_completion" not in evidence and not any(done for _, done in observed)
                     and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == depth + 1
                     and report.get("status") == "INCOMPLETE" and not cpu_full
@@ -3905,22 +3932,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                                slot, remaining=deadline - monotonic(),
                                                screening_cost=cold * attempt["wall_seconds"])
                 window = (forecast or {}).get("window") if preset == "balanced" else None
-                # A live observation can keep all committed work. When
-                # sparse extrapolation is inconclusive, cap its exposure
-                # at the launches it could replace. Do not buy a fresh
-                # speculative replay against a negative forecast.
-                live = preset == "balanced" and candidate in getattr(launch, "live_budget_keys", ())
                 predicted = (forecast or {}).get("decision")
-                exposure = min(slot, cold * attempt["wall_seconds"])
                 completion_budget = predicted == "TRY_COMPLETION"
-                if not completion_budget and not pressure_screen and (live or forecast is None):
-                    completion_budget = exposure > attempt["wall_seconds"]
-                    slot, window = exposure, None
                 if forecast is not None:
-                    # Sparse rates alone cannot rule out a fast dense phase.
-                    # Keep the first bounded observation until calibrated.
                     attempt["bayesian_completion"] = dict(forecast, scheduled=completion_budget,
-                                                          policy="CONDITIONAL_WINDOW", exposure_seconds=exposure)
+                                                          policy="FRESH_REPLAY")
                 if window and completion_budget:
                     attempt["bayesian_window"] = window
             if completion_budget:
@@ -3929,16 +3945,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 begin = monotonic()
                 end = min(deadline, begin + (window["seconds"] if window else slot))
                 probe = evidence["early_completion"] = dict(candidate=candidate, budget_seconds=end - begin)
-                launch_options = {}
-                if (preset == "balanced" and cold and candidate in getattr(launch, "live_budget_keys", ())):
-                    launch_options["live_budget"] = dict(start=begin, observe=end - .25,
-                                                        screening_cost=cold * attempt["wall_seconds"],
-                                                        domain=allocation["domain"])
-                    end += (deadline - end) / 2
-                    probe["hard_budget_seconds"] = end - begin
                 try:
                     with profile_budget(end), TemporaryDirectory(dir=directory, prefix="exhaust-") as arm:
-                        full = launch(candidate, Path(arm) / "result", _LAYER_CAPACITY - 1, end, **launch_options)
+                        full = launch(candidate, Path(arm) / "result", _LAYER_CAPACITY - 1, end)
                 except (ProfileBudgetExpired, TimeoutExpired, PilotWallDeadline):
                     probe["reason"] = "PILOT_DEADLINE"
                 except (NativeGraphAdmissionError, FrontierUnavailable) as error:
@@ -6111,7 +6120,17 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     if (uneconomic and not options.get("retry_direct") and not screening.get("joint_delegation_probe")
             and not screening.get("diverse_prefix_finalists") and not screening.get("deferred_final_probe")
             and first_probe is None):
+        room = len(finalists)
         finalists = [k for k in finalists if k not in uneconomic]
+        for key in final_order:
+            if len(finalists) >= room:
+                break
+            if key in finalists or key in uneconomic or key not in measured:
+                continue
+            additions = [k for k in _comparison_group(key, controls) if k not in finalists]
+            if len(finalists) + len(additions) <= room and all(
+                    k in measured and k in final_order and k not in uneconomic for k in additions):
+                finalists.extend(additions)
         if finalists == [winner] and set(candidates) == uneconomic | {winner}:
             return winner, dict(screening, candidates=list(candidates), seconds=monotonic() - started,
                                 final_round_skipped="NO_POSITIVE_CHALLENGER_VALUE")
