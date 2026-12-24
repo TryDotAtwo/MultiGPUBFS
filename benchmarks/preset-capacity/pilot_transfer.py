@@ -43,8 +43,12 @@ def measure(family, n, k, preset, reference):
             wall = perf_counter() - start
         report = result.report
         selection = report.get("execution_selection") or {}
+        runtime = report.get("runtime_identity") or {}
         peak.pop("pci_bus_ids_by_rank", None)
         row = dict(graph=g.digest(), preset=preset, api_s=wall, peak=peak,
+                   native_sha256=runtime.get("native_sha256"),
+                   cuda_library_sha256=report.get("cuda_library_sha256") or runtime.get("cuda_library_sha256"),
+                   live_screen=selection.get("live_screen") or (selection.get("screening") or {}).get("live_screen"),
                    pilot_s=selection.get("pilot_selection_seconds_this_call"),
                    selected=selection.get("selected"), skipped=selection.get("final_round_skipped"),
                    attempts=[{k: a.get(k) for k in ("candidate", "reason", "wall_seconds", "bayesian_completion",
@@ -64,6 +68,11 @@ def measure(family, n, k, preset, reference):
             assert earlier["status"] == "COMPLETE"
             for field in ("graph", "preset", "layer_sizes"):
                 assert row[field] == earlier[field], field
+            for field in ("native_sha256", "cuda_library_sha256"):
+                if not (row[field] and earlier.get(field)):
+                    print(key, field, "UNVERIFIED", flush=True)
+                elif row[field] != earlier[field]:
+                    print(key, field, "RUNTIME_CHANGED", flush=True)
             hashes = (row["terminal_states_sha256"], earlier["terminal_states_sha256"])
             if all(hashes):
                 assert hashes[0] == hashes[1], "terminal states"
