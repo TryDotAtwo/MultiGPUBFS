@@ -1537,7 +1537,11 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             and contract == "LAYER_COUNTS" and _reused_direct_group(evidence)
             and _seconds(native) and native <= 0.150 and _seconds(wall) and native <= wall <= 0.5):
         return _CAPACITY_COMPLETIONS[contract]
+    # A resident replay can skip initialization. Its eligibility depends
+    # on the full communicator and admission evidence checked below.
     if (preset == "maxmemory" and reference and contract in _CAPACITY_COMPLETIONS
+            and not (local and contract == "LAYER_COUNTS"
+                     and (evidence or {}).get("pilot_launch_mode") == "resident")
             and _seconds(native) and _seconds(wall) and wall - native >= native):
         return _CAPACITY_COMPLETIONS[contract]
     # A completed counts request already met its capacity objective. A
@@ -4356,8 +4360,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 elif held_contract:
                     small_stop = _completion_reason(preset, candidate, sizes, native, attempt["wall_seconds"],
                                                     held_contract, report.get("external_trial"), evidence=report)
-                else:
+                elif (candidate == "balanced_default" and type(report.get("external_trial")) is int
+                      and report["external_trial"] == 0 and geometry and _admitted_batches(report)
+                      and _admitted_queue_capacities(report) and not _partial_admission(report)):
                     small_stop = _small_completion_reason(states, native, attempt["wall_seconds"])
+                elif states < _MIN_WORK:
+                    # Without a retained result contract the reference has
+                    # to run again. Its setup is not a saving from stopping.
+                    small_stop = "BELOW_MINIMUM_WORK"
             reordered_reference = (preset == "balanced" and first_probe in candidates
                                    and not admitted_fallback and not save_all_states and base == "current"
                                    and not report.get("state_archive") and "external_trial" not in report
