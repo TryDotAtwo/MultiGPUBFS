@@ -68,6 +68,21 @@ def orbit_size(graph):
                                  for block in initial)
 
 
+def traversal_traffic(report):
+    """Count logical candidate sends once. NCCL submissions include metadata."""
+    fields = ("remote_candidate_payload_bytes", "remote_submitted_nccl_bytes",
+              "remote_submitted_nccl_metadata_bytes", "remote_nccl_send_calls")
+    ranks = report.get("segment_memory_by_rank") or ()
+    if ranks and len(ranks) == report.get("world"):
+        rows = [{k: rank.get(k) for k in fields} for rank in ranks]
+        totals = {k: sum(r[k] for r in rows) for k in fields
+                  if all(type(r[k]) is int and r[k] >= 0 for r in rows)}
+        return dict(source="segment_memory_by_rank", by_rank=rows, totals=totals,
+                    candidate_bytes=totals.get("remote_candidate_payload_bytes"))
+    return dict(source="native" if report.get("sent_bytes") is not None else "UNVERIFIED",
+                candidate_bytes=report.get("sent_bytes"), messages=report.get("sent_messages"))
+
+
 def measure(family, n, k, preset, reference):
     g = make(family, n, k)
     key = f"{family}-{n}-{k}-{preset}"
@@ -90,6 +105,7 @@ def measure(family, n, k, preset, reference):
         runtime = report.get("runtime_identity") or {}
         peak.pop("pci_bus_ids_by_rank", None)
         row = dict(graph=g.digest(), preset=preset, api_s=wall, peak=peak,
+                   traversal_traffic=traversal_traffic(report),
                    terminal_set_sha256=terminal_digest, terminal_sample_count=len(terminal),
                    native_sha256=runtime.get("native_sha256"),
                    cuda_library_sha256=report.get("cuda_library_sha256") or runtime.get("cuda_library_sha256"),
