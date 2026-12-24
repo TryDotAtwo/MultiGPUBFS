@@ -5481,11 +5481,13 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and _small_action_screen(graph, domain_floor, archive=save_all_states)):
         screen_depth = pilot_depth or _PILOT_DEPTH
     pressure = None
-    pressure_orbits = fixed_orbits or local_orbits
+    # Preserve the existing cold-slot boundary. Only arms admitted to this
+    # round can be reordered or supply evidence for an early decision.
+    pressure_orbits = tuple(k for k in (fixed_orbits or local_orbits) if k in screen_candidates)
     if (not save_all_states and not admitted_fallback and pilot_depth is None
-            and not product_screen and screen_candidates == candidates
+            and not product_screen and screen_candidates[0] == candidates[0]
             and first_probe in (None, "dihedral_dense") and "dihedral_dense" in pressure_orbits):
-        pressure = _orbit_pressure_order(candidates, pressure_orbits, dense_domains or {}, capacity_inventory)
+        pressure = _orbit_pressure_order(screen_candidates, pressure_orbits, dense_domains or {}, capacity_inventory)
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
         pressure_screen=pressure,
@@ -5505,7 +5507,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         capacity = _prefer_allocated_history(screening, winner, [candidates[0]], pressure_orbits,
                                              dense_domains or {}, capacity=preset == "maxmemory")
         if capacity:
-            return capacity[0], dict(capacity[1], candidates=list(candidates), seconds=monotonic() - started)
+            attempted = {row["candidate"] for row in screening["attempts"]}
+            return capacity[0], dict(capacity[1], candidates=list(candidates), seconds=monotonic() - started,
+                                     screening_deferred_candidates=[k for k in candidates if k not in attempted])
     if reuse_finished:
         # Preserve independent second samples for close full-run races.
         cached = options["completed_pilots"]
