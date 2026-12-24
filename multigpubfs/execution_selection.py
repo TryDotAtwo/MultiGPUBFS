@@ -3893,16 +3893,26 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 begin = monotonic()
                 end = min(deadline, begin + (window["seconds"] if window else _COLD_PILOT_SLOT_SECONDS))
                 probe = evidence["early_completion"] = dict(candidate=candidate, budget_seconds=end - begin)
+                launch_options = {}
+                if (preset == "balanced" and cold and candidate in getattr(launch, "live_budget_keys", ())):
+                    launch_options["live_budget"] = dict(start=begin, observe=end - .25,
+                                                        screening_cost=cold * attempt["wall_seconds"],
+                                                        domain=allocation["domain"])
+                    end += (deadline - end) / 2
+                    probe["hard_budget_seconds"] = end - begin
                 try:
                     with profile_budget(end), TemporaryDirectory(dir=directory, prefix="exhaust-") as arm:
-                        full = launch(candidate, Path(arm) / "result", _LAYER_CAPACITY - 1, end)
+                        full = launch(candidate, Path(arm) / "result", _LAYER_CAPACITY - 1, end, **launch_options)
                 except (ProfileBudgetExpired, TimeoutExpired, PilotWallDeadline):
                     probe["reason"] = "PILOT_DEADLINE"
                 except (NativeGraphAdmissionError, FrontierUnavailable) as error:
                     probe["reason"] = type(error).__name__
                 else:
                     probe["reason"] = full.get("reason")
+                    if full.get("live_decision"):
+                        attempt["live_decision"] = full["live_decision"]
                     if (full.get("status") == "INCOMPLETE" and full.get("reason") == "TIME_LIMIT"
+                            and not full.get("live_decision")
                             and full.get("graph_digest") == graph.digest()
                             and full.get("orbit_full_domain_certified") is True
                             and full.get("topspin_rank_domain") == allocation["domain"]

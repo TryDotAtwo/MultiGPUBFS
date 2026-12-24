@@ -247,7 +247,7 @@ def completion_window(predictions, scenarios, slot, remaining, screening_cost):
                 assumed_screen_seconds=screening_cost)
 
 
-def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost):
+def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, live=False):
     """Price restarting a censored completion probe. No checkpoint assumed.
 
     Use two consecutive blocks containing similar work, not equal layer
@@ -255,7 +255,7 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost):
     same rate. A late commit only bounds the full traversal from below.
     """
     if (not isinstance(stamps, (tuple, list)) or len(stamps) != len(sizes)
-            or len(sizes) < 5 or not 0 < screening_cost or remaining <= 2 * wall
+            or len(sizes) < 5 or not 0 < screening_cost or remaining <= (0 if live else 2 * wall)
             or not all(type(t) in (int, float) and isfinite(t) for t in stamps)
             or any(a > b for a, b in zip(stamps, stamps[1:]))):
         return None
@@ -277,7 +277,10 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost):
     factors = (0.125, 0.25, 0.5, 1., 2., 4., 8.)
     if not factors[0] <= ratio <= factors[-1]:
         return None
-    times = tuple(wall + (domain - expanded) * (t1 / first) * f for f in factors)
+    # An in-flight continuation owes only future expansion. Stopping
+    # forfeits the committed prefix and production must replay it.
+    replay = wall if live else 0.
+    times = tuple(wall - replay + (domain - expanded) * (t1 / first) * f for f in factors)
     limits = sorted({min(remaining / 2, t + 0.5) for t in times})
     if limits[-1] < times[0] + 0.5:
         return None
@@ -292,7 +295,7 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost):
     for noise in (log(1.5), log(2)):
         weights = posterior((1.,) * len(factors), [exp(-0.5 * (log(ratio / f) / noise) ** 2)
                                                   for f in factors])
-        decisions.append(choose_probe(weights, {"screen": tuple(t + screening_cost for t in times)},
+        decisions.append(choose_probe(weights, {"screen": tuple(t + screening_cost + replay for t in times)},
                                       probes, remaining, horizon=1))
     if any(d["probe"] is None for d in decisions):
         return None
@@ -302,10 +305,11 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost):
     for noise in (log(1.5), log(2)):
         weights = posterior((1.,) * len(factors), [exp(-0.5 * (log(ratio / f) / noise) ** 2)
                                                   for f in factors])
-        gains.append(fsum(p * (screening_cost if t + 0.5 <= cap else -cap)
+        gains.append(fsum(p * (screening_cost + replay if t + 0.5 <= cap else -cap)
                           for p, t in zip(weights, times)))
     if min(gains) <= 0:
         return None
-    return dict(model="censored_frontier_v1", calibration="UNVERIFIED", seconds=cap,
+    return dict(model="live_frontier_v1" if live else "censored_frontier_v1",
+                calibration="UNVERIFIED", seconds=cap, replay_seconds=replay,
                 net_seconds_range=[min(gains), max(gains)], assumed_screen_seconds=screening_cost,
                 expanded=expanded, domain=domain, block_states=[first, second], block_seconds=[t1, t2])

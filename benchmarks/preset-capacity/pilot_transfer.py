@@ -48,7 +48,7 @@ def measure(family, n, k, preset, reference):
                    pilot_s=selection.get("pilot_selection_seconds_this_call"),
                    selected=selection.get("selected"), skipped=selection.get("final_round_skipped"),
                    attempts=[{k: a.get(k) for k in ("candidate", "reason", "wall_seconds", "bayesian_completion",
-                                                     "bayesian_retry", "bayesian_window")}
+                                                     "bayesian_retry", "bayesian_window", "live_decision")}
                              for a in selection.get("attempts", [])],
                    **{k: report.get(k) for k in ("status", "layer_sizes", "bfs_seconds", "sent_bytes",
                                                  "sent_messages", "terminal_states_sha256")})

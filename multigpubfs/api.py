@@ -1937,7 +1937,7 @@ class BfsSession:
 
                             first_archive = save_all_states and self._tune == "auto"
 
-                            def probe(key, target, depth, end):
+                            def probe(key, target, depth, end, *, live_budget=None):
                                 nonlocal pilot_selection, pilot_used, first_archive, first_probe_pending
                                 sample_archive, first_archive = first_archive, False
                                 sampler = (sample_local_peak(devices, env)
@@ -1947,7 +1947,7 @@ class BfsSession:
                                         first_probe_pending = False
                                         actual = orbit_traverse(graph, target, native, env, devices,
                                                                 dict(orbit_requests[key], max_seconds=None,
-                                                                     pilot_layers=depth + 1),
+                                                                     pilot_layers=depth + 1, live_budget=live_budget),
                                                                 pilot_deadline=end)
                                         # Only dihedral checks the requested cap immediately
                                         # after commit, before starting another expansion.
@@ -2032,6 +2032,7 @@ class BfsSession:
                                     ))
                                 return actual
 
+                            probe.live_budget_keys = frozenset(orbit_requests)
                             pilot_directory = archive_directory
                             retain_counts = (self._tune == "auto" and not save_all_states
                                              and request.automatic and not safe_fallback and admitted.get("current") is True)

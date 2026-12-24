@@ -536,11 +536,39 @@ def _native_call(request):
     seconds = request["max_seconds"]
     deadline = None
     pilot_end = request.get("pilot_soft_deadline")
+    live = request.get("live_budget") if pilot_end is not None else None
+    decision = None
+    if live:
+        hard_end = pilot_end
+        pilot_end = min(hard_end, live["observe"])
+        if __package__:
+            from .pilot_value import completion_retry
+        else:
+            from pilot_value import completion_retry
 
     @_Cancel
     def cancel(_):
-        nonlocal deadline
+        nonlocal deadline, pilot_end, live, decision
         now = time.monotonic()
+        if live and now >= pilot_end:
+            # The native callback runs synchronously after a committed
+            # layer. Never let a Python exception cross the ctypes ABI.
+            config, live = live, None
+            try:
+                count = result.layer_count
+                if (committed is not None and count <= len(layers)
+                        and config["domain"] == request["rank_domain"]
+                        and result.states == sum(layers[:count])):
+                    decision = completion_retry(
+                        layers[:count], [t / 1e9 for t in committed[:count]], config["domain"],
+                        now - config["start"], hard_end - now, config["screening_cost"], live=True)
+                    if decision:
+                        pilot_end = min(hard_end, now + decision["seconds"])
+                        decision["layer_count"] = count
+            except Exception as error:
+                decision = {"error": type(error).__name__}
+                return 1
+            now = time.monotonic()
         if pilot_end is not None and now >= pilot_end:
             return 1
         if seconds is None:
@@ -571,6 +599,7 @@ def _native_call(request):
         return values[:count]
 
     return {"layers": layers[:result.layer_count], "status": result.status, "states": result.states,
+            "live_decision": decision,
             "layer_committed_seconds": None if committed is None else [value / 1e9 for value in committed[:result.layer_count]],
             "wall_ns": result.wall_ns, "frontier_peak_bytes": result.frontier_peak_bytes,
             "allocated_bytes": allocated[:] if metrics else result.allocated_bytes[:len(devices)],
@@ -776,6 +805,7 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         "topspin_coordinates": list(coordinates),
         "topspin_rank_layout": rank_layout, "topspin_rank_domain": rank_domain,
         "bfs_seconds": native_result["wall_ns"] / 1e9, "wall_seconds": time.monotonic() - started,
+        "live_decision": native_result.get("live_decision"),
         "topspin_ring_capacity_per_device": request["ring_capacity"] if mode == "ring" else None,
         "states_sha256": hashlib.sha256(states_text.encode("utf-8")).hexdigest(),
         "devices": list(devices), "cuda_library_sha256": dependency["cuda_library_sha256"],
