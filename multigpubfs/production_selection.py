@@ -302,7 +302,15 @@ class LocalPilotResult:
         target.rename(held)
         return held
 
-    def _winner(self, selection):
+    def can_publish_counts(self, selection):
+        """Check ownership now. The digest and execution are verified on publication."""
+        from copy import deepcopy
+        from .execution_selection import confirms_execution
+
+        winner = self._winner(selection, publishing=False)
+        return winner is not None and confirms_execution(deepcopy(selection), winner[2])
+
+    def _winner(self, selection, *, publishing=True):
         from hashlib import sha256
 
         from .execution_selection import _FULL_REASONS, _seconds
@@ -358,8 +366,10 @@ class LocalPilotResult:
                 or report.get("layer_sizes") != selection.get("matched_layer_sizes")
                 or report.get("status") != "COMPLETE" or report.get("state_archive") is not None):
             raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
+        if not publishing and not (held / "states.json").is_file():
+            return None
         if (report.get("graph_digest") != digest
-                or sha256((held / "states.json").read_bytes()).hexdigest() != report.get("states_sha256")):
+                or publishing and sha256((held / "states.json").read_bytes()).hexdigest() != report.get("states_sha256")):
             raise NativeSelectionError(selection, "COMPLETED_PILOT_COUNTS_INVALID")
         return key, held, report
 

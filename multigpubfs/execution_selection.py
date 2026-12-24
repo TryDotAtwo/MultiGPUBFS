@@ -5408,7 +5408,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
                      capture_archive=None, capture_counts=None, direct_enumerated=False, reference_prefix=None,
-                     fixed_orbits=(), capacity_inventory=None, local_orbits=()):
+                     fixed_orbits=(), capacity_inventory=None, local_orbits=(), retained_counts=None):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     # Screening can defer a smaller certified representation. Only
@@ -5904,6 +5904,24 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             if capacity:
                 key, decision = capacity
                 return key, dict(decision, candidates=list(candidates), seconds=monotonic() - started)
+    if (preset == "balanced" and retained_counts is not None and not save_all_states
+            and not admitted_fallback and pilot_depth is None and not has_certified_extension
+            and late_probe is None and not options.get("retry_direct") and not screening.get("joint_delegation_probe")
+            and screening.get("scope") == "FULL_BFS" and screening.get("status") == "MEASURED"
+            and screening.get("selected") == winner and screening.get("timing_basis") == "native_seconds"):
+        # A retained exact result has zero remaining traversal time in all
+        # scenarios. A report without the corresponding files cannot buy
+        # that saving. Keep all deferred plans available to later requests.
+        measured_full = {row["candidate"] for row in screening["attempts"]
+                         if row.get("scope") == "FULL_BFS" and not row.get("comparison_excluded")
+                         and row.get("layer_sizes") == screening.get("matched_layer_sizes")
+                         and row["candidate"] in measured}
+        group = _comparison_group(winner, controls)
+        ready = dict(screening, candidates=list(candidates), final_round_skipped="RETAINED_EXACT_COUNTS")
+        if set(group) <= measured_full and retained_counts(ready):
+            return winner, dict(ready, seconds=monotonic() - started,
+                                pilot_value=dict(reason="ZERO_REMAINING_TRAVERSAL", selected=winner,
+                                                 remaining_bfs_seconds=0.0, avoided_round=list(finalists)))
     selected, final = _compare_execution(
         graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),

@@ -2242,6 +2242,7 @@ class BfsSession:
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
                                     capture_archive=local_pilot.capture_archive if self._tune == "auto" else None,
                                     capture_counts=counts_callback,
+                                    retained_counts=local_pilot.can_publish_counts if retain_counts else None,
                                     capacity_inventory=live,
                                     fixed_orbits=(tuple(orbit_requests) if retain_counts and (
                                         not max_seconds or max_seconds >= startup_budget) else ()),

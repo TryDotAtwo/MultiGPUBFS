@@ -3446,6 +3446,33 @@ def test_balanced_does_not_replay_full_portfolio_with_clear_leader(extra):
     assert evidence["final_round_skipped"] == "FULL_PORTFOLIO_CLEAR_LEAD"
 
 
+def test_balanced_skips_close_reprobe_only_for_owned_complete_result(tmp_path):
+    from contextlib import ExitStack
+    from hashlib import sha256
+    from multigpubfs.production_selection import LocalPilotResult
+
+    graph = _binary_graph()
+    times = {"current": 1.1, "fast": 1., "other": 1.2, "fourth": 1.3}
+    calls = []
+    with ExitStack() as stack:
+        pilot = LocalPilotResult(stack, tmp_path / "out")
+
+        def launch(key, target, depth, end):
+            calls.append(key)
+            target.mkdir()
+            (target / "states.json").write_bytes(b"[]")
+            report = dict(_prefix_report(32, times[key]), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                          graph_digest=graph.digest(), states_sha256=sha256(b"[]").hexdigest())
+            pilot.capture(key, target, report, layout_graph=graph)
+            return report
+
+        key, evidence = choose_execution(graph, times, "balanced", monotonic() + 110, launch,
+                                         retained_counts=pilot.can_publish_counts)
+        assert key == "fast" and calls == list(times)
+        assert evidence["final_round_skipped"] == "RETAINED_EXACT_COUNTS"
+        assert pilot.publish(evidence)["bfs_seconds"] == times[key]
+
+
 def test_balanced_skips_full_reprobe_when_worker_launch_dominates(monkeypatch):
     from multigpubfs import execution_selection
 
