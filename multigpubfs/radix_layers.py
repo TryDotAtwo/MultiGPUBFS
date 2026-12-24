@@ -363,6 +363,7 @@ class PhasedRadixLayers:
     shear: tuple = ()
     active_labels: tuple = ()
     paused_labels: tuple = ()
+    reset_labels: tuple = ()
     backend = "analytic_matrix_phased_radix"
 
     @property
@@ -438,29 +439,45 @@ class PhasedRadixLayers:
             for d, _, _, value in self.base.path_targets([(index, projected)], check):
                 if phase < self.cycle_start:
                     if d <= phase:
-                        yield phase, index, target, (phase, value) if self.paused_labels else value
+                        yield phase, index, target, (phase, value) if self.active_labels else value
                     continue
                 first = max(d, phase)
                 depth = first + (phase-first) % self.period
-                yield depth, index, target, (depth, value) if self.paused_labels else value
+                yield depth, index, target, (depth, value) if self.active_labels else value
 
     def accepts_length(self, depth, length):
-        if self.paused_labels:
+        if self.active_labels:
             return length >= depth
         if depth < self.cycle_start:
             return length == depth
         return length >= depth and (length-depth) % self.period == 0
 
     def words(self, value, length, check):
-        if not self.paused_labels:
+        if not self.active_labels:
             yield from self.base.words(value, length, check)
             return
+        yield from self._active_suffix(value, length, check)
+        if self.reset_labels:
+            # The last reset discards the entire prefix, including its phase.
+            # Its position uniquely partitions the remaining labelled words.
+            alphabet = self.active_labels + self.paused_labels + self.reset_labels
+            for size in range(length - 1, value[0] - 1, -1):
+                check()
+                for suffix in self._active_suffix(value, size, check):
+                    for reset in self.reset_labels:
+                        for prefix in product(alphabet, repeat=length - size - 1):
+                            check()
+                            yield prefix + (reset,) + suffix
+
+    def _active_suffix(self, value, length, check):
         # Removing global identities gives a unique active word and set of
         # positions. Only active letters advance the clock, including aliases.
         depth, digit = value
         stop = depth + 1 if depth < self.cycle_start else length + 1
         for size in range(depth, stop, self.period):
             check()
+            if not self.paused_labels and size != length:
+                continue
             for word in self.base.words(digit, size, check):
                 active = tuple(self.active_labels[g] for g in word)
                 for positions in combinations(range(length), size):
@@ -749,6 +766,8 @@ def _paused_clock(graph, check, moves, origin, paused, unproved):
     # No remaining label fixes the seed, so this reduction cannot recurse.
     if not isinstance(plan, PhasedRadixLayers):
         return None
+    identities = set(unproved)
+    resets = set(unproved)
     if unproved:
         # A fixed phase and the inverse shears preserve the Newton degree.
         # On each layer (G-I)X(z) vanishes on the entire interval iff it
@@ -760,9 +779,19 @@ def _paused_clock(graph, check, moves, origin, paused, unproved):
             for state in islice(plan.iter_layer_states(depth), terms):
                 for label in unproved:
                     check()
-                    if tuple(graph.successor(list(state), label)) != state:
+                    image = tuple(graph.successor(list(state), label))
+                    if image != state:
+                        identities.discard(label)
+                    if image != origin:
+                        resets.discard(label)
+                    if label not in identities and label not in resets:
                         return None
-    return replace(plan, active_labels=keep, paused_labels=paused)
+    # Both G X(z) - X(z) and G X(z) - origin have the same degree bound.
+    # Every omitted label must satisfy one fixed identity across all layers.
+    resets -= identities
+    return replace(plan, active_labels=keep,
+                   paused_labels=tuple(i for i in paused if i not in resets),
+                   reset_labels=tuple(i for i in paused if i in resets))
 
 
 def compile_radix_layers(graph, check, *, _phases=True):

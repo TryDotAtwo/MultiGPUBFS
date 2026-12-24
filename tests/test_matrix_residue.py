@@ -606,7 +606,8 @@ def test_wide_nonunit_clock_archive_and_paths(tmp_path):
         assert sorted(tuple(row["generator_ids"]) for row in routes.iter_paths()) == [(1,), (2,)]
 
 
-@pytest.mark.parametrize("q,t,pauses", [(21, 1, False), (24, 6, False), (21, 1, True), (24, 6, "orbit")])
+@pytest.mark.parametrize("q,t,pauses", [(21, 1, False), (24, 6, False), (21, 1, True),
+                                      (24, 6, "orbit"), (21, 1, "reset"), (24, 6, "mixed")])
 def test_clock_in_coupled_rows_roundtrips_archive_and_all_words(tmp_path, q, t, pauses):
     from itertools import product
     from multigpubfs import open_session
@@ -623,6 +624,10 @@ def test_clock_in_coupled_rows_roundtrips_archive_and_all_words(tmp_path, q, t, 
             identity[:3] = [1-q//2, q//2, t*(q//2)]
         moves.insert(0, (identity, q))
         moves.insert(3, ([v + q for v in identity], q))
+        if pauses in ("reset", "mixed"):
+            moves[0] = ([0]*15 + [1], q)
+            if pauses == "reset":
+                moves[3] = moves[0]
     graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
     layers = graph.exact_layers(64)
     target = graph.successor(graph.start, 2 if pauses else 1)
