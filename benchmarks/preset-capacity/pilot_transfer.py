@@ -14,7 +14,9 @@ from multigpubfs.gpu_memory import sample_local_peak
 from rapaport_auto import graph
 
 
-def make(family, n, k):
+def make(family, n, k, separation=None):
+    if separation is not None and (family != "chord" or not 0 < separation < n):
+        raise ValueError("--separation requires chord and 0 < separation < n")
     if family == "matching":
         return graph(n, k)
     base = list(range(n))
@@ -23,9 +25,12 @@ def make(family, n, k):
     moves = [base[1:] + base[:1], base[::-1], [1, 0, *base[2:]]]
     if family == "chord":
         # Reflections i -> -i and i -> 1-i generate all translations.
-        # The chord spans two positions. Its translates may split the orbit.
+        # Vary the connected components of the translated transpositions.
         moves = [[(axis - i) % n for i in base] for axis in (0, 1)]
-        moves.append([2, 1, 0, *base[3:]])
+        distance = 2 if separation is None else separation
+        swap = base.copy()
+        swap[0], swap[distance] = swap[distance], swap[0]
+        moves.append(swap)
     elif family == "two_swaps":
         moves.extend([base[-1:] + base[:-1], [0, 2, 1, *base[3:]]])
     return GraphDefinition.permutation(moves, base[:n-k] + [n-k] * k)
@@ -83,9 +88,11 @@ def traversal_traffic(report):
                 candidate_bytes=report.get("sent_bytes"), messages=report.get("sent_messages"))
 
 
-def measure(family, n, k, preset, reference):
-    g = make(family, n, k)
+def measure(family, n, k, preset, reference, separation=None):
+    g = make(family, n, k, separation)
     key = f"{family}-{n}-{k}-{preset}"
+    if separation is not None:
+        key += f"-d{separation}"
     with open_session(gpus=2, output_root=Path(key).resolve()) as session:
         def run(case):
             return session.traverse(case, preset=preset, save_all_states=False, max_seconds=240)
@@ -116,7 +123,9 @@ def measure(family, n, k, preset, reference):
                                                      "bayesian_retry", "bayesian_window", "live_decision")}
                              for a in selection.get("attempts", [])],
                    **{k: report.get(k) for k in ("status", "layer_sizes", "bfs_seconds", "sent_bytes",
-                                                 "sent_messages", "terminal_states_sha256")})
+                                                 "sent_messages", "terminal_states_sha256", "rank_layout",
+                                                 "ambient_rank_domain", "topspin_rank_domain",
+                                                 "orbit_block_stride", "orbit_reachable_states")})
         path = Path(key + ".json")
         path.write_text(json.dumps(row))
         print(key, wall, row["pilot_s"], row["skipped"],
@@ -147,6 +156,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("family", choices=["matching", "reflection", "chord", "two_swaps"])
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--separation", type=int)
     parser.add_argument("--cases", nargs="+", metavar="N,K")
     parser.add_argument("--preset", choices=["balanced", "maxmemory"], default="balanced")
     args = parser.parse_args()
@@ -157,4 +167,4 @@ if __name__ == "__main__":
     if args.cases:
         cases = [tuple(map(int, item.split(","))) for item in args.cases]
     for n, k in cases:
-        measure(args.family, n, k, args.preset, args.reference)
+        measure(args.family, n, k, args.preset, args.reference, args.separation)
