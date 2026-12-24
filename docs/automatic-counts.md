@@ -385,3 +385,36 @@ of API time, including avoided alternative pilots. The modeled gain of
 the forecast. On the [Reflection comparison](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/1bf0969aa7dbe9ae88e0b96333eaf7d5cb7046f6/runs/reflection-324aa44-20261224)
 both runs finished before the extension decision. Both comparisons matched
 layer sizes, complete terminal set hashes, candidate bytes and CUDA hashes.
+
+### Reachable block storage and replay cost
+
+The [installed API comparison](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/1144ed8514c7c35887707e994d7b2781e1791bdc/runs/transfer-1793d00-a-20261224)
+uses one pair of RTX 3060s and the same SM86 r4 CUDA library. Each entry
+is one warmed balanced call in seconds, in execution order. The revisions
+are 8f3f21e (ambient), 7501630 (compact) and 1793d00 (replay changes).
+Use benchmarks/preset-capacity/pilot_transfer.py chord with --cases n,k
+and --separation d (omit for the default distance of two).
+
+| n,k,d | States | Ambient API | Compact API | Revised API | Native BFS in the same order |
+|---|---:|---:|---:|---:|---|
+| 16,6,2 | 90,316,800 | 3.262 | 1.520 | 1.591 | 1.815 / 0.152 / 0.149 |
+| 12,3,3 | 82,944 | 1.303 | 1.338 | 1.305 | 0.056 / 0.049 / 0.048 |
+| 12,4,4 | 10,368 | 1.426 | 1.290 | 1.267 | 0.052 / 0.047 / 0.047 |
+
+All three comparisons matched layer sizes, both terminal hashes and CUDA
+hashes. Executable hashes were unavailable. An independent Python traversal
+also checked every layer size and the final set on the two smaller cases.
+The first case reduced slots from 29,059,430,400 to 90,316,800. NVML peaks
+on each card fell from 6,398,738,432 to 962,920,448 bytes, simultaneous
+sums from 12,797,476,864 to 1,925,840,896 bytes at 5 ms sampling.
+Messages fell from 3,234 to 122 with 45,158,400 candidate bytes unchanged.
+Selection took 2.654 / 0.885 / 0.912 s including the retained traversal.
+These measurements do not establish a separate speedup from replay changes.
+
+For 16,4,2 at 1793d00 both presets finished 812,851,200 states with matching
+layers and terminal set, using a compressed domain instead of 871,782,912,000
+ambient slots. Balanced and maxmemory respectively took 2.151 / 9.698 s
+API, 1.631 / 9.191 s selection and 0.873 / 0.863 s native. Per-card peaks
+were 1,101,332,480 / 1,336,213,504 bytes on both ranks. Each sent 406,425,576
+candidate bytes in 275 messages. A hash pilot consumed 5.599 s in maxmemory.
+Balanced succeeded, so this case does not establish recovery after a capacity stop.
