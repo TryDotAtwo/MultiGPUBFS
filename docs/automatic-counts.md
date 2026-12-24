@@ -183,3 +183,25 @@ three-bit arena. Its two-bit traversal does not establish a lower API
 peak or additional capacity on this input.
 
 [Measurements and benchmark source](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/e47ecc0bf6927b067c29ae908ba87850884cace5/runs/pressure-0375932-20261224)
+
+### Avoiding the wider pilot's peak
+
+In 05ff88d, maxmemory checks the bitmap before the three-bit pilot
+when a certified two-bit allocation has matched the baseline on a
+sparse growing prefix. If admission succeeds, the wider pilot remains
+next. If the bitmap refuses memory and the screen can end, the wider
+plan remains unmeasured. The report records the change of order in
+`bitmap_before_wide_arena`.
+
+The [same-host SM86 r2 comparison](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/884cd1843e0681f8b11ea14f145d8bb01164a453/runs/peak-05ff88d-20261224)
+used the same M2(15,4) warm-up and output contract as above.
+
+| Version | Pilots | Selection s | Native s | API s | Peak bytes per GPU | Simultaneous peak bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| e1e3f2c | 4 | 7.478 | 55.914 | 64.450 | 11,368,202,240 | 22,736,404,480 |
+| 05ff88d | 3 | 5.377 | 55.822 | 62.252 | 7,962,427,392 | 15,924,854,784 |
+
+Both traversals matched all 110 reference counts and agreed on the
+29 terminal states, 10,532 messages and 18,360,483,832 transmitted
+bytes. The lower physical peak applies to the whole API call. Both
+versions completed, so this pair cannot establish increased capacity.
