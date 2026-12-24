@@ -433,6 +433,28 @@ def test_fixed_allocation_cannot_replace_completed_or_proven_plan():
     assert _retain_fixed_capacity("other", decision, {})[0] == "other"
 
 
+def test_sparse_history_shortcut_requires_memory_refusal_and_no_dense_finalist():
+    from multigpubfs.execution_selection import _prefer_allocated_history
+
+    fixed = dict(candidate="fixed", scope="MATCHED_PREFIX", layer_sizes=[1, 3, 5],
+                 fixed_domain=dict(scope="FIXED_DEVICE_ARENAS", domain=1 << 30))
+    refusal = dict(candidate="bitmap", admission="BITMAP_DOMAIN_NO_VRAM")
+    screen = dict(status="MEASURED", scope="MATCHED_PREFIX", selected="current",
+                  attempts=[fixed, refusal, dict(candidate="current", scope="MATCHED_PREFIX")],
+                  compared_seconds={"current": 0.01, "fixed": 0.2})
+
+    def choose(*finalists):
+        return _prefer_allocated_history(screen, "current", finalists, ("fixed",), {"bitmap": 1 << 30})
+
+    key, decision = choose("current", "hash")
+    assert key == "fixed" and decision["speed_status"] == "UNVERIFIED"
+    assert decision["prefix_choice"] == "current" and "compared_seconds" not in decision
+    assert choose("current", "bitmap") is None
+    assert choose("current", "fixed") is None
+    refusal["admission"] = "PILOT_DEADLINE"
+    assert choose("current", "hash") is None
+
+
 def test_capacity_screen_survives_finalist_timeouts_but_not_a_new_arena_refusal():
     from multigpubfs.execution_selection import _retain_fixed_capacity
     trial = dict(candidate="fixed", fixed_domain={"domain": 32}, layer_sizes=[1, 2],

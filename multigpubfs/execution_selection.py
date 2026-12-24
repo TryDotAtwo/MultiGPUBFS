@@ -5242,6 +5242,35 @@ def _retain_fixed_capacity(selected, evidence, domains):
     return key, decision
 
 
+def _prefer_allocated_history(screen, winner, finalists, orbits, domains):
+    """Stop a sparse race when only growing histories made the final.
+
+    A faster prefix does not prove that a growing visited set fits. This
+    is a capacity preference, never an extrapolated speed measurement.
+    """
+    if screen.get("scope") != "MATCHED_PREFIX" or screen.get("status") != "MEASURED":
+        return None
+    rows = screen["attempts"]
+    if not any(r.get("admission") in {"BITMAP_DOMAIN_NO_VRAM", "DENSE_BITMAP_NO_VRAM"}
+               for r in rows):
+        return None
+    if (any(k in orbits or k in domains for k in finalists)
+            or any(r.get("fixed_domain") or r.get("bitmap_domain_by_rank")
+                   for r in rows if r["candidate"] in finalists)):
+        return None
+    key, decision = _retain_fixed_capacity(winner, screen, domains)
+    if (key not in orbits or decision.get("status") != "FIXED_DOMAIN_CAPACITY"
+            or key not in screen.get("compared_seconds", {})):
+        return None
+    proof = decision["selected_fixed_domain"]
+    sizes = decision["matched_layer_sizes"]
+    if (proof.get("scope") != "FIXED_DEVICE_ARENAS" or len(sizes) < 3
+            or sizes[-1] <= sizes[-2] or proof["domain"] <= 100 * sum(sizes)):
+        return None
+    return key, dict(decision, final_round_skipped="SPARSE_GROWING_HISTORY_ONLY",
+                     deferred_finalists=list(finalists))
+
+
 def _diverse_prefix_finalists(screen, ordered, controls, domains, depth):
     """Recheck distinct execution families when a growing prefix barely samples the arena."""
     if screen.get("scope") != "MATCHED_PREFIX":
@@ -5757,6 +5786,12 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         if retry:
             finalists = retry
             options["retry_direct"] = retry[1]
+        if (fixed_orbits and not admitted_fallback and pilot_depth is None
+                and not options.get("completed_pilots") and not retry and late_probe is None):
+            capacity = _prefer_allocated_history(screening, winner, finalists, fixed_orbits, dense_domains or {})
+            if capacity:
+                key, decision = capacity
+                return key, dict(decision, candidates=list(candidates), seconds=monotonic() - started)
     selected, final = _compare_execution(
         graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),
