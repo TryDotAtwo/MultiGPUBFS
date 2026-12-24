@@ -430,9 +430,8 @@ class CsrDataset:
         paths = tuple(Path(path).resolve() for path in paths)
         if not 1 <= len(paths) <= 128:
             raise ValueError("CSR_DATASET_SHARDS")
-        vertex_count = None
-        shards = []
-        for rank, path in enumerate(paths):
+
+        def describe(path):
             if not path.is_file():
                 raise ValueError(f"CSR_SHARD_FILE path={path}")
             with path.open("rb") as stream:
@@ -441,16 +440,11 @@ class CsrDataset:
                 if not S_ISREG(info.st_mode) or len(header) != _HEADER.size:
                     raise ValueError(f"CSR_SHARD_HEADER path={path}")
                 magic, domain, begin, end, edges = _HEADER.unpack(header)
-                if (magic != _MAGIC or not begin < end <= domain
-                        or (vertex_count is not None and domain != vertex_count)):
+                if magic != _MAGIC or not begin < end <= domain:
                     raise ValueError(f"CSR_SHARD_HEADER path={path}")
-                if (begin != (shards[-1].source_end if shards else 0)
-                        or (rank == len(paths) - 1 and end != domain)):
-                    raise ValueError("CSR_DATASET_OWNERS")
                 length = _shard_bytes(begin, end, edges)
                 if length > _U64_MAX or info.st_size != length:
                     raise ValueError(f"CSR_SHARD_LENGTH path={path}")
-                vertex_count = domain
                 digest = sha256(header)
                 total = len(header)
                 while block := stream.read(_CHUNK_BYTES):
@@ -460,7 +454,28 @@ class CsrDataset:
                     digest.update(block)
                 if total != length:
                     raise ValueError(f"CSR_SHARD_LENGTH path={path}")
-            shards.append(CsrShard(path, begin, end, edges, digest.hexdigest()))
+            return domain, CsrShard(path, begin, end, edges, digest.hexdigest())
+
+        # Independent descriptors and hash streams. Consume results in rank
+        # order so that completion order cannot change ownership or identity.
+        with ExitStack() as stack:
+            workers = min(8, len(paths), os.cpu_count() or 1)
+            if workers > 1 and any(p.is_file() and p.stat().st_size >= 64 << 20 for p in paths):
+                from concurrent.futures import ThreadPoolExecutor
+                pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+                rows = pool.map(describe, paths)
+            else:
+                rows = map(describe, paths)
+            vertex_count = None
+            shards = []
+            for rank, (domain, shard) in enumerate(rows):
+                if vertex_count is not None and domain != vertex_count:
+                    raise ValueError(f"CSR_SHARD_HEADER path={shard.path}")
+                if (shard.source_begin != (shards[-1].source_end if shards else 0)
+                        or (rank == len(paths) - 1 and shard.source_end != domain)):
+                    raise ValueError("CSR_DATASET_OWNERS")
+                vertex_count = domain
+                shards.append(shard)
         return cls(vertex_count, tuple(shards))
 
     @classmethod
