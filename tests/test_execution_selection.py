@@ -277,6 +277,17 @@ def _binary_graph(bits=30):
     # Its first coordinate follows x -> 2*x or 2*x+1. The optional
     # modulus limits the orbit earlier than the default i64 wrap.
     modulus = 0 if bits is None else 1 << bits
+    if modulus > 1 << 31:
+        # Append one binary digit per step using a shift register and
+        # a constant coordinate. The scalar modulus would exceed the ABI.
+        width = bits + 1
+        shift = [0] * (width * width)
+        for row in range(bits - 1):
+            shift[row * width + row + 1] = 1
+        shift[-1] = 1
+        append_one = shift.copy()
+        append_one[bits * width - 1] = 1
+        return GraphDefinition.matrix(width, 1, [(shift, 2), (append_one, 2)], [0] * bits + [1])
     return GraphDefinition.matrix(
         2, 1, [([2, 0, 0, 1], modulus), ([2, 1, 0, 1], modulus)], [0, 1]
     )

@@ -3639,8 +3639,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             and index == len(order) - 1 and candidate not in
                             {dep for group in _comparison_controls(order, excluded=excluded).values() for dep in group}):
                         order = list(order)
+                        displaced = order[index]
                         order[index] = candidate = single_round_placement
-                        evidence["candidates"] = list(order)
+                        candidates = tuple(candidate if k == displaced else k for k in candidates)
+                        evidence["candidates"] = list(candidates)
                 elif not _cold_pilot_slots(deadline - now, evidence["attempts"]):
                     controls = _comparison_controls(order, excluded=excluded)
                     if not any(candidate in _comparison_group(k, controls) for k in reports):
