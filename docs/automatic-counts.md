@@ -132,3 +132,54 @@ Each version peaked at 7,438,991,360 bytes per GPU and matched the
 three-bit reference counts, terminal IDs and transmitted byte count.
 Both pairs measure the standalone native function. Public API timings
 require a package containing the new CUDA library.
+
+### Screening a fixed arena under memory pressure
+
+For counts-only requests, the cold screen can measure the baseline and
+the fixed orbit arenas in the current cohort before attempting the
+ordinary bitmap. A live bitmap memory refusal can end screening when the
+measured prefixes agree, the frontier is growing, and the visited count
+is below one percent of the certified domain. The domain must exceed the
+sum of free bytes across ranks and the pressure shortcut must not bypass
+a smaller certified coordinate domain. The comparison of states with
+bytes is a scheduling heuristic, not a bitmap allocation formula.
+
+The report distinguishes the attempted plans from
+`screening_deferred_candidates`. In particular, a refusal of
+`ranked_dense` says nothing definitive about a different owner map.
+`SPARSE_FIXED_ARENA_BITMAP_REFUSED` records why screening stopped.
+The capacity choice retains `speed_status=UNVERIFIED` because a matched
+prefix cannot establish which plan would finish fastest.
+
+On M2(15,4), balanced had 20 candidates and seven cold slots. Requiring
+the entire catalog to fit those slots in 2f2d50e left all seven probes
+in place (23.99 s). Restricting the scheduling decision to the actual
+cohort in 0375932 took three probes (9.29 s), leaving 17 unmeasured.
+The smaller-domain guard and truncated-catalog regression case were
+added in 20cd500 after the measured build.
+
+The installed CayleyPy benchmark ran on one 2×RTX 3060 host in separate
+processes with an M2(7,2) warm-up, automatic selection, counts output
+and a 350 s limit. Each row covers a full M2(15,4) traversal. Native
+throughput counts distinct visited states.
+
+| Preset | Python / SM86 runtime | API s | Selection s | Native s | Million states/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| balanced | c753805 / r1 | 95.93 | 23.70 | 71.15 | 766 |
+| balanced | 0375932 / r1 | 81.78 | 9.29 | 71.42 | 763 |
+| balanced | 0375932 / r2 | 51.43 | 9.19 | 41.16 | 1324 |
+| maxmemory | c753805 / r1 | 119.51 | 24.01 | 94.42 | 577 |
+| maxmemory | 0375932 / r1 | 102.17 | 7.32 | 93.79 | 581 |
+| maxmemory | 0375932 / r2 | 63.95 | 7.23 | 55.64 | 979 |
+
+The r2 wheel used the SM86 candidate index from 92f5676. The second
+comparison changes both native components together. All eight runs,
+including 2f2d50e, matched the archived 110 layer counts and agreed on
+the 29 terminal states. Each sent 18,360,483,832 bytes in 10,532 messages.
+The 5 ms API-wide samples peaked at 11,133,321,216 bytes per GPU
+(22,266,642,432 simultaneous) for balanced and 11,368,202,240
+(22,736,404,480 simultaneous) for maxmemory. Maxmemory also piloted a
+three-bit arena. Its two-bit traversal does not establish a lower API
+peak or additional capacity on this input.
+
+[Measurements and benchmark source](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/e47ecc0bf6927b067c29ae908ba87850884cace5/runs/pressure-0375932-20261224)

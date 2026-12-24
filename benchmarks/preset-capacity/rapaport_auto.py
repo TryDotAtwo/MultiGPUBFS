@@ -93,7 +93,16 @@ def run(preset, seconds, cayleypy=False):
             capacity_reason=selection.get("capacity_reason"), prefix_choice=selection.get("prefix_choice"),
             allocation=report.get("orbit_full_domain_allocation"),
             pilot_s=selection.get("pilot_selection_seconds_this_call"),
-            attempts=[{k: a.get(k) for k in ("candidate", "reason", "scope", "last_depth", "commit_seconds")}
+            candidates=selection.get("candidates"),
+            screening_stop=selection.get("screening_stop"),
+            screening_deferred_candidates=selection.get("screening_deferred_candidates"),
+            orbit_pressure_screen=selection.get("orbit_pressure_screen"),
+            final_round_skipped=selection.get("final_round_skipped"),
+            speed_status=selection.get("speed_status"),
+            early_completion={k: (selection.get("early_completion") or {}).get(k)
+                              for k in ("candidate", "budget_seconds", "reason", "wall_seconds")},
+            attempts=[{k: a.get(k) for k in ("candidate", "reason", "scope", "last_depth", "commit_seconds",
+                                             "admission", "wall_seconds")}
                       for a in selection.get("attempts", [])],
             terminal_109=sorted(terminal), exact_prefix=bool(sizes) and sizes == REFERENCE[:len(sizes)],
             **{k: report.get(k) for k in (
