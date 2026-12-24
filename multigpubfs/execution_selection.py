@@ -3378,10 +3378,20 @@ def _orbit_pressure_order(candidates, orbits, domains, inventory):
     if candidates[0] not in ("current", "balanced_default") or set(candidates[1:]) - allowed:
         return None
     domain = domains.get("ranked_dense")
-    if (type(domain) is not int or domain <= sum(free)
+    if (type(domain) is not int or domain <= 0
             or any(domains.get(k) != domain for k in variants.intersection(candidates))):
         return None
-    return dict(domain=domain, free_bytes_by_rank=free, orbits=list(orbits))
+    from .memory_admission import bitmap_bytes_by_rank
+
+    reserves = [row.get("additional_reserve_bytes", 0) for row in inventory]
+    if any(type(n) is not int or n < 0 for n in reserves):
+        return None
+    budgets = [max(0, n - r) for n, r in zip(free, reserves)]
+    planes = [3 * n for n in bitmap_bytes_by_rank(domain, len(free))]
+    if all(n <= budget for n, budget in zip(planes, budgets)):
+        return None
+    return dict(domain=domain, free_bytes_by_rank=free, orbits=list(orbits),
+                available_bytes_by_rank=budgets, dense_plane_bytes_by_rank=planes)
 
 
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
@@ -3391,7 +3401,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
-                     pressure_screen=None):
+                     pressure_screen=None, retained_screen=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -4435,6 +4445,32 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["comparison_excluded"] = "PULL_NOT_EXERCISED"
                 continue
             reports[candidate] = attempt
+            if (retained_screen is not None and complete and index + 1 < len(order)
+                    and base in reports and len(reports) >= 2 and not leading
+                    and not pressure_screen and not product_screen and not pull_cohort
+                    and all(r.get("scope") == "FULL_BFS" and r.get("layer_sizes") == list(sizes)
+                            and not r.get("comparison_excluded") and r.get("native_seconds")
+                            for r in reports.values())):
+                # A confirmed, publishable answer has zero remaining execution
+                # loss. No further observation can offset its own launch cost.
+                from copy import deepcopy
+
+                controls = _comparison_controls(candidates, excluded=excluded)
+                timed = [reports[base], *(r for k, r in reports.items() if k != base)]
+                if all(set(_comparison_group(r["candidate"], controls)) <= reports.keys() for r in timed):
+                    trial_rows, snapshot = deepcopy((timed, evidence))
+                    trial, decision = _choose_measured(preset, trial_rows, snapshot, stamps)
+                    if (decision.get("status") == "MEASURED" and decision.get("scope") == "FULL_BFS"
+                            and decision.get("timing_basis") == "native_seconds"
+                            and len(decision.get("compared_seconds", {})) >= 2
+                            and set(_comparison_group(trial, controls)) <= decision["compared_seconds"].keys()):
+                        chosen, ready = finish(trial, decision)
+                        ready.update(final_round_skipped="RETAINED_EXACT_COUNTS",
+                                     screening_deferred_candidates=list(order[index + 1:]),
+                                     pilot_value=dict(reason="ZERO_REMAINING_TRAVERSAL", selected=chosen,
+                                                      remaining_bfs_seconds=0., avoided_round=list(order[index + 1:])))
+                        if chosen == trial and retained_screen(ready):
+                            return chosen, ready
             if (retry_direct and index == 1 and candidate == retry_direct and complete
                     and preset == "balanced" and not save_all_states and base == order[0] == "current"
                     and "external_trial" not in report and not attempt.get("comparison_excluded")
@@ -5597,6 +5633,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
         pressure_screen=pressure,
+        retained_screen=(retained_counts if preset == "balanced" and not save_all_states
+                         and not admitted_fallback and pilot_depth is None and first_probe is None else None),
         early_arenas=(fixed_orbits if capture_counts is not None and not save_all_states
                       and (first_probe is None or first_probe in fixed_orbits)
                       and pilot_depth is None and not admitted_fallback
@@ -5607,6 +5645,10 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
         ), **options,
     )
+    if screening.get("final_round_skipped") == "RETAINED_EXACT_COUNTS":
+        attempted = {row["candidate"] for row in screening["attempts"]}
+        return winner, dict(screening, candidates=list(candidates), seconds=monotonic() - started,
+                            screening_deferred_candidates=[k for k in candidates if k not in attempted])
     if screening.get("final_round_skipped") == "COMPLETE_FIXED_DOMAIN":
         return winner, dict(screening, candidates=list(candidates), seconds=monotonic() - started)
     if screening.get("screening_stop") == "SPARSE_FIXED_ARENA_BITMAP_REFUSED":

@@ -473,7 +473,8 @@ def test_pressure_screen_measures_arena_and_reference_before_deferring_variants(
         graph, candidates, preset, monotonic() + 110, launch, **kw,
         first_probe="dihedral_dense" if preset == "balanced" else None,
         dense_domains={k: domain for k in candidates if k.startswith("ranked_dense")},
-        capacity_inventory=[{"free_bytes": 1 << 62}] * 2, capture_counts=lambda *args: False)
+        capacity_inventory=[{"free_bytes": 1 << 62}, {"free_bytes": 1 << 61}],
+        capture_counts=lambda *args: False)
     assert selected == "dihedral_dense" and report["speed_status"] == "UNVERIFIED"
     assert len(calls) == 3 and calls[-1] == "ranked_dense"
     if preset == "maxmemory":
@@ -3519,7 +3520,8 @@ def test_balanced_skips_close_reprobe_only_for_owned_complete_result(tmp_path):
 
         key, evidence = choose_execution(graph, times, "balanced", monotonic() + 110, launch,
                                          retained_counts=pilot.can_publish_counts)
-        assert key == "fast" and calls == list(times)
+        assert key == "fast" and calls == ["current", "fast"]
+        assert evidence["screening_deferred_candidates"] == ["other", "fourth"]
         assert evidence["final_round_skipped"] == "RETAINED_EXACT_COUNTS"
         assert pilot.publish(evidence)["bfs_seconds"] == times[key]
 

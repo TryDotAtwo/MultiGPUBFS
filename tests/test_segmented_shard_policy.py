@@ -56,56 +56,33 @@ def test_small_graph_remains_one_shard():
 @pytest.mark.parametrize('profile_options', [
     {'pilot_limit': 3}, {'startup_deadline': 1000000000.0, 'pilot_wall_seconds': 110},
 ])
-def test_large_pack4_balanced_bounds_production_geometry(tmp_path, monkeypatch, profile_options):
+def test_pack4_uses_selected_profile_at_production_boundary(tmp_path, monkeypatch, profile_options):
     import subprocess
-    import pytest
     from multigpubfs import autotune, host_memory, launch, nccl_preflight
 
     graph = coxeter(13)
-    hardware = admission(n=13, world=2, free=9751 << 20)
-    hardware['plan']['batch'] = 87_381
-    probed = []
-
-    def native_runtime(executable=None, *, devices):
-        assert devices == [0, 1]
-        return 'mgbfs', {}
-
-    def admit_shards(graph, devices, capacity, shards, native, env, directory):
-        probed.append(shards)
-        assert env['MGBFS_SEGMENT_EXACT_EXCHANGE'] == '1'
-        return hardware
+    def choose(job, devices, capacity, budget, native, env, **kwargs):
+        assert all(kwargs[k] == v for k, v in profile_options.items())
+        assert env['MGBFS_SEGMENT_PACK4'] == '1'
+        return dict(shards=4, batch=3072, seconds=0., measured=True, segment_exact_exchange=True)
 
     def production_probe(command, *, env, **_):
-        assert command[1] == 'graph-info' and command[-3:] == ['8', 'auto', '8192']
+        assert command[1] == 'graph-info' and command[-3:] == ['4', 'auto', '3072']
         assert env['MGBFS_SEGMENT_EXACT_EXCHANGE'] == '1'
         return subprocess.CompletedProcess(command, 1, '', 'CPU_FIXTURE_PRODUCTION_REACHED')
 
-    monkeypatch.setattr(launch, 'native_runtime', native_runtime)
+    monkeypatch.setattr(launch, 'native_runtime', lambda executable=None, **kw: ('mgbfs', {}))
     monkeypatch.setattr(launch, '_require_memory_backend', lambda *_: {
         'segmented_exact_exchange_v1': True, 'bitmap_pack4_experimental_v1': True,
     })
     monkeypatch.setattr(host_memory, 'admit', lambda *_args, **_kwargs: None)
     monkeypatch.setattr(launch, 'native_query', production_probe)
     monkeypatch.setattr(nccl_preflight, 'prepare', lambda native, devices, env, output, graph: (env, None))
-    monkeypatch.setattr(autotune, '_admit', admit_shards)
+    monkeypatch.setattr(autotune, 'choose_profile', choose)
     with pytest.raises(RuntimeError, match='CPU_FIXTURE_PRODUCTION_REACHED'):
         launch.run_graph(graph, tmp_path / 'out', devices=[0, 1], memory_backend='permutation_bitmap',
                          bitmap_pack4=True, _profile_options=profile_options)
-    assert probed == [1, 8]
 
-
-def test_pack4_geometry_keeps_other_workloads_and_explicit_knobs():
-    from multigpubfs.shard_policy import balanced_pack4_geometry
-
-    env = {'MGBFS_MEMORY_PRESET': 'balanced', 'MGBFS_EXPERIMENTAL_BITMAP': '1',
-           'MGBFS_SEGMENT_PACK4': '1', 'MGBFS_SEGMENT_STRATEGY': 'atomic'}
-    queued = balanced_pack4_geometry(coxeter(13), 2, dict(env, MGBFS_BITMAP_FRONTIER='queue'))
-    assert queued is not None and queued['minimum_shards'] == 8
-    assert balanced_pack4_geometry(coxeter(13), 2, dict(env, MGBFS_BITMAP_FRONTIER='dense')) is None
-    assert balanced_pack4_geometry(coxeter(12), 2, env) is None
-    assert balanced_pack4_geometry(coxeter(13), 1, env) is None
-    assert balanced_pack4_geometry(coxeter(13), 2, dict(env, MGBFS_MEMORY_PRESET='max_capacity')) is None
-    assert balanced_pack4_geometry(coxeter(13), 2, dict(env, MGBFS_SEGMENT_QUEUE_CAP='2048')) is None
 
 def test_insufficient_memory_caps_shard_work_without_claiming_fit():
     p=choose_segmented_shards(coxeter(14),admission(free=12<<30))

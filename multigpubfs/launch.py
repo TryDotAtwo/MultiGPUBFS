@@ -1111,16 +1111,6 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  elif owner_auto_requested and _profile_layers is None and _path_targets is None:
   owner_layout_selection={'schema':1,'status':'OWNER_LAYOUT_NATIVE_OR_OVERRIDE_FALLBACK',
                           'chosen':None,'measured':False}
- cold_geometry=None
- if (not external and segmented and _path_targets is None and _profile_layers is None and exchange_capable
-     and shards is None and _batch is None and segment_rows is None
-      and (not autotune or any((_profile_options or {}).get(key) is not None
-                              for key in ('startup_deadline','pilot_wall_seconds','pilot_limit')))):
-  from .shard_policy import balanced_pack4_geometry
-  cold_geometry=balanced_pack4_geometry(graph,len(selected or ()),native_env)
-  if cold_geometry is not None:
-   native_env['MGBFS_SEGMENT_EXACT_EXCHANGE']='1'
-   autotune=False
  if selected is not None:
   path_compact=_path_targets is not None and (segmented_path or native_env.get(_PATH_COMPACT)=='1')
   if path_compact:
@@ -1242,9 +1232,6 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     bind_communication_group(_active)
   if geometry_bound is not None:report['workload_geometry_bound']=geometry_bound
   if shard_geometry is not None:report['shard_geometry']=shard_geometry
-  if cold_geometry is not None:
-   report['startup_geometry']=dict(cold_geometry,admitted_shards=report['plan']['shards'],
-                                   admitted_source_batch=report['plan']['batch'])
   from .size_profiles import save_online_profiles
   online_cache_status=save_online_profiles(report)
   if online_cache_status is not None:report['online_profile_cache_write_status']=online_cache_status
@@ -1300,11 +1287,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   elif segmented:
    from .autotune import _segmented_shard_plan
    with tempfile.TemporaryDirectory(prefix='mgbfs-segment-shards-') as shard_dir:
-    minimum_shards=1 if cold_geometry is None else cold_geometry['minimum_shards']
-    shard_geometry,geometry_admission=_segmented_shard_plan(graph,devices,capacity,native,native_env,shard_dir,minimum_shards=minimum_shards)
+    shard_geometry,_=_segmented_shard_plan(graph,devices,capacity,native,native_env,shard_dir)
    shards=shard_geometry['admitted_shards']
-   if cold_geometry is not None:
-    _batch=min(cold_geometry['source_batch_cap'],geometry_admission['plan']['batch'])
   else:shards=1
  output=Path(output).absolute()
  if output.exists():raise FileExistsError(output)
