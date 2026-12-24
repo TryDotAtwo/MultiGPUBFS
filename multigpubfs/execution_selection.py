@@ -114,7 +114,6 @@ def _growing_beyond_block(sizes, domain):
 # Below the comparison floor no timing pair can qualify. For larger, still
 # small traversals stop only when the observed launch dominates a full BFS.
 _SMALL_COMPLETE_STATE_LIMIT = 1 << 16
-_LAUNCH_OVERHEAD_RATIO = 16
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
 _SHORT_LOCAL_COUNTS = "LOCAL_COUNTS_SETUP_DOMINATES"
 _SHORT_ARCHIVE = "ARCHIVE_SETUP_DOMINATES"
@@ -1413,8 +1412,8 @@ def _small_completion_reason(states, native, wall):
     """The maximum possible native saving on a single query is one full BFS."""
     if states < _MIN_WORK:
         return "BELOW_MINIMUM_WORK"
-    if (states <= _SMALL_COMPLETE_STATE_LIMIT and native is not None
-            and wall - native >= _LAUNCH_OVERHEAD_RATIO * native):
+    if (states <= _SMALL_COMPLETE_STATE_LIMIT and _seconds(native)
+            and _seconds(wall) and wall - native >= native):
         return "LAUNCH_DOMINATES_SMALL_BFS"
     return None
 
@@ -1520,13 +1519,6 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
         if (not reason and local and cheap_archive and (states <= 1 << 19 or native <= 0.5)
                 and (evidence or {}).get("pilot_launch_mode") == "resident"):
             return _RESIDENT_REFERENCE_ARCHIVE
-        if (not reason and candidate == "balanced_default" and external_trial == 0
-                and contract in _CAPACITY_COMPLETIONS and states <= _SMALL_COMPLETE_STATE_LIMIT
-                and native is not None and _seconds(wall) and wall - native >= native):
-            # We already hold the public result of all ranks. Even removing
-            # every expansion would save less than this trial's setup and
-            # coordination. No claim about the speed of future queries.
-            return "EXTERNAL_SETUP_COVERS_SMALL_BFS"
         # Rank count and generator cost can make a large traversal finish
         # cheaply. Bound this shortcut by *measured* complete work. It needs
         # a fresh publishable first trial and never certifies another query.
@@ -1541,22 +1533,12 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
     # save. This works across codecs with very different widths and degrees.
     reference = (candidate == "current" and external_trial is None
                  or candidate == "balanced_default" and contract in _CAPACITY_COMPLETIONS and external_trial == 0)
-    # External archive trial zero has its real output staged at every rank.
-    # If the measured launch overhead alone covers another full BFS, keep
-    # that answer. Capture and publication still verify all rank manifests.
-    held_external_archive = (contract == "STATE_ARCHIVE" and candidate == "balanced_default"
-                             and type(external_trial) is int and external_trial == 0)
-    # Both result contracts can retain a small, complete first answer.
-    # The capture callback still verifies the archive or terminal states.
-    small_local = (contract in _CAPACITY_COMPLETIONS and external_trial is None
-                   and candidate == "current" and sum(sizes) <= _SMALL_COMPLETE_STATE_LIMIT)
     if (preset == "maxmemory" and candidate == "current" and external_trial is None
             and contract == "LAYER_COUNTS" and _reused_direct_group(evidence)
             and _seconds(native) and native <= 0.150 and _seconds(wall) and native <= wall <= 0.5):
         return _CAPACITY_COMPLETIONS[contract]
-    ratio = 1 if held_external_archive or small_local or cheap_archive else _LAUNCH_OVERHEAD_RATIO
-    if (preset == "maxmemory" and reference and native is not None
-            and _seconds(wall) and wall - native >= ratio * native):
+    if (preset == "maxmemory" and reference and contract in _CAPACITY_COMPLETIONS
+            and _seconds(native) and _seconds(wall) and wall - native >= native):
         return _CAPACITY_COMPLETIONS[contract]
     # A completed counts request already met its capacity objective. A
     # verified warm group can spend up to one second including launch and
@@ -1792,7 +1774,7 @@ def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_flo
             return None
     elif (reference.get("scope") != "FULL_BFS" or not _seconds(reference.get("native_seconds"))
           or not _seconds(reference.get("wall_seconds")) or reference.get("layer_sizes") != canonical.get("layer_sizes")
-          or 2 * slower > reference["native_seconds"] or overhead < _LAUNCH_OVERHEAD_RATIO * slower):
+          or 2 * slower > reference["native_seconds"] or overhead < slower):
         return None
     comparison = _coordinate_layout_comparison(changed, canonical, evidence, stamps)
     if (timed or leading) and not isinstance(comparison, dict):
@@ -5785,17 +5767,19 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             if fastest > 0 and runner_up >= fastest * 1.5:
                 return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_CLEAR_LEAD")
             # A second full run is a precision check. Avoid paying for another
-            # worker launch when orchestration dwarfs the cost of the whole
-            # runner-up traversal, even if the native timings are close.
-            launch_overheads = [
-                attempt["wall_seconds"] - attempt["native_seconds"]
-                for attempt in screening["attempts"]
-                if attempt["candidate"] in times
-                and attempt.get("scope") == "FULL_BFS"
-                and attempt.get("wall_seconds") is not None
-                and attempt.get("native_seconds") is not None
-            ]
-            if len(launch_overheads) >= len(times) and min(launch_overheads) >= _LAUNCH_OVERHEAD_RATIO * runner_up:
+            # worker launch if even the cheapest observed setup covers
+            # the entire incumbent traversal. Repeats cannot fill missing arms.
+            launch_overheads = {}
+            for attempt in screening["attempts"]:
+                key = attempt["candidate"]
+                wall = _seconds(attempt.get("wall_seconds"))
+                native = _seconds(attempt.get("native_seconds"))
+                if (key in times and attempt.get("scope") == "FULL_BFS"
+                        and attempt.get("layer_sizes") == screening["matched_layer_sizes"]
+                        and not attempt.get("comparison_excluded") and not attempt.get("reused_full_pilot")
+                        and wall and native):
+                    launch_overheads[key] = min(wall - native, launch_overheads.get(key, wall - native))
+            if fastest > 0 and launch_overheads.keys() == times.keys() and min(launch_overheads.values()) >= fastest:
                 return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_REPROBE_OVERHEAD")
     if (
         preset == "maxmemory"

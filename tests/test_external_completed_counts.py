@@ -216,7 +216,6 @@ def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatc
     assert proof['completed_pilot_preset'] == preset
     assert proof['final_round_skipped'] == ('CAPACITY_COUNTS_LAUNCH_DOMINATED' if preset == 'maxmemory'
                                             else 'EXTERNAL_COUNTS_SETUP_DOMINATES' if n == 131101
-                                            else 'EXTERNAL_SETUP_COVERS_SMALL_BFS' if resident
                                             else 'LAUNCH_DOMINATES_SMALL_BFS')
     assert 'states_json' not in json.dumps(broadcast)
     peer = tmp_path / 'private-peer-output'

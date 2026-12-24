@@ -3608,7 +3608,8 @@ def test_balanced_skips_full_reprobe_when_worker_launch_dominates(monkeypatch):
     def launch(candidate, target, depth, phase_end):
         nonlocal now
         calls.append(candidate)
-        now += 2.1
+        # Setup covers the winner, but costs less than a second runner-up BFS.
+        now += times[candidate] + 0.055
         return dict(_prefix_report(32, times[candidate]),
                     status="COMPLETE", reason="FRONTIER_EXHAUSTED")
 
