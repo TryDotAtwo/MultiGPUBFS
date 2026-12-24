@@ -116,9 +116,13 @@ def rank_challengers(rows, winner, ordered, matched, budget):
         if min(a, b) <= 0 or not wall or not a + b <= wall <= budget:
             continue
         before, now = log(a / first), log(b / last)
-        spread = max(log(2), abs(now - before))
+        # The later observation enters the likelihood only. A prior
+        # centred on the first block allows a relative factor of two.
+        spread = log(2)
         grid = (before - spread, before, before + spread)
-        weights = posterior((1, 2, 1), [exp(-.5 * ((now - x) / spread) ** 2) for x in grid])
+        log_likelihood = [-.5 * ((now - x) / spread) ** 2 for x in grid]
+        peak = max(log_likelihood)
+        weights = posterior((1, 2, 1), [exp(x - peak) for x in log_likelihood])
         saving = fsum(p * max(0., last * (1 - exp(x))) for p, x in zip(weights, grid))
         # The next pilot must replay its prefix and run the additional
         # block. Only the subsequent execution can recover those costs.

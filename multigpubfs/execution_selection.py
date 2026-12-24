@@ -3625,10 +3625,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # Avoid setting the API peak with a wider pilot when a packed
             # arena already covers this domain. Keep the wider trial next
             # unless the ordinary bitmap actually refuses admission.
-            if (pressure_screen and preset == "maxmemory" and candidate == "dihedral_dense_3bit"
+            if (pressure_screen and preset == "maxmemory" and candidate in pressure_screen["orbits"]
                     and index + 1 < len(order) and order[index + 1] == "ranked_dense"
-                    and base in reports and "dihedral_dense" in reports):
-                packed = reports["dihedral_dense"]
+                    and base in reports):
+                packed = next((reports[k] for k in pressure_screen["orbits"] if k in reports
+                               and (reports[k].get("fixed_domain") or {}).get("bits") == 2
+                               and not reports[k].get("comparison_excluded")), {})
                 proof = packed.get("fixed_domain") or {}
                 layers = packed.get("layer_sizes") or ()
                 if (proof.get("bits") == 2 and proof.get("domain") == pressure_screen["domain"]
@@ -3864,19 +3866,21 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # price of one cold challenger. Preserve its original timing if the
             # extra launch times out. Never rank that longer prefix as a peer.
             completion_budget = False
+            cold = sum(k not in reusable for k in order[index + 1:])
+            # A speculative traversal gets one share of the remaining
+            # screen. Reserve the other launches and a recovery share.
+            slot = (deadline - monotonic()) / (cold + 2)
             if (candidate in early_arenas and attempt.get("fixed_domain")
                     and "early_completion" not in evidence and not any(done for _, done in observed)
                     and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == depth + 1
                     and report.get("status") == "INCOMPLETE" and not cpu_full
                     and report.get("graph_digest") == graph.digest()
-                    and 0 < attempt["wall_seconds"] <= _COLD_PILOT_SLOT_SECONDS / 3
-                    and deadline - monotonic() >= 3 * _COLD_PILOT_SLOT_SECONDS):
+                    and cold and 0 < attempt["wall_seconds"] < slot):
                 from .pilot_value import completion_decision
 
-                cold = sum(k not in reusable for k in order[index + 1:])
                 forecast = completion_decision(sizes, report.get("layer_committed_seconds"),
                                                allocation["domain"], attempt["wall_seconds"],
-                                               _COLD_PILOT_SLOT_SECONDS, remaining=deadline - monotonic(),
+                                               slot, remaining=deadline - monotonic(),
                                                screening_cost=cold * attempt["wall_seconds"])
                 window = (forecast or {}).get("window") if preset == "balanced" else None
                 completion_budget = not pressure_screen or bool(forecast and forecast["decision"] == "TRY_COMPLETION")
@@ -3891,7 +3895,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 from ._topspin import _LAYER_CAPACITY
 
                 begin = monotonic()
-                end = min(deadline, begin + (window["seconds"] if window else _COLD_PILOT_SLOT_SECONDS))
+                end = min(deadline, begin + (window["seconds"] if window else slot))
                 probe = evidence["early_completion"] = dict(candidate=candidate, budget_seconds=end - begin)
                 launch_options = {}
                 if (preset == "balanced" and cold and candidate in getattr(launch, "live_budget_keys", ())):
@@ -5588,7 +5592,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     pressure_orbits = tuple(k for k in (fixed_orbits or local_orbits) if k in screen_candidates)
     if (not save_all_states and not admitted_fallback and pilot_depth is None
             and not product_screen and domain_floor == (dense_domains or {}).get("ranked_dense")
-            and first_probe in (None, "dihedral_dense") and "dihedral_dense" in pressure_orbits):
+            and (first_probe is None or first_probe in pressure_orbits) and pressure_orbits):
         pressure = _orbit_pressure_order(screen_candidates, pressure_orbits, dense_domains or {}, capacity_inventory)
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
