@@ -3876,8 +3876,20 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if completion_budget:
                 from ._topspin import _LAYER_CAPACITY
 
+                window = None
+                if (preset == "balanced" and candidate == "dihedral_dense"
+                        and len(allocation["allocated_bytes_by_rank"]) == 2
+                        and not save_all_states and capture_counts is not None):
+                    from .pilot_value import completion_window
+
+                    cold = sum(k not in reusable for k in order[index + 1:])
+                    window = completion_window(allocation["domain"], attempt["wall_seconds"],
+                                               _COLD_PILOT_SLOT_SECONDS, deadline - monotonic(),
+                                               cold * attempt["wall_seconds"])
+                    if window:
+                        attempt["bayesian_window"] = window
                 begin = monotonic()
-                end = begin + _COLD_PILOT_SLOT_SECONDS
+                end = min(deadline, begin + (window["seconds"] if window else _COLD_PILOT_SLOT_SECONDS))
                 probe = evidence["early_completion"] = dict(candidate=candidate, budget_seconds=end - begin)
                 try:
                     with profile_budget(end), TemporaryDirectory(dir=directory, prefix="exhaust-") as arm:

@@ -48,7 +48,7 @@ def measure(family, n, k, preset, reference):
                    pilot_s=selection.get("pilot_selection_seconds_this_call"),
                    selected=selection.get("selected"), skipped=selection.get("final_round_skipped"),
                    attempts=[{k: a.get(k) for k in ("candidate", "reason", "wall_seconds", "bayesian_completion",
-                                                     "bayesian_retry")}
+                                                     "bayesian_retry", "bayesian_window")}
                              for a in selection.get("attempts", [])],
                    **{k: report.get(k) for k in ("status", "layer_sizes", "bfs_seconds", "sent_bytes",
                                                  "sent_messages", "terminal_states_sha256")})
@@ -75,11 +75,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("family", choices=["matching", "reflection", "chord", "two_swaps"])
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--cases", nargs="+", metavar="N,K")
     parser.add_argument("--preset", choices=["balanced", "maxmemory"], default="balanced")
     args = parser.parse_args()
     if any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ):
         raise RuntimeError("Clear native overrides")
     cases = (((13, 2), (15, 6), (15, 5)) if args.family in ("chord", "two_swaps")
              else ((12, 1), (13, 3), (13, 1), (15, 5)))
+    if args.cases:
+        cases = [tuple(map(int, item.split(","))) for item in args.cases]
     for n, k in cases:
         measure(args.family, n, k, args.preset, args.reference)

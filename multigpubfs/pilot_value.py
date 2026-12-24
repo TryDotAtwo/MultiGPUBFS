@@ -155,6 +155,51 @@ def completion_decision(sizes, stamps, domain, wall, slot):
                                    max(d["gain_seconds"] for d in decisions)])
 
 
+def completion_window(domain, wall, slot, remaining, screening_cost):
+    """Compare first deadlines including the option of a fresh, conditional retry.
+
+    Weak throughput prior from the two-rank fixed dihedral counts trials.
+    Model a noisy rate estimate after censoring. Reprice the actual restart
+    from measured blocks, never from the predicted observation.
+    """
+    if remaining < 4 * slot or screening_cost <= 0:
+        return None
+    rates = (.25, .5, 1., 2., 4., 8.)
+    times = tuple(wall + domain * r * 1e-9 for r in rates for _ in range(3))
+    signals = tuple(i + error for i in range(len(rates)) for error in (-1, 0, 1))
+    caps = (slot, 2 * slot, min(3 * slot, remaining / 3))
+    rows = []
+    for prior in ((1, 4, 8, 3, 1, 1), (1, 2, 5, 5, 2, 1)):
+        weights = tuple(p * q for p in prior for q in (1, 2, 1))
+        costs = []
+        for cap in caps:
+            done = tuple(t + .5 <= cap for t in times)
+            cost = fsum(w * (t if ok else cap) for w, t, ok in zip(weights, times, done))
+            left = (remaining - cap) / 2
+            for signal in set(signals):
+                ids = [i for i, s in enumerate(signals) if s == signal and not done[i]]
+                if not ids:
+                    continue
+                # A failed launch loses the entire cap. Screen only if
+                # another run is too expensive given this observation.
+                fallback = tuple(times[i] + screening_cost for i in ids)
+                branch = [weights[i] for i in ids]
+                probes = []
+                for limit in sorted({times[i] + .5 for i in ids if times[i] + .5 <= left}):
+                    reuse = tuple(times[i] + .5 <= limit for i in ids)
+                    probes.append(Probe(str(limit), reuse, tuple(
+                        times[i] if ok else limit for i, ok in zip(ids, reuse)), reuse))
+                choice = choose_probe(branch, {"screen": fallback}, probes, left, horizon=1)
+                cost += sum(branch) * choice["expected_seconds"]
+            costs.append(cost / sum(weights))
+        rows.append(costs)
+    gains = [min(row[0] - row[i] for row in rows) for i in range(len(caps))]
+    best = max(range(len(caps)), key=gains.__getitem__)
+    return dict(model="conditional_window_v1", calibration="UNVERIFIED",
+                seconds=caps[best], caps=list(caps), expected_seconds=rows,
+                min_gain_seconds=gains[best], assumed_screen_seconds=screening_cost)
+
+
 def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost):
     """Price restarting a censored completion probe. No checkpoint assumed.
 
