@@ -151,25 +151,14 @@ impl CsrDataset {
         }
         // Neither metadata nor a path can certify contents. Hash the fresh
         // descriptor and retain that same handle for any host reads or upload.
-        let mut sha = Sha256::new();
-        let mut remaining = length;
-        let mut scratch = vec![0u8; 256 * 1024];
-        while remaining != 0 {
-            let n = remaining.min(scratch.len() as u64) as usize;
-            file.read_exact(&mut scratch[..n]).map_err(io_error)?;
-            sha.update(&scratch[..n]);
-            remaining -= n as u64;
-        }
-        let digest: [u8; 32] = sha.finalize().into();
-        if digest != asset.sha256 {
-            return Err("CSR_SHARD_DIGEST".into());
-        }
+        proof.verify(&mut file, length, self.assets.len())?;
         Ok((
             CsrShard {
                 reader: BufReader::new(file),
                 spec: asset.spec,
                 local_edges: proof.local_edges,
-                digest,
+                digest: asset.sha256,
+                prefixes: proof.prefixes.clone(),
                 edges_at,
                 payload_bytes: length - HEADER_BYTES,
             },
@@ -182,6 +171,98 @@ impl CsrDataset {
 pub struct CsrValidation {
     asset: CsrShardAsset,
     local_edges: u64,
+    prefixes: Vec<(u64, Sha256)>,
+}
+
+fn verify_stream(
+    mut input: impl Read,
+    mut bytes: u64,
+    mut sha: Sha256,
+    expected: [u8; 32],
+) -> Result<()> {
+    let mut scratch = vec![0u8; 256 * 1024];
+    while bytes != 0 {
+        let n = bytes.min(scratch.len() as u64) as usize;
+        input.read_exact(&mut scratch[..n]).map_err(io_error)?;
+        sha.update(&scratch[..n]);
+        bytes -= n as u64;
+    }
+    let actual: [u8; 32] = sha.finalize().into();
+    if actual != expected {
+        return Err("CSR_SHARD_DIGEST".into());
+    }
+    Ok(())
+}
+
+impl CsrValidation {
+    fn verify(&self, file: &mut File, length: u64, ranks: usize) -> Result<()> {
+        #[cfg(unix)]
+        if !self.prefixes.is_empty() {
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            let workers = (cpus / ranks).min(8).min(self.prefixes.len() + 1);
+            if workers > 1 {
+                return self.verify_ranges(file, length, workers);
+            }
+        }
+        let _ = ranks;
+        verify_stream(file, length, Sha256::new(), self.asset.sha256)
+    }
+
+    #[cfg(unix)]
+    fn verify_ranges(&self, file: &File, length: u64, workers: usize) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        // Prefixes are private in-memory clones from the original validated
+        // stream. Every range starts at a trusted prefix and must reproduce
+        // the next prefix digest. The final one checks the manifest digest.
+        // A changed early range cannot be hidden by an unchanged suffix.
+        let parts = self.prefixes.len() + 1;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for i in 0..workers {
+                let from = i * parts / workers;
+                let to = (i + 1) * parts / workers;
+                let (start, mut sha) = if from == 0 {
+                    (0, Sha256::new())
+                } else {
+                    self.prefixes[from - 1].clone()
+                };
+                let (end, expected) = if to == parts {
+                    (length, self.asset.sha256)
+                } else {
+                    let (offset, state) = &self.prefixes[to - 1];
+                    (*offset, state.clone().finalize().into())
+                };
+                let work = move || -> Result<()> {
+                    let mut scratch = vec![0u8; 256 * 1024];
+                    let mut at = start;
+                    while at < end {
+                        let n = (end - at).min(scratch.len() as u64) as usize;
+                        file.read_exact_at(&mut scratch[..n], at)
+                            .map_err(io_error)?;
+                        sha.update(&scratch[..n]);
+                        at += n as u64;
+                    }
+                    let actual: [u8; 32] = sha.finalize().into();
+                    if actual != expected {
+                        return Err("CSR_SHARD_DIGEST".into());
+                    }
+                    Ok(())
+                };
+                if i + 1 == workers {
+                    work()?;
+                } else {
+                    match std::thread::Builder::new().spawn_scoped(scope, work.clone()) {
+                        Ok(handle) => handles.push(handle),
+                        Err(_) => work()?,
+                    }
+                }
+            }
+            for handle in handles {
+                handle.join().map_err(|_| "CSR_VALIDATION_THREAD")??;
+            }
+            Ok(())
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -195,6 +276,7 @@ pub struct CsrShard {
     spec: CsrShardSpec,
     local_edges: u64,
     digest: [u8; 32],
+    prefixes: Vec<(u64, Sha256)>,
     edges_at: u64,
     payload_bytes: u64,
 }
@@ -264,6 +346,7 @@ impl SealedCsrShard {
             spec: self.0.spec,
             local_edges: self.0.local_edges,
             digest: self.0.digest,
+            prefixes: self.0.prefixes.clone(),
             edges_at: self.0.edges_at,
             payload_bytes: self.0.payload_bytes,
         })
@@ -278,6 +361,7 @@ impl CsrShard {
                 sha256: self.digest,
             },
             local_edges: self.local_edges,
+            prefixes: self.prefixes.clone(),
         }
     }
 
@@ -317,7 +401,17 @@ impl CsrShard {
         let mut sha = Sha256::new();
         sha.update(header);
         let mut previous = None;
-        scan_words(&mut reader, &mut sha, offset_words, |offset| {
+        let mut prefixes = Vec::new();
+        let mut at = HEADER_BYTES;
+        let stride = (file_bytes / 32).max(64 << 20);
+        let mut hash = |block: &[u8]| {
+            sha.update(block);
+            at += block.len() as u64;
+            if at / stride > prefixes.len() as u64 && at < file_bytes {
+                prefixes.push((at, sha.clone()));
+            }
+        };
+        scan_words(&mut reader, &mut hash, offset_words, |offset| {
             if offset > spec.edge_count
                 || offset < previous.unwrap_or(0)
                 || (previous.is_none() && offset != 0)
@@ -333,7 +427,7 @@ impl CsrShard {
         // Reuse the mandatory validation pass. Count every edge, including
         // loops and duplicates, because each would enter the route producer.
         let mut local_edges = 0u64;
-        scan_words(&mut reader, &mut sha, spec.edge_count, |destination| {
+        scan_words(&mut reader, &mut hash, spec.edge_count, |destination| {
             check_destination(spec.vertex_count, destination)?;
             local_edges += u64::from((spec.source_begin..spec.source_end).contains(&destination));
             Ok(())
@@ -349,6 +443,7 @@ impl CsrShard {
             digest,
             edges_at,
             payload_bytes: file_bytes - HEADER_BYTES,
+            prefixes,
         })
     }
 
@@ -488,7 +583,7 @@ fn read_word(reader: &mut impl Read) -> Result<u64> {
 
 fn scan_words(
     reader: &mut impl Read,
-    sha: &mut Sha256,
+    hash: &mut impl FnMut(&[u8]),
     mut words: u64,
     mut validate: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
@@ -497,7 +592,7 @@ fn scan_words(
         let count = words.min(buffer.len() as u64 / WORD_BYTES);
         let block = &mut buffer[..(count * WORD_BYTES) as usize];
         reader.read_exact(block).map_err(io_error)?;
-        sha.update(&*block);
+        hash(block);
         for word in block.chunks_exact(WORD_BYTES as usize) {
             validate(decode_word(word))?;
         }
@@ -629,6 +724,30 @@ mod tests {
         assert!(!hit);
         assert_eq!(initial.spec(), first);
         let proof = initial.validation();
+        #[cfg(unix)]
+        {
+            let mut split = initial.validation();
+            let mut bytes = std::fs::read(&first_file.0).unwrap();
+            let cut = HEADER_BYTES as usize + 8;
+            split
+                .prefixes
+                .push((cut as u64, Sha256::new_with_prefix(&bytes[..cut])));
+            let verify = || {
+                split.verify_ranges(
+                    &File::open(&first_file.0).unwrap(),
+                    initial.payload_bytes + HEADER_BYTES,
+                    2,
+                )
+            };
+            verify().unwrap();
+            for index in [cut - 1, cut] {
+                bytes[index] ^= 1;
+                std::fs::write(&first_file.0, &bytes).unwrap();
+                assert_eq!(verify().unwrap_err(), "CSR_SHARD_DIGEST");
+                bytes[index] ^= 1;
+            }
+            std::fs::write(&first_file.0, &bytes).unwrap();
+        }
         let (mut repeat, hit) = dataset.reopen_rank(0, &first_file.0, Some(&proof)).unwrap();
         assert!(hit);
         assert_eq!(repeat.local_edges(), initial.local_edges());

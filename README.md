@@ -4,6 +4,8 @@ Exact breadth-first traversal on NVIDIA GPUs for implicit Cayley graphs and supp
 
 ## Run
 
+See [automatic layer counts and measured selection costs](docs/automatic-counts.md) for source builds.
+
 On Linux x86_64, install the [dev72 preview](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/python-dev72-80b38c1)
 in a fresh Python 3.10+ environment. The 802 KiB wheel includes the Python
 selector and its GPU component index. The first native call downloads GPU
