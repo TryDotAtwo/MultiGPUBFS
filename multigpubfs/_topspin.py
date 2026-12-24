@@ -19,17 +19,31 @@ _ORBIT_MODES = {2: 16, 3: 0, 4: 32, 8: 64, "packed3": 128, 5: 256, 6: 512, 7: 10
 _ORBIT_WIDTH_OPTIONS = {str(width): width for width in _ORBIT_MODES}
 _DIHEDRAL_BITS_ENV = "MGBFS_DIHEDRAL_BITS"
 _ORBIT_BITS_ENV = "MGBFS_ORBIT_BITS"
+
+
+def _parity_ring_count(n):
+    half = n // 2
+    return math.factorial(half - 1) * math.factorial(half) // 4
+
+
+def _parity_degree_limit():
+    # An odd half is necessary for the two-place rotation to be even.
+    n = 2
+    while _parity_ring_count(n + 4) <= ct.c_uint32(-1).value:
+        n += 4
+    return n
+
+
 def _parity_arena_supported(n, k):
     # A two-place rotation is even on each odd-length colour class.
     # The reversal must also be even within BOTH classes. Exclude
     # cyclic/dihedral actions and respect the uint32 ring index.
     if n % 4 != 2 or not 1 < k < n - 1 or k % 8 != 1:
         return False
-    half = n // 2
-    return math.factorial(half - 1) * math.factorial(half) // 4 < 1 << 32
+    return n <= _MAX_PARITY_DEGREE
 
 
-_MAX_PARITY_DEGREE = 18  # Next odd half has more than 2**32 rings.
+_MAX_PARITY_DEGREE = _parity_degree_limit()
 _MAX_DEGREE = 16
 _MAX_ROTATION_DEGREE = 13
 _MAX_OFF_RING_MOVES = 16
@@ -92,8 +106,7 @@ def _rotation_reversal(graph):
 
 def _rank_layout(n, k, arena=None):
     if arena is not None:
-        half = n // 2
-        return "alternating_even", (math.factorial(half - 1) // 2) * (math.factorial(half) // 2)
+        return "alternating_even", _parity_ring_count(n)
     if n <= 2 or k == 1:
         return "cyclic", 1
     if k >= n - 1:

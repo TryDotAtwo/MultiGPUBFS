@@ -85,7 +85,7 @@ def choose_probe(weights, losses, probes, budget, *, horizon=2):
     return solve([i for i in range(n) if prior[i]], tuple(probes), budget, horizon)
 
 
-def rank_challengers(rows, winner, ordered, matched, budget):
+def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     """Price one equal-work comparison against the measured leader.
 
     Model log relative time as persistent but noisy. The first half
@@ -106,6 +106,10 @@ def rank_challengers(rows, winner, ordered, matched, budget):
     if not earlier or not later:
         return {}
     growth = later / earlier
+    # A complete production pass replays the prefix. Price the optimistic
+    # alternative of expanding the entire address space at the best rate
+    # supported by the posterior. Never infer reachability from this bound.
+    blocks = domain / later if type(domain) is int and domain >= sum(matched) else None
     scores = {}
     for key in ordered:
         row = arms.get(key)
@@ -127,8 +131,10 @@ def rank_challengers(rows, winner, ordered, matched, budget):
         # The next pilot must replay its prefix and run the additional
         # block. Only the subsequent execution can recover those costs.
         net = [scale * (saving - b) - wall for scale in (1., growth)]
+        optimistic = None if blocks is None else blocks * saving - wall
         scores[key] = dict(expected_block_saving=saving, launch_seconds=wall,
-                           net_seconds=net)
+                           net_seconds=net, full_domain_net_seconds=optimistic,
+                           defer=optimistic is not None and max(*net, optimistic) <= 0)
     return scores
 
 
@@ -175,6 +181,7 @@ def completion_decision(sizes, stamps, domain, wall, slot, *, remaining=None, sc
     # A successful launch replaces production. A timeout buys no result.
     # Compare two noise scales and both frontier priors. If the sign is
     # unstable, preserve the pre-existing schedule.
+    alternative = wall if screening_cost is None else screening_cost
     decisions = []
     scenarios = []
     for noise in (log(1.5), log(3)):
@@ -187,11 +194,11 @@ def completion_decision(sizes, stamps, domain, wall, slot, *, remaining=None, sc
             probe = Probe("complete", done, tuple(min(t, slot) for t in times), done)
             # Cancel the common subsequent execution cost on failure.
             # This avoids numerical cancellation for very large domains.
-            loss = tuple(t + wall if ok else 0. for t, ok in zip(times, done))
+            loss = tuple(t + alternative if ok else 0. for t, ok in zip(times, done))
             choice = choose_probe(weights, {"continue": loss}, [probe], slot, horizon=1)
             success = fsum(p for p, ok in zip(weights, done) if ok)
             decisions.append(dict(reuse_probability=success, probe=choice["probe"],
-                                  gain_seconds=success * wall - (1 - success) * slot))
+                                  gain_seconds=success * alternative - (1 - success) * slot))
     actions = {d["probe"] for d in decisions}
     window = None
     if remaining and screening_cost and remaining >= 4 * slot:
@@ -202,7 +209,7 @@ def completion_decision(sizes, stamps, domain, wall, slot, *, remaining=None, sc
                 decision=("KEEP_SCHEDULE" if len(actions) > 1 else
                           "TRY_COMPLETION" if "complete" in actions else "CONTINUE_SCREEN"),
                 window=window, block_layers=width, input_rows=[x, y], seconds=[early, late],
-                slot_seconds=slot, assumed_next_launch_seconds=wall,
+                slot_seconds=slot, assumed_next_launch_seconds=alternative,
                 reuse_probability_range=[min(d["reuse_probability"] for d in decisions),
                                          max(d["reuse_probability"] for d in decisions)],
                 net_seconds_range=[min(d["gain_seconds"] for d in decisions),

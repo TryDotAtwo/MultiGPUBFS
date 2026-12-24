@@ -3638,6 +3638,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if (single_round_placement and single_round_placement not in order
                             and index == len(order) - 1 and candidate not in
                             {dep for group in _comparison_controls(order, excluded=excluded).values() for dep in group}):
+                        order = list(order)
                         order[index] = candidate = single_round_placement
                         evidence["candidates"] = list(order)
                 elif not _cold_pilot_slots(deadline - now, evidence["attempts"]):
@@ -3904,12 +3905,22 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                                slot, remaining=deadline - monotonic(),
                                                screening_cost=cold * attempt["wall_seconds"])
                 window = (forecast or {}).get("window") if preset == "balanced" else None
-                completion_budget = not pressure_screen or bool(forecast and forecast["decision"] == "TRY_COMPLETION")
+                # A live observation can keep all committed work. When
+                # sparse extrapolation is inconclusive, cap its exposure
+                # at the launches it could replace. Do not buy a fresh
+                # speculative replay against a negative forecast.
+                live = preset == "balanced" and candidate in getattr(launch, "live_budget_keys", ())
+                predicted = (forecast or {}).get("decision")
+                exposure = min(slot, cold * attempt["wall_seconds"])
+                completion_budget = predicted == "TRY_COMPLETION"
+                if not completion_budget and not pressure_screen and (live or forecast is None):
+                    completion_budget = exposure > attempt["wall_seconds"]
+                    slot, window = exposure, None
                 if forecast is not None:
                     # Sparse rates alone cannot rule out a fast dense phase.
                     # Keep the first bounded observation until calibrated.
                     attempt["bayesian_completion"] = dict(forecast, scheduled=completion_budget,
-                                                          policy="CONDITIONAL_WINDOW")
+                                                          policy="CONDITIONAL_WINDOW", exposure_seconds=exposure)
                 if window and completion_budget:
                     attempt["bayesian_window"] = window
             if completion_budget:
@@ -5559,7 +5570,15 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     # Include all dependencies of a proposed matched comparison.
     groups = _comparison_controls(candidates, excluded=excluded)
     screen_slots = max(_FINAL_PILOT_COUNT + 1, max(
-        len({candidates[0], *_comparison_group(k, groups)}) for k in candidates))
+        (len({candidates[0], *_comparison_group(k, groups)}) for k in candidates), default=0))
+    # Reserve the whole comparison, including sibling controls, before
+    # truncating the catalogue. Otherwise the truncation itself can make
+    # the matched experiment appear unavailable.
+    if (adaptive_layout_screen and preset == "balanced" and not save_all_states
+            and capture_counts is not None and first_probe not in candidates and not has_certified_extension):
+        family = _product_screen_order(candidates, candidates, dense_domains or {}, excluded)
+        if family:
+            screen_slots = max(screen_slots, max(candidates.index(k) for k in family) + 1)
     bounded_screen = len(candidates) >= _WIDE_PORTFOLIO_MIN and screen_slots < len(candidates)
     if (bounded_screen and preset == "balanced" and not save_all_states
             and first_probe not in candidates and not has_certified_extension):
@@ -5596,6 +5615,10 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     placement = None
     if bounded_screen and preset == "maxmemory":
         placement = next(iter(_prioritize_cold_placement(candidates, candidates[:1], (), (), ())), None)
+        if placement and placement not in _screening_cohort(
+                candidates, screen_slots, preset, placement=placement, excluded=excluded,
+                speed_probe=speed_probe, dense_recipes=dense_recipes):
+            placement = None
     screen_candidates = (
         _screening_cohort(candidates, screen_slots, preset, excluded=excluded, speed_probe=speed_probe,
                           dense_recipes=dense_recipes)
@@ -5624,6 +5647,13 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and _small_action_screen(graph, domain_floor, archive=save_all_states)):
         screen_depth = pilot_depth or _PILOT_DEPTH
     pressure = None
+    if (bounded_screen and not save_all_states and not admitted_fallback and pilot_depth is None
+            and not product_screen and "ranked_dense" not in screen_candidates
+            and domain_floor == (dense_domains or {}).get("ranked_dense")
+            and (first_probe is None or first_probe in (fixed_orbits or local_orbits))
+            and _orbit_pressure_order(candidates, fixed_orbits or local_orbits,
+                                      dense_domains or {}, capacity_inventory)):
+        screen_candidates = (*screen_candidates, "ranked_dense")
     # Preserve the existing cold-slot boundary. Only arms admitted to this
     # round can be reordered or supply evidence for an early decision.
     pressure_orbits = tuple(k for k in (fixed_orbits or local_orbits) if k in screen_candidates)
@@ -5856,6 +5886,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         final_order = [control, *(key for key in final_order if key != control
                                   and slow.isdisjoint(_comparison_group(key, dependencies)))]
         screening["excluded_from_final_by_elapsed_time"] = sorted(slow)
+    uneconomic = set()
     if (preset == "balanced" and not save_all_states and not admitted_fallback
             and pilot_depth is None and late_probe is None and not product_screen
             and not options.get("completed_pilots") and not has_certified_extension
@@ -5867,8 +5898,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         optional = [k for k in final_order if k in measured and k not in protected and not dependencies.get(k)
                     and not any(k in group for group in dependencies.values())]
         scores = rank_challengers(screening["attempts"], winner, optional,
-                                  screening.get("matched_layer_sizes"), deadline - monotonic())
-        if len(scores) > 1:
+                                  screening.get("matched_layer_sizes"), deadline - monotonic(),
+                                  domain=(dense_domains or {}).get(winner))
+        if scores:
             # Preserve the measured order when the preferred probe
             # depends on unobserved future frontier growth.
             ranked_probes = list(scores)
@@ -5880,7 +5912,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                     ranked_probes[j - 1:j + 1] = [right, left]
             queue = iter(ranked_probes)
             final_order = [next(queue) if k in scores else k for k in final_order]
-            screening["bayesian_challengers"] = dict(anchor=winner, scores=scores, order=ranked_probes)
+            uneconomic = {k for k in scores if scores[k]["defer"] and k not in fixed_orbits}
+            screening["bayesian_challengers"] = dict(anchor=winner, scores=scores, order=ranked_probes,
+                                                       deferred=[k for k in ranked_probes if k in uneconomic])
     finalists = final_order[:_FINAL_PILOT_COUNT]
     if reuse_finished and len(options.get("completed_pilots", {})) > 1:
         # Keep the existing cold-launch limit. Previously a complete
@@ -6074,6 +6108,13 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             return winner, dict(ready, seconds=monotonic() - started,
                                 pilot_value=dict(reason="ZERO_REMAINING_TRAVERSAL", selected=winner,
                                                  remaining_bfs_seconds=0.0, avoided_round=list(finalists)))
+    if (uneconomic and not options.get("retry_direct") and not screening.get("joint_delegation_probe")
+            and not screening.get("diverse_prefix_finalists") and not screening.get("deferred_final_probe")
+            and first_probe is None):
+        finalists = [k for k in finalists if k not in uneconomic]
+        if finalists == [winner] and set(candidates) == uneconomic | {winner}:
+            return winner, dict(screening, candidates=list(candidates), seconds=monotonic() - started,
+                                final_round_skipped="NO_POSITIVE_CHALLENGER_VALUE")
     selected, final = _compare_execution(
         graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),

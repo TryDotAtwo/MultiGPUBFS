@@ -2820,6 +2820,27 @@ def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch)
     assert {k for k, d in calls if d > calls[0][1]} == {"reference", "leader", "cheap"}
 
 
+def test_no_optional_replay_when_even_full_domain_saving_cannot_cover_it(monkeypatch):
+    from multigpubfs import execution_selection
+
+    clock, calls = [0.], []
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+    candidates = ("reference", "a", "b", "c")
+
+    def launch(key, target, depth, end):
+        calls.append(key)
+        duration = 1. if key == "reference" else 3.
+        clock[0] += duration + .25
+        return dict(_prefix_report(depth, duration),
+                    layer_committed_seconds=[duration * i / depth for i in range(depth + 1)])
+
+    selected, result = choose_execution(_binary_graph(33), candidates, "balanced", 110., launch,
+                                         dense_domains={"reference": 1 << 33})
+    assert selected == "reference" and calls == list(candidates)
+    assert result["final_round_skipped"] == "NO_POSITIVE_CHALLENGER_VALUE"
+    assert result["bayesian_challengers"]["deferred"] == list(candidates[1:])
+
+
 def test_screening_ranks_finalists_using_aligned_commit_times():
     candidates = ("generic", "slow", "other", "runner_up", "winner")
     rates = dict(zip(candidates, (4.0, 5.0, 6.0, 2.0, 1.0)))
@@ -4194,7 +4215,8 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
         def cold(key, target, depth, end):
             seen.append(key)
             if key == "current":
-                assert end - monotonic() <= 11.0
+                # The reference may take one share of the matched cohort.
+                assert end - monotonic() <= 110 / len({"current", "ranked_dense", product, push, pull})
             return launch({product: push, "ranked_dense": "other"}.get(key, key), target, 64, end)
 
         winner, measured = choose_execution(

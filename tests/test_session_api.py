@@ -173,7 +173,7 @@ def test_joint_marker_repeated_symbols_ties_and_bad_lift():
         ("auto", 2, {"PACKET_ROUTE_LOOKAHEAD": "1"}, (), None),
         ("auto", 2, {"CSR_GATHER": "degree"}, (), None),
         ("auto", 2, {"PACKET_RX_SLOTS": "1"}, (), None),
-        ("auto", 3, {}, (), None),
+        ("auto", 3, {}, ("ACTIVE", "DORMANT", "INELIGIBLE"), "auto"),
         ("off", 2, {}, (), None),
     ],
 )
