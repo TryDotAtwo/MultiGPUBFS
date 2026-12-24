@@ -291,8 +291,8 @@ struct Rank {
         if (amount) {
             if constexpr (layout == Layout::dihedral) {
                 static_assert(!Sparse, "dihedral traversal uses a Dense frontier");
-                const bool multiset = N % 2 == 1 && request.multiset.suffix_count;
-                if constexpr (N % 2 == 1) {
+                const bool multiset = request.multiset.suffix_count != 0;
+                if constexpr (N >= 5) {
                     if (multiset) {
                         expand_dihedral<N, true, TwoBit><<<grid(amount), block_size, 0, stream>>>(
                             owner(), bitmaps[current_bank], offset, amount, *request.rotation, request.multiset);
@@ -1027,7 +1027,7 @@ void dispatch_dihedral(Request request, uint64_t* layers, Word capacity,
     static_assert(rings <= UINT64_MAX / max_devices);
     static_assert(factorial(N) <= UINT64_MAX / rotation_off_ring_limit);
     const auto multiset = request.multiset.suffix_count;
-    const auto ambient_rings = multiset ? (N / 2) * multiset : rings;
+    const auto ambient_rings = multiset ? (N - 1) * multiset / 2 : rings;
     request.rings = request.rotation->count ? ambient_rings : 1;
     if (request.owner_ends) {
         bool uniform = true;
@@ -1140,8 +1140,8 @@ bool parse_rotations(Word n, const Word* permutations, Word move_count, Rotation
 }
 
 void parse_dihedral_multiset(Word n, const Word* start, Request& request) {
-    if (n < 5 || n > dihedral_degree_limit || n % 2 == 0)
-        throw std::invalid_argument("dihedral multiset traversal requires odd n within codec bounds");
+    if (n < 5 || n > dihedral_degree_limit)
+        throw std::invalid_argument("dihedral multiset traversal outside codec bounds");
     std::array<Word, dihedral_degree_limit> counts{};
     Word anchor = 0, second = 0, labels = 0;
     for (Word i = 0; i < n; ++i) {
@@ -1152,9 +1152,9 @@ void parse_dihedral_multiset(Word n, const Word* start, Request& request) {
         if (token == 0) anchor = i;
         if (token == 1) second = i;
     }
-    if (counts[0] != 1 || counts[1] != 1 || labels == n ||
+    if (counts[0] != 1 || counts[1] != 1 || (n % 2 == 0 && counts[2] != 1) || labels == n ||
         std::find(counts.begin(), counts.begin() + labels, 0u) != counts.begin() + labels)
-        throw std::invalid_argument("dihedral multiset labels require two singleton anchors and contiguous ordinals");
+        throw std::invalid_argument("dihedral multiset labels require free singleton anchors and contiguous ordinals");
     auto& multiset = request.multiset;
     multiset.suffix_count = factorial(n - 2);
     for (Word token = 2; token < labels; ++token) {
@@ -1162,15 +1162,23 @@ void parse_dihedral_multiset(Word n, const Word* start, Request& request) {
         multiset.suffix_count /= factorial(counts[token]);
     }
     const Word separation = (n + second - anchor) % n;
-    const bool reversed = separation > n / 2;
+    const bool opposite = 2 * separation == n;
+    const Word third = opposite ? (n + Word(std::find(start, start + n, 2u) - start) - anchor) % n : 0;
+    const bool reversed = separation > n / 2 || third > n / 2;
     const Word distance = reversed ? n - separation : separation;
     auto remaining_counts = multiset.counts;
     auto completions = multiset.suffix_count;
     uint64_t rank = 0;
     Word remaining = n - 2;
+    if (opposite) {
+        completions /= remaining--;
+        --remaining_counts;  // token 2 occupies the low nibble
+        rank = (std::min(third, n - third) - 1) * completions;
+    }
     for (Word i = 1; i < n; ++i) {
         if (i == distance) continue;
         const Word position = (anchor + (reversed ? n - i : i)) % n;
+        if (opposite && start[position] == 2) continue;
         dihedral_rank_digit(start[position], remaining--, remaining_counts, completions, rank);
     }
     request.root_id = ((distance - 1) * multiset.suffix_count + rank) * (2 * n)
@@ -1206,6 +1214,8 @@ extern "C" uint32_t mgbfs_topspin_arena_modes_v1(void) {
 extern "C" uint32_t mgbfs_topspin_max_devices_v3(void) {
     return mgbfs::topspin::max_devices;
 }
+
+extern "C" uint32_t mgbfs_dihedral_antipodal_v1(void) { return 1; }
 
 extern "C" uint32_t mgbfs_dihedral_max_degree_v1(void) {
     return mgbfs::topspin::dihedral_degree_limit;

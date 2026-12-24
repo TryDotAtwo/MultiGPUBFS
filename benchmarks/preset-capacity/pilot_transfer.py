@@ -1,6 +1,7 @@
 """Cross-family, unforced API comparison. Run in separate baseline and candidate directories."""
 
 import argparse
+from collections import Counter
 import json
 import math
 import os
@@ -21,12 +22,49 @@ def make(family, n, k):
     moves = [base[1:] + base[:1], base[::-1], [1, 0, *base[2:]]]
     if family == "chord":
         # Reflections i -> -i and i -> 1-i generate all translations.
-        # The chord spans two positions, coprime to the odd degrees here.
+        # The chord spans two positions. Its translates may split the orbit.
         moves = [[(axis - i) % n for i in base] for axis in (0, 1)]
         moves.append([2, 1, 0, *base[3:]])
     elif family == "two_swaps":
         moves.extend([base[-1:] + base[:-1], [0, 2, 1, *base[3:]]])
     return GraphDefinition.permutation(moves, base[:n-k] + [n-k] * k)
+
+
+def orbit_size(graph):
+    """Count the benchmark orbit independently via conjugates of transpositions."""
+    moves = graph.action["generators"]
+    edges = {tuple(i for i, j in enumerate(move) if i != j) for move in moves}
+    edges = {e for e in edges if len(e) == 2}
+    if not edges:
+        raise ValueError("benchmark requires a transposition")
+    pending = list(edges)
+    while pending:
+        i, j = pending.pop()
+        for move in moves:
+            edge = tuple(sorted((move[i], move[j])))
+            if edge not in edges:
+                edges.add(edge)
+                pending.append(edge)
+    # Each connected component generates its full symmetric group.
+    blocks = list(range(len(graph.start)))
+    for i, j in edges:
+        blocks = [blocks[i] if b == blocks[j] else b for b in blocks]
+    representatives = sorted(set(blocks))
+    initial = tuple(tuple(sorted(x for x, b in zip(graph.start, blocks) if b == label))
+                    for label in representatives)
+    permutations = [tuple(representatives.index(blocks[move[blocks.index(label)]])
+                          for label in representatives) for move in moves]
+    seen, pending = {initial}, [initial]
+    while pending:
+        state = pending.pop()
+        for permutation in permutations:
+            child = tuple(state[i] for i in permutation)
+            if child not in seen:
+                seen.add(child)
+                pending.append(child)
+    return len(seen) * math.prod(math.factorial(len(block)) //
+                                 math.prod(math.factorial(c) for c in Counter(block).values())
+                                 for block in initial)
 
 
 def measure(family, n, k, preset, reference):
@@ -61,7 +99,7 @@ def measure(family, n, k, preset, reference):
         print(key, wall, row["pilot_s"], row["skipped"],
               [a["bayesian_completion"]["decision"] for a in row["attempts"] if a["bayesian_completion"]],
               flush=True)
-        assert result.bfs_completed and sum(row["layer_sizes"]) == math.factorial(n) // math.factorial(k)
+        assert result.bfs_completed and sum(row["layer_sizes"]) == orbit_size(g)
         assert not peak.get("error")
         if reference:
             earlier = json.loads((reference / path).read_text())

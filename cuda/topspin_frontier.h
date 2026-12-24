@@ -110,6 +110,7 @@ MGBFS_TOPSPIN_EXPORT int mgbfs_rotation_traverse_v1(
 // Once layer_capacity layers have been committed, stop before expanding the
 // last one unless all states in the admitted domain have been reached.
 MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_dihedral_max_degree_v1(void);
+MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_dihedral_antipodal_v1(void);
 MGBFS_TOPSPIN_EXPORT int mgbfs_dihedral_traverse_v1(
     uint32_t n, uint32_t mode, const uint32_t* devices, uint32_t device_count,
     uint32_t warmups, uint32_t ring_capacity_per_device, uint64_t* layer_counts,
@@ -119,7 +120,8 @@ MGBFS_TOPSPIN_EXPORT int mgbfs_dihedral_traverse_v1(
     uint64_t* sampled_used_bytes_by_rank, uint32_t metric_capacity, const uint32_t* permutations,
     uint32_t move_count);
 
-// Odd-degree free action with repeated labels and two singleton anchors.
+// Free action with repeated labels. Even degrees require a third singleton
+// (ordinal 2) to orient the ring when the first two are opposite.
 // start_tokens contains n contiguous label ordinals in the supplied coordinate
 // order. Ordinals 0 and 1 each occur once. Terminal IDs use the exact multiset
 // rank within an anchor separation, followed by a distinct phase for each state.

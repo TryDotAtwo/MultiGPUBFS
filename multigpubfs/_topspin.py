@@ -283,6 +283,9 @@ _Cancel = ct.CFUNCTYPE(ct.c_int, ct.c_void_p)
 
 
 def _dihedral_function(library, request):
+    if (request.get("start_tokens") is not None and request["n"] % 2 == 0
+            and not hasattr(library, "mgbfs_dihedral_antipodal_v1")):
+        raise FrontierUnavailable("DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: missing antipodal codec")
     function = getattr(library, "mgbfs_dihedral_traverse_v2", None)
     if function is not None:
         return function, 2
@@ -381,7 +384,7 @@ def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=
         raise FrontierUnavailable("Orbit status width must be 2 through 8 or packed3")
     widths = ((_ORBIT_WIDTH_OPTIONS[explicit],) if explicit is not None else
               (2, 3) if memory_preset == "maxmemory" else (3, 2))
-    if v2_available:
+    if v2_available and not (request.get("start_tokens") is not None and request["n"] % 2 == 0):
         # key-info already loaded and queried this CUDA library. The actual
         # traversal verifies the selected ABI again before it allocates.
         abi = 2

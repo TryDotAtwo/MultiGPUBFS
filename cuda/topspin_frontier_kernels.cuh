@@ -743,8 +743,18 @@ __device__ __forceinline__ DihedralTokens<N> decode_dihedral_multiset_ring(
     Word remaining = N - 2;
     DihedralTokens<N> packed;
     packed.set(distance, 1);
+    Word third = 0;
+    if constexpr (N % 2 == 0 && N >= 6) {
+        if (2 * distance == N) {
+            completions /= remaining--;
+            --counts;
+            third = 1 + Word(rank / completions);
+            rank %= completions;
+            packed.set(third, 2);
+        }
+    }
     for (Word position = 1; position < N; ++position) {
-        if (position == distance) continue;
+        if (position == distance || position == third) continue;
         // A label with c copies owns c consecutive slots of equal weight
         // in the lexicographic partition, even if a single slot is fractional.
         const Word threshold = Word(rank * remaining / completions) + 1;
@@ -780,6 +790,34 @@ __device__ __forceinline__ Identity<N, Layout::dihedral> dihedral_multiset_desti
     const Word second = (anchor + (reversed ? N - distance : distance)) % N;
     const Word next = inverse[anchor];
     const Word separation = (N + inverse[second] - next) % N;
+    if constexpr (N % 2 == 0 && N >= 6) {
+        if (2 * separation == N) {
+            // Antipodal anchors leave a reflection ambiguity. Orient by
+            // token 2 and rank only the other N-3 positions in that frame.
+            Word third = 0;
+            #pragma unroll
+            for (Word i = 1; i < N; ++i)
+                if (packed.get(i) == 2) third = i;
+            const Word source = (anchor + (reversed ? N - third : third)) % N;
+            const Word delta = (N + inverse[source] - next) % N;
+            const bool reverse = delta > N / 2;
+            const Word offset = reverse ? N - delta : delta;
+            auto counts = multiset.counts - 1;
+            auto completions = multiset.suffix_count / (N - 2);
+            uint64_t rank = (offset - 1) * completions;
+            #pragma unroll
+            for (Word digit = 0; digit < N - 4; ++digit) {
+                Word position = digit + 1;
+                position += Word(position >= offset);
+                position += Word(position >= N / 2);
+                const Word coordinate = (next + (reverse ? N - position : position)) % N;
+                const Word token = dihedral_token<N>(packed, move[coordinate], anchor, reversed);
+                dihedral_rank_digit(token, N - 3 - digit, counts, completions, rank);
+            }
+            return Id(((N / 2 - 1) * multiset.suffix_count + rank) * (2 * N)
+                      + next + (reverse ? N : 0));
+        }
+    }
     const bool next_reversed = separation > N / 2;
     const Word next_distance = next_reversed ? N - separation : separation;
     auto counts = multiset.counts;

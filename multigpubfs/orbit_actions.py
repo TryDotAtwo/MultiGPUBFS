@@ -136,6 +136,8 @@ def discover_dihedral_orbit(graph: GraphDefinition) -> DihedralOrbit | None:
     A supplied full cycle and a reflection also generate the block. For odd
     degrees, two singleton labels certify a free action even with repeats:
     no nonidentity rotation has a fixed position and a reflection fixes only one.
+    In even degree a reflection can fix two opposite positions. A third
+    singleton certifies freeness and chooses the orientation in that case.
 
     A transposition at separation k gives all cyclic translates of that
     edge by conjugation. Such transpositions generate the whole symmetric
@@ -158,7 +160,10 @@ def discover_dihedral_orbit(graph: GraphDefinition) -> DihedralOrbit | None:
     start = graph.start
     counts = Counter(start[index] for index in active)
     repeated = len(counts) != degree
-    if repeated and (degree % 2 == 0 or sum(count == 1 for count in counts.values()) < 2):
+    # A reflection can fix two opposite points on an even cycle. A third
+    # singleton breaks that stabilizer, so all orbits have exactly 2*n states.
+    anchors_needed = 2 + int(degree % 2 == 0)
+    if repeated and sum(count == 1 for count in counts.values()) < anchors_needed:
         return None
 
     active_index = {position: index for index, position in enumerate(active)}
@@ -203,10 +208,10 @@ def discover_dihedral_orbit(graph: GraphDefinition) -> DihedralOrbit | None:
     if not repeated:
         return DihedralOrbit(coordinates, normalized, anchor, local, full_domain, factorial(degree))
 
-    # The first two tokens are singleton anchors. Number the remaining symbols
+    # The first tokens are singleton anchors. Number the remaining symbols
     # by first occurrence so ordinal assignment does not depend on label scale.
     distinct = tuple(dict.fromkeys(start[index] for index in coordinates))
-    anchors = tuple(label for label in distinct if counts[label] == 1)[:2]
+    anchors = tuple(label for label in distinct if counts[label] == 1)[:anchors_needed]
     labels = anchors + tuple(label for label in distinct if label not in anchors)
     token_of = {label: token for token, label in enumerate(labels)}
     start_tokens = tuple(token_of[start[index]] for index in coordinates)
@@ -231,10 +236,22 @@ def decode_dihedral_multiset_id(identifier, labels, start_tokens):
     distance += 1
     anchor, direction = phase % degree, (-1 if phase >= degree else 1)
     remaining = degree - 2
+    third = None
+    if 2 * distance == degree:
+        # Only half of the last distance block exists. The third singleton
+        # lies strictly between the first two in the canonical direction.
+        suffix_count //= remaining
+        third, suffix_rank = divmod(suffix_rank, suffix_count)
+        third += 1
+        counts[2] -= 1
+        remaining -= 1
     canonical = [labels[0]]
     for position in range(1, degree):
         if position == distance:
             canonical.append(labels[1])
+            continue
+        if position == third:
+            canonical.append(labels[2])
             continue
         for token, count in enumerate(counts):
             if not count:

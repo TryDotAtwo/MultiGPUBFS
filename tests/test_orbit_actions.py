@@ -68,7 +68,7 @@ def test_unsupported_shapes_leave_the_other_engines_available():
     degree = 8
     start = list(range(degree))
     moves = [_pair_swaps(degree, index) for index in (0, 1)]
-    repeated = GraphDefinition.permutation(moves, [0, 0, *start[2:]])
+    repeated = GraphDefinition.permutation(moves, [0, 0, 1, 1, 2, 2, 3, 4])
     assert discover_dihedral_orbit(repeated) is None
 
     disjoint = [_transposition(degree, 0, 1), _transposition(degree, 6, 7)]
@@ -99,8 +99,9 @@ def test_explicit_cycle_and_reflection_generate_a_dihedral_candidate():
     assert orbit.allocated_rank_domain == 2 * degree
 
 
-def test_odd_multiset_codec_is_a_bijection_and_preserves_dihedral_blocks():
-    start = [7, -9, 7, 84, -3, -9, (1 << 63) - 1]
+@pytest.mark.parametrize("start", [[7, -9, 7, 84, -3, -9, (1 << 63) - 1],
+                                   [7, -9, 7, 84, -3, -9, (1 << 63) - 1, 23]])
+def test_multiset_codec_is_a_bijection_and_preserves_dihedral_blocks(start):
     degree = len(start)
     moves = [_pair_swaps(degree, index) for index in (0, 1)]
     moves.append(_transposition(degree, 0, 1))
