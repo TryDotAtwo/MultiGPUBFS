@@ -561,6 +561,7 @@ def _native_call(request):
     pilot_end = request.get("pilot_soft_deadline")
     live = request.get("live_budget") if pilot_end is not None else None
     decision = None
+    pending_layer = None
     if live:
         hard_end = pilot_end
         pilot_end = min(hard_end, live["observe"])
@@ -571,8 +572,18 @@ def _native_call(request):
 
     @_Cancel
     def cancel(_):
-        nonlocal deadline, pilot_end, live, decision
+        nonlocal deadline, pilot_end, live, decision, pending_layer
         now = time.monotonic()
+        # Tile-level cancellation polls can repeat at the same layer.
+        # Only a newly committed layer supplies the second observation.
+        if pending_layer is not None and result.layer_count > pending_layer:
+            elapsed_ns = committed[pending_layer] - committed[pending_layer - 1]
+            pending_layer = None
+            decision["next_layer_seconds"] = elapsed_ns / 1e9
+            if not 0 < elapsed_ns / 1e9 <= decision["next_layer_limit_seconds"]:
+                decision["followup"] = "STOP"
+                return 1
+            decision["followup"] = "EXTEND" if now < pilot_end else "DEADLINE"
         if live and now >= pilot_end:
             # The native callback runs synchronously after a committed
             # layer. Never let a Python exception cross the ctypes ABI.
@@ -582,12 +593,20 @@ def _native_call(request):
                 if (committed is not None and count <= len(layers)
                         and config["domain"] == request["rank_domain"]
                         and result.states == sum(layers[:count])):
+                    diagnostics = {}
                     decision = completion_retry(
                         layers[:count], [t / 1e9 for t in committed[:count]], config["domain"],
-                        now - config["start"], hard_end - now, config["screening_cost"], live=True)
+                        now - config["start"], hard_end - now, config["screening_cost"], live=True,
+                        diagnostics=diagnostics)
                     if decision:
                         pilot_end = min(hard_end, now + decision["seconds"])
-                        decision["layer_count"] = count
+                        if decision["decision"] == "CHECK_NEXT_LAYER":
+                            pending_layer = count
+                    else:
+                        decision = diagnostics
+                    decision["layer_count"] = count
+                else:
+                    decision = dict(decision="INVALID_COMMIT_EVIDENCE", layer_count=count)
             except Exception as error:
                 decision = {"error": type(error).__name__}
                 return 1

@@ -268,13 +268,43 @@ def completion_window(predictions, scenarios, slot, remaining, screening_cost):
                 assumed_screen_seconds=screening_cost)
 
 
-def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, live=False):
+def _live_policy(times, priors, limits, saving, fraction, recent_seconds):
+    """Choose one deadline and optionally stop at the next committed layer.
+
+    Under each rate scenario the current frontier consumes a known share
+    of the remaining work. A slower observation loses the price of that
+    layer even when it avoids the rest of an unsuccessful extension.
+    """
+    best, value = None, 0.
+    for cap in limits:
+        for conditional in (False, True):
+            payoffs = []
+            for t in times:
+                observation = t * fraction
+                if conditional and observation > recent_seconds:
+                    payoffs.append(-min(cap, observation))
+                else:
+                    payoffs.append(saving if t + 0.5 <= cap else -cap)
+            gains = [fsum(p * v for p, v in zip(weights, payoffs)) for weights in priors]
+            if min(gains) > value:
+                value = min(gains)
+                best = dict(seconds=cap, net_seconds_range=[value, max(gains)],
+                            decision="CHECK_NEXT_LAYER" if conditional else "EXTEND")
+                if conditional:
+                    best["next_layer_limit_seconds"] = recent_seconds
+    return best
+
+
+def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, live=False,
+                     diagnostics=None):
     """Price restarting a censored completion probe. No checkpoint assumed.
 
     Use two consecutive blocks containing similar work, not equal layer
     counts. Sparse startup and the latest dense wave need not have the
     same rate. A late commit only bounds the full traversal from below.
     """
+    if diagnostics is not None:
+        diagnostics.update(decision="INSUFFICIENT_EVIDENCE")
     if (not isinstance(stamps, (tuple, list)) or len(stamps) != len(sizes)
             or len(sizes) < 5 or screening_cost < 0 or (not live and screening_cost == 0)
             or remaining <= (0 if live else 2 * wall)
@@ -305,7 +335,23 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, 
     times = tuple(wall - replay + (domain - expanded) * (t1 / first) * f for f in factors)
     limits = sorted({min(remaining / 2, t + 0.5) for t in times})
     if limits[-1] < times[0] + 0.5:
+        if diagnostics is not None:
+            diagnostics.update(decision="NO_FEASIBLE_DEADLINE")
         return None
+    priors = [posterior((1.,) * len(factors), [exp(-0.5 * (log(ratio / f) / noise) ** 2)
+                                              for f in factors]) for noise in (log(1.5), log(2))]
+    if live:
+        if not 0 < sizes[-1] < domain - expanded:
+            return None
+        policy = _live_policy(times, priors, limits, screening_cost + replay,
+                              sizes[-1] / (domain - expanded), sizes[-1] * t2 / second)
+        if not policy:
+            if diagnostics is not None:
+                diagnostics.update(decision="NO_ROBUST_GAIN")
+            return None
+        return dict(policy, model="live_frontier_v2", calibration="UNVERIFIED",
+                    replay_seconds=replay, assumed_screen_seconds=screening_cost,
+                    expanded=expanded, domain=domain, block_states=[first, second], block_seconds=[t1, t2])
     # More than one deadline for the same launch is a set of mutually
     # exclusive actions. Success returns the result, timeout resumes the
     # existing portfolio with its original unexpired deadline.
@@ -314,9 +360,7 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, 
         done = tuple(t + 0.5 <= cap for t in times)
         probes.append(Probe(str(i), done, tuple(t if ok else cap for t, ok in zip(times, done)), done))
     decisions = []
-    for noise in (log(1.5), log(2)):
-        weights = posterior((1.,) * len(factors), [exp(-0.5 * (log(ratio / f) / noise) ** 2)
-                                                  for f in factors])
+    for weights in priors:
         decisions.append(choose_probe(weights, {"screen": tuple(t + screening_cost + replay for t in times)},
                                       probes, remaining, horizon=1))
     if any(d["probe"] is None for d in decisions):
@@ -324,14 +368,12 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, 
     # Only accept a common deadline profitable under both assumptions.
     cap = max(limits[int(d["probe"])] for d in decisions)
     gains = []
-    for noise in (log(1.5), log(2)):
-        weights = posterior((1.,) * len(factors), [exp(-0.5 * (log(ratio / f) / noise) ** 2)
-                                                  for f in factors])
+    for weights in priors:
         gains.append(fsum(p * (screening_cost + replay if t + 0.5 <= cap else -cap)
                           for p, t in zip(weights, times)))
     if min(gains) <= 0:
         return None
-    return dict(model="live_frontier_v1" if live else "censored_frontier_v1",
+    return dict(model="censored_frontier_v1",
                 calibration="UNVERIFIED", seconds=cap, replay_seconds=replay,
                 net_seconds_range=[min(gains), max(gains)], assumed_screen_seconds=screening_cost,
                 expanded=expanded, domain=domain, block_states=[first, second], block_seconds=[t1, t2])
