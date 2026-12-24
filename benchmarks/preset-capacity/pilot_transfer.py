@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from hashlib import sha256
 import json
 import math
 import os
@@ -80,10 +81,16 @@ def measure(family, n, k, preset, reference):
             result = run(g)
             wall = perf_counter() - start
         report = result.report
+        terminal = result.layer_samples.get(result.completed_depth, [])
+        terminal_digest = None
+        if terminal and len(terminal) == result.layer_sizes[-1]:
+            assert len(set(map(tuple, terminal))) == len(terminal)
+            terminal_digest = sha256(json.dumps(sorted(terminal), separators=(",", ":")).encode()).hexdigest()
         selection = report.get("execution_selection") or {}
         runtime = report.get("runtime_identity") or {}
         peak.pop("pci_bus_ids_by_rank", None)
         row = dict(graph=g.digest(), preset=preset, api_s=wall, peak=peak,
+                   terminal_set_sha256=terminal_digest, terminal_sample_count=len(terminal),
                    native_sha256=runtime.get("native_sha256"),
                    cuda_library_sha256=report.get("cuda_library_sha256") or runtime.get("cuda_library_sha256"),
                    live_screen=selection.get("live_screen") or (selection.get("screening") or {}).get("live_screen"),
@@ -111,10 +118,12 @@ def measure(family, n, k, preset, reference):
                     print(key, field, "UNVERIFIED", flush=True)
                 elif row[field] != earlier[field]:
                     print(key, field, "RUNTIME_CHANGED", flush=True)
-            hashes = (row["terminal_states_sha256"], earlier["terminal_states_sha256"])
-            if all(hashes):
-                assert hashes[0] == hashes[1], "terminal states"
-            else:
+            verified = False
+            for field in ("terminal_states_sha256", "terminal_set_sha256"):
+                if row[field] and earlier.get(field):
+                    assert row[field] == earlier[field], field
+                    verified = True
+            if not verified:
                 print(key, "TERMINAL_HASH_UNAVAILABLE", flush=True)
 
 

@@ -318,3 +318,30 @@ CUDA source remain unverified by this comparison.
 
 [Matching archive](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/e787c44fa2d04b00f09e233af98df4fb63d888bc/runs/transfer-58d6ed0-a-20261224)
 and [Chord archive](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/fb49a0b22a67468da443b3544c04dd5a7d7a5954/runs/transfer-58d6ed0-b-20261224).
+
+## Even cycles with repeated labels
+
+The [installed API comparison](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/df1dd611ba32b49363935117ca2a820b0d29a50e/runs/transfer-815b0db-a-20261224)
+of 58d6ed0 and 815b0db used one warmed pair per graph on the same two
+RTX 3060s. Both versions excluded the live orbit engine. Neither pair
+measures the conditional extension. Native and CUDA hashes matched.
+
+| Graph | API seconds | Selection seconds | BFS seconds | States |
+|---|---:|---:|---:|---:|
+| Matching (16,6) | 302.284 → 299.840 | 63.601 → 63.681 | 237.701 → 235.168 | 29,059,430,400 |
+| Chord (16,6) | 36.188 → 36.044 | 33.813 → 33.658 | 1.443 → 1.473 | 90,316,800 |
+
+All 115 and 69 layers respectively agreed, as did the complete final
+sets of 12 and 2 states from the reports matching those layers. Traffic
+was unavailable. The original benchmark asserted full permutation
+reachability on Chord after saving each report. This assertion failed.
+The independent generator check in verify_orbit.py confirmed both totals.
+The chord transpositions preserve two parity classes whose assignments
+can be swapped, giving two times (8! / 3!) squared.
+
+The subsequent codec uses three singleton labels on an even cycle.
+When the first pair is opposite, the third label chooses the canonical
+semicircle. Its position and the rank of the remaining multiset fill
+exactly half a normal separation block. The other separations keep their
+ordinary rank. Older libraries lack the antipodal capability and cannot
+admit this plan. The table above predates the codec.
