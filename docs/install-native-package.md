@@ -47,6 +47,25 @@ python -m pip install "./${wheel}[cayleypy,search]"
 The release tag identifies the storage location. The wheel selects the
 runtime using the visible GPU architecture and cluster placement.
 
+### Installed dev73 results
+
+On [two RTX 3060 GPUs](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/bcf76aa98693d73c42ef2e28f59c6acca44cf782/runs/installed-dev73-c753805-20261224),
+the CayleyPy entry point with a borrowed session completed M2(15,4)
+without a domain hint. Both calls matched 110 archived layer counts and
+returned the same 29 terminal states. Each sent 18,360,483,832 bytes.
+
+| Installation | Preset | API (s) | Selection (s) | Native (s) | Peak bytes per GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GitHub source | balanced | 99.30 | 23.25 | 71.22 | 11,133,321,216 |
+| Candidate wheel | maxmemory | 119.42 | 24.07 | 94.23 | 11,368,202,240 |
+
+These calls exercised different presets. They cannot isolate installation
+overhead. Source installation also completed LiveJournal in 1.58 s with
+all layer sets checked against SciPy and solved a Pancake nearest query
+in 11.61 s with an 11-move witness matching the adjacency lower bound.
+The installed wheel matched the Globe(11,1) oracle counts and terminal
+sample with CPU PyTorch. Physical execution here covers SM86 only.
+
 ## Changes in dev72
 
 With `preset="maxmemory"`, nearest and window searches can use a larger

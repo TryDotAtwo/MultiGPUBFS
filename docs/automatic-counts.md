@@ -97,3 +97,30 @@ and 19.38 s at c4b17a2 with identical shard digests and dataset identity.
 These times are outside the traversal calls. The existing opt-in sealed
 snapshot took 4.05 s for a repeat traversal with the r28 runtime and
 requires dedicated host memory.
+
+## Dihedral multiset GPU traversal after dev73
+
+The [native M2(15,4) comparison](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/da401a1d3061441bb87e54a24b292ad02f037f1e/runs/dihedral-rank-ae95628-20261224)
+used the same two RTX 3060 GPUs, equal owner ranges and three bits per
+state. Each separately compiled CUDA library ran a warm-up followed by
+the full 54,486,432,000-state traversal, including transport. Selection
+and Python setup were outside these timings.
+
+| Kernel source | Full native seconds | Registers per thread |
+| --- | ---: | ---: |
+| c753805 baseline | 71.77 | 44 |
+| 663737a fixed divisors and bounded products | 42.84 | 40 |
+| ae95628 plus parallel token selection | 41.62 | 40 |
+
+Each matched all 110 reference counts and the 29 terminal states of the
+installed balanced run. Each sent 18,360,483,832 bytes and peaked at
+10,844,766,208 bytes per GPU. A single comparison does not establish
+the small incremental timing difference between the last two versions.
+
+Numbering the suffix digits independently of the two anchors makes each
+divisor constant. With r tokens left, products are bounded by r! times r,
+which fits in 32 bits for r at most 11. Token selection compares the rank
+slot against all packed prefix sums at once. With two anchors and degree
+at most 17, the cumulative count fits in four bits. M2(17,14) exercised
+the limit with two-bit storage and matched a CPU enumeration of all 45
+layer sizes and the five terminal states.
