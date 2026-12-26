@@ -5644,9 +5644,16 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                                       pilot_depth=pilot_depth, pull_cohort=cohort, **options)
     speed_probe = (_balanced_coordinate_probe(candidates, dense_domains or {}, dense_recipes or {})
                    if bounded_screen and preset == "maxmemory" else None)
+    # A retained exact traversal can replace production even when there
+    # is no finalist round. Keep the same admission and result contract
+    # for both schedules. Never skip a required control of the chosen arm.
+    early_arenas = ()
+    if (capture_counts is not None and not save_all_states and pilot_depth is None
+            and not admitted_fallback and (first_probe is None or first_probe in fixed_orbits)):
+        early_arenas = tuple(k for k in fixed_orbits if k in candidates and not groups.get(k))
     if (len(candidates) <= _FINAL_PILOT_COUNT and not has_certified_extension) or deadline - started < 10:
         selected, evidence = _compare_execution(graph, candidates, preset, deadline, launch,
-                                                pilot_depth=pilot_depth, **options)
+                                                pilot_depth=pilot_depth, early_arenas=early_arenas, **options)
         return _keep_dormant_mixed_pull(preset, selected, evidence)
 
     placement = None
@@ -5706,10 +5713,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         single_round_placement=placement,
         retained_screen=(retained_counts if preset == "balanced" and not save_all_states
                          and not admitted_fallback and pilot_depth is None and first_probe is None else None),
-        early_arenas=(fixed_orbits if capture_counts is not None and not save_all_states
-                      and (first_probe is None or first_probe in fixed_orbits)
-                      and pilot_depth is None and not admitted_fallback
-                      and not product_screen and len(screen_candidates) >= 4 else ()),
+        early_arenas=() if product_screen else early_arenas,
         adaptive_cold_screen=(preset == "balanced" and not save_all_states and not has_certified_extension
                               and not product_screen and first_probe not in candidates),
         pilot_depth=screen_depth, product_screen=product_screen, adaptive_layout_screen=(

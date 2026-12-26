@@ -353,7 +353,9 @@ def test_complete_allocation_survives_short_prefix_race(preset):
 
 @pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
 @pytest.mark.parametrize("full", [True, False])
-def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_path, preset, full, monkeypatch):
+@pytest.mark.parametrize("challengers", [(), ("cold1", "cold2")])
+def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(
+        tmp_path, preset, full, monkeypatch, challengers):
     from contextlib import ExitStack
     from hashlib import sha256
     from multigpubfs.production_selection import LocalPilotResult, require_native_selection
@@ -375,6 +377,8 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
             calls.append((key, depth))
             clock[0] += .25
             if key == "current":
+                if depth > 32:
+                    return dict(_prefix_report(32, 0.01), reason="TIME_LIMIT")
                 return _prefix_report(depth, 0.01)
             assert key == "fixed"
             assert live_budget["domain"] == reachable
@@ -395,7 +399,7 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
             return row
 
         launch.live_domains = {"fixed": reachable}
-        candidates = ("current", "fixed", "cold1", "cold2")
+        candidates = ("current", "fixed", *challengers)
         selected, decision = choose_execution(
             graph, candidates, preset, monotonic() + 110, launch, fixed_orbits=("fixed",),
             first_probe="fixed" if preset == "balanced" else None, capture_counts=pilot.capture_counts,
@@ -406,7 +410,8 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(tmp_pat
         if preset == "balanced":
             assert calls == [("fixed", _LAYER_CAPACITY - 1)]
         else:
-            assert calls == [("current", 32), ("fixed", _LAYER_CAPACITY - 1)]
+            assert calls == [("current", 32 if challengers else execution_selection._PILOT_DEPTH),
+                             ("fixed", _LAYER_CAPACITY - 1)]
         assert (tmp_path / "out" / "states.json").read_bytes() == b"[]"
 
 
