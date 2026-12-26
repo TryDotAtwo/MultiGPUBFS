@@ -13,14 +13,5 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          rustup toolchain install 1.75.0 --profile minimal --component rustfmt
-          rustfmt +1.75.0 --edition 2021 crates/mgbfs-runtime/src/generic_distributed_memory/path_queue.rs crates/mgbfs-runtime/src/generic_distributed_run.rs
-          python3 - <<'PY'
-          from pathlib import Path
-          import difflib, subprocess,json
-          for name in ["crates/mgbfs-runtime/src/generic_distributed_memory/path_queue.rs", "crates/mgbfs-runtime/src/generic_distributed_run.rs"]:
-              old = subprocess.check_output(["git","show","HEAD:"+name],text=True).splitlines(keepends=True)
-              new = Path(name).read_text().splitlines(keepends=True)
-              changes = [(i,j,old[i:j],new[a:b]) for op,i,j,a,b in difflib.SequenceMatcher(None,old,new,autojunk=False).get_opcodes() if op!="equal"]
-              print("STYLE",json.dumps([name,changes]))
-          PY
+          python3 -m pip install -q pytest
+          python3 -m pytest -q -s tests/test_external_pilot_deadline.py -k 'certified' --tb=short

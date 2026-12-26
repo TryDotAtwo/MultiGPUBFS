@@ -91,6 +91,8 @@ def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_
             assert result["reason"] == reason and result["layer_sizes"] == sizes
         return "baseline", {"status": "INCONCLUSIVE"}
 
+    # Prefix analysis and the collective use the same absolute deadline.
+    monkeypatch.setattr(execution_selection, "monotonic", clock.monotonic)
     monkeypatch.setattr(distributed_launch, "time", clock)
     monkeypatch.setattr(external_pilots, "time", clock)
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", lambda *_, **kwargs: admission)
@@ -256,6 +258,11 @@ def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypat
         cluster, now[0] + 40, dense_domains={},
     )
 
+    print("DECISION", launches, depths, result["selected"], result["evidence"].keys())
+    for part in [result["evidence"], result["evidence"].get("screening", {})]:
+        for name in ("status", "final_round_skipped", "certified_screen_depth", "certified_final_depth",
+                     "certified_coverage_ceiling", "certified_replay", "finalist_budget", "scope"):
+            print("CHOICE", name, str(part.get(name))[:520])
     assert launches == ["current", "packed", "current", "packed"]
     assert depths[0] == depths[1] < depths[2] == depths[3]
     assert result["evidence"]["screening"]["selected"] == "current"

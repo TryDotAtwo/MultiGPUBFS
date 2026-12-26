@@ -1002,14 +1002,21 @@ fn admit(
         } else {
             None
         };
-        let (plans, cuts) = if segmented_path && batch.is_none()
+        let (plans, cuts) = if segmented_path
+            && batch.is_none()
             && std::env::var("MGBFS_GENERIC_PATH_MAXMEMORY").as_deref() == Ok("1")
         {
-            let (plans, cuts, evidence) =
-                crate::generic_distributed_memory::path_queue::plan(
-                    resident_elements, shards, route_generators, generator_bytes, &free,
-                    upper, state_bytes, history_memory, &inventory,
-                )?;
+            let (plans, cuts, evidence) = crate::generic_distributed_memory::path_queue::plan(
+                resident_elements,
+                shards,
+                route_generators,
+                generator_bytes,
+                &free,
+                upper,
+                state_bytes,
+                history_memory,
+                &inventory,
+            )?;
             path_queue_admission = Some(evidence);
             (plans, cuts)
         } else {
@@ -1031,7 +1038,10 @@ fn admit(
     // Only the older non-segmented path uses the legacy workspace limit.
     // Implicit compact paths priced their actual queues before owner cuts.
     let batch = batch.or_else(|| {
-        if path_mode && !segmented_path && std::env::var("MGBFS_GENERIC_PATH_MAXMEMORY").as_deref() == Ok("1") {
+        if path_mode
+            && !segmented_path
+            && std::env::var("MGBFS_GENERIC_PATH_MAXMEMORY").as_deref() == Ok("1")
+        {
             rank_plans
                 .iter()
                 .map(|p| p.batch)
