@@ -14,11 +14,11 @@ jobs:
           persist-credentials: false
       - run: |
           rustup toolchain install 1.75.0 --profile minimal --component rustfmt
-          rustfmt +1.75.0 --edition 2021 --config skip_children=true crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs
+          rustfmt +1.75.0 --edition 2021 --config skip_children=true crates/mgbfs-runtime/src/segmented_distributed_native/packet/receive.rs crates/mgbfs-runtime/src/segmented_strategy.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet/prefilter.rs
           python3 - <<'PY'
           from pathlib import Path
           import difflib, subprocess,json
-          for name in ["crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs"]:
+          for name in ["crates/mgbfs-runtime/src/segmented_distributed_native/packet/receive.rs","crates/mgbfs-runtime/src/segmented_strategy.rs","crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs","crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs","crates/mgbfs-runtime/src/segmented_distributed_native/packet/prefilter.rs"]:
               old = subprocess.check_output(["git","show","HEAD:"+name],text=True).splitlines(keepends=True)
               new = Path(name).read_text().splitlines(keepends=True)
               changes = [(i,j,old[i:j],new[a:b]) for op,i,j,a,b in difflib.SequenceMatcher(None,old,new,autojunk=False).get_opcodes() if op!="equal"]
@@ -41,6 +41,5 @@ jobs:
           env = dict(os.environ, MGBFS_CUDA_LIB_DIR=str(components[sm]), MGBFS_CUDART_LIB_DIR=str(libs),
                      LD_LIBRARY_PATH=f"{components[sm]}:{libs}", CARGO_TARGET_DIR=str(cache / "target"))
           subprocess.run(["rustup", "toolchain", "install", "1.75.0", "--profile", "minimal"], check=True)
-          subprocess.run(["cargo","+1.75.0","test","--locked","-p","mgbfs-runtime","--features","cuda","--lib","packet::endpoint::tests"], env=env,check=True)
+          subprocess.run(["cargo","+1.75.0","test","--locked","-p","mgbfs-runtime","--features","cuda","--lib","packet::prefilter::tests"], env=env,check=True)
           PY
-          git grep -nE 'start_rank_link_sample|end_rank_link_sample|finish_rank_link_sample' -- crates

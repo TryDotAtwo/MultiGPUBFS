@@ -37,8 +37,8 @@ type Launch = unsafe extern "C" fn(
 
 // Two distinct observations are the minimum support for an empirical
 // spread. Compare each ordering once to avoid choosing by issue order.
-const CROSS: [bool; 4] = [false, true, true, false];
-const SUPPORT: usize = 2;
+pub(super) const CROSS: [bool; 4] = [false, true, true, false];
+pub(super) const SUPPORT: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Phase {
@@ -163,8 +163,8 @@ impl Widths {
 // shares for unchanged work, issued blocks, residency waves, and serial
 // warps within one block. The mixture's time ratio lies between the
 // extreme resource ratios. This is a scenario model, not a hardware bound.
-#[derive(Clone,Copy,serde::Serialize)]
-struct Price {
+#[derive(Clone, Copy, serde::Serialize)]
+pub(super) struct Price {
     min_ratio: f64,
     max_ratio: f64,
     deploy: u64,
@@ -174,7 +174,7 @@ struct Price {
 }
 
 impl Price {
-    fn worthwhile(self) -> bool {
+    pub(super) fn worthwhile(self) -> bool {
         self.skip_regret_ns > self.probe_regret_ns
     }
 }
@@ -187,14 +187,26 @@ impl Price {
 // and that of two is E[p²(1-p)²], p ~ Beta(1,1) from the two observations.
 // These events add equal fast and slow counts, preserving the future mean.
 // With no odds over bottlenecks, minimize worst posterior expected regret.
-fn price_cross(pair:[u64;SUPPORT], deploy:u64, observation_ns:u64, low:f64, high:f64) -> Option<Price> {
+pub(super) fn price_cross(
+    pair: [u64; SUPPORT],
+    deploy: u64,
+    observation_ns: u64,
+    low: f64,
+    high: f64,
+) -> Option<Price> {
     let fast = pair[0].min(pair[1]) as f64;
     let slow = pair[0].max(pair[1]) as f64;
-    if fast == 0.0 || low <= 0.0 || low >= 1.0 || high < 1.0 || deploy == 0 { return None; }
+    if fast == 0.0 || low <= 0.0 || low >= 1.0 || high < 1.0 || deploy == 0 {
+        return None;
+    }
     let mean = (fast + slow) / SUPPORT as f64;
     let opposite = 1.0 / 2.0 * 1.0 / 3.0;
     let both = opposite * 2.0 / 4.0 * 2.0 / 5.0;
-    let power = if low * slow < fast { 1.0 } else { 1.0 - 2.0 * opposite + both };
+    let power = if low * slow < fast {
+        1.0
+    } else {
+        1.0 - 2.0 * opposite + both
+    };
     let loss = high - 1.0;
     let challenger_tiles = CROSS.iter().filter(|&&b| b).count() as f64;
     let risk = challenger_tiles * loss;
@@ -203,46 +215,67 @@ fn price_cross(pair:[u64;SUPPORT], deploy:u64, observation_ns:u64, low:f64, high
     let mistake = loss.min(slow / fast - 1.0);
     let adverse = risk.max((challenger_tiles + deploy as f64 * both) * mistake);
     Some(Price {
-        min_ratio:low, max_ratio:high, deploy, observation_ns,
+        min_ratio: low,
+        max_ratio: high,
+        deploy,
+        observation_ns,
         // Challenger tiles perform useful work during the comparison.
-        skip_regret_ns: (mean * (deploy as f64 * power + challenger_tiles) * (1.0 - low) - observation_ns as f64).max(0.0),
+        skip_regret_ns: (mean * (deploy as f64 * power + challenger_tiles) * (1.0 - low)
+            - observation_ns as f64)
+            .max(0.0),
         probe_regret_ns: observation_ns as f64 + mean * adverse,
     })
 }
 
 impl Widths {
-    fn resources(&self, t:u32) -> Option<[f64;3]> {
+    fn resources(&self, t: u32) -> Option<[f64; 3]> {
         let g = self.geometry;
-        if t == 0 || g.warp == 0 || self.parents == 0 { return None; }
-        let active = if let Some(&n) = self.active.get((t/g.warp-1) as usize) { n }
-            else if t == g.compact { g.compact_active } else if t == g.wide { g.wide_active } else { return None; };
+        if t == 0 || g.warp == 0 || self.parents == 0 {
+            return None;
+        }
+        let active = if let Some(&n) = self.active.get((t / g.warp - 1) as usize) {
+            n
+        } else if t == g.compact {
+            g.compact_active
+        } else if t == g.wide {
+            g.wide_active
+        } else {
+            return None;
+        };
         let grid = self.parents.div_ceil(t).min(g.max_grid);
         let concurrent = u64::from(grid).min(u64::from(g.sm) * u64::from(active));
-        if concurrent == 0 { return None; }
+        if concurrent == 0 {
+            return None;
+        }
         let waves = u64::from(self.parents.div_ceil(t)).div_ceil(concurrent);
-        Some([grid as f64, waves as f64, (t/g.warp) as f64])
+        Some([grid as f64, waves as f64, (t / g.warp) as f64])
     }
 
-    fn price(&self, pair:[u64;SUPPORT], candidate:u32, deploy:u64, cost:u64) -> Option<Price> {
+    fn price(&self, pair: [u64; SUPPORT], candidate: u32, deploy: u64, cost: u64) -> Option<Price> {
         let incumbent = self.resources(self.incumbent)?;
         let other = self.resources(candidate)?;
-        let mut low=1.0_f64;
-        let mut high=1.0_f64;
-        for (a,b) in incumbent.into_iter().zip(other) {
-            let ratio=b/a;
-            low=low.min(ratio);
-            high=high.max(ratio);
+        let mut low = 1.0_f64;
+        let mut high = 1.0_f64;
+        for (a, b) in incumbent.into_iter().zip(other) {
+            let ratio = b / a;
+            low = low.min(ratio);
+            high = high.max(ratio);
         }
-        price_cross(pair,deploy,cost,low,high)
+        price_cross(pair, deploy, cost, low, high)
     }
 }
 
 impl Round {
-    fn offer(&self, pair:[u64;SUPPORT], deploy:u64, cost:u64) -> Option<(usize,Price)> {
-        self.widths.pending.iter().enumerate().rev().find_map(|(i,&t)| {
-            let price=self.widths.price(pair,t,deploy,cost)?;
-            price.worthwhile().then_some((i,price))
-        })
+    fn offer(&self, pair: [u64; SUPPORT], deploy: u64, cost: u64) -> Option<(usize, Price)> {
+        self.widths
+            .pending
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, &t)| {
+                let price = self.widths.price(pair, t, deploy, cost)?;
+                price.worthwhile().then_some((i, price))
+            })
     }
 
     fn propose(&mut self, available: u64, extra: u64) {
@@ -251,7 +284,7 @@ impl Round {
         let planned = CROSS.len() as u64;
         let deploy = available.saturating_sub(planned + extra);
         let cost = self.record_ns.saturating_mul(planned);
-        if let Some((index,price)) = self.offer(self.control, deploy, cost) {
+        if let Some((index, price)) = self.offer(self.control, deploy, cost) {
             self.widths.challenger = self.widths.pending.remove(index);
             self.price = Some(price);
             self.phase = Phase::Cross;
@@ -720,7 +753,10 @@ impl Dispatch {
             if i + 1 == SUPPORT {
                 let planned = (SUPPORT + CROSS.len()) as u64;
                 let deploy = available.saturating_sub(planned + 2 * extra);
-                r.phase = if r.offer(r.span, deploy, r.record_ns.saturating_mul(planned)).is_some() {
+                r.phase = if r
+                    .offer(r.span, deploy, r.record_ns.saturating_mul(planned))
+                    .is_some()
+                {
                     Phase::Control
                 } else {
                     Phase::Fixed
