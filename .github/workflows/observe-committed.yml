@@ -13,6 +13,5 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          git grep -nE 'branch_threshold|INSUFFICIENT_OBSERVED_BRANCHING|REVERSIBLE_BRANCHING_SINGLE_TARGET|_auto_nearest_direction|DIRECT_TARGET|MULTIPLE_TARGETS|REVERSE_ACTION_UNCERTIFIED' -- tests multigpubfs
-          git grep -n -E '8192|packet_floor|trial == |path_packet_plan|path_queue_admission' -- multigpubfs/path* tests/test_*path* | head -60
-          git ls-files | grep -Ei '(dense.*\.rs|product.*\.rs|bitmap.*\.rs|path_capacity|test_.*nearest|test_.*direction|test_.*resident_route)' | head -80
+          python3 -m pip install -q pytest pyarrow 'torch==2.8.0+cpu' --extra-index-url https://download.pytorch.org/whl/cpu
+          python3 -m pytest -q tests/test_path_capacity.py tests/test_path_search.py -k 'direction_covers or direction_charges or auto_nearest or implicit_direction or native_queue' --tb=short

@@ -136,33 +136,64 @@ def _graph_and_targets(graph, start, targets):
 
 
 def _auto_nearest_direction(graph, targets, goal_mode):
-    """Plan from distinct non-loop successors, preserving all labels for search."""
+    """Compare the first two complete distance increments before choosing a direction."""
     if goal_mode != "nearest":
         raise ValueError("PATH_AUTO_DIRECTION_REQUIRES_NEAREST")
-    evidence = dict(requested="auto", selected="forward", target_count=len(targets),
-                    branch_threshold=4, inspected_generators=0, distinct_neighbors=0)
-    if len(targets) != 1:
-        return dict(evidence, reason="MULTIPLE_TARGETS")
+    goals = set(map(tuple, targets))
+    evidence = dict(requested="auto", selected="forward", target_count=len(goals),
+                    method="MATCHED_RADIUS_WORK_V1", inspected_generators=0, distinct_neighbors=0)
     start = tuple(graph.start)
-    if targets[0] == start:
+    if start in goals:
         return dict(evidence, reason="START_IS_TARGET")
-    neighbors = set()
-    for label in range(min(graph.generator_count, 32)):
-        child = tuple(graph.successor(list(start), label))
+    degree = graph.generator_count
+    # Deduplicate only for counting parent states. The exact BFS retains
+    # all submitted labels, including duplicates and loops, in both arms.
+    neighbors = {}
+    for label in range(degree):
+        child = tuple(graph.successor(start, label))
         if child != start:
-            neighbors.add(child)
-        evidence.update(inspected_generators=label + 1, distinct_neighbors=len(neighbors))
-        if child == targets[0]:
-            return dict(evidence, reason="DIRECT_TARGET")
-    if len(neighbors) < evidence["branch_threshold"]:
-        return dict(evidence, reason="INSUFFICIENT_OBSERVED_BRANCHING")
+            neighbors[child] = None
+    evidence.update(inspected_generators=degree, distinct_neighbors=len(neighbors))
+    if not goals.isdisjoint(neighbors):
+        return dict(evidence, reason="DIRECT_TARGET")
+    if not neighbors:
+        return dict(evidence, reason="NO_NEW_NEIGHBORS")
     try:
-        inverse_action(graph)
+        reverse = inverse_action(graph)
     except ValueError as error:
         if str(error) != "PATH_MATRIX_REVERSE_UNSUPPORTED":
             raise
         return dict(evidence, reason="REVERSE_ACTION_UNCERTIFIED")
-    return dict(evidence, selected="bidirectional", reason="REVERSIBLE_BRANCHING_SINGLE_TARGET")
+    roots = {tuple(t) for _, t in _active_path_targets(graph, targets, "bidirectional")}
+    # After the common forward root, another forward layer expands F
+    # parents. A reverse layer expands T target roots. Both cover radius
+    # two. Each parent emits the same number of labelled edges.
+    evidence.update(forward_labelled_edges=degree * len(neighbors), reverse_labelled_edges=degree * len(roots))
+    if not roots or len(roots) >= len(neighbors):
+        return dict(evidence, reason="NO_REVERSE_WORK_REDUCTION")
+    backward = GraphDefinition.from_dict(dict(graph.to_dict(), action=reverse))
+    ball = roots.copy()
+    for target in roots:
+        for label in range(degree):
+            ball.add(tuple(backward.successor(target, label)))
+    # Charge the *whole* reverse arena, including roots even when a
+    # meeting state also lives in the forward arena. A lower bound on the
+    # second forward layer suffices. Stop as soon as the comparison is proved.
+    second = set()
+    for parent in neighbors:
+        for label in range(degree):
+            child = tuple(graph.successor(parent, label))
+            if child != start and child not in neighbors:
+                second.add(child)
+            if len(second) >= len(ball):
+                # These are row counts for a common radius, not a forecast
+                # of wall time, full depth, or the physical two-arena peak.
+                return dict(evidence, selected="bidirectional", reverse_ball_rows=len(ball),
+                            forward_second_rows_lower=len(second),
+                            reason=("REVERSIBLE_BRANCHING_SINGLE_TARGET" if len(roots) == 1
+                                    else "REVERSIBLE_BRANCHING_TARGET_SET"))
+    return dict(evidence, reverse_ball_rows=len(ball), forward_second_rows_lower=len(second),
+                reason="REVERSE_BALL_REQUIRES_MORE_ROWS")
 
 
 def _active_path_targets(graph, targets, direction):
@@ -761,6 +792,8 @@ def _record_native_nearest(result, graph, targets, check, add, report):
     report.update(status=status, stop_reason=_request_stop_reason(result), d_min=distance, max_length=distance)
     if "native_path_coordinates" in result:
         report["native_path_coordinates"] = result["native_path_coordinates"]
+    if "path_packet_plan" in result:
+        report.setdefault("path_packet_plans", {})["nearest"] = result["path_packet_plan"]
     if "path_capacity_recovery" in result:
         report.setdefault("path_capacity_recovery", {})["nearest"] = result["path_capacity_recovery"]
     if "native_path_admission" in result:
@@ -962,6 +995,8 @@ def _read_native_bidirectional_window(root, receipt, distance, limit, target_ids
 
 def _read_native_window(root, receipt, distance, limit, target_ids, check, add, report, *,
                         flush=None, owner_files=None):
+    if "path_packet_plan" in receipt:
+        report.setdefault("path_packet_plans", {})["window"] = receipt["path_packet_plan"]
     if "path_capacity_recovery" in receipt:
         from .path_capacity import window_root
 
