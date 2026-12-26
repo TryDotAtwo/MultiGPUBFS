@@ -49,10 +49,13 @@ def install(end, config, gpu):
     public = config.get("installation") == "public-components"
     if public and gpu:
         dependencies(ROOT / "frontend", end)
+    if config.get("workload") == "paths" and gpu:
+        run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir",
+             "--target", str(ROOT / "frontend"), "--no-deps", "pyarrow>=14"], end)
     envs, libraries = {}, {}
     for name in BOTH:
         index = json.loads((ROOT / name / "site/multigpubfs/native_assets.json").read_text())
-        if config.get("axis") != "cuda" and index != candidate:
+        if config.get("axis") not in ("cuda", "paths") and index != candidate:
             raise RuntimeError("nonmatching component indexes")
         manager = AssetManager(index, cache_path() if public and gpu else ROOT / "assets")
         cuda, common = index["production"]["86"], index["common"]
@@ -60,7 +63,7 @@ def install(end, config, gpu):
         paths = manager._components([common, cuda] + ([cli] if public else []),
                                     time.monotonic() + max(.1, end - time.time()))
         binary = paths[cli] / "bin/mgbfs" if public else ROOT / "mgbfs"
-        if sha256(binary.read_bytes()).hexdigest() != config["new_cli_sha256"]:
+        if sha256(binary.read_bytes()).hexdigest() != config.get("cli_by_side", {}).get(name, config["new_cli_sha256"]):
             raise RuntimeError("resolved executable mismatch")
         libraries[name] = index["components"][cuda]["files"]["libmgbfs_cuda.so"]["sha256"]
         if config.get("axis") == "cuda" and libraries[name] != config["cuda_by_side"][name]:
@@ -73,6 +76,17 @@ def install(end, config, gpu):
         if not all(info.get(key) is True for key in ("graph_profile_hash_footprint_v1",
                 "bitmap_dense_affine_interval_v1", "bitmap_dense_mixed_rank_interval_v1")):
             raise RuntimeError("missing common profile or owner ABI")
+        if name == "after" and config.get("axis") == "paths" and not info.get("path_queue_envelope_v1"):
+            raise RuntimeError("path candidate lacks the native queue planner")
+        if name == "after" and config.get("product_queue_consumer"):
+            # Separate process. No test options or contexts survive into BFS.
+            args = [sys.executable, str(ROOT / "product_queue_consumer.py"),
+                    str(paths[cuda] / "libmgbfs_cuda.so"), "gpu" if gpu else "cpu"]
+            observation = json.loads(run(args, end, env=planner, stdout=subprocess.PIPE).stdout)
+            if observation["status"] != ("GPU_MULTISET_OK" if gpu else "ABI_SYMBOLS_ONLY"):
+                raise RuntimeError("compact queue consumer did not run")
+            config["queue_observation"] = observation
+            print("QUEUE_ABI", observation["status"], len(observation["cases"]), flush=True)
         if public and gpu:
             env["PYTHONPATH"] += ":" + str(ROOT / "frontend")
             envs[name] = env
@@ -184,13 +198,48 @@ if pairs:
             raise RuntimeError(f"installed graph plan {name}: {tail[:320]}") from None
 
 
+def path_queries(envs, end, libraries, config):
+    proof = json.loads((ROOT / "bench/path_proof.json").read_text())
+    summary = {"reference": proof}
+    for side in BOTH:
+        cwd = OUT / side
+        cwd.mkdir(exist_ok=True)
+        run([sys.executable, str(ROOT / "bench/path_pair.py"), str(TRAVERSAL_LIMIT),
+             str(ROOT / "bench/path_proof.json")], end, env=envs[side], cwd=cwd)
+        rows = json.loads((cwd / "path-maxmemory.json").read_text())
+        summary[side + "-maxmemory"] = dict(rows=rows, cuda=libraries[side],
+                                          resolved_cli=config["cli_by_side"][side])
+        record("comparison.json", summary)
+    deltas = {}
+    for mode in proof:
+        a, b = (summary[side + "-maxmemory"]["rows"][mode] for side in BOTH)
+        if a["graph"] != b["graph"] or a["target"] != b["target"]:
+            raise ValueError("different path requests")
+        complete = a["status"] == b["status"] == "COMPLETE"
+        deltas[mode] = dict(complete=complete, api_speedup=a["api_s"] / b["api_s"] if complete else None)
+    summary["maxmemory"] = deltas
+    record("comparison.json", summary)
+
+
+def analytic(row):
+    """A committed CPU formula does no native traversal. Require all its markers."""
+    return (str(row.get("backend", "")).startswith("analytic_")
+            and row.get("devices") == [] and row.get("bfs_seconds") == 0
+            and isinstance(row.get("analytic_count_seconds"), (int, float))
+            and row["analytic_count_seconds"] >= 0
+            and not row.get("native_sha256") and not row.get("cuda_library_sha256"))
+
+
 def paired(envs, end, libraries, config):
+    if config.get("workload") == "paths":
+        return path_queries(envs, end, libraries, config)
     from verify_unitriangular import verify
+    permutation = config.get("workload") in ("permutation", "binary")
     summary = {}
     for preset in PRESETS:
         rows = []
         audits = []
-        key = f"ut-{DIMENSION}-{MODULUS}-{preset}"
+        key = f"permutation-{preset}" if permutation else f"ut-{DIMENSION}-{MODULUS}-{preset}"
         for name in BOTH:
             cwd = OUT / name
             cwd.mkdir(exist_ok=True)
@@ -200,22 +249,34 @@ def paired(envs, end, libraries, config):
                 args.append("--cayleypy")
             if name == "after":
                 args.extend(["--reference", str(OUT / "before")])
+            if permutation:
+                args = [sys.executable, str(ROOT / "bench/permutation_pair.py"), preset, str(TRAVERSAL_LIMIT), config["workload"]]
             run(args, end, env=envs[name], cwd=cwd)
             path = cwd / (key + ".json")
             row = json.loads(path.read_text())
-            if config.get("axis") == "cuda" and not (row.get("cuda_library_sha256") and row.get("native_sha256")):
-                raise RuntimeError("missing installed runtime identity in GPU report")
+            # Direct ctypes frontier calls report the shared object alone.
+            # Other installed native launches report the binary as well.
+            if not analytic(row) and (permutation or config.get("axis") == "cuda"):
+                if not row.get("cuda_library_sha256"):
+                    raise RuntimeError("no resolved kernel in GPU report")
+                if not row.get("native_sha256") and not (permutation and
+                        str(row.get("backend", "")).endswith("_frontier")):
+                    raise RuntimeError("no binary identity for executable route")
             if row.get("cuda_library_sha256") and row["cuda_library_sha256"] != libraries[name]:
                 raise RuntimeError("loaded another CUDA library")
             loaded = config["new_cli_sha256"]
             if row.get("native_sha256") and row["native_sha256"] != loaded:
                 raise RuntimeError("loaded another executable")
-            audit = verify(path, DIMENSION, MODULUS)
+            audit = row["audit"] if permutation else verify(path, DIMENSION, MODULUS)
+            if permutation and rows and (rows[0]["graph"] != row["graph"] or
+                    rows[0]["layer_sizes"][:len(row["layer_sizes"])] != row["layer_sizes"][:len(rows[0]["layer_sizes"])]):
+                raise ValueError("mismatched permutation pair")
             rows.append(row)
             audits.append(audit)
             choice = row["execution_selection"] or {}
             summary[f"{name}-{preset}"] = dict(
-                audit=audit, states=sum(row["layer_sizes"]), native_sha256=loaded, api_s=row["api_s"],
+                audit=audit, states=sum(row["layer_sizes"]), native_sha256=row.get("native_sha256"), api_s=row["api_s"],
+                resolved_cli=None if analytic(row) else loaded, backend=row.get("backend"),
                 pilot_s=row["pilot_s"], native_s=row["bfs_seconds"], selected=choice.get("selected"),
                 first_stop=(choice.get("attempts") or [{}])[0].get("reason"),
                 selection_reason=choice.get("final_round_skipped"), physical_peak=row["peak"],
@@ -235,13 +296,16 @@ def paired(envs, end, libraries, config):
             # sampled states have already been checked by verify().
             matching = audits[0]["sample_sha256"] == audits[1]["sample_sha256"]
             same_layout = summary["before-" + preset]["actual_layout"] == summary["after-" + preset]["actual_layout"]
-            if not matching and (same_layout or any(a["all_rows_sampled"] for a in audits)
+            if permutation and not matching and all(a["all_rows_sampled"] for a in audits):
+                raise ValueError("distinct complete terminal sets")
+            if not permutation and not matching and (same_layout or any(a["all_rows_sampled"] for a in audits)
                                  or audits[0]["sampled_rows"] != audits[1]["sampled_rows"]
                                  or not all(a["terminal_equals_projection_boundary_by_count"] for a in audits)):
                 raise ValueError("terminal sets or samples disagree without a proof")
+            native = all(not analytic(r) and (r.get("bfs_seconds") or 0) > 0 for r in rows)
             summary[preset] = dict(scope="COMPLETE", api_speedup=rows[0]["api_s"] / rows[1]["api_s"],
-                                   native_speedup=rows[0]["bfs_seconds"] / rows[1]["bfs_seconds"],
-                                   identical_samples=matching)
+                                   native_speedup=rows[0]["bfs_seconds"] / rows[1]["bfs_seconds"] if native else None,
+                                   native_pair=native, identical_samples=matching)
         else:
             summary[preset] = dict(scope="PREFIX_ONLY", layers=min(len(x["layer_sizes"]) for x in rows))
         record("comparison.json", summary)
