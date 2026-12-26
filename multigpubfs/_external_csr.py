@@ -253,7 +253,9 @@ def run_external_csr_job(cluster, job, output):
         or r["csr_resident"].get("device_payload_upload_bytes") == s._byte_length - _HEADER.size
         for r, s in zip(result.rank_reports, dataset.shards, strict=True)
     ):
-        cluster._csr_parked_batch = manifest["batch"]
+        peaks = tuple(r["csr_resident"].get("mandatory_construction_peak_bytes")
+                      for r in result.rank_reports)
+        cluster._csr_parked_batch = (manifest["batch"], peaks)
     return result
 
 

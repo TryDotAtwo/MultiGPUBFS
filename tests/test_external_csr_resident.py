@@ -41,6 +41,7 @@ def test_external_csr_reuses_workers_with_independent_sequences_and_releases_bef
                     status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=[1, 1],
                     visited_count=2, completed_through_depth=1, layer_committed_seconds=[0, 0.1],
                     bfs_seconds=0.2, setup_seconds=0.1, csr_resident={
+                        "mandatory_construction_peak_bytes": 1000 + rank,
                         "schema": 1, "device_payload_upload_bytes": 0 if rank and conflict == "HOST_SHARD" else 24,
                     })
 
@@ -107,7 +108,7 @@ def test_external_csr_reuses_workers_with_independent_sequences_and_releases_bef
         assert result.report["rank_worker_cache"][0]["comm_hits"] == root
         assert any(key.startswith(f"job/{root}/csr/") and key.endswith("/nccl-id") for key in records)
     assert events == [(0, 0), (1, 1)]
-    assert votes == [None, 4096 if conflict is None else None]
+    assert votes == [None, (4096, (1000, 1001)) if conflict is None else None]
 
     monkeypatch.setattr(cluster, "_run_external_nearest", lambda *args: events.append("solve"))
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])

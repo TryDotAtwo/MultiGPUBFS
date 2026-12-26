@@ -924,7 +924,9 @@ class BfsSession:
                 or (r.get("csr_resident") or {}).get("device_payload_upload_bytes", 0) > 0
                 for r in result.rank_reports
             ):
-                self._csr_parked_batch = (binding(), manifest["batch"])
+                peaks = tuple(r["csr_resident"].get("mandatory_construction_peak_bytes")
+                              for r in result.rank_reports)
+                self._csr_parked_batch = (binding(), (manifest["batch"], peaks))
             result.report.update(launch)
             result.report["csr_wire_plan"] = wire_plan
             _record_csr_route(result, route_policy)

@@ -186,9 +186,16 @@ def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
     assert _csr_batch(dataset(4097), combined, lambda: [fast, fast]) == 8192
     parked = {"physical_free_bytes": (1 << 30) + 24 + (16 << 20)}
     assert _csr_batch(large, combined, lambda: [parked, parked]) == 4096
-    assert _csr_batch(large, combined, lambda: [parked, parked], resident_batch=lambda: 32_768) == 32_768
-    assert _csr_batch(large, combined, lambda: [fast, fast], resident_batch=lambda: 8192) == 8192
-    assert _csr_batch(large, combined, lambda: [fast, limited], resident_batch=lambda: 32_768) == 4096
+    parked["additional_reserve_bytes"] = 1 << 30
+    assert _csr_batch(large, combined, lambda: [parked, parked],
+                      resident_batch=lambda: (32_768, (16 << 20, 16 << 20))) == 32_768
+    # The measured construction already contains all mandatory scratch.
+    measured = dict(physical_free_bytes=9000, additional_reserve_bytes=1000)
+    for peak, expected in ((8000, 8192), (8001, 4096), (None, 4096)):
+        assert _csr_batch(large, combined, lambda: [measured, measured],
+                          resident_batch=lambda: (8192, (7000, peak))) == expected
+    assert _csr_batch(large, combined, lambda: [fast, limited],
+                      resident_batch=lambda: (32_768, (16 << 20, 16 << 20))) == 4096
     # Both shards have two vertices. Charge their full rounded planes and
     # a separate live reserve before budgeting the two-rank compact queue.
     def constrained(shard, scratch):

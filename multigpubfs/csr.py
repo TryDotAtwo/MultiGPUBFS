@@ -138,7 +138,19 @@ def _csr_batch(dataset, policy, inventory, *, resident_batch=None):
     # generation. Do not charge it twice or enlarge its admitted window.
     previous = resident_batch() if resident_batch is not None else None
     if previous is not None:
-        window = min(window, previous // 2)
+        batch, peaks = previous
+        # Same generation, graph, route and batch only. The native
+        # construction peak already includes planes and packet scratch.
+        # csr_snapshot_fits checks the same sum again after pool trimming.
+        if len(rows) != len(dataset.shards) or len(peaks) != len(rows):
+            return _CSR_BATCH
+        for row, peak in zip(rows, peaks, strict=True):
+            free = row.get("physical_free_bytes")
+            reserve = row.get("additional_reserve_bytes")
+            if (not _uint(peak) or not peak or not _uint(free) or not _uint(reserve)
+                    or free < peak + reserve):
+                return _CSR_BATCH
+        return batch
     if len(rows) != 2:
         return _CSR_BATCH
     for row, shard in zip(rows, dataset.shards, strict=True):
@@ -150,7 +162,7 @@ def _csr_batch(dataset, policy, inventory, *, resident_batch=None):
             return _CSR_BATCH
         # Bound the same power-of-two window on every rank. A rank that
         # misses the edge-derived target may still fit a smaller full window.
-        upload = shard._byte_length if previous is None else 0
+        upload = shard._byte_length
         available = free - upload - planes - (1 << 30) - reserve
         while window > _CSR_BATCH // 2 and available < 1024 * window:
             window //= 2
