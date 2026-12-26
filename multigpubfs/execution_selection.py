@@ -2974,6 +2974,14 @@ def confirms_execution(selection, report):
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
                 or retained_reference and not _completed_reference_result(selection, expected)
                 or not retained_reference and sum(expected) >= _MIN_WORK
+                and not (selected == "current" and selection.get("completed_candidate_geometry")
+                         and selection["completed_candidate_geometry"] == selection.get("selected_rank_geometry")
+                         and selection.get("selected_admitted_batches")
+                         and selection.get("selected_admitted_queue_capacities")
+                         and len(selection.get("attempts", ())) == 1
+                         and selection["attempts"][0].get("candidate") == selected
+                         and selection["attempts"][0].get("scope") == "FULL_BFS"
+                         and selection["attempts"][0].get("reason") == report.get("reason"))
                 and not (selection.get("final_round_skipped") == "STARTUP_EDGE_SET_EXHAUSTED"
                          and selected == "current" and requested_contract == "STATE_ARCHIVE"
                          and (selection.get("cpu_prefix") or {}).get("stop") == "EXHAUSTED"
@@ -5566,6 +5574,10 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                    pilot_directory=pilot_directory, save_all_states=save_all_states, capture_archive=capture_archive,
                    capture_counts=capture_counts, direct_enumerated=direct_enumerated, reference_prefix=reference_prefix)
     started = monotonic()
+    # An explicit capacity comparison must retain the other measured
+    # arms even if the first launch happens to exhaust the graph.
+    if preset == "maxmemory" and pilot_depth is not None and len(candidates) > 1:
+        options["allow_small_completion"] = False
     # Maxmemory compares full-scope physical peaks. Retain exhausted arms
     # while giving timed-out candidates the remaining launch budget.
     if preset == "maxmemory" and len(candidates) > _FINAL_PILOT_COUNT and deadline - started >= 10:
