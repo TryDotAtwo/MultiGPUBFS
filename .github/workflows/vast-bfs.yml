@@ -7,10 +7,11 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: 7a23198b210c35fc2fc5e7a17445c006013eaf60
-  AFTER_SHA: ecb8eb24159a76837a0375d3c9ecda3406b34f01
-  PAIR_AXIS: paths
-  PAIR_WORKLOAD: paths
+  BEFORE_SHA: a60e4c640e2167025355eae14182a57e9a4c9153
+  AFTER_SHA: 3ae25cb73f7078f898b1a91bc416fba7d4ef35f8
+  PAIR_AXIS: policy
+  PAIR_WORKLOAD: permutation
+  CONTROL_WHEEL: https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-cli-603662d06bf6/multigpubfs-0.2.0.dev77-py3-none-any.whl#sha256=b34b369e64a7d4a8442a794e6ae3bad2b8b4a0bb9d954a6b60aa772dc1bb19eb
 jobs:
   prepare:
     environment: bfs-remote

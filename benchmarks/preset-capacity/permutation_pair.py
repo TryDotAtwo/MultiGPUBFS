@@ -75,7 +75,20 @@ def measure(preset, seconds):
         peak.pop("pci_bus_ids_by_rank", None)
         selection = report.get("execution_selection") or {}
         runtime = report.get("runtime_identity") or {}
-        row = dict(graph=target.digest(), preset=preset, seconds=seconds, gpus=2, entry_point="CayleyGraph.bfs",
+        # A completed pilot supplies production. In this case the native
+        # traversal is nested in selection and must not be counted twice.
+        complete_pilot = (selection.get("final_round_skipped") == "COMPLETE_FIXED_DOMAIN"
+                          and result.bfs_completed and len(selection.get("attempts") or ()) == 1)
+        accounting = dict(completed_in_pilot=complete_pilot)
+        if complete_pilot:
+            trial = selection["attempts"][0]
+            native = report.get("bfs_seconds")
+            pilot = selection.get("pilot_selection_seconds_this_call")
+            arm = trial.get("wall_seconds")
+            if all(isinstance(v, (float, int)) for v in (native, pilot, arm)) and 0 <= native <= arm <= pilot <= wall:
+                accounting.update(native_s=native, pilot_launch_and_return_s=arm-native,
+                                  selection_outside_arm_s=pilot-arm, api_outside_selection_s=wall-pilot)
+        row = dict(api_accounting=accounting, graph=target.digest(), preset=preset, seconds=seconds, gpus=2, entry_point="CayleyGraph.bfs",
                    api_s=wall, peak=peak, layer_sizes=sizes, audit=proof, terminal_sample=rows,
                    terminal_sample_count=len(rows), traversal_traffic=traversal_traffic(report),
                    pilot_s=selection.get("pilot_selection_seconds_this_call", selection.get("seconds")),
