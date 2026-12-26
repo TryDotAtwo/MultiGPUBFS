@@ -1,0 +1,71 @@
+name: Check BFS remote access
+on:
+  push:
+    branches: [codex/prime-orders-delivery]
+    paths: [.github/workflows/bfs-remote-access.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.actor == 'TryDotAtwo'
+    environment: bfs-remote
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check the current controller lease by run identity with no provider writes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          cd scripts/vast_bfs
+          python3 - <<'PY'
+          import os,time
+          from provider import API,GITHUB,VAST,REPO,owned,shape,number
+          gh=API(GITHUB,os.environ.pop("GH_TOKEN"))
+          api=API(VAST,os.environ.pop("VAST_API_KEY"))
+          end=time.time()+80
+          runs=gh.call("runs?branch=codex%2Fprime-orders-delivery&event=push&per_page=50",end)["workflow_runs"]
+          r=next(run for run in runs if run["path"]==".github/workflows/vast-bfs.yml"
+                 and run["repository"]["full_name"]==REPO and run["actor"]["login"]==REPO.split("/")[0])
+          label=f"mgbfs-{int(r['id'])}-{r['head_sha'][:12]}"
+          live=owned(api,label,end)
+          print("BFS INVENTORY",label,"present" if live else "absent")
+          if live:
+              assert shape(live)
+              status=live.get("actual_status")
+              status=status if status in ("created","loading","running","offline","exited","stopped","unknown","error") else "other"
+              stats={k:live[k] for k in ("num_gpus","gpu_ram","gpu_util","gpu_mem_util","gpu_temp","disk_usage") if type(live.get(k)) in (int,float)}
+              print("BFS LEASE",status,"RTX 3060",number(live["dph_total"]),"USD/h",stats)
+          PY
+      - name: Check write permission for only the BFS result dataset
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          cd scripts/vast_bfs
+          python3 - <<'PY'
+          import os,time
+          from provider import API
+          from publish import DATASET
+          endpoint=API("https://huggingface.co/api/",os.environ.pop("HF_TOKEN"))
+          end=time.time()+70
+          account=endpoint.call("whoami-v2",end)
+          ds=endpoint.call("datasets/"+DATASET,end)
+          assert account["name"]==DATASET.split("/")[0] and ds["id"]==DATASET and ds.get("private") is False
+          token=account["auth"]["accessToken"]
+          writable=token.get("role")=="write"
+          for rule in token.get("fineGrained",{}).get("scoped",[]):
+              entity=rule.get("entity") or {}
+              if "repo.write" not in (rule.get("permissions") or []):
+                  continue
+              if entity.get("type")=="user" and entity.get("name")==account["name"]:
+                  writable=True
+              if entity.get("type")=="dataset" and (entity.get("name")==DATASET or ds.get("_id") and entity.get("_id")==ds["_id"]):
+                  writable=True
+          if not writable:
+              raise RuntimeError("missing result dataset write grant")
+          print("BFS HF",DATASET,"owner and write grant confirmed")
+          PY
