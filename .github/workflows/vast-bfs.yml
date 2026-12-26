@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   BEFORE_SHA: 1a95810fed78fbf7358b644d7621b7efade61c61
-  AFTER_SHA: 55ee185abcdeb418d82b6cb81bff596b7ddc19b0
+  AFTER_SHA: ec293045f2f7e3273362e743fe993fb768281768
 jobs:
   prepare:
     environment: bfs-remote
@@ -46,7 +46,8 @@ jobs:
           PARENT: ${{ github.event.before }}
         run: |
           if [[ "$(git diff --name-only HEAD^ HEAD)" == ".github/vast-bfs.json" ]]; then
-            prior=$(gh run list --workflow vast-bfs.yml --branch codex/prime-orders-delivery --event push --status success --commit "$PARENT" --json databaseId --jq '.[0].databaseId // empty')
+            prior=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs" -f head_sha="$PARENT" \
+              -f event=push -f status=success --jq '[.workflow_runs[] | select(.path == ".github/workflows/vast-bfs.yml")][0].id // empty')
             if [[ -n "$prior" ]]; then
               gh run download "$prior" --name bfs-input --dir "$RUNNER_TEMP/bfs-stage"
             fi
