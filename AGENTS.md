@@ -4,10 +4,9 @@
 
 Действующая цель с обязательным правилом в начале записана в [docs/active-goal.md](docs/active-goal.md). При продолжении применяй это правило ко всем её пунктам.
 
-# Artifact storage
+# Remote execution and artifact storage
 
-- Do not store large BFS states, downloaded GPU evidence, or synthetic SSD stress payloads on the user's C: drive. Keep them on the GPU host and Hugging Face.
-- Keep only source, small logs, manifests, configuration, checksum receipts, and concise validation reports locally. Upload existing large files directly without making another archive or cache copy on C:.
-- Before removing unique local evidence, preserve it on HF with its existing privacy, pin the revision, and verify remote size, SHA-256, and authenticated access. Reproducible synthetic payloads may be removed after preserving reports and reproduction source.
-- Delete owned temporary payloads promptly after verification. Coordinate ownership with other active project chats; preserve active launch files and never clean another chat's worktree or live files.
-- Avoid large local HF downloads and caches. Read state payloads and perform SSD stress on the GPU host; local tests must use small fixtures.
+- Work through the public [GitHub repository](https://github.com/TryDotAtwo/MultiGPUBFS) and [Hugging Face results dataset](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results). Use connected services or remote workers for source changes, builds, tests, rental control and transfers. Keep the user's computer out of the execution and data paths, including SSH control, caches, downloads and temporary files.
+- Use a GitHub revision for the code. Write public results directly from a remote worker to Hugging Face. Record the revision and relevant paths with the comparison. Keep credentials, private inputs and any restricted artifacts separate with their existing access controls.
+- Before removing unique evidence, preserve it on HF with its existing privacy, pin the revision, and verify remote size, SHA-256 and authorized access. Reproducible synthetic payloads may be removed after preserving reports and reproduction source.
+- Delete owned temporary payloads on the worker promptly after verification. Coordinate ownership with other active project chats. Preserve active launch files and never clean another chat's worktree or live files.
