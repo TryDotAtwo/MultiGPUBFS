@@ -174,8 +174,9 @@ def make(root, dest):
             raise ValueError("CUDA-only pair would load the same library")
         spec["new_cli_sha256"] = fixed[2]
         spec["installation"] = "public-components"
-    elif "control_wheel_sha256" in spec:
-        # The pinned public wheel and the candidate use the same loader.
+    elif "control_wheel_sha256" in spec or os.environ.get("PAIR_INSTALLATION") == "public-components":
+        # Both indexed packages use the same loader. The source of a
+        # control wheel is verified separately when the release is pinned.
         # Never supply an alternate executable to this GPU comparison.
         names = {row["executable"] for row in index["runtime_profiles"].values()}
         shared, = names
@@ -205,6 +206,8 @@ if __name__ == "__main__":
                 or spec.get("axis", "policy") != os.environ.get("PAIR_AXIS", "policy")
                 or spec.get("workload", "unitriangular") != os.environ.get("PAIR_WORKLOAD", "unitriangular")
                 or bool(spec.get("product_queue_consumer")) != (os.environ.get("CHECK_PRODUCT_QUEUES") == "true")
+                or (os.environ.get("PAIR_INSTALLATION") == "public-components"
+                    and spec.get("installation") != "public-components")
                 or (not spec.get("shared_native") and spec.get("axis") not in ("cuda", "paths"))
                 or hashlib.sha256((destination / "payload.tgz").read_bytes()).hexdigest() != spec["payload_sha256"]):
             raise ValueError("controller preparation mismatch")
