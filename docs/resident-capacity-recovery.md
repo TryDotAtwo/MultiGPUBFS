@@ -58,7 +58,10 @@ direct Push first when its certified coordinate domain exceeds the most
 optimistic capacity of the ordinary resident HASH. A coordinate domain
 is an upper bound on the reachable states. **It only orders the probe.**
 
-Let `B = elements * state_bytes + 12`. A sorted segment stores the state,
+Use `elements` and `state_bytes` from the admitted native reference on
+each rank, after any certified coordinate reduction. Using the public
+state width here could exclude a HASH layout that fits. Let
+`B = elements * state_bytes + 12`. A sorted segment stores the state,
 an eight-byte key and a four-byte position per row. The unsorted table
 requires at least as much storage. With physical device capacities `T_i`,
 even perfect placement permits at most `H = sum_i floor(T_i / B)` rows.
@@ -105,13 +108,30 @@ other launch dimensions and the shared layer counts. The result carries
 
 ### Replay on archived inputs
 
-[Replaying the selector on the two public archives](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51947909354)
-used the saved candidates and recipes, with capability support enabled.
-The replay stopped at the first launch request, then evaluated the bound
-on the recorded layers separately. It selected the direct plan first
-among 45 maxmemory candidates and 27 balanced candidates. The device
-inventory and unpacked state width give H = 184,070,026 rows
-(two 12 GiB devices, 140 bytes per row).
+[Tracing the installed public API and replaying both GPU archives](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51953522189)
+used the candidate wheel and CLI at 4df550d from the
+[controller bundle](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51952706486).
+On a hosted CPU runner the test supplied a two-device inventory
+(12 GiB total per device, 11 GiB free and 2 GiB reserve). It stopped
+immediately after the first `launch.json` was written. The ordinary
+`open_session` path selected a direct bitmap pilot with a depth cap of 32
+from 45 candidates for maxmemory and 27 for balanced. Each first launch
+carried its own `profile_hash_row_ceiling`.
+
+| Public call | Native elements | Minimum HASH bytes per row | H in rows |
+|---|---:|---:|---:|
+| UT(4,41) and UT(4,53), maxmemory | 12 | 108 | 238,609,294 |
+| UT(4,53), balanced | 16 | 140 | 184,070,026 |
+
+The [earlier replay](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51947909354)
+used the original 16 elements for both presets. Its maxmemory ceiling
+was too low. Here the first column stays fixed under every generator.
+[Coordinate compilation](../multigpubfs/traversal_coordinates.py)
+removes that column for automatic maxmemory on these inputs. The new
+replay matched the public graph digest, device totals, native element
+count and element size to the archived reports, then applied each
+launch's bound to the corresponding direct pilot. Both long prefixes
+still first exclude the reference at depth 19.
 
 | Archived direct pilot | Minimum rows at depth 18 | Minimum rows at depth 19 | First exclusion |
 |---|---:|---:|---:|
@@ -126,13 +146,14 @@ physical peak memory or throughput of the changed selector on GPUs.
 The [production replay before the admission fix](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51948020497)
 rejected the first case because the legacy HASH estimate on each rank
 moved from 23,912,352 to 29,784,378. Bitmap storage, owners, batch 174,762
-and queue 524,286 matched. The [replay on 4df550d](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51948336140)
+and queue 524,286 matched. The [corrected replay on 4df550d](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51953522189)
 confirmed both long prefixes against the recorded production layouts
 and preserved the unverified speed status. It used original rank plans,
 segment receipts and production counts with a reconstructed selection
 record. It did not rerun the GPU traversal.
 
-For a GPU comparison against [2824642](https://github.com/TryDotAtwo/MultiGPUBFS/commit/282464219f629f56cb0014ebc6f7494d3b1f490f),
+The [dedicated controller](../scripts/vast_bfs/README.md) prepares a
+paired public API measurement. For a GPU comparison against [2824642](https://github.com/TryDotAtwo/MultiGPUBFS/commit/282464219f629f56cb0014ebc6f7494d3b1f490f),
 build each native executable from its own revision with the same CUDA
 configuration. Check that the candidate advertises
 `graph_profile_hash_footprint_v1`. A previously published binary lacks
