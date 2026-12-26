@@ -120,6 +120,10 @@ def provision(api, label, stage, output, kill_at, limit, key, public):
         atomic(output, "lease.json", trace)
         client = connect(api, label, contract, offer, key, begin, kill_at, limit, trace)
         print("BOUND", label, contract, trace["live_hourly_usd"], flush=True)
+        live = owned(api, label, min(kill_at - FETCH, time.time() + 45), contract)
+        if not live or live["actual_status"] != "running":
+            raise RuntimeError("lost instance before dispatch")
+        check_live(live, offer, horizon, limit)
         client.execute(stage, output / "paired.tgz", label, contract, kill_at, kill_at - FETCH, "gpu")
     finally:
         identity = release(api, label, kill_at + RESERVE, contract=contract,
@@ -133,12 +137,16 @@ def main(command):
     revision = os.environ["GITHUB_SHA"]
     label = f"mgbfs-{run}-{revision[:12]}"
     if (os.environ["GITHUB_REPOSITORY"] != REPO or os.environ["GITHUB_RUN_ATTEMPT"] != "1"
+            or os.environ["GITHUB_REF"] != "refs/heads/codex/prime-orders-delivery"
             or os.environ["GITHUB_EVENT_NAME"] != "push" or os.environ.get("AUTHORIZED") != "true"):
         raise RuntimeError("not an authorized launch")
     api = API(VAST, os.environ.pop("VAST_API_KEY"))
     gh = API(GITHUB, os.environ.pop("GH_TOKEN"))
     kill_at = int(os.environ["KILL_AT"])
-    if command == "watch":
+    if command == "preflight":
+        if owned(api, label, time.time() + 60):
+            raise RuntimeError("duplicate run label")
+    elif command == "watch":
         watch(api, gh, run, label, kill_at)
     elif command == "owner":
         guard_ready(gh, run, min(kill_at - PROVISION, time.time() + 300))
@@ -152,7 +160,7 @@ def main(command):
     elif command == "cleanup":
         # Backup for a killed controller. The independent watcher also
         # reconciles late visibility if the charge was not acknowledged.
-        release(api, label, max(kill_at + RESERVE, time.time() + 120))
+        release(api, label, time.time() + RESERVE)
     else:
         raise ValueError("unknown operation")
 

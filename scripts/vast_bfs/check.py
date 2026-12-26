@@ -1,0 +1,153 @@
+"""Provider doubles only. This file never creates, lists or destroys real instances."""
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+import controller
+from provider import API, GITHUB, REPO, VAST, choose, cost, endpoint, number, owned, release
+from request import authorize, REQUEST, BRANCH
+from timer import arm
+
+LABEL = "mgbfs-123-0123456789ab"
+IMAGE = "python@sha256:" + "a" * 64
+OFFER = dict(id=7, machine_id=8, num_gpus=2, gpu_name="RTX 3060", duration=86400,
+             verification="verified", rentable=True, rented=False, direct_port_count=1, disk_space=80,
+             dph_total=.25, storage_cost=.12, inet_down_cost=.001, inet_up_cost=0)
+OTHER = {"id": 11, "label": "unrelated"}
+OUR = dict(OFFER, id=12, label=LABEL, actual_status="running", public_ipaddr="192.0.2.123",
+           ports={"22/tcp": [{"HostPort": "32001"}]})
+
+
+class Provider:
+    def __init__(self, *, lost=False, live=False):
+        self.lost, self.live = lost, live
+        self.creates = self.deletes = self.readbacks = 0
+
+    def call(self, path, end, method="GET", data=None):
+        if method == "POST" and path == "v0/bundles/":
+            return {"offers": [dict(OFFER, num_gpus=1, dph_total=.01), dict(OFFER, dph_total=12), OFFER]}
+        if method == "PUT" and path == "v0/asks/7/":
+            assert data["label"] == LABEL and data["image"] == IMAGE
+            self.creates += 1
+            self.live = True
+            if self.lost:
+                raise TimeoutError("lost after commit")
+            return {"new_contract": OUR["id"]}
+        if method == "DELETE":
+            assert path == "v0/instances/12/" and self.live
+            self.deletes += 1
+            self.live = False
+            return {}
+        assert method == "GET"
+        if path == "v1/instances/":
+            return {"instances": [OTHER], "next_token": "second"}
+        assert path == "v1/instances/?after_token=second"
+        if self.deletes and not self.live:
+            self.readbacks += 1
+        return {"instances": [OUR] if self.live else []}
+
+
+class Contracts(unittest.TestCase):
+    def test_only_owner_request_can_spend(self):
+        env = dict(GITHUB_REPOSITORY=REPO, GITHUB_ACTOR=REPO.split("/")[0], GITHUB_EVENT_NAME="push",
+                   GITHUB_SHA="new", GITHUB_REF=BRANCH, GITHUB_RUN_ATTEMPT="1", BEFORE_SHA="a", AFTER_SHA="b")
+        intent = dict(mode="paired", parent="old", allocation_usd="0.9", before="a", after="b", expires=time.time()+60)
+        push = dict(before="old", after="new")
+        self.assertIsNone(authorize(push, env, ["docs/note.md"], intent))
+        self.assertEqual(number(".9"), authorize(push, env, [REQUEST], intent))
+        for field in (dict(GITHUB_RUN_ATTEMPT="2"), dict(GITHUB_ACTOR="other"), dict(GITHUB_REF="elsewhere")):
+            with self.assertRaises(ValueError):
+                authorize(push, dict(env, **field), [REQUEST], intent)
+        for invalid in (dict(parent="earlier"), dict(expires=0), dict(allocation_usd="1.01"), dict(after="other")):
+            with self.assertRaises(ValueError):
+                authorize(push, env, [REQUEST], dict(intent, **invalid))
+
+    def test_offer_and_live_rate(self):
+        self.assertGreater(cost(OFFER, 3600), number(".25"))
+        with self.assertRaises(RuntimeError):
+            choose(Provider(), time.time()+1, 3600, number(".25"))
+        with self.assertRaises(RuntimeError):
+            controller.check_live(dict(OUR, dph_total=2), OFFER, 3600, number("1"))
+        with self.assertRaises(RuntimeError):
+            controller.check_live(dict(OUR, machine_id=20), OFFER, 3600, number("1"))
+        with self.assertRaises(ValueError):
+            endpoint(dict(OUR, public_ipaddr="127.0.0.1"))
+
+    def test_no_stale_contract_or_false_absence(self):
+        with self.assertRaises(RuntimeError):
+            owned(Provider(live=True), LABEL, time.time()+10, 9)
+        with self.assertRaises(RuntimeError):
+            owned(Provider(live=True), LABEL, time.time()+10, OTHER["id"])
+
+    def test_no_charge_retry_after_rate_limit(self):
+        class Limit:
+            def __init__(self):
+                self.count = 0
+
+            def open(self, *args, **kwargs):
+                self.count += 1
+                if self.count == 1:
+                    raise HTTPError("unused", 429, "slow down", {"Retry-After": "9"}, None)
+                return io.BytesIO(b'{"instances": []}')
+        opener = Limit()
+        with self.assertRaises(RuntimeError):
+            API(VAST, "fixture", opener).call("v0/asks/7/", time.time()+30, "PUT", {})
+        self.assertEqual(opener.count, 1)
+        with patch("provider.time.sleep") as sleep:
+            API(VAST, "fixture", Limit()).call("v1/instances/", time.time()+30)
+            sleep.assert_called_once_with(9)
+
+    def test_release_on_lost_reply_and_on_worker_error(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("provider.time.sleep", lambda _: None):
+            root = Path(tmp)
+            (root / "binding.json").write_text(json.dumps({"image": IMAGE}))
+            for lost in (True, False):
+                api = Provider(lost=lost)
+                with patch("controller.connect") as connect:
+                    connect.return_value.execute.side_effect = RuntimeError("worker failure")
+                    with self.assertRaisesRegex((RuntimeError, TimeoutError), "lost after commit|worker failure"):
+                        controller.provision(api, LABEL, root, root, int(time.time()) + 3600, number("1"),
+                                             root / "key", "ssh-ed25519 YWJj")
+                self.assertEqual((api.creates, api.deletes, api.readbacks), (1, 1, 1))
+                self.assertEqual(json.loads((root / "lease.json").read_text())["contract"], 12)
+
+    def test_instance_timer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ticks = [0]
+            def send(request, timeout):
+                self.assertEqual(request.get_method(), "DELETE")
+                self.assertTrue(request.full_url.endswith("/instances/12/"))
+                self.assertEqual(ticks[0], 44)
+                raise StopIteration
+            with self.assertRaises(StopIteration):
+                arm("12", "scoped", 44, marker=Path(tmp) / "armed", clock=lambda: ticks[0],
+                    pause=lambda n: ticks.__setitem__(0, ticks[0]+n), send=send)
+
+
+def exercise(role):
+    # Real GitHub event delivery and job lifetimes, simulated provider. The
+    # owner publishes no ID or receipt before leaving. Only the guard can clean up.
+    gh = API(GITHUB, os.environ["GH_TOKEN"])
+    run = int(os.environ["GITHUB_RUN_ID"])
+    if role == "owner":
+        controller.guard_ready(gh, run, time.time()+240)
+        print("INDEPENDENT_GUARD_RUNNING")
+    elif role == "watch":
+        api = Provider(live=True)
+        controller.watch(api, gh, run, LABEL, time.time()+360, pause=lambda n: time.sleep(min(n, 4)))
+        assert api.deletes == api.readbacks == 1
+        print("SIMULATED_LEASE_REMOVED_AFTER_OWNER_EXIT")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        exercise(sys.argv[1])
+    else:
+        unittest.main()

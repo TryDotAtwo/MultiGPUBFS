@@ -4,8 +4,6 @@ from decimal import Decimal
 from email.utils import parsedate_to_datetime
 import ipaddress
 import json
-import math
-import os
 from pathlib import Path
 import re
 import shlex
@@ -116,7 +114,14 @@ def inventory(api, end):
 def owned(api, label, end, contract=None):
     if not re.fullmatch(r"mgbfs-[0-9]+-[0-9a-f]{12}", label):
         raise ValueError("invalid run label")
-    rows = [x for x in inventory(api, end) if x.get("label") == label]
+    rows = []
+    for item in inventory(api, end):
+        if "id" not in item or "label" not in item:
+            raise RuntimeError("inventory omits ownership fields")
+        if contract is not None and item["id"] == contract and item["label"] != label:
+            raise RuntimeError("lease label changed")
+        if item["label"] == label:
+            rows.append(item)
     if not rows:
         return None
     if len(rows) != 1 or type(rows[0].get("id")) is not int or rows[0]["id"] <= 0:
@@ -127,8 +132,9 @@ def owned(api, label, end, contract=None):
     return row
 
 
-def release(api, label, end, *, contract=None, discovery_until=0, pause=time.sleep):
+def release(api, label, end, *, contract=None, discovery_until=0, pause=None):
     """Confirm disappearance, including lost creation replies and late visibility."""
+    pause = pause or time.sleep
     sent = False
     while True:
         row = owned(api, label, end, contract)
