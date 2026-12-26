@@ -33,7 +33,7 @@ with tarfile.open(fileobj=io.BytesIO(raw),mode='r:gz') as tf:
         path.chmod(0o755 if m.name=='mgbfs' else 0o644)
 """
 COLLECT = r"""
-import json,pathlib,sys,tarfile
+import io,json,pathlib,sys,tarfile
 root=pathlib.Path(sys.argv[1])
 out=root/'evidence'
 with tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz') as tf:
@@ -46,14 +46,23 @@ with tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz') as tf:
             report=json.loads((path.parent/'report.json').read_text())
             if len(report.get('layer_sizes',[]))<=1:continue
             trial=out/name.split('/')[0]/(name.split('/')[1]+'.json')
-            if not trial.is_file() or report.get('graph_digest')!=json.loads(trial.read_text())['graph']:continue
-        tf.add(path,arcname=name,recursive=False)
+            if not trial.is_file():continue
+            summary=json.loads(trial.read_text())
+            if report.get('graph_digest')!=summary['graph'] or report.get('layer_sizes')!=summary['layer_sizes']:continue
+            selected=({'current':json.loads(path.read_text())['current']} if path.name=='states.json' else
+                      {k:report[k] for k in ('graph_digest','layer_sizes','status')})
+            data=json.dumps(selected,separators=(',',':')).encode()
+            entry=tarfile.TarInfo(name)
+            entry.size=len(data)
+            tf.addfile(entry,io.BytesIO(data))
+        else:
+            tf.add(path,arcname=name,recursive=False)
 """
 ALLOWED = re.compile(
     r"(?:status|source|hardware|comparison)\.json|"
     r"(?:before|after)/ut-\d+-\d+-(?:balanced|maxmemory)(?:\.json|/run-[\w.-]+/result/(?:report|states)\.json)")
 PRIVATE = re.compile(rb"(?i)(?:hf_[A-Za-z0-9]{20}|gh[pousr]_[a-z0-9]{18}|github_pat_|Bearer\s|PRIVATE KEY|"
-                     rb"CONTAINER_API_KEY|VAST_API_KEY|[a-z0-9+-]+://|ssh-ed25519|GPU-[a-f0-9]{8}-)")
+                     rb"/root/|@vast|private_key|CONTAINER_API_KEY|VAST_API_KEY|[a-z0-9+-]+://|ssh-ed25519|GPU-[a-f0-9]{8}-)")
 
 
 def write_evidence(raw, output, mode):

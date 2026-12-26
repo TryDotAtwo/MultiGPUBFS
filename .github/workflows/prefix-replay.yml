@@ -1,90 +1,81 @@
-name: Check selector admission with both native CUDA libraries
+name: Replay paired rollups on archived GPU evidence
 on:
   push:
     branches: [codex/receipt-replay-28246421]
     paths: [.github/workflows/prefix-replay.yml]
 permissions:
   contents: read
+  actions: read
 jobs:
-  replay:
-    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '7fcadd39c47db3b6f80cdcf8907dffe0f5519ae7'
+  archive:
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS'
     runs-on: ubuntu-22.04
-    timeout-minutes: 14
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 4df550d5fa8f4b64d659b9a54bae7f1139a2268a
           persist-credentials: false
-      - name: Build matching Rust with the indexed CUDA components and run native admission
+      - name: Identify project environments when repository access is unavailable
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          rustup toolchain install 1.75.0 --profile minimal
-          python3 -u - <<'PY'
-          import hashlib,json,os,subprocess,sys,time
+          gh api "repos/$GITHUB_REPOSITORY/environments" --jq '{count:.total_count, relevant:[.environments[].name|select(test("bfs|vast|gpu|hugging";"i"))]}' || echo 'environment metadata unavailable'
+      - name: Rehearse the controller without credentials or a new GPU traversal
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, json, os, sys, subprocess, tarfile, tempfile
           from pathlib import Path
-          root=Path.cwd()
-          sys.path.insert(0, str(root))
-          from multigpubfs.native_assets import AssetManager, index_path
-          from scripts.package_diagnostic_variants import cuda_source_identity
-          
-          work = Path('/tmp/mgbfs-portable')
-          index = json.loads(index_path().read_bytes())
-          manager = AssetManager(index, work / 'assets')
-          common, target = index['common'], index['production']['86']
-          component = index['components'][target]
-          identity = cuda_source_identity(root, 'HEAD')
-          if component['build']['cuda_kernel_source_sha256'] != identity['cuda_kernel_source_sha256']:
-              raise RuntimeError('TRACE_CLI_CUDA_SOURCE_MISMATCH')
-          components = manager._components([common, target], time.monotonic() + 600)
-          cuda = components[target]
-          vendor = work / 'cli-link-vendor'
-          vendor.mkdir()
-          for name in ('libcudart.so.12', 'libnccl.so.2'):
-              (vendor / name).symlink_to(components[common] / 'lib' / name)
-          (vendor / 'libcudart.so').symlink_to('libcudart.so.12')
-          env = dict(os.environ, MGBFS_CUDA_LIB_DIR=str(cuda), MGBFS_CUDART_LIB_DIR=str(vendor),
-                     CARGO_TARGET_DIR=str(work / 'cli-target'), LD_LIBRARY_PATH=f'{cuda}:{vendor}')
-          subprocess.run(['cargo','+1.75.0','build','--locked','--release','-p','mgbfs-cli','--features','cuda'],cwd=root,env=env,check=True)
-          binary=work/'cli-target/release/mgbfs';out=work/'cli-artifact';out.mkdir();import shutil;shutil.copy2(binary,out/'mgbfs')
-          from multigpubfs.distributed_launch import preflight_execution_candidates
-          from multigpubfs.launch import run_graph
-          from multigpubfs.graph_definition import GraphDefinition
-          receipt=dict(sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),source=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),scope="CPU inventory fixture, real native plans, no GPU",checks=[])
-          identity_source=identity["cuda_kernel_source_sha256"]
-          identity=[int(i==j) for i in range(4) for j in range(4)]
-          moves=[]
-          for i in range(3):
-              for delta in [1,-1]:
-                  move=identity.copy()
-                  move[5*i+1]=delta
-                  moves.append((move,53))
-          graph=GraphDefinition.matrix(4,4,moves,identity)
-          for platform in ("86","universal"):
-              name=index['production'][platform]
-              library=index['components'][name]
-              assert library['build']['cuda_kernel_source_sha256']==identity_source
-              path=cuda if platform=="86" else manager._components([name],time.monotonic()+600)[name]
-              runenv=dict(env,LD_LIBRARY_PATH=f'{path}:{vendor}')
-              caps=json.loads(subprocess.check_output([str(binary),'key-info'],env=runenv,text=True))
-              assert caps.get("graph_profile_hash_footprint_v1") is True
-              for preset in ("maxmemory","balanced"):
-                  devices=[0,1]
-                  inventory=[dict(device=device,free_bytes=11*2**30,total_bytes=12*2**30,additional_reserve_bytes=2*2**30) for device in devices]
-                  prepared=run_graph(graph,None,executable=str(binary),devices=devices,backend="generic",autotune=False,
-                      memory_preset=preset,memory_backend="segmented24",segment_strategy="batch",_native_env=runenv,
-                      _prepare_execution_env=True)
-                  storage={}
-                  admitted,rejected=preflight_execution_candidates(graph,str(binary),{"current":lambda:prepared},
-                      inventory,time.monotonic()+45,reference_storage=storage)
-                  print("NATIVE",platform,preset,admitted,rejected,storage,flush=True)
-                  assert admitted.get("current") and storage.get("optimistic_rows")==sum(row["total_bytes"]//(8*graph.state_elements+12) for row in inventory)
-                  receipt["checks"].append(dict(preset=preset,library=name,sha256=library["files"]["libmgbfs_cuda.so"]["sha256"],storage=storage))
-          (out/"receipt.json").write_text(json.dumps(receipt,indent=2))
-          print("VERIFIED",receipt["source"],receipt["sha256"])
+          from types import SimpleNamespace
+          sys.path[:0]=["scripts/vast_bfs","benchmarks/preset-capacity"]
+          from transport import COLLECT,write_evidence
+          from publish import publish
+          from verify_unitriangular import verify
+          url="https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/890991f60776bede8be5a5a8b71dfa1d2e2e6cf2/runs/ut-capacity-3771828-20261226-a/paired-a.tar"
+          data=subprocess.check_output(["curl","-fsSL","--max-time","90","--retry","2",url])
+          assert hashlib.sha256(data).hexdigest()=="054f1adbcf894942470b5d7db2ad293cda0a33e43c9e21480d0cb000e552a420"
+          root=Path(tempfile.mkdtemp())
+          out=root/"evidence"
+          out.mkdir()
+          mapping={"before":"before","after":"after","public-balanced":"before","final-balanced":"after"}
+          expected={}
+          with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+              for member in tf:
+                  prefix,_,name=member.name.partition("/")
+                  if prefix not in mapping or not name.startswith("ut-4-53-") or not name.endswith(".json"):continue
+                  path=out/mapping[prefix]/name
+                  path.parent.mkdir(exist_ok=True,parents=True)
+                  row=json.load(tf.extractfile(member))
+                  if path.name=="report.json":
+                      row["private_test_field"]="/root/dummy"
+                  path.write_text(json.dumps(row))
+              for side in ("before","after"):
+                  for preset in ("maxmemory","balanced"):
+                      file=out/side/f"ut-4-53-{preset}.json"
+                      expected[f"{side}-{preset}"]=verify(file,4,53)
+          # The comparison and status wrappers below exercise serialization only.
+          for name,obj in (("comparison",expected),("status",{"phase":"finished","mode":"gpu"}),("hardware",{}),("source",{})):
+              (out/(name+".json")).write_text(json.dumps(obj))
+          raw=subprocess.check_output([sys.executable,"-c",COLLECT,str(root)])
+          payload=root/"result.tgz"
+          write_evidence(raw,payload,"gpu")
+          with tarfile.open(payload) as tf:
+              restored=root/"restored"
+              for m in tf:
+                  dst=restored/m.name
+                  dst.parent.mkdir(exist_ok=True,parents=True)
+                  body=tf.extractfile(m).read()
+                  assert b"private_test_field" not in body
+                  dst.write_bytes(body)
+              for side in ("before","after"):
+                  for preset in ("maxmemory","balanced"):
+                      proof=verify(restored/side/f"ut-4-53-{preset}.json",4,53)
+                      assert proof==expected[f"{side}-{preset}"]
+                      print("ARCHIVE",side,preset,proof)
+          class LocalHub:
+              def upload_file(self,**kwargs):
+                  self.data=Path(kwargs["path_or_fileobj"]).read_bytes()
+                  return SimpleNamespace(oid="0"*40)
+          hub=LocalHub()
+          publish(payload,1,hub,fetch=lambda url,timeout:io.BytesIO(hub.data))
+          print("FIXTURE_ONLY_NO_UPLOAD")
           PY
-      - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: capacity-cli
-          path: /tmp/mgbfs-portable/cli-artifact/
-          if-no-files-found: error
-          retention-days: 7

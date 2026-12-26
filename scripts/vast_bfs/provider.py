@@ -210,7 +210,7 @@ def launch_body(image, label, public, kill_at):
     loader = "import base64;exec(base64.b64decode(" + repr(base64.b64encode(timer)) + "))"
     start = (
         "set -eu\numask 077\nmkdir -p /root/.ssh\n"
-        "printf '%s\\n' " + shlex.quote(public) + " >>/root/.ssh/authorized_keys\n"
+        "printf '\\n%s\\n' " + shlex.quote(public) + " >>/root/.ssh/authorized_keys\n"
         "nohup /usr/local/bin/python3 -c " + shlex.quote(loader) + " " + str(int(kill_at))
         + " </dev/null >/tmp/mgbfs-timer.log 2>&1 &\n"
     )

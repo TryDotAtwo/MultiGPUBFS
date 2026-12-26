@@ -52,6 +52,7 @@ def main():
     with open(os.environ["GITHUB_OUTPUT"], "a") as f:
         print("authorized=" + ("true" if allocation else "false"), file=f)
         print("allocation=" + str(allocation or 0), file=f)
+        print("publish=" + str(os.getenv("HF_AVAILABLE") == "true").lower(), file=f)
         print("kill_at=" + str(int(time.time()) + LEASE_SECONDS), file=f)
 
 

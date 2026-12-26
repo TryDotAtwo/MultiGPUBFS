@@ -1,7 +1,7 @@
 name: MultiGPUBFS remote controller
 on:
   push:
-    branches: [codex/receipt-replay-28246421, codex/prime-orders-delivery]
+    branches: [codex/prime-orders-delivery]
     paths: [.github/workflows/vast-bfs.yml, .github/vast-bfs.json, 'scripts/vast_bfs/**']
 permissions:
   actions: read
@@ -17,6 +17,7 @@ jobs:
     outputs:
       authorized: ${{ steps.ticket.outputs.authorized }}
       allocation: ${{ steps.ticket.outputs.allocation }}
+      publish: ${{ steps.ticket.outputs.publish }}
       kill_at: ${{ steps.ticket.outputs.kill_at }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -144,3 +145,23 @@ jobs:
           path: ${{ runner.temp }}/trial/
           retention-days: 30
           if-no-files-found: warn
+
+  publish:
+    needs: [prepare, owner, watch]
+    if: needs.prepare.outputs.authorized == 'true' && needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Recover only the public result payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name bfs-capacity-results --dir "$RUNNER_TEMP/public"
+          python3 -m pip install 'huggingface_hub>=0.25,<2'
+      - name: Upload measurements to the public dataset and verify by revision
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python3 scripts/vast_bfs/publish.py "$RUNNER_TEMP/public/paired.tgz"
