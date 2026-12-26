@@ -13,5 +13,4 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          python3 -m pip install -q pytest
-          python3 -m pytest -q tests/test_affine_owner_interval.py -k "bound_reuses" --tb=short
+          PYTHONPATH=. python3 benchmarks/preset-capacity/path_pair.py oracle "$RUNNER_TEMP/paths.json"
