@@ -358,7 +358,12 @@ The same domain certificate also bounds the ordinary balanced HASH and queued bi
 
 Traversal uses native segmented storage and live GPU admission. `balanced` uses bounded same-graph pilots when a compatible cached profile is unavailable. `maxmemory` considers compact layouts and may select a lossless permutation bitmap when its domain fits the budget. The selector records its same-backend 4Г— pilot result in `autotune.capacity_slowdown` and exposes it as `same_backend_pilot_slowdown_status`. A measured speed ratio applies to the configurations and graph range in its receipt. The independently selected presets can use different backends, so a same-backend pilot leaves their comparison unverified. `tune="off"` skips performance pilots. `tune="full"` allows the larger existing startup search.
 
-The `tune="auto"` selector reserves up to 110 seconds for profile admission and a short screening round followed by deeper comparisons when the backend portfolio has more than three candidates. Small graphs and usable cached profiles can finish selection earlier. Required native startup and worker teardown have their own deadlines. On a cluster catalog miss, the coordinator can try smaller source batches on the admitted segmented backend and transport. Trials run in separate native processes using each rank's physical free VRAM and cold reserve. The selector compares the same committed BFS prefix and admits any selected batch again for the resident workers. A plan with a confirmed pilot prefix can run without a speed comparison. A failed or untested default cannot replace a measured plan after an inconclusive comparison. A refusal raises `NativeSelectionError` with its reason and the candidate evidence in `.selection`. Every trial process must exit before the next trial or production can start. Count-only `balanced` execution trials without a certified layer forecast can request a collective stop ahead of the wall deadline. The selector compares committed layers after receiving reports from every rank. The trial receipt measures a cold batch comparison for its reported prefix. After a complete run confirms that prefix and the measured batch geometry, the same cluster session can reuse the selection. It runs fresh admission against current memory and reports `REUSED_MEASURED_EXTERNAL_BATCH_PROFILE` when it skips the pilots.
+The `tune="auto"` selector reserves up to 110 seconds for profile admission
+and comparison, subject to the caller's deadline. It protects one complete
+comparison and prices follow-up launches from the wall times of this call.
+The [pilot policy](committed-pilot-pricing.md) describes how admissible
+controls, useful work and retained results affect the depth and the number
+of fresh launches. Small graphs and usable cached profiles can finish selection earlier. Required native startup and worker teardown have their own deadlines. On a cluster catalog miss, the coordinator can try smaller source batches on the admitted segmented backend and transport. Trials run in separate native processes using each rank's physical free VRAM and cold reserve. The selector compares the same committed BFS prefix and admits any selected batch again for the resident workers. A plan with a confirmed pilot prefix can run without a speed comparison. A failed or untested default cannot replace a measured plan after an inconclusive comparison. A refusal raises `NativeSelectionError` with its reason and the candidate evidence in `.selection`. Every trial process must exit before the next trial or production can start. Count-only `balanced` execution trials without a certified layer forecast can request a collective stop ahead of the wall deadline. The selector compares committed layers after receiving reports from every rank. The trial receipt measures a cold batch comparison for its reported prefix. After a complete run confirms that prefix and the measured batch geometry, the same cluster session can reuse the selection. It runs fresh admission against current memory and reports `REUSED_MEASURED_EXTERNAL_BATCH_PROFILE` when it skips the pilots.
 
 With multiple GPUs and no eligible ranked or orbit candidate, the same portfolio can compare segmented hash configurations with different logical shard counts and source batch sizes. It derives these candidates from the live graph admission and compares them within the existing startup budget. Ranks verify the requested geometry before a candidate can enter the timing comparison. Production rechecks admission for the selected geometry.
 
@@ -385,12 +390,12 @@ an untested candidate or an inconsistent depth cannot trigger this shortcut.
 Production still checks available memory before allocating its own arenas.
 
 For a wide counts portfolio with a measured, reusable complete winner and
-all its controls, each new finalist gets at most twice the winner's wall
-time, with a 5.5 s minimum allowance when the remaining budget permits.
+all its controls, the allowance for a new finalist uses the winner's native
+time plus the largest measured launch overhead on the same complete graph.
 The original selection deadline still applies. The timing limit in
 `screening.finalist_budget` excludes cleanup after a deadline.
 See the [installed-package comparisons](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/507921e116b1417c23c4844a171dcac876a8bdcb/docs/acceptance/2026-12-17-bounded-search-3060)
-for both the new launch order and the per-trial time limit.
+for the historical launch order and per-trial time limit.
 
 For a local full comparison, the session can return the winning
 pilot's own output. It holds up to two complete coordinate results until
@@ -532,10 +537,12 @@ When a complete external `balanced` counts comparison favors the product
 prefilter, saturated transfers alone need not trigger three additional
 ownership trials. The selector records `joint_delegation_deferred` for
 an unfavorable transfer comparison or an unconfirmed gain on the busy
-layers. With a positive result it may still defer those trials when
-twice the measured saving is below the gap to the winner. Inspect
-`joint_probe_cost` for the three measured times. This scheduling heuristic
-leaves the speed of the skipped plans unknown.
+layers. A positive result from delegation does not establish how much
+migration could save. For a complete comparison, `joint_probe_cost`
+multiplies the observed startup range by the number of fresh members of
+the joint comparison. If even its lower estimate consumes the incumbent
+traversal, that optional group is deferred. This forecast leaves the speed
+of the skipped plans unknown.
 [Two-rank measurements](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/6f143b33f6d0a9d04e48d69072da2bd10e71a6ca/docs/acceptance/2026-12-18-resident-coordinator)
 include both the skewed and even workloads.
 

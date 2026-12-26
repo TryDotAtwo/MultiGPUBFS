@@ -63,3 +63,45 @@ used controlled native buffer writes and the real Python cancellation
 callback. It establishes the decision and forwarding behavior only.
 The GPU capacity comparison at 4df550d predates this change and does not
 calibrate the model.
+
+## Scheduling the ordinary execution comparison
+
+The [selector](../multigpubfs/execution_selection.py) has to decide which
+legal observations it can afford before comparing their results.
+
+* The caller owns the hard deadline. The transport receipt keeps checkpoints
+  through 64 expansions. An explicit depth stays a cap unless the caller
+  supplies the certified extension curve. The CPU prefix is computed once.
+* The existing paired timing comparison splits at the middle commit. The
+  first proposed depth is the first for which both halves can cover the
+  existing timing minimum of 4,096 expanded parents. Future widths use a
+  plateau at the last observed width. For exact counts, the empty expansion
+  can end the observation earlier. Neither forecast qualifies an actual
+  sample. Observed, matched native work still decides comparability.
+* Before launch prices exist, the first comparison includes the reference
+  and enough room for the largest applicable set of dependent controls.
+  Capacity comparison also protects a speed witness. An indivisible
+  comparison needs only one round unless more certified work is available.
+* Fresh calls consume wall time, including startup. Reuse does not consume a
+  launch. If the rest of the catalogue and replay cannot fit at the slowest
+  measured price, the next alternatives compete for the remaining time.
+  A timeout supplies a cost floor when no completed price exists.
+  A resource refusal alone supplies no speed or cost for a viable plan.
+* The posterior for a matched pair, when available, prices the optional
+  alternatives before the final allocation. Shared controls count once.
+  A new shortlist does not transfer performance between incompatible runs.
+  `screen_plan` and `followup_budget` expose the corresponding decisions.
+* Cluster sequence numbers cover at most one screen and one further
+  observation per external candidate. A sensitive pair can be rechecked
+  only if neither member has already been replayed. This is a protocol
+  bound. It does not direct the selector to use the available launches.
+
+These timing scenarios remain uncalibrated. Timings for the earlier GPU
+capacity experiment provide no measurement of this scheduling change.
+
+[Selector contracts](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51969001503)
+exercise the ordinary caller with a controlled clock. With the same six
+candidates and eight seconds, a 0.25 s launch leaves room for all six in
+the second comparison and a 1.5 s launch leaves room for three. Both
+retain the reference and the measured winner. A separate certified curve
+allows deeper comparison within eight seconds. These are decision tests.

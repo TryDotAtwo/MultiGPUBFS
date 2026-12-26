@@ -250,6 +250,10 @@ models below retain their own assumptions.
 
 ### Pricing a retry after a time limit
 
+The branch now uses [committed-block pricing](committed-pilot-pricing.md)
+for fresh attempts and live continuation. The measurements and the
+discrete model below describe the historical builds in the tables.
+
 The balanced and maxmemory selectors can try to finish a counts-only
 pilot in a certified, fully allocated arena. In 852f8a2 the initial
 5.5 s attempt keeps the previous eligibility rules. Early estimates
@@ -258,8 +262,8 @@ suppressed cheap completions on two matching graphs, increasing API
 time from 2.86 to 58.62 s and from 5.40 to 45.17 s. Sparse layers were
 poor predictors of dense traversal speed.
 
-A soft timeout can return actual committed layers. Given a matching
-certified domain, `completion_retry` divides that work into two blocks
+A soft timeout can return actual committed layers. In 852f8a2, given a matching
+certified domain, `completion_retry` divided that work into two blocks
 of roughly equal numbers of expanded states. The first sets the time
 scale. The second updates a discrete distribution of per-state costs.
 An optional fresh launch must have positive expected savings under two
@@ -268,7 +272,7 @@ The model charges the whole restart. Only verified exhaustion can
 replace production. The price of continuing the screen is estimated
 from remaining cold slots and the measured first launch. This estimate
 is uncalibrated. No graph names, benchmark answers or GPU names enter
-the decision. Production currently uses one-step decisions. Conditional
+the decision. That build used one-step decisions. Conditional
 two-probe planning is covered by model tests only.
 
 The table gives elapsed seconds for the public balanced counts API on
@@ -300,8 +304,9 @@ and [reflection and two swaps](https://huggingface.co/datasets/TryDotAtwo/MultiG
 
 ### Keeping a live traversal at the observation deadline
 
-In local balanced counts, a certified fixed allocation with a synchronous
-commit callback can price an extension before releasing its frontier.
+In the historical local balanced counts comparison below, a certified fixed
+allocation with a synchronous commit callback could price an extension
+before releasing its frontier.
 The callback uses two committed blocks and charges replay to the stop
 branch. Only a positive estimated gain under both noise assumptions
 extends the soft deadline, once, inside the original screening budget.
