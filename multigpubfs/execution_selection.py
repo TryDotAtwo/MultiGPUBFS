@@ -6095,7 +6095,7 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
             record["reason"] = "NO_POSITIVE_FEASIBLE_TRIAL"
             snapshots.setdefault(field, record)
             break
-        snapshots[field] = record
+        snapshots.setdefault(field, record)
         attempted.add((trials, target))
         domain = evidence["selected_fixed_domain"]["domain"]
         winner, other = _compare_execution(
@@ -6115,6 +6115,9 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
             "attempts", "coordinate_layout_comparisons", "resident_layout_offer", "status", "seconds"
         ) if k in secondary}
         if promote:
+            # A later non-winning reverse probe on another geometry must
+            # not erase the actual source of the active program or batch.
+            snapshots[field] = record
             selected = winner
             evidence = dict(other, candidates=evidence["candidates"], excluded=evidence.get("excluded", {}),
                             dense_plan_recipes=evidence["dense_plan_recipes"],
