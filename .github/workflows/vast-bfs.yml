@@ -28,6 +28,9 @@ jobs:
           ref: ${{ env.AFTER_SHA }}
           path: after
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
       - name: Recover the verified CLI if the build artifact is still available
         env:
           GH_TOKEN: ${{ github.token }}

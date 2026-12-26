@@ -1,0 +1,161 @@
+"""One run, one lease. A second GitHub runner owns the cleanup deadline."""
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+from provider import (API, GITHUB, VAST, POLL, RESERVE, REPO, choose, cost, endpoint, launch_body,
+                      number, owned, release, seconds, shape)
+from transport import Remote
+
+# 4 traversals of up to 600s, up to 110s selection each, warmups and
+# provisioning. The final three minutes are for retrieving partial results.
+LEASE_SECONDS = 64 * 60
+FETCH = 180
+PROVISION = 600
+OBSERVE_LATE_CREATE = 90
+MAX_RUN_USD = Decimal("1")
+ARMED = "Hold the independent cleanup deadline"
+
+
+def job(gh, run, name, end):
+    jobs = gh.call(f"runs/{run}/jobs?per_page=100", end)["jobs"]
+    return next((j for j in jobs if j["name"] == name), {})
+
+
+def guard_ready(gh, run, end):
+    while True:
+        guard = job(gh, run, "watch", end)
+        if guard.get("status") == "completed":
+            raise RuntimeError("cleanup guard exited before create")
+        if any(step["name"] == ARMED and step["status"] == "in_progress" for step in guard.get("steps", [])):
+            return
+        time.sleep(min(5, seconds(end)))
+
+
+def watch(api, gh, run, label, kill_at, *, pause=time.sleep):
+    # No dependency on a file, job output or credential supplied by the
+    # renting process. Still runs when creation succeeds but the reply is lost.
+    while time.time() < kill_at:
+        try:
+            owner = job(gh, run, "owner", min(kill_at, time.time() + 60))
+            if owner.get("status") == "completed":
+                # A successful owner has already verified deletion.
+                late = 0 if owner.get("conclusion") == "success" else OBSERVE_LATE_CREATE
+                return release(api, label, kill_at + RESERVE,
+                               discovery_until=min(kill_at, time.time() + late), pause=pause)
+        except (OSError, RuntimeError, KeyError):
+            pass  # Keep the provider deadline even if GitHub is temporarily unavailable.
+        pause(min(30, max(0, kill_at - time.time())))
+    return release(api, label, kill_at + RESERVE, discovery_until=kill_at + OBSERVE_LATE_CREATE, pause=pause)
+
+
+def atomic(folder, filename, evidence):
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / (filename + ".part")
+    tmp.write_text(json.dumps(evidence, indent=2))
+    tmp.replace(folder / filename)
+
+
+def check_live(row, offer, horizon, limit):
+    if not shape(row) or row.get("machine_id") != offer["machine_id"] or row.get("is_bid") is True:
+        raise RuntimeError("provider substituted a machine or instance type")
+    # The v1 instance response can omit the bandwidth prices. Keep the
+    # accepted offer's transfer terms and check the live rental and disk.
+    quote = dict(offer, dph_total=row["dph_total"], storage_cost=row["storage_cost"])
+    for field in ("inet_down_cost", "inet_up_cost"):
+        if row.get(field) is not None:
+            quote[field] = row[field]
+    if cost(quote, horizon) > limit:
+        raise RuntimeError("live price exceeds reserved amount")
+
+
+def connect(api, label, contract, offer, key, started, kill_at, limit, trace):
+    end = min(kill_at - FETCH, started + PROVISION)
+    while True:
+        row = owned(api, label, end, contract)
+        if row and row.get("actual_status") in ("offline", "exited", "stopped", "error"):
+            raise RuntimeError("lease failed to start")
+        if row and row.get("actual_status") == "running":
+            check_live(row, offer, kill_at + RESERVE - started, limit)
+            trace["live_hourly_usd"] = str(number(row["dph_total"]))
+            try:
+                client = Remote("root", endpoint(row), key)
+                if client.ready(min(end, time.time() + POLL)):
+                    return client
+            except (TimeoutError, RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError, IndexError):
+                pass
+        time.sleep(min(POLL, seconds(end)))
+
+
+def provision(api, label, stage, output, kill_at, limit, key, public):
+    if not 0 < limit <= MAX_RUN_USD:
+        raise ValueError("allocation outside the authorized trial")
+    begin = int(time.time())
+    if not PROVISION < kill_at - begin <= LEASE_SECONDS:
+        raise RuntimeError("invalid or stale deadline")
+    request_end = min(kill_at - FETCH, begin + 120)
+    if owned(api, label, request_end) is not None:
+        raise RuntimeError("already provisioned")
+    horizon = kill_at + RESERVE - begin
+    estimate, offer = choose(api, request_end, horizon, limit)
+    image = json.loads((stage / "binding.json").read_text())["image"]
+    body = launch_body(image, label, public, kill_at)
+    trace = dict(label=label, offer=offer["id"], machine=offer["machine_id"], image=image,
+                 hourly_usd=str(number(offer["dph_total"])), estimated_max_usd=str(estimate),
+                 reserved_usd=str(limit), start=begin, destroy_by=kill_at, billing="NOT_RECONCILED")
+    atomic(output, "lease.json", trace)
+    contract = None
+    try:
+        result = api.call(f'v0/asks/{offer["id"]}/', request_end, "PUT", body)
+        value = result.get("new_contract")
+        if type(value) is not int or value <= 0:
+            raise RuntimeError("create not confirmed")
+        contract = value
+        trace["contract"] = contract
+        atomic(output, "lease.json", trace)
+        client = connect(api, label, contract, offer, key, begin, kill_at, limit, trace)
+        print("BOUND", label, contract, trace["live_hourly_usd"], flush=True)
+        client.execute(stage, output / "paired.tgz", label, contract, kill_at, kill_at - FETCH, "gpu")
+    finally:
+        identity = release(api, label, kill_at + RESERVE, contract=contract,
+                           discovery_until=time.time() + OBSERVE_LATE_CREATE)
+        trace.update(contract=identity, absent_at=int(time.time()))
+        atomic(output, "lease.json", trace)
+
+
+def main(command):
+    run = int(os.environ["GITHUB_RUN_ID"])
+    revision = os.environ["GITHUB_SHA"]
+    label = f"mgbfs-{run}-{revision[:12]}"
+    if (os.environ["GITHUB_REPOSITORY"] != REPO or os.environ["GITHUB_RUN_ATTEMPT"] != "1"
+            or os.environ["GITHUB_EVENT_NAME"] != "push" or os.environ.get("AUTHORIZED") != "true"):
+        raise RuntimeError("not an authorized launch")
+    api = API(VAST, os.environ.pop("VAST_API_KEY"))
+    gh = API(GITHUB, os.environ.pop("GH_TOKEN"))
+    kill_at = int(os.environ["KILL_AT"])
+    if command == "watch":
+        watch(api, gh, run, label, kill_at)
+    elif command == "owner":
+        guard_ready(gh, run, min(kill_at - PROVISION, time.time() + 300))
+        root = Path(os.environ["RUNNER_TEMP"])
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "id"
+            subprocess.run(["ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", str(key)], check=True)
+            public = " ".join(key.with_suffix(".pub").read_text().split()[:2])
+            provision(api, label, root / "bundle", root / "trial", kill_at,
+                      number(os.environ["ALLOCATION"]), key, public)
+    elif command == "cleanup":
+        # Backup for a killed controller. The independent watcher also
+        # reconciles late visibility if the charge was not acknowledged.
+        release(api, label, max(kill_at + RESERVE, time.time() + 120))
+    else:
+        raise ValueError("unknown operation")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

@@ -118,7 +118,7 @@ class Remote:
             result = out.read(max_bytes + 1)
             if response.returncode or len(result) > max_bytes:
                 err.seek(0)
-                tail = err.read(8192).splitlines()[-2:]
+                tail = err.read(8192).splitlines()[-10:]
                 for line in tail:
                     if not PRIVATE.search(line):
                         print("Remote diagnostic:", ascii(line[:200]), flush=True)

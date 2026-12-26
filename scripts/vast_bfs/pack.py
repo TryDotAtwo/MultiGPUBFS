@@ -69,6 +69,8 @@ def make(root, dest):
         spec[name] = commit
         subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(stage / name), "."],
                        cwd=source, check=True)
+        if len(list((stage / name).glob("multigpubfs-*.whl"))) != 1:
+            raise RuntimeError("expected one MultiGPUBFS wheel per revision")
     bench = stage / "bench"
     bench.mkdir()
     for name in BENCH:
