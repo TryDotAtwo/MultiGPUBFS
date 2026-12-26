@@ -81,7 +81,7 @@ def test_catalog_respects_negotiated_abi_and_operator():
         assert row.recipe.proposal["bounds"]["qualifies"]
         assert row.memory.workers.dense_mixed_interval == "1"
         assert "bitmap_owner_layout" not in row.memory.launch_options
-        assert not memory.admission_only_execution_eligible(key)
+        assert not selection.admission_only_execution_eligible(key)
 
 
 def test_layout_value_charges_replay_and_distinguishes_domain_from_remaining_work():
