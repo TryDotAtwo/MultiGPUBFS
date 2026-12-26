@@ -195,11 +195,12 @@ if pairs:
 
 def paired(envs, end, libraries, config):
     from verify_unitriangular import verify
+    permutation = config.get("workload") == "permutation"
     summary = {}
     for preset in PRESETS:
         rows = []
         audits = []
-        key = f"ut-{DIMENSION}-{MODULUS}-{preset}"
+        key = f"permutation-{preset}" if permutation else f"ut-{DIMENSION}-{MODULUS}-{preset}"
         for name in BOTH:
             cwd = OUT / name
             cwd.mkdir(exist_ok=True)
@@ -209,17 +210,23 @@ def paired(envs, end, libraries, config):
                 args.append("--cayleypy")
             if name == "after":
                 args.extend(["--reference", str(OUT / "before")])
+            if permutation:
+                args = [sys.executable, str(ROOT / "bench/permutation_pair.py"), preset, str(TRAVERSAL_LIMIT)]
             run(args, end, env=envs[name], cwd=cwd)
             path = cwd / (key + ".json")
             row = json.loads(path.read_text())
-            if config.get("axis") == "cuda" and not (row.get("cuda_library_sha256") and row.get("native_sha256")):
+            if (permutation or config.get("axis") == "cuda") and not (
+                    row.get("cuda_library_sha256") and row.get("native_sha256")):
                 raise RuntimeError("missing installed runtime identity in GPU report")
             if row.get("cuda_library_sha256") and row["cuda_library_sha256"] != libraries[name]:
                 raise RuntimeError("loaded another CUDA library")
             loaded = config["new_cli_sha256"]
             if row.get("native_sha256") and row["native_sha256"] != loaded:
                 raise RuntimeError("loaded another executable")
-            audit = verify(path, DIMENSION, MODULUS)
+            audit = row["audit"] if permutation else verify(path, DIMENSION, MODULUS)
+            if permutation and rows and (rows[0]["graph"] != row["graph"] or
+                    rows[0]["layer_sizes"][:len(row["layer_sizes"])] != row["layer_sizes"][:len(rows[0]["layer_sizes"])]):
+                raise ValueError("mismatched permutation pair")
             rows.append(row)
             audits.append(audit)
             choice = row["execution_selection"] or {}
@@ -244,7 +251,9 @@ def paired(envs, end, libraries, config):
             # sampled states have already been checked by verify().
             matching = audits[0]["sample_sha256"] == audits[1]["sample_sha256"]
             same_layout = summary["before-" + preset]["actual_layout"] == summary["after-" + preset]["actual_layout"]
-            if not matching and (same_layout or any(a["all_rows_sampled"] for a in audits)
+            if permutation and not matching and all(a["all_rows_sampled"] for a in audits):
+                raise ValueError("distinct complete terminal sets")
+            if not permutation and not matching and (same_layout or any(a["all_rows_sampled"] for a in audits)
                                  or audits[0]["sampled_rows"] != audits[1]["sampled_rows"]
                                  or not all(a["terminal_equals_projection_boundary_by_count"] for a in audits)):
                 raise ValueError("terminal sets or samples disagree without a proof")

@@ -82,12 +82,12 @@ with tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz') as tf:
 """
 ALLOWED = re.compile(
     r"(?:status|source|hardware|comparison)\.json|"
-    r"(?:before|after)/ut-\d+-\d+-(?:balanced|maxmemory)(?:\.json|/run-[\w.-]+/result/(?:report|states)\.json)")
+    r"(?:before|after)/(?:ut-\d+-\d+|permutation)-(?:balanced|maxmemory)(?:\.json|/run-[\w.-]+/result/(?:report|states)\.json)")
 PRIVATE = re.compile(rb"(?i)(?:hf_[A-Za-z0-9]{20}|gh[pousr]_[a-z0-9]{18}|github_pat_|Bearer\s|PRIVATE KEY|"
                      rb"/root/|@vast|private_key|CONTAINER_API_KEY|VAST_API_KEY|[a-z0-9+-]+://|ssh-ed25519|GPU-[a-f0-9]{8}-)")
 
 
-def write_evidence(raw, output, mode):
+def write_evidence(raw, output, mode, workload="unitriangular"):
     """Never extract remote paths. Strip untrusted tar metadata and retain JSON only."""
     size, records = 0, {}
     if len(raw) > MAX_RESULT:
@@ -112,7 +112,8 @@ def write_evidence(raw, output, mode):
         for preset in PRESETS:
             for stage in ("before", "after"):
                 key = f"{stage}-{preset}"
-                if key not in manifest or f"{stage}/ut-{DIMENSION}-{MODULUS}-{preset}.json" not in records:
+                prefix = "permutation" if workload == "permutation" else f"ut-{DIMENSION}-{MODULUS}"
+                if key not in manifest or f"{stage}/{prefix}-{preset}.json" not in records:
                     raise ValueError("incomplete paired traversal evidence")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(output, "x:gz") as tar:
@@ -231,7 +232,7 @@ class Remote:
                 time.sleep(min(15 if mode=="gpu" else 1,remaining))
         finally:
             raw = self.exchange([PYTHON, "-c", COLLECT, root], kill_at, max_bytes=MAX_RESULT)
-            status = write_evidence(raw, output, mode)
+            status = write_evidence(raw, output, mode, binding.get("workload", "unitriangular"))
             print("RETRIEVED", mode, status["phase"], output.stat().st_size, flush=True)
         if status["phase"] != "finished":
             raise RuntimeError("incomplete workload")

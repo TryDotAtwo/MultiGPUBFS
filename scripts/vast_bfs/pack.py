@@ -86,6 +86,10 @@ def make(root, dest):
     if axis not in ("policy", "cuda"):
         raise ValueError("unknown comparison axis")
     spec["axis"] = axis
+    workload = os.environ.get("PAIR_WORKLOAD", "unitriangular")
+    if workload not in ("unitriangular", "permutation"):
+        raise ValueError("unknown paired workload")
+    spec["workload"] = workload
     inputs = ["git", "ls-tree", "HEAD", "--", "crates", "Cargo.toml", "Cargo.lock", ".cargo"]
     if axis == "policy":
         inputs.append("cuda")
@@ -137,6 +141,8 @@ def make(root, dest):
     bench.mkdir()
     for name in BENCH:
         shutil.copyfile(root / "after/benchmarks/preset-capacity" / name, bench / name)
+    if workload == "permutation":
+        shutil.copyfile(HERE.parents[1] / "benchmarks/preset-capacity/permutation_pair.py", bench / "permutation_pair.py")
     shutil.copyfile(HERE / "worker.py", stage / "worker.py")
     if os.environ.get("CHECK_PRODUCT_QUEUES") == "true":
         shutil.copyfile(HERE.parent / "validation/product_queue_consumer.py", stage / "product_queue_consumer.py")
@@ -176,6 +182,7 @@ if __name__ == "__main__":
         spec = json.loads((destination / "binding.json").read_text())
         if (any(spec.get(side) != os.environ[side.upper() + "_SHA"] for side in ("before", "after"))
                 or spec.get("axis", "policy") != os.environ.get("PAIR_AXIS", "policy")
+                or spec.get("workload", "unitriangular") != os.environ.get("PAIR_WORKLOAD", "unitriangular")
                 or bool(spec.get("product_queue_consumer")) != (os.environ.get("CHECK_PRODUCT_QUEUES") == "true")
                 or (not spec.get("shared_native") and spec.get("axis") != "cuda")
                 or hashlib.sha256((destination / "payload.tgz").read_bytes()).hexdigest() != spec["payload_sha256"]):

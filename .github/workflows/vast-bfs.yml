@@ -7,9 +7,11 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: ad68747886894e929ae2ec7d6ed7fc4afbddd09a
-  AFTER_SHA: d89ecdd1495e8d04849e7bef068df91c3382e818
-  PAIR_AXIS: cuda
+  BEFORE_SHA: a60e4c640e2167025355eae14182a57e9a4c9153
+  AFTER_SHA: 3ae25cb73f7078f898b1a91bc416fba7d4ef35f8
+  PAIR_AXIS: policy
+  PAIR_WORKLOAD: permutation
+  CONTROL_WHEEL: https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-cli-603662d06bf6/multigpubfs-0.2.0.dev77-py3-none-any.whl#sha256=b34b369e64a7d4a8442a794e6ae3bad2b8b4a0bb9d954a6b60aa772dc1bb19eb
 jobs:
   prepare:
     environment: bfs-remote
@@ -67,10 +69,17 @@ jobs:
           site = Path(os.environ["RUNNER_TEMP"]) / "frontend"
           dependencies(site, time.time()+600)
           sys.path[:0] = [str(site), str(Path("after").resolve()), str(Path("after/benchmarks/preset-capacity").resolve())]
-          from unitriangular import graph, cayley_case
-          for d, q in ((4, 3), (DIMENSION, MODULUS)):
-              cayley_case(graph(d, q))
-              print("CAYLEY_DEFINITION_OK", d, q)
+          if os.environ.get("PAIR_WORKLOAD") == "permutation":
+              sys.path.insert(0, str(Path("benchmarks/preset-capacity").resolve()))
+              from permutation_pair import graph, convert
+              for d, q in ((7, 2), (13, 1)):
+                  convert(graph(d, q))
+                  print("CAYLEY_DEFINITION_OK", d, q)
+          else:
+              from unitriangular import graph, cayley_case
+              for d, q in ((4, 3), (DIMENSION, MODULUS)):
+                  cayley_case(graph(d, q))
+                  print("CAYLEY_DEFINITION_OK", d, q)
           PY
       - name: Bind the immutable bundle for the hosted check and the worker
         id: bundle
