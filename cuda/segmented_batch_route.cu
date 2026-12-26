@@ -1028,6 +1028,15 @@ struct EndpointLaunchV1 {
 };
 static_assert(sizeof(EndpointLaunchV1) == 13 * sizeof(uint32_t));
 
+// Optional dense push on a private, cleared future bank. The transient
+// acceptance counter is separate from every ordinary RX owner counter.
+struct EndpointClaimV1 {
+    uint64_t *visited, *frontier;
+    uint32_t* accepted;
+    uint32_t banks, rank;
+};
+static_assert(sizeof(EndpointClaimV1) == 32);
+
 namespace {
 
 // If all N labelled outputs survive, their array has two known endpoints.
@@ -1035,8 +1044,9 @@ namespace {
 // interior buckets this fills the compact concatenation without a sort.
 // With one bucket the original ordinal is already its output position.
 // The radix of the graph does not enter this argument.
-template<bool Mixed, bool Interval, bool Weighted = false>
-__global__ void dense_endpoint_product_ranks(DenseProductRankArgs product, const uint64_t* ends) {
+template<bool Mixed, bool Interval, bool Weighted, bool Claim>
+__global__ void dense_endpoint_product_ranks(DenseProductRankArgs product, const uint64_t* ends,
+                                             EndpointClaimV1 claim) {
     const auto args = product.base;
     const uint32_t rows = args.parents * product.generators;  // host checked < INT_MAX
     const uint32_t lane = threadIdx.x & 31u;
@@ -1084,6 +1094,43 @@ __global__ void dense_endpoint_product_ranks(DenseProductRankArgs product, const
                 target = args.owner_map ? args.owner_map[owner] : owner;
             }
             if (!valid || !in_domain || target >= args.world) atomicOr(args.error, 8u);
+            if constexpr (Claim) {
+                // No queue can overflow: the host admitted all N rows. The
+                // local branch consumes its logical span without storing it.
+                // The other span is still contiguous at the opposite end.
+                const bool local_destination = target == claim.rank;
+                const unsigned here = __ballot_sync(active, local_destination);
+                if (local_destination) {
+                    if (!single && lane == unsigned(__ffs(int(here)) - 1))
+                        atomicAdd(args.counts + claim.rank, __popc(here));
+                    // For intervals id already contains the logical residue.
+                    // Weighted queues carry the unpermuted global rank.
+                    const uint64_t mine = Weighted ? id - begin : id / args.world;
+                    if (!valid || !in_domain || mine >= args.owner_rows ||
+                        (Weighted ? target != args.owner : id % args.world != args.owner)) {
+                        atomicOr(args.error, 8u);
+                    } else if (mgbfs_dense_try_mark(claim.visited, claim.frontier, claim.banks, mine)) {
+                        // At most N < INT_MAX successes per tile, including all labels.
+                        const unsigned won = __activemask();
+                        if (lane == unsigned(__ffs(int(won)) - 1))
+                            atomicAdd(claim.accepted, __popc(won));
+                    }
+                    continue;
+                }
+                // One shard and at most two endpoints leave just one peer.
+                // Invalid inputs still report a status; no out-of-range access.
+                if (single) continue;
+                const unsigned other = active ^ here;
+                const uint32_t leader = __ffs(int(other)) - 1;
+                const uint32_t n = __popc(other);
+                const uint32_t peer = 1 - claim.rank;
+                uint32_t offset = 0;
+                if (lane == leader) offset = atomicAdd(args.counts + peer, n);
+                offset = __shfl_sync(other, offset, leader);
+                const uint32_t start = peer ? rows - offset - n : offset;
+                args.output[start + __popc(other & ((1u << lane) - 1))] = {id, 0, 0, 0, 0, 0};
+                continue;
+            }
             if (single) {
                 args.output[gen * args.parents + parent] = {id, 0, 0, 0, 0, 0};
                 continue;
@@ -1468,14 +1515,14 @@ struct EndpointResources {
     std::unique_ptr<uint32_t[]> active;
 };
 
-template<bool Mixed, bool Interval, bool Weighted>
+template<bool Mixed, bool Interval, bool Weighted, bool Claim>
 cudaError_t endpoint_resources(int device, EndpointResources& table) {
     if (table.device == device) return cudaSuccess;
     cudaDeviceProp gpu{};
     auto status = cudaGetDeviceProperties(&gpu, device);
     if (status != cudaSuccess) return status;
     cudaFuncAttributes fn{};
-    status = cudaFuncGetAttributes(&fn, dense_endpoint_product_ranks<Mixed, Interval, Weighted>);
+    status = cudaFuncGetAttributes(&fn, dense_endpoint_product_ranks<Mixed, Interval, Weighted, Claim>);
     if (status != cudaSuccess) return status;
     // __ballot_sync's uint32_t mask and the kernel lane extraction agree.
     if (gpu.warpSize != std::numeric_limits<uint32_t>::digits ||
@@ -1496,7 +1543,7 @@ cudaError_t endpoint_resources(int device, EndpointResources& table) {
     for (uint32_t i = 0; i < widths; ++i) {
         int active = 0;
         status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active,
-            dense_endpoint_product_ranks<Mixed, Interval, Weighted>, (i + 1) * table.warp, 0);
+            dense_endpoint_product_ranks<Mixed, Interval, Weighted, Claim>, (i + 1) * table.warp, 0);
         if (status != cudaSuccess) return status;
         table.active[i] = uint32_t(active);
     }
@@ -1504,16 +1551,17 @@ cudaError_t endpoint_resources(int device, EndpointResources& table) {
     return cudaSuccess;
 }
 
-template<bool Mixed, bool Interval, bool Weighted = false>
+template<bool Mixed, bool Interval, bool Weighted, bool Claim>
 int launch_endpoint(const DenseProductRankArgs& product, const uint64_t* ends,
-                    cudaStream_t stream, bool wide, EndpointLaunchV1* receipt) {
+                    cudaStream_t stream, bool wide, EndpointLaunchV1* receipt,
+                    EndpointClaimV1 claim) {
     // Cache hardware facts only, separately for each compiled function.
     // Neither a measured rate nor a winner survives in this cache.
     static thread_local EndpointResources table;
     int device;
     auto status = cudaGetDevice(&device);
     if (status != cudaSuccess) return int(status);
-    status = endpoint_resources<Mixed, Interval, Weighted>(device, table);
+    status = endpoint_resources<Mixed, Interval, Weighted, Claim>(device, table);
     if (status != cudaSuccess) return int(status);
     const uint32_t parents = product.base.parents;
     EndpointLaunchV1 result{table.sm, table.warp, table.max_grid, table.max_threads,
@@ -1540,11 +1588,20 @@ int launch_endpoint(const DenseProductRankArgs& product, const uint64_t* ends,
     if (!result.compact) return int(cudaErrorInvalidConfiguration);
     result.threads = wide ? result.wide : result.compact;
     result.blocks = std::min(1 + (parents - 1) / result.threads, table.max_grid);
-    dense_endpoint_product_ranks<Mixed, Interval, Weighted>
-        <<<result.blocks, result.threads, 0, stream>>>(product, ends);
+    dense_endpoint_product_ranks<Mixed, Interval, Weighted, Claim>
+        <<<result.blocks, result.threads, 0, stream>>>(product, ends, claim);
     status = cudaGetLastError();
     if (status == cudaSuccess && receipt) *receipt = result;
     return int(status);
+}
+
+template<bool Mixed, bool Interval, bool Weighted = false>
+int endpoint_dispatch(const DenseProductRankArgs& product, const uint64_t* ends,
+                      cudaStream_t stream, bool wide, EndpointLaunchV1* receipt,
+                      const EndpointClaimV1* claim) {
+    if (claim)
+        return launch_endpoint<Mixed, Interval, Weighted, true>(product, ends, stream, wide, receipt, *claim);
+    return launch_endpoint<Mixed, Interval, Weighted, false>(product, ends, stream, wide, receipt, {});
 }
 
 template<bool Weighted = false, class Prepare>
@@ -1554,7 +1611,8 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
                             const DenseProductRankArgs* product = nullptr,
                             bool mixed_product = false,
                             const uint64_t* product_ends = nullptr,
-                            bool wide = false, EndpointLaunchV1* receipt = nullptr) {
+                            bool wide = false, EndpointLaunchV1* receipt = nullptr,
+                            const EndpointClaimV1* claim = nullptr) {
     if (!generators || !args.world || args.world > 128 ||
         args.owner >= args.world || !args.shards || args.shards > 4096 || !args.queue_capacity ||
         !args.counts || !args.error)
@@ -1590,13 +1648,13 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
     if (product && !filtered && buckets <= 2) {
         if constexpr (Weighted) {
             if (!product_ends) return int(cudaErrorInvalidValue);
-            return launch_endpoint<true, false, true>(*product, product_ends, stream, wide, receipt);
+            return endpoint_dispatch<true, false, true>(*product, product_ends, stream, wide, receipt, claim);
         }
         if (!mixed_product)
-            return launch_endpoint<false, false>(*product, nullptr, stream, wide, receipt);
+            return endpoint_dispatch<false, false>(*product, nullptr, stream, wide, receipt, claim);
         if (args.rank_layout == mgbfs_bitmap_mixed_rank_interval)
-            return launch_endpoint<true, true>(*product, nullptr, stream, wide, receipt);
-        return launch_endpoint<true, false>(*product, nullptr, stream, wide, receipt);
+            return endpoint_dispatch<true, true>(*product, nullptr, stream, wide, receipt, claim);
+        return endpoint_dispatch<true, false>(*product, nullptr, stream, wide, receipt, claim);
     }
     auto* base = static_cast<char*>(scratch);
     auto* keys = reinterpret_cast<uint32_t*>(base + workspace.keys_in);
@@ -1666,7 +1724,8 @@ template<bool Mixed>
 int route_dense_product(
     const DenseProductRankArgs* input, void* scratch, size_t scratch_bytes,
     uint32_t max_output_rows, void* stream, DenseRoutePrefilter prefilter = {},
-    bool wide = false, EndpointLaunchV1* receipt = nullptr) {
+    bool wide = false, EndpointLaunchV1* receipt = nullptr,
+                            const EndpointClaimV1* claim = nullptr) {
     if (!input || !input->program || !input->base.domain ||
         (!Mixed && (input->base.domain & (input->base.domain - 1))))
         return int(cudaErrorInvalidValue);
@@ -1684,7 +1743,7 @@ int route_dense_product(
             }
             dense_prepare_product_ranks<Mixed><<<blocks, 256, 0, route_stream>>>(
                 *input, keys, origins, ids, nullptr);
-        }, prefilter, input, Mixed, nullptr, wide, receipt);
+        }, prefilter, input, Mixed, nullptr, wide, receipt, claim);
 }
 
 }  // namespace
@@ -1715,14 +1774,15 @@ extern "C" int mgbfs_segmented_compact_mixed_rank_v1(
 
 static int route_weighted_product(
     const DenseProductRankArgs* input, const uint64_t* owner_ends, void* scratch,
-    size_t scratch_bytes, uint32_t max_output_rows, void* stream, bool wide, EndpointLaunchV1* receipt) {
+    size_t scratch_bytes, uint32_t max_output_rows, void* stream, bool wide, EndpointLaunchV1* receipt,
+    const EndpointClaimV1* claim = nullptr) {
     if (!input || !input->program || !owner_ends) return int(cudaErrorInvalidValue);
     return launch_dense_rank_route<true>(input->base, input->generators, scratch, scratch_bytes,
         max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
             dense_prepare_product_ranks<true, false, true><<<blocks, 256, 0, route_stream>>>(
                 *input, keys, origins, ids, owner_ends);
-        }, {}, input, true, owner_ends, wide, receipt);
+        }, {}, input, true, owner_ends, wide, receipt, claim);
 }
 
 extern "C" int mgbfs_segmented_compact_mixed_weighted_rank_v1(
@@ -1748,6 +1808,31 @@ extern "C" int mgbfs_segmented_endpoint_launch_v1(
                                          stream, {}, wide, receipt);
     return route_dense_product<false>(input, scratch, scratch_bytes, max_output_rows,
                                       stream, {}, wide, receipt);
+}
+
+extern "C" int mgbfs_segmented_endpoint_claim_v1(
+    const DenseProductRankArgs* input, const uint64_t* owner_ends, uint32_t mixed,
+    void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream,
+    uint32_t wide, EndpointLaunchV1* receipt, const EndpointClaimV1* claim) {
+    // No partial side effects are permitted on capacity retry. Disallow
+    // filtered emissions, multiple shards or borrowed logical owners here.
+    if (!claim || !input || !claim->visited || !claim->frontier || !claim->accepted ||
+        !mgbfs_dense_banks(claim->banks) || claim->rank >= input->base.world ||
+        input->base.shards != 1 || uint64_t(input->base.parents) * input->generators >
+            input->base.queue_capacity)
+        return int(cudaErrorInvalidValue);
+    if (!input || !receipt || mixed > 1 || wide > 1 || (owner_ends && !mixed) ||
+        uint64_t(input->base.world) * input->base.shards > 2)
+        return int(cudaErrorInvalidValue);
+    *receipt = {};
+    if (owner_ends)
+        return route_weighted_product(input, owner_ends, scratch, scratch_bytes,
+                                      max_output_rows, stream, wide, receipt, claim);
+    if (mixed)
+        return route_dense_product<true>(input, scratch, scratch_bytes, max_output_rows,
+                                         stream, {}, wide, receipt, claim);
+    return route_dense_product<false>(input, scratch, scratch_bytes, max_output_rows,
+                                      stream, {}, wide, receipt, claim);
 }
 
 // For this entrypoint only, parent_locals holds pre-expanded global u64
