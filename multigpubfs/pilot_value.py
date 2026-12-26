@@ -85,6 +85,112 @@ def choose_probe(weights, losses, probes, budget, *, horizon=2):
     return solve([i for i in range(n) if prior[i]], tuple(probes), budget, horizon)
 
 
+def _ratio_integrals(count, scale, limit):
+    """E[min(Y,limit)], P(Y<limit), E[Y; Y<limit] for one or two observations."""
+    if limit <= 0.:
+        return 0., 0., 0.
+    p = limit / (scale + limit)
+    if count == 1:
+        spent = scale * log1p(limit / scale)
+        return spent, p, max(0., spent - scale * p)
+    if count != 2:
+        raise ValueError("UNSUPPORTED_PAIRED_OBSERVATIONS")
+    return scale * p, p * (2 - p), scale * p * p
+
+
+def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds):
+    """Value a *decision* on a known layer curve, charging every fresh control.
+
+    The unknown Y is the challenger/leader duration ratio for the new
+    work. Conditional on it persisting, the selected suffix costs Y times
+    the leader's. If it is transient noise the experiment loses its cost.
+    This is a scheduling model. No full traversal speed is certified here.
+    """
+    from itertools import accumulate
+
+    if not (leader in finalists and len(finalists) > 1 and 0 < depth < ceiling <= len(sizes)
+            and isfinite(seconds) and seconds > 0):
+        return None
+    curve = (0, *accumulate(sizes))
+    rows = {r["candidate"]: r for r in attempts if r["candidate"] in finalists}
+    if set(rows) != set(finalists):
+        return None
+    slot = seconds / len(finalists)
+    for r in rows.values():
+        native, wall = r.get("native_seconds"), r.get("wall_seconds")
+        if (r.get("scope") != "MATCHED_PREFIX" or r.get("reason") != "PROFILE_LAYER_LIMIT"
+                or any(r.get(k) for k in ("comparison_excluded", "reused_full_pilot",
+                                          "external_trial_failure", "capacity_stop"))
+                or tuple(r.get("layer_sizes") or ()) != tuple(sizes[:depth+1])
+                or not all(type(v) in (float, int) and isfinite(v) and v > 0 for v in (native, wall))
+                or native > wall or wall > slot):
+            return None
+    blocks = {k: r.get("matched_commit_blocks") for k, r in rows.items()}
+    split = depth // 2
+    if not all(t and len(t) == 2 and all(isfinite(x) and x > 0 for x in t)
+               and sum(t) <= rows[k]["wall_seconds"] for k, t in blocks.items()):
+        # Missing timestamps do not create a second observation. An
+        # exact equal-work pair still gives one measured native ratio.
+        blocks = {k: [r["native_seconds"]] for k, r in rows.items()}
+    n = len(blocks[leader])
+    scenarios = [("whole", 1, 0)] if n == 1 else [("pooled", 2, 0), ("reset", 1, split)]
+    base = rows[leader]
+    future = curve[-1] - curve[depth]
+    if future <= 0:
+        return None
+    charges = sum(r["wall_seconds"] for r in rows.values())
+    best = None
+    for target in range(depth + 1, ceiling + 1):
+        more = curve[target] - curve[depth]
+        if more <= 0:
+            continue
+        for challenger in finalists:
+            if leader == challenger:
+                continue
+            values = {}
+            for name, count, start in scenarios:
+                measured = curve[depth] - curve[start]
+                if measured <= 0:
+                    return None
+                pace = {k: sum(t[-count:]) / measured for k, t in blocks.items()}
+                if any(rows[k]["wall_seconds"] + more * pace[k] > slot
+                       for k in rows if k != challenger):
+                    break
+                # Jeffreys scale prior over the positive relative duration,
+                # exactly as for rank_challengers. Integrate time up to
+                # cancellation. Credit a switch only when the entire new
+                # common prefix could actually beat the measured leader.
+                scale = sum(b / a for b, a in zip(blocks[challenger][-count:], blocks[leader][-count:]))
+                trial = more * pace[leader]
+                tail = future * pace[leader]
+                delta = base["native_seconds"] - rows[challenger]["native_seconds"]
+                if not all(isfinite(x) and x > 0 for x in (trial, tail, scale)):
+                    return None
+                cap = (slot - rows[challenger]["wall_seconds"]) / trial
+                spent, _, _ = _ratio_integrals(count, scale, cap)
+                _, wins, moment = _ratio_integrals(count, scale, min(cap, 1 + delta / trial))
+                # Value one named challenger without assuming independence
+                # between alternatives. The rest of the cohort, including
+                # the leader, is charged at the scenario's own observed pace.
+                gain = (delta + tail) * wins - tail * moment
+                charge = charges + spent * trial + more * sum(pace[k] for k in rows if k != challenger)
+                if not (isfinite(gain) and isfinite(charge)):
+                    return None
+                values[name] = dict(gain_seconds=gain, charged_seconds=charge, net_seconds=gain-charge)
+            if len(values) != len(scenarios):
+                continue
+            score = min(v["net_seconds"] for v in values.values())
+            # Equal value keeps the earlier (smaller) depth.
+            if best is None or score > best["net_seconds"]:
+                best = dict(depth=target, expanded_inputs=more, challenger=challenger, net_seconds=score,
+                            scenarios=values, remaining_inputs=future, replay_wall_seconds=charges)
+    if best is None:
+        return dict(probe=False, reason="CONTROL_REPLAY_OUTSIDE_BUDGET")
+    return dict(best, probe=best["net_seconds"] > 0,
+                reason="POSITIVE_REPLAY_VALUE" if best["net_seconds"] > 0 else "REPLAY_NOT_ECONOMIC",
+                model="certified_suffix_ratio_v1", calibration="UNVERIFIED")
+
+
 def _challenger_value(count, total, work, replay, incumbent, cap):
     """Expected gain from one more matched block after paying for prefix replay.
 
@@ -96,10 +202,7 @@ def _challenger_value(count, total, work, replay, incumbent, cap):
     # Predictive survival is (total / (total + y)) ** count. Integrate
     # survival up to the timeout, so the censored branch pays the full cap.
     deadline = (cap - replay) / work
-    if count == 1:
-        spent = total * log1p(deadline / total)
-    else:
-        spent = total * (deadline / (total + deadline))
+    spent, _, _ = _ratio_integrals(count, total, deadline)
     charge = min(cap, replay + work * spent)
 
     # Only a completed measurement can change the incumbent. After y the
@@ -112,13 +215,7 @@ def _challenger_value(count, total, work, replay, incumbent, cap):
         return -charge
     # Integrate gain on 0 < Y < cutoff. This prices the choice conditioned
     # on the observed duration rather than on the unobservable true rate.
-    p = cutoff / (total + cutoff)
-    if count == 1:
-        probability = p
-        moment = total * (log1p(cutoff / total) - p)
-    else:
-        probability = p * (2 - p)
-        moment = total * p * p
+    _, probability, moment = _ratio_integrals(count, total, cutoff)
     gain = probability * (available - work * total / count) - work * moment / count
     return max(0., gain) - charge
 

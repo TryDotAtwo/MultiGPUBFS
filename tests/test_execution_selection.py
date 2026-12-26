@@ -837,7 +837,10 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypat
     share = (seconds - 0.13 - 0.15) / 2
     affordable = [d for d in range(screen, hi+1)
                   if 0.15 * max(d/screen, cost[d]/cost[screen]) <= share]
-    assert deeper == max(affordable)
+    assert evidence["screening"]["certified_coverage_ceiling"] == max(affordable)
+    price = evidence["screening"]["certified_replay"]
+    assert price["probe"] and price["depth"] == deeper <= max(affordable)
+    assert price["net_seconds"] > 0
     assert winner == "challenger" and evidence["matched_depth"] == deeper
     assert evidence["matched_layer_sizes"] == list(certified[:deeper + 1])
 
@@ -6403,3 +6406,32 @@ def test_prefix_rank_uses_recording_precision_and_matches_the_reported_work(seco
     assert key == winner
     assert report["matched_layer_sizes"] == _layers(4)
     assert report["prefix_timing_support"]["other"]["recording_error_seconds"] > 0
+
+
+def test_price_certified_extension_charges_control_and_respects_phase_drift():
+    from multigpubfs.pilot_value import certified_replay
+
+    # Identical observations can be useful on a long suffix and too
+    # expensive to replay if the curve is almost exhausted.
+    screen = [1, 2, 4, 8, 16]
+    def receipt(key, parts, setup):
+        return dict(candidate=key, scope="MATCHED_PREFIX", layer_sizes=screen,
+                    matched_commit_blocks=parts, native_seconds=sum(parts),
+                    wall_seconds=sum(parts)+setup, reason="PROFILE_LAYER_LIMIT")
+    a = receipt("leader", [.3, .7], .2)
+    b = receipt("alternative", [.6, .5], .2)
+    def quote(curve, *arms, seconds=100.):
+        return certified_replay(curve, 4, 5, "leader",
+                                [r["candidate"] for r in arms], list(arms), seconds)
+    short = quote(screen+[1], a, b)
+    long = quote(screen+[4096], a, b)
+    assert not short["probe"] and long["probe"]
+    assert long["expanded_inputs"] == screen[-1] and long["remaining_inputs"] == screen[-1]+4096
+    assert min(v["charged_seconds"] for v in long["scenarios"].values()) > a["wall_seconds"] + b["wall_seconds"]
+    timed = receipt("control", [3., 7.], 1.)
+    costly = quote(screen+[4096], a, b, timed)
+    assert costly["replay_wall_seconds"] == a["wall_seconds"] + b["wall_seconds"] + timed["wall_seconds"]
+    assert costly["net_seconds"] < long["net_seconds"]
+    assert quote(screen+[4096], a, dict(b, reason="PROFILE_SOFT_DEADLINE")) is None
+    assert quote(screen+[4096], a, dict(b, layer_sizes=screen[:-1])) is None
+    assert quote(screen+[4096], a, b, seconds=2.) is None

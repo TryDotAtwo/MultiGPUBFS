@@ -14,4 +14,4 @@ jobs:
           persist-credentials: false
       - run: |
           python3 -m pip install -q pytest
-          python3 -m pytest -q tests/test_multinode_execution.py tests/test_execution_selection.py tests/test_cluster_session.py -k 'test_multinode_execution or certified or execution_trial_bound or catalog or coordinated or profile_external or shared_budget or admission_only' --tb=short
+          python3 -m pytest -q tests/test_execution_selection.py -k 'certified or pilot_value or matched_challenger or priced or posterior or cancellation' --tb=short

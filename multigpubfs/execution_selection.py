@@ -6696,6 +6696,19 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             pilot_layer_sizes, final_depth, finalists, screening["attempts"], deadline - monotonic(),
         )
         screening["certified_screen_depth"] = screen_depth
+        screening["certified_coverage_ceiling"] = final_depth
+        # A retained completion may replace production. A required
+        # capacity witness or an archive has a different loss function.
+        productive = capture_counts is not None and final_depth == len(pilot_layer_sizes)
+        if (preset == "balanced" and not save_all_states and not admitted_fallback and not productive
+                and screening.get("status") == "MEASURED" and final_depth > screen_depth
+                and winner in finalists and set(finalists) <= set(measured)):
+            from .pilot_value import certified_replay
+
+            price = certified_replay(pilot_layer_sizes, screen_depth, final_depth, winner, finalists,
+                                     screening["attempts"], deadline - monotonic())
+            screening["certified_replay"] = price or dict(probe=False, reason="NO_MATCHED_REPLAY_PRICE")
+            final_depth = price["depth"] if price and price["probe"] else screen_depth
         screening["certified_final_depth"] = final_depth
     # A short screening slot can expire before any alternate finishes.
     # Preserve the original external stop as the comparison anchor. Only
