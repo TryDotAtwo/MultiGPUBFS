@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51995844415 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+          gh run download 51997039136 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
       - name: Compare matched traversals and expose the admission evidence
         run: |
           cd "$RUNNER_TEMP/trial"
@@ -82,7 +82,7 @@ jobs:
               for preset in ("maxmemory","balanced"):
                   both=[]
                   for side in ("before","after"):
-                      paths = [path for path in names if path.startswith(side+"/ut-") and
+                      paths = [path for path in names if path.startswith((side+"/ut-", side+"/permutation-", side+"/path-")) and
                                path.count("/") == 1 and path.endswith("-" + preset + ".json")]
                       if not paths:
                           continue
@@ -146,7 +146,7 @@ jobs:
                       traffic=row.get("traversal_traffic") or {}
                       print("BFS TRAFFIC",side,preset,fields(traffic,"source totals candidate_bytes messages"),"per rank",[rank.get("remote_candidate_payload_bytes") for rank in traffic.get("by_rank",[])])
                       print("BFS ROUTE",side,preset,[fields(plan,"elements state_bytes transport owner_policy route_mode batch batch_size batch_per_gpu queue_capacity registry_layout frontier_index frontier_mode capacity device_bytes compact_transport compact_route_lookahead") for plan in row.get('rank_plans') or [] if isinstance(plan,dict)])
-                      if side=='after':
+                      if side=='after' and "/ut-" in path:
                           interval_offer(row)
                       if row['status']=='COMPLETE' and row.get('bfs_seconds'):
                           print("BFS RATE",side,preset, round(sum(sizes)/1e6/row['bfs_seconds'],3),"M states/s native",round(sum(sizes)/1e6/row['api_s'],3),"M states/s end to end")
