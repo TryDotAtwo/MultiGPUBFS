@@ -318,7 +318,10 @@ fn dense_pull_contacts_charge_scan_and_keep_push_on_equality() {
     assert!(!dense_pull_contacts_favor_inverse(2, 2, 3, 4));
     assert!(!dense_pull_contacts_favor_inverse(1, 0, 3, 4));
     assert!(!dense_pull_contacts_favor_inverse(
-        u64::MAX, u64::MAX, u64::MAX, u32::MAX
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u32::MAX
     ));
 }
 
