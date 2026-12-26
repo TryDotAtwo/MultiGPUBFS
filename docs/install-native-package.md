@@ -12,6 +12,27 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## dev77 preview
+
+The [public installer check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51982015366)
+installed the [published wheel](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/native-runtime-cli-603662d06bf6)
+by SHA-256 and fetched the pinned native components from a fresh cache.
+Both the SM86 and universal shared libraries loaded the same executable
+and reported the required HASH stop and interval capabilities. This
+check did not run a GPU traversal. The [measured balanced pair](resident-route-batches.md#native-admission-and-full-comparison)
+used that executable with the SM86 library and the Python code from
+603662d. The controller supplied the executable explicitly. The
+[earlier mapping comparison](affine-owner-intervals.md#measured-full-traversals)
+covers both presets before the larger batch policy. These measurements
+do not establish a speedup on a different architecture or a cluster.
+
+Use the [wheel command](../README.md#run) for a Git-free installation.
+To install the same package from the pinned GitHub source on Linux, run
+
+```bash
+python -m pip install "multigpubfs[cayleypy,search] @ git+https://github.com/TryDotAtwo/MultiGPUBFS.git@a60e4c640e2167025355eae14182a57e9a4c9153"
+```
+
 ## dev73 candidate
 
 The [installed package checks](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51519762201)

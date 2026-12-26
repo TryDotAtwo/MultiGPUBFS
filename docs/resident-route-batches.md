@@ -71,3 +71,62 @@ charges, proposed batch, decision and alternate cohort. The public API
 clock includes all attempts. The native clock covers the returned BFS.
 A speed claim needs the same full graph, start, contract, hardware and
 software inputs on both sides of a measured comparison.
+
+## Native admission and full comparison
+
+The [first installed planning check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51979819594)
+returned `REQUESTED_BATCH_EXCEEDS_ADMISSION`. Automatic HASH planning
+had already consumed almost all available memory for a provisional
+history capacity. Enlarging only the queues while preserving that
+implicit capacity could not fit. For a segmented dense traversal,
+the native planner now charges the requested larger queues inside the
+capacity search and recomputes the cuts from the new capacities. It
+still checks the requested batch and the per-rank budget, independently
+of the actual resident plane allocation. User-pinned capacities, path
+search, sorted history and GEMM retain their own admission rules.
+[The installed CPU check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51980350019)
+covered unequal free-memory budgets.
+
+[Run 51980751640](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51980751640)
+compared 7138c70 and 603662d with one Rust executable, one SM86 shared
+library, one physical pair of RTX 3060 GPUs and the same warmup.
+The control includes the native admission change and the earlier Python
+policy. The candidate also keeps the pilot communicator generation
+consistent and offers the wider batch. Both ordinary balanced counts
+calls selected direct affine Push with interval ownership. See the
+[paired evidence](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/4f00995a52d857160d54a4acf09fe689ef542b67/runs/capacity-controller-51980751640)
+and [extracted counters](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51981861317).
+
+| Metric | Control | Candidate |
+| --- | ---: | ---: |
+| Admitted parents per rank | 174,762 | 2,039,962 |
+| Final source tile limit | 87,381 | 1,019,981 |
+| Queue records per destination | 524,286 | 6,119,886 |
+| Remote payload bytes | 19,932,845,456 | 19,932,845,456 |
+| Peer sends | 19,302 | 1,804 |
+| Submitted metadata bytes | 154,416 | 14,432 |
+| Device-wide peak GB per GPU | 5.870 / 5.870 | 8.419 / 8.419 |
+| Simultaneous peak GB, 5 ms NVML sampling | 11.741 | 16.839 |
+| All probes, seconds | 7.804 | 5.564 |
+| Native BFS, seconds | 80.648 | 63.996 |
+| API, seconds | 89.854 | 71.061 |
+| Native million states/s | 274.828 | 346.340 |
+| API million states/s | 246.671 | 311.906 |
+
+Before attempting the wider cohort, pooled and reset assumptions gave
+positive net estimates of 31.23 and 26.16 seconds at forecast growth.
+The new process retained the same resident group throughout. Its native
+interval prefix through depth 18 took 0.513 s with the original batch
+and 0.460 s with the wider batch. Full native time saved 16.652 s and
+end-to-end time saved 18.793 s relative to the control. Both model
+scenarios were optimistic. The forecast is not a timing guarantee.
+The measured API result includes communicator reuse, so this pair does
+not identify the separate contribution of reuse.
+
+Both exhausted UT(4,53) from the identity with 22,164,361,129 states.
+All 79 layer counts and the sets of 1,000 bounded terminal samples agreed.
+The independent prefix enumeration and antipode checks also passed.
+The larger queues cost an additional 2.549 GB per card at sampled peak.
+This is a time versus space trade on an admitted problem. The result
+does not establish higher capacity, maxmemory performance, an effect on
+a different graph, or inter-node performance.

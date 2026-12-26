@@ -24,11 +24,14 @@ Actions jobs exercise the real job timing and a simulated provider.
 The watch job removes the simulated contract after the owner exits
 without publishing a contract ID. A dry run never reports GPU timings.
 
-[The native CLI](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51949193505)
-was built at 4df550d and exercised with both the SM86 and universal
-libraries using an inventory fixture. The packer uses that CLI only when
-its source and digest match. When its artifact expires the packer builds
-the CLI from the candidate checkout and checks the CUDA input identity.
+The packer checks byte identity of native sources, the Cargo configuration
+and the existing CUDA kernel inputs before rebuilding a shared CLI for
+the two Python wheels. A ticket-only push can reuse the exact input
+from the successful dry run at its parent commit. The worker verifies
+the profile and interval ABI. The CPU preparation also invokes the
+installed planner on two unequal memory budgets. It checks that a
+larger requested batch pays for its queues on every rank. See
+[the matching SM86 and universal loader check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51980754349).
 
 ## Authorizing a measured pair
 
@@ -43,6 +46,7 @@ The file is a JSON object with these fields.
 | `before`, `after` | The two full revisions pinned in the workflow |
 | `allocation_usd` | Positive per-run allowance from the remaining campaign budget, capped at USD 1 for this experiment |
 | `expires` | UTC Unix time in seconds after which a queued request must not start |
+| `retry_of` | Optional prior controller run IDs. Only a closed attempt with no GPU result can exclude a failed machine. |
 
 Each request reserves its own allowance. Reconcile any previous run
 against the provider's billing before reusing money. A rerun cannot create
@@ -113,8 +117,11 @@ runs while the instance awaits deletion.
 ## Evidence and interpretation
 
 Each version is installed separately. The ordinary public `open_session`
-call selects the execution plan. Both presets use the same workload
-and devices on one host. The benchmark checks the first layers by
+call selects the execution plan. Each enabled preset in `worker.PRESETS`
+uses the same workload, devices and native executable on both sides.
+The [ownership-map comparison](../../docs/affine-owner-intervals.md)
+covered both presets. The [route-batch comparison](../../docs/resident-route-batches.md)
+uses balanced because this experiment does not alter maxmemory. The benchmark checks the first layers by
 independent row operations, all shared counts, the expected total for
 completed calls, and sampled terminal states. Report a full API speed
 ratio only for matched complete traversals. A capacity win and a time
