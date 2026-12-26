@@ -183,3 +183,61 @@ the experiment with the last usable winner. The ordered evidence is
 in `resident_experiments`. The first attempt and any subsequent
 promotions are reflected in `program_experiment` and
 `route_batch_experiment`.
+
+## Installed program selection on a different action
+
+[Run 51984604883](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51984604883)
+compared the public [dev77 wheel](https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-cli-603662d06bf6/multigpubfs-0.2.0.dev77-py3-none-any.whl#sha256=b34b369e64a7d4a8442a794e6ae3bad2b8b4a0bb9d954a6b60aa772dc1bb19eb) with the
+[Python selector at f137ee4](https://github.com/TryDotAtwo/MultiGPUBFS/tree/f137ee4198bb92756f79075003885f6d8f536e78).
+The [public measurements](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/78ec1af902e9e2500f382ed3da9605cd3a6b00c8/runs/capacity-controller-51984604883)
+come from a single warm pair on the same two RTX 3060 devices. Both
+wheels loaded identical released CLI and kernel bytes. Each call went
+through CayleyPy 0.2.0, `CayleyGraph.bfs` and `open_session` with
+`balanced` and automatic selection. The action was UT(5,11) with
+eight labelled generators and 25,937,424,601 states.
+
+| Measured quantity | dev77 | f137ee4 |
+|---|---:|---:|
+| End-to-end API, s | 216.118 | 139.495 |
+| Selection, s | 6.464 | 14.487 |
+| Native BFS including transport, s | 208.060 | 123.287 |
+| Native M states/s | 124.663 | 210.382 |
+| API M states/s | 120.015 | 185.938 |
+| NVML peak per device, bytes | 8,987,607,040 | 9,849,536,512 |
+| Simultaneous NVML sum, bytes | 17,975,214,080 | 19,699,073,024 |
+| Remote row payload, bytes | 110,035,409,728 | 110,035,409,728 |
+| Submitted NCCL sends | 18,101 | 18,101 |
+
+The end-to-end speedup was 1.55×, with a 1.69× native speedup.
+Both production runs have the same 1,045,549 admitted parents,
+522,774 queue limit, interval owners and communication volume. The
+selected instruction program changed from full affine evaluation to
+sparse corrections of the identity. Both finished by frontier exhaustion
+at depth 23. All 24 counts and the complete eight-row terminal sample
+agree. The orbit order and independent early-layer checks are separate
+evidence. The projection has radius 20, so it cannot certify the full
+terminal set here. The comparison does not establish universal speed or
+the performance of other devices.
+
+The first replay won at the original batch. On that matched prefix,
+the estimated net savings ranged from 89.60 to 93.10 s under the two
+scenarios. The realized end-to-end gain over the released policy was
+76.62 s. These are different interventions. The forecast prices an
+opportunity to test a program, while the release comparison also charges
+the later trials. The selected wider route won, switching back to full
+affine arithmetic lost, and a further expansion to 1,320,723 parents
+improved the pooled estimate but worsened the recent one. The last
+trial requested additional workspace and lost. NVML bounds the peak
+of the complete call and by itself cannot attribute it to one trial.
+The ordinary report keeps `FIXED_DOMAIN_CAPACITY` and speed
+`UNVERIFIED`. The full paired timings above came later and were never
+available to the selector.
+
+[Instruction inventory](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51985207867)
+and its [resolved symbols](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51985444926)
+identify 72 registers and a 256-byte stack for the released SM86
+`dense_prepare_product_ranks<true, true, false>` function versus 58
+registers and a 256-byte stack for its cyclic variant. Static LDL/STL
+instructions in these linked functions alone give neither spill costs
+nor a time breakdown. Both mixed-radix arithmetic programs used the
+same interval kernel entry.

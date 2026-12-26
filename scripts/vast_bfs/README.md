@@ -6,10 +6,10 @@
 This controller belongs to MultiGPUBFS. All preparation, SSH and collection
 run in this repository's GitHub Actions jobs. No other repository provides
 credentials or dispatches work. The owner sends a short-lived link for the run's input artifact through
-SSH standard input. GitHub serves the two wheels, CLI and public benchmark
-files directly to the worker. The guest verifies the bundle against the
-owner-supplied digest before unpacking it. The CLI resolves the shared
-runtime and CUDA library directly from pinned public GitHub assets. The worker has no GitHub, HF or Vast
+SSH standard input. GitHub serves the wheels and benchmark files
+directly to the worker. The guest verifies the bundle against the
+owner-supplied digest before unpacking it. Each installed package resolves
+its runtime and CUDA library directly from pinned public GitHub assets. The worker has no GitHub, HF or Vast
 account credential from the controller.
 
 ## Default operation
@@ -24,9 +24,13 @@ Actions jobs exercise the real job timing and a simulated provider.
 The watch job removes the simulated contract after the owner exits
 without publishing a contract ID. A dry run never reports GPU timings.
 
-The packer checks byte identity of native sources, the Cargo configuration
-and the existing CUDA kernel inputs before rebuilding a shared CLI for
-the two Python wheels. A ticket-only push can reuse the exact input
+For a Python comparison the packer checks identical native sources, Cargo
+configuration and component indexes. With `CONTROL_WHEEL` it reads a
+digest-pinned published control wheel and verifies the recorded source
+revision. Both GPU calls load the same released native components. The
+worker installs CPU Torch and CayleyPy 0.2.0 for the graph adapter. With
+no released control selected the older build path rebuilds a shared CLI.
+A ticket-only push can reuse the exact input
 from the successful dry run at its parent commit. The worker verifies
 the profile and interval ABI. The CPU preparation also invokes the
 installed planner on two unequal memory budgets. It checks that a
