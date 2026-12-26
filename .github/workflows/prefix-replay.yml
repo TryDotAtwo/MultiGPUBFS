@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51980751640 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+          gh run download 51984604883 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
       - name: Compare matched traversals and expose the admission evidence
         run: |
           cd "$RUNNER_TEMP/trial"
@@ -74,33 +74,39 @@ jobs:
               def read(p):
                   return json.load(tf.extractfile(p)) if p in names else {}
               print("BFS STATUS",read("status.json"))
-              print("BFS SOURCE",fields(read("source.json"),"before after cuda_library_sha256 new_cli_sha256 shared_native"))
+              print("BFS SOURCE",fields(read("source.json"),"before after cuda_library_sha256 new_cli_sha256 shared_native installation control_wheel_sha256"))
               hw=read("hardware.json")
               print("BFS HOST",fields(hw,"gpus python cuda_driver_api mem_available"))
               comparison=read("comparison.json")
               for preset in ("maxmemory","balanced"):
                   both=[]
                   for side in ("before","after"):
-                      row=read(f"{side}/ut-4-53-{preset}.json")
+                      paths = [path for path in names if path.startswith(side+"/ut-") and
+                               path.count("/") == 1 and path.endswith("-" + preset + ".json")]
+                      if not paths:
+                          continue
+                      path, = paths
+                      row=read(path)
                       if not row:
                           continue
                       both.append(row)
                       selection=row.get("execution_selection") or {}
                       audit=comparison.get(side+'-'+preset,{}).get('audit')
+                      print("BFS ENTRY",side,path,fields(row,"entry_point native_sha256 cuda_library_sha256"))
+                      for report in selection.get("resident_experiments",[]):
+                          opt=report["offer"]
+                          print("BFS PROGRAM",side, fields(opt,"kind proposed_batch current_batch projected_extra_bytes_per_rank scenarios"),
+                                fields(report,"reason promoted other_selected matched_rates"))
+                          for a in (report.get("other") or {}).get("attempts",[]):
+                              print("BFS TIMED",side,fields(a,"candidate reason native_seconds wall_seconds pilot_launch_mode admitted_batches comparison_excluded admission"))
+                      for rank in row.get("segment_memory_by_rank") or []:
+                          print("BFS ARITHMETIC",side, fields(rank.get("bitmap_affine_sparse_generation") or {},"mode changed_rows nonzero_coefficients nonzero_biases rank_digits program_bytes"),
+                                fields(rank,"bitmap_storage_bytes bitmap_owner_rows product_route_generators"))
                       sizes=row["layer_sizes"]
                       print("BFS CALL",side,preset,fields(row,"status reason api_s pilot_s bfs_seconds terminal_sample_count"),
                             "states",sum(sizes),"depth",len(sizes)-1,"audit",audit)
                       print("BFS PLAN",side,preset,fields(selection,"selected status final_round_skipped speed_status production_geometry_confirmed production_resident_planes_confirmed production_performance_status production_prefix_confirmed"))
-                      if side=="after":
-                          print("BFS CATALOG", selection.get("candidates"), selection.get("screening_deferred_candidates"))
-                          for k,val in (selection.get("dense_plan_recipes") or {}).items():
-                              print("BFS OPERATOR",k, fields(val,"generation route_geometry owner_layout coordinate_control frontier_bits expansion_policy logical_owners"),(val.get("generation_operator") or {}).get("certificate",{}).get("mode"))
-                          print("BFS RANK_SHAPE",str(selection.get("selected_cyclic_phase_rank",{}).get("shape"))[:600])
-                          print("BFS RANK_FIELDS",list(selection.get("selected_cyclic_phase_rank",{})))
-                          print("BFS ATTEMPT_FIELDS",list(selection.get("attempts",[{}])[0]))
-                          print("BFS WARM_CONTROL",fields(selection.get("attempts",[{}])[0],"pilot_launch_mode pilot_communicator_reused_by_rank"))
-                          print("BFS CONTROL_FIELDS",list((selection.get("route_batch_experiment") or {}).get("other",{})))
-                          print("BFS PLANE_BINDING",str(selection.get("selected_fixed_domain"))[:640])
+                      print("BFS BASIS",side,preset,fields(selection,"hash_storage_probe hash_storage_proof"))
                       attempts = selection.get("attempts") or []
                       budgets = selection.get("resident_layout_offer")
                       if selection.get("route_batch_experiment"):
