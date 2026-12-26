@@ -405,7 +405,8 @@ def compact_hash_group_geometry(graph, native, environments, inventory, deadline
 
 
 def preflight_execution_candidates(graph, native, candidates, inventory, deadline, *, scratch=None,
-                                   geometry_by_arm=None, resident_prefix_rows=None, resident_next_rows=None):
+                                   geometry_by_arm=None, resident_prefix_rows=None, resident_next_rows=None,
+                                   reference_storage=None):
     """Check native launch plans before spending a pilot slot."""
     from .capacity_recovery import resident_prefix_refusal
     from .execution_selection import native_execution_admission
@@ -453,6 +454,12 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
                         excluded[name] = {"status": "ADMISSION_UNVERIFIED", "reason": "ROTATION_OWNER_PLAN_UNVERIFIED"}
                     else:
                         admitted[name] = True
+                        if reference_storage is not None and name == "current":
+                            from .capacity_recovery import resident_hash_ceiling
+
+                            bound = resident_hash_ceiling(graph, plan, inventory, prepared)
+                            if bound is not None:
+                                reference_storage.update(bound)
             except NativeGraphAdmissionError as error:
                 admitted[name], excluded[name] = native_execution_admission(
                     error, requested_batch=batch is not None,

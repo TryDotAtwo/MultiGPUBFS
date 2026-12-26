@@ -1379,7 +1379,8 @@ class BfsSession:
 
             def launch(memory, capabilities, recipe=None, *, target=output, phase_end=None, probe_depth=None,
                        probe_inventory=None, preset_override=None, prepare_execution=False, resident_pilot=None,
-                       soft_profile_deadline=False, work_seconds=max_seconds, retry_env=None):
+                       soft_profile_deadline=False, work_seconds=max_seconds, retry_env=None,
+                       hash_row_ceiling=None):
                 chosen = (preset_override or preset) if recipe is None else recipe.preset
                 probing = phase_end is not None
                 autotune = (output_contract.allows_layer_count_pilots and self._tune != "off"
@@ -1406,6 +1407,8 @@ class BfsSession:
                     kwargs["_resident_owner_pilot"] = resident_pilot
                 if soft_profile_deadline:
                     kwargs["_profile_soft_deadline"] = True
+                if probing and hash_row_ceiling is not None:
+                    kwargs["_profile_hash_row_ceiling"] = hash_row_ceiling
                 if prepare_execution:
                     kwargs["_prepare_execution_env"] = True
                 if save_all_states and not prepare_execution:
@@ -1717,10 +1720,19 @@ class BfsSession:
                                     )
                                     single_export = admitted.get("current") is True
                                     remaining = {key: f for key, f in prepare.items() if key != "current"}
+                        reference_storage = {}
                         if not single_export:
+                            preflight_options = {"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}
+                            # The graph-plan pass already has the real HASH row width and all devices.
+                            # No extra admission or allocation is needed for this upper bound.
+                            if (time_for_probe and not save_all_states and self._tune == "auto" and dense_recipes
+                                    and registry is None and not explicit_frontier_environment(env)
+                                    and "current" in remaining and configurations["current"].memory.backend == "segmented24"
+                                    and (preset == "balanced" or capabilities.get("graph_profile_hash_footprint_v1") is True)
+                                    and all(row.get("total_bytes") for row in load_inventory())):
+                                preflight_options["reference_storage"] = reference_storage
                             other, rejections = preflight_execution_candidates(
-                                graph, native, remaining, load_inventory(), phase_limit,
-                                **({"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}),
+                                graph, native, remaining, load_inventory(), phase_limit, **preflight_options,
                             )
                             admitted.update(other)
                             generic_exclusions.update(rejections)
@@ -1944,7 +1956,7 @@ class BfsSession:
 
                             first_archive = save_all_states and self._tune == "auto"
 
-                            def probe(key, target, depth, end, *, live_budget=None):
+                            def probe(key, target, depth, end, *, live_budget=None, hash_row_ceiling=None):
                                 nonlocal pilot_selection, pilot_used, first_archive, first_probe_pending
                                 sample_archive, first_archive = first_archive, False
                                 sampler = (sample_local_peak(devices, env)
@@ -1983,7 +1995,8 @@ class BfsSession:
                                             actual = launch(memory, capabilities, target=target, phase_end=end,
                                                             probe_depth=depth, probe_inventory=arm_inventory,
                                                             preset_override=arm.preset, resident_pilot=resident,
-                                                            soft_profile_deadline=soft_profile_deadline)
+                                                            soft_profile_deadline=soft_profile_deadline,
+                                                            hash_row_ceiling=hash_row_ceiling)
                                         except NativeGraphAdmissionError as error:
                                             if resident is not None:
                                                 if self._pool.poisoned:
@@ -2252,6 +2265,8 @@ class BfsSession:
                                     capture_counts=counts_callback,
                                     retained_counts=local_pilot.can_publish_counts if retain_counts else None,
                                     capacity_inventory=live,
+                                    reference_storage=reference_storage if retain_counts else None,
+                                    hash_stop_supported=capabilities.get("graph_profile_hash_footprint_v1") is True,
                                     fixed_orbits=(tuple(orbit_requests) if retain_counts and (
                                         not max_seconds or max_seconds >= startup_budget) else ()),
                                     direct_enumerated=request.automatic and admitted.get("current") is True,

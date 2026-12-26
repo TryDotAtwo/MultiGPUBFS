@@ -451,8 +451,42 @@ def test_fixed_finalist_finishes_without_racing_an_unbounded_history():
     assert selection["matched_layer_sizes"] == list(_layers(30))
 
 
+def test_storage_bound_uses_admitted_rows_and_all_physical_memory(monkeypatch):
+    from multigpubfs import distributed_launch
+    from multigpubfs.capacity_recovery import resident_hash_ceiling
+    from multigpubfs.execution_selection import _hash_storage_proof
+    from multigpubfs.launch import _rank_launch_config
+
+    graph = _binary_graph()
+    width = graph.state_elements
+    size = width * 8 + 12
+    inventory = [dict(device=i, total_bytes=size * n + size - 1, free_bytes=size) for i, n in enumerate((7, 5))]
+    plan = dict(graph_digest=graph.digest(), devices=[0, 1], rank_plans=[
+        dict(world=2, elements=width, state_bytes=8, history_algorithm="HASH", history_layers=3)
+        for _ in inventory])
+    env = {"MGBFS_EXPERIMENTAL_SEGMENTED24": "1"}
+    monkeypatch.setattr(distributed_launch, "_execution_graph_plan", lambda *a, **kw: plan)
+    storage = {}
+    admitted, excluded = distributed_launch.preflight_execution_candidates(
+        graph, "native", {"current": lambda: env}, inventory, monotonic() + 30, reference_storage=storage)
+    assert admitted == {"current": True} and not excluded and storage["optimistic_rows"] == 12
+    assert _hash_storage_proof(storage, (1, 5, 6)) is None  # append-only fits exactly
+    assert _hash_storage_proof(storage, (1, 4, 4, 4)) is None  # three equal banks fit
+    assert _hash_storage_proof(storage, (1, 5, 7))["required_rows"] == 13
+    for key in ("MGBFS_EXPERIMENTAL_BITMAP", "MGBFS_SEGMENT_HISTORY_DIRECTORY",
+                "MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED", "MGBFS_SEGMENT_RESIDENT_ALPHABET8"):
+        assert resident_hash_ceiling(graph, plan, inventory, dict(env, **{key: "1"})) is None
+    assert resident_hash_ceiling(graph, plan, inventory[::-1], env) is None
+    assert resident_hash_ceiling(graph, plan, inventory[:1], env) is None
+    config = _rank_launch_config(plan, graph.digest(), bitmap=True, depth=20, hash_row_ceiling=12)
+    assert config["profile_hash_row_ceiling"] == 12 and "profile_hash_row_ceiling" not in plan
+    with pytest.raises(ValueError, match="BITMAP_COUNT_PILOT"):
+        _rank_launch_config(plan, graph.digest(), bitmap=True, hash_row_ceiling=12)
+
+
 @pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
-def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset):
+@pytest.mark.parametrize("source", ["refusal", "hash_bound", "no_native_stop"])
+def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, source):
     from multigpubfs.production_selection import require_native_selection
 
     direct = "ranked_dense_affine_matrix" + ("_normal_geometry" if preset == "maxmemory" else "")
@@ -463,9 +497,13 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset):
                   generation="direct", frontier_bits=3)
     calls = []
 
-    def launch(key, output, depth, cutoff):
+    graph = _binary_graph()
+    bound = dict(minimum_bytes_per_row=28, total_bytes_by_rank=[28 * (1 << 14)] * 2, optimistic_rows=1 << 15)
+
+    def launch(key, output, depth, cutoff, *, hash_row_ceiling=None):
         calls.append((key, depth))
         if key == "current":
+            assert hash_row_ceiling is None
             return dict(_prefix_report(15, 1.), reason="RESOURCE_10", segment_memory_by_rank=[
                 dict(resource_detail=dict(reason="hash_lookup_series_limit", completed_depth=15))])
         assert key == direct
@@ -476,22 +514,34 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset):
                         bitmap_storage_bits_per_state=3, bitmap_storage_bytes=3 * domain // 16,
                         actual_queue_capacity=1024, capacity_limit_per_rank=None)
         plan = dict(world=2, shards=1, batch=512, queue_capacity=1024, capacity=1024, state_bytes=8)
+        if hash_row_ceiling is not None:
+            assert hash_row_ceiling == 1 << 15 and source == "hash_bound"
+            return dict(_prefix_report(16, .5), reason="PROFILE_HASH_FOOTPRINT", world=2,
+                        graph_digest=graph.digest(), segment_memory_by_rank=ranks, rank_plans=[plan]*2)
         if preset == "balanced" and depth == 32:
-            return dict(_prefix_report(16, .5), reason="DEADLINE", world=2,
+            return dict(_prefix_report(16, .5), reason="DEADLINE", world=2, graph_digest=graph.digest(),
                         layer_committed_seconds=[i / 40 for i in range(17)],
                         segment_memory_by_rank=ranks, rank_plans=[plan]*2)
         return dict(_prefix_report(depth, .5), world=2, segment_memory_by_rank=ranks, rank_plans=[plan]*2)
 
-    arms = ("current", direct, "other", "another")
-    key, result = choose_execution(_binary_graph(), arms, preset, monotonic() + 90, launch,
+    arms = ("current", direct, "other", "another", "x", "y", "z", "last")
+    key, result = choose_execution(graph, arms, preset, monotonic() + 90, launch,
                                    dense_domains={direct: domain}, dense_recipes={direct: recipe},
-                                   capture_counts=lambda *args: False)
+                                   capture_counts=lambda *args: False,
+                                   reference_storage=bound if source != "refusal" else None,
+                                   hash_stop_supported=source == "hash_bound")
     require_native_selection(result, dict.fromkeys(arms, True))
-    expected = [(direct, 32), ("current", 32)] if preset == "balanced" else [("current", 32), (direct, 16)]
-    assert key == direct and calls == expected
-    assert result["capacity_recovery"]["layer_sizes"] == _layers(16)
-    assert result["speed_status"] == "UNVERIFIED"
-    assert result["screening_deferred_candidates"] == ["other", "another"]
+    if source == "hash_bound" or (preset == "balanced" and source == "no_native_stop"):
+        assert calls == [(direct, 32)]
+        assert result["hash_storage_proof"]["required_rows"] == 1 << 16
+        assert "capacity_recovery" not in result and "capacity_stop" not in result["attempts"][0]
+        assert result["status"] == "FIXED_DOMAIN_CAPACITY"
+    else:
+        expected = [(direct, 32), ("current", 32)] if preset == "balanced" else [("current", 32), (direct, 16)]
+        assert calls == expected
+        assert result["capacity_recovery"]["layer_sizes"] == _layers(16)
+    assert key == direct and result["speed_status"] == "UNVERIFIED"
+    assert set(result["screening_deferred_candidates"]) == set(arms) - {name for name, _ in calls}
     production = launch(key, None, 20, None)
     confirms_execution(result, production)
     assert result["production_resident_planes_confirmed"]

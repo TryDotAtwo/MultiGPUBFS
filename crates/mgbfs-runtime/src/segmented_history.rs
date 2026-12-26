@@ -10,6 +10,12 @@ const BANK_SHIFT: u32 = 32;
 const LOCAL_PAYLOAD_BITS: u32 = 34;
 const LOCAL_PAYLOAD_MASK: u64 = (1u64 << LOCAL_PAYLOAD_BITS) - 1;
 
+/// No all-visited or three-bank layout can fit this committed prefix.
+/// The ceiling is for physical rows across all ranks, including all banks.
+pub fn exceeds_hash_rows(visited: u64, largest_layer: u64, ceiling: u64) -> bool {
+    visited > ceiling && largest_layer > ceiling / 3
+}
+
 /// A segment number is separate from the local 32-bit row and two bank bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateAddress {
@@ -624,6 +630,16 @@ pub fn decode_route_owner_vote(value: u32) -> SegmentVote {
 
 #[cfg(test)]
 mod batch_layout_tests {
+    #[test]
+    fn hash_capacity_proof_needs_both_layouts() {
+        use super::exceeds_hash_rows;
+        assert!(!exceeds_hash_rows(12, 5, 12));
+        assert!(!exceeds_hash_rows(13, 4, 12));
+        assert!(exceeds_hash_rows(13, 5, 12));
+        assert!(exceeds_hash_rows(13, 4, 11));
+        assert!(exceeds_hash_rows(u64::MAX, u64::MAX, u64::MAX - 1));
+    }
+
     #[test]
     fn sorted_index_checked_capacity_and_bytes() {
         use super::*;

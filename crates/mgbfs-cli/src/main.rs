@@ -343,6 +343,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_memory_presets_v1", Value::from(segmented_abi_ready())),
         ("graph_profile_terminal_evidence_v1", Value::from(segmented_abi_ready())),
         ("graph_profile_soft_deadline_v1", Value::from(segmented_abi_ready())),
+        ("graph_profile_hash_footprint_v1", Value::from(segmented_abi_ready())),
         ("graph_save_all_states_v1", Value::from(segmented_abi_ready())),
         ("graph_state_archive_rank_budget_v1", Value::from(segmented_abi_ready())),
         ("graph_profile_state_archive_v1", Value::from(segmented_abi_ready())),

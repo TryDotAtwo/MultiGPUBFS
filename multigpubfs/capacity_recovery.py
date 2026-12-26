@@ -874,6 +874,46 @@ def recovery_geometry_options(key, arm, retained=None, graph=None):
     return result
 
 
+def resident_hash_ceiling(graph, plan, inventory, env):
+    """Necessary physical storage for the admitted, unpacked device HASH.
+
+    A sorted row keeps the state, a u64 key and a u32 position. Unsorted
+    layouts need at least two u64 slots per state. Count *all* device RAM,
+    even live allocations, so releasing a cache cannot invalidate the bound.
+    """
+    if (env.get("MGBFS_EXPERIMENTAL_SEGMENTED24") != "1" or env.get("MGBFS_EXPERIMENTAL_BITMAP") == "1"
+            or env.get("MGBFS_SEGMENT_HISTORY_DIRECTORY") is not None
+            or env.get("MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED") is not None
+            or env.get("MGBFS_SEGMENT_RESIDENT_ALPHABET8") == "1"
+            or plan.get("graph_digest") != graph.digest() or not inventory):
+        return None
+    ranks = plan.get("rank_plans")
+    if not isinstance(ranks, list) or len(ranks) != len(inventory):
+        return None
+    totals, row_bytes, devices = [], [], []
+    for rank, device in zip(ranks, inventory):
+        if not isinstance(rank, dict) or not isinstance(device, dict):
+            return None
+        total, number = device.get("total_bytes"), device.get("device")
+        width, item = rank.get("elements"), rank.get("state_bytes")
+        if (type(total) is not int or total <= 0 or type(number) is not int or number < 0
+                or type(width) is not int or width != graph.state_elements or width <= 0
+                or type(item) is not int or item not in (1, 8) or rank.get("resident_state") is not None
+                or rank.get("history_algorithm") != "HASH" or rank.get("world") != len(inventory)
+                or type(rank.get("history_layers")) is not int or rank["history_layers"] not in (1, 3)):
+            return None
+        totals.append(total)
+        row_bytes.append(width * item + 12)
+        devices.append(number)
+    if (devices != plan.get("devices") or len(set(devices)) != len(devices)
+            or len(set(row_bytes)) != 1):
+        return None
+    rows = sum(total // size for total, size in zip(totals, row_bytes))
+    if 0 < rows < 1 << 64:
+        return dict(total_bytes_by_rank=totals, minimum_bytes_per_row=row_bytes[0], optimistic_rows=rows)
+    return None
+
+
 def resident_prefix_refusal(plan, inventory, env, rows, next_rows=None):
     """Optimistic upper bound for v1 full-history device hash segments."""
     ranks = plan.get("rank_plans") or ()

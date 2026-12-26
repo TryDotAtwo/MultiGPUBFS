@@ -1357,6 +1357,8 @@ struct Launch {
     #[serde(default)]
     profile_max_layers: Option<u32>,
     #[serde(default)]
+    profile_hash_row_ceiling: Option<u64>,
+    #[serde(default)]
     packet_job_token: Option<String>,
     #[serde(default)]
     path_targets: Option<Vec<Vec<i64>>>,
@@ -1539,6 +1541,16 @@ pub fn run(args: &[String]) -> Result<()> {
             || launch.plan.generator_bytes < generator_bytes
         {
             return Err("GRAPH_LAUNCH_IDENTITY_OR_GEOMETRY".into());
+        }
+        if launch.profile_hash_row_ceiling.is_some()
+            && (!segmented
+                || launch.profile_max_layers.is_none()
+                || launch.path_targets.is_some()
+                || launch.save_all_states
+                || launch.archive_checkpoint.is_some()
+                || std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() != Ok("1"))
+        {
+            return Err("HASH_FOOTPRINT_REQUIRES_BITMAP_COUNT_PILOT".into());
         }
         if launch.save_all_states && (!segmented || launch.path_targets.is_some() || segmented_path)
         {
@@ -1840,6 +1852,9 @@ pub fn run(args: &[String]) -> Result<()> {
    // change whether ranks collectively enter migration before the next layer.
    if let Some(layers) = launch.profile_max_layers {
     descriptor["profile_max_layers"] = serde_json::json!(layers);
+   }
+   if let Some(rows) = launch.profile_hash_row_ceiling {
+    descriptor["profile_hash_row_ceiling"] = serde_json::json!(rows);
    }
    if let Some(depth) = terminal_depth {
     descriptor["terminal_evidence_depth"] = serde_json::json!(depth);
@@ -2470,6 +2485,7 @@ fn run_segmented(
     let mut archive_decode = [0u64; 3];
     let mut archive_vote_seconds = 0.0;
     let mut visited_count = 1u64;
+    let mut largest_layer = 1u64;
     let dense_rank_domain = bfs.dense_rank_domain();
     let mut exhausted_rank_domain = false;
     let packet = bfs.uses_packet_transport();
@@ -2581,6 +2597,16 @@ fn run_segmented(
         if dense_rank_domain == Some(visited_count) {
             exhausted_rank_domain = true;
             break ("COMPLETE", "FRONTIER_EXHAUSTED".to_owned());
+        }
+        // Every rank has the same committed global counts and launch descriptor.
+        // Stop only the probe. The unlaunched HASH has not failed admission.
+        if let Some(ceiling) = launch.profile_hash_row_ceiling {
+            largest_layer = largest_layer.max(*sizes.last().unwrap());
+            if dense_rank_domain.is_some()
+                && crate::segmented_history::exceeds_hash_rows(visited_count, largest_layer, ceiling)
+            {
+                break ("INCOMPLETE", "PROFILE_HASH_FOOTPRINT".to_owned());
+            }
         }
         if let Some(p) = launch
             .size_profiles

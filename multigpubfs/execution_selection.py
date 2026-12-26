@@ -2863,7 +2863,8 @@ def confirms_execution(selection, report):
         coordinate_phase = _coordinate_recipe_evidence(report, coordinate_domain, recipe, candidate=selected)
         selected_phase = selection.get("selected_cyclic_phase_rank")
         confirmed = coordinate_phase is not None and (selected_phase is None or coordinate_phase == selected_phase)
-        if selection.get("final_round_skipped") == "RESIDENT_DOMAIN_BEYOND_CAPACITY_STOP":
+        if selection.get("final_round_skipped") in ("RESIDENT_DOMAIN_BEYOND_CAPACITY_STOP",
+                                                   "HASH_STORAGE_LOWER_BOUND"):
             actual_planes = _fixed_coordinate_planes(report, coordinate_phase)
             confirmed = confirmed and bool(actual_planes) and actual_planes == selection.get("selected_fixed_domain")
             selection["production_resident_planes_confirmed"] = confirmed
@@ -3385,6 +3386,30 @@ def _orbit_pressure_order(candidates, orbits, domains, inventory):
                 available_bytes_by_rank=budgets, dense_plane_bytes_by_rank=planes)
 
 
+def _hash_bound_probe(key, domains, recipes, storage, controls, domain_floor):
+    """A large domain can justify a probe. Only committed layers can exclude HASH."""
+    plan = DENSE_COORDINATE_RECIPES.get(key)
+    recipe = recipes.get(key) or {}
+    domain = domains.get(key)
+    return bool(plan and plan.expansion == "push" and not plan.color_control
+                and not (plan.control or plan.coordinate_control or plan.execution_control)
+                and admission_only_execution_eligible(key) and not controls.get(key)
+                and type(domain) is int and domain == domain_floor and domain > storage["optimistic_rows"]
+                and recipe.get("generation") == "direct"
+                and (recipe.get("coordinate_certificate") or {}).get("domain") == domain)
+
+
+def _hash_storage_proof(storage, sizes):
+    # Append-only HASH holds the entire ball. A rolling layout allocates
+    # three equal banks, each large enough for the largest committed layer.
+    visited, largest = sum(sizes), max(sizes)
+    required = min(visited, 3 * largest)
+    if required > storage["optimistic_rows"]:
+        return dict(storage, candidate="current", visited_rows=visited,
+                    largest_layer=largest, required_rows=required)
+    return None
+
+
 def _compare_execution(graph, candidates, preset, deadline, launch, *, first_probe=None, dense_domains=None,
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      completed_pilots=None, save_all_states=False, dense_recipes=None, pull_cohort=None,
@@ -3393,7 +3418,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
                      pressure_screen=None, retained_screen=None, portfolio_deadline=None,
-                     single_round_placement=None, capacity_screen=False):
+                     single_round_placement=None, capacity_screen=False, reference_storage=None,
+                     hash_stop_supported=False, capacity_direct=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3617,6 +3643,20 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         if len(report["layer_sizes"]) <= depth
     }
     timed_count = sum(candidate not in reusable for candidate in order)
+    # Keep balanced's scheduled probe. Move the ordinary maxmemory Push
+    # first only if this runtime can stop at the first sufficient commit.
+    storage_probe = None
+    if (capacity_screen and reference_storage and base == fallback == "current"
+            and not (pressure_screen or product_screen or pull_cohort or cpu_full or leading)
+            and retain_direct and not save_all_states and not admitted_fallback
+            and (preset == "balanced" and direct_first or preset == "maxmemory" and hash_stop_supported)):
+        proposed = order[0] if preset == "balanced" else capacity_direct
+        if proposed in order and _hash_bound_probe(
+                proposed, product_domains, recipes, reference_storage,
+                _comparison_controls(candidates, excluded=excluded), portfolio_domain_floor):
+            storage_probe = proposed
+            order = [proposed, *(key for key in order if key != proposed)]
+            evidence["hash_storage_probe"] = proposed
     if pressure_screen:
         priority = [k for k in order if k == base or k in pressure_screen["orbits"]]
         order = list(dict.fromkeys((*priority, "ranked_dense", *order)))
@@ -3776,7 +3816,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         break
                     continue
                 launch_options = {}
-                # Capacity mode keeps its reference first. Once an arena
+                if index == 0 and candidate == storage_probe and hash_stop_supported:
+                    ceiling = reference_storage["optimistic_rows"]
+                    launch_options["hash_row_ceiling"] = ceiling
+                    attempt["profile_hash_row_ceiling"] = ceiling
+                # Once an arena
                 # is admitted, both modes can finish the same live traversal
                 # instead of discarding it to measure unrelated storage.
                 if (candidate in early_arenas and preset in ("balanced", "maxmemory") and not pressure_screen
@@ -4341,21 +4385,50 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["admitted_batches"] = batches
             if "external_trial" in report:
                 attempt["external_trial"] = report["external_trial"]
+            if index == 0 and candidate == storage_probe and report.get("status") == "INCOMPLETE":
+                proof = _hash_storage_proof(reference_storage, sizes)
+                footprint_stop = reason == "PROFILE_HASH_FOOTPRINT"
+                if footprint_stop and (not proof or not attempt.get("profile_hash_row_ceiling")):
+                    raise RuntimeError("INVALID_HASH_FOOTPRINT_STOP")
+                planes = attempt.get("fixed_domain") or {}
+                if (proof and (footprint_stop or capped or reason in _TIME_REASONS)
+                        and 1 < len(sizes) <= depth + 1 and "external_trial" not in report
+                        and report.get("graph_digest") == graph.digest()
+                        and planes.get("scope") == "RESIDENT_COORDINATE_PLANES"
+                        and sum(sizes) <= planes["domain"] and geometry
+                        and len(geometry) == len(planes["owners"]) == len(proof["total_bytes_by_rank"])
+                        and attempt.get("admitted_batches") and attempt.get("admitted_queue_capacities")
+                        and not _partial_admission(report) and not attempt.get("comparison_excluded")
+                        and not attempt.get("capacity_stop") and not attempt.get("admission")):
+                    # No native HASH allocation failed. A prefix proves the
+                    # storage conflict, not the speed or completion of the run.
+                    attempt.update(scope="COMMITTED_PREFIX", checkpoint_layer_sizes=list(sizes))
+                    evidence.update(status="FIXED_DOMAIN_CAPACITY", scope="COMMITTED_PREFIX",
+                                    speed_status="UNVERIFIED", selected_fixed_domain=planes,
+                                    matched_layer_sizes=list(sizes), hash_storage_proof=proof,
+                                    unmeasured_baseline=dict(candidate=base, reason="HASH_STORAGE_LOWER_BOUND"),
+                                    final_round_skipped="HASH_STORAGE_LOWER_BOUND")
+                    _bind_selected_pilot(evidence, attempt)
+                    return finish(candidate)
             resident = None
             if (recovery_depth is not None and report.get("status") == "INCOMPLETE"
                     and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == recovery_depth + 1):
                 resident = attempt
                 resident["checkpoint_layer_sizes"] = list(sizes)
-            elif (capacity_screen and direct_first and index == 1 and candidate == base
+            elif (capacity_screen and (direct_first or storage_probe) and index == 1 and candidate == base
                   and not pressure_screen and not product_screen and not cpu_full
                   and pilot_capacity_stop(attempt) in _HASH_CAPACITY_STOPS.values()):
                 # Balanced can already have a checked direct prefix when its
                 # hash reference stops. Keep only completed layers. A hard
                 # pilot deadline without a native checkpoint proves nothing.
-                first = reports.get(direct_key, {})
+                first = reports.get(storage_probe or direct_key, {})
                 if (first.get("scope") == "MATCHED_PREFIX" and first.get("commit_seconds")
                         and first.get("reason") in _PREFIX_REASONS | _TIME_REASONS):
                     failed, resident = attempt, first
+                elif storage_probe and preset == "maxmemory":
+                    first = evidence["attempts"][0]
+                    if first.get("reason") in _PREFIX_REASONS | _TIME_REASONS and first.get("checkpoint_layer_sizes"):
+                        failed, resident = attempt, first
             if (resident and (resident.get("fixed_domain") or {}).get("scope") == "RESIDENT_COORDINATE_PLANES"
                     and sum(resident["checkpoint_layer_sizes"]) <= resident["fixed_domain"]["domain"]
                     and len(resident.get("rank_geometry", ())) == len(resident["fixed_domain"]["owners"])
@@ -5635,7 +5708,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                      fallback=None, pilot_depth=None, excluded=None, admitted_fallback=False, pilot_directory=None,
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
                      capture_archive=None, capture_counts=None, direct_enumerated=False, reference_prefix=None,
-                     fixed_orbits=(), capacity_inventory=None, local_orbits=(), retained_counts=None):
+                     fixed_orbits=(), capacity_inventory=None, local_orbits=(), retained_counts=None,
+                     reference_storage=None, hash_stop_supported=False):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     # Screening can defer a smaller certified representation. Only
@@ -5768,7 +5842,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         graph, screen_candidates, preset, screen_end, launch,
         capacity_screen=(pilot_depth is None and not save_all_states
                          and not admitted_fallback and not first_probe),
-        pressure_screen=pressure,
+        pressure_screen=pressure, reference_storage=reference_storage,
+        hash_stop_supported=hash_stop_supported, capacity_direct=speed_probe,
         portfolio_deadline=deadline if bounded_screen and not product_screen else None,
         single_round_placement=placement,
         retained_screen=retained_screen,
@@ -5780,7 +5855,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         ), **options,
     )
     if (screening.get("single_round_budget")
-            or screening.get("final_round_skipped") == "RESIDENT_DOMAIN_BEYOND_CAPACITY_STOP"):
+            or screening.get("final_round_skipped") in ("RESIDENT_DOMAIN_BEYOND_CAPACITY_STOP",
+                                                         "HASH_STORAGE_LOWER_BOUND")):
         tried = {a["candidate"] for a in screening["attempts"]}
         return _keep_dormant_mixed_pull(preset, winner, dict(screening, candidates=list(candidates),
             screening_deferred_candidates=[k for k in candidates if k not in tried]))

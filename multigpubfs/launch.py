@@ -66,7 +66,8 @@ def _pin_segmented_owner_weights(admission, weights):
 
 
 def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_targets=None,
-                        path_bidirectional=False, path_window=None, path_max_depth=None, save_all_states=False):
+                        path_bidirectional=False, path_window=None, path_max_depth=None, save_all_states=False,
+                        hash_row_ceiling=None):
  if admission['graph_digest']!=digest:raise RuntimeError('GRAPH_ADMISSION_IDENTITY')
  config=dict(admission)
  if bitmap:
@@ -74,6 +75,11 @@ def _rank_launch_config(admission, digest, *, bitmap=False, depth=None, path_tar
   # exact rank partition and cannot use those cuts.
   config['owner_cuts']=None
  if depth is not None:config['profile_max_layers']=depth
+ if hash_row_ceiling is not None:
+  if (not bitmap or not depth or save_all_states or path_targets is not None or path_window is not None
+      or type(hash_row_ceiling) is not int or not 0 < hash_row_ceiling < 1 << 64):
+   raise ValueError('HASH_FOOTPRINT_REQUIRES_BITMAP_COUNT_PILOT')
+  config['profile_hash_row_ceiling']=hash_row_ceiling
  if path_targets is not None:config.update(path_targets=path_targets,path_bidirectional=path_bidirectional)
  if path_window is not None:config['path_window']=path_window
  if path_max_depth is not None:config['path_max_depth']=path_max_depth
@@ -618,7 +624,7 @@ def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_s
          'csr_resident_workers':resident}
 
 
-def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_path_deadline=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_live_batch_retry=False,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False):
+def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_path_deadline=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_live_batch_retry=False,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False,_profile_hash_row_ceiling=None):
  """Launch on all visible GPUs by default, or an explicit device/device list.
 
  Memory is admitted from actual free VRAM. With shards omitted, bounded
@@ -1402,8 +1408,11 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    raw_admission=registry_launch_admission(raw_admission,_registry_recipe)
   if _segmented_owner_weights is not None:
    raw_admission=_pin_segmented_owner_weights(raw_admission,_segmented_owner_weights)
+  if _profile_hash_row_ceiling is not None and capabilities.get('graph_profile_hash_footprint_v1') is not True:
+   raise RuntimeError('HASH_FOOTPRINT_PILOT_ABI_UNAVAILABLE')
   admission=_rank_launch_config(
    raw_admission,digest,bitmap=memory_backend=='permutation_bitmap',depth=_profile_layers,
+   hash_row_ceiling=_profile_hash_row_ceiling,
    path_targets=_path_targets,path_bidirectional=_path_bidirectional,path_window=_path_window,
    path_max_depth=_path_max_depth,save_all_states=save_all_states)
   devices=admission['devices']
