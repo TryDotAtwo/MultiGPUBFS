@@ -673,13 +673,16 @@ def test_optional_completion_uses_only_observed_work_and_preserves_uncertainty()
     assert completion_decision(sizes, stamps, 30, 1., 5.5)["decision"] == "TRY_COMPLETION"
     assert completion_decision(sizes, stamps, 20000, 1., 5.5)["decision"] == "CONTINUE_SCREEN"
 
-    # Even fixed per-layer work takes 3.5s with this plateau. A 3s
-    # deadline always loses, while 6s avoids another 4s of screening.
+    # The first second is replay. Of 80 outstanding expansions, one
+    # belongs to the next layer. A deadline is not a noiseless forecast.
     wider = completion_decision(sizes, stamps, 96, 1., 3., remaining=18., screening_cost=4.)
-    assert wider["single_slot_decision"] == "CONTINUE_SCREEN"
+    slot, extended = wider["window"]["choices"]
+    p = (2 / (2 + 1 / 32)) * (2 / (2 + 79 / 32))
+    assert min(slot["net_seconds_range"]) == pytest.approx(4 * p - 3 * (1 - p))
     assert wider["decision"] == "TRY_COMPLETION"
-    assert wider["window"]["seconds"] == 6.
-    assert wider["window"]["min_direct_gain_seconds_by_cap"] == pytest.approx([-3., 4.])
+    assert wider["window"]["seconds"] == 18. - 4. - 3.
+    assert wider["net_seconds_range"] == extended["net_seconds_range"]
+    assert min(extended["net_seconds_range"]) > min(slot["net_seconds_range"])
     tail = completion_decision(sizes, stamps, 20000, 1., 3., remaining=18., screening_cost=4.)
     assert tail["decision"] == "CONTINUE_SCREEN"
     assert tail["window"]["seconds"] == 0.
@@ -693,7 +696,8 @@ def test_completion_after_timeout_charges_restart_and_preserves_screen_budget():
     # Four seconds of committed work, one of startup. Without a checkpoint
     # the proposed deadline must pay that same cost again.
     decision = completion_retry(sizes, stamps, 100, 5., 32., 6.)
-    assert 5. < decision["seconds"] <= 16.
+    assert decision["prefix_replay_seconds"] == 5.
+    assert decision["seconds"] == 32. - 6.
     assert min(decision["net_seconds_range"]) > 0
     assert completion_retry(sizes, stamps, 100, 5., 9., 6.) is None
     assert completion_retry(sizes, stamps, 100, 5., 32., 0.) is None
@@ -701,16 +705,7 @@ def test_completion_after_timeout_charges_restart_and_preserves_screen_budget():
 
 
 def test_live_observation_must_pay_for_the_next_committed_layer():
-    from multigpubfs.pilot_value import _live_policy, completion_retry
-
-    # Spending 6.5s unconditionally loses under the first prior. Observing
-    # a 4% frontier costs about 1.6s on the slow branch and changes the choice.
-    args = ((4., 40.), ((.4, .6), (.5, .5)), (6.5,), 5.)
-    choice = _live_policy(*args, .04, (.05, .1))
-    assert choice["decision"] == "CHECK_NEXT_LAYER"
-    assert choice["next_layer_limit_seconds"] == pytest.approx(.24)
-    assert choice["net_seconds_range"] == pytest.approx([1.04, 1.7], abs=.01)
-    assert _live_policy(*args, .4, (.05, .1)) is None
+    from multigpubfs.pilot_value import completion_retry
 
     sizes = [1] * 81
     stamps = [i / 20 for i in range(81)]
@@ -718,10 +713,27 @@ def test_live_observation_must_pay_for_the_next_committed_layer():
     assert completion_retry(sizes, None, 100, 5., 32., 0., live=True, diagnostics=reason) is None
     assert reason["decision"] == "INSUFFICIENT_EVIDENCE"
     assert completion_retry(sizes, stamps, 10000, 5., 32., 0., live=True, diagnostics=reason) is None
-    assert reason["decision"] == "NO_FEASIBLE_DEADLINE"
+    assert reason["decision"] == "NO_ROBUST_GAIN"
     live = completion_retry(sizes, stamps, 100, 5., 32., 0., live=True)
-    assert live["decision"] == "EXTEND" and live["replay_seconds"] == 5.
-    assert .75 < completion_retry(sizes, stamps, 100, 5., 1.5, 0., live=True)["seconds"] <= 1.5
+    assert live["decision"] == "CHECK_NEXT_LAYER" and live["replay_seconds"] == 5.
+    assert live["prefix_replay_seconds"] == 0.
+    # At the limiting observation the recent-block posterior gives zero
+    # advantage to continuing. Stop at x costs x and timeout costs 32 s.
+    x = live["next_layer_limit_seconds"]
+    scale = 19 * (.05 + x)
+    failure = (scale / (scale + 32 - x)) ** 2
+    assert (1 - failure) * (5 + x) == pytest.approx(failure * (32 - x))
+    plain = completion_retry(sizes, stamps, 100, 5., 32., 0., live=True, observe=False)
+    assert plain["decision"] == "EXTEND"
+    assert min(live["net_seconds_range"]) > min(plain["net_seconds_range"])
+    assert completion_retry(sizes, stamps, 100, 5., 1.5, 0., live=True)["seconds"] <= 1.5
+    # A different unit of time must not change the action, the phase reset
+    # or the part of the budget that belongs to the screen.
+    scale = 1 / 1000
+    scaled = completion_retry(sizes, [t * scale for t in stamps], 100, 5 * scale, 32 * scale, 0., live=True)
+    assert scaled["decision"] == live["decision"]
+    assert scaled["next_layer_limit_seconds"] == pytest.approx(x * scale)
+    assert scaled["net_seconds_range"] == pytest.approx([gain * scale for gain in live["net_seconds_range"]])
 
 
 def test_sparse_history_shortcut_requires_memory_refusal_and_no_dense_finalist():
@@ -769,8 +781,13 @@ def test_capacity_screen_survives_finalist_timeouts_but_not_a_new_arena_refusal(
 
 
 @pytest.mark.parametrize("seconds", [8, 110])
-def test_cluster_certified_screen_budget_can_reach_later_work(seconds):
+def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypatch):
+    from multigpubfs import execution_selection
     from multigpubfs.distributed_launch import _execution_pilot_bound
+
+    # A committed prefix cannot take less wall time than its native work.
+    clock = [0.]
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
 
     start = list(range(13))
     moves = []
@@ -790,10 +807,11 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds):
         time = {"plain": 0.13, "challenger": 0.15}[key]
         if depth > screen:
             time = {"plain": 7.0, "challenger": 4.0}[key]
+        clock[0] += time
         return dict(_prefix_report(depth, time), layer_sizes=list(certified[:depth + 1]))
 
     winner, evidence = choose_execution(
-        graph, ("plain", "challenger"), "balanced", monotonic() + seconds, launch,
+        graph, ("plain", "challenger"), "balanced", clock[0] + seconds, launch,
         pilot_depth=screen, pilot_layer_sizes=certified,
     )
     assert calls[:2] == [("plain", screen), ("challenger", screen)]
@@ -2981,9 +2999,10 @@ def test_extended_budget_leaves_time_for_all_three_candidates(monkeypatch):
         clock[0] = phase_end
         return _prefix_report(depth, 1.0)
 
-    choose_execution(_binary_graph(), ("generic", "dense", "orbit"), "balanced",
-                     execution_selection.automatic_selection_seconds(None), launch, pilot_depth=23)
-    assert stops == pytest.approx([36.5, 36.5, 36.5])
+    arms = ("generic", "dense", "orbit")
+    budget = execution_selection.automatic_selection_seconds(None)
+    choose_execution(_binary_graph(), arms, "balanced", budget, launch, pilot_depth=23)
+    assert stops == pytest.approx([budget / len(arms)] * len(arms))
     assert execution_selection.automatic_selection_seconds(30) == 10
 
 def test_screening_can_promote_a_candidate_beyond_the_first_three():
@@ -6230,8 +6249,10 @@ def test_external_recovery_share_requires_observed_capacity_stop(monkeypatch, st
                     dict(resource_detail=dict(reason="segment_budget", completed_depth=16))])
             return report
         assert key == "capacity_default"
-        # 24 s remain after control and reserve, shared among four trials.
-        assert cutoff - now[0] == pytest.approx(9.6 if stopped else 6)
+        # A typed stop reserves the measured prefix once. Split all
+        # remaining time across the four unmeasured launches.
+        replay = 6 if stopped else 0
+        assert cutoff - now[0] == pytest.approx(replay + (deadline - now[0] - replay) / (len(arms) - 1))
         raise Observed
 
     with pytest.raises(Observed):

@@ -294,16 +294,13 @@ MGCSR1 uses little-endian `u64` words. Its eight-byte magic `MGCSR1\0\0` is foll
 ## When maxmemory can return a completed pilot
 
 For automatic counts requests without a full state archive, a complete
-first local reference can satisfy the query immediately. The short-run
-rule includes launch and receipt time. Its limit is one second when
-every rank reports a reused resident communicator, and half a second
-for a cold launch. Mixed communicator hits do not qualify for this rule.
-Other completion rules still apply when setup dominates the traversal.
-
-A longer first traversal can also finish the query when every resident
-worker reused its communicator and reported its admitted batch and queue
-sizes. The session verifies the graph, terminal file and rank geometry
-before publishing. An incomplete traversal still needs capacity recovery.
+first local reference can satisfy the query immediately. A nonresident
+reference can supply the verified counts regardless of elapsed time.
+A resident reference must show communicator reuse on every rank.
+When setup time is shorter than the traversal, resident reuse also needs
+the admitted batch and queue sizes for every worker. The session verifies
+the graph, terminal file and rank geometry before publishing.
+An incomplete traversal still needs capacity recovery.
 On [two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/9a15e3e/docs/acceptance/2026-12-21-counts-resident),
 this reduced seven launches to one for 33,554,464 states. API time fell
 from 49.65 to 2.56 seconds. The traversal itself took about 1.85 seconds.
@@ -336,6 +333,10 @@ the warm first-pilot rule reduced API time from 110.42 to 1.15 seconds
 on 8,388,640 states. Native BFS took about 0.44 seconds in both cases.
 
 ## Memory, tuning and repeated work
+
+[Optional completion and live pilot decisions](committed-pilot-pricing.md)
+describe the timing model, phase sensitivity and separate costs of
+continuing a running worker and starting over.
 
 After a resource stop, segmented nearest search with `maxmemory` can
 place parent links in mapped host RAM if every rank supports
@@ -565,26 +566,24 @@ moves as one directory. Relative speed stays unverified.
 For local and external `balanced` layer counts, the selector can try a
 mixed-radix or certified direct Push plan first when it can retain the
 answer and the plan requires no comparison control. If this first pilot
-finishes the full BFS in at most 0.5 s of native time and overhead is at
-least twice that time, the session can publish it without running BFS
-again. It checks the graph, terminal samples, counts, executed codec,
+finishes the full BFS and its overhead is at least the native traversal
+time, the session can publish it immediately. It checks the graph, terminal samples, counts, executed codec,
 rank geometry, batches and queues. Look for `first_direct_probe` and
 `LOCAL_DIRECT_COUNTS_SETUP_DOMINATES` or `EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES`
 in `execution_selection`. The result is complete. Relative speed remains
 `UNVERIFIED`. A local counts pilot can also use the live worker group.
-If every rank confirms communicator reuse and the entire trial takes at
-most 0.5 s, `LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE` allows publishing the
+If every rank confirms communicator reuse, `LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE` allows publishing the
 same verified result even when setup is cheap.
 
 An automatic local `balanced` export can also retain the first certified
-direct Push traversal under the same 0.5 s native and 2× overhead limits.
+direct Push traversal when setup costs at least as much as traversal.
 `LOCAL_DIRECT_ARCHIVE_SETUP_DOMINATES` requires a complete archive on the
 destination filesystem. Each rank must match the admitted geometry and
 the published layer sizes. A time limit, a partial archive or a failed
 write cannot qualify. The result carries no comparative speed claim.
 With a compatible warm multi-GPU group, the first direct export can reuse
 the communicator. `LOCAL_RESIDENT_DIRECT_ARCHIVE_COMPLETE` requires all
-ranks to confirm reuse and the entire pilot to finish within 0.5 s.
+ranks to confirm reuse.
 
 If the bounded startup traversal checked every edge (up to 12,000)
 and exhausted the graph, the engine can run the admitted reference
@@ -964,13 +963,11 @@ establishing which untried plan would run fastest.
 The decision to reuse a complete first archive uses the observed time
 even when the graph exceeds the size limit for a deeper screening round.
 For balanced, the first local reference or external trial zero can supply
-the verified archive when native time is at most one second and the rest
-of the call took at least twice as long. A resident local reference can
-also qualify with native time up to half a second, or up to one second
-for at most 524,288 states. For local maxmemory, a verified archive with
-native time up to one second can qualify when the rest of the call took
-at least as long. Completion alone does not establish a speed comparison.
-These limits do not override the pilot deadline or extend a partial archive.
+the verified archive when the rest of the call takes at least as long as
+the native traversal. A resident local reference can also qualify on
+completion alone. For local maxmemory, a verified reference archive can
+qualify when overhead covers the native traversal time. These decisions
+leave relative speed unverified and do not extend a partial archive.
 In a [two-GPU native comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/d9b470d/docs/acceptance/2026-12-22-archive-cutoff)
 with 524,292 states, retaining the first verified archive reduced selection
 from 17 attempts to one. API time fell from 42.17 s to 1.04 s while the

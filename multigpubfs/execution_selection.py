@@ -3653,7 +3653,6 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         candidate: report for candidate, report in (completed_pilots or {}).items()
         if len(report["layer_sizes"]) <= depth
     }
-    timed_count = sum(candidate not in reusable for candidate in order)
     # Keep balanced's scheduled probe. Move the ordinary maxmemory Push
     # first only if this runtime can stop at the first sufficient commit.
     storage_probe = None
@@ -3758,24 +3757,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         remaining = [key for key in remaining if key in priority]
                     else:
                         slots = _cold_pilot_slots(deadline - now, evidence["attempts"])
-                        if pull_cohort.get("evidence_key") == "external_launch_schedule":
-                            # A multi-node launch may take much longer than the
-                            # cold single-host estimate. Use only observed costs.
-                            cost = max(1.0, max(a.get("wall_seconds", 0.0) for a in evidence["attempts"]))
-                            slots = min(slots, int(max(0.0, deadline - now - 0.5) / cost))
                         if not slots:
                             attempt["reason"] = "STARTUP_BUDGET"
                             evidence["screening_deferred_candidates"] = remaining
                             break
                         remaining = remaining[:slots]
-                # Reserve an extra share for a wide portfolio's timed reference.
-                reference_reserve = int(not pull_cohort and timed_count >= 5 and base in remaining)
-                weight = 1 + (reference_reserve if candidate == base else 0)
-                phase_end = now + (deadline - now - 0.5) * weight / (len(remaining) + reference_reserve)
+                # Give unpriced launches equal opportunity. Recompute from
+                # actual wall time after each return, including failed calls.
+                phase_end = now + (deadline - now) / len(remaining)
                 if portfolio_deadline and index < _FINAL_PILOT_COUNT:
-                    # Before measuring startup, divide the available time
-                    # among the reference and complete comparison groups.
-                    phase_end = max(phase_end, now + (portfolio_deadline - now - .5) / len(remaining))
+                    phase_end = max(phase_end, now + (portfolio_deadline - now) / len(remaining))
                 trial_depth = depth
                 # Once the reference hit a real allocation/series stop, a
                 # timing race against it cannot establish a slowdown bound.
@@ -3802,12 +3793,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     from ._topspin import _LAYER_CAPACITY
 
                     trial_depth = _LAYER_CAPACITY - 1
-                    phase_end = max(phase_end, now + (deadline - now - 0.5) / 2)
+                    # Split only when the remaining portfolio and a full
+                    # fixed-domain run are both eligible to close this call.
+                    phase_end = max(phase_end, now + (deadline - now) / (1 + int(len(remaining) > 1)))
                     attempt.update(capacity_depth=trial_depth, budget_seconds=phase_end - now)
                 # A capacity-stopped reference consumed only part of the graph.
-                # Give one fresh replacement up to two weighted shares, bounded
-                # by twice the observed cost. Keep the screen deadline intact.
-                if (index == 1 and timed_count >= 5 and not pull_cohort and preset == "maxmemory"
+                # Price a replay of its prefix at the observed wall time,
+                # then split the residual budget across the remaining arms.
+                if (index == 1 and not pull_cohort and preset == "maxmemory"
                         and allow_small_completion and base == order[0] == "balanced_default"
                         and (capture_archive if save_all_states else capture_counts) is not None
                         and (candidate in _RECOVERY_HASH_ARMS or candidate in PACKED_AFFINE_ARMS)):
@@ -3815,7 +3808,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     cost = _seconds(first.get("wall_seconds"))
                     if (cost and first.get("external_trial") == 0 and pilot_capacity_stop(first)
                             and not first.get("reused_full_pilot")):
-                        limit = min(2 * cost, 2 * (deadline - now - 0.5) / (len(remaining) + 1))
+                        available = deadline - now
+                        limit = cost + (available - cost) / len(remaining) if cost < available else 0.
                         if now + limit > phase_end:
                             attempt["capacity_reference_wall_seconds"] = cost
                             phase_end = now + limit
@@ -3824,7 +3818,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     phase_end = min(phase_end, now + finalist_seconds)
                 if pull_cohort or finalist_seconds is not None:
                     attempt["budget_seconds"] = max(0.0, phase_end - now)
-                if phase_end - now < 0.35:
+                if phase_end <= now:
                     attempt["reason"] = "STARTUP_BUDGET"
                     if not reusable:
                         break
@@ -3844,11 +3838,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if live_domain:
                         from ._topspin import _LAYER_CAPACITY
 
-                        # Spend the original pilot share once. Only the live
-                        # callback may extend it, without replaying a prefix.
+                        # Reserve a share for this observation, another
+                        # for a possible continuation, and one per cold arm.
+                        # The worker prices continuation after reserving its
+                        # process return time inside the same hard deadline.
                         trial_depth = _LAYER_CAPACITY - 1
-                        observe = phase_end - .25
-                        phase_end += max(0., deadline - phase_end) / 2
+                        pending = sum(k not in reusable for k in order[index + 1:])
+                        share = (deadline - now) / (pending + 2)
+                        observe = min(phase_end, now + share)
+                        phase_end = min(deadline, observe + share)
+                        if finalist_seconds is not None:
+                            phase_end = min(phase_end, now + finalist_seconds)
                         launch_options["live_budget"] = dict(start=now, observe=observe,
                                                             screening_cost=0., domain=live_domain)
                         evidence["live_screen"] = dict(candidate=candidate, observation_seconds=observe - now,
@@ -5113,8 +5113,9 @@ def _certified_final_depth(sizes, depth, finalists, attempts, seconds):
     """Estimate a common layer cap, including launch time, from completed pilots."""
     measured = {row["candidate"]: row for row in attempts if row.get("scope") == "MATCHED_PREFIX"
                 and "layer_sizes" in row}
-    share = (seconds - 0.5) / (len(finalists) + int(len(finalists) >= 5))
+    share = seconds / len(finalists)
     work_limits = []
+    layer_limits = []
     for candidate in finalists:
         arm = measured.get(candidate)
         if arm is None:
@@ -5126,28 +5127,33 @@ def _certified_final_depth(sizes, depth, finalists, attempts, seconds):
         wall = _seconds(arm.get("wall_seconds"))
         if native is None or wall is None:
             return depth
-        overhead = max(0.35, (wall - native) * 1.25)
-        work_limits.append(sum(sizes[:expanded_depth]) * max(0, share - overhead) / (1.5 * native))
+        # Replaying the same prefix consumes its observed wall. Price
+        # extra work both per input state and per committed expansion.
+        # A faster extrapolation cannot override the more expensive one.
+        if native > wall:
+            return depth
+        extra = max(0., share - wall)
+        expanded = sum(sizes[:expanded_depth])
+        work_limits.append(expanded + expanded * extra / native)
+        layer_limits.append(expanded_depth + int(expanded_depth * extra / native))
     work_limit = min(work_limits)
+    layer_limit = min(_PILOT_DEPTH, *layer_limits)
     expanded = 0
-    for source, parents in enumerate(sizes[:_PILOT_DEPTH]):
+    for source, parents in enumerate(sizes[:layer_limit]):
         expanded += parents
         if expanded > work_limit:
             return max(depth, source)
-    return max(depth, min(len(sizes), _PILOT_DEPTH))
+    return max(depth, min(len(sizes), layer_limit))
 
 
 def _cold_pilot_slots(seconds, attempts):
     # Only this call's fresh, completed launches can estimate startup.
-    costs = sorted(row["wall_seconds"] for row in attempts
-                   if row.get("scope") and not row.get("reused_full_pilot")
-                   and _seconds(row.get("wall_seconds")))
-    if not costs:
-        return 0
-    slots = max(0, int((seconds - 0.5) // costs[len(costs) // 2]))
-    # _compare_execution gives the reference an extra share with five or
-    # more timed launches.
-    return slots - int(slots >= 5)
+    # Budget against the slowest observed launch rather than assuming
+    # unobserved alternatives have the median cost.
+    cost = max((row["wall_seconds"] for row in attempts
+                if row.get("scope") and not row.get("reused_full_pilot")
+                and _seconds(row.get("wall_seconds"))), default=None)
+    return max(0, int(seconds // cost)) if cost else 0
 
 
 def _comparison_controls(candidates, *, excluded=None):
@@ -6101,7 +6107,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                     and not any(k in group for group in dependencies.values())]
         # Estimate one cold finalist's share before adding any extra controls.
         # _compare_execution still enforces the actual remaining deadline.
-        slot = (deadline - monotonic() - .5) / min(_FINAL_PILOT_COUNT, len(final_order))
+        slot = (deadline - monotonic()) / min(_FINAL_PILOT_COUNT, len(final_order))
         scores = rank_challengers(screening["attempts"], winner, optional,
                                   screening.get("matched_layer_sizes"), slot,
                                   domain=(dense_domains or {}).get(winner))

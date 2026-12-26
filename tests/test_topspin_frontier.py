@@ -367,3 +367,40 @@ def test_product_coordinate_program_only_steps_affected_multisets():
         for generator, move in enumerate(moves):
             expected = tuple(state[position] for position in move)
             assert codec.decode(codec.step(rank, generator)) == expected
+
+
+@pytest.mark.parametrize("next_seconds,expected", [(.05, "EXTEND"), (3., "STOP")])
+def test_live_worker_observes_only_new_commits(monkeypatch, next_seconds, expected):
+    # Exercise the actual ctypes cancellation callback. Simulate native
+    # writes to the layer buffers and an extra poll inside one tile.
+    clock = [1.]
+    polls = []
+
+    def native(*args):
+        layers, result, cancel, stamps = args[6], args[11]._obj, args[12], args[-1]
+        for i in range(81):
+            layers[i] = 1
+            result.states = result.layer_count = i + 1
+            stamps[i] = i * 50_000_000
+            clock[0] = 1. + i / 20
+            polls.append(cancel(None))
+        polls.append(cancel(None))
+        layers[81] = 1
+        result.states = result.layer_count = 82
+        stamps[81] = stamps[80] + int(next_seconds * 1e9)
+        clock[0] += next_seconds
+        polls.append(cancel(None))
+        return 0
+
+    monkeypatch.setattr(_topspin.ct, "CDLL", lambda _: SimpleNamespace(mgbfs_dihedral_traverse_v2=native))
+    monkeypatch.setattr(_topspin, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    request = dict(library="fixture", n=3, mode="dense", devices=[0], ring_capacity=1,
+                   rotation_moves=[[1, 2, 0]], orbit_kind="dihedral", max_seconds=None,
+                   pilot_layers=128, rank_domain=100, pilot_soft_deadline=38., pilot_dispatch=0.,
+                   live_budget=dict(start=0., domain=100, screening_cost=0., observe=5.))
+    result = _topspin._native_call(request)["live_decision"]
+    assert result["return_reserve_seconds"] == 1.
+    assert result["seconds"] == 38. - 1. - 5.
+    assert result["followup"] == expected
+    assert not any(polls[:-1])
+    assert polls[-1] == int(expected == "STOP")

@@ -6,7 +6,7 @@ caller. Include noise in the worlds when measurements are not deterministic.
 """
 
 from dataclasses import dataclass
-from math import erf, exp, fsum, isfinite, log, log1p, sqrt
+from math import exp, fsum, isfinite, log1p
 
 
 @dataclass(frozen=True)
@@ -192,269 +192,261 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     return scores
 
 
-def completion_decision(sizes, stamps, domain, wall, slot, *, remaining=None, screening_cost=None):
-    """Price one optional reusable counts launch from a certified arena.
+@dataclass(frozen=True)
+class _Pace:
+    """Posterior for a shared rate and the costs of two future blocks.
 
-    Condition on the earlier block to set the scale. The later block is
-    the only likelihood observation. Time per layer is modelled as a
-    mixture of fixed and frontier-proportional work. The frontier is the
-    *input* to each transition, not the population it discovers.
+    A normalized block duration has maximum-entropy exponential law when
+    only its positive mean is specified. Under d(rate)/rate the observed
+    durations give Gamma(k, rate=sum(duration/exposure)). Here a and b
+    are that sum times the exposures of the next expansion and the rest.
+    Conditional on the common rate the two draws are independent. They
+    are dependent after marginalization. Both phases retain full support.
     """
-    if (len(sizes) < 9 or not isinstance(stamps, (tuple, list)) or len(stamps) != len(sizes)
-            or not all(type(t) in (int, float) and isfinite(t) for t in stamps)
+
+    k: int
+    a: float
+    b: float
+    basis: str
+
+    def success(self, budget):
+        # Integral over X+Y <= budget. The two posterior shapes correspond
+        # to the latest block alone and the two disjoint blocks together.
+        if budget <= 0:
+            return 0.
+        u, v = budget / (budget + self.a), budget / (budget + self.b)
+        return u * v if self.k == 1 else u * v * (3 - u - v)
+
+    def gain_through(self, cut, budget, saving):
+        """Net seconds when we continue only if X <= cut, including X itself."""
+        if cut >= budget:
+            p = self.success(budget)
+            return p * saving - (1 - p) * budget
+        # X has survival (a/(a+x))^k. Charge min(X,budget) on stopped paths.
+        a, b = self.a, self.b
+        p = cut / (a + cut)
+        if self.k == 1:
+            stopped = cut * (1 - p) + a * log1p((budget - cut) / (a + cut))
+        else:
+            stopped = cut * (1 - p) ** 2 + a * (1 - p) * ((budget - cut) / (a + budget))
+            p *= 2 - p
+        # P(X <= cut, X+Y > budget) from integrating the joint law.
+        left = b / (b + budget)
+        right = 1 / (1 + cut / a + (budget - cut) / b)
+        miss = (cut / a) * left * right
+        if self.k == 2:
+            miss *= left + right
+        return saving * p - (saving + budget) * miss - stopped
+
+    def continue_interval(self, budget, saving):
+        """After observing x, continue iff its posterior expected saving is positive.
+
+        The new Gamma shape is k+1 and the suffix scale is b*(1+x/a).
+        Stopping now loses x. Relative to that, a success pays saving+x
+        and a timeout loses budget-x. Removing the common positive factor
+        gives a concave sign test. Find the interval to floating-point
+        resolution, without a probability threshold or a duration grid.
+        """
+        total = saving + budget
+        k = self.k + 1
+
+        def margin(x):
+            q = (saving + x) / total
+            return total * fsum(q ** (j / k) for j in range(1, k + 1)) - self.b * (1 + x / self.a)
+
+        def rising(x):
+            q = (saving + x) / total
+            return fsum((j / k) * q ** (j / k - 1) for j in range(1, k + 1)) > self.b / self.a
+
+        # Only the positive interval matters. Avoid finding the maximum
+        # when either endpoint is already strictly profitable.
+        start, end = margin(0.), margin(budget)
+        if start > 0:
+            peak = 0.
+        elif end > 0:
+            peak = budget
+        else:
+            peak = _boundary(0., budget, rising)[0]
+            if margin(peak) <= 0:
+                return None
+        low = 0. if start > 0 else _boundary(0., peak, lambda x: margin(x) <= 0)[1]
+        high = budget if end > 0 else _boundary(peak, budget, lambda x: margin(x) > 0)[0]
+        return (low, high) if low < high else None
+
+
+def _boundary(low, high, lower):
+    """Bracket one sign change or return a boundary endpoint."""
+    while True:
+        middle = low + (high - low) / 2
+        if not low < middle < high:
+            return low, high
+        if lower(middle):
+            low = middle
+        else:
+            high = middle
+
+
+def _observed_paces(sizes, stamps, domain, wall):
+    """Use only committed input work. No likelihood for an unfinished layer."""
+    if (not isinstance(sizes, (tuple, list)) or not isinstance(stamps, (tuple, list))
+            or len(stamps) != len(sizes) or len(sizes) < 3
+            or any(type(n) is not int or n <= 0 for n in sizes)
+            or type(domain) is not int or sum(sizes) >= domain
+            or not all(type(t) in (int, float) and isfinite(t) and t >= 0 for t in stamps)
             or any(a > b for a, b in zip(stamps, stamps[1:]))
-            or not 0 < stamps[-1] - stamps[0] <= wall or sum(sizes) >= domain):
+            or not isfinite(wall) or not 0 < stamps[-1] - stamps[0] <= wall):
         return None
-    width = (len(sizes) - 1) // 2
-    x = sum(sizes[-2 * width - 1:-width - 1])
-    y = sum(sizes[-width - 1:-1])
-    early = stamps[-width - 1] - stamps[-2 * width - 1]
-    late = stamps[-1] - stamps[-width - 1]
-    if min(early, late) <= 0 or not x or not y:
+    # Two disjoint blocks are the minimum to contrast persistence and a
+    # change of pace. Split at the nearest work midpoint with two timings.
+    expanded = sum(sizes[:-1])
+    prior = 0
+    split = None
+    for i, size in enumerate(sizes[:-2], 1):
+        prior += size
+        if stamps[0] < stamps[i] < stamps[-1]:
+            candidate = (abs(2 * prior - expanded), i, prior)
+            if split is None or candidate < split:
+                split = candidate
+    if split is None:
         return None
-    # Cold assumptions, deliberately exposed for held-out calibration.
-    # No historical winner, graph identifier or device model enters here.
-    fractions = (0.0, 0.01, 0.1, 0.5, 1.0)
-    ratios = [(1 - f) + f * (y / x) for f in fractions]
-    residuals = [log(late) - log(early) - log(r) for r in ratios]
-    if min(map(abs, residuals)) > log(4):
-        return None
-    # The remaining expansion includes the last committed frontier.
-    # Model both continued growth and a plateau. Never infer that the
-    # addressable domain proves reachability or successful completion.
-    unexpanded = domain - sum(sizes[:-1])
-    plateau = unexpanded / sizes[-1]
-    growth = max(0., log(y / x) / width)
-    rising = log(1 + plateau * (exp(growth) - 1)) / growth if growth > 1e-6 else plateau
-    layers = (max(1., rising), max(1., plateau))
-    times = tuple(wall + early * ((1 - f) * count / width + f * unexpanded / x)
-                  for f in fractions for count in layers)
-    if not all(isfinite(t) for t in times):
-        return None
-    # Continuing screening costs at least one alternative in the model.
-    # A successful launch replaces production. A timeout buys no result.
-    # Compare two noise scales and both frontier priors. If the sign is
-    # unstable, preserve the pre-existing schedule.
-    alternative = wall if screening_cost is None else screening_cost
-    decisions = []
-    scenarios = []
-    for noise in (log(1.5), log(3)):
-        likelihood = [exp(-0.5 * (delta / noise) ** 2) for delta in residuals]
-        mixture = posterior([1.] * len(fractions), likelihood)
-        for weight in (0.25, 0.75):
-            weights = tuple(p * q for p in mixture for q in (weight, 1 - weight))
-            scenarios.append(weights)
-            done = tuple(t <= slot for t in times)
-            probe = Probe("complete", done, tuple(min(t, slot) for t in times), done)
-            # Cancel the common subsequent execution cost on failure.
-            # This avoids numerical cancellation for very large domains.
-            loss = tuple(t + alternative if ok else 0. for t, ok in zip(times, done))
-            choice = choose_probe(weights, {"continue": loss}, [probe], slot, horizon=1)
-            success = fsum(p for p, ok in zip(weights, done) if ok)
-            decisions.append(dict(reuse_probability=success, probe=choice["probe"],
-                                  gain_seconds=success * alternative - (1 - success) * slot))
-    actions = {d["probe"] for d in decisions}
-    decision = ("KEEP_SCHEDULE" if len(actions) > 1 else
-                "TRY_COMPLETION" if "complete" in actions else "CONTINUE_SCREEN")
-    single_slot_decision = decision
-    window = None
-    if remaining and screening_cost and remaining >= 4 * slot:
-        window = completion_window(times, scenarios, slot, remaining, screening_cost)
-        decision = window["decision"]
-    return dict(model="frontier_cost_v1", calibration="UNVERIFIED",
-                decision=decision, single_slot_decision=single_slot_decision,
-                window=window, block_layers=width, input_rows=[x, y], seconds=[early, late],
-                slot_seconds=slot, assumed_next_launch_seconds=alternative,
-                reuse_probability_range=[min(d["reuse_probability"] for d in decisions),
-                                         max(d["reuse_probability"] for d in decisions)],
-                net_seconds_range=[min(d["gain_seconds"] for d in decisions),
-                                   max(d["gain_seconds"] for d in decisions)])
+    _, i, first = split
+    rows = (first, expanded - first)
+    layers = (i, len(sizes) - 1 - i)
+    times = (stamps[i] - stamps[0], stamps[-1] - stamps[i])
+    # Fixed layer cost and cost per input state are distinct hypotheses.
+    # The former holds the current frontier size constant for the suffix.
+    # The address space is a work scenario, never a completion certificate.
+    frontier = sizes[-1]
+    rest = domain - expanded - frontier
+    paces = []
+    for name, work, current, suffix in (
+        ("input_states", rows, frontier, rest),
+        ("layer_plateau", layers, 1, (rest + frontier - 1) // frontier),
+    ):
+        early, late = (t / n for t, n in zip(times, work))
+        for count, rate_sum in ((1, late), (2, early + late)):
+            a, b = rate_sum * current, rate_sum * suffix
+            if not (a > 0 and b > 0 and isfinite(a + b)):
+                return None
+            paces.append(_Pace(count, a, b, name))
+    return paces, dict(block_states=rows, block_layers=layers, block_seconds=times,
+                       expanded=expanded, frontier=frontier, domain=domain)
 
 
-def completion_window(predictions, scenarios, slot, remaining, screening_cost):
-    """Compare first deadlines including the option of a fresh, conditional retry.
+def _price(paces, cap, replay, saving):
+    """A new process pays prefix replay on every branch, including timeouts."""
+    probabilities = [pace.success(cap - replay) for pace in paces]
+    gains = [p * saving - (1 - p) * cap for p in probabilities]
+    return dict(seconds=cap, reuse_probability_range=[min(probabilities), max(probabilities)],
+                net_seconds_range=[min(gains), max(gains)])
 
-    Model a noisy rate estimate after censoring. Reprice the actual restart
-    from measured blocks, never from the predicted observation.
+
+def completion_window(paces, wall, slot, remaining, screening_cost):
+    """Compare the ordinary slot with all time left after required reservations.
+
+    Keep the caller's recovery share and the estimated cost of the pending
+    screen. No value is credited to a hypothetical observation on timeout.
+    A real censored receipt can independently justify a later restart.
     """
-    if remaining < 4 * slot or screening_cost <= 0:
+    caps = {slot}
+    if remaining is not None:
+        if not isfinite(remaining):
+            return None
+        spare = remaining - screening_cost - slot
+        if spare <= 0:
+            return None
+        caps = {min(slot, spare), spare}
+    choices = [_price(paces, cap, wall, screening_cost) for cap in sorted(caps)]
+    best = max(choices, key=lambda choice: choice["net_seconds_range"][0])
+    gains = [choice["net_seconds_range"][0] for choice in choices]
+    ok = min(best["net_seconds_range"]) > 0
+    return dict(model="observed_window_v3", calibration="UNVERIFIED",
+                decision="TRY_COMPLETION" if ok else "CONTINUE_SCREEN",
+                seconds=best["seconds"] if ok else 0., caps=sorted(caps),
+                min_gain_seconds_by_cap=gains, min_gain_seconds=max(gains),
+                assumed_screen_seconds=screening_cost, choices=choices)
+
+
+def completion_decision(sizes, stamps, domain, wall, slot, *, remaining=None, screening_cost=None):
+    """Price fresh completion using observed launch cost and committed work."""
+    observed = _observed_paces(sizes, stamps, domain, wall)
+    saving = wall if screening_cost is None else screening_cost
+    if not observed or not isfinite(slot) or slot <= 0 or not isfinite(saving) or saving <= 0:
         return None
-    # Beyond the deadline every action falls back. Cancel the common
-    # production tail there to avoid numerical loss in the comparison.
-    times = tuple(min(t, remaining) for t in predictions for _ in range(3))
-    signals = tuple(round(log(t / slot, 2)) + error for t in predictions for error in (-1, 0, 1))
-    caps = sorted({slot, 2 * slot, min(3 * slot, remaining / 3)})
-    rows = []
-    baselines = []
-    direct = []
-    for prior in scenarios:
-        weights = tuple(p * q for p in prior for q in (1, 2, 1))
-        baselines.append(fsum(w * (t + screening_cost) for w, t in zip(weights, times)) / sum(weights))
-        costs = []
-        no_retry = []
-        for cap in caps:
-            done = tuple(t + .5 <= cap for t in times)
-            # A hard timeout may return no usable stamps. The first launch
-            # must also pay for itself when no restart can be priced.
-            no_retry.append(fsum(w * (screening_cost if ok else -cap)
-                                 for w, ok in zip(weights, done)) / sum(weights))
-            cost = fsum(w * (t if ok else cap) for w, t, ok in zip(weights, times, done))
-            left = (remaining - cap) / 2
-            for signal in set(signals):
-                ids = [i for i, s in enumerate(signals) if s == signal and weights[i] and not done[i]]
-                if not ids:
-                    continue
-                # A failed launch loses the entire cap. Screen only if
-                # another run is too expensive given this observation.
-                fallback = tuple(times[i] + screening_cost for i in ids)
-                branch = [weights[i] for i in ids]
-                probes = []
-                for limit in sorted({times[i] + .5 for i in ids if times[i] + .5 <= left}):
-                    reuse = tuple(times[i] + .5 <= limit for i in ids)
-                    probes.append(Probe(str(limit), reuse, tuple(
-                        times[i] if ok else limit for i, ok in zip(ids, reuse)), reuse))
-                choice = choose_probe(branch, {"screen": fallback}, probes, left, horizon=1)
-                cost += sum(branch) * choice["expected_seconds"]
-            costs.append(cost / sum(weights))
-        rows.append(costs)
-        direct.append(no_retry)
-    gains = [min(base - row[i] for base, row in zip(baselines, rows)) for i in range(len(caps))]
-    floors = [min(row[i] for row in direct) for i in range(len(caps))]
-    feasible = [i for i in range(len(caps)) if floors[i] > 0 and gains[i] > 0]
-    best = max(feasible, key=gains.__getitem__, default=None)
-    return dict(model="conditional_window_v2", calibration="UNVERIFIED",
-                decision="TRY_COMPLETION" if best is not None else "CONTINUE_SCREEN",
-                seconds=caps[best] if best is not None else 0., caps=caps, expected_seconds=rows,
-                screen_seconds=baselines, min_direct_gain_seconds_by_cap=floors,
-                min_gain_seconds_by_cap=gains, min_gain_seconds=gains[best] if best is not None else 0.,
-                unsupported_tail=min(predictions) > max(caps),
-                assumed_screen_seconds=screening_cost)
+    paces, evidence = observed
+    window = completion_window(paces, wall, slot, remaining, saving)
+    if window is None:
+        return None
+    first = window["choices"][0]
+    priced = max(window["choices"], key=lambda choice: choice["net_seconds_range"][0])
+    single = "TRY_COMPLETION" if min(first["net_seconds_range"]) > 0 else "CONTINUE_SCREEN"
+    return dict(model="committed_pace_v2", calibration="UNVERIFIED",
+                decision=window["decision"], single_slot_decision=single,
+                window=window if remaining is not None else None,
+                slot_seconds=slot, assumed_next_launch_seconds=saving,
+                prefix_replay_seconds=wall, **evidence,
+                priced_seconds=priced["seconds"],
+                reuse_probability_range=priced["reuse_probability_range"],
+                net_seconds_range=priced["net_seconds_range"])
 
 
-def _live_policy(times, priors, limits, saving, fraction, noises):
-    """Choose one deadline and optionally stop at the next committed layer.
-
-    Under each rate scenario the current frontier consumes a known share
-    of the remaining work. A slower observation loses the price of that
-    layer even when it avoids the rest of an unsuccessful extension.
-    """
-    best, value = None, 0.
-    for cap in limits:
-        if cap <= 0.5:
-            continue
-        # Project the next layer's rate onto the remaining work. A layer
-        # slower than the last block can still finish inside the deadline.
-        threshold = (cap - 0.5) * fraction
-        for conditional in (False, True):
-            gains = []
-            for weights, noise in zip(priors, noises, strict=True):
-                payoffs = []
-                for t in times:
-                    value_if_kept = saving if t + 0.5 <= cap else -cap
-                    if not conditional:
-                        payoffs.append(value_if_kept)
-                        continue
-                    # A noisy next layer is an imperfect observation of
-                    # the remaining rate. Price false stops on viable paths
-                    # and integrate the cost of the stopped layer (lognormal).
-                    median = t * fraction
-                    z = log(threshold / median) / noise
-                    keep = (1 + erf(z / sqrt(2))) / 2
-                    stop_cost = median * exp(noise**2 / 2) * (1 - erf((z - noise) / sqrt(2))) / 2
-                    payoffs.append(keep * value_if_kept - stop_cost)
-                gains.append(fsum(p * v for p, v in zip(weights, payoffs)))
-            if min(gains) > value:
-                value = min(gains)
-                best = dict(seconds=cap, net_seconds_range=[value, max(gains)],
-                            decision="CHECK_NEXT_LAYER" if conditional else "EXTEND")
-                if conditional:
-                    best["next_layer_limit_seconds"] = threshold
+def _live_policy(paces, budget, saving, *, observe=True):
+    """A continuation lives inside the caller's existing hard deadline."""
+    direct = _price(paces, budget, 0., saving)
+    direct["decision"] = "EXTEND"
+    best = direct if min(direct["net_seconds_range"]) > 0 else None
+    if not observe:
+        return best
+    # Use one observable rule in every model, never a hidden best choice
+    # per world. A second observation must pay for itself before we wait.
+    intervals = [pace.continue_interval(budget, saving) for pace in paces]
+    if any(interval is None for interval in intervals):
+        return best
+    low = max(interval[0] for interval in intervals)
+    high = min(interval[1] for interval in intervals)
+    if high <= low or (not low and high == budget):
+        return best
+    gains = [pace.gain_through(high, budget, saving) - pace.gain_through(low, budget, saving)
+             + pace.gain_through(0., budget, saving) for pace in paces]
+    if min(gains) > (min(best["net_seconds_range"]) if best else 0.):
+        return dict(decision="CHECK_NEXT_LAYER", seconds=budget,
+                    next_layer_min_seconds=low, next_layer_limit_seconds=high,
+                    net_seconds_range=[min(gains), max(gains)])
     return best
 
 
 def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, live=False,
-                     diagnostics=None):
-    """Price restarting a censored completion probe. No checkpoint assumed.
-
-    Use two consecutive blocks containing similar work, not equal layer
-    counts. Sparse startup and the latest dense wave need not have the
-    same rate. A late commit only bounds the full traversal from below.
-    """
+                     diagnostics=None, observe=True):
+    """An existing process can reuse its prefix. A new process cannot."""
     if diagnostics is not None:
         diagnostics.update(decision="INSUFFICIENT_EVIDENCE")
-    if (not isinstance(stamps, (tuple, list)) or len(stamps) != len(sizes)
-            or len(sizes) < 5 or screening_cost < 0 or (not live and screening_cost == 0)
-            or remaining <= (0 if live else 2 * wall)
-            or not all(type(t) in (int, float) and isfinite(t) for t in stamps)
-            or any(a > b for a, b in zip(stamps, stamps[1:]))):
+    if (not isfinite(remaining) or remaining <= 0 or not isfinite(screening_cost)
+            or screening_cost < 0 or (not live and not screening_cost)):
         return None
-    expanded = sum(sizes[:-1])
-    if not 0 < expanded < domain:
+    observed = _observed_paces(sizes, stamps, domain, wall)
+    if not observed:
         return None
-    split, first = 0, 0
-    while first * 2 < expanded:
-        first += sizes[split]
-        split += 1
-    second = expanded - first
-    t1, t2 = stamps[split] - stamps[0], stamps[-1] - stamps[split]
-    if not second or min(t1, t2) <= 0 or t1 + t2 > wall:
-        return None
-    # The first block sets a time scale. Condition once on the second
-    # block's per-state cost. Sensitivity to the noise model must not
-    # change the decision to spend another launch.
-    ratio = (t2 / second) / (t1 / first)
-    factors = (0.125, 0.25, 0.5, 1., 2., 4., 8.)
-    if not factors[0] <= ratio <= factors[-1]:
-        return None
-    # An in-flight continuation owes only future expansion. Stopping
-    # forfeits the committed prefix and production must replay it.
-    replay = wall if live else 0.
-    times = tuple(wall - replay + (domain - expanded) * (t1 / first) * f for f in factors)
-    # A live caller already reserved the other pilots before giving us
-    # the hard deadline. Only a new process needs a separate retry reserve.
-    budget = remaining if live else remaining / 2
-    limits = sorted({min(budget, t + 0.5) for t in times} | ({budget} if live else set()))
-    if limits[-1] < times[0] + 0.5:
+    paces, evidence = observed
+    # The worker receives time net of the parent's cancellation reserve.
+    # A separate launch has to protect the pending screen itself. Its
+    # measured wall is a conservative replay estimate, not an uncensored
+    # time for the interrupted layer.
+    cap = remaining if live else remaining - screening_cost
+    replay = 0. if live else wall
+    if cap <= replay:
         if diagnostics is not None:
             diagnostics.update(decision="NO_FEASIBLE_DEADLINE")
         return None
-    noises = (log(1.5), log(2))
-    priors = [posterior((1.,) * len(factors), [exp(-0.5 * (log(ratio / f) / noise) ** 2)
-                                              for f in factors]) for noise in noises]
+    saving = screening_cost + (wall if live else 0.)
     if live:
-        if not 0 < sizes[-1] < domain - expanded:
-            return None
-        policy = _live_policy(times, priors, limits, screening_cost + replay,
-                              sizes[-1] / (domain - expanded), noises)
-        if not policy:
-            if diagnostics is not None:
-                diagnostics.update(decision="NO_ROBUST_GAIN")
-            return None
-        return dict(policy, model="live_frontier_v3", calibration="UNVERIFIED",
-                    replay_seconds=replay, assumed_screen_seconds=screening_cost,
-                    expanded=expanded, domain=domain, block_states=[first, second], block_seconds=[t1, t2])
-    # More than one deadline for the same launch is a set of mutually
-    # exclusive actions. Success returns the result, timeout resumes the
-    # existing portfolio with its original unexpired deadline.
-    probes = []
-    for i, cap in enumerate(limits):
-        done = tuple(t + 0.5 <= cap for t in times)
-        probes.append(Probe(str(i), done, tuple(t if ok else cap for t, ok in zip(times, done)), done))
-    decisions = []
-    for weights in priors:
-        decisions.append(choose_probe(weights, {"screen": tuple(t + screening_cost + replay for t in times)},
-                                      probes, remaining, horizon=1))
-    if any(d["probe"] is None for d in decisions):
+        policy = _live_policy(paces, cap, saving, observe=observe)
+    else:
+        policy = _price(paces, cap, replay, saving)
+        policy["decision"] = "RESTART"
+    if not policy or min(policy["net_seconds_range"]) <= 0:
+        if diagnostics is not None:
+            diagnostics.update(decision="NO_ROBUST_GAIN", seconds=cap, **evidence)
         return None
-    # Only accept a common deadline profitable under both assumptions.
-    cap = max(limits[int(d["probe"])] for d in decisions)
-    gains = []
-    for weights in priors:
-        gains.append(fsum(p * (screening_cost + replay if t + 0.5 <= cap else -cap)
-                          for p, t in zip(weights, times)))
-    if min(gains) <= 0:
-        return None
-    return dict(model="censored_frontier_v1",
-                calibration="UNVERIFIED", seconds=cap, replay_seconds=replay,
-                net_seconds_range=[min(gains), max(gains)], assumed_screen_seconds=screening_cost,
-                expanded=expanded, domain=domain, block_states=[first, second], block_seconds=[t1, t2])
+    return dict(policy, model="live_committed_pace_v4" if live else "restart_committed_pace_v2",
+                calibration="UNVERIFIED", replay_seconds=wall if live else 0.,
+                prefix_replay_seconds=replay, assumed_screen_seconds=screening_cost, **evidence)
