@@ -78,6 +78,21 @@ def test_cold_nodes_share_budget_between_reference_and_certified_push(tmp_path, 
     assert remote["candidates"] == [baseline, sparse] and "admission_depth" not in remote
 
 
+def test_control_cost_is_relative_to_the_live_budget_without_inferring_compute_speed():
+    schedule = distributed_launch._external_launch_schedule
+    inventory = [dict(hostname=h) for h in ("first", "second")]
+    ref = "balanced_default"
+    calls = (ref, "ranked_dense")
+    def price(write, budget):
+        return schedule(inventory, calls, {}, {}, None, control_seconds=write,
+                        admission_candidate=ref, remaining=budget)
+    assert price(.18, 110) is None
+    assert price(.18, .6)["admission_depth"] == 1
+    assert price(.018, .06)["admission_depth"] == 1
+    assert price(.018, .6) is None
+    assert price(0., .6) is None
+
+
 def test_scheduled_prefix_retains_fixed_coordinate_trial_geometry(tmp_path, monkeypatch):
     import time
 
@@ -165,7 +180,9 @@ def test_slow_remote_control_verifies_one_real_prefix_or_refuses(tmp_path, monke
     def select():
         return distributed_launch.profile_external_execution(
             graph, "native", envs, "balanced", baseline, inventory, cluster, clock.now + 110,
-            dense_domains={}, soft_deadline_capable=True, remote_control_seconds=0.18,
+            # Two observed serial writes per remote rank. One launch
+            # fits but the writes alone would exhaust a paired budget.
+            dense_domains={}, soft_deadline_capable=True, remote_control_seconds=30.0,
         )
 
     if outcome == "wrong_prefix":

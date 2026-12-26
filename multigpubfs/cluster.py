@@ -1034,7 +1034,7 @@ class Cluster:
                 memory = candidate if geometry is not None and geometry[1] else baseline
                 if portfolio:
                     from .distributed_launch import (
-                        SLOW_EXTERNAL_CONTROL_SECONDS,
+                        _remote_control_budget,
                         bind_hash_recipe_replay, cache_external_execution_geometry, execution_cache_owner_pin_status,
                         profile_external_execution, readmit_external_execution, record_external_readmission,
                     )
@@ -1284,12 +1284,13 @@ class Cluster:
                                     and saved.get("history_limits") != (history, tmpfs_history)):
                                 refusal = "HISTORY_BUDGET_CHANGED"
                                 saved = None
-                            if (saved is not None and saved["evidence"].get("scope") == "EXTERNAL_ADMISSION_PREFIX"
-                                    and remote_control_seconds < SLOW_EXTERNAL_CONTROL_SECONDS):
-                                # Compare normally once the link recovers. Full
-                                # measured profiles retain their usual lifetime.
-                                refusal = "REMOTE_CONTROL_RECOVERED"
-                                saved = None
+                            if saved is not None and saved["evidence"].get("scope") == "EXTERNAL_ADMISSION_PREFIX":
+                                # Prefix admission is no speed observation. Reconsider
+                                # it when a pair fits the actual remaining request.
+                                budget = _remote_control_budget(remote_control_seconds, deadline - time.monotonic())
+                                if budget is None or budget["pair_fits"]:
+                                    refusal = "REMOTE_COMPARISON_BUDGET_CHANGED"
+                                    saved = None
                             if saved is not None and _cache_pressure_policy(
                                     saved.get("pressure"), pressure, preset,
                                     recovered=saved["evidence"].get("recovery_profile") is not None,

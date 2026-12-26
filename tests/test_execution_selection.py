@@ -802,8 +802,16 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypat
         move[offset:offset + 2] = reversed(move[offset:offset + 2])
         moves.append(move)
     graph = GraphDefinition.permutation(moves, start)
-    screen, states, certified = _execution_pilot_bound(graph)
-    assert (screen, states) == (19, 46_547_264)
+    from multigpubfs.transport_evidence import _PILOT_DEPTH
+    prefix = execution_selection.startup_prefix(graph, seconds)
+    screen, states, certified = _execution_pilot_bound(prefix)
+    assert states == sum(certified[:screen+1])
+    lo = execution_selection._PAIRED_OBSERVATIONS
+    hi = min(len(certified), _PILOT_DEPTH)
+    cost = [sum(certified[:depth]) for depth in range(hi+1)]
+    def exposure(d):
+        return max(cost[d]/cost[lo], cost[hi]/cost[d], d/lo, hi/d)
+    assert exposure(screen) == min(exposure(d) for d in range(lo, hi+1))
     assert certified[34] == 249_909_685
 
     calls = []
@@ -824,8 +832,12 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypat
     assert calls[:2] == [("plain", screen), ("challenger", screen)]
     deeper = calls[2][1]
     assert deeper > screen and calls[2:] == [("plain", deeper), ("challenger", deeper)]
-    if seconds == 110:
-        assert deeper >= 34
+    # Replaying either arm owes its measured prefix. The slower arm
+    # limits both extensions. No forecast sees future trial prices.
+    share = (seconds - 0.13 - 0.15) / 2
+    affordable = [d for d in range(screen, hi+1)
+                  if 0.15 * max(d/screen, cost[d]/cost[screen]) <= share]
+    assert deeper == max(affordable)
     assert winner == "challenger" and evidence["matched_depth"] == deeper
     assert evidence["matched_layer_sizes"] == list(certified[:deeper + 1])
 
