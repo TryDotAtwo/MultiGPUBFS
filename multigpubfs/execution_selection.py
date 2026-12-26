@@ -337,7 +337,7 @@ def _cpu_prefix(graph, deadline):
                             "stop": "EXHAUSTED", "method": "CERTIFIED_TRANSPOSITION_PATHS"}
         except ProfileBudgetExpired:
             return receipt("TIME_LIMIT")
-    state_limit = _CPU_RAM_BYTES // (128 + 40 * width)
+    state_limit = _CPU_RAM_BYTES // _startup_vector_bytes(width)
     start = tuple(graph.start)
     seen = {start}
     frontier = seen.copy()
@@ -364,6 +364,11 @@ def _cpu_prefix(graph, deadline):
         frontier = following
         sizes.append(len(frontier))
     return receipt("DEPTH_LIMIT")
+
+
+def _startup_vector_bytes(width):
+    """Estimate Python container overhead plus boxed integers and references."""
+    return 128 + 40 * width
 
 
 def startup_prefix(graph, deadline):
@@ -5372,13 +5377,11 @@ def _small_action_screen(graph, domain_floor=None, *, archive=False):
     # first probe uses hash storage. Never substitute a user size estimate.
     if type(domain_floor) is int and 0 < domain_floor <= limit:
         return True
-    # graph.action makes a deep copy. Bound the total entries before
-    # requesting it, using the startup inspection budget. Matrix rows
-    # cannot exceed the flattened width, even for a single column.
-    entries = width * degree
-    if graph.action_kind == "matrix":
-        entries *= width
-    if entries > _CPU_EDGE_LIMIT:
+    # graph.action deep-copies the generators. Use the startup oracle's
+    # Python vector footprint estimate, not its edge count. Include the
+    # seed and one successor. Matrix rows cannot exceed flattened width.
+    rows_per_move = width if graph.action_kind == "matrix" else 1
+    if (degree * rows_per_move + 2) * _startup_vector_bytes(width) > _CPU_RAM_BYTES:
         return False
     if graph.action_kind == "matrix":
         action, seed = graph.action, graph.start
