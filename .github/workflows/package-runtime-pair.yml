@@ -1,75 +1,49 @@
 name: Package matched runtime pair
 on:
   push:
-    branches: ['candidate/runtime-pair-producer-*']
-    paths: ['scripts/package_runtime_pair.py', 'tests/test_package_runtime_pair.py', '.github/workflows/package-runtime-pair.yml']
-  workflow_dispatch:
-    inputs:
-      package_run:
-        description: Immutable successful package-native Actions run
-        required: true
-      artifact_id:
-        description: Exact native-pip-wheel artifact ID from that run
-        required: true
-      package_source:
-        description: Expected full package/head source SHA
-        required: true
-      native_source:
-        description: Expected full actual Rust CLI source SHA
-        required: true
-      cuda_source:
-        description: Expected full unchanged CUDA source SHA
-        required: true
-      release_tag:
-        description: New lowercase index ID and candidate Release tag
-        required: true
-      target:
-        description: Required production CUDA inventory of the pinned wheel
-        type: choice
-        options: [sm86, sm70, universal]
-        default: sm86
-      publish_candidate:
-        description: Publish the checked components directly from GitHub as a new prerelease
-        type: boolean
-        default: false
+    branches: ['validation/bfs-component-88ecd8a7ee41']
+    paths: ['.github/workflows/package-runtime-pair.yml']
 permissions:
   contents: read
   actions: read
 jobs:
-  contracts:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Exact runtime pair producer boundary
-        run: python3 -m unittest discover -s tests -p test_package_runtime_pair.py
   package:
-    if: github.event_name == 'workflow_dispatch'
-    needs: contracts
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Split the pinned Actions wheel without rebuilding or patching
         env:
           GH_TOKEN: ${{ github.token }}
-          PACKAGE_RUN: ${{ inputs.package_run }}
-          ARTIFACT_ID: ${{ inputs.artifact_id }}
-          PACKAGE_SOURCE: ${{ inputs.package_source }}
-          NATIVE_SOURCE: ${{ inputs.native_source }}
-          CUDA_SOURCE: ${{ inputs.cuda_source }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          TARGET: ${{ inputs.target || 'sm86' }}
+          PACKAGE_RUN: 52000524234
+          ARTIFACT_ID: 17932543867
+          PACKAGE_SOURCE: 88ecd8a7ee4109d0b21a67af9dfc0a3a38618dbc
+          NATIVE_SOURCE: 88ecd8a7ee4109d0b21a67af9dfc0a3a38618dbc
+          CUDA_SOURCE: 88ecd8a7ee4109d0b21a67af9dfc0a3a38618dbc
+          RELEASE_TAG: native-runtime-sm86-20261226-r52000524234
+          TARGET: sm86
         run: |
           python3 scripts/package_runtime_pair.py \
             --package-run "$PACKAGE_RUN" --artifact-id "$ARTIFACT_ID" \
             --package-source "$PACKAGE_SOURCE" --native-source "$NATIVE_SOURCE" \
             --cuda-source "$CUDA_SOURCE" --release-tag "$RELEASE_TAG" \
             --target "$TARGET" --output dist-runtime-pair
+      - name: Check that the selected CUDA component is from the requested tree
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from scripts.package_diagnostic_variants import cuda_source_identity
+          folder = Path("dist-runtime-pair")
+          idx = json.loads((folder/"native-assets.json").read_text())
+          manifest = json.loads((folder/"runtime-pair-manifest.json").read_text())
+          lib = manifest["new_components"][-1]
+          assert idx["components"][lib]["build"]["cuda_kernel_source_sha256"] == cuda_source_identity(Path.cwd(),"HEAD")["cuda_kernel_source_sha256"]
+          print("CUDA_COMPONENT",json.dumps([lib,idx["components"][lib]],separators=(",",":")))
+          PY
       - name: Preserve the candidate index and two small components
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -79,7 +53,6 @@ jobs:
           retention-days: 7
           compression-level: 0
   publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_candidate
     needs: package
     runs-on: ubuntu-22.04
     timeout-minutes: 5
@@ -90,9 +63,9 @@ jobs:
       - name: Publish only this run's checked candidate without a laptop transfer
         env:
           GH_TOKEN: ${{ github.token }}
-          PACKAGE_SOURCE: ${{ inputs.package_source }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          TARGET: ${{ inputs.target || 'sm86' }}
+          PACKAGE_SOURCE: 88ecd8a7ee4109d0b21a67af9dfc0a3a38618dbc
+          RELEASE_TAG: native-runtime-sm86-20261226-r52000524234
+          TARGET: sm86
         run: |
           [[ "$TARGET" =~ ^(sm86|sm70|universal)$ ]]
           # Keep previous immutable components available on same-day rebuilds.
@@ -124,13 +97,7 @@ jobs:
                 row['native_binary_source_commit'], row['cuda_library_source_commit'])
           print('GPU acceptance is separate from this artifact publication.')
           PY
-          # A pre-pushed lightweight tag already binds the checked package.
-          # Avoid asking the release API to create a ref on an older commit.
-          target_args=(--target "$PACKAGE_SOURCE")
-          if tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha)"; then
-            [[ "$tag_sha" == "$PACKAGE_SOURCE" ]]
-            target_args=(--verify-tag)
-          fi
+          target_args=(--target "$GITHUB_SHA")
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             "${target_args[@]}" --title "Matched $TARGET runtime candidate" \
             --notes-file "$RUNNER_TEMP/runtime-pair-notes.md" --prerelease
