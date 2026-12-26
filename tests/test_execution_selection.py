@@ -3909,7 +3909,13 @@ def test_balanced_skips_full_reprobe_when_worker_launch_dominates(monkeypatch):
     assert calls == list(times)
     assert selected == "dense"
     assert evidence["scope"] == "FULL_BFS"
-    assert evidence["final_round_skipped"] == "FULL_PORTFOLIO_REPROBE_OVERHEAD"
+    # All observations are unique. The priced second cohort only reuses
+    # completed reports and budgets the remaining new alternatives.
+    screen = evidence["screening"]
+    assert screen["finalist_budget"]["max_seconds_per_new_trial"] == pytest.approx(times["dense"] + .055)
+    assert {r["candidate"] for r in evidence["final_round"]["attempts"] if r.get("reused_full_pilot")} == {
+        "baseline", "dense"}
+    assert "finalist_confirmation" not in evidence
 
 
 @pytest.mark.parametrize("push", ["ranked_dense_xor_push", "ranked_dense_product"])
@@ -4548,7 +4554,15 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
             "source_depth": 11, "frontier": 160, "remaining": 16,
         }
     assert evidence["matched_layer_sizes"] == sizes
-    assert selected == (pull if final_pull == "matching" else push)
+    # A wider budget can admit the matched hybrid even without priority.
+    # An executed and aligned Pull still has to beat the actual Push.
+    if final_pull in ("matching", "early-cutoff"):
+        assert selected == pull and evidence["mixed_pull_comparison"]["control"] == push
+        assert evidence["compared_seconds"][pull] < evidence["compared_seconds"][push]
+        row = next(a for a in evidence["final_round"]["attempts"] if a["candidate"] == pull)
+        assert row["dense_pull_layers_by_rank"] == [1, 1]
+    else:
+        assert selected == push
     if final_pull == "matching":
         production = launch(pull, None, 64, None)
         assert confirms_execution(evidence, production)
@@ -5457,7 +5471,7 @@ def test_joint_catalog_keeps_supported_direct_controls_and_explicit_settings(blo
         options, dict(settings, MGBFS_SEGMENT_DENSE_OWNER_ADAPT="1"))
 
 
-@pytest.mark.parametrize("case", ["clear", "saturated", "small-gain", "whole-loss", "gain-elsewhere",
+@pytest.mark.parametrize("case", ["clear", "saturated", "small-gain", "high-startup", "whole-loss", "gain-elsewhere",
                                    "close", "unmatched-queue", "no-removal"])
 def test_external_product_screen_preserves_filter_and_saturated_delegation_controls(monkeypatch, case):
     from multigpubfs import execution_selection as es
@@ -5483,7 +5497,7 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
         if key == default:
             raise OrdinaryReference
         seconds = times.get(key, 4.2)
-        clock[0] += 0.45 + seconds
+        clock[0] += (1.5 if case == "high-startup" else 0.45) + seconds
         report = _joint_dense_report(es.DENSE_DIRECT_JOINT_CONTROL if key == delegation else key, proof="dormant")
         report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED", bfs_seconds=seconds,
                       external_trial=len(calls) - 1, layer_committed_seconds=[seconds * i / 16 for i in range(17)])
@@ -5500,7 +5514,7 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
                     rank_prefilter_policy="auto", rank_prefilter_removed_remote_rows=removed,
                     rank_prefilter_auto=dict(first_committed_policy_depth=6, committed_policy_removed_rows=removed,
                                              first_committed_policy_removal_depth=7 if removed else None))
-            if key == delegation and case in ("saturated", "small-gain", "whole-loss", "gain-elsewhere"):
+            if key == delegation and case in ("saturated", "small-gain", "high-startup", "whole-loss", "gain-elsewhere"):
                 sent, received = (32, 0) if not owner else (0, 32)
                 rank.update(generation_first_delegated_depth=14 if owner else None,
                             generation_delegated_parents_sent=sent, generation_delegated_parents_received=received,
@@ -5513,7 +5527,7 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
                                 dense_domains=domains, adaptive_layout_screen=True, capture_counts=lambda *_: False)
 
     group = [push, control, delegation, pull, filtered]
-    if case not in ("clear", "saturated", "small-gain", "whole-loss", "gain-elsewhere"):
+    if case not in ("clear", "saturated", "small-gain", "high-startup", "whole-loss", "gain-elsewhere"):
         with pytest.raises(OrdinaryReference):
             choose()
         assert calls == [*group, default]
@@ -5523,7 +5537,7 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
     assert evidence["rank_prefilter_comparison"]["first_filtered_depth"] == 7
     assert evidence["unmeasured_baseline"] == dict(candidate=default, reason="DEFERRED_BY_DIRECT_COMPARISON")
     assert _measured_counts_trial(evidence, filtered, calls.index(filtered)) is not None
-    if case == "saturated":
+    if case in ("saturated", "small-gain"):
         assert calls == [*group, *joint]
         assert evidence["screening"]["joint_delegation_probe"]["source_depths"] == [14, 15]
     else:
@@ -5531,7 +5545,7 @@ def test_external_product_screen_preserves_filter_and_saturated_delegation_contr
         assert evidence["screening_deferred_candidates"] == [default, plain, *joint]
         if case != "clear":
             deferred = evidence["joint_delegation_deferred"]
-            assert deferred["reason"] == ("DELEGATION_GAIN_BELOW_WINNER_GAP" if case == "small-gain" else "MATCHED_CONTROL_FASTER_OR_EQUAL" if case == "whole-loss"
+            assert deferred["reason"] == ("JOINT_STARTUP_EXCEEDS_REMAINING_WORK" if case == "high-startup" else "MATCHED_CONTROL_FASTER_OR_EQUAL" if case == "whole-loss"
                                           else "DELEGATION_LAYER_GAIN_UNVERIFIED")
             assert deferred["trigger"]["source_depths"] == [14, 15]
             assert "joint_delegation_probe" not in evidence

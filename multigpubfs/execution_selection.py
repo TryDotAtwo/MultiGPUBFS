@@ -5046,6 +5046,21 @@ def _screen_width(candidates, controls, preset, speed_probe=None):
                default=len(reference))
 
 
+def _complete_overheads(screen):
+    prices = []
+    for row in screen["attempts"]:
+        if (row.get("scope") != "FULL_BFS" or row.get("reused_full_pilot") or row.get("comparison_excluded")
+                or row.get("layer_sizes") != screen.get("matched_layer_sizes")
+                or row["candidate"] not in screen.get("compared_seconds", {})):
+            continue
+        wall = _seconds(row.get("wall_seconds"))
+        native = _seconds(row.get("native_seconds"))
+        if not native or not wall or wall < native:
+            return []
+        prices.append(wall - native)
+    return prices
+
+
 def _screen_offer(order, index, attempts, controls, width, seconds, completed, preset):
     """Charge fresh wall and reserve whole dependent comparisons.
 
@@ -5066,7 +5081,7 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
         return seconds / pending, None
     used = set(order[:index])
     required = set().union(*(_comparison_group(k, controls) for k in used)) - used
-    # A direct-first reorder must not orphan its reference or its controls.
+    # A direct-first reorder must not orphan the corresponding controls.
     required.intersection_update(order[index:])
     groups = [{order[0], *_comparison_group(k, controls)} for k in used]
     reserve = max((len(g - completed) for g in groups if g <= used), default=0)
@@ -5077,14 +5092,11 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
         reserve = max(reserve, min(width, len(used - completed))) + len(media - seen)
     available = max(0, int(seconds // observed))
     slots = min(pending, max(0, available - reserve))
-    # Admit a proposal with all its controls. The ordering places controls
-    # first, so finish the current group if a dependency was just observed.
     cohort = set(_comparison_group(order[index], controls)) - used
     # If the unseen catalogue no longer fits alongside replay, choose
     # the next complete experiment by value now. Spending the remainder
     # in list order could strand an untested storage class or a control.
-    # Once an entire comparison finished, price the unseen candidates
-    # against that incumbent before committing more cold starts.
+    # Price the remaining cold calls against a measured complete result.
     full = [r for r in attempts if r["candidate"] in completed and not r.get("comparison_excluded")
             and _seconds(r.get("native_seconds")) and r["wall_seconds"] >= r["native_seconds"]]
     paid_scope = (preset == "balanced" and len(full) >= 2
@@ -5092,7 +5104,7 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
     if not required and (pending > slots or paid_scope):
         return 0., dict(reason="RESERVE_MEASURED_FINAL_ROUND", price_seconds=observed,
                         slots=available, reserve=reserve, group=sorted(cohort))
-    return seconds / max(1, min(pending, max(len(required), slots)) + reserve), None
+    return seconds / (max(len(required), slots) + reserve), None
 
 
 def _memory_retry_checkpoint(attempts, reference, screen_depth):
@@ -5465,7 +5477,7 @@ def _prioritize_cold_placement(order, anchors, attempts, deferred, reusable):
     return [*placements, *(key for key in deferred if key not in placements)]
 
 
-def _maxmemory_final_cohort(order, anchors, deferred, controls, reusable, cold_slots, unused_screening):
+def _priced_final_cohort(order, anchors, deferred, controls, reusable, cold_slots, unused_screening):
     """Keep the memory comparison and test untried alternatives in spare slots."""
     available = set(order)
     reusable = reusable & available
@@ -5833,9 +5845,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     speed_probe = (_balanced_coordinate_probe(candidates, dense_domains or {}, dense_recipes or {})
                    if preset == "maxmemory" else None)
     screen_slots = _screen_width(candidates, groups, preset, speed_probe)
-    # Reserve the whole comparison, including sibling controls, before
-    # truncating the catalogue. Otherwise the truncation itself can make
-    # the matched experiment appear unavailable.
+    # Reserve a complete comparison even after a direct-first reorder.
     if (adaptive_layout_screen and preset == "balanced" and not save_all_states
             and capture_counts is not None and first_probe not in candidates and not has_certified_extension):
         family = _product_screen_order(candidates, candidates, dense_domains or {}, excluded)
@@ -5862,8 +5872,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                               reason="DIRECT_FAMILY_OUTSIDE_SCREEN", domain=domain,
                               model_status="SCHEDULING_ONLY")
         if cohort:
-            # Two short rounds can leave every Pull unfinished, after which
-            # the default finalist slots cannot hold the complete control DAG.
+            # Avoid splitting the matched Pull comparison across rounds.
             # Keep the original deadline and visit each program at most once.
             return _compare_execution(graph, candidates, preset, deadline, launch,
                                       pilot_depth=pilot_depth, pull_cohort=cohort, **options)
@@ -6199,7 +6208,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 priors=["persistent", "reset"], workloads=["plateau", "growth"],
                 defer_candidates=[k for k in ranked_probes if k in uneconomic], deferred=[],
             )
-    finalists, _ = _maxmemory_final_cohort(final_order, [*final_order[:1], winner], [], controls,
+    finalists, _ = _priced_final_cohort(final_order, [*final_order[:1], winner], [], controls,
                                            reusable, slots, set())
     if bounded_screen and preset == "maxmemory":
         anchors = [*final_order[:1], screening["balanced_reference"], memory_choice] if ranked else final_order[:2]
@@ -6217,7 +6226,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         challengers = _prioritize_cold_placement(
             final_order, anchors, screening["attempts"], screening["screening_deferred_candidates"], reusable,
         )
-        finalists, challengers = _maxmemory_final_cohort(
+        finalists, challengers = _priced_final_cohort(
             final_order, anchors, challengers, _comparison_controls(candidates, excluded=excluded),
             reusable, slots, set(screening["screening_deferred_candidates"]),
         )
@@ -6278,24 +6287,24 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         # Spend three more traversals only when the completed product screen
         # leaves a reason to test migration. Preserve ordinary prefix probes.
         gain = screening.get("dense_generation_comparison")
-        # A positive transfer pilot can still trail the finished winner by
-        # much more than it saved. Budget two more such gains as headroom
-        # for migration. This is a scheduling heuristic, never a speed proof.
+        # A delegation speedup does not estimate a migration speedup.
+        # On the same full scope, price just the fresh group startups
+        # even if migration were to remove all native work. This is a
+        # conditional forecast, never a measured rate of an untried plan.
         if probe and isinstance(gain, dict) and screening.get("completed_product_screen"):
-            whole = gain.get("whole_work_comparison") or {}
-            best = next((a["native_seconds"] for a in screening["attempts"]
-                         if a.get("candidate") == winner and a.get("scope") == "FULL_BFS"
-                         and a.get("comparison_excluded") is None), None)
-            adaptive = whole.get("adaptive_seconds")
-            control = whole.get("control_seconds")
-            if (whole.get("timing_basis") == "native_seconds" and best and adaptive and control
-                    and 0 < control - adaptive < (adaptive - best) / 2):
-                screening["joint_probe_cost"] = dict(winner_seconds=best, adaptive_seconds=adaptive,
-                                                     control_seconds=control)
-                gain = "DELEGATION_GAIN_BELOW_WINNER_GAP"
+            overheads = _complete_overheads(screening)
+            best = measured.get(winner)
+            fresh = set(probe[1]["candidates"]) - reusable
+            if best and fresh and overheads:
+                low, high = len(fresh) * min(overheads), len(fresh) * max(overheads)
+                screening["joint_probe_cost"] = dict(
+                    winner_seconds=best, fresh_members=sorted(fresh), startup_range_seconds=[low, high],
+                    model_status="SCHEDULING_ONLY")
+                if low >= best:
+                    gain = "JOINT_STARTUP_EXCEEDS_REMAINING_WORK"
         if (probe and screening.get("completed_product_screen") and screening["status"] == "MEASURED"
                 and screening.get("scope") == "FULL_BFS" and winner == "ranked_dense_product_prefilter"
-                and gain in ("MATCHED_CONTROL_FASTER_OR_EQUAL", "DELEGATION_LAYER_GAIN_UNVERIFIED", "DELEGATION_GAIN_BELOW_WINNER_GAP")):
+                and gain in ("MATCHED_CONTROL_FASTER_OR_EQUAL", "DELEGATION_LAYER_GAIN_UNVERIFIED", "JOINT_STARTUP_EXCEEDS_REMAINING_WORK")):
             screening["joint_delegation_deferred"] = dict(reason=gain, trigger=probe[1])
             probe = None
         if probe:
@@ -6318,9 +6327,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                          and not row.get("comparison_excluded") and not row.get("reused_full_pilot")
                          and row.get("layer_sizes") == screening.get("matched_layer_sizes")), None)
             if wall:
-                overheads = [row["wall_seconds"] - row["native_seconds"] for row in screening["attempts"]
-                             if row.get("scope") == "FULL_BFS" and row.get("native_seconds")
-                             and row["wall_seconds"] >= row["native_seconds"] and not row.get("reused_full_pilot")]
+                overheads = _complete_overheads(screening)
                 limit = measured[winner] + max(overheads, default=wall)
                 options["finalist_seconds"] = limit
                 screening["finalist_budget"] = dict(reference=winner, full_wall_seconds=wall,
