@@ -108,11 +108,11 @@ def write_evidence(raw, output, mode):
         raise ValueError("wrong workload result")
     if mode == "gpu" and status["phase"] == "finished":
         manifest = json.loads(records["comparison.json"])
-        from worker import PRESETS
+        from worker import DIMENSION, MODULUS, PRESETS
         for preset in PRESETS:
             for stage in ("before", "after"):
                 key = f"{stage}-{preset}"
-                if key not in manifest or f"{stage}/ut-4-53-{preset}.json" not in records:
+                if key not in manifest or f"{stage}/ut-{DIMENSION}-{MODULUS}-{preset}.json" not in records:
                     raise ValueError("incomplete paired traversal evidence")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(output, "x:gz") as tar:

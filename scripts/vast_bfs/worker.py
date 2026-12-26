@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "evidence"
 BOTH = ("before", "after")
 PRESETS = ("balanced",)
+# Public benchmark input only, never exported to the selector as a rule.
+DIMENSION, MODULUS = 5, 11
 TRAVERSAL_LIMIT = 600
 
 
@@ -27,33 +29,52 @@ def record(name, data):
     temp.replace(path)
 
 
-def install(end):
+def dependencies(destination, end):
+    # Use the public CPU CayleyPy frontend on a CUDA-native worker.
+    run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+         "--no-cache-dir", "--target", str(destination),
+         "--extra-index-url", "https://download.pytorch.org/whl/cpu",
+         "torch==2.8.0+cpu", "cayleypy==0.2.0"], end)
+
+
+def install(end, config, gpu):
     for name in BOTH:
         (wheel,) = (ROOT / name).glob("multigpubfs-*.whl")
         run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-index",
              "--no-deps", "--no-cache-dir", "--target", str(ROOT / name / "site"), str(wheel)], end)
     sys.path[:0] = [str(ROOT / "after/site"), str(ROOT / "bench")]
-    from multigpubfs.native_assets import AssetManager, index_path
+    from multigpubfs.native_assets import AssetManager, index_path, cache_path
 
     index = json.loads(index_path().read_text())
     if json.loads((ROOT / "before/site/multigpubfs/native_assets.json").read_text()) != index:
         raise RuntimeError("nonmatching component indexes")
-    manager = AssetManager(index, ROOT / "assets")
+    public = config.get("installation") == "public-components"
+    manager = AssetManager(index, cache_path() if public and gpu else ROOT / "assets")
     cuda, common = index["production"]["86"], index["common"]
-    paths = manager._components([common, cuda], time.monotonic() + max(.1, end - time.time()))
-    binaries = dict.fromkeys(BOTH, ROOT / "mgbfs")
+    cli = index["runtime_profiles"][cuda]["executable"]
+    paths = manager._components([common, cuda] + ([cli] if public else []),
+                                time.monotonic() + max(.1, end - time.time()))
+    binary = paths[cli] / "bin/mgbfs" if public else ROOT / "mgbfs"
+    if sha256(binary.read_bytes()).hexdigest() != config["new_cli_sha256"]:
+        raise RuntimeError("resolved executable mismatch")
+    if public and gpu:
+        dependencies(ROOT / "frontend", end)
     cuda_sha = index["components"][cuda]["files"]["libmgbfs_cuda.so"]["sha256"]
     libs = [paths[cuda], paths[common] / "lib", Path("/usr/lib/x86_64-linux-gnu")]
     envs = {}
     for name in BOTH:
-        env = dict(os.environ, MGBFS_EXECUTABLE=str(binaries[name]),
-                   PYTHONPATH=str(ROOT / name / "site"), PYTHONNOUSERSITE="1",
-                   LD_LIBRARY_PATH=":".join([*map(str, libs), os.getenv("LD_LIBRARY_PATH", "")]))
-        info = json.loads(run([str(binaries[name]), "key-info"], end, env=env, capture_output=True).stdout)
+        env = dict(os.environ, PYTHONPATH=str(ROOT / name / "site"), PYTHONNOUSERSITE="1")
+        planner = dict(env, MGBFS_EXECUTABLE=str(binary),
+                       LD_LIBRARY_PATH=":".join([*map(str, libs), os.getenv("LD_LIBRARY_PATH", "")]))
+        info = json.loads(run([str(binary), "key-info"], end, env=planner, capture_output=True).stdout)
         if not all(info.get(key) is True for key in ("graph_profile_hash_footprint_v1",
                 "bitmap_dense_affine_interval_v1", "bitmap_dense_mixed_rank_interval_v1")):
             raise RuntimeError("missing common profile or owner ABI")
-        envs[name] = env
+        if public and gpu:
+            env["PYTHONPATH"] += ":" + str(ROOT / "frontend")
+            envs[name] = env
+        else:
+            envs[name] = planner
     return envs, cuda_sha
 
 
@@ -91,7 +112,7 @@ from multigpubfs.distributed_launch import preflight_execution_candidates
 from multigpubfs.launch import run_graph
 from unitriangular import graph,oracle
 from verify_unitriangular import terminal_bound
-g=graph(4,53)
+g=graph(int(sys.argv[2]), int(sys.argv[3]))
 native=os.environ["MGBFS_EXECUTABLE"]
 prepared=run_graph(g,None,devices=[0,1],executable=native,backend="generic",autotune=False,
                    memory_backend="segmented24",segment_strategy="batch",_prepare_execution_env=True)
@@ -152,25 +173,28 @@ if pairs:
     for name, env in envs.items():
         # Keep the native refusal visible in the bounded SSH tail.
         try:
-            run([sys.executable, "-c", cmd, name], end, env=env, cwd=ROOT / "bench",
+            run([sys.executable, "-c", cmd, name, str(DIMENSION), str(MODULUS)], end,
+                env=env, cwd=ROOT / "bench",
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         except subprocess.CalledProcessError as error:
             tail = (error.stdout or "no planner output").strip().splitlines()[-1]
             raise RuntimeError(f"installed graph plan {name}: {tail[:320]}") from None
 
 
-def paired(envs, end, cuda_sha):
+def paired(envs, end, cuda_sha, config):
     from verify_unitriangular import verify
     summary = {}
     for preset in PRESETS:
         rows = []
         audits = []
-        key = f"ut-4-53-{preset}"
+        key = f"ut-{DIMENSION}-{MODULUS}-{preset}"
         for name in BOTH:
             cwd = OUT / name
             cwd.mkdir(exist_ok=True)
-            args = [sys.executable, str(ROOT / "bench/unitriangular.py"), "53", "--preset", preset,
-                    "--seconds", str(TRAVERSAL_LIMIT), "--gpus", "2"]
+            args = [sys.executable, str(ROOT / "bench/unitriangular.py"), str(MODULUS), "--preset", preset,
+                    "--dimension", str(DIMENSION), "--seconds", str(TRAVERSAL_LIMIT), "--gpus", "2"]
+            if config.get("installation") == "public-components":
+                args.append("--cayleypy")
             if name == "after":
                 args.extend(["--reference", str(OUT / "before")])
             run(args, end, env=envs[name], cwd=cwd)
@@ -178,10 +202,10 @@ def paired(envs, end, cuda_sha):
             row = json.loads(path.read_text())
             if row.get("cuda_library_sha256") and row["cuda_library_sha256"] != cuda_sha:
                 raise RuntimeError("loaded another CUDA library")
-            loaded = sha256(Path(envs[name]["MGBFS_EXECUTABLE"]).read_bytes()).hexdigest()
+            loaded = config["new_cli_sha256"]
             if row.get("native_sha256") and row["native_sha256"] != loaded:
                 raise RuntimeError("loaded another executable")
-            audit = verify(path, 4, 53)
+            audit = verify(path, DIMENSION, MODULUS)
             rows.append(row)
             audits.append(audit)
             choice = row["execution_selection"] or {}
@@ -193,6 +217,7 @@ def paired(envs, end, cuda_sha):
                 payload_bytes=(row.get("traversal_traffic") or {}).get("candidate_bytes"),
                 actual_layout=[r.get("bitmap_owner_layout", "cyclic") for r in row.get("segment_memory_by_rank") or ()],
                 layout_offer=choice.get("resident_layout_offer"), layout_comparison=choice.get("coordinate_layout_comparisons"),
+                entry_point=row["entry_point"], program_experiment=(choice.get("program_experiment") or {}).get("reason"),
                 batch_experiment=(choice.get("route_batch_experiment") or {}).get("reason"),
                 executed_batches=choice.get("production_admitted_batches"),
                 pilots=[{k: t.get(k) for k in ("candidate", "last_depth", "reason", "wall_seconds",
@@ -227,10 +252,10 @@ def main(mode, end):
         record("hardware.json", describe(end, config["driver_minimum"]))
     elif mode != "cpu":
         raise ValueError("unsupported worker mode")
-    envs, cuda_sha = install(end)
+    envs, cuda_sha = install(end, config, mode == "gpu")
     record("source.json", dict(config, cuda_library_sha256=cuda_sha))
     if mode == "gpu":
-        paired(envs, end, cuda_sha)
+        paired(envs, end, cuda_sha, config)
     else:
         cpu_admission(envs, end)
     record("status.json", {"phase": "finished", "mode": mode})

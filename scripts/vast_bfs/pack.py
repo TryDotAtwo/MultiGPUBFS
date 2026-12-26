@@ -62,8 +62,7 @@ def make(root, dest):
     stage = dest / "stage"
     stage.mkdir(parents=True)
     spec = {"image": image()}
-    # The only experimental factor is whether Python negotiates and
-    # prices the alternate map. Share every byte of the native engine.
+    # Python policy comparison. Share every native input, including CUDA.
     inputs = ["git", "ls-tree", "HEAD", "--", "crates", "cuda", "Cargo.toml", "Cargo.lock", ".cargo"]
     control = subprocess.check_output(inputs, cwd=root / "before")
     if not control or control != subprocess.check_output(inputs, cwd=root / "after"):
@@ -74,11 +73,30 @@ def make(root, dest):
         if commit != os.environ[name.upper() + "_SHA"]:
             raise ValueError("unexpected revision")
         spec[name] = commit
-        subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(stage / name), "."],
-                       cwd=source, check=True)
+        if name == "before" and os.getenv("CONTROL_WHEEL"):
+            url, checksum = os.environ["CONTROL_WHEEL"].split("#sha256=")
+            if not url.startswith("https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/"):
+                raise ValueError("unexpected wheel source")
+            (stage / name).mkdir()
+            dest_wheel = stage / name / url.rsplit("/", 1)[1]
+            with urlopen(url, timeout=90) as response, dest_wheel.open("xb") as out:
+                shutil.copyfileobj(response, out)
+            if hashlib.sha256(dest_wheel.read_bytes()).hexdigest() != checksum:
+                raise ValueError("published control wheel mismatch")
+            spec["control_wheel_sha256"] = checksum
+        else:
+            subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(stage / name), "."],
+                           cwd=source, check=True)
         (wheel,) = (stage / name).glob("multigpubfs-*.whl")
         with zipfile.ZipFile(wheel) as archive:
-            minimum = json.loads(archive.read("multigpubfs/native_assets.json"))["driver_minimum"]
+            if json.loads(archive.read("multigpubfs/_package_info.json"))["source_commit"] != commit:
+                raise ValueError("wrong Python source revision")
+            index = json.loads(archive.read("multigpubfs/native_assets.json"))
+            minimum = index["driver_minimum"]
+            if name == "before":
+                reference = index
+            if index != reference:
+                raise ValueError("different component indexes")
         if type(minimum) is not int or minimum <= 0:
             raise RuntimeError("invalid minimum CUDA driver API")
         spec["driver_minimum"] = max(spec.get("driver_minimum", 0), minimum)
@@ -87,11 +105,19 @@ def make(root, dest):
     for name in BENCH:
         shutil.copyfile(root / "after/benchmarks/preset-capacity" / name, bench / name)
     shutil.copyfile(HERE / "worker.py", stage / "worker.py")
-    binary = stage / "mgbfs"
-    rebuild(root / "after", binary, dest)
     spec["shared_native"] = True
-    binary.chmod(0o755)
-    spec["new_cli_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+    if "control_wheel_sha256" in spec:
+        # The pinned public wheel and the candidate use the same loader.
+        # Never supply an alternate executable to this GPU comparison.
+        names = {row["executable"] for row in index["runtime_profiles"].values()}
+        shared, = names
+        spec["new_cli_sha256"] = index["components"][shared]["files"]["bin/mgbfs"]["sha256"]
+        spec["installation"] = "public-components"
+    else:
+        binary = stage / "mgbfs"
+        rebuild(root / "after", binary, dest)
+        binary.chmod(0o755)
+        spec["new_cli_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     (stage / "inputs.json").write_text(json.dumps(spec))
     payload = dest / "payload.tgz"
     with tarfile.open(payload, "w:gz") as tar:
