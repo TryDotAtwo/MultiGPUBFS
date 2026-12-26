@@ -50,7 +50,7 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
     return native, proof
 
 
-def _decode_samples(original, native, proof, raw, sizes):
+def _decode_samples(original, native, proof, raw, sizes, *, analytic_sample_timeout=False):
     snapshot = json.loads(raw)
     if (not isinstance(snapshot, dict) or snapshot.get("schema") != 2
             or snapshot.get("state_encoding") != "signed_int64_vectors"
@@ -71,7 +71,10 @@ def _decode_samples(original, native, proof, raw, sizes):
     for field, expected, depth in (("current", min(1000, sizes[-1]), len(sizes) - 1),
                                    ("previous_small", previous, len(sizes) - 2)):
         rows = snapshot.get(field)
-        if not isinstance(rows, list) or len(rows) != expected:
+        # Only the local analytic iterator can time out after proving the
+        # counts. Never relax a native snapshot or a sealed archive.
+        if (not isinstance(rows, list) or len(rows) > expected or
+                len(rows) < expected and not (analytic_sample_timeout and (key == "current" or not rows))):
             raise RuntimeError("TRAVERSAL_COORDINATES_SAMPLE_COUNT")
         decoded = []
         for row in rows:
@@ -116,7 +119,8 @@ def _replace_files(output, payloads):
             raise
 
 
-def _restore(original, native, output, report, proof, *, persist_report, save_all_states):
+def _restore(original, native, output, report, proof, *, persist_report, save_all_states,
+             analytic_sample_timeout=False):
     original_digest, native_digest = original.digest(), native.digest()
     original_action, native_action = original.action, native.action
     columns = proof.get("representative_columns")
@@ -151,7 +155,8 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     raw = (output / "states.json").read_bytes()
     if sha256(raw).hexdigest() != report.get("states_sha256"):
         raise RuntimeError("TRAVERSAL_COORDINATES_CHECKSUM")
-    states = _decode_samples(original, native, proof, raw, report.get("layer_sizes"))
+    states = _decode_samples(original, native, proof, raw, report.get("layer_sizes"),
+                             analytic_sample_timeout=analytic_sample_timeout and not save_all_states)
     # Rank receipts, admission, pilot observations and capacity profiles keep
     # their native identities. Only the merged public artifact is expanded.
     evidence = dict(proof, native_states_sha256=report["states_sha256"],
@@ -183,12 +188,14 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     return restored
 
 
-def restore_traversal_result(original, native, output, report, coordinates, *, save_all_states=False):
+def restore_traversal_result(original, native, output, report, coordinates, *, save_all_states=False,
+                             analytic_sample_timeout=False):
     """The normal session finalizer writes the resulting report exactly once."""
     if coordinates is None:
         return report
     return _restore(original, native, Path(output), report, coordinates,
-                    persist_report=False, save_all_states=save_all_states)
+                    persist_report=False, save_all_states=save_all_states,
+                    analytic_sample_timeout=analytic_sample_timeout)
 
 
 def restore_capacity_prefix(original, native, output, error, coordinates, *, save_all_states=False):

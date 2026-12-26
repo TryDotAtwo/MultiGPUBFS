@@ -531,7 +531,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
                size_profiles=[dict(minimum_frontier=0,batch=batch,generator_backend='cuda',measured=False,
                                    status='CONSERVATIVE_LIVE_TUNING_SEED')],
                seconds=time.monotonic()-started,scope='orbit upper bound fits one device thread wave; unmeasured CUDA seed')
-  if plan['capacity']<=4096 or max_seconds<10 or modest:
+  if modest:
    return fallback({'shard_geometry':shard_geometry,'status':'SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE','shards':baseline_shards,'batch_fraction':1.0,'transport':default_transport,'candidate_order':default_order,'measured':False,'seconds':time.monotonic()-started})
   # Native content, graph and driver/topology identity prevent stale reuse.
   hardware=_system_info(['nvidia-smi','--query-gpu=uuid,driver_version,name','--format=csv,noheader'])
@@ -807,7 +807,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
     admission=_admit(graph,selected,common_capacity,base['shards'],native,candidate_env,temporary)
     if admission['plan'].get('generator_backend')!='gemm':raise RuntimeError('NATIVE_GEMM_CAPABILITY_REQUIRED')
     batch=min(base['batch'],admission['plan']['batch'])
-    report=measure('generator-gemm',candidate_env,lambda target:run_graph(graph,target,devices=selected,capacity=common_capacity,max_seconds=min(limit,max(1,int(max_seconds-(time.monotonic()-started)))),executable=native,shards=base['shards'],autotune=False,_batch=batch,_profile_layers=36,_native_env=candidate_env))
+    report=measure('generator-gemm',candidate_env,lambda target:run_graph(graph,target,devices=selected,capacity=common_capacity,max_seconds=max(1,int(min(limit,max_seconds-(time.monotonic()-started)))),executable=native,shards=base['shards'],autotune=False,_batch=batch,_profile_layers=36,_native_env=candidate_env))
     if report is not None:pilots.append(dict(base,candidate='generator-gemm',rank_worker_pids=report.get('rank_worker_pids',[]),generator_backend='gemm',batch=batch,layer_sizes=report['layer_sizes'],layer_seconds=report['layer_seconds'],status=report['status'],reason=report['reason']))
    except RuntimeError as error:
     if not any(code in str(error) for code in ('GEMM_BATCH_EXCEEDS_ADMISSION','REQUESTED_CAPACITY_EXCEEDS_ADMISSION','GENERIC_CUDA_801','GENERIC_CUDA_209','NATIVE_GEMM_CAPABILITY_REQUIRED')):raise
@@ -826,7 +826,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
      raise
     batch=max(1,min(admission['plan']['batch'],pilots[0]['batch'] if pilots else admission['plan']['batch']))
     label='sorted-lanes-'+str(lane)
-    report=measure(label,candidate_env,lambda target:run_graph(graph,target,devices=selected,capacity=common_capacity,max_seconds=min(limit,max(1,int(remaining))),executable=native,shards=shards,autotune=False,_batch=batch,_profile_layers=36,_native_env=candidate_env))
+    report=measure(label,candidate_env,lambda target:run_graph(graph,target,devices=selected,capacity=common_capacity,max_seconds=max(1,int(min(limit,remaining))),executable=native,shards=shards,autotune=False,_batch=batch,_profile_layers=36,_native_env=candidate_env))
     if report is None:continue
     pilots.append({'candidate':label,'rank_worker_pids':report.get('rank_worker_pids',[]),'backend':'generic','history_algorithm':'SORTED_RUNS','owner_lanes':lane,'candidate_order':'none','transport':transport,'shards':shards,'batch_fraction':1.0,'batch':batch,'layer_sizes':report['layer_sizes'],'layer_seconds':report['layer_seconds'],'status':report['status'],'reason':report['reason']})
   # Specialized candidates preserve only a proved identical LRX action/root.
@@ -847,7 +847,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
      plan=admit_specialized(graph,native,candidate_env,selected,Path(temporary)/('admit-'+label),capacity=capacity,mode=mode,seconds=min(60,remaining))
      remaining=max_seconds-(time.monotonic()-started)
      if remaining<2:break
-     report=run_specialized(graph,Path(temporary)/label,native=native,env=candidate_env,devices=selected,capacity=plan['capacity'],batch=plan['batch'],max_seconds=min(15,max(2,int(remaining))),mode=mode,profile_layers=36)
+     report=run_specialized(graph,Path(temporary)/label,native=native,env=candidate_env,devices=selected,capacity=plan['capacity'],batch=plan['batch'],max_seconds=max(2,int(min(15,remaining))),mode=mode,profile_layers=36)
      pilots.append({'backend':backend,'candidate_order':'none' if mode=='HASH' else 'radix','transport':'specialized_key_first_host','shards':1,'batch_fraction':1.0,'batch':plan['batch'],'specialized_capacity':plan['capacity'],'specialized_mode':mode,'specialized_transport':peer,'transport_selection':transport_decision,'state_bytes':1,'layer_sizes':report['layer_sizes'],'layer_seconds':report['layer_seconds'],'status':report['status'],'reason':report['reason'],'specialized_admission':plan})
   # Resource-stopped and too-short probes must not disappear before the
   # completed prefixes have been checked against every other candidate.
@@ -1036,7 +1036,7 @@ def _choose_size_profile_uncached(graph,devices,capacity,max_seconds,native,env,
   # A GEMM workspace enables both generators in the native live tuner.
   # Keep the measured global batch until a GEMM-only tuner is available.
   if pinned_generator=='gemm':return dict(global_profile,online_size_tuning=False)
- if global_profile.get('backend','generic')!='generic' or max_seconds<10 or global_profile.get('status') in ('FAST_START_LIVE_SIZE_TUNING','SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE','TUNING_BUDGET_EXHAUSTED_CONSERVATIVE_PROFILE') or time.monotonic()-started>=max_seconds:return global_profile
+ if global_profile.get('backend','generic')!='generic' or global_profile.get('status') in ('FAST_START_LIVE_SIZE_TUNING','SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE','TUNING_BUDGET_EXHAUSTED_CONSERVATIVE_PROFILE') or time.monotonic()-started>=max_seconds:return global_profile
  shards=global_profile['shards']
  if global_profile.get('_admission_inventory'):env['_MGBFS_PROFILE_INVENTORY']=json.dumps(global_profile['_admission_inventory'])
  env.update(MGBFS_GENERIC_TRANSPORT=global_profile.get('transport','full'),MGBFS_GENERIC_SORT=global_profile.get('candidate_order','none'),MGBFS_GENERIC_HISTORY='sorted' if global_profile.get('history_algorithm')=='SORTED_RUNS' else 'hash',MGBFS_GENERIC_OWNER_LANES=str(global_profile.get('owner_lanes',1)),MGBFS_GENERIC_GENERATOR=global_profile.get('generator_backend','cuda'))
@@ -1083,7 +1083,6 @@ def _choose_size_profile_uncached(graph,devices,capacity,max_seconds,native,env,
    if result.get('identity')==identity and result.get('status')=='MEASURED_FRONTIER_SIZE_PROFILES' and valid_profile_entries(profiles,large_batch,admitted_generators):
     result=dict(result,cache_hit=True,profile_cache_read_status=profile_cache_read_status,global_profile=global_profile,size_generator_rejections=size_generator_rejections,admitted_generators=admitted_generators,seconds=time.monotonic()-started);return result
   base={'backend':'generic','shards':shards,'batch':large_batch,'batch_fraction':1.,'transport':env.get('MGBFS_GENERIC_TRANSPORT','full'),'candidate_order':env.get('MGBFS_GENERIC_SORT','none'),'history_algorithm':reserve['plan'].get('history_algorithm','HASH'),'owner_lanes':reserve['plan'].get('owner_lanes',0),'generator_backend':reserve['plan'].get('generator_backend','cuda'),'size_generator_rejections':size_generator_rejections,'admitted_generators':admitted_generators,'size_profiles':[],'seconds':time.monotonic()-started,'measured':False}
-  if max_seconds<10 or common<=4096:return dict(base,status='SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE')
   # Reuse completed matching startup pilots, never rerun the prefix for tiers.
   pilots=[]
   chosen={'shards':shards,'transport':env.get('MGBFS_GENERIC_TRANSPORT','full'),'candidate_order':env.get('MGBFS_GENERIC_SORT','none'),'history_algorithm':reserve['plan'].get('history_algorithm','HASH'),'owner_lanes':reserve['plan'].get('owner_lanes',0)}

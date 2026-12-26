@@ -19,3 +19,18 @@ For the remaining positions, begin with equal initial symbols. Split cells by im
 The archive reader verifies the stored action, covering map, symbol maps, position partition, root and graph identities directly. It never reruns the search. Coordinate schemas 1–3 remain supported. Schema 4 writes a position once per preimage for a nontrivial cover. The surrounding archive format stays unchanged. A reader predating schema 4 must be upgraded to read such a new projection.
 
 This mechanism proves a reduction for the stated relations. It does not find every possible state encoding or prove faster wall time. Exact tests use the public rank archive writer and reader, a conflicting reverse target and a forged map that reconstructs the start but fails to commute. A second regression traverses the public path-coordinate preparation over a large labelled input without launching a GPU. No benchmark values participate in discovery.
+
+## Composition with exact layer counts
+
+The public traversal applies its existing analytic recognizers again to the
+proved quotient. A successful certificate counts layers on that action,
+restores samples in the original coordinates and preserves the archive
+decoder. The absolute request deadline covers both discovery passes.
+No analytic formula is assumed when the reduced action lacks a certificate.
+
+[Public API regression](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52014556443)
+exercises simultaneous conjugate adjacent moves on two 18-position orbits.
+The quotient has 18 positions. Each of the 154 layer sizes agrees with the
+coefficients of the inversion generating polynomial, totalling 18! states.
+A smaller example checks every archived state after decoding. The test counts
+the large graph analytically. It does not materialize 18! states.

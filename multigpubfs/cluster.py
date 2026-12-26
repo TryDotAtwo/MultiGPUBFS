@@ -1043,7 +1043,18 @@ class Cluster:
                         TraversalArm, bind_traversal_recipe, choose_traversal_fallback, ranked_dense_owner_arms,
                     )
 
+                    # Only the coordinator owns clock decisions. A peer
+                    # receives a relative response lease, never its timestamp.
+                    from .execution_selection import portfolio_response_deadline
+
                     deadline = selection_deadline
+                    if deadline is None:
+                        lease_key = prefix + "portfolio-response-lease"
+                        if rank == 0:
+                            deadline = portfolio_response_deadline(None, configs, preset, env)
+                            self.store.put(lease_key, max(0., deadline - time.monotonic()))
+                        else:
+                            deadline = time.monotonic() + self.store.get(lease_key)
                     certified = candidate if geometry is not None and geometry[1] else None
                     default = "balanced_default" if preset == "balanced" else "capacity_default"
                     if DENSE_WEIGHTED_ROTATION_ARM in configs:

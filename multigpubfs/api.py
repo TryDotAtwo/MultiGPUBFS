@@ -468,8 +468,80 @@ def _traversal_result(graph, output, report, policy):
     return TraversalResult(output, graph, report, layers, samples)
 
 
+def _analytic_plan(session, graph, check, selection_deadline, deadline, archive):
+    """Same exact distance certificates before and after changes of coordinates.
+
+    Each candidate has to supply all required counts and an iterator in
+    the chosen coordinates. Once those counts are proved there is no BFS
+    work left to accelerate. Archive offsets constrain the actual writer.
+    """
+    from .process_control import ProfileBudgetExpired
+    from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers,
+                                    MatrixBlockProductLayers, MatrixTranslationProductLayers,
+                                    StarTranspositionLayers, TranspositionPathLayers, XorRelationLayers)
+
+    def plans():
+        if graph.action_kind == "permutation":
+            orbit = graph.xor_orbit(check=check)
+            if orbit is not None:
+                if orbit.has_analytic_distance:
+                    yield orbit, "analytic_xor"
+                else:
+                    yield XorRelationLayers.compile(orbit, check), None
+            for compiler, name in ((TranspositionPathLayers, "analytic_transposition_paths"),
+                                   (StarTranspositionLayers, None),
+                                   (IndependentPermutationLayers, "analytic_independent_permutation")):
+                check()
+                yield compiler.compile(graph, check=check), name
+        check()
+        yield CyclicTranslationLayers.compile(graph, check=check), None
+        if graph.action_kind == "matrix":
+            from .permutation_coordinates import XorOrbit
+            from .radix_layers import session_radix_layers
+
+            check()
+            binary = XorOrbit.compile_binary_matrix(graph, check=check)
+            if binary is not None:
+                if binary.has_analytic_distance:
+                    yield binary, "analytic_xor"
+                else:
+                    yield XorRelationLayers.compile(binary, check), None
+            check()
+            yield MatrixTranslationProductLayers.compile(graph, check=check), None
+        if not archive:
+            from .central_traversal import compile_central_traversal
+
+            check()
+            yield compile_central_traversal(graph, check, selection_deadline, deadline), None
+        if graph.action_kind == "matrix":
+            check()
+            yield session_radix_layers(graph, check, session), None
+            check()
+            yield MatrixBlockProductLayers.compile(graph, check=check, traversal=True), None
+        from .affine_product import compile_affine_phase_product
+
+        check()
+        yield compile_affine_phase_product(graph, check=check, traversal=True), None
+        if not archive and graph.action_kind == "permutation":
+            from .coupled_layers import compile_coupled_layers
+
+            check()
+            yield compile_coupled_layers(graph, check), "analytic_coupled_permutation"
+
+    try:
+        check()
+        for plan, name in plans():
+            check()
+            if plan is None or archive and plan.domain * graph.state_elements * 8 >= 1 << 64:
+                continue
+            return plan, name or getattr(plan, "backend", "analytic_xor")
+    except ProfileBudgetExpired:
+        pass
+    return None
+
+
 def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save_all_states,
-                        backend="analytic_xor"):
+                        backend="analytic_xor", finish_projection=None):
     from hashlib import sha256
 
     disk_budget = None
@@ -560,7 +632,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
         if archive["completed_through_depth"] is None:
             report["state_archive_failed_depth"] = 0
         write_state_archive(output, report, [archive])
-    return _traversal_result(graph, output, report, {
+    policy = {
         "preset": preset, "memory_backend": backend, "placement": "cpu",
         "selection_reason": {
             "analytic_xor": "CERTIFIED_XOR_DISTANCE",
@@ -581,7 +653,10 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_affine_phase_product": "CERTIFIED_AFFINE_PHASE_FACTORS",
             "analytic_central_binary": "CERTIFIED_BINARY_CENTRAL_EXTENSION",
         }[backend],
-    })
+    }
+    if finish_projection is not None:
+        return finish_projection(report, policy)
+    return _traversal_result(graph, output, report, policy)
 
 
 def _explicit_transport_env(env, capabilities, world, transport):
@@ -994,6 +1069,7 @@ class BfsSession:
             from .cluster import current_cluster
 
             cluster = current_cluster()
+            analytic = None
             if (self._tune == "auto" and not manual
                     and self._profile_registry is None and "MGBFS_PROFILE_REGISTRY" not in os.environ
                     and not explicit_frontier_environment(os.environ)
@@ -1019,117 +1095,14 @@ class BfsSession:
                             or deadline is not None and time.perf_counter() >= deadline):
                         raise ProfileBudgetExpired("ANALYTIC_TRAVERSAL_DEADLINE")
 
-                def analysis_available():
-                    return (not selection_budget_expired(selection_deadline)
-                            and (deadline is None or time.perf_counter() < deadline))
+                def analytic(candidate):
+                    return _analytic_plan(self, candidate, check_analysis, selection_deadline,
+                                          deadline, save_all_states)
 
-                try:
-                    check_analysis()
-                    orbit = graph.xor_orbit(check=check_analysis)
-                    check_analysis()
-                except ProfileBudgetExpired:
-                    orbit = None
-                archive_offsets_fit = (
-                    not save_all_states or orbit is None or orbit.domain * graph.state_elements * 8 < 1 << 64
-                )
-                if orbit is not None and archive_offsets_fit:
-                    if orbit.has_analytic_distance:
-                        return _analytic_traversal(graph, orbit, output, preset, started, deadline,
-                                                   save_all_states=save_all_states)
-                    from .workload_geometry import XorRelationLayers
-
-                    try:
-                        relations = XorRelationLayers.compile(orbit, check_analysis)
-                    except ProfileBudgetExpired:
-                        relations = None
-                    if relations is not None and analysis_available():
-                        return _analytic_traversal(
-                            graph, relations, output, preset, started, deadline,
-                            save_all_states=save_all_states, backend=relations.backend,
-                        )
-                # A known XOR rank can lack a bounded certificate for distances.
-                # Independent components may still certify every layer.
-                if archive_offsets_fit and analysis_available():
-                    from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers,
-                                                    MatrixBlockProductLayers, MatrixTranslationProductLayers,
-                                                    StarTranspositionLayers, TranspositionPathLayers)
-
-                    try:
-                        check_analysis()
-                        paths = TranspositionPathLayers.compile(graph, check=check_analysis)
-                        check_analysis()
-                    except ProfileBudgetExpired:
-                        paths = None
-                    backend = "analytic_transposition_paths"
-                    if paths is None and analysis_available():
-                        try:
-                            paths = StarTranspositionLayers.compile(
-                                graph, check=check_analysis,
-                            )
-                        except ProfileBudgetExpired:
-                            paths = None
-                        if paths is not None:
-                            backend = paths.backend
-                    if paths is None and analysis_available():
-                        try:
-                            paths = IndependentPermutationLayers.compile(
-                                graph, check=check_analysis,
-                            )
-                        except ProfileBudgetExpired:
-                            paths = None
-                        backend = "analytic_independent_permutation"
-                    if paths is None and analysis_available():
-                        try:
-                            paths = CyclicTranslationLayers.compile(
-                                graph, check=check_analysis,
-                            )
-                        except ProfileBudgetExpired:
-                            paths = None
-                        if paths is not None:
-                            backend = paths.backend
-                    if paths is None and analysis_available():
-                        from .permutation_coordinates import XorOrbit
-                        from .workload_geometry import XorRelationLayers
-
-                        try:
-                            binary = XorOrbit.compile_binary_matrix(graph, check=check_analysis)
-                            if binary is not None:
-                                paths = (binary if binary.has_analytic_distance else
-                                         XorRelationLayers.compile(binary, check_analysis))
-                            if paths is None:
-                                paths = MatrixTranslationProductLayers.compile(graph, check=check_analysis)
-                            if paths is None and not save_all_states:
-                                from .central_traversal import compile_central_traversal
-
-                                paths = compile_central_traversal(
-                                    graph, check_analysis, selection_deadline, deadline)
-                            if paths is None:
-                                from .radix_layers import session_radix_layers
-
-                                paths = session_radix_layers(graph, check_analysis, self)
-                            if paths is None:
-                                paths = MatrixBlockProductLayers.compile(graph, check=check_analysis, traversal=True)
-                            if paths is None:
-                                from .affine_product import compile_affine_phase_product
-
-                                paths = compile_affine_phase_product(graph, check=check_analysis, traversal=True)
-                            if paths is not None:
-                                backend = getattr(paths, "backend", "analytic_xor")
-                        except ProfileBudgetExpired:
-                            paths = None
-                    if paths is None and not save_all_states and analysis_available():
-                        from .coupled_layers import compile_coupled_layers
-
-                        try:
-                            paths = compile_coupled_layers(graph, check_analysis)
-                            backend = "analytic_coupled_permutation"
-                        except ProfileBudgetExpired:
-                            paths = None
-                    if paths is not None and analysis_available() and (not save_all_states or paths.domain * graph.state_elements * 8 < 1 << 64):
-                        return _analytic_traversal(
-                            graph, paths, output, preset, started, deadline,
-                            save_all_states=save_all_states, backend=backend,
-                        )
+                plan = analytic(graph)
+                if plan is not None:
+                    return _analytic_traversal(graph, plan[0], output, preset, started, deadline,
+                                               save_all_states=save_all_states, backend=plan[1])
             # Only the coordinator lowers the request. External ranks receive
             # the same graph through the normal launch and identity exchange.
             from .traversal_coordinates import (
@@ -1145,6 +1118,26 @@ class BfsSession:
                 output, release_publication_reserve = pilot_scope.enter_context(projected_output(
                     public_graph, graph, public_output, coordinates, save_all_states=save_all_states,
                 ))
+
+                # Compression can turn a simultaneous move into one elementary
+                # action. The new graph gets the same certification procedure
+                # before any native admission or distributed launch.
+                plan = analytic(graph) if analytic is not None else None
+                if plan is not None:
+                    def publish_analytic(report, policy):
+                        release_publication_reserve()
+                        restored = restore_traversal_result(
+                            public_graph, graph, output, report, coordinates,
+                            save_all_states=save_all_states,
+                            analytic_sample_timeout=report.get("terminal_sample_stop") == "TIME_LIMIT",
+                        )
+                        restored["wall_seconds"] = time.perf_counter() - started
+                        result = _traversal_result(public_graph, output, restored, policy)
+                        return replace(result, output=public_output)
+
+                    return _analytic_traversal(graph, plan[0], output, preset, started, deadline,
+                                               save_all_states=save_all_states, backend=plan[1],
+                                               finish_projection=publish_analytic)
 
             # A segmented traversal trims the previous request's inactive
             # pool at entry. Across presets, do that before *any* inventory,
@@ -1232,12 +1225,12 @@ class BfsSession:
                     catalog=catalog, save_all_states=save_all_states, archive_volumes=archive_volumes,
                 )
 
-            from .execution_selection import AUTO_SELECTION_SECONDS, automatic_selection_seconds
+            from .execution_selection import automatic_selection_seconds, portfolio_response_deadline
 
             tuning = {"capacity_slowdown_limit": "auto"}
             startup_budget = automatic_selection_seconds(max_seconds) if self._tune == "auto" else None
-            if startup_budget is not None:
-                tuning.update(pilot_wall_seconds=AUTO_SELECTION_SECONDS, preserve_implicit_bitmap_banks=True)
+            if self._tune == "auto":
+                tuning.update(preserve_implicit_bitmap_banks=True)
                 deadline = selection_deadline
                 tuning["startup_deadline"] = deadline
 
@@ -1611,7 +1604,7 @@ class BfsSession:
                         baseline, resolve, balanced_key="current", host_budget=host_budget,
                         cold_budget=cold_budget, tmpfs_budget=tmpfs_budget, excluded=excluded,
                     )
-                    phase_limit = deadline or (time.monotonic() + 5)
+                    phase_limit = portfolio_response_deadline(deadline, configurations, preset, env)
                     default = "current" if preset == "balanced" else "capacity_default"
                     pilot_refusal = output_contract.pilot_refusal(capabilities)
                     # The caller's deadline already bounds discovery,
@@ -2303,8 +2296,7 @@ class BfsSession:
                                     reference_storage=reference_storage if retain_counts else None,
                                     hash_stop_supported=capabilities.get("graph_profile_hash_footprint_v1") is True,
                                     allow_route_batch=allow_selected_only and retain_counts and not manual,
-                                    fixed_orbits=(tuple(orbit_requests) if retain_counts and (
-                                        not max_seconds or max_seconds >= startup_budget) else ()),
+                                    fixed_orbits=(tuple(orbit_requests) if retain_counts else ()),
                                     direct_enumerated=request.automatic and admitted.get("current") is True,
                                     reference_prefix=reference_prefix,
                                     adaptive_layout_screen=self._tune == "auto",
