@@ -1,0 +1,82 @@
+name: Package segmented rank executable
+on:
+  push:
+    branches: ['validation/bfs-cli-de9cb6d8d9cc']
+    paths: ['.github/workflows/package-path-cli.yml']
+permissions:
+  contents: read
+env:
+  SOURCE: de9cb6d8d9cc39157454bd72c628438367af05fa
+jobs:
+  compile:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Build the linked command and bind the release to its planner
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,subprocess
+          from scripts.vast_bfs.pack import rebuild
+          base = Path(os.environ["RUNNER_TEMP"])
+          dest = base / "mgbfs"
+          rebuild(Path.cwd(), dest, base)
+          dest.chmod(0o755)
+          index = __import__("json").loads(Path("multigpubfs/native_assets.json").read_text())
+          from multigpubfs.native_assets import AssetManager
+          manager = AssetManager(index, base / "assets")
+          lib = manager._components([index["production"]["86"]], __import__("time").monotonic()+300)[index["production"]["86"]]
+          env = dict(os.environ, LD_LIBRARY_PATH=f"{lib}:{base/'libs'}", PYTHONPATH=os.getcwd())
+          subprocess.run(["python3", "scripts/validation/path_queue_consumer.py", str(dest)], env=env, check=True)
+          import hashlib, json, tarfile
+          caps = json.loads(subprocess.check_output([str(dest), "key-info"], env=env))
+          assert caps["path_queue_envelope_v1"]
+          source = os.environ["SOURCE"]
+          name = "native-executable-" + source[:12]
+          folder = Path("dist")
+          folder.mkdir(exist_ok=True)
+          archive = folder / (name + ".tar.gz")
+          with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
+              info = tar.gettarinfo(str(dest), arcname="bin/mgbfs")
+              info.uid = info.gid = info.mtime = 0
+              info.uname = info.gname = ""
+              info.mode = 0o755
+              with dest.open("rb") as data:
+                  tar.addfile(info, data)
+          def identity(path):
+              return dict(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), size=path.stat().st_size)
+          binary = identity(dest)
+          component = dict(**identity(archive), files={"bin/mgbfs": dict(**binary, mode=0o755)},
+              build=dict(controller_run=int(os.environ["GITHUB_RUN_ID"]), source_commit=source,
+                         packaged_sha256=binary["sha256"], scope="Shared CLI including segmented path resource admission"),
+              url=f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{name}/{archive.name}")
+          print("EXEC_COMPONENT", json.dumps([name, component]))
+          (folder / "SHA256SUMS").write_text(f"{component['sha256']}  {archive.name}\n")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: path-cli
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    needs: compile
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n path-cli -D dist
+          cd dist
+          sha256sum --check SHA256SUMS
+          name="native-executable-${SOURCE:0:12}"
+          gh release create "$name" -R "$GITHUB_REPOSITORY" --target "$SOURCE" --prerelease --latest=false \
+            --title "Segmented CLI for adaptive rank dispatch" --notes "Component for indexed packages. Source $SOURCE." \
+            "$name.tar.gz" SHA256SUMS
