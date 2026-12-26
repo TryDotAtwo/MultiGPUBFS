@@ -82,6 +82,99 @@ def _balanced_interval_owner(rank, domain, world):
     return larger + (rank - boundary) // rows
 
 
+def affine_owner_bounds(certificate, world, *, rank_nodes=None, check=None):
+    """Bound logical crossings over one expansion of the certified address space.
+
+    The interval upper bound also holds on a reachable subset. The cyclic
+    lower bound only applies to the full box. A positive gap justifies
+    comparing the two layouts, not promoting an unmeasured plan.
+    """
+    # The direct mixed-owner ABI admits 2..128 logical ranks.
+    if not isinstance(certificate, dict) or type(world) is not int or not 2 <= world <= 128:
+        return None
+    q, domain = certificate.get("prime"), certificate.get("domain")
+    maps, shifts = certificate.get("move_linear"), certificate.get("move_deltas")
+    if (type(q) is not int or q < 2 or type(domain) is not int or not world <= domain < 1 << 64
+            or not isinstance(maps, (tuple, list)) or not isinstance(shifts, (tuple, list))
+            or not shifts or len(maps) != len(shifts) or not isinstance(shifts[0], (tuple, list))):
+        return None
+    digits = len(shifts[0])
+    if not 0 < digits <= domain.bit_length() or q ** digits != domain:
+        return None
+    identity = [tuple(int(i == j) for j in range(digits)) for i in range(digits)]
+    rows, extra = divmod(domain, world)
+    cuts = [j * rows + min(j, extra) for j in range(1, world)]
+    topology = (tuple(rank_nodes) if rank_nodes is not None and len(rank_nodes) == world
+                and None not in rank_nodes else ())
+    remote = bool(topology and len(set(topology)) > 1)
+    same_node = {}
+    cyclic_lower = node_lower = interval_upper = 0
+    for matrix, delta in zip(maps, shifts, strict=True):
+        if check:
+            check()
+        if (not isinstance(delta, (tuple, list)) or not isinstance(matrix, (tuple, list))
+                or len(delta) != digits or len(matrix) != digits
+                or any(not isinstance(row, (tuple, list)) or len(row) != digits
+                       or any(type(c) is not int or not 0 <= c < q for c in row) for row in matrix)
+                or any(type(c) is not int or not 0 <= c < q for c in delta)):
+            return None
+        linear = [tuple(row) != unit for row, unit in zip(matrix, identity)]
+        changed = [i for i in range(digits) if linear[i] or delta[i]]
+        if not changed:
+            continue
+
+        # Unchanged leading digits keep the child inside the parent's
+        # aligned bin. Otherwise translate the highest digit first, moving
+        # at most the shift length across each cut on the circle. A further
+        # low-digit change matters only inside a split high-digit bin.
+        top = changed[-1]
+        if top < digits - 1:
+            width, shifted, residual = q ** (top + 1), 0, True
+        elif linear[top]:
+            width, shifted, residual = domain, domain, False
+        else:
+            width = domain // q
+            shifted = world * min(delta[top], q - delta[top]) * width
+            residual = len(changed) > 1
+        split = len({cut // width for cut in cuts if cut % width}) if residual else 0
+        interval_upper += min(domain, shifted + split * width)
+
+        # A pure digit translation has two possible integer differences
+        # per digit (wrap or no wrap). Convolve their exact multiplicities
+        # modulo the number of owners. A dependent row with zero weight
+        # modulo world cannot affect the cyclic owner. For other dependent
+        # rows use zero as the safe lower bound for this whole generator.
+        residues = {0: 1}
+        place = 1
+        for dependent, shift in zip(linear, delta, strict=True):
+            if dependent and place:
+                residues = {}
+                break
+            next_counts = Counter()
+            for before, count in residues.items():
+                next_counts[(before + place * shift) % world] += count * (q - shift)
+                if shift:
+                    next_counts[(before + place * (shift - q)) % world] += count * shift
+            residues, place = next_counts, place * q % world
+        for displacement, count in residues.items():
+            if not displacement:
+                continue
+            cyclic_lower += count
+            if remote:
+                # No more than the source rows in same-node owner pairs
+                # can avoid the network at this displacement.
+                if displacement not in same_node:
+                    same_node[displacement] = sum(
+                        rows + (src < extra) for src, node in enumerate(topology)
+                        if node == topology[(src + displacement) % world])
+                node_lower += max(0, count - same_node[displacement])
+    return dict(scope="FULL_COORDINATE_DOMAIN", domain=domain, world=world,
+                labelled_arcs=domain * len(maps), cyclic_crossings_lower=cyclic_lower,
+                interval_crossings_upper=interval_upper, cyclic_node_crossings_lower=node_lower if remote else None,
+                topology_checked=bool(topology), qualifies=interval_upper < cyclic_lower
+                and (not remote or interval_upper <= node_lower))
+
+
 def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int, *, rank_nodes=None,
                                 check=None) -> bool:
     """Qualify interval ownership for a matched pilot over cyclic ownership.

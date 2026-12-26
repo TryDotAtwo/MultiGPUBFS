@@ -7,7 +7,7 @@ from .host_memory import (HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_T
                           STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, cold_history_inventory,
                           parse_archive_disk_budget)
 from .memory_admission import (
- BITMAP_AFFINE_ABI, BITMAP_AFFINE_LAYOUT_ABI, BITMAP_AFFINE_CYCLIC_LAYOUT_ABI,
+ BITMAP_AFFINE_ABI, BITMAP_AFFINE_INTERVAL_ABI, BITMAP_AFFINE_LAYOUT_ABI, BITMAP_AFFINE_CYCLIC_LAYOUT_ABI,
  DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV,
  BITMAP_BINARY_MATRIX_ABI, BITMAP_BINARY_MATRIX_WIDE_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
@@ -975,6 +975,11 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if owner_suffix is not None:require_bitmap_owner_interval_capability(graph,capabilities)
   if mixed_interval and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING')
+  if mixed_interval and native_env.get(DENSE_AFFINE_ENV,'0')!='0':
+   if capabilities.get(BITMAP_AFFINE_INTERVAL_ABI) is not True:
+    raise RuntimeError('BITMAP_AFFINE_INTERVAL_NATIVE_ABI_MISSING')
+   if save_all_states or _path_targets is not None or native_env.get(DENSE_AFFINE_LAYOUT_ENV,'0')!='0':
+    raise ValueError('BITMAP_AFFINE_INTERVAL_REQUIRES_DIRECT_COUNTS')
   if interval_generation_v2 and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_GENERATION_V2_NATIVE_ABI_MISSING')
   if weighted_action=='rotation':

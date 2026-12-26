@@ -333,6 +333,66 @@ def _observed_paces(sizes, stamps, domain, wall):
                        expanded=expanded, frontier=frontier, domain=domain)
 
 
+def layout_probe_value(sizes, stamps, domain, wall, budget):
+    """Price one cold replay after a certified resident prefix.
+
+    The alternative keeps the arithmetic, route and storage geometry.
+    With no timings for the new partition, treat its effective time per
+    expanded state as one new positive draw on the current machine.
+    The exchangeability assumption is for scheduling only. If the same
+    measured layout effect persists, observing it lets production use the
+    cheaper rate. If all variation is noise the value is minus trial cost.
+    """
+    if not (type(wall) in (int, float) and isfinite(wall) and 0 < wall <= budget
+            and isfinite(budget)):
+        return dict(probe=False, reason="REPLAY_OUTSIDE_BUDGET")
+    observation = _observed_paces(sizes, stamps, domain, wall)
+    if observation is None:
+        return dict(probe=False, reason="COMMITTED_PACE_UNAVAILABLE")
+    _, data = observation
+    first, last = (t / n for t, n in zip(data["block_seconds"], data["block_states"]))
+    work = data["expanded"]
+    elapsed = stamps[-1] - stamps[0]
+    overhead = wall - elapsed  # include admission, launch, synchronization and return
+    incumbent = elapsed / work
+    limit = (budget - overhead) / work
+    cutoff = min(limit, incumbent)
+    if cutoff <= 0:
+        return dict(probe=False, reason="NO_TIMED_WORK")
+    # Forecast only the next equal-depth block, using the last two
+    # disjoint blocks with the same number of layers. Include at least
+    # the pending frontier. Domain is a cap, never a reachability claim.
+    half = (len(sizes) - 1) // 2
+    previous = sum(sizes[-1-2*half:-1-half])
+    latest = sum(sizes[-1-half:-1])
+    scenarios = dict(frontier=sizes[-1], growth=min(domain - work,
+                     max(sizes[-1], latest * latest / previous)), full_box=domain - work)
+    posteriors = {}
+    for name, count, scale in (("pooled", 2, first + last), ("reset", 1, last)):
+        # As for ranked challengers, a positive exponential duration with
+        # prior d(rate)/rate gives predictive survival (s / (s+x))**count.
+        # Integrate the wall charge up to cancellation, and savings only
+        # on observations that could finish and beat the canonical pass.
+        p = cutoff / (scale + cutoff)
+        if count == 1:
+            spent = scale * log1p(limit / scale)
+            probability = p
+            moment = scale * (log1p(cutoff / scale) - p)
+        else:
+            spent = scale * (limit / (scale + limit))
+            probability = p * (2 - p)
+            moment = scale * p * p
+        cost = min(budget, overhead + work * spent)
+        unit = max(0., incumbent * probability - moment)
+        posteriors[name] = dict(expected_trial_seconds=cost,
+            break_even_states=cost / unit if unit > 0 else None,
+            net_seconds={key: n * unit - cost for key, n in scenarios.items()})
+    probe = all(row["net_seconds"]["growth"] > 0 for row in posteriors.values())
+    return dict(probe=probe, reason="PERSISTENT_LAYOUT_EFFECT" if probe else "NO_ROBUST_REPLAY_VALUE",
+                model="exchangeable_layout_pace_v1", observed=data, remaining_states=scenarios,
+                posteriors=posteriors, hard_seconds=budget)
+
+
 def _price(paces, cap, replay, saving):
     """A new process pays prefix replay on every branch, including timeouts."""
     probabilities = [pace.success(cap - replay) for pace in paces]
