@@ -75,3 +75,57 @@ A timeout, refusal, incomplete receipt or conflicting timing keeps the
 canonical plan. A layer disagreement remains a correctness error.
 Production verifies the selected map again. Capacity evidence retains
 UNVERIFIED speed status until a separate end-to-end comparison.
+
+## Measured full traversals
+
+[Controller run 51976808193](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51976808193)
+installed both wheels from 1a95810 and ec29304 with one identical
+recompiled Rust CLI and one identical SM86 shared library. The
+[paired archive](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/64e53fd0f5bb7c7e4135f231f9fdafb2a8069828/runs/capacity-controller-51976808193)
+and its [readout](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51979787676)
+cover one before/after pair per preset on the same two RTX 3060 cards,
+driver 570.133.07. Each fresh auto session warmed on a complete small
+graph. Each timed call requested counts from the identity of UT(4,53)
+with no archive. The two wheels used the same route and output limits.
+The controller supplied the tested executable separately from the wheels.
+
+| Preset and owner | API s | Pilot s | Native s | Native M states/s | API M states/s | Peak per GPU, GB | Concurrent GB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| maxmemory cyclic | 449.141 | 8.359 | 439.240 | 50.461 | 49.348 | 5.552 / 5.552 | 11.103 |
+| maxmemory interval | 79.158 | 14.200 | 63.265 | 350.344 | 280.002 | 5.552 / 5.552 | 11.103 |
+| balanced cyclic | 466.906 | 2.231 | 463.308 | 47.839 | 47.471 | 5.315 / 5.315 | 10.631 |
+| balanced interval | 89.261 | 7.673 | 80.176 | 276.446 | 248.310 | 5.870 / 5.870 | 11.741 |
+
+All four searches exhausted the frontier, visiting 22,164,361,129
+states at depths 0 through 78. In each pair all 79 layer counts agreed.
+An independent enumerator checked depths 0 through 5. At depth 78
+the count was 1,191,016, exactly the lower bound from the antipodes
+of the projection onto the first superdiagonal. Each 1,000-row sample
+was distinct internally and passed the matrix and antipode checks.
+The bounded sample sets differed across owners. Their ordering and
+membership are not a cross-layout contract. This check did not enumerate
+and compare complete terminal sets.
+
+The selector bought an extra same-depth layout probe. With identical
+actual generation, the post-start prefix times fell from 4.235 to
+0.712 s through depth 19 for maxmemory, and from 2.087 to 0.512 s
+through depth 18 for balanced. The latter had a resident control and
+an isolated alternative, a startup asymmetry addressed separately.
+Both productions confirmed the selected layout and geometry. Full
+API speedups including the extra probe were 5.674× and 5.231×
+respectively. Native time includes communication and synchronization.
+Memory is device-wide NVML usage sampled every 5 ms, in decimal units.
+Balanced's concurrent peak rose by 1.110 GB. A single ordered pair
+does not estimate timing variance, isolate individual kernel costs
+or establish a speedup on another workload.
+
+The logical bound for this program gave at least 43,492,331,272
+cyclic and at most 2,509,470,712 interval crossings over the full box.
+The actual payload counters summed to 87,823,862,416 and 2,491,605,682
+eight-byte records, respectively. Neither interval rank padded the
+payload. In both presets the payload changed from 702,590,899,328 to
+19,932,845,456 bytes and peer sends from 253,725 to 19,302. NCCL
+metadata added 2,029,800 and 154,416 bytes, respectively. These are
+submitted bytes, not link counters. No inter-node comparison was made.
+After the map change the final source tile still halved on both ranks,
+motivating a [separate batch experiment](resident-route-batches.md).

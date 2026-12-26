@@ -985,6 +985,22 @@ fn admit(
         } else {
             crate::generic_memory::state_space_bound(g)
         };
+        // Only reprice the implicit arena for a segmented dense counts
+        // traversal. Explicit capacity, history/path contracts, sorted
+        // admission, and the bounded GEMM tile keep their existing rules.
+        let dense_batch = if batch.is_some()
+            && segmented
+            && !path_mode
+            && !full_segment_history
+            && !cold_segment_history
+            && std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1")
+            && std::env::var("MGBFS_BITMAP_FRONTIER").as_deref() == Ok("dense")
+            && !crate::generic_gemm::requested()?
+        {
+            batch
+        } else {
+            None
+        };
         let (plans, cuts) =
             crate::generic_distributed_memory::heterogeneous_plans_with_history_memory(
                 resident_elements,
@@ -996,6 +1012,7 @@ fn admit(
                 state_bytes,
                 history_layers,
                 history_memory,
+                dense_batch,
             )?;
         (plans, Some(cuts))
     };
