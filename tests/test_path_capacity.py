@@ -1320,3 +1320,48 @@ def test_external_path_replay_requires_all_rank_admission(tmp_path, monkeypatch,
     else:
         assert jobs == [None] and result["search_confirmed_through_depth"] == 0
         assert result["path_capacity_recovery"]["blocked"] == "WORK_DEADLINE"
+
+
+def test_native_queue_envelope_survives_warm_admission_and_restart(tmp_path, resources):
+    launch._native_key_info("native", resources)["path_queue_envelope_v1"] = True
+    inventory = [dict(device=i, free_bytes=n << 20, nccl_warmed=True,
+                      additional_reserve_bytes=256 << 20, cold_additional_reserve_bytes=2 << 30)
+                 for i, n in enumerate((3072, 1088, 4608))]
+    placement = path_capacity.preselect_path_index(
+        inventory, native="native", env=resources, world=3, generator_count=5,
+        state_elements=55000, bidirectional=False, remaining=lambda: None)
+    assert "MGBFS_SEGMENT_HASH_HOST_BYTES" in placement["env"]
+    assert "MGBFS_SEGMENT_QUEUE_CAP" not in placement["env"]
+    env = dict(resources, MGBFS_GENERIC_PATH_MAXMEMORY="1")
+    plan = _compact_plan(3, 335, 5)
+    note = dict(method="SEGMENTED_PATH_RESOURCE_ENVELOPE_V1", scope="PLAN_ONLY",
+                batch=335, queue_rows=559, producer_rows=1675)
+    config = dict(plan=plan, path_queue_admission=note)
+    first = path_capacity.with_path_packet_geometry(_nearest(), config, env, 5)
+    assert first["path_packet_plan"]["queue_admission"] == note
+    caps = []
+
+    def retry(folder, attempt):
+        folder.mkdir()
+        rows = int(attempt["env"]["MGBFS_SEGMENT_QUEUE_CAP"])
+        caps.append(rows)
+        if rows == 5:
+            return _nearest(found=True)
+        return dict(_nearest(), path_packet_plan=dict(world=3, generators=5, admitted_queue_rows=rows))
+
+    result = path_capacity._recover_path(
+        first, native="native", env=env, output=tmp_path, window=None, world=3,
+        bidirectional=False, target_count=1, generator_count=5, remaining=lambda: None,
+        initial=placement, launch=retry)
+    assert result["d_min"] == 1
+    optimum = min(range(5, 559), key=lambda x: max(x / 5, 558 / x))
+    assert caps == [optimum, 5]
+    assert result["path_capacity_recovery"]["attempts"][0]["admitted_queue_rows"] == 559
+    with pytest.raises(RuntimeError, match="PATH_QUEUE_ADMISSION_MISMATCH"):
+        path_capacity.with_path_packet_geometry(
+            _nearest(), dict(config, path_queue_admission=dict(note, producer_rows=1670)), env, 5)
+
+
+def test_native_queue_recovery_agrees_before_collective():
+    result = path_capacity._proposal([dict(native_queue_envelope=True), {}], None, None, False)
+    assert result == {"blocked": "PATH_QUEUE_ABI_MISMATCH"}
