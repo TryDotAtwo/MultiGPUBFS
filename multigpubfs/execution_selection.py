@@ -3132,6 +3132,17 @@ def confirms_execution(selection, report):
                           and (batches is None or _admitted_batches(report) == batches))
         matches = (same_admission and _compact_hash_rank_geometry(live, pilot_pin)
                    == _compact_hash_rank_geometry(geometry, pilot_pin))
+        if (not matches and selection.get("status") == "FIXED_DOMAIN_CAPACITY"
+                and selection.get("final_round_skipped") == "HASH_STORAGE_LOWER_BOUND"
+                and coordinate_phase and selection.get("production_resident_planes_confirmed")
+                and same_admission and queues and batches and not selection.get("reused")
+                and _same_dense_launch_shape(geometry, live)):
+            # The planner also reports a legacy HASH capacity on bitmap runs.
+            # It may move after readmission. The actual bitmap, batch, queue,
+            # owner map and every other launch dimension must still match.
+            matches = True
+            selection["production_legacy_capacity_by_rank"] = [row["capacity"] for row in live]
+            selection["production_performance_status"] = "UNVERIFIED"
         allocation = selection.get("selected_dense_xor_allocation")
         if allocation and coordinate_phase is not None and selection["status"] == "MEASURED":
             # NCCL allocations already reduce free memory in a warm session.

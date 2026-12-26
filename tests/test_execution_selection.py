@@ -554,6 +554,15 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, so
     production = launch(key, None, 20, None)
     confirms_execution(result, production)
     assert result["production_resident_planes_confirmed"]
+    if "hash_storage_proof" in result:
+        assert result["production_geometry_confirmed"]
+        production["rank_plans"][0] = dict(production["rank_plans"][0], capacity=2048)
+        assert confirms_execution(result, production)
+        assert result["production_legacy_capacity_by_rank"] == [2048, 1024]
+        assert result["production_performance_status"] == "UNVERIFIED"
+        production["segment_memory_by_rank"][0]["actual_queue_capacity"] = 512
+        assert not confirms_execution(result, production)
+        production["segment_memory_by_rank"][0]["actual_queue_capacity"] = 1024
     production["segment_memory_by_rank"][0]["capacity_limit_per_rank"] = 1
     assert not confirms_execution(result, production)
     assert not result["production_resident_planes_confirmed"]
