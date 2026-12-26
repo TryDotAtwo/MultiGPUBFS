@@ -13,5 +13,34 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          git grep -En 'SENDER_PREFILTER_MIN_REMOTE_ROWS|SenderPrefilterBatch|sender_prefilter_comparable_volume|link_ns_per_kib|link_samples|last_comparable_trial|last_decision.*filter|PREFILTER_MIN_TILE_ROWS|wide_sender_filter_auto|rank_prefilter_auto|PREFILTER_UNMEASURED_LINK_NS_PER_KIB' -- crates multigpubfs tests scripts ':!crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs' ':!crates/mgbfs-runtime/src/segmented_strategy.rs' | cut -c1-195
-          git ls-files tests | grep -E 'dense|rank_prefilter|sender_filter|pull|prefilter|adaptive|select|transport|xor'
+          rustup toolchain install 1.75.0 --profile minimal --component rustfmt
+          rustfmt +1.75.0 --edition 2021 --config skip_children=true crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib, subprocess,json
+          for name in ["crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs"]:
+              old = subprocess.check_output(["git","show","HEAD:"+name],text=True).splitlines(keepends=True)
+              new = Path(name).read_text().splitlines(keepends=True)
+              changes = [(i,j,old[i:j],new[a:b]) for op,i,j,a,b in difflib.SequenceMatcher(None,old,new,autojunk=False).get_opcodes() if op!="equal"]
+              print("STYLE",json.dumps([name,changes]))
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, os, time, subprocess
+          from multigpubfs.native_assets import AssetManager, index_path
+          cache = Path(os.environ["RUNNER_TEMP"])
+          index = json.loads(index_path().read_text())
+          sm = index["production"]["86"]
+          names = [index["common"], sm]
+          components = AssetManager(index, cache / "assets")._components(names, time.monotonic() + 600)
+          libs = cache / "libs"
+          libs.mkdir()
+          for name in ("libcudart.so.12", "libnccl.so.2"):
+              (libs / name).symlink_to(components[names[0]] / "lib" / name)
+          (libs / "libcudart.so").symlink_to("libcudart.so.12")
+          env = dict(os.environ, MGBFS_CUDA_LIB_DIR=str(components[sm]), MGBFS_CUDART_LIB_DIR=str(libs),
+                     LD_LIBRARY_PATH=f"{components[sm]}:{libs}", CARGO_TARGET_DIR=str(cache / "target"))
+          subprocess.run(["rustup", "toolchain", "install", "1.75.0", "--profile", "minimal"], check=True)
+          subprocess.run(["cargo","+1.75.0","test","--locked","-p","mgbfs-runtime","--features","cuda","--lib","packet::endpoint::tests"], env=env,check=True)
+          PY
+          git grep -nE 'start_rank_link_sample|end_rank_link_sample|finish_rank_link_sample' -- crates
