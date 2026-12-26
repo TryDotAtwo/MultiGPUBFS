@@ -226,6 +226,7 @@ def test_distance_formula_after_synchronization(tmp_path, monkeypatch):
                     expanded[i + j] += value
             counts = expanded
         assert result.bfs_completed and result.layer_sizes == counts
+        assert result.api_seconds >= result.report["wall_seconds"] >= 0
         assert result.report["native_traversal_coordinates"]["native_state_elements"] == width
         assert result.report["graph_digest"] == graph.digest()
         assert result.report["devices"] == []

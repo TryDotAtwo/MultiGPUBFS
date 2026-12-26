@@ -160,3 +160,41 @@ def test_delta_search_skips_no_gain_missing_abi_pins_and_unproved_geometry():
         _catalog(graph, 2, env={policy.DENSE_AFFINE_BINARY_ENV: "0"}),
     ):
         assert not any(arm.recipe.coordinate_control for arm in arms.values())
+
+
+def test_binary_owner_flag_changes_the_label_cut_on_the_actual_launch_path():
+    from multigpubfs.launch import _check_affine_matrix_receipt
+    from multigpubfs.physical_coordinates import certify_affine_basis
+
+    masks = [1, 1, 1, 2, 4, 3]
+    moves = [([int(i == j) ^ int(i < 3 and j == 3 and m >> i & 1)
+               for i in range(4) for j in range(4)], 2) for m in masks]
+    graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+    features = {policy.BITMAP_AFFINE_CYCLIC_LAYOUT_ABI: True}
+    plans = _catalog(graph, 2, features=features)
+    original = compile_matrix_coordinates(graph, precompress=False)
+    alternative = next(p for p in plans.values() if p.recipe.operator and
+                       (p.recipe.proposal or {}).get("construction") == "owner")
+    assert alternative.recipe.coordinate_control in plans
+    env = alternative.memory.compile_launch({})[1]
+    request = json.loads(env[policy.DENSE_AFFINE_LAYOUT_ENV])
+    assert request["schema"] == 2 and request["owner_world"] == 2
+    changed = certify_affine_basis(original, request["transform"])
+    report = dict(bitmap_coordinate_codec="affine-layout-v1", bitmap_affine_coordinates=alternative.recipe.certificate,
+                  bitmap_domain=original.domain)
+    _check_affine_matrix_receipt(graph, [report] * 2, "matrix", env, features)
+    proposal = alternative.recipe.proposal
+    for rank in range(original.domain):
+        mapped = changed.encode(original.decode(rank))
+        before = after = 0
+        for label in range(len(masks)):
+            target = original.step(rank, label)
+            encoded = changed.step(mapped, label)
+            assert changed.decode(encoded) == original.decode(target)
+            before += (rank ^ target) & 1
+            after += (mapped ^ encoded) & 1
+        assert before == proposal["before"]["remote_labels"]
+        assert after == proposal["after"]["remote_labels"]
+        # The masks span the whole space. A nonzero owner bit must change
+        # on at least one label. This construction attains that bound here.
+        assert after == 1 < before

@@ -18,7 +18,7 @@ class AffineBudgetExceeded(ValueError):
 
 class _Budget:
     def __init__(self, maximum_work, deadline, check):
-        if type(maximum_work) is not int or maximum_work < 1:
+        if maximum_work is not None and (type(maximum_work) is not int or maximum_work < 1):
             raise ValueError("AFFINE_COMPILE_BUDGET")
         self.remaining, self.deadline, self.check = maximum_work, deadline, check
 
@@ -27,6 +27,8 @@ class _Budget:
             self.check()
         if self.deadline is not None and monotonic() >= self.deadline:
             raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
+        if self.remaining is None:
+            return
         if work > self.remaining:
             raise AffineBudgetExceeded("AFFINE_COMPILE_WORK_LIMIT")
         self.remaining -= work

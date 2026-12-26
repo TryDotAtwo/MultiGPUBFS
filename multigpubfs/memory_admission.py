@@ -394,6 +394,16 @@ AFFINE_LAYOUT_COORDINATES = tuple(
 )
 
 
+# These are distinct algebraic objectives of the native layout ABI.
+# Their control is always the original representation with the same operator.
+# The shape of this registry does not depend on the graph or the device name.
+_AFFINE_BASIS_ALTERNATIVES = {
+    (codec.canonical_candidate, objective): replace(codec, candidate=codec.candidate + "_" + objective)
+    for codec in AFFINE_LAYOUT_COORDINATES if codec.worker_value != "matrix-structural"
+    for objective in ("moves", "dual", "owner")
+}
+
+
 def coordinate_environment_keys():
     return frozenset(key for codec in DENSE_COORDINATE_CODECS
                      for key in (codec.environment, codec.request_environment,
@@ -469,7 +479,8 @@ def coordinate_dense_recipes(codec):
 
 
 DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES,
-                           *AFFINE_NATIVE_COORDINATES, *AFFINE_LAYOUT_COORDINATES)
+                           *AFFINE_NATIVE_COORDINATES, *AFFINE_LAYOUT_COORDINATES,
+                           *_AFFINE_BASIS_ALTERNATIVES.values())
 DENSE_COORDINATE_RECIPES = {
     key: recipe for codec in DENSE_COORDINATE_CODECS for key, recipe in coordinate_dense_recipes(codec).items()
 }
@@ -1551,8 +1562,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
 def _structural_layout_certificate(bridge, value, world, *, deadline=None):
     """Reprove the basis for both pilot construction and the installed consumer."""
     from .physical_coordinates import certify_affine_basis, native_layout_certificate
-    changed = certify_affine_basis(bridge.coordinates, value["transform"],
-                                   maximum_work=8_000_000, deadline=deadline)
+    changed = certify_affine_basis(bridge.coordinates, value["transform"], deadline=deadline)
     certificate = native_layout_certificate(bridge.certificate(), changed, value, world)
     # Rust source_device_layout appends Q before the structural metadata.
     certificate["device_metadata_words"] += len(changed.transform) ** 2
@@ -1617,13 +1627,56 @@ def _automatic_central_layout(graph, preset, bridge, capabilities, env, ranks,
 def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canonical_certificate,
                              capabilities, env, ranks, *, direct, save_all_states, diagnostics,
                              deadline=None, topology=None):
-    """Propose one proved Q. The operator-specific native pilot establishes benefit."""
+    """Offer independent, proved physical objectives. No conversion to seconds."""
+    from .affine_coordinates import _identity
+
+    width = len(coordinates.basis)
+    identity = _identity(width)
+    delta = any(matrix != identity for matrix in coordinates.M)
+    objectives = ["image", "dual"] if delta else ["sources", "moves"]
+    world = len(ranks)
+    if (not delta and coordinates.prime == 2 and 1 < world <= 128
+            and not world & (world - 1) and world < coordinates.domain
+            and capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is True):
+        objectives.append("owner")
+    plans, seen, results = [], {}, {}
+    for objective in objectives:
+        status = results[objective] = {}
+        plan = _affine_layout_objective(
+            graph, preset, canonical_codec, coordinates, canonical_certificate, capabilities,
+            env, ranks, direct=direct, save_all_states=save_all_states, diagnostics=status,
+            deadline=deadline, topology=topology, objective=objective, seen=seen)
+        if plan is not None:
+            plans.extend((plan, *plan.alternatives))
+        if status.get("reason") == "AFFINE_COMPILE_DEADLINE":
+            break
+    first = next((value for value in results.values() if value.get("status") == "CANDIDATE"),
+                 next(iter(results.values())))
+    diagnostics.update(first)
+    diagnostics["basis_objectives"] = {
+        key: {name: result[name] for name in ("status", "reason", "equivalent_to", "construction_seconds")
+              if name in result} for key, result in results.items()
+    }
+    for name in ("plans_excluded", "candidate_recipes"):
+        union = {k: v for result in results.values() for k, v in result.get(name, {}).items()}
+        if union:
+            diagnostics[name] = union
+    return replace(plans[0], alternatives=tuple(plans[1:])) if plans else None
+
+
+def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canonical_certificate,
+                             capabilities, env, ranks, *, direct, save_all_states, diagnostics, deadline,
+                             topology, objective, seen):
+    from time import monotonic
+
+    started = monotonic()
     def reject(reason, *, status="EXCLUDED", **details):
         diagnostics.update(status=status, reason=reason, **details)
         return None
 
-    codec = next(item for item in AFFINE_LAYOUT_COORDINATES
-                 if item.canonical_candidate == canonical_codec.candidate)
+    codec = (_AFFINE_BASIS_ALTERNATIVES.get((canonical_codec.candidate, objective)) or
+             next(item for item in AFFINE_LAYOUT_COORDINATES
+                  if item.canonical_candidate == canonical_codec.candidate))
     if env.get(DENSE_AFFINE_LAYOUT_ENV) == "0":
         return reject("EXPLICIT_AFFINE_LAYOUT_DISABLED")
     if capabilities.get(codec.capability) is not True:
@@ -1637,7 +1690,9 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
     delta_program = any(matrix != identity for matrix in coordinates.M)
     cyclic_world = None
-    if remaining != 1 or owner_count > width:
+    if objective == "owner":
+        cyclic_world, owner_count = world, 0
+    elif remaining != 1 or owner_count > width:
         # No fixed subset of low base-p digits identifies a rank here. A
         # transformed Push can repartition by rank % world. Do not apply this
         # argument to the bitwise source grouping used by XOR Pull.
@@ -1666,9 +1721,17 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
                 program = affine_sparse_program
             else:
                 return reject("AFFINE_LAYOUT_DELTA_CONTROL_UNAVAILABLE")
-            layout = compile_delta_layout(coordinates, hardware, program=program, deadline=deadline)
+            layout = compile_delta_layout(coordinates, hardware, program=program,
+                                          deadline=deadline, strategy=objective)
         else:
-            layout = coordinates.compile_layout(hardware, deadline=deadline)
+            layout = coordinates.compile_layout(hardware, deadline=deadline, strategy=objective,
+                                                owner_count=world.bit_length() - 1)
+        if layout.transform == identity:
+            return reject("NO_NONIDENTITY_MODEL_PROPOSAL", search_stop_reason=layout.search_stop_reason)
+        if layout.transform in seen:
+            return reject("IDENTICAL_TRANSFORMATION", equivalent_to=seen[layout.transform])
+        # A change of basis can leave every transition unchanged while
+        # permuting frontier addresses. Only a proven identical Q is merged.
         # The helper independently proves Q/Qinv and canonical binding and owns
         # the only native request serializer, including its 24KiB UTF8 bound.
         request = layout.native_request(canonical_certificate, cyclic_owner_world=cyclic_world, deadline=deadline)
@@ -1677,8 +1740,6 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
         return reject(str(error), status="ANALYSIS_UNVERIFIED")
     except ValueError as error:
         return reject(str(error))
-    if layout.transform == identity:
-        return reject("NO_NONIDENTITY_MODEL_PROPOSAL", search_stop_reason=layout.search_stop_reason)
     if len(request.encode("utf-8")) > AFFINE_LAYOUT_REQUEST_BYTES:
         return reject("AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT")
     changed = layout.coordinates
@@ -1687,7 +1748,8 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
                                                    else "XOR_PULL_SOURCE_GROUPS"),
         actual_generation="MIXED_AFFINE_PUSH" if direct else "MATERIALIZED_AFFINE_PUSH",
         measured_speed_status="UNVERIFIED", hardware_key=hardware_key,
-        baseline_model_cost=layout.baseline_cost.total, proposed_model_cost=layout.selected_cost.total,
+        construction=objective, baseline_model_cost=layout.baseline_cost.total,
+        proposed_model_cost=layout.selected_cost.total,
         candidate_count=layout.candidate_count, search_stop_reason=layout.search_stop_reason,
         requires_matched_canonical_pilot=True,
     )
@@ -1696,12 +1758,32 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     if delta_program:
         proposal.update(canonical_program_mode=layout.baseline_cost.mode,
                         proposed_program_mode=layout.selected_cost.mode)
-    return _coordinate_dense_catalog(
+    else:
+        # Counts describe the same full labeled stencil, not traffic or
+        # elapsed time. For a new partition recompute the actual owner cut.
+        def metrics(deltas):
+            owners = world - 1
+            masks = [sum(v << i for i, v in enumerate(row)) for row in deltas]
+            return dict(remote_labels=sum(bool(m & owners) for m in masks),
+                        peer_deltas=len({m & owners for m in masks} - {0}),
+                        source_tiles=len({(m & owners, (m // world) >> (hardware.word_bits + hardware.lane_bits))
+                                          for m in masks}),
+                        source_words=len({(m & owners, (m // world) >> hardware.word_bits) for m in masks}))
+        proposal.update(before=metrics(coordinates.c), after=metrics(changed.c))
+        if objective == "owner":
+            proposal["model_target"] = "XOR_OWNER_CUT"
+        elif objective == "moves":
+            proposal["model_target"] = "XOR_MOVE_SUPPORT"
+    diagnostics["construction_seconds"] = monotonic() - started
+    plan = _coordinate_dense_catalog(
         graph, preset, codec, changed, capabilities, env, ranks, direct=direct,
         save_all_states=save_all_states, diagnostics=diagnostics, certificate=certificate,
         request=request, proposal=proposal, metadata_bytes=4 * width * width,
         storage_refusal="AFFINE_LAYOUT_PLANES_AND_METADATA_EXCEED_RANK_VRAM",
     )
+    if plan is not None:
+        seen[layout.transform] = objective
+    return plan
 
 
 def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_inventory, *,

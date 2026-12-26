@@ -358,6 +358,11 @@ The same domain certificate also bounds the ordinary balanced HASH and queued bi
 
 Traversal uses native segmented storage and live GPU admission. `balanced` uses bounded same-graph pilots when a compatible cached profile is unavailable. `maxmemory` considers compact layouts and may select a lossless permutation bitmap when its domain fits the budget. The selector records its same-backend 4× pilot result in `autotune.capacity_slowdown` and exposes it as `same_backend_pilot_slowdown_status`. A measured speed ratio applies to the configurations and graph range in its receipt. The independently selected presets can use different backends, so a same-backend pilot leaves their comparison unverified. `tune="off"` skips performance pilots. `tune="full"` allows the larger existing startup search.
 
+The returned `result.api_seconds` includes discovery, pilot selection, execution,
+coordinate restoration and writing the local result. It excludes session
+creation, prefetch before the call and optional Atlas upload. For physical
+basis construction and comparison limits see [physical basis selection](physical-basis-selection.md).
+
 With `tune="auto"`, a positive caller limit also bounds automatic selection.
 Discovery and handoffs preserve its original deadline. An unlimited request
 has no fixed selection allowance. The control protocol still bounds a missing

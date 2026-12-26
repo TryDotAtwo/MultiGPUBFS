@@ -2815,7 +2815,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
     monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
     with open_session(devices=(0, 1), output_root=tmp_path) as session:
-        result = session.bfs(graph, save_all_states=colors_archive)
+        # Exercise the inherited, finite caller deadline through the real catalog.
+        result = session.bfs(graph, save_all_states=colors_archive, max_seconds=30)
     assert len(executed) == 1
     assert executed[0][codec.environment] == codec.worker_value
     assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == ("1" if binary or sparse or colors_archive else "0")

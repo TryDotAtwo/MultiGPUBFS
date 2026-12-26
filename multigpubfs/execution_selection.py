@@ -3794,6 +3794,20 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # A committed capacity proof is an executable fallback. One optional
     # partner can reuse exactly that canonical trial, including its stop.
     resident_control = None
+    # Only standalone optional proposals can be deferred. Never strand
+    # another candidate's control, a selected group or a capacity recovery.
+    basis_leaves = {}
+    if (preset == "balanced" and not save_all_states and not admitted_fallback and not first_probe
+            and not pressure_screen and not product_screen and not route_batch and not fixed_trial):
+        dependencies = _comparison_controls(candidates, excluded=excluded)
+        required = {k for group in dependencies.values() for k in group}
+        if pull_cohort:
+            required.update(pull_cohort["candidates"])
+        if leading:
+            required.update(leading)
+        for k in candidates:
+            if k in DENSE_LAYOUT_CONTROLS and k not in required:
+                basis_leaves[k] = _layout_control(k, candidates)
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             if route_batch is not None and (not storage_probe or (index and resident_control is None)):
@@ -3929,6 +3943,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if not reusable:
                         break
                     continue
+                if candidate in basis_leaves and resident_control is None:
+                    proposal = (recipes.get(candidate) or {}).get("coordinate_proposal") or {}
+                    price = _basis_replay_value(candidate, basis_leaves[candidate], proposal, reports, stamps,
+                                                dense_domains, phase_end - now)
+                    if price:
+                        evidence.setdefault("basis_replay_values", {})[candidate] = price
+                        if not price["probe"]:
+                            attempt.update(reason="OPTIONAL_BASIS_REPLAY_DEFERRED", wall_seconds=0.,
+                                           comparison_excluded=price["reason"])
+                            continue
                 launch_options = {}
                 if (index == 0 and candidate == storage_probe and hash_stop_supported
                         or resident_control is not None):
@@ -5566,6 +5590,35 @@ def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="
                                           DENSE_COORDINATE_RECIPES[key].operator is None), default=None)
 
 
+def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget):
+    """Price a fresh, optional equal-work layout against a real control.
+
+    Use only committed observations from this comparison. A control for
+    another operator, a capacity attempt or an owner's changed communication
+    path is not a prior speed measurement. Lack of a price leaves that
+    decision to the normal comparison policy.
+    """
+    if not proposal.get("construction") or proposal.get("owner_reassignment_possible"):
+        return None
+    anchor = rows.get(control) or {}
+    domain = domains.get(key)
+    if (type(domain) is not int or domain != domains.get(control)
+            or anchor.get("scope") != "MATCHED_PREFIX"
+            or anchor.get("reason") not in ("PROFILE_LAYER_LIMIT", "LAYER_CAPACITY_LIMIT")
+            or any(anchor.get(k) for k in ("comparison_excluded", "reused_full_pilot", "capacity_stop",
+                                           "external_trial_failure", "admission"))
+            or not _seconds(anchor.get("wall_seconds")) or control not in stamps):
+        return None
+    from .pilot_value import layout_probe_value
+
+    price = layout_probe_value(anchor.get("layer_sizes"), stamps[control], domain,
+                               anchor["wall_seconds"], budget)
+    if not price.get("posteriors"):
+        return None
+    return dict(price, control=control, construction=proposal["construction"],
+                assumption="SAME_OWNER_EXCHANGEABLE_EFFECTIVE_RATE", calibration="UNVERIFIED")
+
+
 def _binary_pull_cohort(candidates, domains, recipes, seconds, excluded):
     """Schedule a whole executable basis comparison before unrelated cold probes."""
     controls = _comparison_controls(candidates, excluded=excluded)
@@ -5585,11 +5638,10 @@ def _binary_pull_cohort(candidates, domains, recipes, seconds, excluded):
         if any(arm not in candidates or domains.get(arm) != domain for arm in dependencies):
             continue
         cohort = list(dict.fromkeys((candidates[0], *dependencies)))
-        # Source groups predict loads per output tile. The model decides
-        # which basis to try first, never which one to execute in production.
-        proposal = recipe.get("coordinate_proposal") or {}
-        cost = _seconds(proposal.get("proposed_model_cost")) or float("inf")
-        choices.append(((domain * grouping[0], cost), dict(
+        # For the same grouping ABI, the number of output tiles is
+        # proportional to domain. No relative hardware prices enter here.
+        # Unscheduled layouts stay in the queue behind the complete cohort.
+        choices.append((domain * grouping[0], dict(
             reason="KEEP_GROUPED_PULL_AND_MATCHED_CONTROLS_TOGETHER",
             candidates=cohort, proposal=key, domain=domain, source_groups=grouping[0],
             original_generators=grouping[1], model_status="SCHEDULING_ONLY",
@@ -5606,8 +5658,8 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
         # predicts a benefit. Give the forecast a matched experiment.
         order = (DENSE_MIXED_INTERVAL_ARM, *candidates)
     if preset == "balanced":
-        # Keep one smaller compiled delta program together with its original
-        # generation operator. Descriptor size orders pilots only.
+        # Keep each candidate with the operator that can check it.
+        # An equal or larger descriptor can still expose a useful basis.
         for key in candidates:
             plan = DENSE_COORDINATE_RECIPES.get(key)
             proposal = ((dense_recipes or {}).get(key) or {}).get("coordinate_proposal") or {}

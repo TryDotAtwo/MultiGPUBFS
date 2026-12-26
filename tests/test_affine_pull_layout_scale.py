@@ -40,21 +40,50 @@ def test_cyclic_rank29_auto_compiles_native_layout_across_the_last_warp_lane_bit
     )
     assert policy.affine_binary_pull_groups(arm.recipe.certificate, 2) is None
     grouped_plans = [plan for plan in arm.alternatives if plan.recipe.grouped_pull]
-    layout = diagnostics.get("layout_proposal", {})
-    assert len(grouped_plans) == 1, {
-        "candidates": [plan.recipe.candidate for plan in arm.alternatives],
-        "excluded": diagnostics.get("plans_excluded"),
-        "layout_reason": layout.get("reason"),
-        "search_stop": layout.get("search_stop_reason"),
-    }
-    grouped = grouped_plans[0]
-    request = json.loads(grouped.memory.compile_launch({})[1][policy.DENSE_AFFINE_LAYOUT_ENV])
-    assert request["r"] == 29 and request["owner_axes"] == [0]
-    transform = [sum(bit << i for i, bit in enumerate(row)) for row in request["transform"]]
-    changed = [sum(((row & mask).bit_count() & 1) << i for i, row in enumerate(transform)) for mask in masks]
-    assert [mask & 1 for mask in changed] == [mask & 1 for mask in masks]
-    assert len({(mask & 1, mask >> 12) for mask in changed}) == 28
-    assert grouped.recipe.pull_grouping == (28, 44, 8 * (2 * 44 + 1 + 4 * 28))
+    # All constructed bases have distinct names and matching controls.
+    available = {plan.recipe.candidate for plan in (arm, *arm.alternatives)}
+    signatures = set()
+    objectives = set()
+    for grouped in grouped_plans:
+        recipe = grouped.recipe
+        proposal = recipe.proposal
+        objectives.add(proposal["construction"])
+        assert recipe.execution_control in available
+        assert proposal["proposed_model_cost"] is None
+        request = json.loads(grouped.memory.compile_launch({})[1][policy.DENSE_AFFINE_LAYOUT_ENV])
+        assert request["r"] == 29 and request["owner_axes"] == [0]
+        transform = tuple(sum(bit << i for i, bit in enumerate(row)) for row in request["transform"])
+        assert transform not in signatures
+        signatures.add(transform)
+        changed = [sum(((row & mask).bit_count() & 1) << i for i, row in enumerate(transform)) for mask in masks]
+        assert [mask & 1 for mask in changed] == [mask & 1 for mask in masks]
+        groups = len({(mask & 1, mask >> 12) for mask in changed})
+        assert groups == proposal["after"]["source_tiles"]
+        assert recipe.pull_grouping == (groups, len(masks), 8 * (2 * len(masks) + 1 + 4 * groups))
+    assert objectives == {"sources", "moves"}
+    # Compare to the explicit reversible single-row witness from the example.
+    reference = {((m & 1), (m ^ (((m >> 11) & 1) << 12)) >> 12) for m in masks}
+    assert min(p.recipe.pull_grouping[0] for p in grouped_plans) <= len(reference)
+
+
+def test_all_labels_contribute_to_the_difference_flag_independently_of_order():
+    from multigpubfs.physical_coordinates import AffineLayoutHardware
+
+    # A pair with unit frequency occurs only after the repeated first move.
+    # All three low-weight masks must be considered even for tied labels.
+    masks = [1] * 21 + [8, 13, 14, 2, 4]
+    plans = []
+    for order in (masks, list(reversed(masks))):
+        graph = GraphDefinition.permutation(
+            [[i ^ ((m >> (i // 2)) & 1) for i in range(8)] for m in order], [0, 1] * 4)
+        source = compile_permutation_coordinates(graph)
+        plan = source.compile_layout(AffineLayoutHardware(owner_axes=(0,), word_bits=1, lane_bits=1),
+                                     strategy="sources")
+        assert len(plan.selected_cost.routes) == len(masks)
+        assert plan.selected_cost.total is None and plan.selected_cost.evidence == "STRUCTURAL_COUNTS"
+        plans.append(plan)
+    assert plans[0].transform == plans[1].transform
+    assert plans[0].selected_cost.distinct_source_tiles < plans[0].baseline_cost.distinct_source_tiles
 
 
 def test_binary_translation_proof_checks_physical_actions_beyond_the_seed():

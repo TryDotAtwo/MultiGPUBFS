@@ -398,6 +398,9 @@ class TraversalResult:
     report: dict
     layers: dict[int, list[list[int]]]
     layer_samples: dict[int, list[list[int]]]
+    # Time until this local result is usable, measured outside the native
+    # receipt. Final JSON publication is included, optional Atlas upload is not.
+    api_seconds: float | None = None
 
     @property
     def layer_sizes(self):
@@ -1011,6 +1014,7 @@ class BfsSession:
     def traverse(self, graph, *, start=None, preset="balanced", output=None, max_seconds=None,
                  native_options=None, save_all_states=False, atlas_token=None, atlas_author=None):
         """Run an exact BFS and optionally archive all states or publish its local result."""
+        call_started = time.perf_counter()
         if type(save_all_states) is not bool:
             raise TypeError("save_all_states must be a bool")
         if atlas_token is not None:
@@ -1020,6 +1024,7 @@ class BfsSession:
             if not isinstance(atlas_author, str) or not atlas_author.strip():
                 raise ValueError("atlas_author must be nonempty when atlas_token is supplied")
         result = self._traverse(graph, start, preset, output, max_seconds, native_options, save_all_states)
+        result = replace(result, api_seconds=time.perf_counter() - call_started)
         if atlas_token is not None:
             _publish_saved_traversal(result, atlas_token, atlas_author)
         return result

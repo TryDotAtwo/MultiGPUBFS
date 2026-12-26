@@ -3024,10 +3024,11 @@ def test_extended_budget_leaves_time_for_all_three_candidates(monkeypatch):
         return _prefix_report(depth, 1.0)
 
     arms = ("generic", "dense", "orbit")
-    budget = execution_selection.automatic_selection_seconds(None)
+    assert execution_selection.automatic_selection_seconds(None) is None
+    budget = execution_selection.portfolio_response_deadline(None, arms, "balanced", {})
     choose_execution(_binary_graph(), arms, "balanced", budget, launch, pilot_depth=23)
     assert stops == pytest.approx([budget / len(arms)] * len(arms))
-    assert execution_selection.automatic_selection_seconds(30) == 10
+    assert execution_selection.automatic_selection_seconds(30) == 30
 
 def test_screening_can_promote_a_candidate_beyond_the_first_three():
     candidates = ("generic", "dense", "packed2", "packed5", "packed7")
@@ -6441,3 +6442,27 @@ def test_price_certified_extension_charges_control_and_respects_phase_drift():
     assert quote(screen+[4096], a, dict(b, reason="PROFILE_SOFT_DEADLINE")) is None
     assert quote(screen+[4096], a, dict(b, layer_sizes=screen[:-1])) is None
     assert quote(screen+[4096], a, b, seconds=2.) is None
+
+
+def test_optional_basis_uses_committed_progress_and_paid_startup():
+    from multigpubfs.execution_selection import _basis_replay_value
+
+    proposal = dict(construction="moves")
+    sizes = [1, 2, 100, 400, 10_000]
+    control = dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                   layer_sizes=sizes, wall_seconds=503.)
+    domain = dict(new=1 << 15, original=1 << 15)
+
+    def offer():
+        return _basis_replay_value("new", "original", proposal, {"original": control},
+                                   {"original": [0., 1., 3., 103., 503.]}, domain, 50_000.)
+
+    assert offer()["probe"]
+    # The same committed work with a large cold setup changes the decision.
+    control["wall_seconds"] = 40_000.
+    assert not offer()["probe"]
+    control["reason"] = "TIME_LIMIT"
+    assert offer() is None
+    control["reason"] = "PROFILE_LAYER_LIMIT"
+    proposal["owner_reassignment_possible"] = True
+    assert offer() is None
