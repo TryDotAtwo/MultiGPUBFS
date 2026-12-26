@@ -82,13 +82,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the provider inventory before arming
+        id: inventory
         if: env.AUTHORIZED == 'true'
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/vast_bfs/controller.py preflight
       - name: Hold the independent cleanup deadline
-        if: always() && (env.AUTHORIZED != 'true' || success())
+        if: always() && (env.AUTHORIZED != 'true' || steps.inventory.outcome == 'success')
         env:
           VAST_API_KEY: ${{ needs.prepare.outputs.authorized == 'true' && (secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY) || '' }}
           GH_TOKEN: ${{ github.token }}

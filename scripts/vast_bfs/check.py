@@ -110,8 +110,9 @@ class Contracts(unittest.TestCase):
             (root / "binding.json").write_text(json.dumps({"image": IMAGE}))
             for lost in (True, False):
                 api = Provider(lost=lost)
-                with patch("controller.connect") as connect:
-                    connect.return_value.execute.side_effect = RuntimeError("worker failure")
+                with patch("controller.Remote") as client, patch("controller.endpoint", return_value=("test", 2222)):
+                    client.return_value.ready.return_value = True
+                    client.return_value.execute.side_effect = RuntimeError("worker failure")
                     with self.assertRaisesRegex((RuntimeError, TimeoutError), "lost after commit|worker failure"):
                         controller.provision(api, LABEL, root, root, int(time.time()) + 3600, number("1"),
                                              root / "key", "ssh-ed25519 YWJj")
