@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51997039136 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+          gh run download 51998109777 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
       - name: Compare matched traversals and expose the admission evidence
         run: |
           cd "$RUNNER_TEMP/trial"
@@ -79,6 +79,15 @@ jobs:
               hw=read("hardware.json")
               print("BFS HOST",fields(hw,"gpus python cuda_driver_api mem_available"))
               comparison=read("comparison.json")
+              if "reference" in comparison and "nearest" in comparison["reference"]:
+                  print("BFS PATHS", comparison.get("maxmemory"))
+                  print("BFS REFERENCE", comparison["reference"])
+                  for side in ("before","after"):
+                      group=comparison.get(side+"-maxmemory",{})
+                      for mode,row in group.get("rows", {}).items():
+                          print("BFS QUERY",side,mode,fields(row,"graph status stop_reason direction direction_selection d_min backend count words_sha256 api_s completed_through_length native_storage native_exchange native_search_depths search_confirmed_through_depth"))
+                          print("BFS QPLAN",side,mode,row["path_packet_plans"])
+                          print("BFS QPEAK",side,mode,row["peak"])
               for preset in ("maxmemory","balanced"):
                   both=[]
                   for side in ("before","after"):
@@ -90,6 +99,9 @@ jobs:
                       row=read(path)
                       if not row:
                           continue
+                      if "/path-" in path:
+                          continue
+                      print("BFS ACCOUNT",side,row.get("api_accounting"),row.get("backend"))
                       both.append(row)
                       selection=row.get("execution_selection") or {}
                       audit=comparison.get(side+'-'+preset,{}).get('audit')
