@@ -1,4 +1,4 @@
-name: Check installed selector with both native CUDA libraries
+name: Check selector admission with both native CUDA libraries
 on:
   push:
     branches: [codex/receipt-replay-28246421]
@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   replay:
-    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == 'e6b97e04b1c9d266d737e0f30e8a276a0ddf12c3'
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '23d4d85f7f2f1eabee074d7f39d41880d444e735'
     runs-on: ubuntu-22.04
     timeout-minutes: 14
     steps:
@@ -69,7 +69,7 @@ jobs:
               for preset in ("maxmemory","balanced"):
                   devices=[0,1]
                   inventory=[dict(device=device,free_bytes=11*2**30,total_bytes=12*2**30) for device in devices]
-                  prepared=run_graph(graph,work/"unused",executable=str(binary),devices=devices,backend="generic",
+                  prepared=run_graph(graph,None,executable=str(binary),devices=devices,backend="generic",autotune=False,
                       memory_preset=preset,memory_backend="segmented24",segment_strategy="batch",_native_env=runenv,
                       _prepare_execution_env=True)
                   storage={}
