@@ -117,6 +117,22 @@ def _csr_route_policy(env, world, tune, capabilities):
     return "AUTO_REMOTE_ONLY"
 
 
+def _csr_compact_plan_bytes(window):
+    """Base Plan::explicit_csr estimate, one peer and one shard per rank.
+
+    Mirrors generic_distributed_memory.rs with_storage_layout and
+    transport_queue_bytes for one TX/RX slot. The native arena separately
+    admits optional pipeline slots, route scratch and actual allocations.
+    """
+    batch = 2 * window
+    arena = batch * (8 + 8 + 8)  # state, gather, row metadata
+    tables = 2 * batch * 8  # power-of-two batch
+    packet = window * (32 + 8)  # record and vertex
+    exchange = 2 * (packet + 8)
+    producer = 2 * packet + 2 * 4 + 8
+    return arena + tables + exchange + producer + 2 * 4 + 98 + 2 * 20
+
+
 def _csr_batch(dataset, policy, inventory, *, resident_batch=None):
     """Choose one bounded packet window across the ordered rank inventory.
 
@@ -157,14 +173,14 @@ def _csr_batch(dataset, policy, inventory, *, resident_batch=None):
         free = row.get("physical_free_bytes")
         vertices = shard.source_end - shard.source_begin
         planes = 24 * ((vertices + 63) // 64)
-        reserve = row.get("additional_reserve_bytes", 0)
+        reserve = row.get("additional_reserve_bytes")
         if not _uint(free) or not _uint(reserve):
             return _CSR_BATCH
         # Bound the same power-of-two window on every rank. A rank that
         # misses the edge-derived target may still fit a smaller full window.
         upload = shard._byte_length
-        available = free - upload - planes - (1 << 30) - reserve
-        while window > _CSR_BATCH // 2 and available < 1024 * window:
+        available = free - upload - planes - reserve
+        while window > _CSR_BATCH // 2 and available < _csr_compact_plan_bytes(window):
             window //= 2
         if window <= _CSR_BATCH // 2:
             return _CSR_BATCH
