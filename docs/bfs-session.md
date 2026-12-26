@@ -75,6 +75,38 @@ The report records `direction` and, for auto requests, `direction_selection`
 with the requested and selected directions, reason and observed branching.
 An analytic backend may still resolve the query without GPU traversal.
 
+### Exact counts for binary central extensions
+
+For full traversal with automatic tuning and `save_all_states=False`,
+`analytic_central_binary` can compute layer sizes and terminal samples on
+the coordinator. The report identifies the quotient dimension, central
+dimension, number of noncommuting pairs and elapsed analytic count time.
+`bfs_seconds=0` means no GPU expansion was needed. Use wall time for the
+request. Dividing the number of states by the count time would overstate
+GPU throughput.
+
+The compiler starts with an exact affine action on the hull of the start.
+For each generator it checks that the image of its linear part minus the
+identity lies in a common fixed subspace. The count rule requires a
+one-dimensional center, involutions and exactly one distinct nonidentity
+action per independent quotient axis. Label duplicates and loops can be
+ignored for these counts only.
+
+For a support of weight h, applying the selected axes in index order gives
+one phase at distance h. If two selected axes do not commute, swapping
+them when adjacent gives the other phase at the same distance. Otherwise
+an axis outside the support that fails to commute with a selected axis
+can bracket that move, giving distance h+2. If every selected axis is
+isolated, one extra equal pair cancels, so changing phase requires a
+four-step commutator. If every pair commutes the other phase is unreachable.
+The implementation counts independent supports by connected component
+and decodes the requested terminal states back to original coordinates.
+It declines this plan if enumeration or certification exceeds its budget.
+
+Archive and path requests retain their own output requirements. A GPU plan
+may also use transformed coordinates with a common owner for all phases.
+Each phase still has a distinct state ID.
+
 ```bash
 python -m multigpubfs run graph.json results/traversal --gpus 2 --preset balanced
 python -m multigpubfs run graph.json results/paths --gpus 2 \

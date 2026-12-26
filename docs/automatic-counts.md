@@ -418,3 +418,34 @@ API, 1.631 / 9.191 s selection and 0.873 / 0.863 s native. Per-card peaks
 were 1,101,332,480 / 1,336,213,504 bytes on both ranks. Each sent 406,425,576
 candidate bytes in 275 messages. A hash pilot consumed 5.599 s in maxmemory.
 Balanced succeeded, so this case does not establish recovery after a capacity stop.
+
+### Open investigation — maxmemory recovery after pilot refusal (2026-12-24)
+
+Revisit when integrating Bayesian planning into capacity recovery. In
+`dd42eee` (dev76), `capacity_recovery.py:92,322–369` groups bitmap plans
+without route geometry and ranks unmeasured bitmaps by domain × bits.
+Only full BFS times enter that ranking. Comparable prefix timings do not.
+`production_selection.py:775–787` takes the first eligible recovery choice
+before the warm proposal check. Review both pilot replanning and production
+restart. Preserve mandatory controls and live admission.
+
+Reproducer: UT(4,m), identity start, six generators I ± E(i,i+1) modulo m,
+two 12 GiB RTX 3060s, tune=auto, preset=maxmemory, save_all_states=False,
+max_seconds=600. On the same dev76 host, m=41 finished depth 60 with
+`ranked_dense_affine_matrix_sparse_normal_geometry` (33.11 s native,
+143.33 s API). For m=53 this plan appeared in attempts. The returned
+`ranked_dense_affine_matrix_sparse_colors` was absent from that list.
+Recovery was INCOMPLETE, with DEADLINE at depth 22 (1,039,120,187 states,
+600.53 s native, 711.13 s API). The same final plan and depth occurred
+on dev50 on another host. These are diagnostic examples only.
+
+The original refusal and the effect of route geometry remain unknown.
+The three planes alone require 3.87 GiB per GPU at m=53. This does not prove
+the entire plan fits. The summary omitted per-attempt reasons. As shown in
+`api.py:96–112`, INCOMPLETE alone cannot distinguish PILOT_REPLAN from a
+production restart. Preserve full execution_selection and capacity_recovery,
+including pilot_stop, admission errors, rank allocations, queues and batches.
+Compare bit width and routing independently on the same host and matched
+layers. Check API time, physical peaks, traffic and exact output. Determine
+whether distinct viable routes were dropped and price recovery using the
+remaining budget, completion probability and comparable observations.
