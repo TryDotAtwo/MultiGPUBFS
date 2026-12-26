@@ -97,7 +97,13 @@ def run(so, gpu):
         check(cudart.cudaMemcpy(buf, p, C.sizeof(buf), 2))
         return list(buf)
 
-    result, launched = [], []
+    class Claim(C.Structure):
+        _fields_ = [("visited", ptr), ("frontier", ptr), ("accepted", ptr),
+                    ("banks", u32), ("rank", u32)]
+
+    direct = lib.mgbfs_segmented_endpoint_claim_v1
+    direct.argtypes = launch.argtypes + [C.POINTER(Claim)]
+    result, launched, claimed = [], [], []
     for mode, world, owner, shards, fail in (
             ("binary", 2, 0, 1, False),
             ("cyclic", 1, 0, 1, False), ("cyclic", 1, 0, 2, False),
@@ -146,10 +152,54 @@ def run(so, gpu):
                 for expected, count in zip(queues, counts):
                     assert Counter(ids[start:start + count]) == expected, tag
                     start += count
+            # New storage only for this independent ABI consumer. The actual
+            # runtime uses the existing two status words and private bitmap.
+            rank = owner if mapping is None else mapping[owner]
+            words = (n + 63) // 64
+            initial = [1] + [0] * (words - 1)
+            capture = Claim(upload(u64, initial), upload(u64, [0] * words),
+                            upload(u32, [0]), 0, rank)
+            raw_out = upload(u64, guard + [MASK] * (4 * rows) + guard)
+            args.base.output = raw_out + C.sizeof(u64) * 4
+            if not fail:
+                args.base.capacity = rows
+            args.base.error = upload(u32, [0])
+            status = direct(C.byref(args), bound, mode != "binary", work, sz, rows, None,
+                            0, C.byref(receipt), C.byref(capture))
+            if fail or shards != 1:
+                assert status != 0, tag
+                assert download(u64, words, capture.visited) == initial
+                assert not any(download(u64, words, capture.frontier))
+                assert download(u32, 1, capture.accepted) == [0]
+                assert all(z == MASK for z in download(u64, 4 * (rows + 2), raw_out))
+                claimed.append([mode, "declined_without_writes"])
+                continue
+            check(status)
+            check(cudart.cudaDeviceSynchronize())
+            assert download(u32, 1, args.base.error) == [0]
+            assert download(u32, len(queues), args.base.counts) == counts
+            raw = download(u64, 4 * (rows + 2), raw_out)
+            assert raw[:4] == raw[-4:] == guard
+            start = 0
+            for dest, (expected, count) in enumerate(zip(queues, counts)):
+                records = raw[4 + 4 * start:4 + 4 * (start + count)]
+                if dest == rank:
+                    assert all(z == MASK for z in records), tag
+                else:
+                    assert Counter(records[::4]) == expected, tag
+                start += count
+            begin = ends[owner - 1] if owner else 0
+            ids = {y - begin if mode == "weighted" else y // world for y in queues[rank]}
+            winners = ids - {0}
+            bits = [sum(1 << (x % 64) for x in winners if x // 64 == j) for j in range(words)]
+            assert download(u64, words, capture.frontier) == bits, tag
+            assert download(u64, words, capture.visited) == [x | y for x, y in zip(initial, bits)], tag
+            assert download(u32, 1, capture.accepted) == [len(winners)], tag
+            claimed.append([mode, counts[rank], len(winners), receipt.threads])
         finally:
             while allocations:
                 check(cudart.cudaFree(allocations.pop()))
-    return dict(status="GPU_MULTISET_OK" if gpu else "ABI_SYMBOLS_ONLY", cases=result, launches=launched)
+    return dict(status="GPU_MULTISET_OK" if gpu else "ABI_SYMBOLS_ONLY", cases=result, launches=launched, direct=claimed)
 
 
 if __name__ == "__main__":

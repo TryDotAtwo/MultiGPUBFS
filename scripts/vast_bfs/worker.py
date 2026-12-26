@@ -221,6 +221,15 @@ def path_queries(envs, end, libraries, config):
     record("comparison.json", summary)
 
 
+def analytic(row):
+    """A committed CPU formula does no native traversal. Require all its markers."""
+    return (str(row.get("backend", "")).startswith("analytic_")
+            and row.get("devices") == [] and row.get("bfs_seconds") == 0
+            and isinstance(row.get("analytic_count_seconds"), (int, float))
+            and row["analytic_count_seconds"] >= 0
+            and not row.get("native_sha256") and not row.get("cuda_library_sha256"))
+
+
 def paired(envs, end, libraries, config):
     if config.get("workload") == "paths":
         return path_queries(envs, end, libraries, config)
@@ -247,7 +256,7 @@ def paired(envs, end, libraries, config):
             row = json.loads(path.read_text())
             # Direct ctypes frontier calls report the shared object alone.
             # Other installed native launches report the binary as well.
-            if permutation or config.get("axis") == "cuda":
+            if not analytic(row) and (permutation or config.get("axis") == "cuda"):
                 if not row.get("cuda_library_sha256"):
                     raise RuntimeError("no resolved kernel in GPU report")
                 if not row.get("native_sha256") and not (permutation and
@@ -267,7 +276,7 @@ def paired(envs, end, libraries, config):
             choice = row["execution_selection"] or {}
             summary[f"{name}-{preset}"] = dict(
                 audit=audit, states=sum(row["layer_sizes"]), native_sha256=row.get("native_sha256"), api_s=row["api_s"],
-                resolved_cli=loaded, backend=row.get("backend"),
+                resolved_cli=None if analytic(row) else loaded, backend=row.get("backend"),
                 pilot_s=row["pilot_s"], native_s=row["bfs_seconds"], selected=choice.get("selected"),
                 first_stop=(choice.get("attempts") or [{}])[0].get("reason"),
                 selection_reason=choice.get("final_round_skipped"), physical_peak=row["peak"],
@@ -293,9 +302,10 @@ def paired(envs, end, libraries, config):
                                  or audits[0]["sampled_rows"] != audits[1]["sampled_rows"]
                                  or not all(a["terminal_equals_projection_boundary_by_count"] for a in audits)):
                 raise ValueError("terminal sets or samples disagree without a proof")
+            native = all(not analytic(r) and (r.get("bfs_seconds") or 0) > 0 for r in rows)
             summary[preset] = dict(scope="COMPLETE", api_speedup=rows[0]["api_s"] / rows[1]["api_s"],
-                                   native_speedup=rows[0]["bfs_seconds"] / rows[1]["bfs_seconds"],
-                                   identical_samples=matching)
+                                   native_speedup=rows[0]["bfs_seconds"] / rows[1]["bfs_seconds"] if native else None,
+                                   native_pair=native, identical_samples=matching)
         else:
             summary[preset] = dict(scope="PREFIX_ONLY", layers=min(len(x["layer_sizes"]) for x in rows))
         record("comparison.json", summary)
