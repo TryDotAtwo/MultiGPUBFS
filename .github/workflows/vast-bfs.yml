@@ -7,8 +7,9 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: a60e4c640e2167025355eae14182a57e9a4c9153
-  AFTER_SHA: f137ee4198bb92756f79075003885f6d8f536e78
+  BEFORE_SHA: 3ae25cb73f7078f898b1a91bc416fba7d4ef35f8
+  AFTER_SHA: bc27352e7d25af3236aaa83d68bea0ac436340e0
+  PAIR_AXIS: cuda
 jobs:
   prepare:
     environment: bfs-remote
@@ -53,8 +54,6 @@ jobs:
             fi
           fi
       - name: Bind the image and assemble the actual installed-package pair
-        env:
-          CONTROL_WHEEL: 'https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-cli-603662d06bf6/multigpubfs-0.2.0.dev77-py3-none-any.whl#sha256=b34b369e64a7d4a8442a794e6ae3bad2b8b4a0bb9d954a6b60aa772dc1bb19eb'
         run: python3 scripts/vast_bfs/pack.py "$RUNNER_TEMP/bfs-stage"
       - name: Check the actual public CayleyPy generator conversion before rental
         run: |

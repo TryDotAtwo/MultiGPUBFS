@@ -30,6 +30,14 @@ digest-pinned published control wheel and verifies the recorded source
 revision. Both GPU calls load the same released native components. The
 worker installs CPU Torch and CayleyPy 0.2.0 for the graph adapter. With
 no released control selected the older build path rebuilds a shared CLI.
+For a CUDA comparison `PAIR_AXIS=cuda` makes the packer verify
+that all executable Python modules in the two installed wheels match,
+together with the Rust sources, shared runtime and executable digest.
+Each kernel must match its own tracked CUDA source fingerprint. The
+worker resolves each release through its own index, then checks the
+actual loaded executable and CUDA digests in the public API reports.
+The host class is part of this experiment's contract only.
+
 A ticket-only push can reuse the exact input
 from the successful dry run at its parent commit. The worker verifies
 the profile and interval ABI. The CPU preparation also invokes the

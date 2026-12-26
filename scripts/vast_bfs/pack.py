@@ -58,12 +58,39 @@ def rebuild(source, target, cache):
     shutil.copyfile(cache / "target/release/mgbfs", target)
 
 
+def installed_cuda(source, archive, index):
+    # The paid fixture's hardware is fixed by the owner's request. This
+    # lookup validates what the ordinary installed loader must select.
+    sys.path.insert(0, str(source))
+    from scripts.package_diagnostic_variants import cuda_source_identity
+    sys.path.pop(0)
+    kernel = index["production"]["86"]
+    runtime = index["components"][kernel]
+    cli = index["runtime_profiles"][kernel]["executable"]
+    if cuda_source_identity(source, "HEAD")["cuda_kernel_source_sha256"] != runtime["build"]["cuda_kernel_source_sha256"]:
+        raise ValueError("the installed kernel has different CUDA inputs")
+    python = {p: hashlib.sha256(archive.read(p)).digest() for p in archive.namelist()
+              if p.startswith("multigpubfs/") and p.endswith(".py")}
+    if not python or "multigpubfs/execution_selection.py" not in python:
+        raise ValueError("wheel missing runtime Python sources")
+    identity = (python, index["components"][index["common"]]["sha256"],
+                index["components"][cli]["files"]["bin/mgbfs"]["sha256"])
+    return identity, runtime["files"]["libmgbfs_cuda.so"]["sha256"]
+
+
 def make(root, dest):
     stage = dest / "stage"
     stage.mkdir(parents=True)
     spec = {"image": image()}
-    # Python policy comparison. Share every native input, including CUDA.
-    inputs = ["git", "ls-tree", "HEAD", "--", "crates", "cuda", "Cargo.toml", "Cargo.lock", ".cargo"]
+    axis = os.environ.get("PAIR_AXIS", "policy")
+    if axis not in ("policy", "cuda"):
+        raise ValueError("unknown comparison axis")
+    spec["axis"] = axis
+    inputs = ["git", "ls-tree", "HEAD", "--", "crates", "Cargo.toml", "Cargo.lock", ".cargo"]
+    if axis == "policy":
+        inputs.append("cuda")
+    else:
+        spec["cuda_by_side"] = {}
     control = subprocess.check_output(inputs, cwd=root / "before")
     if not control or control != subprocess.check_output(inputs, cwd=root / "after"):
         raise ValueError("shared binary requires identical native sources")
@@ -95,7 +122,13 @@ def make(root, dest):
             minimum = index["driver_minimum"]
             if name == "before":
                 reference = index
-            if index != reference:
+            if axis == "cuda":
+                held, spec["cuda_by_side"][name] = installed_cuda(source, archive, index)
+                if name == "before":
+                    fixed = held
+                if held != fixed:
+                    raise ValueError("CUDA-only pair changed Python, CLI or shared runtime")
+            elif index != reference:
                 raise ValueError("different component indexes")
         if type(minimum) is not int or minimum <= 0:
             raise RuntimeError("invalid minimum CUDA driver API")
@@ -105,8 +138,13 @@ def make(root, dest):
     for name in BENCH:
         shutil.copyfile(root / "after/benchmarks/preset-capacity" / name, bench / name)
     shutil.copyfile(HERE / "worker.py", stage / "worker.py")
-    spec["shared_native"] = True
-    if "control_wheel_sha256" in spec:
+    spec["shared_native"] = axis == "policy"
+    if axis == "cuda":
+        if spec["cuda_by_side"]["before"] == spec["cuda_by_side"]["after"]:
+            raise ValueError("CUDA-only pair would load the same library")
+        spec["new_cli_sha256"] = fixed[2]
+        spec["installation"] = "public-components"
+    elif "control_wheel_sha256" in spec:
         # The pinned public wheel and the candidate use the same loader.
         # Never supply an alternate executable to this GPU comparison.
         names = {row["executable"] for row in index["runtime_profiles"].values()}
@@ -134,7 +172,8 @@ if __name__ == "__main__":
     if (destination / "binding.json").is_file():
         spec = json.loads((destination / "binding.json").read_text())
         if (any(spec.get(side) != os.environ[side.upper() + "_SHA"] for side in ("before", "after"))
-                or not spec.get("shared_native")
+                or spec.get("axis", "policy") != os.environ.get("PAIR_AXIS", "policy")
+                or (not spec.get("shared_native") and spec.get("axis") != "cuda")
                 or hashlib.sha256((destination / "payload.tgz").read_bytes()).hexdigest() != spec["payload_sha256"]):
             raise ValueError("controller preparation mismatch")
         print("REUSED_PARENT_BUNDLE", spec["payload_sha256"])
