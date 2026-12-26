@@ -14,7 +14,7 @@ from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_WIDE_ABI,
                                coordinate_environment_keys,
                                LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalMemory, bounded_hash_available,
                                mixed_rank_requires_wide_abi)
-from .preset_policy import maxmemory_slowdown_limit
+from .preset_policy import _PHYSICAL_BASELINE_TOLERANCE, maxmemory_slowdown_limit
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query
 from .profile_registry import _MIXED_INTERVAL_LAYOUT
 
@@ -462,7 +462,8 @@ def registry_run_receipt(status, expected, report, *, graph=None, output=None):
         network.get(key) == value for key, value in nccl_profile_network(policy).items()
         for network in historical_network
     ))
-    if matches and network_matches and "capacity_comparison" in status:
+    if (matches and network_matches and report.get("status") == "COMPLETE"
+            and status.get("capacity_comparison", {}).get("guarded_selected_peak_vram_bytes") is not None):
         receipt["capacity_slowdown_status"] = "MEASURED_FULL_BFS_HISTORICAL_BOUND"
     return receipt
 
@@ -540,7 +541,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                            hardware, inventory, packet_address, catalog=None, save_all_states=False,
                            archive_volumes=None):
     from .native_distribution import runtime_identity
-    from .profile_registry import (_GEOMETRY_SCHEMA, _NCCL_RUNTIME, _canonical, _hash_full_history_graph,
+    from .profile_registry import (_GEOMETRY_SCHEMA, _NCCL_RUNTIME, _canonical, _guarded_profile_peak, _hash_full_history_graph,
                                    _hash_full_history_shape, _sha256, hardware_key, matching_profiles)
 
     status = {"status": "NO_COMPATIBLE_PROFILE"}
@@ -576,10 +577,12 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             graph_digest = graph.digest()
             verify_nccl = local_multigpu and any(
                 entry["graph_digest"] == graph_digest and ("archive" in entry) == save_all_states
-                and _NCCL_RUNTIME in entry["runtime"]
+                and entry["hardware"] == key and _NCCL_RUNTIME in entry["runtime"]
                 for entry in catalog["entries"]
             )
             identity = runtime_identity(native, env, profile_nccl=True) if verify_nccl else runtime_identity(native, env)
+            if verify_nccl and not identity.get(_NCCL_RUNTIME):
+                return None, status
             matches = matching_profiles(catalog, graph_digest, key, identity, save_all_states=save_all_states)
             historical_network = None
             if matches and local_layout:
@@ -687,20 +690,31 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 if not baseline_peaks or baseline_pressure is None:
                     return None, {"status": "NO_COMPATIBLE_PROFILE"}
                 peak = max(baseline_peaks)
-                memory_candidates = sorted(
-                    (candidate for candidate in candidates[index:]
-                     if candidate[1] == "max_capacity"
-                     and candidate[0]["capacity_verification"] == "LOWER_PHYSICAL_PEAK"
-                     and candidate[2]["pressure_namespace"] == baseline_pressure
-                     and (candidate is baseline or max(candidate[2]["peak_vram_bytes_by_rank"]) < peak)
-                     and candidate[2]["bfs_seconds"] <= fastest * maxmemory_slowdown_limit(
-                         peak, max(candidate[2]["peak_vram_bytes_by_rank"]),
-                     )),
-                    key=lambda candidate: (max(candidate[2]["peak_vram_bytes_by_rank"]), candidate[2]["bfs_seconds"]),
-                )
+                # A coordinator's NCCL identity does not identify the libraries
+                # loaded on remote ranks. Legacy recipes can still be admitted
+                # within a pair, without extending a measured slowdown bound.
+                if multigpu and not (local_multigpu and identity.get(_NCCL_RUNTIME)):
+                    historical_network = None
+                memory_candidates = []
+                for candidate in candidates[index:]:
+                    source, arm, profile = candidate
+                    if (arm != "max_capacity" or source["capacity_verification"] != "LOWER_PHYSICAL_PEAK"
+                            or profile["pressure_namespace"] != baseline_pressure):
+                        continue
+                    guard = _guarded_profile_peak(baseline[2], profile)
+                    comparable = guard is not None and historical_network is not None
+                    if (source["evidence_sha256"] != baseline[0]["evidence_sha256"]
+                            and (not comparable or max(guard[1]) > _PHYSICAL_BASELINE_TOLERANCE)):
+                        continue
+                    charged = guard[0] if guard is not None else max(profile["peak_vram_bytes_by_rank"])
+                    limit = maxmemory_slowdown_limit(peak, charged if comparable else None)
+                    if ((candidate is baseline or charged < peak)
+                            and profile["bfs_seconds"] <= fastest * limit):
+                        memory_candidates.append((charged, profile["bfs_seconds"], candidate, guard, limit))
+                memory_candidates.sort(key=lambda row: row[:2])
                 status = {"status": "NO_COMPATIBLE_PROFILE"}
                 baseline_recipe = recipe
-                for item in memory_candidates:
+                for _, _, item, guard, limit in memory_candidates:
                     if item is baseline:
                         recipe = baseline_recipe
                         break
@@ -727,10 +741,6 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             if recipe.settings.get("MGBFS_SEGMENT_FULL_HISTORY") == "1":
                 status["hash_history_retention"] = "full"
             if preset == "maxmemory":
-                if local_multigpu:
-                    nccl = identity.get(_NCCL_RUNTIME)
-                    if not nccl or any(source["runtime"].get(_NCCL_RUNTIME) != nccl for source in (baseline[0], entry)):
-                        historical_network = None
                 selected_peak = max(recipe.evidence["peak_vram_bytes_by_rank"])
                 status["capacity_comparison"] = {
                     "baseline_evidence_sha256": baseline[0]["evidence_sha256"],
@@ -742,7 +752,9 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     "pressure_namespace": baseline_pressure,
                     "baseline_peak_vram_bytes": peak,
                     "selected_peak_vram_bytes": selected_peak,
-                    "slowdown_limit": maxmemory_slowdown_limit(peak, selected_peak),
+                    "guarded_selected_peak_vram_bytes": guard[0] if guard is not None else None,
+                    "baseline_drift_bytes_by_rank": guard[1] if guard is not None else None,
+                    "slowdown_limit": limit,
                 }
                 status["historical_network_by_rank"] = historical_network
             profile_timeout(5)

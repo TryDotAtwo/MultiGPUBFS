@@ -21,6 +21,15 @@ _PHYSICAL_BASELINE_TOLERANCE = 64 << 20
 _FULL_REASONS = {"FRONTIER_EXHAUSTED", "GRAPH_EXHAUSTED"}
 
 
+def guarded_candidate_peak(peaks, baseline, reference_baseline, *, free_snapshots=()):
+    """Charge each device its observed idle drift before taking the busiest device."""
+    drift = [abs(left - right) for left, right in zip(baseline, reference_baseline, strict=True)]
+    if free_snapshots:
+        spans = (max(values) - min(values) for values in zip(*free_snapshots, strict=True))
+        drift = [max(extra, span) for extra, span in zip(drift, spans, strict=True)]
+    return max(value + extra for value, extra in zip(peaks, drift, strict=True)), drift
+
+
 def _covers_declared_ranks(report, count):
     world = report.get("world", count)
     plans = report.get("rank_plans")
@@ -96,9 +105,7 @@ def _capacity_comparison(row, reference, timing):
     peaks = row["physical_peak_bytes_by_rank"]
     baseline = row["physical_baseline_bytes_by_rank"]
     reference_baseline = reference["physical_baseline_bytes_by_rank"]
-    peak = max(peaks) if baseline is None else max(
-        value + abs(idle - ref_idle) for value, idle, ref_idle in zip(peaks, baseline, reference_baseline)
-    )
+    peak, _ = guarded_candidate_peak(peaks, baseline, reference_baseline)
     return peak, row[timing] / reference[timing], maxmemory_slowdown_limit(max(reference_peaks), peak)
 
 

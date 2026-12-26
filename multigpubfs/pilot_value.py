@@ -6,7 +6,7 @@ caller. Include noise in the worlds when measurements are not deterministic.
 """
 
 from dataclasses import dataclass
-from math import erf, exp, fsum, isfinite, log, sqrt
+from math import erf, erfc, exp, fsum, isfinite, log, sqrt
 
 
 @dataclass(frozen=True)
@@ -85,19 +85,54 @@ def choose_probe(weights, losses, probes, budget, *, horizon=2):
     return solve([i for i in range(n) if prior[i]], tuple(probes), budget, horizon)
 
 
-def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
-    """Price one equal-work comparison against the measured leader.
+def _normal_cdf(z):
+    return .5 * erfc(-z / sqrt(2))
 
-    Model log relative time as persistent but noisy. The first half
-    sets the prior, the second updates it. Compare the net cost for one
-    further block under plateau and continued growth. A disagreement
-    leaves the original order intact. No extrapolation to the domain.
+
+def _challenger_value(mean, variance, noise, work, replay, incumbent, cap):
+    """Value of one discarded, noisy comparison, conditional on the current leader.
+
+    X is log relative cost, Y = X + observation noise. The trial costs
+    replay + work * exp(Y), capped at the slot. A censored observation
+    cannot win. The only actionable signal modelled here is a faster
+    completed block. Keep the leader if even that signal is unprofitable.
     """
-    arms = {r["candidate"]: r for r in rows if r.get("matched_commit_blocks")
-            and r.get("scope") == "MATCHED_PREFIX" and not r.get("comparison_excluded")
-            and not r.get("capacity_stop") and not r.get("admission")}
+    observed = variance + noise
+    sd = sqrt(observed)
+    deadline = (log((cap - replay) / work) - mean) / sd
+    # Integrate min(work * exp(Y), cap - replay) under the predictive law.
+    charge = cap - max(0., (cap - replay) * _normal_cdf(deadline)
+                       - work * exp(mean + observed / 2) * _normal_cdf(deadline - sd))
+    cutoff = min(deadline, -mean / sd)
+    # E[exp(X) 1{Y < t}] shifts Y's mean by Cov(X,Y) = variance.
+    # Decide after grouping by observable outcome, never by the hidden X.
+    gain = ((incumbent - replay + work) * _normal_cdf(cutoff)
+            - work * exp(mean + variance / 2) * _normal_cdf(cutoff - variance / sd))
+    return max(0., gain) - charge
+
+
+def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
+    """Price optional same-work comparisons. Mandatory controls are scheduled separately."""
+    if not matched or len(matched) < 5 or budget <= 0:
+        return {}
+
+    def usable(row):
+        blocks = row.get("matched_commit_blocks")
+        wall = row.get("wall_seconds")
+        # A time limit still supplies valid completed layers to the ordinary
+        # comparison. Its wall time also includes an unknown partial layer.
+        # Likewise the cost of a longer, trimmed pilot is not a replay price.
+        return (row.get("scope") == "MATCHED_PREFIX"
+                and row.get("reason") in ("PROFILE_LAYER_LIMIT", "LAYER_CAPACITY_LIMIT")
+                and row.get("layer_sizes") == matched
+                and not any(row.get(k) for k in ("comparison_excluded", "capacity_stop",
+                                                  "external_trial_failure", "admission", "reused_full_pilot"))
+                and blocks and len(blocks) == 2 and all(isfinite(t) and t > 0 for t in blocks)
+                and wall and isfinite(wall) and sum(blocks) <= wall < budget)
+
+    arms = {row["candidate"]: row for row in rows if usable(row)}
     anchor = arms.get(winner)
-    if not anchor or not matched or min(anchor["matched_commit_blocks"]) <= 0 or budget <= 0:
+    if not anchor:
         return {}
     first, last = anchor["matched_commit_blocks"]
     mid = (len(matched) - 1) // 2
@@ -106,35 +141,41 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     if not earlier or not later:
         return {}
     growth = later / earlier
-    # A complete production pass replays the prefix. Price the optimistic
-    # alternative of expanding the entire address space at the best rate
-    # supported by the posterior. Never infer reachability from this bound.
-    blocks = domain / later if type(domain) is int and domain >= sum(matched) else None
+    # A new production pass owes its prefix once and still has to expand
+    # the last committed frontier. The domain bounds work, not reachability.
+    blocks = ((domain - sum(matched[:-1])) / later
+              if type(domain) is int and domain >= sum(matched) else None)
+    scales = [min(s, blocks) if blocks is not None else s for s in (1., growth)]
+    noise = log(2) ** 2
+    variance = noise / 2
+    sd = sqrt(variance)
     scores = {}
     for key in ordered:
         row = arms.get(key)
         if not row or key == winner:
             continue
         a, b = row["matched_commit_blocks"]
-        wall = row.get("wall_seconds")
-        if min(a, b) <= 0 or not wall or not a + b <= wall <= budget:
-            continue
+        wall = row["wall_seconds"]
         before, now = log(a / first), log(b / last)
-        # The later observation enters the likelihood only. A prior
-        # centred on the first block allows a relative factor of two.
-        spread = log(2)
-        grid = (before - spread, before, before + spread)
-        log_likelihood = [-.5 * ((now - x) / spread) ** 2 for x in grid]
-        peak = max(log_likelihood)
-        weights = posterior((1, 2, 1), [exp(x - peak) for x in log_likelihood])
-        saving = fsum(p * max(0., last * (1 - exp(x))) for p, x in zip(weights, grid))
-        # The next pilot must replay its prefix and run the additional
-        # block. Only the subsequent execution can recover those costs.
-        net = [scale * (saving - b) - wall for scale in (1., growth)]
-        optimistic = None if blocks is None else blocks * saving - wall
-        scores[key] = dict(expected_block_saving=saving, launch_seconds=wall,
-                           net_seconds=net, full_domain_net_seconds=optimistic,
-                           defer=optimistic is not None and max(*net, optimistic) <= 0)
+        # Normal priors on log ratio with the same scale as the likelihood.
+        # Persistent uses block one. Reset forgets it at a phase change.
+        # Condition each on block two exactly once. Both allow reversals.
+        means = ((before + now) / 2, now / 2)
+        net = [_challenger_value(mu, variance, noise, scale * last, wall,
+                                 anchor["wall_seconds"], budget)
+               for mu in means for scale in scales]
+        # Perfect information is only an optimistic veto on pruning. Allow
+        # the whole remaining domain at the modelled rate, free observation
+        # after replay and even a separate choice for the production prefix.
+        optimistic = None
+        if blocks is not None:
+            saving = max(_normal_cdf(-mu / sd) - exp(mu + variance / 2)
+                         * _normal_cdf(-mu / sd - sd) for mu in means)
+            optimistic = max(0., anchor["wall_seconds"] - wall) + blocks * last * saving - wall
+        reversal = before > 0 > now
+        scores[key] = dict(launch_seconds=wall, net_seconds=net, full_domain_net_seconds=optimistic,
+                           late_reversal=reversal, win_probability=[_normal_cdf(-mu / sd) for mu in means],
+                           defer=not reversal and optimistic is not None and max(*net, optimistic) <= 0)
     return scores
 
 

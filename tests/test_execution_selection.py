@@ -2924,6 +2924,52 @@ def test_no_optional_replay_when_even_full_domain_saving_cannot_cover_it(monkeyp
     assert result["bayesian_challengers"]["deferred"] == list(candidates[1:])
 
 
+@pytest.mark.parametrize("bits,late_ratio,stop", [
+    (33, .95, "PROFILE_LAYER_LIMIT"),  # An observed reversal below the promotion margin.
+    (48, 1.1, "PROFILE_LAYER_LIMIT"),  # A reversal is still possible on the larger suffix.
+    (33, 3., "TIME_LIMIT"),            # Partial-layer wall cost cannot price a replay.
+])
+def test_optional_pilots_allow_late_reversals_and_keep_censored_evidence(monkeypatch, bits, late_ratio, stop):
+    from multigpubfs import execution_selection
+
+    clock, final = [0.], []
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+
+    def launch(key, target, depth, end):
+        if depth > 32:
+            final.append(key)
+            seconds = 1. if key == "challenger" else 2.
+            clock[0] += seconds + .25
+            return dict(_prefix_report(bits, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        first, last = (.5, .5) if key == "reference" else (1.5, 1.5)
+        reason = "PROFILE_LAYER_LIMIT"
+        if key == "challenger":
+            last = .5 * late_ratio
+            reason = stop
+        clock[0] += first + last + .25
+        mid = depth // 2
+        stamps = [first * min(i, mid) / mid + last * max(i - mid, 0) / (depth - mid)
+                  for i in range(depth + 1)]
+        return dict(_prefix_report(depth, first + last), layer_committed_seconds=stamps, reason=reason)
+
+    selected, evidence = choose_execution(
+        _binary_graph(bits), ("reference", "challenger", "a", "b"), "balanced", 110., launch,
+        dense_domains={"reference": 1 << bits},
+    )
+    screen = evidence["screening"]
+    assert screen["selected"] == "reference" and "challenger" in screen["compared_seconds"]
+    scores = screen["bayesian_challengers"]["scores"]
+    if stop == "TIME_LIMIT":
+        assert "challenger" not in scores
+    else:
+        forecast = scores["challenger"]
+        assert min(forecast["win_probability"]) > 0
+        assert forecast["late_reversal"] == (late_ratio < 1)
+        assert not forecast["defer"]
+    assert {"reference", "challenger"} <= set(final)
+    assert selected == "challenger"
+
+
 def test_screening_ranks_finalists_using_aligned_commit_times():
     candidates = ("generic", "slow", "other", "runner_up", "winner")
     rates = dict(zip(candidates, (4.0, 5.0, 6.0, 2.0, 1.0)))

@@ -380,6 +380,8 @@ def test_paired_cli_reaches_explicit_run_graph_configs(monkeypatch, tmp_path, co
         assert entry["hardware"]["driver_versions"] == ["535.14", "535.14"]
         balanced = entry["profiles"]["balanced"]
         assert balanced["peak_vram_bytes_by_rank"] == [31, 24]
+        assert balanced["baseline_vram_bytes_by_rank"] == [10, 10]
+        assert balanced["before_free_bytes_by_rank"] == balanced["after_free_bytes_by_rank"] == [1000, 1000]
         assert balanced["rank_geometry"][0]["free_bytes_at_admission"] == 125
         assert balanced["rank_geometry"][1]["additional_reserve_bytes"] == 678
         return

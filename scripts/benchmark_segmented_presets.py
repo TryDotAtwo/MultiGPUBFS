@@ -158,14 +158,13 @@ def _capacity_bracket(completions, failures):
 
 
 def _guarded_peaks(runs):
+    from multigpubfs.preset_policy import guarded_candidate_peak
+
     reference, candidate = (run["profile_vram_sampling"] for run in runs)
     free = [[gpu["free_bytes"] for gpu in leg[boundary]["devices"]]
             for leg in runs for boundary in ("before", "after")]
-    drift = [max(max(samples) - min(samples), abs(left - right))
-             for samples, left, right in zip(zip(*free, strict=True),
-                                             reference["baseline_bytes_by_rank"],
-                                             candidate["baseline_bytes_by_rank"], strict=True)]
-    guarded = max(peak + extra for peak, extra in zip(candidate["peak_bytes_by_rank"], drift, strict=True))
+    guarded, drift = guarded_candidate_peak(candidate["peak_bytes_by_rank"], candidate["baseline_bytes_by_rank"],
+                                             reference["baseline_bytes_by_rank"], free_snapshots=free)
     return max(reference["peak_bytes_by_rank"]), guarded, drift
 
 
@@ -566,6 +565,8 @@ def _export_registry_pair(graph, pair_path, legs, comparison, *, resolve_indices
     nccl = legs["balanced"].get("profile_nccl_library_sha256")
     if nccl != legs["maxmemory"].get("profile_nccl_library_sha256"):
         return {"status": UNVERIFIED, "reason": "NCCL library provenance differs across preset runs"}
+    if full["status"] == HALF_WITHIN and len(legs["balanced"]["before"]["devices"]) > 1 and not nccl:
+        return {"status": UNVERIFIED, "reason": "extended slowdown limit requires NCCL library identity"}
     topology = _registry_topology(legs, resolve_indices)
     if topology is None:
         return {"status": UNVERIFIED, "reason": "physical GPU slots could not be verified in rank order"}
@@ -600,6 +601,9 @@ def _export_registry_pair(graph, pair_path, legs, comparison, *, resolve_indices
         report.update(
             profile_pressure_namespace=namespace,
             profile_peak_vram_bytes_by_rank=peak,
+            profile_baseline_vram_bytes_by_rank=baseline,
+            profile_before_free_bytes_by_rank=[gpu["free_bytes"] for gpu in leg["before"]["devices"]],
+            profile_after_free_bytes_by_rank=[gpu["free_bytes"] for gpu in leg["after"]["devices"]],
             profile_admission_by_rank=[
                 {"free_bytes_at_admission": rank.get("free_bytes"),
                  "additional_reserve_bytes": rank.get("additional_reserve_bytes", launch.get("additional_reserve_bytes"))}

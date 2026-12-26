@@ -99,6 +99,34 @@ def test_registry_cannot_export_archive_timings_as_counts(tmp_path):
                         tmp_path / "catalog.json", tmp_path / "evidence")
 
 
+def test_export_extended_limit_requires_guarded_peaks_and_transport_identity(tmp_path):
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    layers = [[[0, 1]], [[1, 0]]]
+    baseline = _case(tmp_path / "balanced", graph, layers, seconds=1)
+    candidate = _case(tmp_path / "maxmemory", graph, layers, seconds=7, pack4=True)
+    catalog, evidence = tmp_path / "catalog.json", tmp_path / "evidence"
+    reports = [json.loads((path / "report.json").read_bytes()) for path in (baseline, candidate)]
+
+    def export(idle, runtime):
+        for path, report, peaks, background in zip((baseline, candidate), reports, ([100, 100], [49, 45]),
+                                                    ([10, 10] if idle else None, idle)):
+            row = dict(report, runtime_identity=runtime, profile_peak_vram_bytes_by_rank=peaks)
+            if background is not None:
+                row["profile_baseline_vram_bytes_by_rank"] = background
+            _write(path / "report.json", row)
+        return export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, candidate, catalog, evidence)
+
+    identity = dict(RUNTIME, nccl_library_sha256="d" * 64)
+    with pytest.raises(ValueError, match="VRAM_BASELINE"):
+        export([11], identity)
+    for idle, runtime in ((None, identity), ([12, 10], identity), ([11, 10], RUNTIME)):
+        with pytest.raises(ValueError, match="CAPACITY_TOO_SLOW"):
+            export(idle, runtime)
+    entry = export([11, 10], identity)
+    assert entry["profiles"]["max_capacity"]["baseline_vram_bytes_by_rank"] == [11, 10]
+    verify_publication(catalog, evidence)
+
+
 def test_registry_archive_export_and_live_replay_isolated_from_counts(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from multigpubfs.traversal_receipt import (

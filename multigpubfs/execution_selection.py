@@ -5943,24 +5943,32 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         protected = set(_comparison_group(winner, dependencies)) | {candidates[0], winner}
         optional = [k for k in final_order if k in measured and k not in protected and not dependencies.get(k)
                     and not any(k in group for group in dependencies.values())]
+        # Estimate one cold finalist's share before adding any extra controls.
+        # _compare_execution still enforces the actual remaining deadline.
+        slot = (deadline - monotonic() - .5) / min(_FINAL_PILOT_COUNT, len(final_order))
         scores = rank_challengers(screening["attempts"], winner, optional,
-                                  screening.get("matched_layer_sizes"), deadline - monotonic(),
+                                  screening.get("matched_layer_sizes"), slot,
                                   domain=(dense_domains or {}).get(winner))
         if scores:
-            # Preserve the measured order when the preferred probe
-            # depends on unobserved future frontier growth.
+            # Keep the measured order if either the phase prior or frontier
+            # growth changes the preference. Both trials can hit the same cap.
             ranked_probes = list(scores)
             for i in range(1, len(ranked_probes)):
                 for j in range(i, 0, -1):
                     left, right = ranked_probes[j - 1:j + 1]
-                    if not all(x > y for x, y in zip(scores[right]["net_seconds"], scores[left]["net_seconds"])):
+                    lhs, rhs = scores[left]["net_seconds"], scores[right]["net_seconds"]
+                    if lhs == rhs or any(x > y for x, y in zip(lhs, rhs, strict=True)):
                         break
                     ranked_probes[j - 1:j + 1] = [right, left]
             queue = iter(ranked_probes)
             final_order = [next(queue) if k in scores else k for k in final_order]
             uneconomic = {k for k in scores if scores[k]["defer"] and k not in fixed_orbits}
-            screening["bayesian_challengers"] = dict(anchor=winner, scores=scores, order=ranked_probes,
-                                                       deferred=[k for k in ranked_probes if k in uneconomic])
+            screening["bayesian_challengers"] = dict(
+                model="paired_log_cost_v2", calibration="UNVERIFIED", anchor=winner,
+                estimated_slot_seconds=slot, scores=scores, order=ranked_probes,
+                priors=["persistent", "reset"], workloads=["plateau", "growth"],
+                defer_candidates=[k for k in ranked_probes if k in uneconomic], deferred=[],
+            )
     finalists = final_order[:_FINAL_PILOT_COUNT]
     if reuse_finished and len(options.get("completed_pilots", {})) > 1:
         # Keep the existing cold-launch limit. Previously a complete
@@ -6157,6 +6165,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     if (uneconomic and not options.get("retry_direct") and not screening.get("joint_delegation_probe")
             and not screening.get("diverse_prefix_finalists") and not screening.get("deferred_final_probe")
             and first_probe is None):
+        decision = screening["bayesian_challengers"]
+        decision["deferred"] = decision["defer_candidates"]
         room = len(finalists)
         finalists = [k for k in finalists if k not in uneconomic]
         for key in final_order:

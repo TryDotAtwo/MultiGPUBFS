@@ -101,10 +101,16 @@ def _storage(key, arm):
         # no explicit cap. Equal history planes do not imply equal scratch
         # requirements. Use the resolved launch, not the recipe label.
         options = mem.launch_options
-        layout = options.get("bitmap_owner_layout")
+        # Owner partitions can require different rank-local arenas at the
+        # same domain. Auto can keep a flat index where grouped frees scratch.
+        layout = (options.get("bitmap_owner_layout"), options.get("bitmap_owner_page") or 0,
+                  worker.dense_mixed_interval, worker.dense_weighted_interval,
+                  worker.dense_weighted_ordinal, worker.dense_weighted_rotation,
+                  worker.dense_weighted_rotation_multiset)
         return ("bitmap", arm.rank_domain, worker.dense_color_bits or "3",
                 options.get("bitmap_frontier"), str(layout), arm.preset,
-                options.get("shards"), options.get("_batch"), options.get("queue_capacity"))
+                options.get("shards"), options.get("_batch"), options.get("queue_capacity"),
+                options.get("transport"), worker.dense_prefix or "auto", worker.dense_active_index)
     # Generation, transport and peer filtering alone do not increase capacity.
     return ("hash", arm.preset, mem.strategy, worker.affine_packed,
             bool(mem.launch_options.get("resident_alphabet8")), worker.hash_index_host_bytes,

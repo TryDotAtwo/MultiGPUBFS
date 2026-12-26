@@ -3180,8 +3180,9 @@ def test_hash_workspace_proposal_reduces_constrained_queues_without_growing_peer
 
 
 def test_recovery_distinguishes_bitmap_route_allocations_without_repeating_aliases():
+    from dataclasses import replace
     from multigpubfs.capacity_recovery import recovery_candidates
-    from multigpubfs.memory_admission import TraversalArm, TraversalMemory
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory, WorkerPlan
 
     def bitmap(preset="maxmemory", **options):
         return TraversalArm(TraversalMemory("permutation_bitmap", "batch", "default", options),
@@ -3196,6 +3197,16 @@ def test_recovery_distinguishes_bitmap_route_allocations_without_repeating_alias
     admitted["capped"] = False
     assert recovery_candidates("original", arms, admitted, {}) == [
         "different_policy", "same_cap", "batched", "sharded"]
+
+    def placement(**worker):
+        memory = replace(arms["original"].memory, workers=WorkerPlan(**worker))
+        return replace(arms["original"], memory=memory)
+
+    variants = dict(original=arms["original"], auto=placement(dense_prefix="auto"),
+                    grouped=placement(dense_prefix="grouped"), grouped_alias=placement(dense_prefix="grouped"),
+                    interval=placement(dense_mixed_interval="1"), compact=bitmap(transport="compact"))
+    assert recovery_candidates("original", variants, dict.fromkeys(variants, True), {}) == [
+        "grouped", "interval", "compact"]
 
 
 def test_series_limit_tries_a_different_lookup_before_relocating_the_same_index():

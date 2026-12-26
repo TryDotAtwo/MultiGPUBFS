@@ -330,7 +330,8 @@ def test_public_session_registry_preserves_manual_options_and_refuses_unverified
 
 
 @pytest.mark.parametrize("capacity_seconds, drift", [
-    (1.0, None), (3.0, None), (3.0, "geometry"), (3.0, "preflight"), (3.0, "legacy-runtime"), (3.0, "nccl"),
+    (1.0, None), (3.0, None), (3.0, "geometry"), (3.0, "preflight"), (3.0, "legacy-runtime"),
+    (3.0, "legacy-peaks"),
 ])
 def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     tmp_path, monkeypatch, registry_case, capacity_seconds, drift,
@@ -339,6 +340,8 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     catalog = json.loads(case["catalog"].read_bytes())
     entry = catalog["entries"][0]
     balanced = dict(case["profile"], pressure_namespace="ambient", peak_vram_bytes_by_rank=[200, 200])
+    if drift != "legacy-peaks":
+        balanced["baseline_vram_bytes_by_rank"] = [12, 10]
     wire = {"protocol": "nccl_compact_credit_v2", "wire_record_bytes_per_row": 16,
             "wire_state_bytes_per_row": 0, "pack4_direct_owner": True, "byte_direct_owner": False,
             "route_receive_progress": True, "pinned_route_metadata": True}
@@ -358,13 +361,10 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     assert hardware(topology) != hardware(local_profile_topology(case["topology"], slots,
                                 profile_selection.nccl_profile_network({"NCCL_P2P_DISABLE": "1"})))
     nccl_digest = "d" * 64
-    legacy_evidence = "e" * 64
     if drift != "legacy-runtime":
         entry["runtime"] = dict(case["runtime"], nccl_library_sha256=nccl_digest)
     entry.update(profiles={"balanced": balanced, "max_capacity": capacity},
                  capacity_verification="LOWER_PHYSICAL_PEAK")
-    if drift == "nccl":
-        catalog["entries"].append(dict(entry, runtime=case["runtime"], evidence_sha256=legacy_evidence))
     case["catalog"].write_text(json.dumps(catalog), encoding="utf-8")
     capabilities = dict(case["capabilities"], permutation_bitmap_v1=True, bitmap_pack4_experimental_v1=True,
                         segmented_packet_transport_v1=True)
@@ -416,7 +416,7 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     def identity(*_, profile_nccl=False):
         if not profile_nccl:
             return case["runtime"]
-        return dict(case["runtime"], nccl_library_sha256="f" * 64 if drift == "nccl" else nccl_digest)
+        return dict(case["runtime"], nccl_library_sha256=nccl_digest)
 
     monkeypatch.setattr(native_distribution, "runtime_identity", identity)
     monkeypatch.setattr(profile_selection, "local_profile_hardware", lambda *_: (topology, case["driver"]))
@@ -444,9 +444,9 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     receipt = policy["profile_registry"]
     assert policy["preset"] == receipt["requested_preset"] == receipt["recipe_preset"] == "maxmemory"
     assert receipt["runtime_geometry"] == ("CHANGED" if drift == "geometry" else "MATCHED")
-    assert receipt["capacity_comparison"]["baseline_evidence_sha256"] == (
-        legacy_evidence if drift == "nccl" else case["evidence"]
-    )
+    assert receipt["capacity_comparison"]["baseline_evidence_sha256"] == case["evidence"]
+    if drift in ("legacy-peaks", "legacy-runtime"):
+        assert receipt["capacity_comparison"]["slowdown_limit"] == 4
     assert receipt["capacity_comparison"]["baseline_arm"] == ("max_capacity" if capacity_faster else "balanced")
     assert receipt["historical_ratio"] == capacity_seconds / min(capacity_seconds, balanced["bfs_seconds"])
     bound = "MEASURED_FULL_BFS_HISTORICAL_BOUND"
@@ -689,6 +689,74 @@ def test_registry_skips_incompatible_profiles_without_spending_live_probes(monke
     assert recipe is not None and recipe.evidence["bfs_seconds"] == 2.0
     assert status["status"] == "LIVE_ADMITTED_REGISTRY_PROFILE"
     assert status["evidence_sha256"] == case["evidence"]
+
+
+@pytest.mark.parametrize("live_digest", [None, "f" * 64])
+def test_nccl_mismatch_does_not_fall_through_to_legacy_timing(monkeypatch, registry_case, live_digest):
+    case = registry_case
+    catalog = json.loads(case["catalog"].read_bytes())
+    legacy = catalog["entries"][0]
+    catalog["entries"].append(dict(legacy, evidence_sha256="d" * 64,
+                                   runtime=dict(case["runtime"], nccl_library_sha256="e" * 64)))
+
+    def identity(*_, profile_nccl=False):
+        assert profile_nccl
+        return case["runtime"] if live_digest is None else dict(case["runtime"], nccl_library_sha256=live_digest)
+
+    monkeypatch.setattr(native_distribution, "runtime_identity", identity)
+    recipe, status = profile_selection.select_registry_recipe(
+        {"source": None}, case["graph"], "balanced", "fake-native", {}, case["capabilities"],
+        time.monotonic() + 5, catalog=catalog,
+        hardware=lambda: (case["inventory"], case["devices"], case["layout"], case["driver"]),
+        inventory=lambda: pytest.fail("incompatible runtime reached admission"), packet_address=None,
+    )
+    assert recipe is None and status["status"] == "NO_COMPATIBLE_PROFILE"
+
+
+@pytest.mark.parametrize("idle_shift, free_shift, selected, charged", [
+    ([10, 20], 0, 7, 500),  # take the maximum after charging each device
+    ([20, 0], 0, 3, 900),   # 490 + 20 > 1000 / 2
+    ([0, 0], 21, 3, 900),   # post-teardown drift on the second rank
+    (None, 0, 3, 900),      # legacy peaks cannot justify a cross-pair bound
+])
+def test_merged_profile_compares_drift_to_actual_fastest_admitted_arm(
+    monkeypatch, registry_case, idle_shift, free_shift, selected, charged,
+):
+    case = registry_case
+    catalog = json.loads(case["catalog"].read_bytes())
+    first = catalog["entries"][0]
+    runtime = dict(case["runtime"], nccl_library_sha256="e" * 64)
+
+    def arm(seconds, peaks, shift, after=0):
+        row = dict(case["profile"], pressure_namespace="ambient", bfs_seconds=seconds,
+                   peak_vram_bytes_by_rank=peaks)
+        if shift is not None:
+            row.update(baseline_vram_bytes_by_rank=[100 + delta for delta in shift],
+                       before_free_bytes_by_rank=[2000, 2000], after_free_bytes_by_rank=[2000, 2000 - after])
+        return row
+
+    first.update(runtime=runtime, capacity_verification="LOWER_PHYSICAL_PEAK",
+                 profiles={"balanced": arm(1, [1000, 800], [0, 0]),
+                           "max_capacity": arm(3, [900, 700], [0, 0])})
+    catalog["entries"].append(dict(first, evidence_sha256="d" * 64, profiles={
+        "balanced": arm(2, [800, 700], idle_shift),
+        "max_capacity": arm(7, [490, 480], idle_shift, free_shift),
+    }))
+    case["catalog"].write_text(json.dumps(catalog), encoding="utf-8")
+    monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_, **__: runtime)
+    monkeypatch.setattr(profile_selection, "query", lambda command, **_: CompletedProcess(
+        command, 0, stdout=json.dumps({"plan": case["plan"], "owner_cuts": case["cuts"]})))
+    recipe, status = profile_selection.select_registry_recipe(
+        {"source": str(case["catalog"]), "sha256": None}, case["graph"], "maxmemory", "fake-native",
+        {}, case["capabilities"], time.monotonic() + 5,
+        hardware=lambda: (case["inventory"], case["devices"], case["layout"], case["driver"]),
+        inventory=lambda: case["inventory"], packet_address=None,
+    )
+    assert recipe.evidence["bfs_seconds"] == selected
+    comparison = status["capacity_comparison"]
+    assert comparison["baseline_evidence_sha256"] == case["evidence"]
+    assert comparison["guarded_selected_peak_vram_bytes"] == charged
+    assert comparison["slowdown_limit"] == (10 if selected == 7 else 4)
 
 
 @pytest.mark.parametrize("reject_fastest, unknown_pressure", [(False, False), (True, False), (False, True)])

@@ -19,7 +19,7 @@ from urllib.request import urlopen
 from .artifact_paths import artifact_path
 from .graph_definition import GraphDefinition
 from .memory_admission import HASH_DEDUP_REDUCED
-from .preset_policy import maxmemory_slowdown_limit
+from .preset_policy import guarded_candidate_peak, maxmemory_slowdown_limit
 from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers, XorRelationLayers,
                                 _INDEPENDENT_MAX_WIDTH, _INDEPENDENT_SCAN_WORK, coxeter_frontier_bound)
 
@@ -37,6 +37,8 @@ _PRESETS = ("balanced", "max_capacity")
 _RUNTIME = ("native_sha256", "cuda_library_sha256")
 _NCCL_RUNTIME = "nccl_library_sha256"
 _PYTHON_RUNTIME = "python_runtime_sha256"
+_VRAM_BASELINE = "baseline_vram_bytes_by_rank"
+_VRAM_BOUNDARIES = ("before_free_bytes_by_rank", "after_free_bytes_by_rank")
 _INVENTORY = ("device", "compute_major", "compute_minor", "sm_count", "total_bytes")
 _VERIFICATION = "INDEPENDENT_LAYER_COUNTS_AND_EXACT_TERMINAL_SETS"
 _COMMON = ("strategy", "owner_lanes", "queue_capacity", "banks", "exact_exchange",
@@ -349,6 +351,10 @@ def _validate_profile(value, nranks, schema):
     if schema >= _GEOMETRY_SCHEMA:
         fields += (" " + " ".join(sorted(set(_COMMON + _PLAN) - set(fields.split()))) +
                    " rank_geometry owner_cuts peak_vram_bytes_by_rank pressure_namespace")
+        if isinstance(value, dict) and _VRAM_BASELINE in value:
+            fields += " " + _VRAM_BASELINE
+            if any(key in value for key in _VRAM_BOUNDARIES):
+                fields += " " + " ".join(_VRAM_BOUNDARIES)
     dense = None
     if schema >= SCHEMA and isinstance(value, dict) and value.get("resident_codec") == "dense-ranked-v1":
         dense = "dense_product" if "dense_product" in value else "dense_interval"
@@ -412,6 +418,21 @@ def _validate_profile(value, nranks, schema):
                 or any(a >= b for a, b in zip(cuts, cuts[1:]))))
             or (peaks is not None and not _rank_values(peaks, nranks, low=1))):
         raise ValueError("PROFILE_REGISTRY_RANK_GEOMETRY")
+    if _VRAM_BASELINE in value and (
+            not peaks or not _rank_values(value[_VRAM_BASELINE], nranks)
+            or any(idle >= peak for idle, peak in zip(value[_VRAM_BASELINE], peaks))
+            or any(key in value and not _rank_values(value[key], nranks) for key in _VRAM_BOUNDARIES)):
+        raise ValueError("PROFILE_REGISTRY_VRAM_BASELINE")
+
+
+def _guarded_profile_peak(reference, candidate):
+    """Rebuild drift for these two arms, including arms from different pairs."""
+    if (_VRAM_BASELINE not in reference or _VRAM_BASELINE not in candidate
+            or any((key in reference) != (key in candidate) for key in _VRAM_BOUNDARIES)):
+        return None
+    snapshots = [arm[key] for arm in (reference, candidate) for key in _VRAM_BOUNDARIES if key in arm]
+    return guarded_candidate_peak(candidate["peak_vram_bytes_by_rank"], candidate[_VRAM_BASELINE],
+                                  reference[_VRAM_BASELINE], free_snapshots=snapshots)
 
 
 def _comparable_capacity_peaks(profiles):
@@ -419,6 +440,11 @@ def _comparable_capacity_peaks(profiles):
     if pressure is None or pressure != profiles["max_capacity"]["pressure_namespace"]:
         return None, None
     balanced, capacity = (profiles[preset]["peak_vram_bytes_by_rank"] for preset in _PRESETS)
+    # Old catalogs must remain independently auditable against their original
+    # raw-peak contract. Replay and new exports apply the stricter policy.
+    if any(_VRAM_BASELINE in arm for arm in profiles.values()):
+        guarded = _guarded_profile_peak(profiles["balanced"], profiles["max_capacity"])
+        return (max(balanced), guarded[0]) if guarded is not None else (None, None)
     return (max(balanced), max(capacity)) if balanced and capacity else (None, None)
 
 
@@ -689,11 +715,10 @@ def matching_profiles(registry, graph_digest, hardware_key, runtime, *, save_all
     identity = _runtime_projection(runtime, archive=save_all_states)
     if identity is None:
         return []
-    legacy_identity = identity if save_all_states else {key: identity[key] for key in _RUNTIME}
     return sorted((entry for entry in registry["entries"]
                    if ("archive" in entry) == save_all_states
                    and entry["graph_digest"] == graph_digest and entry["hardware"] == hardware_key
-                   and entry["runtime"] in (identity, legacy_identity)),
+                   and entry["runtime"] == identity),
                   key=lambda entry: (entry["profiles"]["balanced"]["bfs_seconds"],
                                      entry["profiles"]["max_capacity"]["bfs_seconds"],
                                      entry["evidence_sha256"]))
@@ -996,6 +1021,9 @@ def _case_profile(report, devices, schema, *, graph=None):
         ]
         profile["owner_cuts"] = report.get("owner_cuts") if profile["memory_backend"] == "segmented24" else None
         profile["peak_vram_bytes_by_rank"] = report.get("profile_peak_vram_bytes_by_rank")
+        for key in (_VRAM_BASELINE, *_VRAM_BOUNDARIES):
+            if "profile_" + key in report:
+                profile[key] = report["profile_" + key]
         profile["pressure_namespace"] = report.get("profile_pressure_namespace")
         if dense is not None:
             profile[dense_kind] = dense
@@ -1156,7 +1184,8 @@ def _case(directory, *, cluster=False, graph=None, archive=False):
     dense_kind, dense = _require_replayable_worker_plan(report, ranks, graph=graph, archive=archive)
     fields = ("status", "reason", "graph_digest", "layer_sizes", "backend", "devices", "bfs_seconds",
               "states_sha256", "terminal_states_sha256", "owner_cuts", "size_profile_count",
-              "profile_peak_vram_bytes_by_rank", "profile_pressure_namespace")
+              "profile_peak_vram_bytes_by_rank", "profile_pressure_namespace",
+              *("profile_" + key for key in (_VRAM_BASELINE, *_VRAM_BOUNDARIES)))
     projected = {key: report[key] for key in fields if key in report}
     if _selected_hash_full_history(report):
         projected["execution_selection"] = {"selected": "hash_full_history"}
@@ -1261,6 +1290,11 @@ def export_profiles(graph, inventory, topology, baseline, capacity, registry, ev
         evidence_payload["rank_slots_version"] = _RANK_SLOTS_VERSION
     data = _canonical(evidence_payload)
     entry = verify_evidence(data)
+    balanced, candidate = (entry["profiles"][key] for key in _PRESETS)
+    if candidate["bfs_seconds"] > balanced["bfs_seconds"] * maxmemory_slowdown_limit() and (
+            _guarded_profile_peak(balanced, candidate) is None
+            or len(devices) > 1 and _NCCL_RUNTIME not in entry["runtime"]):
+        raise ValueError("PROFILE_REGISTRY_CAPACITY_TOO_SLOW")
     registry = _path(Path(registry).resolve())
     evidence = _path(evidence_dir) / (entry["evidence_sha256"] + ".json")
     with _catalog_lock(registry):
