@@ -6086,13 +6086,14 @@ def _cohort_comparison(original, wider, offer, record):
 
 
 def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence):
-    from .resident_route import resident_offers
+    from .resident_route import price_repeated_axis, resident_offers
 
     start = monotonic()
     initial_seconds = evidence["seconds"]
     attempted = set()
     measured = {row["candidate"] for row in evidence["attempts"]}
     history = []
+    accepted = []
     snapshots = {}
     while monotonic() < deadline:
         choices = []
@@ -6103,7 +6104,7 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
             # Do not re-buy an arm at a geometry that was already observed.
             attempted.add((current, offer["current_batch"]))
             if (trials, target) not in attempted:
-                choices.append((offer, trials, target))
+                choices.append((price_repeated_axis(evidence, offer, accepted), trials, target))
         if not choices:
             break
         # The less favorable of the two models sets the net value.
@@ -6148,6 +6149,7 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
             # A later non-winning reverse probe on another geometry must
             # not erase the actual source of the active program or batch.
             snapshots[field] = record
+            accepted.append((offer, evidence["attempts"], other["attempts"]))
             selected = winner
             evidence = dict(other, candidates=evidence["candidates"], excluded=evidence.get("excluded", {}),
                             dense_plan_recipes=evidence["dense_plan_recipes"],
