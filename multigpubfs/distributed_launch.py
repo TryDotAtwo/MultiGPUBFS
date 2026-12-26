@@ -972,9 +972,11 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             soft_deadline = (soft_deadline_capable and preset == 'balanced' and not save_all_states
                              and certified_layers is None)
 
-            def collect(key, target, depth, arm_end):
+            def collect(key, target, depth, arm_end, *, live_budget=None):
                 nonlocal first_counts, fastest, counts_label, remaining_bytes, archive_recovery
                 if key not in environments and local_probe is not None:
+                    if live_budget is not None:
+                        return local_probe(key, target, depth, arm_end, live_budget=live_budget)
                     return local_probe(key, target, depth, arm_end)
                 cutoff = time.perf_counter() + max(0.0, arm_end - time.monotonic())
                 cooperative = (soft_deadline and depth is not None
@@ -1102,6 +1104,12 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 if local_probe is not None and not schedule and not save_all_states:
                     options['capacity_inventory'] = inventory
                     options['local_orbits'] = tuple(k for k in candidates if k not in environments)
+                    if getattr(local_probe, 'retain_live', False):
+                        # Same-host orbit trials are owned by rank zero. Keep
+                        # the directory on the output volume for atomic rename.
+                        collect.live_domains = {k: local_probe.live_domains[k] for k in options['local_orbits']
+                                                if k in local_probe.live_domains}
+                        options.update(fixed_orbits=tuple(collect.live_domains), pilot_directory=counts_output.parent)
             selected, evidence = compare(
                 graph, candidates, preset, time.monotonic() + max(0.0, end - time.perf_counter()), collect,
                 first_probe=next(iter(getattr(local_probe, "live_domains", ())), None)

@@ -386,6 +386,14 @@ class Cluster:
         return f"{socket.gethostbyname(self.placement.host)}:{self.placement.packet_port}"
 
     def _run(self, job, output):
+        from contextlib import ExitStack
+
+        # The coordinator's held traversal must outlive portfolio selection,
+        # including the final production admission and the rank rendezvous.
+        with ExitStack() as pilots:
+            return self._run_job(job, output, pilots)
+
+    def _run_job(self, job, output, pilots):
         if job["mode"] == "native-delivery":
             from .native_assets import index_path, prepare_cluster_runtime
 
@@ -1177,15 +1185,21 @@ class Cluster:
                     candidates = order_execution_candidates(candidates, rotations, preset=preset,
                                                             live_domains=live_domains)
                     candidates = prioritize_dihedral_capacity(candidates, orbit_requests, preset, env)
+                    orbit_result = None
                     if orbit_requests:
                         from ._topspin import traverse as orbit_traverse
                         from .gpu_memory import sample_local_peak
+                        from .production_selection import LocalPilotResult
 
-                        def local_probe(key, target, depth, end):
+                        if rank == 0 and live_domains and not save_all_states and not job["max_seconds"]:
+                            orbit_result = LocalPilotResult(pilots, output)
+
+                        def local_probe(key, target, depth, end, *, live_budget=None):
                             with sample_local_peak(orbit_devices, env) as measured:
                                 report = orbit_traverse(
                                     graph, target, native, env, orbit_devices,
-                                    dict(orbit_requests[key], max_seconds=None, pilot_layers=depth + 1), pilot_deadline=end,
+                                    dict(orbit_requests[key], max_seconds=None, pilot_layers=depth + 1,
+                                         live_budget=live_budget), pilot_deadline=end,
                                 )
                             if measured.get("samples", 0) >= 3 and not measured.get("error"):
                                 report.update(
@@ -1195,8 +1209,11 @@ class Cluster:
                                     physical_peak_bytes_by_rank=measured["peak_bytes_by_rank"],
                                     physical_baseline_bytes_by_rank=measured["baseline_bytes_by_rank"],
                                 )
+                            if live_budget is not None and orbit_result is not None:
+                                orbit_result.capture_capacity(graph, key, target, report, fixed_completion=True)
                             return report
                         local_probe.live_domains = live_domains
+                        local_probe.retain_live = bool(live_domains and not save_all_states and not job["max_seconds"])
                     else:
                         local_probe = None
                     can_profile = (pilot_refusal is None and len(candidates) > 1 and enough_time
@@ -1454,6 +1471,7 @@ class Cluster:
                     if selected in orbit_requests:
                         return self._dispatch_same_host_orbit(
                             graph, output, native, env, orbit_devices, orbit_requests[selected], prefix, execution,
+                            retained=orbit_result,
                         )
                     geometry = choice.get("geometry") if selected == choice["selected"] else None
                     if geometry is None and selected in geometry_challengers:
@@ -2050,7 +2068,7 @@ class Cluster:
         self._csr_resident_artifacts = None
 
     def _dispatch_same_host_orbit(self, graph, output, native, env, devices, orbit, prefix, execution=None, *,
-                                  admit=None):
+                                  admit=None, retained=None):
         from ._topspin import FrontierUnavailable, traverse
         from .execution_selection import confirms_execution
 
@@ -2073,7 +2091,10 @@ class Cluster:
         try:
             if admit is not None:
                 orbit = admit()
-            report = traverse(graph, output, native, env, devices, orbit)
+            report = (retained.publish(execution) if retained is not None and execution is not None
+                      and execution.get("final_round_skipped") == "COMPLETE_FIXED_DOMAIN" else None)
+            if report is None:
+                report = traverse(graph, output, native, env, devices, orbit)
         except FrontierUnavailable as error:
             self.store.put(label, {"complete": False, "reason": str(error)})
             return refused(str(error))

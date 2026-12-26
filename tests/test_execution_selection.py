@@ -384,7 +384,7 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(
             assert live_budget["domain"] == reachable
             assert live_budget["observe"] < end
             complete = depth == _LAYER_CAPACITY - 1
-            row = dict(_prefix_report(33 if complete else depth, 0.2),
+            row = dict(_prefix_report(33 if complete else depth, 0.2), backend="dihedral_dense_frontier",
                        graph_digest=graph.digest(), orbit_full_domain_allocation=allocation,
                        topspin_rank_domain=domain, orbit_full_domain_certified=full,
                        orbit_reachable_states=reachable)
@@ -406,7 +406,24 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(
         )
         assert selected == "fixed" and decision["speed_status"] == "UNVERIFIED"
         require_native_selection(decision, dict.fromkeys(candidates, True))
-        assert pilot.publish(decision)["layer_sizes"] == _layers(33)
+        if challengers:
+            published = pilot.publish(decision)
+        else:
+            from types import SimpleNamespace
+            from multigpubfs import _topspin
+            from multigpubfs.cluster import Cluster
+
+            monkeypatch.setattr(_topspin, "traverse", lambda *args: pytest.fail("replayed held BFS"))
+            messages = {"job/orbit-ready/1": True}
+            coordinator = SimpleNamespace(
+                placement=SimpleNamespace(rank=0, world=2),
+                store=SimpleNamespace(put=messages.__setitem__, get=messages.__getitem__),
+                _release_traversal_memory=lambda: None)
+            published = Cluster._dispatch_same_host_orbit(
+                coordinator, graph, tmp_path / "out", None, {}, (0, 1), {}, "job/", decision, retained=pilot)
+            assert messages["job/orbit-done"] == {"complete": True}
+            assert published["execution_selection"]["production_result_source"] == "COMPLETED_UNRATED_LOCAL_PILOT"
+        assert published["layer_sizes"] == _layers(33)
         if preset == "balanced":
             assert calls == [("fixed", _LAYER_CAPACITY - 1)]
         else:
