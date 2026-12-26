@@ -267,24 +267,93 @@ def _execution_graph_plan(native, env, graph_path, directory, inventory, shards,
     return result
 
 
+class _PlanCost:
+    """Use completed graph-plan calls to price one more dependent query.
+
+    The first request supplies its own reference. There is no native
+    traversal rate until an actual launch returns. Reserve enough time
+    for the mandatory rechecks in the observed slowest query scenario.
+    The caller's deadline remains the only hard time limit.
+    """
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.slowest = 0.0
+
+    def fits(self, calls):
+        return self.deadline - time.monotonic() > calls * self.slowest
+
+    def query(self, *args, dependents=0):
+        if not self.fits(1 + dependents):
+            return None
+        start = time.monotonic()
+        result = _execution_graph_plan(*args)
+        self.slowest = max(self.slowest, time.monotonic() - start)
+        return result
+
+
+def _hash_work_geometries(graph, admission, inventory, sizing):
+    """Propose work boundaries. Every new shape still needs its own admission.
+
+    The producer visits one slot per labelled child. The thread limit is
+    only an upper bound on a simultaneous wave. The old queue capacity
+    describes *this* plan, even when a new admission changes that capacity.
+    Destinations can concentrate all sources on one owner. Size an
+    alternative at the L2 crossing of its raw state rows. Shards may be
+    skewed and other arrays compete for cache. This predicts no speed.
+    """
+    ranks = admission.get('rank_plans') or ()
+    degree = graph.generator_count
+    shards = sizing['target_shards']
+    if (not degree or not inventory or len(ranks) != len(inventory)
+            or any(p.get('shards') != shards or p.get('history_algorithm', 'HASH') != 'HASH'
+                   or type(p.get('batch')) is not int or p['batch'] <= 0 for p in ranks)):
+        return ()
+    batch = min(row['batch'] for row in ranks)
+    limits = [batch]
+    if all(type(p.get('queue_capacity')) is int and p['queue_capacity'] >= degree for p in ranks):
+        limits.append(min(p['queue_capacity'] for p in ranks) // degree)
+    if all(type(d.get(k)) is int and d[k] > 0 for d in inventory for k in ('sm_count', 'threads_per_sm')):
+        limits.append(max(1, min(d['sm_count'] * d['threads_per_sm'] for d in inventory) // degree))
+    cache_rows = None
+    if (all(type(d.get('l2_bytes')) is int and d['l2_bytes'] > 0 for d in inventory)
+            and all(type(p.get(k)) is int and p[k] > 0 for p in ranks for k in ('elements', 'state_bytes'))):
+        cache_rows = min(d['l2_bytes'] // (p['elements'] * p['state_bytes']) for d, p in zip(inventory, ranks))
+        if cache_rows:
+            limits.append(max(1, cache_rows // degree))
+    ceiling = 1 << (sizing['minimum_shard_segment_budget'].bit_length() - 1)
+    shapes = {}
+    for rows in sorted({min(limit, batch) for limit in limits}, reverse=True):
+        if rows != batch:
+            shapes[shards, rows] = None
+        if cache_rows:
+            live = len(ranks) * rows * degree
+            if sizing.get('global_peak_bank_bound') is not None:
+                live = min(live, sizing['global_peak_bank_bound'])
+            required = max(1, (live + cache_rows - 1) // cache_rows)
+            count = min(ceiling, 1 << (required - 1).bit_length())
+            if count > shards:
+                shapes[count, rows] = None
+    return tuple(shapes)
+
+
 def execution_geometry_arms(graph, native, baseline, env, inventory, deadline, *, scratch=None):
     """Expand a segmented hash recipe around its hardware-admitted geometry."""
     from dataclasses import replace
 
-    from .hardware_profiles import small_permutation_workload
+    from .hardware_profiles import small_matrix_workload, small_permutation_workload
     from .process_control import ProfileBudgetExpired, profile_budget
     from .shard_policy import LOCAL_SHARD_TARGET, choose_segmented_shards
 
     started = time.monotonic()
     options = baseline.memory.launch_options
-    if (not inventory or deadline - started < 10 or baseline.memory.backend != 'segmented24'
+    if (not inventory or deadline <= started or baseline.memory.backend != 'segmented24'
             or env.get('MGBFS_EXPERIMENTAL_SEGMENTED24') != '1'
             or any(key in options for key in ('shards', '_batch'))
-            or small_permutation_workload(graph, inventory)):
+            or small_permutation_workload(graph, inventory) or small_matrix_workload(graph, inventory)):
         return {}
 
-    # Leave almost all of the same startup deadline for real comparisons.
-    end = min(deadline, started + min(4, (deadline - started) / 10))
+    price = _PlanCost(deadline)
     default_rows = str(LOCAL_SHARD_TARGET)
     target = int(env.get('MGBFS_SEGMENT_SHARD_TARGET_ROWS', default_rows))
     segment_rows = int(env.get('MGBFS_SEGMENT_ROWS', env.get('MGBFS_SEGMENT_MAX_ROWS', default_rows)))
@@ -294,8 +363,8 @@ def execution_geometry_arms(graph, native, baseline, env, inventory, deadline, *
         definition = directory / 'graph.json'
         definition.write_text(graph.to_json(), encoding='utf-8')
         try:
-            with profile_budget(end):
-                admission = _execution_graph_plan(native, env, definition, directory, inventory, 1)
+            with profile_budget(deadline):
+                admission = price.query(native, env, definition, directory, inventory, 1)
                 if admission is None:
                     return {}
                 sizing = choose_segmented_shards(
@@ -304,22 +373,20 @@ def execution_geometry_arms(graph, native, baseline, env, inventory, deadline, *
                 )
                 shards = sizing['target_shards']
                 if shards != 1:
-                    admission = _execution_graph_plan(native, env, definition, directory, inventory, shards)
+                    admission = price.query(native, env, definition, directory, inventory, shards, dependents=1)
                     if admission is None:
                         return {}
         except (ProfileBudgetExpired, subprocess.TimeoutExpired):
             return {}
 
-    batch = min(row['batch'] for row in admission['rank_plans'])
-    shard_ceiling = 1 << (sizing['minimum_shard_segment_budget'].bit_length() - 1)
-    wider = min(2 * shards, shard_ceiling)
-    geometries = dict.fromkeys((count, rows) for rows in (max(1, batch // 2), max(1, batch // 4))
-                                for count in (shards, wider))
+    geometries = _hash_work_geometries(graph, admission, inventory, sizing)
+    # Keep the reference and its preflight together. Count only observed
+    # admission costs, never a fraction of the caller's time.
     return {
         f'hash_geometry_{count}_{rows}': replace(baseline, memory=replace(
             baseline.memory, launch_options=dict(options, shards=count, _batch=rows),
         ))
-        for count, rows in geometries if (count, rows) != (shards, batch)
+        for calls, (count, rows) in enumerate(geometries, start=2) if price.fits(calls)
     }
 
 
@@ -347,7 +414,8 @@ def compact_hash_group_geometry(graph, native, environments, inventory, deadline
     control = group[0]
     baseline = environments[control]
     started = time.monotonic()
-    if len(inventory) < 2 or deadline - started < 2:
+    price = _PlanCost(deadline)
+    if len(inventory) < 2 or deadline <= started:
         return None
     with tempfile.TemporaryDirectory(prefix='execution-compact-', dir=scratch) as temporary:
         directory = Path(temporary)
@@ -355,7 +423,7 @@ def compact_hash_group_geometry(graph, native, environments, inventory, deadline
         definition.write_text(graph.to_json(), encoding='utf-8')
 
         def plan(key, shards, batch=None):
-            result = _execution_graph_plan(native, environments[key], definition, directory, inventory, shards, batch)
+            result = price.query(native, environments[key], definition, directory, inventory, shards, batch)
             slots = 3 if key == COMPACT_CAROUSEL_ARM else 1
             if result is None or len(result['rank_plans']) != len(inventory):
                 return None
@@ -367,9 +435,9 @@ def compact_hash_group_geometry(graph, native, environments, inventory, deadline
             return result
 
         try:
-            with profile_budget(min(deadline, started + 2)):
+            with profile_budget(deadline):
                 seed = plan(control, 1)
-                if seed is None:
+                if seed is None or not price.fits(1):
                     return None
                 shards = choose_segmented_shards(
                     graph, seed, bitmap=False, env=baseline,
