@@ -1,0 +1,83 @@
+name: Committed pilot pricing and callback
+on:
+  push:
+    branches: [validation/bfs-committed-pace-782e5f14]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Exercise the actual callback and independently price its observations
+        run: |
+          python3 - <<'PY'
+          from multigpubfs.pilot_value import completion_decision,completion_retry,_Pace,_live_policy
+          from multigpubfs import _topspin as worker
+          import json
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          sizes=[1]*81
+          stamps=[i/20 for i in range(81)]
+          def show(name,data):
+              print("BFS",name,json.dumps(data, sort_keys=True,default=str)[:930],flush=True)
+          for live,domain,remaining in [(False,100,32),(True,10000,32),(True,100,32),(True,100,1.5)]:
+              reason={}
+              choice=completion_retry(sizes,stamps,domain,5.,remaining,0. if live else 6.,live=live,diagnostics=reason)
+              show(f"RETRY {live} {domain} {remaining}", choice or reason)
+          for domain in [30,96,20000]:
+              d=completion_decision([1]*17,[i/32 for i in range(17)],domain,1.,3.,remaining=18.,screening_cost=4.)
+              show(f"FRESH {domain}",d)
+          # Numerical integration conditional on the only observable, not a hidden speed.
+          for p in [_Pace(1,.05,.95,"rows"),_Pace(2,.1,1.9,"rows")]:
+              cap,saving=32.,5.
+              low,high=p.continue_interval(cap,saving)
+              for d in [0.,high,cap]:
+                  # Uniform quantile of the predictive X distribution.
+                  n=100000
+                  expected=0.
+                  for j in range(n):
+                      x=p.a*((1-(j+.5)/n)**(-1/p.k)-1)
+                      if x>=cap or x>d:
+                          expected-=min(x,cap)
+                      else:
+                          tail=p.b*(1+x/p.a)
+                          miss=(tail/(tail+cap-x))**(p.k+1)
+                          expected+=saving-(saving+cap)*miss
+                  show("INTEGRAL",[p.k,d,p.gain_through(d,cap,saving),expected/n])
+                  assert abs(p.gain_through(d,cap,saving)-expected/n)<(saving+cap)/n*3
+          def callback(next_time,fragment=False):
+              clock=[0.]
+              calls=[]
+              def native(*args):
+                  layers,result,cancel,committed=args[6],args[11]._obj,args[12],args[-1]
+                  for i in range(len(sizes)):
+                      layers[i]=1
+                      result.states=result.layer_count=i+1
+                      committed[i]=i*50000000
+                      clock[0]=1.+i/20
+                      assert cancel(None)==0
+                  if fragment:clock[0]+=.02
+                  calls.append(cancel(None))
+                  calls.append(cancel(None))
+                  layers[81]=1
+                  result.states=result.layer_count=82
+                  committed[81]=4000000000+int(next_time*1e9)
+                  clock[0]=5.+next_time
+                  calls.append(cancel(None))
+                  return 0
+              req=dict(library="fixture",n=3,mode="dense",devices=[0],ring_capacity=1,
+                       rotation_moves=[[1,2,0]],orbit_kind="dihedral",max_seconds=None,
+                       pilot_layers=128,rank_domain=100,pilot_soft_deadline=37.,
+                       live_budget=dict(start=0.,domain=100,screening_cost=0.,observe=5.01 if fragment else 5.))
+              with patch.object(worker.ct,"CDLL",return_value=SimpleNamespace(mgbfs_dihedral_traverse_v2=native)), \
+                   patch.object(worker.time,"monotonic",side_effect=lambda:clock[0]):
+                  row=worker._native_call(req)
+              show("CALLBACK",[next_time,fragment,calls,row["live_decision"]])
+          callback(.05)
+          callback(3.)
+          callback(.05,True)
+          PY

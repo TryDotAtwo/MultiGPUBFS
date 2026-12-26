@@ -616,6 +616,8 @@ def _native_call(request):
     live = request.get("live_budget") if pilot_end is not None else None
     decision = None
     pending_layer = None
+    last_commit = 0
+    last_wall = None
     if live:
         hard_end = pilot_end
         pilot_end = min(hard_end, live["observe"])
@@ -626,15 +628,22 @@ def _native_call(request):
 
     @_Cancel
     def cancel(_):
-        nonlocal deadline, pilot_end, live, decision, pending_layer
+        nonlocal deadline, pilot_end, live, decision, pending_layer, last_commit, last_wall
         now = time.monotonic()
+        # The native loop polls both on commit and inside a tile. Work in
+        # an unfinished layer cannot be credited as a saved prefix.
+        fresh = live and result.layer_count > last_commit
+        if fresh:
+            last_commit = result.layer_count
+            last_wall = now - live["start"]
         # Tile-level cancellation polls can repeat at the same layer.
         # Only a newly committed layer supplies the second observation.
         if pending_layer is not None and result.layer_count > pending_layer:
             elapsed_ns = committed[pending_layer] - committed[pending_layer - 1]
             pending_layer = None
             decision["next_layer_seconds"] = elapsed_ns / 1e9
-            if not 0 < elapsed_ns / 1e9 <= decision["next_layer_limit_seconds"]:
+            if not (0 < elapsed_ns and decision["next_layer_min_seconds"] <= elapsed_ns / 1e9
+                    <= decision["next_layer_limit_seconds"]):
                 decision["followup"] = "STOP"
                 return 1
             decision["followup"] = "EXTEND" if now < pilot_end else "DEADLINE"
@@ -644,14 +653,14 @@ def _native_call(request):
             config, live = live, None
             try:
                 count = result.layer_count
-                if (committed is not None and count <= len(layers)
+                if (last_wall is not None and committed is not None and count <= len(layers)
                         and config["domain"] == (request.get("orbit_reachable_states") or request["rank_domain"])
                         and result.states == sum(layers[:count])):
                     diagnostics = {}
                     decision = completion_retry(
                         layers[:count], [t / 1e9 for t in committed[:count]], config["domain"],
-                        now - config["start"], hard_end - now, config["screening_cost"], live=True,
-                        diagnostics=diagnostics)
+                        last_wall, hard_end - now, config["screening_cost"], live=True,
+                        diagnostics=diagnostics, observe=bool(fresh))
                     if decision:
                         pilot_end = min(hard_end, now + decision["seconds"])
                         if decision["decision"] == "CHECK_NEXT_LAYER":
@@ -659,6 +668,7 @@ def _native_call(request):
                     else:
                         decision = diagnostics
                     decision["layer_count"] = count
+                    decision["at_commit"] = bool(fresh)
                 else:
                     decision = dict(decision="INVALID_COMMIT_EVIDENCE", layer_count=count)
             except Exception as error:
