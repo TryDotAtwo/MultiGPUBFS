@@ -1,64 +1,19 @@
-name: Inspect planning sources
+name: Trace the automatic budget contract in source history
 on:
   push:
     branches: [validation/read-choices-evidence-43f06667]
 permissions:
   contents: read
 jobs:
-  source:
+  origin:
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 0
           persist-credentials: false
+          fetch-depth: 0
       - run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import subprocess as sp, re
-          def git(*args):
-              return sp.check_output(["git", *args],text=True,errors="replace")
-          def out(*items):print("AUD",*items)
-          base=git("rev-parse","HEAD^").strip()
-          for substr in ("max_seconds / 3","AUTO_SELECTION_SECONDS = 110","max_seconds//3","def compile_synchronized(","maximum_candidates=128","MGBFS_DENSE_XOR_PULL","AFFINE_LAYOUT_NO_SMALLER_DELTA_PROGRAM","def _automatic_affine_layout","class AffineLayoutHardware","def _automatic_central_layout","def _physical_candidates","def match_lrx("):
-              log=git("log","-S"+substr,"--format=%h %s",base,"--","multigpubfs")
-              out("SEARCH",substr, log.replace("\n"," | ")[:620])
-          for path,tokens in {
-          "multigpubfs/physical_coordinates.py":r"tile_load_cost:|word_load_cost:|lane_shuffle_cost:|network_byte_cost:|bit_shuffle_cost:|peer_group_cost:|program_words|sorted\(votes|proposed.total|work > 2",
-          "multigpubfs/launch.py":r"tuning_budget=|tuning_ceiling=|allow_specialized=backend",
-          "multigpubfs/memory_admission.py":r"MAX_DENSE_PULL_WORKSPACE_BYTES =|automatic_affine_layout\(|layout = compile_delta_layout|hardware = AffineLayoutHardware|maximum_dimension=|MIXED_.*LIMIT",
-          "multigpubfs/api.py":r"automatic_selection_seconds\(|analysis_available\(|compile_traversal_coordinates\(|analysis_deadline =|discovery_budget =",
-          "multigpubfs/autotune.py":r"\.0625|specialized_eligible=|pilot_wall_seconds=|pilot_layers=|pilot_shards|budget/3",
-          "multigpubfs/owner_layout_evidence.py":r"0\.55|0\.065|4096|seconds / 3",
-          "multigpubfs/orbit_actions.py":r"maximum_|limit|budget|[0-9]_000",
-          "multigpubfs/affine_coordinates.py":r"2_000_000|maximum_dimension=|1_000_000",
-          "multigpubfs/transport_evidence.py":r"4096|_MIN_WORK|_MIN_|\b0\.",
-          "multigpubfs/central_layout.py":r"\[:|[0-9]_000|maximum_|1 << ",
-          "multigpubfs/execution_selection.py":r"_PILOT_DEPTH\b|0\.45|4096|\.55|0.065|<= 32\b|> 32\b|_observation_depth\(",
-          "crates/mgbfs-runtime/src/segmented_strategy.rs":r"INITIAL_TRIALS|SENDER_PREFILTER_MIN_REMOTE|ilog2\(\) >=|<= push_work|[0-9]+ \* pull_work|\.min\(8\)",
-          "crates/mgbfs-runtime/src/segmented_distributed_native/dense.rs":r"minimum_density_divisor|32 \* 1024 \* 1024|\bworld / 2",
-          "cuda/segmented_batch_route.cu":r"dense_endpoint_product_ranks|\b256\b.*stream|kDensePrefilterSlots\b",
-          }.items():
-              if not Path(path).exists():continue
-              for line in git('blame','-l',base,'--',path).splitlines():
-                  fields=re.match(r"^(\S+)\s+\(.*?\s+(\d+)\) (.*)$",line)
-                  if fields and re.search(tokens,fields[3]):
-                      out('BL',path,fields[2],fields[1][:12],fields[3].strip()[:146])
-          for filename in git("ls-files").splitlines():
-              p=Path(filename)
-              if not p.is_file() or p.stat().st_size>4_000_000:continue
-              if p.suffix not in {'.md','.rst','.py','.rs','.cpp','.cu','.cuh','.sh','.txt','.yml','.yaml','.toml'}:continue
-              for i,line in enumerate(p.read_text(errors='replace').splitlines(),1):
-                  if not line.strip() or len(line)>3000 or re.search('token|password|secret|credential|private.key|github_pat',line,re.I):continue
-                  if p.suffix in {'.md','.rst'} or filename.startswith("tests/"):
-                      if re.search(r"(?:synchronized_coordinates|compile_synchronized|(?:4096|500[,_ ]?000|100[,_ ]?000).*(?:component|position|symmetr|generator|permutation)|(?:component|position|symmetr|permutation|generator).*(?:4096|500[,_ ]?000|100[,_ ]?000)|\bone.third\b|\b110\s*(?:с|sec|s\b)|max_seconds\s*//?\s*3|maximum_candidates|\b[Qq]\s*[- ]?(?:layout|model)|compile_affine_layout|physical_coordinates|AFFINE_LAYOUT_NO_SMALLER_DELTA_PROGRAM|tile_load_cost|UNMEASURED_RELATIVE_MODEL)",line,re.I):
-                          out("DOC",filename,i,line.strip()[:236])
-                  elif re.search(r"\b(match_lrx|allow_specialized|compile_traversal_coordinates|automatic_selection_seconds|compile_synchronized|automorphism\w*|.*_symmetr(?:y|ies)|.*centralizer.*|.*_isomorph\w*|layout_from.*|automatic_affine_coordinates|experiment_price)\b",line):
-                      out("CALL",filename,i,line.strip()[:142])
-                  if filename.startswith(("kaggle/","experiments/","scripts/","benchmarks/",".github/","examples/","docker/")) or filename=="setup.py":
-                      if re.search(r"^(?:def |class ).*(?:policy|choose|tune|select|filter|plan|fast|switch|threshold)|4096|\bsm_?86\b|(?:\b3060|H100|A100)\b|hardware_profile|\b110\b|(?:max_seconds|pilot_.*|generator_count|n\b|gpu_count)\s*(?:[><=]|//?\s*3)|\b(?:if|elif) .*(?:lrx|rapaport|matrix|UT\b)|^(?:\s{0,4})(?:MGBFS_|MAX_|MIN_|(?:STEPS|BATCH|WIDTH|LIMIT))",line,re.I):
-                          out("EX",filename,i,line.strip()[:140])
-          out("TOTAL",base)
-          
-          PY
+          git log '43f06667bf0dd948d947edab4425207f2b3f8bf7' --format='HISTORY %h %aI %an %s' -- docs/active-goal.md
+          git blame -L 9,9 '43f06667bf0dd948d947edab4425207f2b3f8bf7' -- docs/active-goal.md | cut -c1-260
+          git log '43f06667bf0dd948d947edab4425207f2b3f8bf7' -G'110 (с|seco)|AUTO_SELECTION_SECONDS = 110|110-second|110s (cap|limit)' --format='BUDGET %h %aI %an %s' -- '*.md' 'multigpubfs/*.py'
+          git grep -nEI '110 (сек|с |seco)|110-second|110s (cap|limit)' '43f06667bf0dd948d947edab4425207f2b3f8bf7' -- '*.md' | cut -c42-260 | head -60
