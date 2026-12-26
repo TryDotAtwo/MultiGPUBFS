@@ -55,7 +55,7 @@ def install(end, config, gpu):
     envs, libraries = {}, {}
     for name in BOTH:
         index = json.loads((ROOT / name / "site/multigpubfs/native_assets.json").read_text())
-        if config.get("axis") not in ("cuda", "paths") and index != candidate:
+        if config.get("axis") not in ("cuda", "paths", "cli") and index != candidate:
             raise RuntimeError("nonmatching component indexes")
         manager = AssetManager(index, cache_path() if public and gpu else ROOT / "assets")
         cuda, common = index["production"]["86"], index["common"]
@@ -273,15 +273,16 @@ def paired(envs, end, libraries, config):
             run(args, end, env=env, cwd=cwd)
             path = cwd / (key + ".json")
             row = json.loads(path.read_text())
+            loaded = config.get("cli_by_side", {}).get(name, config["new_cli_sha256"])
             if external:
                 agreed = row.get("cluster_artifacts") or {}
                 if (agreed.get("world") != row.get("gpus") or agreed.get("scope") != "rank_agreement"
                         or agreed.get("cuda_library_sha256") != libraries[name]
-                        or agreed.get("native_sha256") != config["new_cli_sha256"]):
+                        or agreed.get("native_sha256") != loaded):
                     raise RuntimeError("mismatched external native identities")
             # Direct ctypes frontier calls report the shared object alone.
             # Other installed native launches report the binary as well.
-            if not analytic(row) and (permutation or config.get("axis") == "cuda"):
+            if not analytic(row) and (permutation or config.get("axis") in ("cuda", "cli")):
                 if not row.get("cuda_library_sha256"):
                     raise RuntimeError("no resolved kernel in GPU report")
                 if not row.get("native_sha256") and not (permutation and
@@ -289,7 +290,6 @@ def paired(envs, end, libraries, config):
                     raise RuntimeError("no binary identity for executable route")
             if row.get("cuda_library_sha256") and row["cuda_library_sha256"] != libraries[name]:
                 raise RuntimeError("loaded another CUDA library")
-            loaded = config["new_cli_sha256"]
             if row.get("native_sha256") and row["native_sha256"] != loaded:
                 raise RuntimeError("loaded another executable")
             audit = row["audit"] if permutation else verify(path, dimension, modulus)

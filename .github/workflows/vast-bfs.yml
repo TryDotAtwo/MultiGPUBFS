@@ -7,9 +7,9 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: 73ad80130852292b7488c46724ff6a89cf1dc872
-  AFTER_SHA: 2e3141b422899e72eb1f93bb72c77a5d1f60f5e5
-  PAIR_AXIS: cuda
+  BEFORE_SHA: 2e3141b422899e72eb1f93bb72c77a5d1f60f5e5
+  AFTER_SHA: f86e924d1caafae6ec4bbfe612f14d0682a0d10b
+  PAIR_AXIS: cli
   PAIR_WORKLOAD: unitriangular
   PAIR_DIMENSION: '5'
   PAIR_MODULUS: '11'

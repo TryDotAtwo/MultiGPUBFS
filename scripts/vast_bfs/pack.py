@@ -83,7 +83,7 @@ def make(root, dest):
     stage.mkdir(parents=True)
     spec = {"image": image()}
     axis = os.environ.get("PAIR_AXIS", "policy")
-    if axis not in ("policy", "cuda", "paths"):
+    if axis not in ("policy", "cuda", "paths", "cli"):
         raise ValueError("unknown comparison axis")
     spec["axis"] = axis
     workload = os.environ.get("PAIR_WORKLOAD", "unitriangular")
@@ -97,7 +97,7 @@ def make(root, dest):
     if workload == "unitriangular":
         spec["case"] = [int(os.environ["PAIR_DIMENSION"]), int(os.environ["PAIR_MODULUS"])]
     inputs = ["git", "ls-tree", "HEAD", "--", "crates", "Cargo.toml", "Cargo.lock", ".cargo"]
-    if axis == "paths":
+    if axis in ("paths", "cli"):
         # The paired change is entirely in the planner, host code and CLI.
         inputs = ["git", "ls-tree", "HEAD", "--", "cuda"]
         spec["cli_by_side"] = {}
@@ -136,13 +136,14 @@ def make(root, dest):
             minimum = index["driver_minimum"]
             if name == "before":
                 reference = index
-            if axis == "paths":
+            if axis in ("paths", "cli"):
                 profile, library = installed_cuda(source, archive, index)
                 spec["cli_by_side"][name] = profile[2]
+                held = (profile[1], library, profile[0] if axis == "cli" else None)
                 if name == "before":
-                    shared = (profile[1], library)
-                elif shared != (profile[1], library):
-                    raise ValueError("path experiment changed the common or CUDA component")
+                    shared = held
+                elif shared != held:
+                    raise ValueError("executable comparison changed its shared inputs")
             elif axis == "cuda":
                 held, spec["cuda_by_side"][name] = installed_cuda(source, archive, index)
                 if name == "before":
@@ -170,11 +171,11 @@ def make(root, dest):
         shutil.copyfile(HERE.parent / "validation/product_queue_consumer.py", stage / "product_queue_consumer.py")
         spec["product_queue_consumer"] = True
     spec["shared_native"] = axis == "policy"
-    if axis == "paths":
+    if axis in ("paths", "cli"):
         spec["new_cli_sha256"] = spec["cli_by_side"]["after"]
         spec["installation"] = "public-components"
         if len(set(spec["cli_by_side"].values())) != 2:
-            raise ValueError("path pair would exercise one planner twice")
+            raise ValueError("executable comparison would use one binary twice")
     elif axis == "cuda":
         if spec["cuda_by_side"]["before"] == spec["cuda_by_side"]["after"]:
             raise ValueError("CUDA-only pair would load the same library")
@@ -217,7 +218,7 @@ if __name__ == "__main__":
                 or bool(spec.get("product_queue_consumer")) != (os.environ.get("CHECK_PRODUCT_QUEUES") == "true")
                 or (os.environ.get("PAIR_INSTALLATION") == "public-components"
                     and spec.get("installation") != "public-components")
-                or (not spec.get("shared_native") and spec.get("axis") not in ("cuda", "paths"))
+                or (not spec.get("shared_native") and spec.get("axis") not in ("cuda", "paths", "cli"))
                 or hashlib.sha256((destination / "payload.tgz").read_bytes()).hexdigest() != spec["payload_sha256"]):
             raise ValueError("controller preparation mismatch")
         print("REUSED_PARENT_BUNDLE", spec["payload_sha256"])
