@@ -1800,6 +1800,7 @@ class BfsSession:
                             pilot_selection = cold_selection if single_export else None
                             pilot_used = False
                             first_probe_pending = True
+                            footprint_group = None
 
                             def resident_setup(key, end, depth):
                                 nonlocal pilot_selection, resident_inventory
@@ -1965,8 +1966,9 @@ class BfsSession:
 
                             first_archive = save_all_states and self._tune == "auto"
 
-                            def probe(key, target, depth, end, *, live_budget=None, hash_row_ceiling=None):
-                                nonlocal pilot_selection, pilot_used, first_archive, first_probe_pending
+                            def probe(key, target, depth, end, *, live_budget=None, hash_row_ceiling=None,
+                                      route_batch=None):
+                                nonlocal pilot_selection, pilot_used, first_archive, first_probe_pending, footprint_group
                                 sample_archive, first_archive = first_archive, False
                                 sampler = (sample_local_peak(devices, env)
                                            if preset == "maxmemory" or sample_archive else nullcontext({}))
@@ -1991,8 +1993,32 @@ class BfsSession:
                                         memory = arm.memory
                                         if compact_geometry is not None and key in compact_geometry['arms']:
                                             memory = apply_compact_geometry(memory)
+                                        if route_batch is not None:
+                                            if (hash_row_ceiling is None or not allow_selected_only or manual
+                                                    or memory.backend != "permutation_bitmap"
+                                                    or any(k in memory.launch_options for k in ("_batch", "queue_capacity"))):
+                                                raise FrontierUnavailable("EXPLICIT_OR_UNSUPPORTED_ROUTE_GEOMETRY")
+                                            memory = replace(memory, launch_options=dict(
+                                                memory.launch_options, _batch=route_batch))
                                         try:
-                                            resident, arm_inventory = resident_setup(key, end, depth)
+                                            # Price and replay a committed prefix on the exact same
+                                            # group. A cold second launch would confound the map and
+                                            # queue comparison and invalidate the measured startup price.
+                                            if hash_row_ceiling is not None and footprint_group is not None:
+                                                if footprint_group is False:
+                                                    resident, arm_inventory = None, probe_inventory
+                                                else:
+                                                    settings = prepare[key]()
+                                                    if generic_session.owner_pilot_selection(
+                                                            native, devices, settings, resident_inventory,
+                                                    ) != footprint_group:
+                                                        raise FrontierUnavailable("FOOTPRINT_WORKERS_CHANGED")
+                                                    resident, arm_inventory = resident_inventory_for(
+                                                        footprint_group, settings, end, require_warm=True)
+                                            else:
+                                                resident, arm_inventory = resident_setup(key, end, depth)
+                                                if hash_row_ceiling is not None:
+                                                    footprint_group = resident.selection if resident else False
                                         finally:
                                             first_probe_pending = False
                                         soft_profile_deadline = (
@@ -2276,6 +2302,7 @@ class BfsSession:
                                     capacity_inventory=live,
                                     reference_storage=reference_storage if retain_counts else None,
                                     hash_stop_supported=capabilities.get("graph_profile_hash_footprint_v1") is True,
+                                    allow_route_batch=allow_selected_only and retain_counts and not manual,
                                     fixed_orbits=(tuple(orbit_requests) if retain_counts and (
                                         not max_seconds or max_seconds >= startup_budget) else ()),
                                     direct_enumerated=request.automatic and admitted.get("current") is True,
