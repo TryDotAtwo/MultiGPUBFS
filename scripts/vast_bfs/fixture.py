@@ -12,10 +12,27 @@ import tarfile
 import tempfile
 import time
 
-from transport import Remote
+from provider import API, GITHUB
+from transport import START, LostSSH, Remote, signed_input
+
+
+class DisconnectAfterStart(Remote):
+    dropped = False
+    resumed = False
+
+    def call(self, command, end, **options):
+        answer = super().call(command, end, **options)
+        if START in command and "cpu" in command:
+            if not self.dropped:
+                self.dropped = True
+                raise LostSSH("simulate an interrupted acknowledgement after launch")
+            self.resumed = answer.strip()==b"RESUMED"
+        return answer
 
 
 def run(stage):
+    gh = API(GITHUB, os.environ.pop("GH_TOKEN"))
+    artifact = int(os.environ["INPUT_ARTIFACT"])
     with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
         here = Path(tmp)
         for key in ("client", "host"):
@@ -32,7 +49,7 @@ def run(stage):
                         "-o", f"AuthorizedKeysFile={here}/client.pub", "-o", f"PidFile={here}/pid",
                         "-o", "AllowUsers=" + getpass.getuser()], check=True)
         try:
-            client = Remote(getpass.getuser(), ("127.0.0.1", port), here / "client")
+            client = DisconnectAfterStart(getpass.getuser(), ("127.0.0.1", port), here / "client")
             end = time.time() + 450
             if not client.ready(end):
                 raise RuntimeError("test ssh did not authenticate")
@@ -40,7 +57,8 @@ def run(stage):
                 label = "mgbfs-fixture-" + secrets.token_hex(10)
                 output = here / (mode + ".tgz")
                 try:
-                    client.execute(stage, output, label, "fixture", end + 30, end, mode)
+                    client.execute(stage, output, label, "fixture", end + 30, end, mode,
+                                   download=lambda deadline: signed_input(gh, artifact, deadline))
                     if mode == "fail":
                         raise AssertionError("failure lost by SSH")
                 except RuntimeError as error:
@@ -52,6 +70,8 @@ def run(stage):
                     status = json.load(archive.extractfile("status.json"))
                     assert status == {"phase": "start" if mode == "fail" else "finished", "mode": mode}
                     if mode == "cpu":
+                        assert client.dropped and client.resumed
+                        print("EXISTING_WORKER_REATTACHED")
                         meta = json.load(archive.extractfile("source.json"))
                         assert meta["after"] == os.environ["AFTER_SHA"]
                         print("INSTALLED_BOTH_WHEELS", meta["new_cli_sha256"])

@@ -10,7 +10,7 @@ import time
 
 from provider import (API, GITHUB, VAST, POLL, RESERVE, REPO, choose, cost, endpoint, launch_body,
                       number, owned, posted_charge, release, seconds, shape)
-from transport import Remote
+from transport import Remote, signed_input
 
 # 4 traversals of up to 600s, up to 110s selection each, warmups and
 # provisioning. The final three minutes are for retrieving partial results.
@@ -92,7 +92,7 @@ def connect(api, label, contract, offer, key, started, kill_at, limit, trace):
         time.sleep(min(POLL, seconds(end)))
 
 
-def provision(api, label, stage, output, kill_at, limit, key, public, expires=None):
+def provision(api, label, stage, output, kill_at, limit, key, public, expires=None, *, download=None):
     if not 0 < limit <= MAX_RUN_USD:
         raise ValueError("allocation outside the authorized trial")
     begin = int(time.time())
@@ -127,7 +127,8 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
         if not live or live["actual_status"] != "running":
             raise RuntimeError("lost instance before dispatch")
         check_live(live, offer, horizon, limit)
-        client.execute(stage, output / "paired.tgz", label, contract, kill_at, kill_at - FETCH, "gpu")
+        client.execute(stage, output / "paired.tgz", label, contract, kill_at, kill_at - FETCH, "gpu",
+                       download=download)
     finally:
         identity = release(api, label, kill_at + RESERVE, contract=contract,
                            discovery_until=time.time() + OBSERVE_LATE_CREATE)
@@ -186,7 +187,8 @@ def main(command):
             public = " ".join(key.with_suffix(".pub").read_text().split()[:2])
             provision(api, label, root / "bundle", root / "trial", kill_at,
                       number(os.environ["ALLOCATION"]), key, public,
-                      json.loads(Path(".github/vast-bfs.json").read_text())["expires"])
+                      json.loads(Path(".github/vast-bfs.json").read_text())["expires"],
+                      download=lambda end: signed_input(gh, os.environ["INPUT_ARTIFACT"], end))
     elif command == "cleanup":
         # Backup for a killed controller. The independent watcher also
         # reconciles late visibility if the charge was not acknowledged.

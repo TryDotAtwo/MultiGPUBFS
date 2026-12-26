@@ -5,10 +5,11 @@
 
 This controller belongs to MultiGPUBFS. All preparation, SSH and collection
 run in this repository's GitHub Actions jobs. No other repository provides
-credentials or dispatches work. The worker receives only the two project
-wheels, matching CLI, benchmark programs, public manifests and an ephemeral
-SSH public key. It resolves the shared runtime and CUDA library directly
-from pinned public GitHub assets. The worker has no GitHub, HF or Vast
+credentials or dispatches work. The owner sends a short-lived link for the run's input artifact through
+SSH standard input. GitHub serves the two wheels, CLI and public benchmark
+files directly to the worker. The guest verifies the bundle against the
+owner-supplied digest before unpacking it. The CLI resolves the shared
+runtime and CUDA library directly from pinned public GitHub assets. The worker has no GitHub, HF or Vast
 account credential from the controller.
 
 ## Default operation
@@ -16,7 +17,9 @@ account credential from the controller.
 A change to the workflow or its scripts on `codex/prime-orders-delivery`
 runs the no-rental path. It exercises the installed packages and native
 planner over an ephemeral SSH server on the hosted CPU runner. One worker
-exits early to test recovery of an unfinished result. Two independent
+exits early to test recovery of an unfinished result. The other loses the
+acknowledgement of a successful launch. The second SSH session attaches to
+the same process instead of starting another benchmark. Two independent
 Actions jobs exercise the real job timing and a simulated provider.
 The watch job removes the simulated contract after the owner exits
 without publishing a contract ID. A dry run never reports GPU timings.
@@ -81,6 +84,9 @@ per preset and retrieval. A further five minutes are reserved for cleanup.
 - The owner checks machine identity, live prices, the provider's direct
   address/port pair and the running instance timer. It checks the actual
   devices again on the worker. Cleanup checks absence after deletion.
+- The benchmark runs in a detached process group. New SSH connections read
+  its status and retrieve the evidence within the same lease deadline.
+  Connection loss never triggers a second rental.
 - A separate Actions runner observes the owner and can recover without
   its output. The worker also starts a detached timer using Vast's
   [instance-only credential](https://docs.vast.ai/guides/instances/docker-environment).

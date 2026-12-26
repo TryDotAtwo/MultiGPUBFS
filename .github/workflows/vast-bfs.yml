@@ -20,6 +20,7 @@ jobs:
       allocation: ${{ steps.ticket.outputs.allocation }}
       publish: ${{ steps.ticket.outputs.publish }}
       kill_at: ${{ steps.ticket.outputs.kill_at }}
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -49,9 +50,8 @@ jobs:
           fi
       - name: Bind the image and assemble the actual installed-package pair
         run: python3 scripts/vast_bfs/pack.py "$RUNNER_TEMP/bfs-stage"
-      - name: Exercise delivery and recovery over SSH on the hosted CPU runner
-        run: python3 scripts/vast_bfs/fixture.py "$RUNNER_TEMP/bfs-stage"
-      - name: Transfer the checked bundle to the owner job
+      - name: Bind the immutable bundle for the hosted check and the worker
+        id: bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: bfs-input
@@ -61,6 +61,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+      - name: Test direct artifact download and reconnect to a running worker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_ARTIFACT: ${{ steps.bundle.outputs.artifact-id }}
+        run: python3 scripts/vast_bfs/fixture.py "$RUNNER_TEMP/bfs-stage"
       - name: Check this repository's remote access and read the request
         id: ticket
         env:
@@ -109,6 +114,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 74
     env:
+      INPUT_ARTIFACT: ${{ needs.prepare.outputs.artifact }}
       KILL_AT: ${{ needs.prepare.outputs.kill_at }}
       AUTHORIZED: ${{ needs.prepare.outputs.authorized }}
       ALLOCATION: ${{ needs.prepare.outputs.allocation }}

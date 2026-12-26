@@ -13,24 +13,46 @@ from provider import seconds
 
 MAX_RESULT = 32 << 20
 PYTHON = "python3"
-STAGE = r"""
-import hashlib,io,os,pathlib,sys,tarfile
+START = r"""
+import json,os,pathlib,subprocess,sys
 root=pathlib.Path(sys.argv[1])
-instance,kill_at,expected=sys.argv[2:]
-if instance!='fixture':
-    owner,deadline,pid=pathlib.Path('/tmp/mgbfs-timer').read_text().split()
-    if (owner,deadline)!=(instance,kill_at):raise RuntimeError('timer not armed')
+instance,kill_at,digest,size,mode,end=sys.argv[2:]
+if instance!="fixture":
+    owner,deadline,pid=pathlib.Path("/tmp/mgbfs-timer").read_text().split()
+    if (owner,deadline)!=(instance,kill_at):raise RuntimeError("timer not armed")
     os.kill(int(pid),0)
-root.mkdir(mode=0o700)
-raw=sys.stdin.buffer.read()
-if hashlib.sha256(raw).hexdigest()!=expected:raise RuntimeError('payload changed')
-with tarfile.open(fileobj=io.BytesIO(raw),mode='r:gz') as tf:
-    for m in tf:
-        if not m.isfile() or m.name.startswith('/') or '..' in m.name.split('/'):raise ValueError(m.name)
-        path=root/m.name
-        path.parent.mkdir(parents=True,exist_ok=True)
-        path.write_bytes(tf.extractfile(m).read())
-        path.chmod(0o755 if m.name=='mgbfs' else 0o644)
+request=json.load(sys.stdin)
+marker=root/"request"
+identity=json.dumps(sys.argv[2:])
+try:
+    root.mkdir(mode=0o700)
+except FileExistsError:
+    if not root.is_symlink() and marker.read_text()==identity:
+        print("RESUMED")
+        sys.exit(0)
+    raise RuntimeError("job root belongs to another request")
+with (root/"guest.log").open("wb") as log:
+    p=subprocess.Popen([sys.executable,"-u","-c",request["guest"],digest,size,mode,end],cwd=root,
+                       stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+    p.stdin.write((request["url"]+"\n").encode("ascii"))
+    p.stdin.close()
+marker.write_text(identity)
+print("STARTED")
+"""
+CHECK = r"""
+import pathlib,sys
+root=pathlib.Path(sys.argv[1])
+if (root/"exit").exists():
+    if int((root/"exit").read_text())!=0:
+        with (root/"guest.log").open("rb") as stream:
+            stream.seek(max(0,(root/"guest.log").stat().st_size-4096))
+            sys.stderr.buffer.write(stream.read())
+        sys.exit(1)
+    print("FINISHED")
+elif (root/"unpacked").is_file():
+    print("RUNNING")
+else:
+    print("FETCHING")
 """
 COLLECT = r"""
 import io,json,pathlib,sys,tarfile
@@ -102,6 +124,33 @@ def write_evidence(raw, output, mode):
     return status
 
 
+class LostSSH(RuntimeError):
+    pass
+
+
+def signed_input(gh, artifact_id, end):
+    from urllib.error import HTTPError
+    from urllib.parse import urlsplit
+    from urllib.request import Request
+    from provider import GITHUB
+
+    request = Request(f"{GITHUB}artifacts/{int(artifact_id)}/zip",
+                      headers={"Authorization": "Bearer " + gh.token, "User-Agent": "MultiGPUBFS"})
+    # The API opener disables automatic redirects. Only the artifact link
+    # goes to the worker, through standard input. Do not forward headers.
+    try:
+        with gh.opener.open(request, timeout=min(30,seconds(end))):
+            pass
+    except HTTPError as error:
+        location = error.headers.get("Location","")
+        target = urlsplit(location)
+        if (error.code == 302 and target.scheme == "https" and target.hostname
+                and not target.username and not target.password and gh.token not in location):
+            return location
+        raise RuntimeError(f"input artifact redirect HTTP {error.code}") from None
+    raise RuntimeError("missing GitHub input redirect")
+
+
 class Remote:
     def __init__(self, user, address, key):
         host, port = address
@@ -134,24 +183,53 @@ class Remote:
                     if not PRIVATE.search(line):
                         safe = re.sub(rb"(?:[0-9]{1,3}\.){3}[0-9]{1,3}", b"[address]", line[:200])
                         print("Remote diagnostic:", ascii(safe), flush=True)
-                raise RuntimeError(f"remote exit {response.returncode}")
+                error = LostSSH if response.returncode == 255 else RuntimeError
+                raise error(f"remote exit {response.returncode}")
             return result
 
     def ready(self, end):
         return self.call([PYTHON, "-c", "print('ready')"], end) == b"ready\n"
 
-    def execute(self, stage, output, label, instance, kill_at, end, mode):
+    def exchange(self, command, end, *, data=b"", max_bytes=8192):
+        # Only idempotent operations. A lost acknowledgement after START
+        # reattaches to the existing worker. Never run the benchmark twice.
+        while True:
+            try:
+                return self.call(command, min(end,time.time()+90), data=data, max_bytes=max_bytes)
+            except (LostSSH, subprocess.TimeoutExpired):
+                print("RECONNECT", flush=True)
+                time.sleep(min(5,seconds(end)))
+
+    def execute(self, stage, output, label, instance, kill_at, end, mode, *, download):
         root = f"/tmp/{label}"
         binding = json.loads((stage / "binding.json").read_text())
         src = (stage / "payload.tgz").read_bytes()
         if hashlib.sha256(src).hexdigest() != binding["payload_sha256"]:
             raise ValueError("payload binding mismatch")
-        self.call([PYTHON, "-c", STAGE, root, str(instance), str(kill_at), binding["payload_sha256"]],
-                  min(end, time.time() + 180), data=src)
+        provision_end = min(end,time.time()+180)
+        data = json.dumps({"guest": Path(__file__).with_name("guest.py").read_text(),
+                           "url": download(provision_end)}).encode()
+        request = [PYTHON, "-c", START, root, str(instance), str(kill_at), binding["payload_sha256"],
+                   str(len(src)), mode, str(int(end)-10)]
+        outcome = self.exchange(request, provision_end, data=data)
+        if outcome.strip() not in (b"STARTED",b"RESUMED"):
+            raise RuntimeError("unrecognized worker start")
+        print("DETACHED",mode,outcome.decode().strip(),"signed bundle",len(src),flush=True)
+        last = None
         try:
-            self.call([PYTHON, "-u", root + "/worker.py", mode, str(int(end) - 10)], end, max_bytes=1 << 20)
+            while True:
+                state = self.exchange([PYTHON,"-c",CHECK,root],min(end,time.time()+180)).strip()
+                if state not in (b"FETCHING", b"RUNNING", b"FINISHED"):
+                    raise RuntimeError("unknown worker state")
+                if state != last:
+                    print("WORKER", mode, state.decode(), flush=True)
+                    last = state
+                if state == b"FINISHED":
+                    break
+                remaining = seconds(provision_end if state == b"FETCHING" else end)
+                time.sleep(min(15 if mode=="gpu" else 1,remaining))
         finally:
-            raw = self.call([PYTHON, "-c", COLLECT, root], kill_at, max_bytes=MAX_RESULT)
+            raw = self.exchange([PYTHON, "-c", COLLECT, root], kill_at, max_bytes=MAX_RESULT)
             status = write_evidence(raw, output, mode)
             print("RETRIEVED", mode, status["phase"], output.stat().st_size, flush=True)
         if status["phase"] != "finished":
