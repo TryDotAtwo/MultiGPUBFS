@@ -767,7 +767,7 @@ def test_hash_alternate_cache_replays_live_capacity_but_refuses_queue_change(tmp
     (False, False, "cyclic-proof"),
     (False, False, "geometry-family"),
 ])
-def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
+def test_auto_hash_geometry_compares_and_launches_hardware_challenger(
     tmp_path, monkeypatch, basis_times_out, archive_without_pilots, owner_cuts_drift,
 ):
     # Isolate the native geometry competition from analytical shortcuts.
@@ -783,10 +783,13 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
     sizes = [1, *(1 << index for index in range(13))]
     memory = TraversalMemory("segmented24", "batch", "DEFAULT_HASH", {})
     inventory = [dict(device=device, free_bytes=8 << 30, physical_free_bytes=8 << 30,
-                      additional_reserve_bytes=0, cold_additional_reserve_bytes=0) for device in range(2)]
+                      additional_reserve_bytes=0, cold_additional_reserve_bytes=0,
+                      sm_count=3, threads_per_sm=512, l2_bytes=12288) for device in range(2)]
     planned, pilots, launched = [], [], []
-    alternatives = {(1, 512), (2, 512), (1, 256), (2, 256)}
-    winner = (2, 256)
+    # Two labels per input. The simultaneous thread ceiling gives 768
+    # parents and L2 holds 384 parents' worth of uncompressed children.
+    alternatives = {(8, 1024), (1, 768), (4, 768), (1, 384), (2, 384)}
+    winner = (4, 768)
 
     def native_query(command, **_options):
         assert command[1] == "graph-plan"
@@ -795,7 +798,7 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
         planned.append((shards, batch))
         if basis_times_out and len(planned) == 1:
             raise RuntimeError("NATIVE_STARTUP_QUERY_TIMEOUT: standalone query child terminated by subprocess timeout")
-        default_batch = 768 if owner_cuts_drift == "geometry-family" and launched else 1024
+        default_batch = 640 if owner_cuts_drift == "geometry-family" and launched else 1024
         plan = {"world": 2, "shards": shards, "batch": batch or default_batch,
                 "queue_capacity": 4096, "capacity": 1 << 20, "state_bytes": 8, "elements": 2}
         admission = {"devices": [0, 1], "inventory": inventory, "plan": plan, "rank_plans": [plan, plan],
@@ -865,14 +868,14 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
             pilot_count, query_count = len(pilots), len(planned)
             repeat = session.bfs(graph).report["execution_selection"]
             assert repeat["reused"] is True and len(pilots) == pilot_count
-            assert repeat["selected"] == "hash_geometry_2_256"
+            assert repeat["selected"] == "hash_geometry_4_768"
             assert repeat["live_admission"]["geometry_source"] == "CACHED_EXACT_GEOMETRY"
             assert repeat["live_admission"]["status"] == "EXACT_SELECTED_PLAN_READMITTED"
-            assert repeat["live_admission"]["admitted_shards"] == 2
-            assert repeat["live_admission"]["admitted_batch"] == 256
+            assert repeat["live_admission"]["admitted_shards"] == winner[0]
+            assert repeat["live_admission"]["admitted_batch"] == winner[1]
             assert repeat["live_admission"]["admitted_owner"] == [0, 1 << 31, 1 << 32]
             assert repeat["production_geometry_confirmed"] is True
-            assert (2, 256) in planned[query_count:]
+            assert winner in planned[query_count:]
             again = session.bfs(graph).report["execution_selection"]
             assert again["reused"] is True and len(pilots) == pilot_count
             assert again["live_admission"]["geometry_source"] == "CACHED_EXACT_GEOMETRY"
@@ -898,7 +901,7 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
             renewed = session.bfs(graph).report["execution_selection"]
             assert not renewed.get("reused") and len(pilots) > pilot_count
             assert renewed["production_prefix_confirmed"] and renewed["production_hash_owner_cuts_confirmed"]
-            assert renewed["selected"] == "hash_geometry_2_256"
+            assert renewed["selected"] == "hash_geometry_4_768"
             return
     selection = result.report["execution_selection"]
     if archive_without_pilots:
@@ -914,7 +917,7 @@ def test_auto_hash_geometry_compares_and_launches_fourth_challenger(
         assert launched == [(1, 1024)] and selection["selected"] == "current"
     else:
         assert alternatives <= set(planned) and alternatives <= set(pilots)
-        assert launched == [winner] and selection["selected"] == "hash_geometry_2_256"
+        assert launched == [winner] and selection["selected"] == "hash_geometry_4_768"
     assert selection["production_geometry_confirmed"] and selection["production_prefix_confirmed"]
 
 

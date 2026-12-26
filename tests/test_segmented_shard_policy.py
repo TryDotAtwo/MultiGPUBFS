@@ -101,8 +101,10 @@ def test_directed_graph_uses_visited_orbit_bound():
     a['plan']['history_layers']=1
     p=choose_segmented_shards(graph,a,target_rows=2)
     assert p['bound_kind']!='CERTIFIED_COXETER_GLOBAL_FRONTIER'
-    assert p['global_live_bound']>=8
-    assert p['target_shards']>=4
+    assert p['global_live_bound'] == p['concentrated_peak_bank_rows'] == 8
+    assert p['estimated_peak_bank_rows_per_rank'] == 4
+    assert p['target_shards'] == 2
+    assert not p['guarantees_shard_limit']
 
 
 def test_coupled_permutation_uses_component_domains_for_wide_hash_shards():
@@ -120,7 +122,9 @@ def test_coupled_permutation_uses_component_domains_for_wide_hash_shards():
 
     assert plan['bound_kind'] == 'PERMUTATION_POSITION_MULTISET_UPPER'
     assert plan['global_live_bound'] == plan['global_peak_bank_bound'] == 1 << 10
-    assert plan['target_shards'] == 4
+    assert plan['estimated_peak_bank_rows_per_rank'] == 512
+    assert plan['concentrated_peak_bank_rows'] == 1024
+    assert plan['target_shards'] == 2
     assert not plan['guarantees_shard_limit']
     assert capped['target_shards'] == 1 and capped['estimated_peak_bank_rows_per_rank'] == 128
 
@@ -219,7 +223,14 @@ def test_shard_sizing_uses_peak_bank_and_exposes_live_bound():
     p=choose_segmented_shards(coxeter(8),a,target_rows=2048)
     assert p['global_live_bound']>p['global_peak_bank_bound']
     assert p['global_peak_bank_bound']==3836
-    assert p['target_shards']==2, p
+    assert p['estimated_peak_bank_rows_per_rank'] == 3836 // 2
+    assert p['target_shards'] == 1, p
+    # The same graph can require a crossing with different measured cuts.
+    a["owner_cuts"] = [0, 1 << 30, 1 << 32]
+    skew = choose_segmented_shards(coxeter(8), a, target_rows=2048)
+    assert skew["estimated_peak_bank_rows_per_rank"] == 3836 * 3 // 4
+    assert skew["target_shards"] == 2
+    assert skew["concentrated_peak_bank_rows"] == 3836
     assert p['estimated_peak_bank_rows_per_rank'] <= p['target_shards'] * 2048
 
 def test_shard_memory_limit_uses_least_available_device():
@@ -235,3 +246,31 @@ def test_tiny_configured_segments_used_in_estimate():
     a=admission(n=4,world=2)
     p=choose_segmented_shards(coxeter(4),a,target_rows=1,segment_rows=1)
     assert p['segment_rows_used_for_estimate']==1
+
+
+def test_hash_proposals_follow_rank_limits_without_assumed_hardware_or_clock(monkeypatch):
+    from multigpubfs import distributed_launch as launch
+    graph = GraphDefinition.permutation([[1, 2, 0], [2, 0, 1], [0, 1, 2]], [0, 1, 2])
+    ranks = [dict(shards=1, batch=911, queue_capacity=n) for n in (851, 1512, 2733)]
+    report = dict(rank_plans=ranks)
+    sizing = dict(target_shards=1, minimum_shard_segment_budget=7)
+    devices = [{}, {}, {}]
+    assert launch._hash_work_geometries(graph, report, devices, sizing) == ((1, 851 // 3),)
+    for row in ranks:
+        row['queue_capacity'] = 911 * 3
+    assert not launch._hash_work_geometries(graph, report, devices, sizing)
+    for row, sm in zip(devices, (4, 2, 5)):
+        row.update(sm_count=sm, threads_per_sm=512)
+    assert launch._hash_work_geometries(graph, report, devices, sizing) == ((1, (2 * 512) // 3),)
+    # A second query and its required control have to fit on the observed clock.
+    now = [0.]
+    def query():
+        now[0] += .25
+        return report
+    monkeypatch.setattr(launch.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(launch, '_execution_graph_plan', query)
+    price = launch._PlanCost(.625)
+    assert price.query() is report
+    assert price.query(dependents=1) is None
+    assert price.query() is report
+    assert price.query() is None

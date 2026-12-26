@@ -122,8 +122,10 @@ def choose_segmented_shards(graph, admission, *, bitmap=False, target_rows=LOCAL
         global_peak=declared if global_peak is None else min(global_peak,declared)
 
     numerator,denominator=_rank_share(admission,world,bitmap)
-    estimated=None if global_live is None else _ceil_div(global_live*numerator*5,denominator*4)
-    peak_estimate=None if global_peak is None else _ceil_div(global_peak*numerator*5,denominator*4)
+    # Nominal share and complete concentration are distinct scenarios.
+    # A fraction of hash space cannot bound a fraction of occupied keys.
+    estimated=None if global_live is None else _ceil_div(global_live*numerator,denominator)
+    peak_estimate=None if global_peak is None else _ceil_div(global_peak*numerator,denominator)
 
     # Estimate one shard's segment from the layer/domain and configured cap.
     # This is used for cost estimation; actual row admission uses live VRAM.
@@ -200,6 +202,8 @@ def choose_segmented_shards(graph, admission, *, bitmap=False, target_rows=LOCAL
             'requested_shards_before_storage_cap':rounded,
             'minimum_shard_segment_budget':shard_budget,
             'segment_rows_used_for_estimate':rows,
-            'rank_balance_margin':1.25,
+            'rank_balance_margin':1.0,
+            'nominal_owner_share':[numerator,denominator],
+            'concentrated_peak_bank_rows':global_peak,
             'guarantees_shard_limit':False,
             'scope':'startup heuristic for peak per bank and retained states; skew uses independent segments and actual VRAM admission'}

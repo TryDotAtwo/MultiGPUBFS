@@ -999,8 +999,9 @@ class Cluster:
                 )
                 resources = dict(cold=cold_budget, tmpfs=tmpfs_budget)
                 catalog_context = dict(artifacts=artifacts, preflight=preflight)
-                enough_time = (not prepare_registry_recovery
-                               and (job["max_seconds"] in (None, 0) or job["max_seconds"] >= 10))
+                # Keep collective membership identical on all ranks. Only
+                # the coordinator tests its clock before publishing work.
+                may_profile = not prepare_registry_recovery
                 cold_inventory = _cold_profile_inventory(inventory)
                 catalog_label = prefix + "execution-catalog"
                 if rank == 0:
@@ -1010,7 +1011,7 @@ class Cluster:
                     excluded.update(preliminary.excluded)
                     # Admit the same legal recipes as the local consumer even
                     # when a comparable pilot is unavailable. Cold physical
-                    # inventory and a long enough request govern can_profile,
+                    # inventory and the result contract govern can_profile,
                     # not whether an exact alternative may fit and execute.
                     portfolio = True
                     configs = preliminary.compile(
@@ -1087,7 +1088,7 @@ class Cluster:
 
                     prepared_baseline = None
                     geometry_challengers = set()
-                    if (world > 1 and enough_time and cold_inventory is not None and candidate is None
+                    if (world > 1 and may_profile and cold_inventory is not None and candidate is None
                             and orbit is None and not rotations and configs[default].memory.backend == "segmented24"):
                         from .distributed_launch import execution_geometry_arms
 
@@ -1095,7 +1096,7 @@ class Cluster:
                         label = prefix + "execution-geometry-arms"
                         if rank == 0:
                             challengers = {}
-                            if deadline - time.monotonic() >= 10:
+                            if deadline > time.monotonic():
                                 prepared_baseline = prepare_arm(base)
                                 challengers = execution_geometry_arms(
                                     graph, native, base, prepared_baseline, cold_inventory, deadline,
@@ -1216,7 +1217,7 @@ class Cluster:
                         local_probe.retain_live = bool(live_domains and not save_all_states and not job["max_seconds"])
                     else:
                         local_probe = None
-                    can_profile = (pilot_refusal is None and len(candidates) > 1 and enough_time
+                    can_profile = (pilot_refusal is None and len(candidates) > 1 and may_profile
                                    and cold_inventory is not None)
                     reused = None
                     volumes = preflight.get("archive_volumes") if save_all_states else None
@@ -1478,7 +1479,7 @@ class Cluster:
                         shards, batch = geometry_by_arm[selected]
                         geometry = {"shards": shards, "batch": batch, "admission": None}
                     balanced_dense_env = None
-                    if (enough_time and preset == "maxmemory" and geometry is None and certified is not None
+                    if (may_profile and preset == "maxmemory" and geometry is None and certified is not None
                             and selected == fallback == dense_default):
                         balanced_env = prepare_arm(configs[selected], "balanced")
                         if _same_dense_storage(balanced_env, arm_envs[selected]):
