@@ -1716,6 +1716,8 @@ struct BitmapState {
     cyclic_phases: bool,
     prime_phase_span: Option<serde_json::Value>,
     affine_coordinates: Option<serde_json::Value>,
+    // Only the bounded terminal sample needs the inverse coordinate map.
+    interval_affine: Option<AffineRank>,
     affine_binary_generation: Option<serde_json::Value>,
     affine_sparse_generation: Option<serde_json::Value>,
     _symbols: Buffer,

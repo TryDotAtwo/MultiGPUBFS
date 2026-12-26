@@ -1260,10 +1260,22 @@ impl SegmentedDistributedBfs {
                     || rank_packet.is_some()
                     || rank_route_requested == Some(true)
                     || weighted_requested
-                    || mixed_rank_interval
                     || route_provenance
                 {
                     return Err("BITMAP_AFFINE_REQUIRES_CYCLIC_COMPONENT_OWNERS".into());
+                }
+                // The direct mixed kernel maps logical interval IDs back
+                // to global ranks before applying the certified program.
+                // Archive and delegated parents use other materializers.
+                if mixed_rank_interval
+                    && (save_all_states
+                        || generation_transfer_rows != 0
+                        || affine_layout.is_some()
+                        || affine_bitmap
+                            .as_ref()
+                            .is_some_and(|codec| codec.size() < u64::from(p.world)))
+                {
+                    return Err("BITMAP_AFFINE_INTERVAL_REQUIRES_DIRECT_COUNTS".into());
                 }
                 let requested_pull = action_option("MGBFS_DENSE_XOR_PULL").ok();
                 if matches!(
@@ -2794,6 +2806,11 @@ impl SegmentedDistributedBfs {
                 Some(BitmapState {
                     dense,
                     affine_coordinates: affine_bitmap.as_ref().map(AffineRank::describe),
+                    interval_affine: if mixed_rank_interval {
+                        affine_bitmap
+                    } else {
+                        None
+                    },
                     affine_binary_generation,
                     affine_sparse_generation,
                     prime_phase_span: bitmap_domain.as_ref().and_then(|domain| domain.prime_phase_span()).map(|span| {

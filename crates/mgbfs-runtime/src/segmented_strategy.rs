@@ -57,9 +57,31 @@ pub(crate) fn balanced_interval_owner_id(
         .ok_or_else(|| "BITMAP_OWNER_INTERVAL_ID_RANGE".into())
 }
 
+/// Invert the same balanced partition for a decoded terminal sample.
+/// Local range validation is essential: a stale local ID must never
+/// spill into the following owner's interval, even for a partial bin.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn balanced_interval_ordinal(
+    owner: u32,
+    local: u64,
+    world: u32,
+    total: u64,
+) -> mgbfs_core::Result<u64> {
+    if owner >= world {
+        return Err("BITMAP_OWNER_INTERVAL_OWNER_RANGE".into());
+    }
+    let (owner, world) = (u64::from(owner), u64::from(world));
+    let (rows, extra) = (total / world, total % world);
+    if local >= rows + u64::from(owner < extra) {
+        return Err("BITMAP_OWNER_INTERVAL_LOCAL_RANGE".into());
+    }
+    // These nonnegative terms sum to a value below total.
+    Ok(owner * rows + owner.min(extra) + local)
+}
+
 #[cfg(test)]
 mod dense_archive_tests {
-    use super::{balanced_interval_owner_id, DenseArchiveLayout};
+    use super::{balanced_interval_ordinal, balanced_interval_owner_id, DenseArchiveLayout};
 
     #[test]
     fn dense_archive_layout_bounds_actual_export_without_frontier_sized_storage() {
@@ -90,6 +112,7 @@ mod dense_archive_tests {
             (27, 8),
             (3, 8),
             ((1u64 << 32) + 17, 128),
+            (u64::MAX, 3),
         ] {
             let mut begin = 0;
             for owner in 0..world {
@@ -101,11 +124,17 @@ mod dense_archive_tests {
                         let packet = balanced_interval_owner_id(ordinal, world, total).unwrap();
                         assert_eq!(packet % u64::from(world), u64::from(owner));
                         assert_eq!(packet / u64::from(world), local);
-                        assert_eq!(begin + packet / u64::from(world), ordinal);
+                        assert_eq!(
+                            balanced_interval_ordinal(owner, packet / u64::from(world), world, total)
+                                .unwrap(),
+                            ordinal
+                        );
                     }
                 }
+                assert!(balanced_interval_ordinal(owner, rows, world, total).is_err());
                 begin += rows;
             }
+            assert!(balanced_interval_ordinal(world, 0, world, total).is_err());
             assert_eq!(begin, total);
             assert!(balanced_interval_owner_id(total, world, total).is_err());
         }

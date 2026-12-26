@@ -919,8 +919,8 @@ struct DenseSampleOutput {
 
 impl DenseSampleOutput {
     fn words(bitmap: &BitmapState, count: u32) -> Result<usize> {
-        // Rotation extracts one local u64 per state and decodes on the host.
-        let width = if bitmap.rotation.is_some() {
+        // Host decoders need only one local u64 per sampled state.
+        let width = if bitmap.rotation.is_some() || bitmap.interval_affine.is_some() {
             1
         } else {
             bitmap.domain.elements as usize
@@ -1770,7 +1770,7 @@ impl DenseBitmap {
             crate::generic_native::checked!(cudaMemsetAsync, unsafe {
                 cudaMemsetAsync(output.status.cast(), 0, size_of::<u32>(), stream)
             })?;
-            if bitmap.rotation.is_some() {
+            if bitmap.rotation.is_some() || bitmap.interval_affine.is_some() {
                 self.select_locals_into(
                     bitmap,
                     range.bank,
@@ -1808,11 +1808,26 @@ impl DenseBitmap {
         if status != 0 {
             return Err(format!("DENSE_BITMAP_SAMPLE_STATUS_{status}"));
         }
-        if let Some(rotation) = &bitmap.rotation {
+        if bitmap.rotation.is_some() || bitmap.interval_affine.is_some() {
             let mut locals = vec![0u64; words];
             crate::generic_native::checked!(cudaMemcpy, unsafe {
                 cudaMemcpy(locals.as_mut_ptr().cast(), output.rows, bytes, 2)
             })?;
+            if let Some(affine) = &bitmap.interval_affine {
+                return locals
+                    .into_iter()
+                    .map(|local| {
+                        let ordinal = crate::segmented_strategy::balanced_interval_ordinal(
+                            bitmap.owner,
+                            local,
+                            world,
+                            affine.size(),
+                        )?;
+                        Ok(affine.unrank(ordinal)?)
+                    })
+                    .collect();
+            }
+            let rotation = bitmap.rotation.as_ref().ok_or("BITMAP_ROTATION_MISSING")?;
             let owners = bitmap
                 .weighted_owners
                 .as_ref()
