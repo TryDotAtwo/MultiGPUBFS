@@ -495,9 +495,17 @@ def test_maxmemory_complete_result_needs_a_fresh_launch_cost_witness(contract, r
         assert policy["execution_comparison_scope"] == "UNVERIFIED"
 
 
+def _screen_with_headroom(headroom):
+    from functools import partial
+    from multigpubfs.execution_selection import _small_action_screen
+    inventory = [dict(free_bytes=headroom * 2, additional_reserve_bytes=0),
+                 dict(free_bytes=headroom + 1, additional_reserve_bytes=1)]
+    return partial(_small_action_screen, inventory=inventory)
+
+
 def test_small_screen_bounds_synchronized_components_and_compiled_ranks():
     from multigpubfs import GraphDefinition
-    from multigpubfs.execution_selection import _small_action_screen
+    _small_action_screen = _screen_with_headroom(3**10 * 30 * 8)
 
     # Twelve triples, one marker per triple. One move rotates all at once.
     # The product is 3**12 but an exact shared phase has only three values.
@@ -512,7 +520,8 @@ def test_small_screen_bounds_synchronized_components_and_compiled_ranks():
 
 def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial():
     from multigpubfs import GraphDefinition
-    from multigpubfs.execution_selection import _small_action_screen, _completion_reason
+    from multigpubfs.execution_selection import _completion_reason
+    _small_action_screen = _screen_with_headroom(362880 * 9 * 2 * 8)
 
     cycle = list(range(1, 9)) + [0]
     swap = [1, 0] + list(range(2, 9))
@@ -580,21 +589,19 @@ def test_large_fast_archive_requires_complete_first_reference(key, external, nat
     assert not confirms_execution(selection, dict(result, state_archive=dict(archive, archive_status="INCOMPLETE")))
 
 
-def test_small_matrix_screen_counts_fixed_entries_and_external_seed(monkeypatch):
+def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
     from multigpubfs import GraphDefinition
-    from multigpubfs.execution_selection import _small_action_screen
+    _small_action_screen = _screen_with_headroom(65536 * 2 * 2 * 8)
 
     def fits(start, moduli):
         moves = [([1, 1, 0, 1], m) for m in moduli]
         return _small_action_screen(GraphDefinition.matrix(2, 1, moves, start))
 
     # Exactly one modular box fits, but an external seed adds a row.
-    with monkeypatch.context() as scoped:
-        scoped.setattr("multigpubfs.execution_selection._SCREEN_WORK_BYTES", 65536 * 2 * 2 * 8)
-        assert fits([0, 1], [65536, 7])
-        assert not fits([-1, 1], [65536, 7])
-        assert not fits([0, 7], [65536, 7])
-        assert not fits([0, 1], [65536] * 5)
+    assert fits([0, 1], [65536, 7])
+    assert not fits([-1, 1], [65536, 7])
+    assert not fits([0, 7], [65536, 7])
+    assert not fits([0, 1], [65536] * 5)
     assert not fits([0, 1], [65536, 0])
 
     # One varying entry despite two output columns and a nonidentity
@@ -607,7 +614,7 @@ def test_small_matrix_screen_counts_fixed_entries_and_external_seed(monkeypatch)
         ([1, 1, 0, 0, 1, 0, 0, 0, 1], 257),
         ([1, 0, 0, 0, 1, 1, 0, 0, 1], 257),
     ], [0, 0, 1])
-    monkeypatch.setattr("multigpubfs.execution_selection._SCREEN_WORK_BYTES", 257**2 * 3 * 2 * 8)
+    _small_action_screen = _screen_with_headroom(257**2 * 3 * 2 * 8)
     assert _small_action_screen(graph)
     assert not _small_action_screen(graph, archive=True)
     # A fixed point needs no modulus to bound its orbit.

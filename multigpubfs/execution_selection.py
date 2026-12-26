@@ -111,9 +111,6 @@ def _growing_beyond_block(sizes, domain):
     return earlier > 0 and (domain - sum(sizes)) * earlier > later * later
 
 
-# Budget for speculative extra layers, in logical i64 successor/output
-# bytes. This limits work, not device allocation or result eligibility.
-_SCREEN_WORK_BYTES = 64 << 20
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
 _SHORT_LOCAL_COUNTS = "LOCAL_COUNTS_SETUP_DOMINATES"
 _SHORT_ARCHIVE = "ARCHIVE_SETUP_DOMINATES"
@@ -5357,11 +5354,15 @@ def _cold_archive_probe(graph, inventory, depth):
                 or reserve < 2 << 30 or reserve != row.get("cold_additional_reserve_bytes")
                 or type(free) is not int or free <= reserve):
             return False
-    return _small_action_screen(graph, archive=True)
+    return _small_action_screen(graph, archive=True, inventory=inventory)
 
 
-def _small_action_screen(graph, domain_floor=None, *, archive=False):
-    """Bound candidate work without assuming the entire domain is reachable."""
+def _small_action_screen(graph, domain_floor=None, *, archive=False, inventory=None):
+    """Check whether a fully skewed successor wave fits the current headroom.
+
+    This is a sufficient size screen for the logical rows only. The native
+    planner admits actual buffers and the pilot deadline still limits time.
+    """
     from collections import Counter
     from .permutation_coordinates import multiset_domain, position_components
 
@@ -5370,7 +5371,17 @@ def _small_action_screen(graph, domain_floor=None, *, archive=False):
     # additional archive row. No speed or compression assumption enters.
     if not width or not degree:
         return False
-    limit = _SCREEN_WORK_BYTES // (8 * width * (degree + int(archive)))
+    budgets = []
+    for row in inventory or ():
+        free = row.get("free_bytes")
+        reserve = row.get("additional_reserve_bytes")
+        if type(free) is not int or type(reserve) is not int or not 0 <= reserve < free:
+            return False
+        physical = row.get("physical_free_bytes", free)
+        if type(physical) is not int or physical <= reserve:
+            return False
+        budgets.append(min(physical, free) - reserve)
+    limit = min(budgets, default=0) // (8 * width * (degree + int(archive)))
     if not limit:
         return False
     # The smallest admitted rank box bounds reachable states even when the
@@ -5670,7 +5681,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and (preset == "maxmemory" or preset == "balanced" and not product_screen)
             and (capture_archive if save_all_states else capture_counts) is not None
             and (pilot_depth or _PILOT_DEPTH) > screen_depth
-            and _small_action_screen(graph, domain_floor, archive=save_all_states)):
+            and _small_action_screen(graph, domain_floor, archive=save_all_states,
+                                     inventory=capacity_inventory)):
         screen_depth = pilot_depth or _PILOT_DEPTH
     pressure = None
     if (bounded_screen and not save_all_states and not admitted_fallback and pilot_depth is None
