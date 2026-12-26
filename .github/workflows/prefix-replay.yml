@@ -1,157 +1,114 @@
-name: Trace first pilot from installed public API
+name: Inspect capacity pair and first committed stop
 on:
   push:
     branches: [codex/receipt-replay-28246421]
     paths: [.github/workflows/prefix-replay.yml]
 permissions:
-  contents: read
   actions: read
+  contents: read
 jobs:
-  trace:
+  inspect:
     if: github.repository == 'TryDotAtwo/MultiGPUBFS'
+    timeout-minutes: 4
     runs-on: ubuntu-22.04
-    timeout-minutes: 8
     steps:
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: '3.11'
-      - name: Reuse the controller's verified input
+      - name: Read the finished controller artifact
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51952706486 --name bfs-input --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/input"
-      - name: Trace public session through actual native planning until the first rank config
+          gh run download 51959788319 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+      - name: Compare matched traversals and expose the admission evidence
         run: |
-          cd "$RUNNER_TEMP/input"
-          python3 -c 'import hashlib,json,pathlib; spec=json.load(open("binding.json")); assert spec["after"]=="4df550d5fa8f4b64d659b9a54bae7f1139a2268a" and hashlib.sha256(pathlib.Path("payload.tgz").read_bytes()).hexdigest()==spec["payload_sha256"]'
-          mkdir work
-          tar -xzf payload.tgz -C work
-          cd work
-          chmod +x mgbfs
-          python3 -u - <<'PY'
-          import json, os, time
+          cd "$RUNNER_TEMP/trial"
+          python3 - <<'PY'
+          import json,tarfile
           from pathlib import Path
-          from tempfile import TemporaryDirectory
-          from unittest.mock import patch
-          import worker
-          envs, cuda_sha = worker.install(time.time()+300)
-          os.environ.update(envs["after"])
-          import multigpubfs.api as api
-          import multigpubfs.execution_selection as selection
-          from multigpubfs import open_session
-          from unitriangular import graph
-          
-          inventory = [dict(device=i, free_bytes=11<<30, physical_free_bytes=11<<30,
-                            total_bytes=12<<30, additional_reserve_bytes=2<<30,
-                            cold_additional_reserve_bytes=2<<30, nccl_warmed=False,
-                            compute_major=8, compute_minor=6, sm_count=28, warp_size=32,
-                            threads_per_block=1024, threads_per_sm=1536,
-                            shared_bytes_per_sm=102400, l2_bytes=3145728) for i in range(2)]
-          
-          class First(BaseException):
-              pass
-          
-          choose = selection.choose_execution
-          def trace_choice(g, candidates, preset, *args, **kw):
-              observation.update(native=g.digest(),elements=g.state_elements,storage=kw["reference_storage"])
-              print("Portfolio", preset, len(candidates), "admitted", len(kw.get("dense_domains") or {}), "dense",
-                    {k:kw.get(k) for k in ("first_probe", "fallback", "hash_stop_supported", "reference_storage")})
-              deadline, launch, *rest = args
-              def observe(key,*params,**options):
-                  observation["first"] = key
-                  return launch(key,*params,**options)
-              observe.__dict__.update(launch.__dict__)
-              return choose(g, candidates, preset, deadline, observe, *rest, **kw)
-          
-          write = Path.write_text
-          def capture(path, *args, **kw):
-              value = write(path, *args, **kw)
-              if path.name == "launch.json":
-                  raise First(json.loads(path.read_text()))
-              return value
-          
-          run = api.run_graph
-          def trace_request(*args, **kw):
-              if not kw.get("_prepare_execution_env"):
-                  print("First request", {k:kw.get(k) for k in ("memory_backend", "bitmap_frontier", "memory_preset",
-                        "_profile_layers", "_profile_hash_row_ceiling", "_profile_isolated")})
-              return run(*args, **kw)
-          
-          traced = {}
-          with patch.object(api.BfsSession,"_live_inventory",return_value=inventory), patch.object(Path,"write_text",capture), \
-               patch.object(selection,"choose_execution",trace_choice), patch.object(api,"run_graph",trace_request):
-              for k,preset in [(41,"maxmemory"),(53,"maxmemory"),(53,"balanced")]:
-                  observation = {}
-                  with TemporaryDirectory() as root, open_session(devices=(0,1),output_root=root) as session:
-                      try:
-                          session.traverse(graph(4,k),preset=preset,save_all_states=False,max_seconds=600)
-                      except First as e:
-                          conf = e.args[0]
-                          print("Rank configuration",preset, {k:conf.get(k) for k in ("devices","profile_max_layers",
-                                "profile_hash_row_ceiling","owner_cuts","graph_digest")})
-                          width = observation["elements"]
-                          storage = observation["storage"]
-                          assert storage["minimum_bytes_per_row"] == width*8+12
-                          assert conf["profile_hash_row_ceiling"] == sum(r["total_bytes"]//(width*8+12) for r in inventory)
-                          assert conf["profile_max_layers"]>0 and conf["owner_cuts"] is None
-                          assert conf["graph_digest"] == observation["native"]
-                          traced[k,preset] = (observation["native"],width,storage,observation["first"])
-                      else:
-                          raise AssertionError("no first rank launch")
-          print("Reached all first rank launch configs. Simulated hardware inventory, no GPU runs.")
-          import hashlib,io,subprocess,tarfile
-          from multigpubfs.execution_selection import _hash_storage_proof,confirms_execution,_bind_selected_pilot
-          confirmed=[]
-          for tag,revision,sha in [
-            ("a","890991f60776bede8be5a5a8b71dfa1d2e2e6cf2","054f1adbcf894942470b5d7db2ad293cda0a33e43c9e21480d0cb000e552a420"),
-            ("b","388ce0224311ff4ca9b75f7f0901910679c9a6f7","fc291dd4603ff61d0bcc58b4a1126afa55b8955cdb38d21be34d94f1478f8a38")]:
-              url=f"https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/{revision}/runs/ut-capacity-3771828-20261226-{tag}/paired-{tag}.tar"
-              data=subprocess.check_output(["curl","--retry","3","--fail","--silent","--show-error","--location","--max-time","35",url])
-              assert hashlib.sha256(data).hexdigest()==sha
-              with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-                  gpu=json.load(tar.extractfile("provenance.json"))["gpu"]
-                  total=[int(g["memory"].split()[0])*2**20 for g in gpu]
-                  for item in tar:
-                      if "/ut-4-" not in item.name or item.name.count("/")!=1 or not item.name.endswith(".json"):continue
-                      x=json.load(tar.extractfile(item))
-                      e=x["execution_selection"]
-                      if item.name.startswith(("public-", "before/")) and "41-" not in item.name:continue
-                      print("CASE",tag,item.name,"production",e["selected"],"geometry",e.get("production_geometry_confirmed"))
-                      k=int(item.name.split("-")[-2])
-                      preset = x.get("preset", item.name.split("-")[-1][:-5])
-                      original = graph(4,k)
-                      assert x["graph"] == original.digest()
-                      native_digest, width, storage, key = traced[(k,preset)]
-                      print("NATIVE", native_digest, "elements",width,"plan",[(r.get("elements"),r.get("state_bytes")) for r in x["rank_plans"]])
-                      assert [r["elements"] for r in x["rank_plans"]] == [width]*len(total)
-                      assert storage["total_bytes_by_rank"] == total
-                      assert storage["optimistic_rows"] == sum(t//(width*r["state_bytes"]+12) for t,r in zip(total,x["rank_plans"]))
-                      print("SCHEDULE", preset, key, storage["optimistic_rows"])
-                      row=next((a for a in e["attempts"] if a["candidate"]==key),{})
-                      sizes=row.get("layer_sizes") or row.get("checkpoint_layer_sizes") or []
-                      print("EVIDENCE","planes",row.get("fixed_domain"),"depth",len(sizes)-1)
-                      for end in range(1,len(sizes)+1):
-                          proof=_hash_storage_proof(storage,sizes[:end])
-                          if proof:
-                              print("PROOF",end-1,proof)
-                              break
-                      else:
-                          print("NO_PROOF",len(sizes)-1,sum(sizes))
-                      if key != e["selected"] or not row.get("fixed_domain") or x["status"]!="COMPLETE":continue
-                      report=dict(x,world=len(gpu))
-                      if not _hash_storage_proof(storage,sizes):continue
-                      # Replay the production validator with the first provable archived prefix.
-                      # Neither this adapter nor the previous run is a GPU observation of the new code.
-                      decision={k:v for k,v in e.items() if not k.startswith("production_")}
-                      decision.update(status="FIXED_DOMAIN_CAPACITY",scope="COMMITTED_PREFIX",speed_status="UNVERIFIED",
-                                      selected_fixed_domain=row["fixed_domain"],matched_layer_sizes=sizes[:end],
-                                      final_round_skipped="HASH_STORAGE_LOWER_BOUND",hash_storage_proof=proof)
-                      decision.pop("capacity_recovery",None)
-                      _bind_selected_pilot(decision,row)
-                      valid=confirms_execution(decision,report)
-                      print("CONFIRM",valid,{k:v for k,v in decision.items() if k.startswith("production_")})
-                      assert valid and decision["production_geometry_confirmed"] and decision["production_resident_planes_confirmed"]
-                      assert decision["production_performance_status"]=="UNVERIFIED"
-                      confirmed.append(preset)
-          assert set(confirmed)=={"maxmemory","balanced"}
+          def fields(data, keys):
+              return {k:data.get(k) for k in keys.split() if k in data}
+          def interval_offer(row):
+              ranks=row.get("segment_memory_by_rank") or []
+              if not ranks:
+                  return
+              keys="bitmap_coordinate_codec bitmap_logical_owner bitmap_owner_rows bitmap_owner_layout bitmap_owner_page bitmap_domain remote_payload_transfers_scope remote_records_sent remote_padded_records remote_candidate_payload_bytes remote_nccl_send_calls queue_batch_ceiling"
+              print("BFS COMM", [fields(rank,keys) for rank in ranks])
+              pk="product_rank_action mixed_rank_action rank_prefilter_enabled rank_prefilter_removed_remote_rows destination_local_rank_bytes destination_global_rank_bytes wire_record_bytes_per_row wire_state_bytes_per_row wide_sender_filter_raw_remote_rows producer_rows"
+              for rank in ranks:
+                  print("BFS PACKET",fields(rank.get("packet_transport") or {},pk))
+              cert=ranks[0].get("bitmap_affine_coordinates")
+              if not cert or any(rank.get("bitmap_affine_coordinates")!=cert for rank in ranks):
+                  return
+              q=cert.get("prime",cert.get("modulus"))
+              n=len(cert.get("basis",[]))
+              size=cert.get("domain")
+              moves,shifts=cert["move_linear"],cert["move_deltas"]
+              w=len(ranks)
+              if not moves or not q or not n or not size or size!=q**n or size<w or len(moves)!=len(shifts):
+                  return
+              # Hypothetical repartition of all encoded ranks, one edge per label. An
+              # arbitrary low word can only change ownership inside a split digit bin.
+              block=size//q
+              span,extra=divmod(size,w)
+              cuts=len({(j*span+min(j,extra))//block for j in range(1,w) if (j*span+min(j,extra))%block})
+              identity=[[int(i==j) for j in range(n)] for i in range(n)]
+              def bound(i):
+                  upper=0
+                  for M,d in zip(moves,shifts):
+                      if M[i]!=identity[i]:
+                          upper+=size
+                          continue
+                      drift=min(d[i],q-d[i])
+                      residual=any(M[j]!=identity[j] or d[j] for j in range(n) if j!=i)
+                      upper+=min(size,(w*drift+(cuts if residual else 0))*block)
+                  return upper
+              all_caps=[bound(i) for i in range(n)]
+              print("BFS CROSSING_BOUND",dict(radix=q,digits=n,owners=w,full=sum(row["layer_sizes"])==size,
+                    total_arcs=len(moves)*size,split_bins=cuts,existing_high_digit=all_caps[-1],best_reordered_digit=min(all_caps),
+                    per_digit=all_caps[:12],generation=fields(ranks[0].get("bitmap_affine_sparse_generation") or {},"mode changed_rows nonzero_coefficients")))
+          lease=json.loads(Path("lease.json").read_text())
+          print("BFS LEASE", fields(lease, "hourly_usd estimated_max_usd reserved_usd start absent_at billing posted_usd posted_over_reservation"))
+          if not Path("paired.tgz").is_file():
+              print("BFS NO PAYLOAD")
+              raise SystemExit
+          with tarfile.open("paired.tgz") as tf:
+              names=set(tf.getnames())
+              def read(p):
+                  return json.load(tf.extractfile(p)) if p in names else {}
+              print("BFS STATUS",read("status.json"))
+              print("BFS SOURCE",fields(read("source.json"),"before after cuda_library_sha256 new_cli_sha256"))
+              hw=read("hardware.json")
+              print("BFS HOST",fields(hw,"gpus python cuda_driver_api mem_available"))
+              comparison=read("comparison.json")
+              for preset in ("maxmemory","balanced"):
+                  both=[]
+                  for side in ("before","after"):
+                      row=read(f"{side}/ut-4-53-{preset}.json")
+                      if not row:
+                          continue
+                      both.append(row)
+                      selection=row.get("execution_selection") or {}
+                      audit=comparison.get(side+'-'+preset,{}).get('audit')
+                      sizes=row["layer_sizes"]
+                      print("BFS CALL",side,preset,fields(row,"status reason api_s pilot_s bfs_seconds terminal_sample_count"),
+                            "states",sum(sizes),"depth",len(sizes)-1,"audit",audit)
+                      print("BFS PLAN",side,preset,fields(selection,"selected status final_round_skipped speed_status production_geometry_confirmed production_resident_planes_confirmed production_performance_status production_prefix_confirmed"))
+                      print("BFS BASIS",side,preset,fields(selection,"hash_storage_probe hash_storage_proof"))
+                      print("BFS PEAK",side,preset,row["peak"])
+                      for a in selection.get("attempts") or []:
+                          print("BFS PROBE",side,preset,fields(a,"candidate status reason seconds native_stop_reason profile_hash_row_ceiling"),"depth",len(a.get("layer_sizes") or a.get("checkpoint_layer_sizes") or [])-1)
+                      traffic=row.get("traversal_traffic") or {}
+                      print("BFS TRAFFIC",side,preset,fields(traffic,"source totals candidate_bytes messages"),"per rank",[rank.get("remote_candidate_payload_bytes") for rank in traffic.get("by_rank",[])])
+                      print("BFS ROUTE",side,preset,[fields(plan,"elements state_bytes transport owner_policy route_mode batch_size batch_per_gpu queue_capacity registry_layout frontier_index frontier_mode") for plan in row.get('rank_plans') or [] if isinstance(plan,dict)])
+                      if side=='after':
+                          interval_offer(row)
+                      if row['status']=='COMPLETE' and row.get('bfs_seconds'):
+                          print("BFS RATE",side,preset, round(sum(sizes)/1e6/row['bfs_seconds'],3),"M states/s native",round(sum(sizes)/1e6/row['api_s'],3),"M states/s end to end")
+                  if len(both)!=2:continue
+                  old,new=both
+                  a,b=old["layer_sizes"],new["layer_sizes"]
+                  common=min(len(a),len(b))
+                  print("BFS PAIR",preset,comparison.get(preset),"same graph",old["graph"]==new["graph"],"common depth",common-1,"same counts",a[:common]==b[:common])
+                  if old['status']==new['status']=='COMPLETE' and a==b:
+                      for field in ("api_s","pilot_s","bfs_seconds"):
+                          if not old.get(field) or not new.get(field):continue
+                          print("BFS COST",preset,field,"saved",round(old[field]-new[field],4),"ratio",round(old[field]/new[field],4))
           PY
