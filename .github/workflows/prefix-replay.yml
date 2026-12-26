@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   replay:
-    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '23d4d85f7f2f1eabee074d7f39d41880d444e735'
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '7fcadd39c47db3b6f80cdcf8907dffe0f5519ae7'
     runs-on: ubuntu-22.04
     timeout-minutes: 14
     steps:
@@ -68,7 +68,7 @@ jobs:
               assert caps.get("graph_profile_hash_footprint_v1") is True
               for preset in ("maxmemory","balanced"):
                   devices=[0,1]
-                  inventory=[dict(device=device,free_bytes=11*2**30,total_bytes=12*2**30) for device in devices]
+                  inventory=[dict(device=device,free_bytes=11*2**30,total_bytes=12*2**30,additional_reserve_bytes=2*2**30) for device in devices]
                   prepared=run_graph(graph,None,executable=str(binary),devices=devices,backend="generic",autotune=False,
                       memory_preset=preset,memory_backend="segmented24",segment_strategy="batch",_native_env=runenv,
                       _prepare_execution_env=True)
@@ -81,7 +81,8 @@ jobs:
           (out/"receipt.json").write_text(json.dumps(receipt,indent=2))
           print("VERIFIED",receipt["source"],receipt["sha256"])
           PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: capacity-cli
           path: /tmp/mgbfs-portable/cli-artifact/
