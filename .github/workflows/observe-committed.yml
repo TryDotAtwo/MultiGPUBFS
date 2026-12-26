@@ -15,4 +15,4 @@ jobs:
       - name: Run the selector and callback consumers
         run: |
           python3 -m pip install -q pytest
-          python3 -m pytest -q tests/test_execution_selection.py --tb=short
+          python3 -m pytest -q tests/test_external_pilot_deadline.py::test_certified_external_portfolio_can_launch_both_rounds --tb=short

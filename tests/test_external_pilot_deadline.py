@@ -209,7 +209,7 @@ def test_external_production_preseed_refusal_waits_for_pid_exit(tmp_path, matchi
 
 
 def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypatch):
-    from multigpubfs import distributed_launch
+    from multigpubfs import distributed_launch, execution_selection
     from multigpubfs.graph_definition import GraphDefinition
 
     start = list(range(13))
@@ -224,7 +224,12 @@ def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypat
                               store=None, sequence=1, _local_device=lambda: 0)
     plan = {"world": 2, "shards": 1, "batch": 64, "queue_capacity": 128}
     admission = dict(plan=plan, rank_plans=[plan, plan], owner_cuts=[0, 1 << 31, 1 << 32])
-    launches = []
+    # Coordinate both clocks used by the collective wrapper. The native
+    # times below must elapse before the selector prices the extension.
+    now, launches, depths = [time.monotonic()], [], []
+    read = lambda: now[0]
+    monkeypatch.setattr(execution_selection, "monotonic", read)
+    monkeypatch.setattr(distributed_launch, "time", SimpleNamespace(monotonic=read, perf_counter=read))
 
     def run_trials(_store, _rank, _world, deadline, _admit, _launch, choose, *, max_trials, **_):
         def probe(variant, _cutoff):
@@ -234,6 +239,9 @@ def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypat
             finalist = len(launches) >= 2
             launches.append(candidate)
             seconds = 1.0 if (candidate == "packed") == finalist else 2.0
+            now[0] += seconds
+            assert now[0] <= _cutoff
+            depths.append(depth)
             report = dict(status="INCOMPLETE", reason="PROFILE_LAYER_LIMIT", bfs_seconds=seconds,
                           layer_sizes=layers[:depth + 1])
             return admission, [report]
@@ -245,10 +253,11 @@ def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypat
     inventory = {"physical_free_bytes": 1024, "cold_additional_reserve_bytes": 0}
     result = distributed_launch.profile_external_execution(
         graph, "mgbfs", {"current": {}, "packed": {}}, "balanced", "current", [inventory, inventory],
-        cluster, time.monotonic() + 40, dense_domains={},
+        cluster, now[0] + 40, dense_domains={},
     )
 
     assert launches == ["current", "packed", "current", "packed"]
+    assert depths[0] == depths[1] < depths[2] == depths[3]
     assert result["evidence"]["screening"]["selected"] == "current"
     assert result["evidence"]["final_round"]["selected"] == result["selected"] == "packed"
 
