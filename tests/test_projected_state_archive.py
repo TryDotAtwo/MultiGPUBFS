@@ -265,3 +265,42 @@ def test_stream_verifies_both_locators_graph_and_native_layer(tmp_path, fault):
         _rewrite_locator(tmp_path, archive)
     with pytest.raises(RuntimeError, match="STATE_ARCHIVE_"):
         list(iter_archived_states(tmp_path, archive, 3))
+
+
+def test_unequal_cover_checks_every_fibre_and_replays_without_discovery(tmp_path, monkeypatch):
+    import multigpubfs.synchronized_coordinates as sync
+    from multigpubfs.path_coordinates import compile_native_path_coordinates
+
+    # A certified projection from a six-position action to a three-position
+    # one. An internal fibre swap and a repeated generator remain distinct.
+    rotate = [1, 2, 3, 4, 5, 0, 7, 8, 6]
+    graph = GraphDefinition.permutation([rotate, [3, 1, 2, 0, 4, 5, 6, 7, 8], rotate],
+                                        [0, 1, 2, 3, 4, 5, -4, -5, -6])
+    native, report = _publish(tmp_path, graph)
+    archive = report["state_archive"]
+    proof = archive["coordinates"]
+    assert proof["schema"] == 4 and native.state_elements == 6
+    assert native.generator_names == graph.generator_names
+    opts = dict(deadline=None, byte_planes=False, bidirectional=True)
+    goal = graph.successor(graph.start, 0)
+    assert compile_native_path_coordinates(graph, [goal], **opts)[0].digest() == native.digest()
+    conflict = list(goal)
+    conflict[3] = conflict[1]  # only a non-first preimage disagrees
+    assert compile_native_path_coordinates(graph, [goal, conflict], **opts)[2] is None
+
+    def no_discovery(*args, **kwargs):
+        raise AssertionError("archive decoder repeated the search")
+
+    monkeypatch.setattr(sync, "compile_synchronized", no_discovery)
+    for depth, layer in enumerate(graph.exact_layers(256)):
+        assert sorted(iter_archived_states(tmp_path, archive, depth)) == sorted(map(tuple, layer))
+    # A permutation of target colours still reconstructs the seed after
+    # changing its table, but does not intertwine labelled transitions.
+    copy = proof["copies"][0]
+    swap = {6: 7, 7: 6, 8: 8}
+    copy["positions"] = [swap[i] for i in copy["positions"]]
+    copy["labels"] = sorted([j, graph.start[i]] for j, i in zip(copy["sources"], copy["positions"]))
+    assert sync.restore_synchronized(native.start, proof) == graph.start
+    _rewrite_locator(tmp_path, archive)
+    with pytest.raises(RuntimeError, match="STATE_ARCHIVE_COLUMN_CERTIFICATE"):
+        list(iter_archived_states(tmp_path, archive, 0))

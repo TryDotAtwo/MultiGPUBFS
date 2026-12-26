@@ -43,3 +43,20 @@ def test_synchronized_requires_every_label_and_seed_relation():
     ]:
         graph = GraphDefinition.permutation(moves, seed)
         assert compile_synchronized(graph) == (graph, None)
+
+
+def test_common_projection_past_the_old_input_work_and_target_gates():
+    from multigpubfs.path_coordinates import compile_native_path_coordinates, restore_path_state
+
+    # One regression covers all former size gates, using distinct alphabets,
+    # repeated labelled moves and ordered targets. No native benchmark.
+    period, blocks = 6, 1024
+    n = blocks * period
+    moves = [[i - i % period + (i + step) % period for i in range(n)] for step in range(period)]
+    graph = GraphDefinition.permutation((moves * 16), list(range(n)))
+    targets = [graph.successor(graph.start, label) for label in range(graph.generator_count)]
+    native, roots, proof = compile_native_path_coordinates(
+        graph, targets, deadline=None, byte_planes=False, bidirectional=True)
+    assert native.state_elements == period and native.generator_count == graph.generator_count
+    assert len(roots) == len(targets)
+    assert all(restore_path_state(root, proof) == goal for root, goal in zip(roots, targets))

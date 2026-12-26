@@ -296,13 +296,15 @@ def compile_native_path_coordinates(graph, targets, *, deadline, byte_planes, bi
     just the seed could alias an incompatible target to a reachable one.
     """
     options = dict(deadline=deadline, byte_planes=byte_planes, bidirectional=bidirectional)
-    if graph.action_kind == "permutation" and len(targets) * graph.state_elements <= 500_000:
+    if graph.action_kind == "permutation":
         reduced, proof = compile_synchronized(graph, deadline)
         if proof is not None:
             projected = []
             for target in targets:
                 if deadline is not None and monotonic() >= deadline:
                     return graph, targets, None
+                if len(target) != graph.state_elements:
+                    break
                 row = tuple(target[i] for i in proof["representative_positions"])
                 try:
                     if restore_synchronized(row, proof) != list(target):

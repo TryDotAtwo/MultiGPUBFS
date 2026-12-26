@@ -464,14 +464,14 @@ def _verified_locator(output, state_archive):
 def _column_graph(original, manifest):
     """Certify the decoder once per layer, independent of the number of rows."""
     if original.action_kind == "permutation":
-        from .synchronized_coordinates import compile_synchronized
+        from .synchronized_coordinates import verified_synchronized_graph
 
-        # Legacy archives used block copies only. Rebuild their original
-        # projection even when a smaller position quotient now exists.
-        coordinates = manifest.get("coordinates")
-        version = coordinates.get("schema") if isinstance(coordinates, dict) else None
-        native, proof = compile_synchronized(
-            original, refine=version in (2, 3), omit_constants=version == 3)
+        # The locator carries the projection that actually wrote these bytes.
+        # Validate that action directly, independent of current search policy.
+        proof = manifest.get("coordinates")
+        native = verified_synchronized_graph(original, proof)
+        if native is None:
+            raise RuntimeError("STATE_ARCHIVE_COLUMN_CERTIFICATE")
         encoding = _SYNC_ENCODING
     else:
         from .path_coordinates import compile_path_coordinates

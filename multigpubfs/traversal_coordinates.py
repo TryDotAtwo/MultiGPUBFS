@@ -15,7 +15,7 @@ from .execution_cache import coordinate_scope
 from .graph_definition import I64_MAX, I64_MIN
 from .memory_admission import TraversalOutput, explicit_frontier_environment
 from .path_coordinates import compile_path_coordinates, restore_path_state
-from .synchronized_coordinates import compile_synchronized, restore_synchronized
+from .synchronized_coordinates import compile_synchronized, restore_synchronized, verified_synchronized_graph
 
 
 def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune="auto",
@@ -122,8 +122,8 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     columns = proof.get("representative_columns")
     synchronized = original.action_kind == "permutation"
     if synchronized:
-        lowered, expected = compile_synchronized(original)
-        if expected is None or expected != proof or lowered.digest() != native_digest:
+        lowered = verified_synchronized_graph(original, proof)
+        if lowered is None or lowered.to_dict() != native.to_dict():
             raise RuntimeError("TRAVERSAL_COORDINATES_IDENTITY")
     elif (proof.get("original_graph_sha256") != original_digest or proof.get("native_graph_sha256") != native_digest
             or proof.get("original_state_elements") != original.state_elements
