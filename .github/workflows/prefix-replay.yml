@@ -1,0 +1,43 @@
+name: Replay published capacity evidence
+on:
+  push:
+    branches: [codex/receipt-replay-28246421]
+    paths: [.github/workflows/prefix-replay.yml]
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '282464219f629f56cb0014ebc6f7494d3b1f490f'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check remote execution and publication routes without creating a lease
+        env:
+          LEASE_READY: ${{ secrets.VAST_API_KEY != '' }}
+          PUBLISH_READY: ${{ secrets.HF_TOKEN != '' }}
+        run: echo "Lease configured=$LEASE_READY. Dataset publishing configured=$PUBLISH_READY."
+      - name: Read original evidence directly from the pinned public HF revisions
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, json, subprocess, tarfile
+          for tag,revision,sha in [
+            ("a","890991f60776bede8be5a5a8b71dfa1d2e2e6cf2","054f1adbcf894942470b5d7db2ad293cda0a33e43c9e21480d0cb000e552a420"),
+            ("b","388ce0224311ff4ca9b75f7f0901910679c9a6f7","fc291dd4603ff61d0bcc58b4a1126afa55b8955cdb38d21be34d94f1478f8a38")]:
+              url=f"https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/{revision}/runs/ut-capacity-3771828-20261226-{tag}/paired-{tag}.tar"
+              data=subprocess.check_output(["curl","--retry","3","--fail","--silent","--show-error","--location","--max-time","35",url])
+              assert hashlib.sha256(data).hexdigest()==sha
+              with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+                  for item in tar:
+                      if "/ut-4-" not in item.name or item.name.count("/")!=1 or not item.name.endswith(".json"):continue
+                      x=json.load(tar.extractfile(item))
+                      e=x["execution_selection"]
+                      print("CALL",tag,item.name,x["status"],"elapsed",x["api_s"],"selection",x["pilot_s"])
+                      for a in e["attempts"]:
+                          layers=a.get("layer_sizes") or a.get("checkpoint_layer_sizes") or a.get("capacity_prefix_layer_sizes") or []
+                          n=sum(layers)
+                          peak=max(layers,default=0)
+                          print("PILOT", a["candidate"],a.get("reason"),a.get("pilot_launch_mode"),a.get("wall_seconds"),"depth",a.get("last_depth"),"sum",n,"peak",peak,"rows_floor",min(n,3*peak),"peaks",a.get("physical_peak_bytes_by_rank"),"geometry",a.get("rank_geometry",[])[:1])
+                          if a.get("fixed_domain"):
+                              print("ARENA",a["fixed_domain"],"first-layer-over-limit",next((i for i in range(len(layers)) if min(sum(layers[:i+1]),3*max(layers[:i+1]))*(16*8+12) > 2*12*2**30),None))
+                  print("DEVICE",json.load(tar.extractfile("provenance.json")).get("gpu"))
+          PY
