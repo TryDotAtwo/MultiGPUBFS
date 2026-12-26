@@ -7,13 +7,12 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: 4fd4df7cff61dff14aa5df78994d47adf21d5e78
-  AFTER_SHA: e1b45def0c9402e2f1b99310a682a1eef77c9f6c
+  BEFORE_SHA: edbaa47fad9aeb3802e3df9f5571d143c487ee92
+  AFTER_SHA: 6e3655259630762153a4696ef72bdf63bb3d05e9
   PAIR_AXIS: cuda
   PAIR_WORKLOAD: unitriangular
-  PAIR_LAUNCHER: torchrun
-  PAIR_DIMENSION: '4'
-  PAIR_MODULUS: '53'
+  PAIR_DIMENSION: '5'
+  PAIR_MODULUS: '11'
 jobs:
   prepare:
     environment: bfs-remote
