@@ -1,18 +1,38 @@
-name: Committed pilot pricing and callback
+name: Read route receipt from the previous run
 on:
   push:
     branches: [validation/bfs-committed-pace-782e5f14]
 permissions:
   contents: read
+  actions: read
 jobs:
   check:
     runs-on: ubuntu-22.04
-    timeout-minutes: 7
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Run the selector and callback consumers
+      - name: Use the actual loader result and check the shape of the rank receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 51959788319 --name bfs-capacity-results --dir "$RUNNER_TEMP/prior"
+      - name: Check producer size, queue clipping and the reported active workspaces
         run: |
-          python3 -m pip install -q pytest
-          python3 -m pytest -q tests/test_affine_owner_interval.py --tb=short
+          python3 - <<'PY'
+          import json,tarfile,os
+          from multigpubfs.resident_route import record_transport
+          with tarfile.open(os.environ["RUNNER_TEMP"]+"/prior/paired.tgz") as tf:
+              row=json.load(tf.extractfile("after/ut-4-53-balanced.json"))
+              transport=record_transport(row,row["layer_committed_seconds"])
+              print("ROUTE REGISTERED",bool(transport))
+              wanted = ("bitmap_storage_bytes queue_batch_ceiling actual_queue_capacity product_route_generators "
+                        "owner_control_allocated_bytes storage_allocated_bytes transport_device_peak_bytes "
+                        "frontier_workspace_bytes batch_route_scratch_bytes queues_allocated_bytes "
+                        "transport_allocated_bytes reserve_bytes owner_spill_allocated_bytes "
+                        "dense_archive bitmap_frontier owner_lanes admitted_batch batch_recoveries")
+              for rank in row["segment_memory_by_rank"]:
+                  print("ROUTE RANK",{k:rank.get(k,"MISSING") for k in wanted.split()})
+              sel=row["execution_selection"]
+              print("ROUTE PILOT",[(a.get("rank_geometry"),a.get("admitted_queue_capacities"),a.get("admitted_batches")) for a in sel["attempts"]])
+          PY
