@@ -834,6 +834,7 @@ fn admit(
         cold_segment_history,
     )?;
     let route_generators = effective_graph.generator_count() as u32;
+    let mut path_queue_admission = None;
     let (mut rank_plans, owner_cuts) = if sorted {
         if inventory
             .iter()
@@ -1001,7 +1002,17 @@ fn admit(
         } else {
             None
         };
-        let (plans, cuts) =
+        let (plans, cuts) = if segmented_path && batch.is_none()
+            && std::env::var("MGBFS_GENERIC_PATH_MAXMEMORY").as_deref() == Ok("1")
+        {
+            let (plans, cuts, evidence) =
+                crate::generic_distributed_memory::path_queue::plan(
+                    resident_elements, shards, route_generators, generator_bytes, &free,
+                    upper, state_bytes, history_memory, &inventory,
+                )?;
+            path_queue_admission = Some(evidence);
+            (plans, cuts)
+        } else {
             crate::generic_distributed_memory::heterogeneous_plans_with_history_memory(
                 resident_elements,
                 shards,
@@ -1013,12 +1024,14 @@ fn admit(
                 history_layers,
                 history_memory,
                 dense_batch,
-            )?;
+            )?
+        };
         (plans, Some(cuts))
     };
-    // Lower the transient route workspace without increasing a smaller admitted batch.
+    // Only the older non-segmented path uses the legacy workspace limit.
+    // Implicit compact paths priced their actual queues before owner cuts.
     let batch = batch.or_else(|| {
-        if path_mode && std::env::var("MGBFS_GENERIC_PATH_MAXMEMORY").as_deref() == Ok("1") {
+        if path_mode && !segmented_path && std::env::var("MGBFS_GENERIC_PATH_MAXMEMORY").as_deref() == Ok("1") {
             rank_plans
                 .iter()
                 .map(|p| p.batch)
@@ -1088,6 +1101,9 @@ fn admit(
         false => None,
     };
     let mut receipt = serde_json::json!({"size_profile_capability":1,"graph_digest":digest(g)?,"devices":devices,"inventory":inventory,"plan":plan,"rank_plans":rank_plans,"path_arena_copies":arenas,"path_workspace_bytes":path_workspace,"shared_path_queue_bytes":shared_path_queue_bytes,"owner_cuts":owner_cuts,"additional_reserve_bytes":reserve,"reserve_policy":"ABSOLUTE_BYTES_COLD_2GIB_WARM_256MIB","profile_status":"MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED"});
+    if let Some(evidence) = path_queue_admission {
+        receipt["path_queue_admission"] = evidence;
+    }
     if let Some(packed) = &packed {
         receipt["affine_packed"] = packed.receipt.clone();
     }

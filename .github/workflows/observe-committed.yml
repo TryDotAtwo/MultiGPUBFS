@@ -13,7 +13,18 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          git grep -nE 'preselect_path_index|8_?192|path_batch_ceiling|heterogeneous_plans_with_history_memory|MGBFS_GENERIC_PATH_MAXMEMORY' -- 'crates/mgbfs-runtime/src/*.rs' 'multigpubfs/*.py' | grep -vE '(test|8192.*(byte|slot))' | cut -c1-205
-          git grep -nE '^(name|default|cuda|rust-version) *=' -- Cargo.toml 'crates/mgbfs-runtime/Cargo.toml'
-          git grep -nE 'graph-plan|graph_plan|path_.*(plan|workspace)' -- 'crates/mgbfs-cli/src/*.rs' | cut -c1-155
-          git ls-files 'scripts/*' | grep -Ei 'cli|rebuild|memory|package_native|paired'
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,subprocess
+          from scripts.vast_bfs.pack import rebuild
+          base = Path(os.environ["RUNNER_TEMP"])
+          dest = base / "mgbfs"
+          rebuild(Path.cwd(), dest, base)
+          dest.chmod(0o755)
+          index = __import__("json").loads(Path("multigpubfs/native_assets.json").read_text())
+          from multigpubfs.native_assets import AssetManager
+          manager = AssetManager(index, base / "assets")
+          lib = manager._components([index["production"]["86"]], __import__("time").monotonic()+300)[index["production"]["86"]]
+          env = dict(os.environ, LD_LIBRARY_PATH=f"{lib}:{base/'libs'}", PYTHONPATH=os.getcwd())
+          subprocess.run(["python3", "scripts/validation/path_queue_consumer.py", str(dest)], env=env, check=True)
+          PY

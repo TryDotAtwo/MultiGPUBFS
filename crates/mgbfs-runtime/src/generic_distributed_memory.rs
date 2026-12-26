@@ -1716,18 +1716,26 @@ pub(crate) fn heterogeneous_plans_with_history_memory(
     if batch > automatic && plans.iter().any(|p| p.batch != batch) {
         return Err("REQUESTED_BATCH_EXCEEDS_ADMISSION".into());
     }
+    let cuts = owner_cuts_for_plans(&plans);
+    Ok((plans, cuts))
+}
+
+fn owner_cuts_for_plans(plans: &[GenericDistributedMemoryPlan]) -> Vec<u64> {
     let total: u64 = plans.iter().map(|p| u64::from(p.capacity)).sum();
     let mut cuts = vec![0];
     let mut cumulative = 0u64;
-    for p in &plans {
+    for p in plans {
         cumulative += u64::from(p.capacity);
         cuts.push(
             ((u128::from(cumulative) * (1u128 << 32) + u128::from(total) - 1) / u128::from(total))
                 as u64,
         );
     }
-    Ok((plans, cuts))
+    cuts
 }
+
+#[cfg(any(all(feature = "cuda", target_os = "linux"), test))]
+pub(crate) mod path_queue;
 
 #[cfg(test)]
 mod packet_plan_tests {
