@@ -1653,6 +1653,7 @@ pub fn heterogeneous_plans_history_with_row_bytes(
         state_bytes,
         history_layers,
         HistoryMemory::one_history(extra_row_bytes),
+        None,
     )
 }
 pub(crate) fn heterogeneous_plans_with_history_memory(
@@ -1665,6 +1666,7 @@ pub(crate) fn heterogeneous_plans_with_history_memory(
     state_bytes: u32,
     history_layers: u32,
     memory: HistoryMemory,
+    dense_batch: Option<u32>,
 ) -> Result<(Vec<GenericDistributedMemoryPlan>, Vec<u64>)> {
     if free.is_empty() || free.len() > 128 {
         return Err("GENERIC_HETEROGENEOUS_WORLD".into());
@@ -1687,7 +1689,12 @@ pub(crate) fn heterogeneous_plans_with_history_memory(
             )?,
         );
     }
-    let batch = admitted.iter().map(|p| p.batch).min().unwrap();
+    // A fixed dense frontier uses its own resident planes. The provisional
+    // HASH arena is an output of admission, not a user capacity request.
+    // For a larger tile, pay for all queues first and re-solve that arena
+    // for every rank. Compute owner cuts from these final capacities.
+    let automatic = admitted.iter().map(|p| p.batch).min().unwrap();
+    let batch = dense_batch.map_or(automatic, |wanted| automatic.max(wanted));
     let mut plans = Vec::new();
     for &bytes in free {
         plans.push(
@@ -1705,6 +1712,9 @@ pub(crate) fn heterogeneous_plans_with_history_memory(
                 memory,
             )?,
         );
+    }
+    if batch > automatic && plans.iter().any(|p| p.batch != batch) {
+        return Err("REQUESTED_BATCH_EXCEEDS_ADMISSION".into());
     }
     let total: u64 = plans.iter().map(|p| u64::from(p.capacity)).sum();
     let mut cuts = vec![0];
