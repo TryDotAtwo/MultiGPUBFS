@@ -199,7 +199,7 @@ def check_detached_timer():
         instance, end, pid = marker.read_text().split()
         assert (instance, end) == ("12", str(deadline))
         os.kill(int(pid), 0)
-        assert (root / "ssh/authorized_keys").read_text().strip() == key
+        assert (root / ".ssh/authorized_keys").read_text().strip() == key
         assert (root / ".no_auto_tmux").is_file()
         print("NONINTERACTIVE_SSH_AND_TIMER_READY_AFTER_START_SHELL_EXIT")
 
