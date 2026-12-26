@@ -1,4 +1,4 @@
-name: Replay published capacity evidence
+name: Check installed selector with both native CUDA libraries
 on:
   push:
     branches: [codex/receipt-replay-28246421]
@@ -7,91 +7,83 @@ permissions:
   contents: read
 jobs:
   replay:
-    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '42a6d14fd18f8dc89dcd69f14cd0f5738baf9a88'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == 'e6b97e04b1c9d266d737e0f30e8a276a0ddf12c3'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: 4df550d5fa8f4b64d659b9a54bae7f1139a2268a
           persist-credentials: false
-      - name: Read original evidence directly from the pinned public HF revisions
+      - name: Build matching Rust with the indexed CUDA components and run native admission
         run: |
-          python3 - <<'PY'
-          import hashlib, io, json, subprocess, tarfile
-          from time import monotonic
-          from multigpubfs.execution_selection import choose_execution, _hash_storage_proof, confirms_execution, _bind_selected_pilot, _rank_geometry, _same_dense_launch_shape
+          rustup toolchain install 1.75.0 --profile minimal
+          python3 -u - <<'PY'
+          import hashlib,json,os,subprocess,sys,time
+          from pathlib import Path
+          root=Path.cwd()
+          sys.path.insert(0, str(root))
+          from multigpubfs.native_assets import AssetManager, index_path
+          from scripts.package_diagnostic_variants import cuda_source_identity
+          
+          work = Path('/tmp/mgbfs-portable')
+          index = json.loads(index_path().read_bytes())
+          manager = AssetManager(index, work / 'assets')
+          common, target = index['common'], index['production']['86']
+          component = index['components'][target]
+          identity = cuda_source_identity(root, 'HEAD')
+          if component['build']['cuda_kernel_source_sha256'] != identity['cuda_kernel_source_sha256']:
+              raise RuntimeError('TRACE_CLI_CUDA_SOURCE_MISMATCH')
+          components = manager._components([common, target], time.monotonic() + 600)
+          cuda = components[target]
+          vendor = work / 'cli-link-vendor'
+          vendor.mkdir()
+          for name in ('libcudart.so.12', 'libnccl.so.2'):
+              (vendor / name).symlink_to(components[common] / 'lib' / name)
+          (vendor / 'libcudart.so').symlink_to('libcudart.so.12')
+          env = dict(os.environ, MGBFS_CUDA_LIB_DIR=str(cuda), MGBFS_CUDART_LIB_DIR=str(vendor),
+                     CARGO_TARGET_DIR=str(work / 'cli-target'), LD_LIBRARY_PATH=f'{cuda}:{vendor}')
+          subprocess.run(['cargo','+1.75.0','build','--locked','--release','-p','mgbfs-cli','--features','cuda'],cwd=root,env=env,check=True)
+          binary=work/'cli-target/release/mgbfs';out=work/'cli-artifact';out.mkdir();import shutil;shutil.copy2(binary,out/'mgbfs')
+          from multigpubfs.distributed_launch import preflight_execution_candidates
+          from multigpubfs.launch import run_graph
           from multigpubfs.graph_definition import GraphDefinition
-          class FirstLaunch(Exception): pass
-          def first(key, target, depth, cutoff, **options):
-              raise FirstLaunch(key,depth,options.get("hash_row_ceiling"))
-          confirmed=[]
-          for tag,revision,sha in [
-            ("a","890991f60776bede8be5a5a8b71dfa1d2e2e6cf2","054f1adbcf894942470b5d7db2ad293cda0a33e43c9e21480d0cb000e552a420"),
-            ("b","388ce0224311ff4ca9b75f7f0901910679c9a6f7","fc291dd4603ff61d0bcc58b4a1126afa55b8955cdb38d21be34d94f1478f8a38")]:
-              url=f"https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/{revision}/runs/ut-capacity-3771828-20261226-{tag}/paired-{tag}.tar"
-              data=subprocess.check_output(["curl","--retry","3","--fail","--silent","--show-error","--location","--max-time","35",url])
-              assert hashlib.sha256(data).hexdigest()==sha
-              with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-                  gpu=json.load(tar.extractfile("provenance.json"))["gpu"]
-                  total=[int(g["memory"].split()[0])*2**20 for g in gpu]
-                  for item in tar:
-                      if "/ut-4-" not in item.name or item.name.count("/")!=1 or not item.name.endswith(".json"):continue
-                      x=json.load(tar.extractfile(item))
-                      e=x["execution_selection"]
-                      if item.name.startswith(("public-", "before/")) and "41-" not in item.name:continue
-                      print("CASE",tag,item.name,"production",e["selected"],"geometry",e.get("production_geometry_confirmed"))
-                      k=int(item.name.split("-")[-2])
-                      identity=[int(i==j) for i in range(4) for j in range(4)]
-                      actions=[]
-                      for i in range(3):
-                          for delta in [1,-1]:
-                              move=identity.copy()
-                              move[5*i+1]=delta
-                              actions.append((move,k))
-                      graph=GraphDefinition.matrix(4,4,actions,identity)
-                      h=next(a for a in e["attempts"] if a["candidate"]=="current")
-                      width=graph.state_elements*h["rank_geometry"][0]["state_bytes"]+12
-                      storage=dict(total_bytes_by_rank=total,minimum_bytes_per_row=width,optimistic_rows=sum(v//width for v in total))
-                      preset="balanced" if item.name.endswith("-balanced.json") else "maxmemory"
-                      domains=e.get("product_rank_domains",{}) | e.get("coordinate_rank_domains",{})
-                      args=dict(dense_recipes=e.get("dense_plan_recipes"),dense_domains=domains,
-                                adaptive_layout_screen=True,reference_prefix=e.get("cpu_prefix"),
-                                excluded=e.get("excluded"),reference_storage=storage,hash_stop_supported=True,
-                                direct_enumerated=True,capture_counts=lambda *a:False)
-                      try:
-                          choose_execution(graph,e["candidates"],preset,monotonic()+110,first,**args)
-                      except FirstLaunch as launch:
-                          key,depth,limit=launch.args
-                          print("SCHEDULE",preset,len(e["candidates"]),"recipes",len(args["dense_recipes"] or {}),key,depth,limit)
-                      else:
-                          raise AssertionError("no pilot")
-                      row=next((a for a in e["attempts"] if a["candidate"]==key),{})
-                      sizes=row.get("layer_sizes") or row.get("checkpoint_layer_sizes") or []
-                      print("EVIDENCE","planes",row.get("fixed_domain"),"depth",len(sizes)-1)
-                      for end in range(1,len(sizes)+1):
-                          proof=_hash_storage_proof(storage,sizes[:end])
-                          if proof:
-                              print("PROOF",end-1,proof)
-                              break
-                      else:
-                          print("NO_PROOF",len(sizes)-1,sum(sizes))
-                      if key != e["selected"] or not row.get("fixed_domain") or x["status"]!="COMPLETE":continue
-                      report=dict(x,world=len(gpu))
-                      print("PHYSICAL",row["rank_geometry"]==_rank_geometry(report),_same_dense_launch_shape(row["rank_geometry"],_rank_geometry(report)),_rank_geometry(report))
-                      if not _hash_storage_proof(storage,sizes):continue
-                      # Replay the production validator with the first provable archived prefix.
-                      # Neither this adapter nor the previous run is a GPU observation of the new code.
-                      decision={k:v for k,v in e.items() if not k.startswith("production_")}
-                      decision.update(status="FIXED_DOMAIN_CAPACITY",scope="COMMITTED_PREFIX",speed_status="UNVERIFIED",
-                                      selected_fixed_domain=row["fixed_domain"],matched_layer_sizes=sizes[:end],
-                                      final_round_skipped="HASH_STORAGE_LOWER_BOUND",hash_storage_proof=proof)
-                      decision.pop("capacity_recovery",None)
-                      _bind_selected_pilot(decision,row)
-                      valid=confirms_execution(decision,report)
-                      print("CONFIRM",valid,{k:v for k,v in decision.items() if k.startswith("production_")})
-                      assert valid and decision["production_geometry_confirmed"] and decision["production_resident_planes_confirmed"]
-                      assert decision["production_performance_status"]=="UNVERIFIED"
-                      confirmed.append(preset)
-          assert set(confirmed)=={"maxmemory","balanced"}
+          receipt=dict(sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),source=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),scope="CPU inventory fixture, real native plans, no GPU",checks=[])
+          identity_source=identity["cuda_kernel_source_sha256"]
+          identity=[int(i==j) for i in range(4) for j in range(4)]
+          moves=[]
+          for i in range(3):
+              for delta in [1,-1]:
+                  move=identity.copy()
+                  move[5*i+1]=delta
+                  moves.append((move,53))
+          graph=GraphDefinition.matrix(4,4,moves,identity)
+          for platform in ("86","universal"):
+              name=index['production'][platform]
+              library=index['components'][name]
+              assert library['build']['cuda_kernel_source_sha256']==identity_source
+              path=cuda if platform=="86" else manager._components([name],time.monotonic()+600)[name]
+              runenv=dict(env,LD_LIBRARY_PATH=f'{path}:{vendor}')
+              caps=json.loads(subprocess.check_output([str(binary),'key-info'],env=runenv,text=True))
+              assert caps.get("graph_profile_hash_footprint_v1") is True
+              for preset in ("maxmemory","balanced"):
+                  devices=[0,1]
+                  inventory=[dict(device=device,free_bytes=11*2**30,total_bytes=12*2**30) for device in devices]
+                  prepared=run_graph(graph,work/"unused",executable=str(binary),devices=devices,backend="generic",
+                      memory_preset=preset,memory_backend="segmented24",segment_strategy="batch",_native_env=runenv,
+                      _prepare_execution_env=True)
+                  storage={}
+                  admitted,rejected=preflight_execution_candidates(graph,str(binary),{"current":lambda:prepared},
+                      inventory,time.monotonic()+45,reference_storage=storage)
+                  print("NATIVE",platform,preset,admitted,rejected,storage,flush=True)
+                  assert admitted.get("current") and storage.get("optimistic_rows")==sum(row["total_bytes"]//(8*graph.state_elements+12) for row in inventory)
+                  receipt["checks"].append(dict(preset=preset,library=name,sha256=library["files"]["libmgbfs_cuda.so"]["sha256"],storage=storage))
+          (out/"receipt.json").write_text(json.dumps(receipt,indent=2))
+          print("VERIFIED",receipt["source"],receipt["sha256"])
           PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: capacity-cli
+          path: /tmp/mgbfs-portable/cli-artifact/
+          if-no-files-found: error
+          retention-days: 7
