@@ -118,6 +118,8 @@ visited states by native seconds for complete traversals only.
 
 ## Reproduction
 
+[Archive checksums, replay and original packing procedure](resident-capacity-evidence.md)
+
 Use a remote GPU worker. Check out the benchmark directory from
 [8231b72](https://github.com/TryDotAtwo/MultiGPUBFS/tree/8231b72b1a1dc6214280977592da2b14a3eeb2a7/benchmarks/preset-capacity)
 as `bench`, alongside two empty output directories `before` and `after`.
