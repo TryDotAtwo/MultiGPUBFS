@@ -91,6 +91,8 @@ def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_
             assert result["reason"] == reason and result["layer_sizes"] == sizes
         return "baseline", {"status": "INCONCLUSIVE"}
 
+    # Prefix analysis and the collective use the same absolute deadline.
+    monkeypatch.setattr(execution_selection, "monotonic", clock.monotonic)
     monkeypatch.setattr(distributed_launch, "time", clock)
     monkeypatch.setattr(external_pilots, "time", clock)
     monkeypatch.setattr(distributed_launch, "_execution_graph_plan", lambda *_, **kwargs: admission)
@@ -208,7 +210,8 @@ def test_external_production_preseed_refusal_waits_for_pid_exit(tmp_path, matchi
         peer.close()
 
 
-def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypatch):
+@pytest.mark.parametrize("timed_commits", [False, True], ids=["aggregate", "per-input"])
+def test_certified_external_portfolio_prices_fresh_rounds(tmp_path, monkeypatch, timed_commits):
     from multigpubfs import distributed_launch, execution_selection
     from multigpubfs.graph_definition import GraphDefinition
 
@@ -244,6 +247,12 @@ def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypat
             depths.append(depth)
             report = dict(status="INCOMPLETE", reason="PROFILE_LAYER_LIMIT", bfs_seconds=seconds,
                           layer_sizes=layers[:depth + 1])
+            if timed_commits:
+                # Equal cost per expanded parent within this measured pass.
+                # A single aggregate cannot distinguish this from barriers.
+                work = sum(layers[:depth])
+                report["layer_committed_seconds"] = [seconds * sum(layers[:i]) / work
+                                                      for i in range(depth + 1)]
             return admission, [report]
 
         return choose(deadline, probe)
@@ -256,6 +265,14 @@ def test_certified_external_portfolio_can_launch_both_rounds(tmp_path, monkeypat
         cluster, now[0] + 40, dense_domains={},
     )
 
+    if not timed_commits:
+        assert launches == ["current", "packed"] and depths[0] == depths[1]
+        evidence = result["evidence"]
+        decision = evidence["certified_replay"]
+        assert not decision["probe"] and evidence["certified_final_depth"] == depths[0]
+        assert decision["scenarios"]["barrier_and_input"]["net_seconds"] <= 0
+        assert result["selected"] == "current"
+        return
     assert launches == ["current", "packed", "current", "packed"]
     assert depths[0] == depths[1] < depths[2] == depths[3]
     assert result["evidence"]["screening"]["selected"] == "current"
