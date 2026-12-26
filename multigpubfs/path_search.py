@@ -150,7 +150,7 @@ def _auto_nearest_direction(graph, targets, goal_mode):
     # all submitted labels, including duplicates and loops, in both arms.
     neighbors = {}
     for label in range(degree):
-        child = tuple(graph.successor(start, label))
+        child = tuple(graph.successor(list(start), label))
         if child != start:
             neighbors[child] = None
     evidence.update(inspected_generators=degree, distinct_neighbors=len(neighbors))
@@ -175,14 +175,14 @@ def _auto_nearest_direction(graph, targets, goal_mode):
     ball = roots.copy()
     for target in roots:
         for label in range(degree):
-            ball.add(tuple(backward.successor(target, label)))
+            ball.add(tuple(backward.successor(list(target), label)))
     # Charge the *whole* reverse arena, including roots even when a
     # meeting state also lives in the forward arena. A lower bound on the
     # second forward layer suffices. Stop as soon as the comparison is proved.
     second = set()
     for parent in neighbors:
         for label in range(degree):
-            child = tuple(graph.successor(parent, label))
+            child = tuple(graph.successor(list(parent), label))
             if child != start and child not in neighbors:
                 second.add(child)
             if len(second) >= len(ball):
