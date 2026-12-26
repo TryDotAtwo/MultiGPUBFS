@@ -2971,7 +2971,8 @@ def test_heavy_window_uses_expanded_frontiers_and_excludes_the_fading_tail():
 
     sizes = [1, 80, 4000, 7000, 2500, 800, 90, 10, 1]
     assert _heavy_prefix_window(sizes) == (2, 4)
-    assert _heavy_prefix_window([1, 1, 8, 64, 100_000]) is None
+    # The next frontier is not part of the observed work.
+    assert _heavy_prefix_window([1, 1, 8, 64, 100_000]) == _heavy_prefix_window([1, 1, 8, 64, 1]) == (2, 4)
 
 
 def test_full_candidate_without_total_time_does_not_discard_timed_prefix():
@@ -3153,10 +3154,14 @@ def test_optional_pilots_allow_late_reversals_and_keep_censored_evidence(monkeyp
         dense_domains={"reference": 1 << bits},
     )
     screen = evidence["screening"]
-    assert screen["selected"] == "reference" and "challenger" in screen["compared_seconds"]
+    assert "challenger" in screen["compared_seconds"]
     scores = screen["bayesian_challengers"]["scores"]
-    if stop == "TIME_LIMIT":
-        assert "challenger" not in scores
+    if late_ratio < 1:
+        # The common heavy window has a resolved advantage. Keep it with
+        # the reference through the next comparison, without an extra bid.
+        assert screen["selected"] == "challenger" and "challenger" not in scores
+    elif stop == "TIME_LIMIT":
+        assert screen["selected"] == "reference" and "challenger" not in scores
     else:
         forecast = scores["challenger"]
         assert min(forecast["win_probability"]) > 0

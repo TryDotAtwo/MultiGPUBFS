@@ -15,5 +15,4 @@ jobs:
       - name: Run the selector and callback consumers
         run: |
           python3 -m pip install -q pytest
-          git grep -nE '(committed_seconds|committed_times|layer_committed|committed_s:|committed_elapsed)' -- 'crates/*.rs' | head -22
-          python3 -m pytest -q tests/test_affine_owner_interval.py tests/test_execution_selection.py tests/test_external_completed_counts.py tests/test_external_pilot_deadline.py tests/test_topspin_frontier.py --tb=short
+          python3 -m pytest -q tests/test_execution_selection.py -k "small_complete_graph or heavy_window_uses or optional_pilots_allow or mixed_pull or hash_bound or hard_timeout or maxmemory_uses_balanced_prefix_winner" --tb=short

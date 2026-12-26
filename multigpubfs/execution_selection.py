@@ -97,6 +97,9 @@ _CPU_EDGE_LIMIT = 12_000
 _CPU_RAM_BYTES = 4 << 20
 _CPU_SECONDS = 0.18
 AUTO_SELECTION_SECONDS = 110
+# Two disjoint phases and the two samples needed for a difference
+# within each phase. This is a data requirement, not a vertex threshold.
+_PAIRED_OBSERVATIONS = 2 * 2
 
 
 def _growing_beyond_block(sizes, domain):
@@ -1375,7 +1378,7 @@ def _bind_selected_pilot(evidence, attempt):
             evidence.pop(key, None)
 
 
-def _dormant_mixed_pull_pair(preset, selected, evidence, attempts=None):
+def _dormant_mixed_pull_pair(preset, selected, evidence, attempts=None, *, for_probe=False):
     if (preset != "balanced" or evidence.get("status") != "MEASURED"
             or evidence.get("scope") != "MATCHED_PREFIX"
             or selected != _dense_pull_control(_MIXED_PULL_ARM, evidence["candidates"])):
@@ -1395,7 +1398,7 @@ def _dormant_mixed_pull_pair(preset, selected, evidence, attempts=None):
             or hybrid.get("admitted_queue_capacities") != evidence.get("selected_admitted_queue_capacities")
             or batches != evidence.get("selected_admitted_batches")
             or control_seconds is None or hybrid_seconds is None
-            or hybrid_seconds - control_seconds > _clock_error(hybrid_seconds, control_seconds)):
+            or not for_probe and hybrid_seconds - control_seconds > _clock_error(hybrid_seconds, control_seconds)):
         return None
     return control, hybrid
 
@@ -1418,7 +1421,10 @@ def _keep_dormant_mixed_pull(preset, selected, evidence, attempts=None):
 
 
 def _mixed_pull_boundary_probe(preset, selected, screening, final_depth):
-    pair = _dormant_mixed_pull_pair(preset, selected, screening)
+    # A mandatory Push control cannot prove the unexercised Pull cost.
+    # The native tail gate can qualify a measured comparison, never a
+    # production promotion of a demonstrably slower dormant policy.
+    pair = _dormant_mixed_pull_pair(preset, selected, screening, for_probe=True)
     if pair is None:
         return None
     _, hybrid = pair
@@ -1440,6 +1446,14 @@ def _mixed_pull_boundary_probe(preset, selected, screening, final_depth):
     moves = shape[0]["product_route_generators"]
     max_unseen = min(remaining, largest_owner)
     min_hottest = (frontier + world - 1) // world
+    # Even eliminating the rest of the observed-rate work must be able
+    # to pay any excess already seen on the Push-only prefix. Contrast
+    # cost per layer and cost per source. Both are conditional forecasts.
+    push_seconds = pair[0]["commit_seconds"]
+    excess = hybrid["commit_seconds"] - push_seconds
+    if (source <= 0 or excess >= push_seconds * max(
+            (frontier + remaining) / sum(layers[:-1]), (remaining + 1) / source)):
+        return None
     # Use bounds in the same direction as the native mixed tail gate.
     if 2 * (words + max_unseen * moves) > min_hottest * moves:
         return None
@@ -3627,7 +3641,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         return finish(base)
     # Actual enumeration already paid for every labelled edge. An
     # analytic formula supplies counts, not a bound on traversal time.
-    if cpu_full and fully_enumerated(graph, cpu) and not single_export:
+    # Fewer than two input layers per phase cannot supply paired
+    # spreads. A known complete curve can still end in fewer commits.
+    if cpu_full and (fully_enumerated(graph, cpu) or len(known) < _PAIRED_OBSERVATIONS) and not single_export:
         if not admitted_fallback:
             evidence["status"] = "SMALL_EXACT_GRAPH"
         return finish()
@@ -4971,7 +4987,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if preset == "balanced" and decision.get("scope") == "MATCHED_PREFIX":
         layers = decision.get("matched_layer_sizes") or []
         last = len(layers) - 1
-        if last >= 4:
+        if last >= _PAIRED_OBSERVATIONS:
             # Keep raw wall cost but condition only on the shared prefix.
             for row in decision["attempts"]:
                 key = row["candidate"]
@@ -5120,9 +5136,7 @@ def _observation_depth(prefix, cap):
     sizes = prefix.get("layer_sizes") or ()
     if not sizes or len(sizes) == 1 and prefix.get("stop") != "EXHAUSTED":
         return cap
-    observations = 2  # first difference within each block
-    blocks = 2  # compare persistence with a phase change
-    minimum = observations * blocks
+    minimum = _PAIRED_OBSERVATIONS
     if prefix.get("stop") == "EXHAUSTED":
         total = sum(sizes)
         left = 0
@@ -5130,7 +5144,7 @@ def _observation_depth(prefix, cap):
             left += count
             if left >= total - left:
                 return min(len(sizes), cap, max(minimum, depth))
-    return min(cap, blocks * max(observations, len(sizes) - 1))
+    return min(cap, max(minimum, 2 * (len(sizes) - 1)))
 
 
 def _screen_width(candidates, controls, preset, speed_probe=None):
