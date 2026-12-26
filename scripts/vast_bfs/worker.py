@@ -117,7 +117,7 @@ def describe(end, minimum_driver):
                                    if line.startswith("MemAvailable:")))
 
 
-def cpu_admission(envs, end):
+def cpu_admission(envs, end, case):
     # Exercise the actual installed package + native planner on the same
     # transport as the paid worker. Never fabricate a GPU traversal.
     cmd = """
@@ -190,7 +190,7 @@ if pairs:
     for name, env in envs.items():
         # Keep the native refusal visible in the bounded SSH tail.
         try:
-            run([sys.executable, "-c", cmd, name, str(DIMENSION), str(MODULUS)], end,
+            run([sys.executable, "-c", cmd, name, str(case[0]), str(case[1])], end,
                 env=env, cwd=ROOT / "bench",
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         except subprocess.CalledProcessError as error:
@@ -234,26 +234,39 @@ def paired(envs, end, libraries, config):
     if config.get("workload") == "paths":
         return path_queries(envs, end, libraries, config)
     from verify_unitriangular import verify
+    dimension, modulus = config.get("case", (DIMENSION, MODULUS))
     permutation = config.get("workload") in ("permutation", "binary")
     summary = {}
     for preset in PRESETS:
         rows = []
         audits = []
-        key = f"permutation-{preset}" if permutation else f"ut-{DIMENSION}-{MODULUS}-{preset}"
+        key = f"permutation-{preset}" if permutation else f"ut-{dimension}-{modulus}-{preset}"
         for name in BOTH:
             cwd = OUT / name
             cwd.mkdir(exist_ok=True)
-            args = [sys.executable, str(ROOT / "bench/unitriangular.py"), str(MODULUS), "--preset", preset,
-                    "--dimension", str(DIMENSION), "--seconds", str(TRAVERSAL_LIMIT), "--gpus", "2"]
+            args = [sys.executable, str(ROOT / "bench/unitriangular.py"), str(modulus), "--preset", preset,
+                    "--dimension", str(dimension), "--seconds", str(TRAVERSAL_LIMIT), "--gpus", "2"]
             if config.get("installation") == "public-components":
                 args.append("--cayleypy")
             if name == "after":
                 args.extend(["--reference", str(OUT / "before")])
             if permutation:
                 args = [sys.executable, str(ROOT / "bench/permutation_pair.py"), preset, str(TRAVERSAL_LIMIT), config["workload"]]
-            run(args, end, env=envs[name], cwd=cwd)
+            env = envs[name]
+            external = config.get("launcher") == "torchrun"
+            if external:
+                env = dict(env, PYTHONPATH=env["PYTHONPATH"] + os.pathsep + str(ROOT / "bench"))
+                args = [sys.executable, "-m", "torch.distributed.run", "--standalone",
+                        "--nproc-per-node", "2", "--module", "multigpubfs", "cluster", *args[1:]]
+            run(args, end, env=env, cwd=cwd)
             path = cwd / (key + ".json")
             row = json.loads(path.read_text())
+            if external:
+                agreed = row.get("cluster_artifacts") or {}
+                if (agreed.get("world") != row.get("gpus") or agreed.get("scope") != "rank_agreement"
+                        or agreed.get("cuda_library_sha256") != libraries[name]
+                        or agreed.get("native_sha256") != config["new_cli_sha256"]):
+                    raise RuntimeError("mismatched external native identities")
             # Direct ctypes frontier calls report the shared object alone.
             # Other installed native launches report the binary as well.
             if not analytic(row) and (permutation or config.get("axis") == "cuda"):
@@ -267,7 +280,7 @@ def paired(envs, end, libraries, config):
             loaded = config["new_cli_sha256"]
             if row.get("native_sha256") and row["native_sha256"] != loaded:
                 raise RuntimeError("loaded another executable")
-            audit = row["audit"] if permutation else verify(path, DIMENSION, MODULUS)
+            audit = row["audit"] if permutation else verify(path, dimension, modulus)
             if permutation and rows and (rows[0]["graph"] != row["graph"] or
                     rows[0]["layer_sizes"][:len(row["layer_sizes"])] != row["layer_sizes"][:len(rows[0]["layer_sizes"])]):
                 raise ValueError("mismatched permutation pair")
@@ -329,7 +342,7 @@ def main(mode, end):
     if mode == "gpu":
         paired(envs, end, libraries, config)
     else:
-        cpu_admission(envs, end)
+        cpu_admission(envs, end, config.get("case", (DIMENSION, MODULUS)))
     record("status.json", {"phase": "finished", "mode": mode})
 
 

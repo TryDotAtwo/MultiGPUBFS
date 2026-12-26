@@ -7,11 +7,13 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: 5ba4610c3095cc289df371146726845206487b07
-  AFTER_SHA: fb72e9c6067842c780dc8c0c3666e31cbf5b4306
+  BEFORE_SHA: 4fd4df7cff61dff14aa5df78994d47adf21d5e78
+  AFTER_SHA: e1b45def0c9402e2f1b99310a682a1eef77c9f6c
   PAIR_AXIS: cuda
   PAIR_WORKLOAD: unitriangular
-  CHECK_PRODUCT_QUEUES: 'true'
+  PAIR_LAUNCHER: torchrun
+  PAIR_DIMENSION: '4'
+  PAIR_MODULUS: '53'
 jobs:
   prepare:
     environment: bfs-remote
@@ -87,7 +89,7 @@ jobs:
                   print("CAYLEY_DEFINITION_OK", d, q)
           else:
               from unitriangular import graph, cayley_case
-              for d, q in ((4, 3), (DIMENSION, MODULUS)):
+              for d, q in ((4, 3), (int(os.environ["PAIR_DIMENSION"]), int(os.environ["PAIR_MODULUS"]))):
                   cayley_case(graph(d, q))
                   print("CAYLEY_DEFINITION_OK", d, q)
           PY

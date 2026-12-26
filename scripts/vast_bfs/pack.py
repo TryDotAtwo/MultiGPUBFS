@@ -90,6 +90,12 @@ def make(root, dest):
     if workload not in ("unitriangular", "permutation", "binary", "paths") or (axis == "paths") != (workload == "paths"):
         raise ValueError("unknown paired workload")
     spec["workload"] = workload
+    spec["launcher"] = os.environ.get("PAIR_LAUNCHER", "local")
+    if spec["launcher"] not in ("local", "torchrun") or (
+            spec["launcher"] == "torchrun" and workload != "unitriangular"):
+        raise ValueError("unsupported launcher for the selected benchmark")
+    if workload == "unitriangular":
+        spec["case"] = [int(os.environ["PAIR_DIMENSION"]), int(os.environ["PAIR_MODULUS"])]
     inputs = ["git", "ls-tree", "HEAD", "--", "crates", "Cargo.toml", "Cargo.lock", ".cargo"]
     if axis == "paths":
         # The paired change is entirely in the planner, host code and CLI.
@@ -205,6 +211,9 @@ if __name__ == "__main__":
         if (any(spec.get(side) != os.environ[side.upper() + "_SHA"] for side in ("before", "after"))
                 or spec.get("axis", "policy") != os.environ.get("PAIR_AXIS", "policy")
                 or spec.get("workload", "unitriangular") != os.environ.get("PAIR_WORKLOAD", "unitriangular")
+                or spec.get("launcher", "local") != os.environ.get("PAIR_LAUNCHER", "local")
+                or (spec.get("workload") == "unitriangular"
+                    and spec.get("case") != [int(os.environ["PAIR_DIMENSION"]), int(os.environ["PAIR_MODULUS"])])
                 or bool(spec.get("product_queue_consumer")) != (os.environ.get("CHECK_PRODUCT_QUEUES") == "true")
                 or (os.environ.get("PAIR_INSTALLATION") == "public-components"
                     and spec.get("installation") != "public-components")
