@@ -451,10 +451,11 @@ def test_fixed_finalist_finishes_without_racing_an_unbounded_history():
     assert selection["matched_layer_sizes"] == list(_layers(30))
 
 
-def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal():
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset):
     from multigpubfs.production_selection import require_native_selection
 
-    direct = "ranked_dense_affine_matrix_normal_geometry"
+    direct = "ranked_dense_affine_matrix" + ("_normal_geometry" if preset == "maxmemory" else "")
     domain = 1 << 30
     certificate = {"domain": domain}
     recipe = dict(coordinate_codec="affine-coordinates-v1", coordinate_certificate=certificate,
@@ -475,13 +476,19 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal():
                         bitmap_storage_bits_per_state=3, bitmap_storage_bytes=3 * domain // 16,
                         actual_queue_capacity=1024, capacity_limit_per_rank=None)
         plan = dict(world=2, shards=1, batch=512, queue_capacity=1024, capacity=1024, state_bytes=8)
+        if preset == "balanced" and depth == 32:
+            return dict(_prefix_report(16, .5), reason="DEADLINE", world=2,
+                        layer_committed_seconds=[i / 40 for i in range(17)],
+                        segment_memory_by_rank=ranks, rank_plans=[plan]*2)
         return dict(_prefix_report(depth, .5), world=2, segment_memory_by_rank=ranks, rank_plans=[plan]*2)
 
     arms = ("current", direct, "other", "another")
-    key, result = choose_execution(_binary_graph(), arms, "maxmemory", monotonic() + 90, launch,
-                                   dense_domains={direct: domain}, dense_recipes={direct: recipe})
+    key, result = choose_execution(_binary_graph(), arms, preset, monotonic() + 90, launch,
+                                   dense_domains={direct: domain}, dense_recipes={direct: recipe},
+                                   capture_counts=lambda *args: False)
     require_native_selection(result, dict.fromkeys(arms, True))
-    assert key == direct and calls == [("current", 32), (direct, 16)]
+    expected = [(direct, 32), ("current", 32)] if preset == "balanced" else [("current", 32), (direct, 16)]
+    assert key == direct and calls == expected
     assert result["capacity_recovery"]["layer_sizes"] == _layers(16)
     assert result["speed_status"] == "UNVERIFIED"
     assert result["screening_deferred_candidates"] == ["other", "another"]

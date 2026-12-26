@@ -3730,7 +3730,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 # timing race against it cannot establish a slowdown bound.
                 # Ask a standalone direct arena to cross that boundary once.
                 # This is a request, not evidence that the arena was installed.
-                if (capacity_screen and index == 1 and base == order[0] and not cpu_full
+                if (capacity_screen and preset == "maxmemory" and index == 1 and base == order[0] and not cpu_full
                         and not pressure_screen and candidate in recipes
                         and candidate not in _ADAPTATION_REQUIRES_CONTROL
                         and candidate not in DENSE_COLOR_ARMS and candidate not in _RANK_PREFILTER_CONTROLS
@@ -4341,28 +4341,40 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["admitted_batches"] = batches
             if "external_trial" in report:
                 attempt["external_trial"] = report["external_trial"]
+            resident = None
             if (recovery_depth is not None and report.get("status") == "INCOMPLETE"
-                    and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == recovery_depth + 1
-                    and (attempt.get("fixed_domain") or {}).get("scope") == "RESIDENT_COORDINATE_PLANES"
-                    and sum(sizes) <= attempt["fixed_domain"]["domain"]
-                    and geometry and len(geometry) == report["world"]
-                    and attempt.get("admitted_batches") and attempt.get("admitted_queue_capacities")
-                    and not attempt.get("comparison_excluded") and not attempt.get("external_trial_failure")):
+                    and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == recovery_depth + 1):
+                resident = attempt
+                resident["checkpoint_layer_sizes"] = list(sizes)
+            elif (capacity_screen and direct_first and index == 1 and candidate == base
+                  and not pressure_screen and not product_screen and not cpu_full
+                  and pilot_capacity_stop(attempt) in _HASH_CAPACITY_STOPS.values()):
+                # Balanced can already have a checked direct prefix when its
+                # hash reference stops. Keep only completed layers. A hard
+                # pilot deadline without a native checkpoint proves nothing.
+                first = reports.get(direct_key, {})
+                if (first.get("scope") == "MATCHED_PREFIX" and first.get("commit_seconds")
+                        and first.get("reason") in _PREFIX_REASONS | _TIME_REASONS):
+                    failed, resident = attempt, first
+            if (resident and (resident.get("fixed_domain") or {}).get("scope") == "RESIDENT_COORDINATE_PLANES"
+                    and sum(resident["checkpoint_layer_sizes"]) <= resident["fixed_domain"]["domain"]
+                    and len(resident.get("rank_geometry", ())) == len(resident["fixed_domain"]["owners"])
+                    and resident.get("admitted_batches") and resident.get("admitted_queue_capacities")
+                    and not resident.get("comparison_excluded") and not resident.get("external_trial_failure")):
                 # _check_prefix has already compared every shared layer. All
                 # owners have now installed the entire closed domain, without
                 # a row cap. No remaining storage probe can extend that domain.
                 # The normal production path still readmits and checks the
                 # recipe. A prefix cannot certify speed or eventual completion.
-                attempt["checkpoint_layer_sizes"] = list(sizes)
-                recovery = _recover_capacity(failed, [attempt], preferred=fallback)
+                recovery = _recover_capacity(failed, [resident], preferred=fallback)
                 if recovery is not None:
                     _, coverage = recovery
                     evidence.update(status="CAPACITY_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED",
                                     unmeasured_baseline=dict(candidate=base, reason=coverage["reason"]),
-                                    capacity_recovery=coverage, selected_fixed_domain=attempt["fixed_domain"],
+                                    capacity_recovery=coverage, selected_fixed_domain=resident["fixed_domain"],
                                     final_round_skipped="RESIDENT_DOMAIN_BEYOND_CAPACITY_STOP")
-                    _bind_selected_pilot(evidence, attempt)
-                    return finish(candidate)
+                    _bind_selected_pilot(evidence, resident)
+                    return finish(resident["candidate"])
             if held_quota is not None:
                 attempt.update(scope="COMMITTED_PREFIX", layer_sizes=list(sizes), states=states,
                                native_seconds=_seconds(report.get("bfs_seconds")))
@@ -5754,7 +5766,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         pressure = _orbit_pressure_order(screen_candidates, pressure_orbits, dense_domains or {}, capacity_inventory)
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
-        capacity_screen=(preset == "maxmemory" and pilot_depth is None and not save_all_states
+        capacity_screen=(pilot_depth is None and not save_all_states
                          and not admitted_fallback and not first_probe),
         pressure_screen=pressure,
         portfolio_deadline=deadline if bounded_screen and not product_screen else None,
