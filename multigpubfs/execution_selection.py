@@ -5576,7 +5576,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     started = monotonic()
     # An explicit capacity comparison must retain the other measured
     # arms even if the first launch happens to exhaust the graph.
-    if preset == "maxmemory" and pilot_depth is not None and len(candidates) > 1:
+    if preset == "maxmemory" and not save_all_states and pilot_depth is not None and len(candidates) > 1:
         options["allow_small_completion"] = False
     # Maxmemory compares full-scope physical peaks. Retain exhausted arms
     # while giving timed-out candidates the remaining launch budget.
