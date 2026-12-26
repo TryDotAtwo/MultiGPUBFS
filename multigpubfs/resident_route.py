@@ -160,6 +160,115 @@ def _wave_count(layers, limits):
     return sum((n + total - 1) // total for n in layers[:-1])
 
 
+def _remaining_wave_ratio(old, active, proposal, target):
+    """Relative changes in reciprocal tile width, for each source independently."""
+    ratios = []
+    ranks = proposal.get("by_rank", ())
+    if len(ranks) != len(old) or len(active) != len(old):
+        return None
+    for previous, current, projected in zip(old, active, ranks):
+        a, b = previous["queue_batch_ceiling"], current["queue_batch_ceiling"]
+        if projected["live_batch"] != b or not 0 < a < b:
+            return None
+        c = b * target // projected["active_batch"]
+        if c < b:
+            return None
+        # (1/b - 1/c) / (1/a - 1/b). With nonnegative fixed cost per
+        # wave, any mixture of these source effects is <= their maximum.
+        ratios.append(a * (c - b) / (c * (b - a)))
+    return max(ratios, default=None)
+
+
+def price_repeated_axis(evidence, offer, accepted):
+    """Update the price of a new replay after a paired response on this machine.
+
+    The original exchangeable forecast allows interactions to change the
+    result. The additional sensitivity model preserves dimensionless program
+    responses, or a local nonnegative charge per wave. Neither model supplies
+    a production timing or authorizes a launch without the ordinary controls.
+    """
+    prior = next((item for item in reversed(accepted) if item[0]["kind"] == offer["kind"]), None)
+    if prior is None:
+        return offer
+    old_offer, original, changed = prior
+    old = {r["candidate"]: r for r in original}
+    new = {r["candidate"]: r for r in changed}
+    now = {r["candidate"]: r for r in evidence["attempts"]}
+    leader = evidence["selected"]
+    sizes = evidence["matched_layer_sizes"]
+    if set(now) != set(new) or leader not in now or set(offer["alternatives"]) != set(now):
+        return offer
+    rows = []
+    for key, arm in old_offer["alternatives"].items():
+        replacement = arm["replacement"]
+        if key not in old or replacement not in new:
+            return offer
+        candidate = offer["alternatives"][replacement]
+        if candidate["replacement"] != key:
+            return offer
+        before, after, current = old[key], new[replacement], now[replacement]
+        factor = None
+        if offer["kind"] == "route":
+            if old_offer["proposed_batch"] != offer["current_batch"]:
+                return offer
+            factor = _remaining_wave_ratio(before["committed_route"]["ranks"],
+                                           after["committed_route"]["ranks"],
+                                           candidate, offer["proposed_batch"])
+            if factor is None:
+                return offer
+        rows.append((before, after, current, factor))
+    # One common split, chosen from committed work. The empirical response
+    # is meaningful only on equal work and the same request-local cohort.
+    observations = [r for before, after, current, _ in rows for r in (before, after, current)]
+    if len(rows) != len(now) or any(r.get("layer_sizes") != sizes for r in observations):
+        return offer
+    stamps = [r["committed_route"]["stamps"] for r in observations]
+    total = sum(sizes[:-1])
+    split = None
+    prefix = 0
+    for i, n in enumerate(sizes[:-2], 1):
+        prefix += n
+        if all(len(t) == len(sizes) and t[0] < t[i] < t[-1] for t in stamps):
+            split = min(split or (total, i, prefix), (abs(2 * prefix - total), i, prefix))
+    if split is None:
+        return offer
+    _, mid, first = split
+    remaining = offer["alternatives"][leader]["price"]["remaining_states"]["growth"]
+    opportunities = []
+    for left, right, inputs in ((0, mid, first), (mid, -1, total - first)):
+        def elapsed(row):
+            t = row["committed_route"]["stamps"]
+            return t[right] - t[left]
+        # Give each matched block perfect hindsight among all arms.
+        # This is optimistic even before charging the whole control cohort.
+        incumbent = elapsed(now[leader])
+        best = incumbent
+        for before, after, current, factor in rows:
+            ratio = elapsed(before) / elapsed(after)
+            if factor is not None:
+                ratio = max(0., 1. - max(0., ratio - 1.) * factor)
+            best = min(best, elapsed(current) * ratio)
+        opportunities.append((incumbent - best) * remaining / inputs)
+    # Bayesian bootstrap over the paired blocks. The posterior gives one
+    # count to each observed block, no unobserved pseudo-counts. Its mean
+    # is the empirical mean. Reset uses only the most recent block.
+    support = {"pooled": sum(opportunities) / len(opportunities), "reset": opportunities[-1]}
+    scenarios = {}
+    for name, previous in offer["scenarios"].items():
+        gain = min(previous["projected_saving_seconds"], support[name])
+        scenarios[name] = dict(previous, exchangeable_saving_seconds=previous["projected_saving_seconds"],
+                               paired_saving_seconds=support[name], projected_saving_seconds=gain,
+                               net_seconds=gain - previous["charged_seconds"])
+    buy = offer["probe"] and all(s["net_seconds"] > 0 for s in scenarios.values())
+    return dict(offer, probe=buy, scenarios=scenarios,
+                reason=offer["reason"] if buy else "NO_ROBUST_REPEAT_VALUE",
+                paired_response=dict(kind=offer["kind"], split=mid, expanded_inputs=[first, total-first],
+                                     previous_batch=old_offer["current_batch"],
+                                     accepted_batch=old_offer["proposed_batch"],
+                                     block_opportunity_seconds=opportunities,
+                                     scope="LOCAL_RESPONSE_SENSITIVITY_ONLY"))
+
+
 def resident_offers(evidence, inventory, budget):
     """Reprice after each decision using only the current matched cohort.
 

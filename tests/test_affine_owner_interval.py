@@ -212,6 +212,13 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
             assert result["route_batch_experiment"]["promoted"]
             assert calls[2:6] == [alternate_control, alternate, alternate_control, alternate]
             assert len(set(zip(calls, widths))) == len(calls)
+            # Changing the tile does not erase the observed loss of the
+            # reverse arithmetic choice under the paired response model.
+            repeat = result["resident_experiments"][-1]
+            assert repeat["offer"]["kind"] == "program"
+            assert not repeat["offer"]["probe"]
+            assert repeat["offer"]["reason"] == "NO_ROBUST_REPEAT_VALUE"
+            assert len(calls) == 6
         if opt["promoted"]:
             partner = alternate
     elif adaptive and issue != "route_pressure":
