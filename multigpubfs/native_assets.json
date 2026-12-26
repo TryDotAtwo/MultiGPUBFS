@@ -1615,14 +1615,14 @@
             "state_commit"
           ],
           "native_module_counts": {
-            "100": 29,
-            "103": 29,
-            "120": 29,
             "75": 29,
             "80": 29,
             "86": 29,
             "89": 29,
-            "90": 29
+            "90": 29,
+            "100": 29,
+            "103": 29,
+            "120": 29
           },
           "ptx_module_counts": {
             "80": 29
@@ -4095,12 +4095,54 @@
       "sha256": "235e75b8c35f07a23a15a27dace5067a7c48a93a52590933a4da744431f3ae14",
       "size": 2699966,
       "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-universal-20261217-r8/native-executable-universal-fe810c32d75b.tar.gz"
+    },
+    "cuda-sm86-31b7b6ac9eb9-31b7b6ac9eb9": {
+      "build": {
+        "actions_wheel": {
+          "artifact_digest": "sha256:cd14047f603926eaffc980796b7dbc17a62db2c44df2655c4551ffa4b20e85ec",
+          "artifact_id": 17928084142,
+          "artifact_name": "native-pip-wheel",
+          "artifact_size_in_bytes": 338275630,
+          "download_sha256": "cd14047f603926eaffc980796b7dbc17a62db2c44df2655c4551ffa4b20e85ec",
+          "download_size": 338275630,
+          "package_source_commit": "31b7b6ac9eb976e189874de510210022af38a8ed",
+          "repository": "TryDotAtwo/MultiGPUBFS",
+          "run_id": 51989396488,
+          "wheel": "multigpubfs-0.2.0.dev78-py3-none-linux_x86_64.whl",
+          "wheel_sha256": "6f78bd99a142d6bd31485e415224f42a904e657c2331cdbcfd25a9fa7894700c",
+          "wheel_size": 338271324,
+          "workflow": ".github/workflows/package-native.yml"
+        },
+        "architectures": [
+          86
+        ],
+        "cuda_cmake_blob": "96b7d974802366e49942db643147dbbd7cca0e95",
+        "cuda_kernel_source_sha256": "95b899bd31410336546b323c20b052fc2cd08117c66681c8836d6a92a10c1335",
+        "cuda_source_tree": "2ded8e7ffb848cad2a1d6e369f9d7c001eb4d9fc",
+        "cuda_toolkit": "12.9.86",
+        "package_source_commit": "31b7b6ac9eb976e189874de510210022af38a8ed",
+        "packaged_sha256": "df87d2eca0e31168ff7d816e58a3465e4be6e5f1444f3887ce851962c1407550",
+        "ptx_architectures": [],
+        "runtime": "Shared",
+        "scope": "Unmodified checked Actions-wheel bytes; GPU execution acceptance is separate",
+        "source_commit": "31b7b6ac9eb976e189874de510210022af38a8ed"
+      },
+      "files": {
+        "libmgbfs_cuda.so": {
+          "mode": 420,
+          "sha256": "df87d2eca0e31168ff7d816e58a3465e4be6e5f1444f3887ce851962c1407550",
+          "size": 66601768
+        }
+      },
+      "sha256": "8f67c09926fd28f457235337b6aa93d204039bf22d93f9f103401d1a4b1a7364",
+      "size": 31192610,
+      "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-sm86-20261226-r51989396488/cuda-sm86-31b7b6ac9eb9-31b7b6ac9eb9.tar.gz"
     }
   },
   "diagnostics": {},
   "driver_minimum": 12000,
   "executable": "native-executable",
-  "id": "native-runtime-cli-603662d06bf6",
+  "id": "candidate-parent-31b7b6ac9eb9",
   "native_metadata": {
     "bundled_runtime": [
       {
@@ -4138,15 +4180,15 @@
   },
   "platform": "linux_x86_64",
   "production": {
-    "100": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
-    "103": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
-    "120": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "70": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "75": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "80": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
-    "86": "cuda-sm86-8eb0bbd04b18-8eb0bbd04b18",
+    "86": "cuda-sm86-31b7b6ac9eb9-31b7b6ac9eb9",
     "89": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "90": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
+    "100": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
+    "103": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
+    "120": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "universal": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18"
   },
   "retired_diagnostic_controls": [
@@ -4170,14 +4212,14 @@
     }
   ],
   "runtime_profiles": {
-    "cuda-sm86-8eb0bbd04b18-8eb0bbd04b18": {
+    "cuda-universal-8eb0bbd04b18-8eb0bbd04b18": {
       "diagnostics": {},
       "executable": "native-executable-603662d06bf6",
       "native_metadata": {
         "native_binary_source_commit": "603662d06bf6e0eced112579ae0422d4c401cca7"
       }
     },
-    "cuda-universal-8eb0bbd04b18-8eb0bbd04b18": {
+    "cuda-sm86-31b7b6ac9eb9-31b7b6ac9eb9": {
       "diagnostics": {},
       "executable": "native-executable-603662d06bf6",
       "native_metadata": {
