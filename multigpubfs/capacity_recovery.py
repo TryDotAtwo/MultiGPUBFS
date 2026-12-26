@@ -324,17 +324,31 @@ def _queue_savings(report, geometry):
     return released
 
 
-def _order_bitmap_prefixes(order, configs, execution, measured, archive, evidence):
-    """Reorder tied slots only. A prefix never establishes completion or speed."""
-    from .execution_selection import _PREFIX_REASONS
-
+def _recovery_observations(execution, archive):
     if not execution or execution.get("reused"):
-        return
+        return {}
     contract = "STATE_ARCHIVE" if archive else "LAYER_COUNTS"
     if any(execution.get(field, contract) != contract
            for field in ("pilot_result_contract", "requested_result_contract")):
-        return
+        return {}
     latest = {r["candidate"]: r for r in execution.get("attempts", ()) if r.get("candidate")}
+    return {key: row for key, row in latest.items()
+            if (not archive or row.get("archive_pilot_output_verified"))
+            and not any(row.get(k) for k in ("comparison_excluded", "reused_full_pilot", "admission",
+                                              "external_trial_failure", "archive_stop", "capacity_stop"))}
+
+
+def _full_recovery_times(observations):
+    return {key: seconds for key, row in observations.items()
+            if row.get("scope") == "FULL_BFS"
+            and type(seconds := row.get("native_seconds")) in (float, int)
+            and math.isfinite(seconds) and seconds > 0}
+
+
+def _order_bitmap_prefixes(order, configs, latest, measured, evidence):
+    """Reorder tied slots only. A prefix never establishes completion or speed."""
+    from .execution_selection import _PREFIX_REASONS
+
     groups = {}
     for i, key in enumerate(order):
         arm = configs[key]
@@ -344,9 +358,6 @@ def _order_bitmap_prefixes(order, configs, execution, measured, archive, evidenc
         sizes = row.get("layer_sizes")
         seconds = row.get("commit_seconds")
         if (row.get("scope") != "MATCHED_PREFIX" or row.get("reason") not in _PREFIX_REASONS
-                or any(row.get(k) for k in ("comparison_excluded", "reused_full_pilot", "admission",
-                                            "external_trial_failure", "archive_stop", "capacity_stop"))
-                or archive and not row.get("archive_pilot_output_verified")
                 or not isinstance(sizes, (list, tuple)) or len(sizes) < 2
                 or sizes[0] != 1 or any(type(n) is not int or n <= 0 for n in sizes)
                 or row.get("last_depth") != len(sizes) - 1
@@ -373,14 +384,8 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
     if selected not in configs:
         return []
     seen = {_storage(selected, configs[selected])}
-    measured = {}
-    for row in (execution or {}).get("attempts", ()):
-        key = row.get("candidate")
-        # A pilot can run with a reduced arena and a different result contract.
-        # It cannot rule out a viable production restart. Only actual production
-        # attempts consume a storage alternative, once per recovery.
-        if row.get("scope") == "FULL_BFS" and not row.get("comparison_excluded"):
-            measured[key] = row.get("native_seconds") or float("inf")
+    observations = _recovery_observations(execution, save_all_states)
+    measured = _full_recovery_times(observations)
 
     def priority(key):
         arm = configs[key]
@@ -405,7 +410,7 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
               and admission_only_execution_eligible(k)]
     result = []
     order = sorted(usable, key=priority)
-    _order_bitmap_prefixes(order, configs, execution, measured, save_all_states, prefix_evidence)
+    _order_bitmap_prefixes(order, configs, observations, measured, prefix_evidence)
     for key in order:
         arm = configs[key]
         placement = _storage(key, arm)
@@ -550,8 +555,7 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
             # proposal. When either operand stopped, preserve it on the next
             # hash attempt. Otherwise try the two individual changes first.
             if first in (source, mapped):
-                proved = {row.get("candidate") for row in execution.get("attempts", ())
-                          if row.get("scope") == "FULL_BFS" and not row.get("comparison_excluded")}
+                proved = _full_recovery_times(_recovery_observations(execution, save_all_states))
                 index = next((i for i, k in enumerate(choices)
                               if k not in proved and configs[k].memory.backend == "segmented24"), len(choices))
             else:
@@ -580,8 +584,7 @@ def recovery_portfolio(report, execution, configs, admitted, *, save_all_states,
             row["estimated_queue_savings"] > row["observed_segment_index_bytes"] for row in estimates)
         if estimates:
             geometry.update(estimates_by_rank=estimates, prefer_before_mapped_index=prefer_queue)
-        proved = {row.get("candidate") for row in execution.get("attempts", ())
-                  if row.get("scope") == "FULL_BFS" and not row.get("comparison_excluded")}
+        proved = _full_recovery_times(_recovery_observations(execution, save_all_states))
         index = len(choices)
         for i, name in enumerate(choices):
             candidate = configs[name].memory

@@ -281,6 +281,8 @@ def test_only_direct_registry_resize_inherits_settings(source):
     ("compact", "hash_index_mapped"),
     ("unknown-layout", "hash_index_mapped"),
     ("full-pilot", "hash_index_mapped"),
+    ("archive-pilot-for-counts", "hash_capacity_geometry"),
+    ("stale-pilot", "hash_capacity_geometry"),
 ])
 def test_queue_must_beat_resident_index_on_every_rank_before_preferring_it(case, first):
     arms, report = _workspace_case()
@@ -291,8 +293,12 @@ def test_queue_must_beat_resident_index_on_every_rank_before_preferring_it(case,
         rows[1]["queues_allocated_bytes"] -= 1
     report["rank_plans"][0]["compact_transport"] = case == "compact"
     execution = {"selected": "current"}
-    if case == "full-pilot":
+    if case in {"full-pilot", "archive-pilot-for-counts", "stale-pilot"}:
         execution["attempts"] = [dict(candidate="hash_index_mapped", scope="FULL_BFS", native_seconds=1)]
+    if case == "archive-pilot-for-counts":
+        execution.update(pilot_result_contract="STATE_ARCHIVE", requested_result_contract="LAYER_COUNTS")
+    if case == "stale-pilot":
+        execution["attempts"].append(dict(candidate="hash_index_mapped", admission="REFUSED"))
     pending, geometry = recovery_portfolio(report, execution, arms, dict.fromkeys(arms, True),
                                            save_all_states=False, generators=8)
     assert pending[0] == first
