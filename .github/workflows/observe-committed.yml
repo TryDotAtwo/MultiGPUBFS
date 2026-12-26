@@ -13,29 +13,33 @@ jobs:
         with:
           persist-credentials: false
       - run: |
+          rustup toolchain install 1.75.0 --profile minimal --component rustfmt
+          rustfmt +1.75.0 --edition 2021 --config skip_children=true crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs
           python3 - <<'PY'
           from pathlib import Path
-          import os,sys,time
-          from math import comb
-          from scripts.vast_bfs.worker import analytic,dependencies
-          site = Path(os.environ["RUNNER_TEMP"]) / "frontend"
-          dependencies(site, time.time()+480)
-          sys.path[:0] = [str(site),str(Path("benchmarks/preset-capacity").resolve())]
-          from permutation_pair import binary_basis, convert, basis_distance
-          from multigpubfs import open_session
-          from multigpubfs.cayleypy_backend import NativeOptions, enable_native
-          enable_native(NativeOptions())
-          case = convert(binary_basis(32))
-          with open_session(gpus=2,output_root=Path(os.environ['RUNNER_TEMP'])/"public",tune='auto') as session:
-              result = case.bfs(session=session,gpus=2,preset="balanced",save_all_states=False)
-              report = result.report
-              sizes = list(result.layer_sizes)
-              assert result.bfs_completed and sizes == [comb(32,i) for i in range(33)]
-              rows = result.layer_samples[32]
-              if hasattr(rows,'tolist'):
-                  rows = rows.reshape(-1, 64).tolist()
-              assert len(rows)==1 and basis_distance(rows[0])==32
-              assert analytic(report), (report.get("backend"), report.get("devices"), report.get("analytic_count_seconds"))
-              assert not analytic(dict(report, devices=[0]))
-              print("FORMULA_OK",report["backend"],len(sizes),sum(sizes),len(rows),report["bfs_seconds"])
+          import difflib, subprocess,json
+          for name in ["crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs", "crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs"]:
+              old = subprocess.check_output(["git","show","HEAD:"+name],text=True).splitlines(keepends=True)
+              new = Path(name).read_text().splitlines(keepends=True)
+              changes = [(i,j,old[i:j],new[a:b]) for op,i,j,a,b in difflib.SequenceMatcher(None,old,new,autojunk=False).get_opcodes() if op!="equal"]
+              print("STYLE",json.dumps([name,changes]))
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, os, time, subprocess
+          from multigpubfs.native_assets import AssetManager, index_path
+          cache = Path(os.environ["RUNNER_TEMP"])
+          index = json.loads(index_path().read_text())
+          sm = index["production"]["86"]
+          names = [index["common"], sm]
+          components = AssetManager(index, cache / "assets")._components(names, time.monotonic() + 600)
+          libs = cache / "libs"
+          libs.mkdir()
+          for name in ("libcudart.so.12", "libnccl.so.2"):
+              (libs / name).symlink_to(components[names[0]] / "lib" / name)
+          (libs / "libcudart.so").symlink_to("libcudart.so.12")
+          env = dict(os.environ, MGBFS_CUDA_LIB_DIR=str(components[sm]), MGBFS_CUDART_LIB_DIR=str(libs),
+                     LD_LIBRARY_PATH=f"{components[sm]}:{libs}", CARGO_TARGET_DIR=str(cache / "target"))
+          subprocess.run(["rustup", "toolchain", "install", "1.75.0", "--profile", "minimal"], check=True)
+          subprocess.run(["cargo","+1.75.0","test","--locked","-p","mgbfs-runtime","--features","cuda","--lib","packet::endpoint::tests"], env=env,check=True)
           PY
