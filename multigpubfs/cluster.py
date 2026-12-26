@@ -1742,6 +1742,15 @@ class Cluster:
                     })
                     if len(self._execution_profiles) > 32:
                         del self._execution_profiles[next(iter(self._execution_profiles))]
+        if rank == 0 and world > 1:
+            # Every contributing external rank agreed on this native pair
+            # before probing or running. Reuse that evidence for a reused
+            # pilot too. Analytic and coordinator-only paths return earlier.
+            report["cluster_artifacts"] = {
+                "scope": "rank_agreement", "world": world,
+                "native_sha256": artifacts["native"],
+                "cuda_library_sha256": artifacts["cuda"],
+            }
         report["cluster_memory_backend"] = memory.backend
         report["cluster_memory_selection_reason"] = memory.reason
         if profile_status is not None:
