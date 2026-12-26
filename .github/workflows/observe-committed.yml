@@ -1,18 +1,81 @@
-name: Committed pilot pricing and callback
+name: Inspect installed affine instruction paths
 on:
   push:
     branches: [validation/bfs-committed-pace-782e5f14]
+    paths: [.github/workflows/observe-committed.yml]
 permissions:
   contents: read
 jobs:
   check:
     runs-on: ubuntu-22.04
-    timeout-minutes: 7
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Run the selector and callback consumers
+      - name: Read the pinned SM86 component used by the controller
         run: |
-          python3 -m pip install -q pytest
-          python3 -m pytest -q tests/test_affine_owner_interval.py --tb=short
+          curl --retry 3 -fsSL 'https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-sm86-20261224-r4/cuda-sm86-8eb0bbd04b18-8eb0bbd04b18.tar.gz' -o runtime.tar.gz
+          echo 'eef027281137a1d8668e953363a7ead0ad57d7e54ba4d6ec07d51bacea612e43  runtime.tar.gz' | sha256sum -c -
+          tar -xzf runtime.tar.gz libmgbfs_cuda.so
+      - name: Resolve the matching NVIDIA disassembler from the CUDA distribution
+        run: |
+          python3 - <<'PY'
+          from urllib.request import urlopen
+          from pathlib import Path
+          import json,hashlib,tarfile,shutil
+          root = "https://developer.download.nvidia.com/compute/cuda/redist/"
+          index = json.load(urlopen(root + "redistrib_12.9.1.json",timeout=40))
+          for package, name in [("cuda_cuobjdump","cuobjdump"),("cuda_nvdisasm","nvdisasm")]:
+              row = index[package]["linux-x86_64"]
+              archive = Path(package+".tar.xz")
+              with urlopen(root+row["relative_path"],timeout=90) as source, archive.open("wb") as dest:
+                  shutil.copyfileobj(source, dest)
+              assert hashlib.sha256(archive.read_bytes()).hexdigest()==row["sha256"]
+              with tarfile.open(archive) as bundle:
+                  member, = [e for e in bundle if e.name.endswith("/bin/"+name) and e.isfile()]
+                  with Path(name).open("wb") as f:
+                      shutil.copyfileobj(bundle.extractfile(member),f)
+              Path(name).chmod(0o755)
+          PY
+      - name: Inspect register, stack and local memory instructions on actual specializations
+        run: |
+          export PATH="$PWD:$PATH"
+          python3 - <<'PY'
+          import subprocess, re, collections, os
+          binary="libmgbfs_cuda.so"
+          names = re.compile("bitmap_affine_(?:sparse_|binary_)?rank_move|dense_(?:prepare|two_bucket)_product_ranks|scatter_dense_rank_records")
+          def dump(opt):
+              run = subprocess.Popen(["cuobjdump", opt, binary],stdout=subprocess.PIPE, text=True)
+              for s in run.stdout:
+                  yield s.strip()
+              if run.wait():
+                  raise SystemExit("cuobjdump "+opt+" failed")
+          resources = {}
+          def name_of(line):
+              field=line.split(":",1)[1].strip() if line.startswith("Function :") else line[len("Function "):].rstrip(":").strip()
+              return field if names.search(field) else ""
+          sym=""
+          for s in dump("--dump-resource-usage"):
+              if s.startswith("Function "):
+                  sym=name_of(s)
+              elif sym and "REG:" in s:
+                  resources[sym]=s
+                  sym=""
+          programs = {}
+          total = 0
+          for s in dump("--dump-sass"):
+              if s.startswith("Function "):
+                  sym=name_of(s)
+                  if sym:
+                      programs.setdefault(sym,collections.Counter())
+                  continue
+              if not sym: continue
+              m=re.match(r"/\*[a-fA-F0-9]+\*/\s+(?:@\S+\s+)?([A-Z][A-Z0-9_.]*)",s)
+              if m: programs[sym][m.group(1).split(".")[0]]+=1
+          for sym,cnt in sorted(programs.items()):
+              if sum(cnt.values())==0:
+                  continue
+              name = subprocess.check_output(["c++filt",sym],text=True).split("(")[0].strip()
+              ops="LDL STL SHFL VOTE LDS STS BAR IMAD IADD3 MUFU CALL BRA ATOM RED LOP3".split()
+              print("SASS",name[:112],resources.get(sym,"RESOURCE_UNKNOWN"),"STATIC",sum(cnt.values()),{k:cnt[k] for k in ops if cnt[k]})
+              total+=1
+          if not total: raise SystemExit("No matching symbols in the installed image")
+          PY
