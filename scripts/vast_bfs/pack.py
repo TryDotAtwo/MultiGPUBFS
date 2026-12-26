@@ -83,15 +83,19 @@ def make(root, dest):
     stage.mkdir(parents=True)
     spec = {"image": image()}
     axis = os.environ.get("PAIR_AXIS", "policy")
-    if axis not in ("policy", "cuda"):
+    if axis not in ("policy", "cuda", "paths"):
         raise ValueError("unknown comparison axis")
     spec["axis"] = axis
     workload = os.environ.get("PAIR_WORKLOAD", "unitriangular")
-    if workload not in ("unitriangular", "permutation"):
+    if workload not in ("unitriangular", "permutation", "paths") or (axis == "paths") != (workload == "paths"):
         raise ValueError("unknown paired workload")
     spec["workload"] = workload
     inputs = ["git", "ls-tree", "HEAD", "--", "crates", "Cargo.toml", "Cargo.lock", ".cargo"]
-    if axis == "policy":
+    if axis == "paths":
+        # The paired change is entirely in the planner, host code and CLI.
+        inputs = ["git", "ls-tree", "HEAD", "--", "cuda"]
+        spec["cli_by_side"] = {}
+    elif axis == "policy":
         inputs.append("cuda")
     else:
         spec["cuda_by_side"] = {}
@@ -126,7 +130,14 @@ def make(root, dest):
             minimum = index["driver_minimum"]
             if name == "before":
                 reference = index
-            if axis == "cuda":
+            if axis == "paths":
+                profile, library = installed_cuda(source, archive, index)
+                spec["cli_by_side"][name] = profile[2]
+                if name == "before":
+                    shared = (profile[1], library)
+                elif shared != (profile[1], library):
+                    raise ValueError("path experiment changed the common or CUDA component")
+            elif axis == "cuda":
                 held, spec["cuda_by_side"][name] = installed_cuda(source, archive, index)
                 if name == "before":
                     fixed = held
@@ -141,6 +152,11 @@ def make(root, dest):
     bench.mkdir()
     for name in BENCH:
         shutil.copyfile(root / "after/benchmarks/preset-capacity" / name, bench / name)
+    if workload == "paths":
+        script = bench / "path_pair.py"
+        shutil.copyfile(HERE.parents[1] / "benchmarks/preset-capacity/path_pair.py", script)
+        subprocess.run([sys.executable, str(script), "oracle", str(bench / "path_proof.json")],
+                       env=dict(os.environ, PYTHONPATH=str(root / "after")), check=True)
     if workload == "permutation":
         shutil.copyfile(HERE.parents[1] / "benchmarks/preset-capacity/permutation_pair.py", bench / "permutation_pair.py")
     shutil.copyfile(HERE / "worker.py", stage / "worker.py")
@@ -148,7 +164,12 @@ def make(root, dest):
         shutil.copyfile(HERE.parent / "validation/product_queue_consumer.py", stage / "product_queue_consumer.py")
         spec["product_queue_consumer"] = True
     spec["shared_native"] = axis == "policy"
-    if axis == "cuda":
+    if axis == "paths":
+        spec["new_cli_sha256"] = spec["cli_by_side"]["after"]
+        spec["installation"] = "public-components"
+        if len(set(spec["cli_by_side"].values())) != 2:
+            raise ValueError("path pair would exercise one planner twice")
+    elif axis == "cuda":
         if spec["cuda_by_side"]["before"] == spec["cuda_by_side"]["after"]:
             raise ValueError("CUDA-only pair would load the same library")
         spec["new_cli_sha256"] = fixed[2]
@@ -184,7 +205,7 @@ if __name__ == "__main__":
                 or spec.get("axis", "policy") != os.environ.get("PAIR_AXIS", "policy")
                 or spec.get("workload", "unitriangular") != os.environ.get("PAIR_WORKLOAD", "unitriangular")
                 or bool(spec.get("product_queue_consumer")) != (os.environ.get("CHECK_PRODUCT_QUEUES") == "true")
-                or (not spec.get("shared_native") and spec.get("axis") != "cuda")
+                or (not spec.get("shared_native") and spec.get("axis") not in ("cuda", "paths"))
                 or hashlib.sha256((destination / "payload.tgz").read_bytes()).hexdigest() != spec["payload_sha256"]):
             raise ValueError("controller preparation mismatch")
         print("REUSED_PARENT_BUNDLE", spec["payload_sha256"])

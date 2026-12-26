@@ -82,7 +82,7 @@ def measure(preset, seconds):
                    native_sha256=runtime.get("native_sha256"),
                    cuda_library_sha256=report.get("cuda_library_sha256") or runtime.get("cuda_library_sha256"),
                    **{name: report.get(name) for name in (
-                       "status", "reason", "bfs_seconds", "execution_selection", "capacity_recovery",
+                       "status", "reason", "backend", "bfs_seconds", "execution_selection", "capacity_recovery",
                        "segment_memory_by_rank", "rank_plans", "layer_committed_seconds", "terminal_states_sha256")})
         Path(key + ".json").write_text(json.dumps(row))
 

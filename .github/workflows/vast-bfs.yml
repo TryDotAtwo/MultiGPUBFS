@@ -7,11 +7,10 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: a60e4c640e2167025355eae14182a57e9a4c9153
-  AFTER_SHA: 3ae25cb73f7078f898b1a91bc416fba7d4ef35f8
-  PAIR_AXIS: policy
-  PAIR_WORKLOAD: permutation
-  CONTROL_WHEEL: https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-cli-603662d06bf6/multigpubfs-0.2.0.dev77-py3-none-any.whl#sha256=b34b369e64a7d4a8442a794e6ae3bad2b8b4a0bb9d954a6b60aa772dc1bb19eb
+  BEFORE_SHA: 7a23198b210c35fc2fc5e7a17445c006013eaf60
+  AFTER_SHA: ecb8eb24159a76837a0375d3c9ecda3406b34f01
+  PAIR_AXIS: paths
+  PAIR_WORKLOAD: paths
 jobs:
   prepare:
     environment: bfs-remote
@@ -69,7 +68,10 @@ jobs:
           site = Path(os.environ["RUNNER_TEMP"]) / "frontend"
           dependencies(site, time.time()+600)
           sys.path[:0] = [str(site), str(Path("after").resolve()), str(Path("after/benchmarks/preset-capacity").resolve())]
-          if os.environ.get("PAIR_WORKLOAD") == "permutation":
+          if os.environ.get("PAIR_WORKLOAD") == "paths":
+              import py_compile
+              py_compile.compile("benchmarks/preset-capacity/path_pair.py", doraise=True)
+          elif os.environ.get("PAIR_WORKLOAD") == "permutation":
               sys.path.insert(0, str(Path("benchmarks/preset-capacity").resolve()))
               from permutation_pair import graph, convert
               for d, q in ((7, 2), (13, 1)):

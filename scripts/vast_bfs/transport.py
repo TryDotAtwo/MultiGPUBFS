@@ -82,7 +82,7 @@ with tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz') as tf:
 """
 ALLOWED = re.compile(
     r"(?:status|source|hardware|comparison)\.json|"
-    r"(?:before|after)/(?:ut-\d+-\d+|permutation)-(?:balanced|maxmemory)(?:\.json|/run-[\w.-]+/result/(?:report|states)\.json)")
+    r"(?:before|after)/(?:ut-\d+-\d+|permutation|path)-(?:balanced|maxmemory)(?:\.json|/run-[\w.-]+/result/(?:report|states)\.json)")
 PRIVATE = re.compile(rb"(?i)(?:hf_[A-Za-z0-9]{20}|gh[pousr]_[a-z0-9]{18}|github_pat_|Bearer\s|PRIVATE KEY|"
                      rb"/root/|@vast|private_key|CONTAINER_API_KEY|VAST_API_KEY|[a-z0-9+-]+://|ssh-ed25519|GPU-[a-f0-9]{8}-)")
 
@@ -109,10 +109,12 @@ def write_evidence(raw, output, mode, workload="unitriangular"):
     if mode == "gpu" and status["phase"] == "finished":
         manifest = json.loads(records["comparison.json"])
         from worker import DIMENSION, MODULUS, PRESETS
-        for preset in PRESETS:
+        for preset in (("maxmemory",) if workload == "paths" else PRESETS):
             for stage in ("before", "after"):
                 key = f"{stage}-{preset}"
                 prefix = "permutation" if workload == "permutation" else f"ut-{DIMENSION}-{MODULUS}"
+                if workload == "paths":
+                    prefix = "path"
                 if key not in manifest or f"{stage}/{prefix}-{preset}.json" not in records:
                     raise ValueError("incomplete paired traversal evidence")
     output.parent.mkdir(parents=True, exist_ok=True)
