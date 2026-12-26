@@ -125,8 +125,13 @@ mod dense_archive_tests {
                         assert_eq!(packet % u64::from(world), u64::from(owner));
                         assert_eq!(packet / u64::from(world), local);
                         assert_eq!(
-                            balanced_interval_ordinal(owner, packet / u64::from(world), world, total)
-                                .unwrap(),
+                            balanced_interval_ordinal(
+                                owner,
+                                packet / u64::from(world),
+                                world,
+                                total
+                            )
+                            .unwrap(),
                             ordinal
                         );
                     }
