@@ -43,24 +43,55 @@ def oracle(d, m, depth):
     return sizes
 
 
+def cayley_case(definition):
+    from cayleypy import CayleyGraph, CayleyGraphDef, MatrixGenerator
+    from multigpubfs.graph_definition import from_cayleypy
+
+    d = definition.action["rows"]
+    def square(data):
+        return [data[i:i+d] for i in range(0, len(data), d)]
+
+    moves = [MatrixGenerator.create(square(row["matrix"]), row["modulo"])
+             for row in definition.action["generators"]]
+    request = CayleyGraphDef.for_matrix_group(generators=moves, central_state=square(definition.start))
+    case = CayleyGraph(request, device="cpu", bit_encoding_width=None)
+    if from_cayleypy(case).digest() != definition.digest():
+        raise ValueError("CayleyPy changed the start or the labelled actions")
+    return case
+
+
 def measure(args):
     d, m = args.dimension, args.modulus
     target = graph(d, m)
     key = f"ut-{d}-{m}-{args.preset}"
     devices = tuple(range(args.gpus))
+    small, case = graph(4, 3), target
+    if args.cayleypy:
+        if any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ):
+            raise RuntimeError("clear native overrides for a public installation measurement")
+        from multigpubfs.cayleypy_backend import NativeOptions, enable_native
+
+        enable_native(NativeOptions(max_seconds=args.seconds))
+        small, case = cayley_case(small), cayley_case(case)
     with open_session(gpus=args.gpus, output_root=Path(key).resolve(), tune="auto") as session:
         def run(g):
+            if args.cayleypy:
+                return g.bfs(session=session, gpus=args.gpus, preset=args.preset, save_all_states=False)
             return session.traverse(g, preset=args.preset, save_all_states=False, max_seconds=args.seconds)
 
-        warm = run(graph(4, 3))
+        warm = run(small)
         assert warm.bfs_completed and list(warm.layer_sizes) == oracle(4, 3, 3**6)
         with sample_local_peak(devices, os.environ, interval=.005) as peak:
             start = perf_counter()
-            result = run(target)
+            result = run(case)
             wall = perf_counter() - start
         report = result.report
         sizes = list(result.layer_sizes)
         terminal = result.layer_samples.get(result.completed_depth, [])
+        if args.cayleypy:
+            assert result.graph_definition.digest() == target.digest()
+            if hasattr(terminal, "tolist"):
+                terminal = terminal.reshape(-1, d*d).tolist()
         digest = None
         if terminal and len(terminal) == sizes[-1]:
             assert len(set(map(tuple, terminal))) == len(terminal)
@@ -69,6 +100,7 @@ def measure(args):
         selection = report.get("execution_selection") or {}
         runtime = report.get("runtime_identity") or {}
         row = dict(graph=target.digest(), preset=args.preset, seconds=args.seconds, gpus=args.gpus,
+                   entry_point="CayleyGraph.bfs" if args.cayleypy else "session.traverse",
                    api_s=wall, peak=peak, layer_sizes=sizes, terminal_set_sha256=digest,
                    terminal_sample_count=len(terminal), traversal_traffic=traversal_traffic(report),
                    pilot_s=selection.get("pilot_selection_seconds_this_call", selection.get("seconds")),
@@ -90,6 +122,7 @@ def measure(args):
             old = json.loads((args.reference / path).read_text())
             for name in ("graph", "preset", "gpus", "seconds"):
                 assert old[name] == row[name], name
+            assert old.get("entry_point", "session.traverse") == row["entry_point"]
             common = min(len(old["layer_sizes"]), len(sizes))
             assert old["layer_sizes"][:common] == sizes[:common]
             if old["status"] == row["status"] == "COMPLETE":
@@ -110,4 +143,5 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=600)
     parser.add_argument("--gpus", type=int, required=True)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--cayleypy", action="store_true")
     measure(parser.parse_args())

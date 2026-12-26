@@ -130,3 +130,56 @@ The larger queues cost an additional 2.549 GB per card at sampled peak.
 This is a time versus space trade on an admitted problem. The result
 does not establish higher capacity, maxmemory performance, an effect on
 a different graph, or inter-node performance.
+
+## Choosing the next measurement
+
+[Inspecting an installed run](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51982363993)
+showed that both full and delta transition programs survived admission.
+An early return after proving the HASH lower bound left the actual
+arithmetic choice unmeasured. A comparison across different presets
+would also change the queue layout and startup behavior.
+
+The automatic balanced counts path now offers both a registered
+arithmetic substitution and a change of tile size when admissible.
+A template is eligible by its exact coordinates, ordered labelled
+actions, generation semantics, frontier, ownership map, route and
+compiled certificate. A compiler returning the same dense program
+does not create a new candidate. Replacing a generator must retain
+the complete cyclic control of any measured interval map. On every
+rank the arithmetic trial must reproduce the certificate, admission,
+producer shape, effective queue limit, wire protocol and worker state
+of the comparison apart from the selected transition program.
+
+For each matched option, use the incumbent's disjoint block costs in
+the [predictive replay model](affine-owner-intervals.md#price-after-a-storage-proof).
+Pay for every required control. Compare the smaller net value over
+the pooled and reset scenarios and require both to cover the cost
+within the caller's actual remaining budget. With no observations of a
+new effect the predictive model may tie. In that case prefer the smaller
+projected additional workspace. Program size follows the serialized
+word count and the route estimate uses the measured rank workspaces.
+No bytes-to-time coefficient or hardware name enters this choice.
+A route enlargement must reduce the wave-count lower bound projected
+on actually expanded layers. That projection assumes that the measured
+active fraction persists. It is a scheduling hypothesis.
+
+Trials share a committed stop. For promotion, consider the same split
+nearest half the expanded work with positive time on both sides in
+both runs. With the scale prior d(rate)/rate for exponential cost, the
+predictive probability of exceeding cost y is (s/(s+y))^k. At equal
+observation count k this is increasing in s, the sum of the observed
+per-input costs. A smaller s gives a smaller expected time truncated
+at any common positive horizon. Require that ordering with both blocks
+pooled and with the last block alone, plus a strict measured improvement
+in the native clock and in commits after startup. The two scenarios do
+not require odds for how long the current phase lasts. They cannot
+certify the unobserved part of the graph.
+
+Recompute the available changes from the winner after each observation.
+A given group and batch is never purchased twice. Larger admitted tiles
+are bounded by the measured work and native producer limits. The
+registered programs are finite. A failure to reproduce a group stops
+the experiment with the last usable winner. The ordered evidence is
+in `resident_experiments`. The first attempt and any subsequent
+promotions are reflected in `program_experiment` and
+`route_batch_experiment`.

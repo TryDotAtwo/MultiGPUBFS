@@ -333,11 +333,41 @@ def _observed_paces(sizes, stamps, domain, wall):
                        expanded=expanded, frontier=frontier, domain=domain)
 
 
+def matched_rate_evidence(sizes, before, after):
+    """Compare predictive truncated time at any common positive horizon.
+
+    Two disjoint equal-work-across-arms blocks give scale posteriors for
+    the rate under d(rate)/rate. At equal sample count k, a smaller scale
+    s gives strictly smaller predictive survival (s/(s+y))**k for all y>0.
+    This orders expected capped loss without odds for persistence vs reset
+    or assuming an unbounded mean exists. Split once on a shared commit.
+    """
+    if not before or not after or len(before) != len(sizes) or len(after) != len(sizes):
+        return None
+    total = sum(sizes[:-1])
+    first, split = 0, None
+    for i, rows in enumerate(sizes[:-2], 1):
+        first += rows
+        if all(t[0] < t[i] < t[-1] for t in (before, after)):
+            split = min(split or (total, i, first), (abs(2 * first - total), i, first))
+    if split is None:
+        return None
+    _, i, first = split
+    work = total - first
+    def scales(t):
+        early, late = (t[i] - t[0]) / first, (t[-1] - t[i]) / work
+        return dict(pooled=early + late, reset=late)
+    a, b = scales(before), scales(after)
+    return dict(shared_split=i, expanded_inputs=[first, work], before=a, after=b,
+                improves=all(b[k] < a[k] for k in a))
+
+
 def layout_probe_value(sizes, stamps, domain, wall, budget):
     """Price one cold replay after a certified resident prefix.
 
-    The alternative keeps the arithmetic, route and storage geometry.
-    With no timings for the new partition, treat its effective time per
+    A layout probe keeps the arithmetic and route fixed. A program
+    or batch probe keeps the physical owners fixed. Before its first
+    timing, model the alternative's effective time per
     expanded state as one new positive draw on the current machine.
     The exchangeability assumption is for scheduling only. If the same
     measured layout effect persists, observing it lets production use the

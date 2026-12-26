@@ -1,4 +1,4 @@
-"""Route proposals for measured, fixed-width direct BFS counts.
+"""Priced changes to measured, fixed-width direct BFS counts.
 
 The generic HASH capacity in the launch plan is neither free memory nor
 the number of resident bitmap states. Only use current rank inventory,
@@ -77,7 +77,8 @@ def _proposal(attempt, inventory, layers, domain):
         abi = (2**31 - 2) // rank["product_route_generators"]
         limit = min(limit, memory, abi, plan["capacity"])
         bounds.append(dict(available_bytes=available, observed_workspace_bytes=charge,
-                           memory_batch=memory, producer_batch=abi, live_batch=rank["queue_batch_ceiling"]))
+                           memory_batch=memory, producer_batch=abi, live_batch=rank["queue_batch_ceiling"],
+                           active_batch=active))
     # More parents than all observed rank tiles together proves that
     # some source needed multiple waves, independently of the owner skew.
     if limit <= current or max(layers[:-1]) <= sum(b["live_batch"] for b in bounds):
@@ -85,51 +86,150 @@ def _proposal(attempt, inventory, layers, domain):
     return current, limit, bounds
 
 
-def route_offer(evidence, inventory, budget):
-    """Price a whole geometry cohort before changing any launch."""
+def _program_bytes(proof, operator):
+    if operator:
+        return operator["certificate"]["program_bytes"]
+    # The native dense program is [tag,p,r,G], then a bias vector
+    # and a square matrix of u64 words for each original action.
+    r = len(proof["basis"])
+    return 8 * (4 + len(proof["move_linear"]) * (r + r * r))
+
+
+def _program_choices(evidence):
+    """All negotiated programs on the same coordinates and physical maps."""
+    from .memory_admission import DENSE_COORDINATE_RECIPES, coordinate_generation_program
+
+    recipes = evidence.get("dense_plan_recipes") or {}
+    alternatives = {}
+    rows = evidence["attempts"]
+    for index, row in enumerate(rows):
+        key = row["candidate"]
+        template, recipe = DENSE_COORDINATE_RECIPES.get(key), recipes.get(key) or {}
+        phase = row.get("cyclic_phase_rank") or {}
+        proof = recipe.get("coordinate_certificate")
+        old = recipe.get("generation_operator")
+        if (not template or template.expansion != "push" or template.control
+                or template.color_control or template.execution_control
+                or not template.coordinates.generation_operators or not proof
+                or not proof.get("basis") or not proof.get("move_linear")
+                or phase.get("certificate") != proof or phase.get("generation_operator") != old
+                or phase.get("generation") != "compact-mixed" or recipe.get("generation") != "direct"):
+            return
+        options = {}
+        for other in evidence["candidates"]:
+            if other in (evidence.get("excluded") or {}):
+                continue
+            alt, spec = DENSE_COORDINATE_RECIPES.get(other), recipes.get(other) or {}
+            if (not alt or alt.operator == template.operator or alt.control
+                    or alt.color_control or alt.execution_control
+                    or alt.coordinates != template.coordinates or alt.owner_layout != template.owner_layout
+                    or alt.expansion != template.expansion or alt.frontier_bits != template.frontier_bits
+                    or alt.route_geometry != template.route_geometry or spec.get("generation") != "direct"
+                    or spec.get("expansion_policy", "push") != "push"
+                    or any(spec.get(k) != recipe.get(k) for k in (
+                        "coordinate_certificate", "coordinate_codec", "logical_owners", "frontier_bits",
+                        "route_geometry", "owner_layout", "coordinate_request_digest"))):
+                continue
+            operator = spec.get("generation_operator")
+            if alt.operator:
+                compiled = coordinate_generation_program(alt.operator, proof)
+                if (not compiled or not compiled["mixed_rank_action"] or compiled["mode"] == "tagged-affine-v1"
+                        or operator != dict(key=alt.operator.key, receipt_field=alt.operator.receipt_field,
+                                            certificate=compiled)):
+                    continue
+            elif operator is not None or not old or old["certificate"]["mode"] == "tagged-affine-v1":
+                continue
+            group = {} if not index else alternatives.get(alt.operator)
+            if group is None or alt.coordinate_control != group.get(template.coordinate_control):
+                continue
+            options[alt.operator] = dict(group, **{key: other})
+        alternatives = options
+    for group in alternatives.values():
+        first = rows[0]["candidate"]
+        spec = recipes[first]
+        proof = spec["coordinate_certificate"]
+        delta = (_program_bytes(proof, recipes[group[first]].get("generation_operator"))
+                 - _program_bytes(proof, spec.get("generation_operator")))
+        yield group, delta
+
+
+def _wave_count(layers, limits):
+    total = sum(limits)
+    # Pigeonhole lower bound on waves across simultaneous ranks per layer.
+    # The real execution may be skewed and slower.
+    return sum((n + total - 1) // total for n in layers[:-1])
+
+
+def resident_offers(evidence, inventory, budget):
+    """Reprice after each decision using only the current matched cohort.
+
+    Unknown effects are exchangeable scheduling hypotheses. The arithmetic
+    and geometry trials each replay every active map with its dependencies.
+    No prior speed is copied to a new program, width or worker group.
+    """
     if (evidence.get("status") != "FIXED_DOMAIN_CAPACITY"
             or evidence.get("final_round_skipped") != "HASH_STORAGE_LOWER_BOUND"
             or not isfinite(budget) or budget <= 0):
-        return None
+        return
     layers = evidence.get("matched_layer_sizes")
     selected = evidence.get("selected")
     domain = (evidence.get("selected_fixed_domain") or {}).get("domain")
     trials = evidence.get("attempts") or ()
     if not _positive(domain) or not layers or len(layers) < 2 or not trials:
-        return None
-    offers = {}
+        return
+    prices, changes, batches = {}, {}, set()
     for row in trials:
         key = row["candidate"]
-        if (key in offers or row.get("reason") != "PROFILE_HASH_FOOTPRINT"
+        plans = row.get("rank_geometry") or ()
+        active = row.get("committed_route") or {}
+        if (key in prices or row.get("reason") != "PROFILE_HASH_FOOTPRINT"
                 or row.get("layer_sizes") != layers or not row.get("native_seconds")
                 or row.get("comparison_excluded") not in (None, "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING")
-                or row.get("pilot_launch_mode") not in ("isolated", "resident")):
-            return None
-        proposal = _proposal(row, inventory, layers, domain)
-        if proposal is None:
-            return None
-        current, bound, ranks = proposal
-        price = layout_probe_value(layers, row["committed_route"]["stamps"], domain,
-                                   row["wall_seconds"], budget)
+                or row.get("pilot_launch_mode") not in ("isolated", "resident")
+                or not plans or not active.get("stamps") or len(active.get("ranks", ())) != len(plans)
+                or not all(_positive(p.get("batch")) for p in plans)):
+            return
+        batches.update(p["batch"] for p in plans)
+        price = layout_probe_value(layers, active["stamps"], domain, row["wall_seconds"], budget)
         if "posteriors" not in price:
-            return None
-        offers[key] = dict(batch=current, limit=bound, by_rank=ranks, price=price)
-    if selected not in offers or len({x["batch"] for x in offers.values()}) != 1:
-        return None
-    size = min(x["limit"] for x in offers.values())
-    # Credit only improving the *current winner*. Pay for all controls
-    # at their observed wall times or predicted charges, whichever costs
-    # more. Do not count the same expected saving once per layout.
-    post = offers[selected]["price"]["posteriors"]
+            return
+        prices[key] = price
+        proposal = _proposal(row, inventory, layers, domain)
+        if proposal is not None:
+            changes[key] = proposal
+    if selected not in prices or len(batches) != 1:
+        return
+    current = batches.pop()
     margins = {}
-    for model, winner in post.items():
+    for model, winner in prices[selected]["posteriors"].items():
         spend = sum(max(row["wall_seconds"],
-                        offers[row["candidate"]]["price"]["posteriors"][model]["expected_trial_seconds"])
+                        prices[row["candidate"]]["posteriors"][model]["expected_trial_seconds"])
                     for row in trials)
         gain = winner["net_seconds"]["growth"] + winner["expected_trial_seconds"]
         margins[model] = dict(projected_saving_seconds=gain, charged_seconds=spend,
                               net_seconds=gain - spend)
     buy = all(row["net_seconds"] > 0 and row["charged_seconds"] <= budget for row in margins.values())
-    return dict(probe=buy, reason="POSITIVE_COHORT_VALUE" if buy else "INSUFFICIENT_COHORT_VALUE",
-                current_batch=offers[selected]["batch"], proposed_batch=size, hard_seconds=budget,
-                scenarios=margins, alternatives=offers)
+    common = dict(probe=buy, reason="POSITIVE_COHORT_VALUE" if buy else "INSUFFICIENT_COHORT_VALUE",
+                  current_batch=current, hard_seconds=budget, scenarios=margins)
+    for partners, delta in _program_choices(evidence):
+        offers = {k: dict(price=prices[k], replacement=v) for k, v in partners.items()}
+        yield dict(common, kind="program", proposed_batch=current, alternatives=offers,
+                   projected_extra_bytes_per_rank=delta)
+    if len(changes) != len(trials):
+        return
+    size = min(proposal[1] for proposal in changes.values())
+    offers = {}
+    extra = 0
+    for key, (_, limit, ranks) in changes.items():
+        live = [r["live_batch"] for r in ranks]
+        projected = [r["live_batch"] * size // r["active_batch"] for r in ranks]
+        before = _wave_count(layers, live)
+        after = _wave_count(layers, projected)
+        if after >= before:
+            return
+        extra = max(extra, *(r["observed_workspace_bytes"] * (size - r["active_batch"])
+                             // r["active_batch"] for r in ranks))
+        offers[key] = dict(batch=current, limit=limit, by_rank=ranks, price=prices[key],
+                           observed_wave_floor=before, projected_wave_floor=after, replacement=key)
+    yield dict(common, kind="route", proposed_batch=size, alternatives=offers,
+               projected_extra_bytes_per_rank=extra)
