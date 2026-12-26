@@ -1,0 +1,97 @@
+# Running the paired BFS experiment on Vast
+
+[Controller workflow](../../.github/workflows/vast-bfs.yml) ·
+[Why the candidate changes HASH admission](../../docs/resident-capacity-recovery.md)
+
+This controller belongs to MultiGPUBFS. All preparation, SSH and collection
+run in this repository's GitHub Actions jobs. No other repository provides
+credentials or dispatches work. The worker receives only the two project
+wheels, matching CLI, benchmark programs, public manifests and an ephemeral
+SSH public key. It resolves the shared runtime and CUDA library directly
+from pinned public GitHub assets. The worker has no GitHub, HF or Vast
+account credential from the controller.
+
+## Default operation
+
+A change to the workflow or its scripts on `codex/prime-orders-delivery`
+runs the no-rental path. It exercises the installed packages and native
+planner over an ephemeral SSH server on the hosted CPU runner. One worker
+exits early to test recovery of an unfinished result. Two independent
+Actions jobs exercise the real job timing and a simulated provider.
+The watch job removes the simulated contract after the owner exits
+without publishing a contract ID. A dry run never reports GPU timings.
+
+[The native CLI](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51949193505)
+was built at 4df550d and exercised with both the SM86 and universal
+libraries using an inventory fixture. The packer uses that CLI only when
+its source and digest match. When its artifact expires the packer builds
+the CLI from the candidate checkout and checks the CUDA input identity.
+
+## Authorizing a measured pair
+
+Only an explicit new owner push on the delivery branch can spend money.
+The push must change only `.github/vast-bfs.json` in a single commit.
+The file is a JSON object with these fields.
+
+| Field | Meaning |
+|---|---|
+| `mode` | `paired` |
+| `parent` | Exact preceding commit on the branch |
+| `before`, `after` | The two full revisions pinned in the workflow |
+| `allocation_usd` | Positive per-run allowance from the remaining campaign budget, capped at USD 1 for this experiment |
+| `expires` | UTC Unix time in seconds after which a queued request must not start |
+
+Each request reserves its own allowance. Reconcile any previous run
+against the provider's billing before reusing money. A rerun cannot create
+a second lease. This controller does not impose an account-wide credit
+limit. The repository needs authorized Vast access in GitHub Actions
+(`VAST_API_KEY`, `VASTAI_API_KEY` or `VAST_AI_API_KEY`). Without that
+access the verification jobs can run, but no paid request can proceed.
+An additional `HF_TOKEN` for the project's dataset enables publication.
+None of these values belong in a request file, log, worker or benchmark.
+
+## Lease and cancellation
+
+A candidate must be an on-demand, verified pair of RTX 3060s with
+a direct SSH endpoint. This constraint applies only to the experiment.
+The dispatcher chooses the lowest quoted cost over the reservation
+window. It includes the quoted hourly rate, a conservative extra disk
+allowance and transfer prices in both directions. Each direction is
+budgeted for two disk volumes. The provider does not enforce the
+controller's traffic estimate. Invoices and predicted costs are separate.
+The absolute deadline includes provisioning, installation, both warmups
+per preset and retrieval. A further five minutes are reserved for cleanup.
+
+- The owner waits for an armed watch job before issuing a single create
+  request. Lost create responses are reconciled by a unique run label.
+  The controller never retries the charge. Inventory reads handle
+  pagination and rate limiting.
+- The owner checks machine identity, live prices, the provider's direct
+  address/port pair and the running instance timer. It checks the actual
+  devices again on the worker. Cleanup checks absence after deletion.
+- A separate Actions runner observes the owner and can recover without
+  its output. The worker also starts a detached timer using Vast's
+  [instance-only credential](https://docs.vast.ai/guides/instances/docker-environment).
+  The timer has no account-wide authority. Loss of both runners before
+  the container starts can defeat these measures. An unavailable API can
+  delay deletion. Treat missing provider confirmation as an unresolved
+  charge and check the same run label before another request.
+
+## Evidence and interpretation
+
+Each version is installed separately. The ordinary public `open_session`
+call selects the execution plan. Both presets use the same workload
+and devices on one host. The benchmark checks the first layers by
+independent row operations, all shared counts, the expected total for
+completed calls, and sampled terminal states. Report a full API speed
+ratio only for matched complete traversals. A capacity win and a time
+comparison are different claims.
+
+The `bfs-capacity-results` Actions artifact contains the lease record
+and available JSON evidence. After cleanup, the optional publication job
+sends only the finished public measurement bundle to
+[MultiGPUBFS-results](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results)
+and verifies its bytes at the returned immutable revision. The publication step excludes the lease record
+and checks the payload for private fields. Only the graph digest, layer
+counts, completion status and current terminal sample are retained from
+the raw per-run output files.
