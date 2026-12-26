@@ -13,25 +13,6 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          python3 - <<'PY'
-          import urllib.request as u, csv, io, json, hashlib, re
-          name="TryDotAtwo/rapaport-m2-bfs-20261011"
-          base="https://huggingface.co/"
-          def read(url):
-              return u.urlopen(base+url,timeout=40).read()
-          rev=json.loads(read("api/datasets/"+name))["sha"]
-          print("ARCHIVE",rev)
-          raw=read(f"datasets/{name}/resolve/{rev}/layers.csv")
-          d=csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
-          print("COLUMNS",d.fieldnames,hashlib.sha256(raw).hexdigest())
-          rows=list(d)
-          print("EXAMPLE",str(rows[0])[:400])
-          def val(row,fields):
-              return next((row[k] for k in fields if k in row),None)
-          matched=[r for r in rows if val(r,['n','size','N'])=='13' and val(r,['r','k','repeats'])=='1' or re.search(r'n13[:_-]r1\b',str(r))]
-          print("MATCHED",len(matched))
-          print("EXTRACT",json.dumps(matched[0] if matched else {}))
-          if matched:
-              f=next((key for key in d.fieldnames if key in ('layer_size','count','new_unique','new_states','new_unique_states','layer_count','size')),None)
-              print("REFERENCE",json.dumps([int(r[f]) for r in matched] if f else [[v for v in row.values() if v.isdigit()] for row in matched]))
-          PY
+          git grep -nE 'branch_threshold|INSUFFICIENT_OBSERVED_BRANCHING|REVERSIBLE_BRANCHING_SINGLE_TARGET|_auto_nearest_direction|DIRECT_TARGET|MULTIPLE_TARGETS|REVERSE_ACTION_UNCERTIFIED' -- tests multigpubfs
+          git grep -n -E '8192|packet_floor|trial == |path_packet_plan|path_queue_admission' -- multigpubfs/path* tests/test_*path* | head -60
+          git ls-files | grep -Ei '(dense.*\.rs|product.*\.rs|bitmap.*\.rs|path_capacity|test_.*nearest|test_.*direction|test_.*resident_route)' | head -80
