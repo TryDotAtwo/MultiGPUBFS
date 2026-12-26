@@ -16,7 +16,7 @@ from transport import Remote
 
 
 def run(stage):
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
         here = Path(tmp)
         for key in ("client", "host"):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(here / key)], check=True)
@@ -24,7 +24,9 @@ def run(stage):
             assigned.bind(("127.0.0.1", 0))
             port = assigned.getsockname()[1]
         subprocess.run(["sudo", "mkdir", "-p", "/run/sshd"], check=True)
-        subprocess.run(["sudo", "/usr/sbin/sshd", "-f", "/dev/null", "-h", str(here / "host"),
+        log = here / "ssh.log"
+        log.touch(mode=0o600)
+        subprocess.run(["sudo", "/usr/sbin/sshd", "-f", "/dev/null", "-h", str(here / "host"), "-E", str(log),
                         "-p", str(port), "-o", "ListenAddress=127.0.0.1", "-o", "PasswordAuthentication=no",
                         "-o", "UsePAM=yes", "-o", "AuthenticationMethods=publickey",
                         "-o", f"AuthorizedKeysFile={here}/client.pub", "-o", f"PidFile={here}/pid",
@@ -53,6 +55,9 @@ def run(stage):
                         meta = json.load(archive.extractfile("source.json"))
                         assert meta["after"] == os.environ["AFTER_SHA"]
                         print("INSTALLED_BOTH_WHEELS", meta["new_cli_sha256"])
+        except Exception:
+            print(log.read_text()[-800:])
+            raise
         finally:
             subprocess.run(["sudo", "kill", "-TERM", str(int((here / "pid").read_text()))], check=True)
 
