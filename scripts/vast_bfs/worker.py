@@ -132,10 +132,16 @@ if pairs:
         root = Path(tmp)
         definition = root/"input.json"
         definition.write_text(g.to_json())
+        # Keep rank budgets distinct. A wider implicit arena must still
+        # fit each device after the already declared reserve.
+        inventory[-1]["free_bytes"] -= 1 << 30
         for key in keys:
             settings = plan(all_plans[key])
             def geometry(rows=None):
                 admitted = _execution_graph_plan(native,settings,definition,root,inventory,1,rows,raise_refusal=True)
+                for p, inv in zip(admitted["rank_plans"], inventory, strict=True):
+                    if p["device_bytes"] > inv["free_bytes"] - inv["additional_reserve_bytes"]:
+                        raise RuntimeError("plan over rank budget")
                 return [(row["batch"],row["queue_capacity"]) for row in admitted["rank_plans"]]
             initial = geometry()
             target = 2 * min(b for b,_ in initial)
@@ -144,7 +150,13 @@ if pairs:
                 raise RuntimeError(str(("fixed batch not installed",key,initial,expanded)))
 """
     for name, env in envs.items():
-        run([sys.executable, "-c", cmd, name], end, env=env, cwd=ROOT / "bench")
+        # Keep the native refusal visible in the bounded SSH tail.
+        try:
+            run([sys.executable, "-c", cmd, name], end, env=env, cwd=ROOT / "bench",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        except subprocess.CalledProcessError as error:
+            tail = (error.stdout or "no planner output").strip().splitlines()[-1]
+            raise RuntimeError(f"installed graph plan {name}: {tail[:320]}") from None
 
 
 def paired(envs, end, cuda_sha):
