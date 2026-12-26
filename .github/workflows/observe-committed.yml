@@ -1,22 +1,89 @@
-name: Inspect installed paired CPU planner
+name: Assemble checked shared BFS executable
 on:
   push:
     branches: [validation/bfs-committed-pace-782e5f14]
+    paths: [.github/workflows/observe-committed.yml]
 permissions:
-  contents: read
   actions: read
+  contents: read
 jobs:
   check:
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS'
     runs-on: ubuntu-22.04
-    timeout-minutes: 4
+    timeout-minutes: 12
+    env:
+      TRIAL: '51980350019'
+      SOURCE: '603662d06bf6e0eced112579ae0422d4c401cca7'
+      HEAD_REV: 'b40abc925a5326a249c5d94d3c35966c96b1bbe0'
     steps:
-      - name: Reuse the failed preflight without a host
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Fetch the successful paired controller input by run
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download 51978875781 --repo "$GITHUB_REPOSITORY" --name bfs-input --dir "$RUNNER_TEMP/inputs"
-      - name: Capture the graph plan refusal from the installed planner
         run: |
-          cd "$RUNNER_TEMP/inputs"
-          echo '972ca1ca35452c2bacbfa0dcdcca93de7cda2af8cf0d71045a98c4da3da2e493  payload.tgz' | sha256sum -c -
-          tar -xzf payload.tgz
-          python3 -u worker.py cpu "$(( $(date +%s) + 180 ))"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$TRIAL" --jq '[.path,.head_sha,.conclusion,.head_branch] | join(" ")' | grep -Fx ".github/workflows/vast-bfs.yml $HEAD_REV success codex/prime-orders-delivery"
+          gh run download "$TRIAL" --name bfs-input --dir "$RUNNER_TEMP/input"
+      - name: Recover the exact CLI and load both existing CUDA cohorts
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, tarfile, shutil, time, subprocess
+          from pathlib import Path
+          from scripts.package_runtime_pair import emit_component, digest_file, cuda_source_identity
+          from multigpubfs.native_assets import AssetManager, index_path
+          src = os.environ["SOURCE"]
+          stage = Path(os.environ["RUNNER_TEMP"])
+          out = stage / "checked"
+          out.mkdir()
+          data = stage / "input"
+          spec = json.loads((data / "binding.json").read_text())
+          assert spec["after"] == src and spec["shared_native"] is True
+          payload = data / "payload.tgz"
+          assert digest_file(payload) == spec["payload_sha256"]
+          cli = stage / "mgbfs"
+          with tarfile.open(payload) as bundle:
+              member, = [m for m in bundle if m.name == "mgbfs"]
+              assert member.isfile()
+              with cli.open("wb") as f:
+                  shutil.copyfileobj(bundle.extractfile(member), f)
+          cli.chmod(0o755)
+          checksum = digest_file(cli)
+          assert checksum == spec["new_cli_sha256"]
+          index = json.loads(index_path().read_text())
+          kernels = cuda_source_identity(Path.cwd(), "HEAD")["cuda_kernel_source_sha256"]
+          name = "native-executable-" + src[:12]
+          tag = "native-runtime-cli-" + src[:12]
+          build = dict(source_commit=src, packaged_sha256=checksum, controller_run=int(os.environ["TRIAL"]),
+                       scope="Shared Rust executable from the paired controller input. Existing CUDA images unchanged.")
+          comp = emit_component(out, name, "bin/mgbfs", cli, 0o755, build, tag)
+          assert name not in index["components"]
+          index["components"][name] = comp
+          index["id"] = tag
+          assert set(index["production"].values()) == set(index["runtime_profiles"])
+          for lib, profile in index["runtime_profiles"].items():
+              assert kernels == index["components"][lib]["build"]["cuda_kernel_source_sha256"]
+              profile.update(executable=name, native_metadata={"native_binary_source_commit": src})
+          manager = AssetManager(index, stage / "cache")
+          path = manager.cache / "components" / comp["sha256"] / "bin/mgbfs"
+          path.parent.mkdir(parents=True)
+          shutil.copy2(cli, path)
+          report = manager.prefetch(all_architectures=True)
+          print("PREFETCH", report["targets"], report["status"])
+          for selected in index["runtime_profiles"]:
+              root = manager._assemble(manager._bundle(selected), selected, time.monotonic()+manager.timeout)
+              binary = root/"bin/mgbfs"
+              env = dict(os.environ, LD_LIBRARY_PATH=str(root/"lib"))
+              capabilities = json.loads(subprocess.check_output([str(binary),"key-info"], env=env))
+              assert all(capabilities.get(k) is True for k in ("graph_profile_hash_footprint_v1", "bitmap_dense_affine_interval_v1", "bitmap_dense_mixed_rank_interval_v1"))
+              print("LOADED", selected, checksum)
+          print("CHECKED_CLI", json.dumps({"id":tag,"component":name,"metadata":comp}))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-cli
+          path: ${{ runner.temp }}/checked/*.tar.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
