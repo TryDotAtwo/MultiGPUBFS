@@ -1039,9 +1039,11 @@ __global__ void dense_two_bucket_product_ranks(DenseProductRankArgs product) {
         const uint64_t local = args.parent_locals[parent];
         const bool valid = local < args.owner_rows;
         const uint64_t rank = valid ? begin + local * (Interval ? 1 : 2) : 0;
+        BitmapAffineParent source{};
+        if constexpr (Mixed) source = bitmap_affine_parent(product.program, rank);
         for (uint32_t gen = 0; gen < product.generators; ++gen) {
             uint64_t id;
-            if constexpr (Mixed) id = bitmap_mixed_rank_move(product.program, gen, rank);
+            if constexpr (Mixed) id = bitmap_mixed_rank_move(product.program, gen, rank, source);
             else id = rank ^ product.program[gen];
             const bool in_domain = id < args.domain;
             if constexpr (Interval) {
@@ -1090,11 +1092,13 @@ __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32
         const uint64_t local = args.parent_locals[parent];
         const bool valid_parent = valid_owner && local < args.owner_rows;
         const uint64_t rank = valid_parent ? owner_begin + local * owner_stride : 0;
+        BitmapAffineParent source{};
+        if constexpr (MixedRadix) source = bitmap_affine_parent(product.program, rank);
         for (uint32_t gen = 0; gen < product.generators; ++gen) {
             const uint32_t index = gen * args.parents + parent;
             uint64_t id = rank;
             if constexpr (MixedRadix) {
-                id = bitmap_mixed_rank_move(product.program, gen, rank);
+                id = bitmap_mixed_rank_move(product.program, gen, rank, source);
             } else {
                 id ^= product.program[gen];
             }
