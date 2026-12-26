@@ -3982,7 +3982,7 @@ def test_phase_interval_matches_only_the_installed_owner_pair(monkeypatch):
             r.update(bitmap_coordinate_codec="cyclic-phase-product-v1", bitmap_storage_bits_per_state=3,
                      bitmap_storage_bytes=24 * (domain // 128),
                      bitmap_owner_layout="mixed-rank-interval" if changed else "cyclic")
-        sec = 1.0 if changed else 2.0
+        sec = 1.0 if changed else 1.5
         return dict(_prefix_report(depth, sec), world=2, segment_memory_by_rank=ranks,
                     rank_plans=[dict(world=2, shards=1, batch=512, queue_capacity=16384,
                                      capacity=domain, state_bytes=1)] * 2,
@@ -4022,6 +4022,29 @@ def test_phase_interval_matches_only_the_installed_owner_pair(monkeypatch):
     assert bounded["unmeasured_baseline"]["reason"] == "DEFERRED_BY_LAYOUT_COST"
     assert bounded["screening_deferred_candidates"] == ["balanced_default", "other"]
     assert es._first_layout_pair(tuple(plans), plans, {k:domain for k in plans}, domain // 2) is None
+
+    # The standalone control takes longer than the committed lower bound.
+    # Only its measured dependent can resolve the reference comparison.
+    calls.clear()
+
+    def timed_reference(key, out, depth, end):
+        if key != "reference":
+            return complete(key, out, depth, end)
+        calls.append(key)
+        clock[0] += 2.5
+        return dict(_prefix_report(10, 1.4), reason="DEADLINE",
+                    layer_committed_seconds=[i / 8 for i in range(11)])
+
+    selected, bounded = choose_execution(
+        _binary_graph(24), ("reference", control, interval, "other"), "balanced", 110, timed_reference,
+        dense_domains={key: domain for key in plans}, dense_recipes=plans,
+        adaptive_layout_screen=True, capture_counts=lambda *_: False,
+    )
+    assert calls == ["reference", control, interval] and selected == interval
+    assert bounded["completed_faster_than_reference"]["reference_seconds_lower_bound"] == 1.25
+    assert bounded["completed_layout_screen"]["maximum_recoverable_native_seconds"] == 1.
+    assert bounded["final_round_skipped"] == "COMPLETE_LAYOUT_LAUNCH_OVERHEAD"
+    assert bounded["screening_deferred_candidates"] == ["other"]
 
 
 def test_direct_counts_first_probe_preserves_pinned_probe_and_smaller_rank_program():
@@ -5740,7 +5763,7 @@ def test_affine_layout_requires_actual_same_generation_canonical_measurement(iss
             bad = dict(full, **{canonical: dict(full[canonical], **{field: value})})
             assert selection._launch_dominated_layout(bad, "base", changed, evidence, stamps) is None
     # An unfinished generic traversal can justify a bounded screen only
-    # after a complete independently timed layout pair wins decisively.
+    # after an eligible complete run beats the measured lower bound.
     timed = dict(full, base=dict(scope="MATCHED_PREFIX", reason="DEADLINE",
                                  layer_sizes=sizes[:-2], commit_seconds=9.))
     dom = certificate["domain"]
@@ -5751,6 +5774,15 @@ def test_affine_layout_requires_actual_same_generation_canonical_measurement(iss
     assert bool(stop(timed)) == (issue is None)
     if issue is None:
         assert not stop(timed, dom // 2)
+        assert stop(dict(timed, base=dict(timed["base"], commit_seconds=2.5)))
+        assert not stop(dict(timed, base=dict(timed["base"], commit_seconds=2.)))
+        assert not stop(dict(timed, base=dict(timed["base"], commit_seconds=1.5)))
+        # Even a small lead can justify a stop. A cheap launch in the same
+        # cohort or a better existing option invalidates this argument.
+        modest = dict(full, base=dict(full["base"], native_seconds=2.25, wall_seconds=4.25))
+        assert stop(modest)["minimum_launch_seconds"] == 2.
+        assert not stop(dict(modest, base=dict(modest["base"], wall_seconds=4.)))
+        assert not stop(dict(modest, base=dict(modest["base"], native_seconds=1.75)))
         assert not stop(dict(timed, base=dict(timed["base"], commit_seconds=None)))
         assert not stop(dict(timed, base=dict(timed["base"], layer_sizes=[1, 99])))
         assert not stop(dict(timed, **{changed: dict(timed[changed], wall_seconds=2.1)}))

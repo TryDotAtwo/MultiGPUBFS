@@ -1787,12 +1787,11 @@ def _complete_product_lead(attempts, group, domain):
 
 
 def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_floor=None, leading=False):
-    """Stop a counts screen when a complete layout pair is cheaper than another launch.
+    """Estimate whether another fresh launch can repay its cost on this call.
 
-    Compare two fresh traversals. A reference that timed out can only
-    establish a lower bound, never an extrapolated full traversal time.
-    An untested plan could still win. This limits the tuning cost of a single
-    request without transferring a speed claim to the deferred candidates.
+    A zero-time traversal could recover at most one eligible complete BFS.
+    The cheapest observed overhead is a scenario for the next launch, not
+    a guarantee. A timeout gives only a lower bound on the reference cost.
     """
     if key not in DENSE_LAYOUT_CONTROLS or key in DENSE_COORDINATE_PULL_CONTROLS:
         return None
@@ -1807,42 +1806,47 @@ def _launch_dominated_layout(reports, base, key, evidence, stamps, *, domain_flo
         return None
     if reference.get("reused_full_pilot") or reference.get("comparison_excluded"):
         return None
-    slower = max(canonical["native_seconds"], changed["native_seconds"])
-    overhead = min(row["wall_seconds"] - row["native_seconds"] for row in (canonical, changed))
+    comparison = _coordinate_layout_comparison(changed, canonical, evidence, stamps)
+    eligible = isinstance(comparison, dict)
+    if not eligible and comparison != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
+        return None
+    # A contradictory layout remains ineligible even when its native
+    # total is lower. In that case only the canonical cost is recoverable.
+    best = (changed if eligible else canonical)["native_seconds"]
+    sizes = canonical.get("layer_sizes")
     timed = reference.get("scope") == "MATCHED_PREFIX" and reference.get("reason") in _TIME_REASONS
     if timed or leading:
-        # Require a decisive, directly paired improvement and no cheaper
-        # certified domain waiting in the portfolio. Even saving the whole
-        # winning traversal would not pay for the observed launch overhead.
-        elapsed = _seconds(reference.get("commit_seconds"))
-        prefix = reference.get("layer_sizes")
-        sizes = canonical.get("layer_sizes")
         domains = evidence.get("coordinate_rank_domains") or {}
-        best = changed["native_seconds"]
-        if timed and (elapsed is None or elapsed < 2 * slower or not prefix or not sizes
-                      or sizes[:len(prefix)] != prefix or len(prefix) >= len(sizes)):
+        if (not eligible or domain_floor is None or domains.get(key) != domain_floor
+                or domains.get(control) != domain_floor):
             return None
-        if (domain_floor is None or domains.get(key) != domain_floor
-                or domains.get(control) != domain_floor or overhead < best
-                or canonical["native_seconds"] < 2 * best
-                or any(row.get("scope") == "FULL_BFS" and (_seconds(row.get("native_seconds")) or 0) < best
-                       for row in reports.values())):
+        if timed:
+            elapsed = _seconds(reference.get("commit_seconds"))
+            prefix = reference.get("layer_sizes")
+            if (elapsed is None or elapsed - best <= _clock_error(elapsed, best)
+                    or not prefix or not sizes or sizes[:len(prefix)] != prefix or len(prefix) >= len(sizes)):
+                return None
+    elif reference.get("scope") != "FULL_BFS":
+        return None
+
+    overheads = []
+    for name, row in reports.items():
+        if row.get("scope") != "FULL_BFS" or row.get("comparison_excluded"):
+            continue
+        native, wall = _seconds(row.get("native_seconds")), _seconds(row.get("wall_seconds"))
+        if (row.get("reused_full_pilot") or not native or not wall or wall < native
+                or row.get("layer_sizes") != sizes):
             return None
-    elif (reference.get("scope") != "FULL_BFS" or not _seconds(reference.get("native_seconds"))
-          or not _seconds(reference.get("wall_seconds")) or reference.get("layer_sizes") != canonical.get("layer_sizes")
-          or 2 * slower > reference["native_seconds"] or overhead < slower):
+        if name not in (key, control) and native - best <= _clock_error(native, best):
+            return None
+        overheads.append(wall - native)
+    overhead = min(overheads)
+    if overhead < best:
         return None
-    comparison = _coordinate_layout_comparison(changed, canonical, evidence, stamps)
-    if (timed or leading) and not isinstance(comparison, dict):
-        return None
-    if not isinstance(comparison, dict) and comparison != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
-        return None
-    # Conflicting timings disqualify the proposed layout in _choose_measured.
-    # The canonical traversal still provides the same upper bound on what
-    # another launch can save. Keep these two decisions independent.
     return dict(reference=base, reference_scope=reference.get("scope", "DEFERRED"), canonical=control, layout=key,
-                layout_timing_eligible=isinstance(comparison, dict),
-                minimum_launch_seconds=overhead, slower_native_seconds=slower)
+                layout_timing_eligible=eligible, maximum_recoverable_native_seconds=best,
+                minimum_launch_seconds=overhead,
+                slower_native_seconds=max(canonical["native_seconds"], changed["native_seconds"]))
 
 
 def _mapped_hash_index_evidence(report, *, allow_mapped_scratch):
@@ -4790,8 +4794,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     order.remove(leading[1])
                     order.insert(1, leading[1])
                 first_pair = bool(leading and index == 1 and candidate == leading[1] and base not in reports)
-                cost = _launch_dominated_layout(reports, base, candidate, evidence, stamps,
-                                                domain_floor=portfolio_domain_floor, leading=first_pair)
+                cost = None
+                if not any(k in reusable for k in order[index + 1:]):
+                    cost = _launch_dominated_layout(reports, base, candidate, evidence, stamps,
+                                                    domain_floor=portfolio_domain_floor, leading=first_pair)
                 if cost is not None and first_pair:
                     selected, decision = _choose_measured(
                         preset, [reports[k] for k in leading], dict(evidence), stamps)
@@ -4952,7 +4958,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # standalone control does not. Compare the whole family first.
             # Only the measured winner must beat the timed reference.
             controls = faster
-            if not faster and evidence.get("screening_stop") == "COMPLETE_MIXED_FAMILY":
+            if not faster and (evidence.get("screening_stop") == "COMPLETE_MIXED_FAMILY"
+                               or evidence.get("completed_layout_screen")):
                 controls = [row for row in comparable if row["scope"] == "FULL_BFS"
                             and base not in scoped and row["candidate"] not in scoped
                             and row["native_seconds"] is not None]

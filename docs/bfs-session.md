@@ -296,9 +296,9 @@ MGCSR1 uses little-endian `u64` words. Its eight-byte magic `MGCSR1\0\0` is foll
 For automatic counts requests without a full state archive, a complete
 first local reference can satisfy the query immediately. A nonresident
 reference can supply the verified counts regardless of elapsed time.
-A resident reference must show communicator reuse on every rank.
-When setup time is shorter than the traversal, resident reuse also needs
-the admitted batch and queue sizes for every worker. The session verifies
+A resident reference must show communicator reuse on every rank,
+with matching launch geometry and the admitted batch and queue sizes
+for every worker. The session verifies
 the graph, terminal file and rank geometry before publishing.
 An incomplete traversal still needs capacity recovery.
 On [two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/9a15e3e/docs/acceptance/2026-12-21-counts-resident),
@@ -356,7 +356,7 @@ For automatically sized balanced queues on certified cyclic coordinates, each so
 
 The same domain certificate also bounds the ordinary balanced HASH and queued bitmap trials. These use the entire domain times the generator count because a single source can own every parent under a different partition. This limit applies to the queue only. Scratch, context and history memory still require live admission.
 
-Traversal uses native segmented storage and live GPU admission. `balanced` uses bounded same-graph pilots when a compatible cached profile is unavailable. `maxmemory` considers compact layouts and may select a lossless permutation bitmap when its domain fits the budget. The selector records its same-backend 4Г— pilot result in `autotune.capacity_slowdown` and exposes it as `same_backend_pilot_slowdown_status`. A measured speed ratio applies to the configurations and graph range in its receipt. The independently selected presets can use different backends, so a same-backend pilot leaves their comparison unverified. `tune="off"` skips performance pilots. `tune="full"` allows the larger existing startup search.
+Traversal uses native segmented storage and live GPU admission. `balanced` uses bounded same-graph pilots when a compatible cached profile is unavailable. `maxmemory` considers compact layouts and may select a lossless permutation bitmap when its domain fits the budget. The selector records its same-backend 4× pilot result in `autotune.capacity_slowdown` and exposes it as `same_backend_pilot_slowdown_status`. A measured speed ratio applies to the configurations and graph range in its receipt. The independently selected presets can use different backends, so a same-backend pilot leaves their comparison unverified. `tune="off"` skips performance pilots. `tune="full"` allows the larger existing startup search.
 
 The `tune="auto"` selector reserves up to 110 seconds for profile admission
 and comparison, subject to the caller's deadline. It protects one complete
@@ -368,19 +368,23 @@ of fresh launches. Small graphs and usable cached profiles can finish selection 
 With multiple GPUs and no eligible ranked or orbit candidate, the same portfolio can compare segmented hash configurations with different logical shard counts and source batch sizes. It derives these candidates from the live graph admission and compares them within the existing startup budget. Ranks verify the requested geometry before a candidate can enter the timing comparison. Production rechecks admission for the selected geometry.
 
 For local and external layer counts, automatic `balanced` tuning can stop
-after a matched pair of complete coordinate layouts. If the ordinary
-reference completed, both layouts must finish in at most half its native
-time and each launch overhead must cover 16 traversals of the slower layout.
+after two fresh, complete coordinate layouts have produced identical
+layers. Compare the cheapest observed setup and return cost among
+comparable full launches with the cost of the best eligible traversal.
+If the former covers the latter, even eliminating that traversal would
+only break even at the observed minimum price. Future launches may cost
+less. This decision prices one request. A cached result needs no launch.
 
-A direct pair on the smallest admitted domain can run before the ordinary
-reference. To defer that reference, the proposed layout must halve total
-native time, improve the measured interval after startup and cost no more
-than either observed launch overhead. If the reference has already timed
-out, the last committed timestamp must also be at least twice the cost of
-the slower complete layout. The report identifies the actual comparison
-in `coordinate_layout_comparisons` and lists deferred candidates in
-`screening_deferred_candidates`. No speed ratio applies to a deferred or
-unfinished reference. Archive requests and `maxmemory` keep their own rules.
+The new layout needs the same generation, controls and geometry, plus a
+measured improvement both after startup and over the entire native BFS.
+A contradictory result can leave the canonical layout as the valid
+comparison against a completed reference. Deferring the reference
+requires a winning layout pair on the smallest certified domain.
+If the reference timed out, the complete winner must also beat the time
+already spent on its matching committed prefix. No full time is inferred
+from a timeout. See `coordinate_layout_comparisons`, `completed_layout_screen`
+and `screening_deferred_candidates`. Archive requests and `maxmemory`
+keep their own rules.
 
 When every candidate in a `maxmemory` screen reports a verified capacity
 stop at its committed depth, the selector records
@@ -404,6 +408,11 @@ and executed plan must match before publication. Look for
 `production_result_source="COMPLETED_MEASURED_PILOT"` in
 `execution_selection`. The native time is already included in the pilot
 interval. A later profile hit starts a new traversal.
+
+For eligible affine counts programs, [contiguous owner intervals](affine-owner-intervals.md)
+can reduce communication while preserving the original basis. The
+selector checks the proposed map and measures it against cyclic owners.
+The crossing bounds alone cannot select a faster layout.
 
 An affine change of basis can shorten the direct transition program. When
 the GPU count is a power of the field size, the layout keeps the low owner
@@ -883,13 +892,20 @@ When a `maxmemory` window cannot reserve RAM or disk after proving the
 shortest distance, its result retains that distance and the witness.
 Window coverage starts only once a whole length has been written.
 
-With local automatic `maxmemory`, the first admitted reference pilot may
-finish the entire request. If measured time outside native BFS is at least
-16 times the traversal time, the selector can publish this verified result
-directly. Look for `production_result_source="COMPLETED_LOCAL_PILOT"`.
-The value of `final_round_skipped` is `CAPACITY_COUNTS_LAUNCH_DOMINATED`
-for layer counts or `CAPACITY_ARCHIVE_LAUNCH_DOMINATED` for all states.
-Pilot time includes this traversal. Relative speed remains unverified.
+With local automatic `maxmemory`, a first verified reference can supply
+the result directly. Look for `production_result_source="COMPLETED_LOCAL_PILOT"`.
+The reason in `final_round_skipped` depends on the retained result.
+
+* `CAPACITY_RESIDENT_REFERENCE_COMPLETE` requires the complete resident
+  counts contract on every rank.
+* For an isolated counts run, overhead covering the native BFS gives
+  `CAPACITY_COUNTS_LAUNCH_DOMINATED`. An otherwise eligible completion
+  with lower overhead gives `CAPACITY_COUNTS_SHORT_COMPLETE`.
+* `CAPACITY_ARCHIVE_LAUNCH_DOMINATED` requires a complete verified archive
+  and time outside native BFS at least as long as that traversal.
+
+Pilot time includes the retained work. Relative speed remains unverified.
+These earlier measurements illustrate the cost of redundant launches.
 
 In a [warmed counts request on two RTX 3060 GPUs](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/40a3f9e88cd7c151bedb83b6bc46b3dcd909a752/docs/acceptance/2026-12-17-counts-cost-3060),
 the API call for 131,101 states took 17.88 s with 18 pilots and 2.15 s
@@ -902,23 +918,19 @@ For counts, only the coordinator publishes the merged terminal snapshots.
 The selection records `production_result_source="COMPLETED_EXTERNAL_PILOT"`.
 The two-rank measurement covers a single host.
 
-For external `balanced` queries with at most 65,536 states, a verified first
-reference can also supply the result when time outside the native traversal
-equals or exceeds its duration. The report records
-`EXTERNAL_SETUP_COVERS_SMALL_BFS` when the stricter 16× rule did not apply.
-The coordinator checks the preset, original graph, layer counts, rank geometry
-and output contract. Returning the existing result leaves relative speed
-unverified. On [two external ranks](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/81c42b919a69975f852bce6fd4919fc19ad2f0d3/docs/acceptance/2026-12-17-external-balanced-3060)
-the 32,797-state counts query took 8.44 s with 11 full traversals and
-1.76 s with one. The selected plans sent different amounts of data.
-
-For larger counts-only queries, balanced can reuse a complete local
-`current` trial or the first external `balanced_default` trial when the
-native traversal takes at most one second and measured overhead is at
-least twice the native duration. The decision appears as
+For `balanced` counts, a complete local `current` trial or the first
+external `balanced_default` trial can supply the result when time outside
+the traversal covers the traversal itself. Full communicator reuse on
+every local rank can also qualify. The report uses
 `LOCAL_COUNTS_SETUP_DOMINATES` or `EXTERNAL_COUNTS_SETUP_DOMINATES`.
-The coordinator checks the same publication contract. A partial result, a cached trial
-or a request to archive every state cannot take this shortcut.
+There is no fixed state count or one-second cutoff in this decision.
+The coordinator checks the preset, original graph, layers, rank geometry
+and requested output. A partial result or cached trial cannot use this
+shortcut. Returning a complete result leaves relative speed unverified.
+
+In an earlier [two-rank comparison](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/81c42b919a69975f852bce6fd4919fc19ad2f0d3/docs/acceptance/2026-12-17-external-balanced-3060)
+a 32,797-state counts query took 8.44 s with 11 full traversals and
+1.76 s with one. The selected plans sent different amounts of data.
 
 With `save_all_states=True`, each external rank holds its first complete
 archive privately until selection. A subsequent trial releases it before
