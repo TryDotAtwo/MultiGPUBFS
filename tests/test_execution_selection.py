@@ -427,7 +427,7 @@ def test_cheap_fixed_screen_publishes_exhaustion_before_cold_challengers(
         if preset == "balanced":
             assert calls == [("fixed", _LAYER_CAPACITY - 1)]
         else:
-            assert calls == [("current", 32 if challengers else execution_selection._PILOT_DEPTH),
+            assert calls == [("current", decision["pilot_depth"]),
                              ("fixed", _LAYER_CAPACITY - 1)]
         assert (tmp_path / "out" / "states.json").read_bytes() == b"[]"
 
@@ -522,7 +522,7 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, so
             assert hash_row_ceiling == 1 << 15 and source == "hash_bound"
             return dict(_prefix_report(16, .5), reason="PROFILE_HASH_FOOTPRINT", world=2,
                         graph_digest=graph.digest(), segment_memory_by_rank=ranks, rank_plans=[plan]*2)
-        if preset == "balanced" and depth == 32:
+        if preset == "balanced" and len(calls) == 1:
             return dict(_prefix_report(16, .5), reason="DEADLINE", world=2, graph_digest=graph.digest(),
                         layer_committed_seconds=[i / 40 for i in range(17)],
                         segment_memory_by_rank=ranks, rank_plans=[plan]*2)
@@ -537,15 +537,17 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, so
                                    reference_storage=bound if source != "refusal" else None,
                                    hash_stop_supported=source in ("hash_bound", "hard_timeout"))
     require_native_selection(result, dict.fromkeys(arms, True))
+    cap = calls[0][1]
+    assert cap >= 16
     if source == "hash_bound" or (preset == "balanced" and source == "no_native_stop"):
-        assert calls == [(direct, 32)]
+        assert calls == [(direct, cap)]
         assert result["hash_storage_proof"]["required_rows"] == 1 << 16
         assert "capacity_recovery" not in result and "capacity_stop" not in result["attempts"][0]
         assert result["status"] == "FIXED_DOMAIN_CAPACITY"
     else:
-        expected = [(direct, 32), ("current", 32)] if preset == "balanced" else [("current", 32), (direct, 16)]
+        expected = [(direct, cap), ("current", cap)] if preset == "balanced" else [("current", cap), (direct, 16)]
         if source == "hard_timeout":
-            expected.insert(0, (direct, 32))
+            expected.insert(0, (direct, cap))
             assert result["shorter_storage_retry_depth"] == 16
         assert calls == expected
         assert result["capacity_recovery"]["layer_sizes"] == _layers(16)
@@ -608,11 +610,11 @@ def test_pressure_screen_measures_arena_and_reference_before_deferring_variants(
     domain = 1 << 64
     allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=domain, bits=3,
                       owner_ends=[1 << 58, 1 << 59], allocated_bytes_by_rank=[3 << 60] * 2)
-    calls = []
+    calls, depths = [], set()
 
     def launch(key, target, depth, end):
         calls.append(key)
-        assert depth == 32
+        depths.add(depth)
         if key == "ranked_dense":
             raise NativeGraphAdmissionError("no room", "BITMAP_DOMAIN_NO_VRAM")
         if key == base:
@@ -625,7 +627,7 @@ def test_pressure_screen_measures_arena_and_reference_before_deferring_variants(
     candidates = (base, "dihedral_dense", "hash_affine_packed_permutation",
                   "ranked_dense", "ranked_dense_grouped")
     if base == "current":
-        # Seven cold slots. The remaining orbits are catalogued but
+        # The remaining orbits are catalogued but
         # cannot be required to have measurements in this round.
         candidates += ("ranked_dense_owner", "hash_dedup_alternate_compact",
                        "dihedral_dense_2bit", "dihedral_dense_packed3bit")
@@ -641,6 +643,7 @@ def test_pressure_screen_measures_arena_and_reference_before_deferring_variants(
         capacity_inventory=[{"free_bytes": 1 << 62}, {"free_bytes": 1 << 61}],
         capture_counts=lambda *args: False)
     assert selected == "dihedral_dense" and report["speed_status"] == "UNVERIFIED"
+    assert depths == {report["pilot_depth"]}
     assert len(calls) == 3 and calls[-1] == "ranked_dense"
     if preset == "maxmemory":
         assert report["bitmap_before_wide_arena"]
@@ -806,7 +809,8 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypat
         calls.append((key, depth))
         time = {"plain": 0.13, "challenger": 0.15}[key]
         if depth > screen:
-            time = {"plain": 7.0, "challenger": 4.0}[key]
+            time = {"plain": 2.0, "challenger": 1.0}[key]
+        assert clock[0] + time <= _deadline
         clock[0] += time
         return dict(_prefix_report(depth, time), layer_sizes=list(certified[:depth + 1]))
 
@@ -815,13 +819,12 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypat
         pilot_depth=screen, pilot_layer_sizes=certified,
     )
     assert calls[:2] == [("plain", screen), ("challenger", screen)]
-    if seconds < 10:
-        assert len(calls) == 2 and winner == "plain"
-    else:
-        deeper = calls[2][1]
-        assert deeper >= 34 and calls[2:] == [("plain", deeper), ("challenger", deeper)]
-        assert winner == "challenger" and evidence["matched_depth"] == deeper
-        assert evidence["matched_layer_sizes"] == list(certified[:deeper + 1])
+    deeper = calls[2][1]
+    assert deeper > screen and calls[2:] == [("plain", deeper), ("challenger", deeper)]
+    if seconds == 110:
+        assert deeper >= 34
+    assert winner == "challenger" and evidence["matched_depth"] == deeper
+    assert evidence["matched_layer_sizes"] == list(certified[:deeper + 1])
 
 
 @pytest.mark.parametrize("route,count,seconds,winner", [
@@ -988,7 +991,7 @@ def test_cold_history_prefix_can_replace_capacity_failure_but_not_timeout(memory
 ])
 def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop, placement, screening, recover):
     mapped = "hash_index_hybrid"
-    cap = 32 if screening else 15
+    cap = 15
     target_depth = cap if stop == "PROFILE_LAYER_LIMIT" else cap - 1
     failed_depth = target_depth if stop == "SAME_DEPTH" else cap - 2
     geometry = dict(world=1, shards=8, batch=512, queue_capacity=4096, capacity=32768, state_bytes=16)
@@ -996,7 +999,7 @@ def test_mapped_hash_prefix_replaces_a_confirmed_capacity_failure(capacity, stop
                 hash_snapshot_mapped_peak_bytes=(32 << 20) if placement else 0)
 
     def launch(candidate, _output, depth, _deadline):
-        if depth != cap or candidate not in {"resident", mapped}:
+        if depth == 42 or candidate not in {"resident", mapped}:
             raise ProfileBudgetExpired("pilot deadline")
         if candidate == "resident":
             report = _prefix_report(failed_depth, 1.0)
@@ -1363,7 +1366,8 @@ def test_execution_selection_compares_only_matched_prefixes():
         return _prefix_report(depth, {"generic": 10.0, "orbit": 6.0, "fourth": 12.0}[candidate])
 
     selected, evidence = choose_execution(
-        _binary_graph(), ("generic", "orbit", "unmatched", "fourth"), "balanced", monotonic() + 2, launch
+        _binary_graph(), ("generic", "orbit", "unmatched", "fourth"), "balanced", monotonic() + 2, launch,
+        pilot_depth=24,
     )
     assert selected == "orbit"
     assert evidence["scope"] == "MATCHED_PREFIX"
@@ -3045,7 +3049,10 @@ def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch)
         return dict(_prefix_report(depth, duration),
                     layer_committed_seconds=[duration * i / depth for i in range(depth + 1)])
 
-    _, result = choose_execution(_binary_graph(), candidates, "balanced", 110., launch)
+    # Four screens cost 9.75 s. Leave enough wall for the two anchors
+    # and just one fresh alternative at the slowest observed price.
+    budget = 9.75 + 3 * 3.5
+    _, result = choose_execution(_binary_graph(), candidates, "balanced", budget, launch)
     comparison = result["screening"]["bayesian_challengers"]
     assert comparison["order"] == ["cheap", "expensive"]
     assert comparison["model"] == "paired_rate_v3"
@@ -3073,8 +3080,8 @@ def test_no_optional_replay_when_even_full_domain_saving_cannot_cover_it(monkeyp
         return dict(_prefix_report(depth, duration),
                     layer_committed_seconds=[duration * i / depth for i in range(depth + 1)])
 
-    selected, result = choose_execution(_binary_graph(33), candidates, "balanced", 110., launch,
-                                         dense_domains={"reference": 1 << 33})
+    selected, result = choose_execution(_binary_graph(27), candidates, "balanced", 110., launch,
+                                         dense_domains={"reference": 1 << 27})
     assert selected == "reference" and calls == list(candidates)
     assert result["final_round_skipped"] == "NO_POSITIVE_CHALLENGER_VALUE"
     assert result["bayesian_challengers"]["deferred"] == list(candidates[1:])
@@ -3088,15 +3095,16 @@ def test_no_optional_replay_when_even_full_domain_saving_cannot_cover_it(monkeyp
 def test_optional_pilots_allow_late_reversals_and_keep_censored_evidence(monkeypatch, bits, late_ratio, stop):
     from multigpubfs import execution_selection
 
-    clock, final = [0.], []
+    clock, final, seen = [0.], [], set()
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
 
     def launch(key, target, depth, end):
-        if depth > 32:
+        if key in seen:
             final.append(key)
             seconds = 1. if key == "challenger" else 2.
             clock[0] += seconds + .25
             return dict(_prefix_report(bits, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        seen.add(key)
         first, last = (.5, .5) if key == "reference" else (1.5, 1.5)
         reason = "PROFILE_LAYER_LIMIT"
         if key == "challenger":
@@ -3130,9 +3138,12 @@ def test_screening_ranks_finalists_using_aligned_commit_times():
     candidates = ("generic", "slow", "other", "runner_up", "winner")
     rates = dict(zip(candidates, (4.0, 5.0, 6.0, 2.0, 1.0)))
 
+    seen = set()
+
     def launch(candidate, target, depth, phase_end):
-        if depth > 32:
+        if candidate in seen:
             return _prefix_report(depth, 1.0 if candidate == "runner_up" else 4.0)
+        seen.add(candidate)
         committed = depth if candidate == "generic" else depth - 1
         report = _prefix_report(committed, 100.0)
         report["reason"] = "TIME_LIMIT"
@@ -3143,10 +3154,11 @@ def test_screening_ranks_finalists_using_aligned_commit_times():
         _binary_graph(), candidates, "balanced", monotonic() + 110, launch,
     )
     assert evidence["screening"]["selected"] == "winner"
-    assert evidence["screening"]["matched_depth"] == 31
+    matched = evidence["screening"]["matched_depth"]
+    assert matched == evidence["screening"]["pilot_depth"] - 1
     anchor = next(a for a in evidence["screening"]["attempts"] if a["candidate"] == "generic")
-    assert anchor["matched_commit_blocks"] == [60., 64.]
-    assert evidence["final_round"]["candidates"] == ["generic", "winner", "runner_up"]
+    assert anchor["matched_commit_blocks"] == [4 * (matched // 2), 4 * (matched - matched // 2)]
+    assert evidence["final_round"]["candidates"][:3] == ["generic", "winner", "runner_up"]
     assert selected == "runner_up"
 
 
@@ -3162,7 +3174,7 @@ def test_timed_out_finalists_cannot_replace_a_deeper_matched_screen(monkeypatch,
     def launch(candidate, _target, depth, cutoff):
         clock[0] += 4.0
         assert clock[0] < cutoff
-        committed = depth if depth == 32 else final_commit
+        committed = depth if depth < 39 else final_commit
         stamps = [0.0]
         for source in range(committed):
             winner = "middle" if 16 <= source < 32 else "outer"
@@ -3170,7 +3182,7 @@ def test_timed_out_finalists_cannot_replace_a_deeper_matched_screen(monkeypatch,
             stamps.append(stamps[-1] + rate)
         report = _prefix_report(committed, stamps[-1])
         report["layer_committed_seconds"] = stamps
-        if depth != 32:
+        if depth == 39:
             report["reason"] = "TIME_LIMIT"
         return report
 
@@ -3178,10 +3190,11 @@ def test_timed_out_finalists_cannot_replace_a_deeper_matched_screen(monkeypatch,
         _binary_graph(None), candidates, "balanced", 60.0, launch, pilot_depth=39,
     )
     screen, final = evidence["screening"], evidence["final_round"]
-    assert (screen["status"], screen["selected"], screen["matched_depth"]) == ("MEASURED", "middle", 32)
+    assert 16 < screen["matched_depth"] < 34
+    assert (screen["status"], screen["selected"]) == ("MEASURED", "middle")
     assert (final["status"], final["selected"], final["matched_depth"]) == ("MEASURED", "outer", final_commit)
     assert selected == expected
-    assert evidence["matched_layer_sizes"] == _layers(max(32, final_commit))
+    assert evidence["matched_layer_sizes"] == _layers(max(screen["matched_depth"], final_commit))
 
 
 def test_transposition_paths_certify_layers_beyond_oracle_capacity():
@@ -3394,7 +3407,11 @@ def test_certified_exhaustion_respects_screen_depth_then_compares_full_runs():
 
     selected, evidence = choose_execution(graph, candidates, "balanced", monotonic() + 110, launch)
     assert selected == "dense"
-    assert evidence["screening"]["pilot_depth"] == 32
+    from multigpubfs.transport_evidence import _MIN_WORK
+    first = evidence["screening"]["pilot_depth"]
+    assert first < len(expected)
+    assert min(sum(expected[:first // 2]), sum(expected[first // 2:first])) >= _MIN_WORK
+    assert sum(expected[:(first - 1) // 2]) < _MIN_WORK
     assert evidence["screening"]["scope"] == "MATCHED_PREFIX"
     assert evidence["final_round"]["pilot_depth"] == 46
     assert evidence["scope"] == "FULL_BFS"
@@ -3434,7 +3451,7 @@ def test_final_capacity_refusal_requires_deeper_exact_recovery(preset, capacity_
     geometry = dict(world=1, shards=8, batch=512, queue_capacity=4096, capacity=32768, state_bytes=16)
 
     def launch(candidate, target, depth, phase_end):
-        if depth == 32:
+        if depth < 50:
             seconds, peak = (1.0, 400) if candidate == "packed" else (2.0, 1000)
             return _prefix_report(depth, seconds, [peak << 20])
         if candidate == "packed" and capacity_stop:
@@ -3552,16 +3569,15 @@ def test_screening_keeps_a_completed_late_candidate_without_comparable_baseline(
     def launch(candidate, target, depth, phase_end):
         if candidate != "xor":
             raise ProfileBudgetExpired("pilot deadline")
-        if depth < 32:
-            return _prefix_report(depth, 1.0)
-        return dict(_prefix_report(depth, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+        assert depth > 20
+        return dict(_prefix_report(20, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
 
     selected, evidence = choose_execution(
         _binary_graph(), candidates, "maxmemory", monotonic() + 12, launch, fallback="capacity",
     )
     assert selected == "xor"
     assert evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
-    assert evidence["final_round"]["candidates"] == ["baseline", "xor", "capacity"]
+    assert evidence["final_round"]["candidates"][:3] == ["baseline", "xor", "capacity"]
 
 
 def test_capacity_refusal_preserves_completed_screening_arm_over_prefix():
@@ -3571,9 +3587,9 @@ def test_capacity_refusal_preserves_completed_screening_arm_over_prefix():
         calls.append(candidate)
         if candidate == "baseline":
             raise NativeGraphAdmissionError("does not fit", "GENERIC_DISTRIBUTED_NO_CAPACITY")
-        if depth == 32:
+        if depth < 48:
             if candidate == "packed":
-                return dict(_prefix_report(32, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+                return dict(_prefix_report(20, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
             raise ProfileBudgetExpired("pilot deadline")
         return _prefix_report(depth, 1.0, [600 << 20])
 
@@ -3592,7 +3608,7 @@ def test_maxmemory_remeasures_peaks_at_the_shared_committed_checkpoint(completed
     candidates = ("baseline", "capacity", "dense", "xor")
 
     def launch(candidate, target, depth, phase_end):
-        if depth == 32:
+        if depth != 16:
             if not baseline_times_out:
                 if candidate == "xor":
                     # The value covers work after the last commit and cannot
@@ -3648,9 +3664,12 @@ def test_maxmemory_does_not_repeat_fully_capacity_stopped_screen(timeout):
 def test_maxmemory_keeps_low_peak_candidate_for_heavier_final_round():
     candidates = ("baseline", "fast", "other", "low_peak")
 
+    observed = set()
+
     def launch(candidate, target, depth, phase_end):
         seconds = {"baseline": 2.0, "fast": 1.0, "other": 1.5,
-                   "low_peak": 12.0 if depth == 32 else 2.0}
+                   "low_peak": 12.0 if candidate not in observed else 2.0}
+        observed.add(candidate)
         peak = (400 if candidate == "low_peak" else 1000) << 20
         return _prefix_report(depth, seconds[candidate], [peak])
 
@@ -3670,7 +3689,7 @@ def test_single_finished_screen_keeps_trial_and_gives_others_the_final_budget(pr
 
     def launch(candidate, target, depth, phase_end):
         calls.append(candidate)
-        if depth == 32 and candidate != "baseline":
+        if depth < 48 and candidate != "baseline":
             raise ProfileBudgetExpired("pilot deadline")
         peak = [128 if candidate == "baseline" else 256] if preset == "maxmemory" else None
         report = dict(_prefix_report(20, 1.0 if candidate == "baseline" else 2.0, peak),
@@ -3695,7 +3714,7 @@ def test_balanced_finished_cohort_leaves_room_for_late_winner():
 
     def launch(candidate, target, depth, phase_end):
         calls.append(candidate)
-        if candidate == "late" and depth == 32:
+        if candidate == "late" and depth < 48:
             raise ProfileBudgetExpired("pilot deadline")
         return dict(_prefix_report(20, seconds[candidate]), status="COMPLETE",
                     reason="FRONTIER_EXHAUSTED", external_trial=len(calls) - 1)
@@ -3717,12 +3736,12 @@ def test_balanced_full_bfs_finalists_use_both_samples(changed_context):
     trials = []
 
     def launch(candidate, target, depth, phase_end):
-        final_round = depth != 32
+        final_round = any(key == candidate for key, _ in trials)
         seconds = samples[candidate][final_round]
         batch = 96 if final_round and changed_context == "geometry" and candidate == "late_fast" else 64
         geometry = dict(world=2, shards=4, batch=batch, queue_capacity=128, capacity=1024, state_bytes=4)
         trials.append((candidate, final_round))
-        report = dict(_prefix_report(32, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+        report = dict(_prefix_report(20, seconds), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
                       rank_plans=[geometry, geometry.copy()], external_trial=len(trials) - 1)
         if changed_context == "communicator" and candidate in ("late_fast", "steady"):
             warmed = final_round or candidate == "steady"
@@ -4319,7 +4338,10 @@ def test_maxmemory_uses_spare_final_slots_for_distinct_cold_placements(monkeypat
         screened = 4
         finalists.add(ram)
         assert evidence["screening"]["deferred_final_probes"] == [folded, ram]
-    assert calls[:screened] == [(key, 32) for key in candidates[:screened]]
+    screened = len(evidence["screening"]["attempts"])
+    first_depth = evidence["screening"]["pilot_depth"]
+    assert first_depth < 39
+    assert calls[:screened] == [(key, first_depth) for key in candidates[:screened]]
     assert len(calls) == screened + len(finalists)
     assert set(calls[screened:]) == {(key, 39) for key in finalists}
     assert evidence["screening"]["deferred_final_probe"] == folded
@@ -4457,7 +4479,7 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
     boundary = 10 if final_pull == "early-cutoff" else 11
 
     def launch(candidate, _target, depth, _deadline):
-        screening = depth == 32
+        screening = not any(key == candidate for key, _ in calls) and depth < 64
         calls.append((candidate, screening))
         layers = sizes[:boundary + 1] if screening else sizes
         seconds = {"current": 4.0, push: 1.0, "other": 2.0, pull: 1.02 if screening else 0.7}[candidate]

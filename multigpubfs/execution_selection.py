@@ -5069,8 +5069,12 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
     observed = _cold_price(attempts)
     if index < width:
         return max(0., seconds) / (width - index), None
-    if not observed or seconds <= 0.:
-        return 0., dict(reason="NO_FRESH_WALL" if not observed else "DEADLINE")
+    if seconds <= 0.:
+        return 0., dict(reason="DEADLINE")
+    if not observed:
+        # A refusal prices no subsequent admissible execution. In particular
+        # never strand an exact recovery after a series of admission failures.
+        return seconds / pending, None
     used = set(order[:index])
     required = set().union(*(_comparison_group(k, controls) for k in used)) - used
     # A direct-first reorder must not orphan its reference or its controls.
@@ -5087,7 +5091,10 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
     # Admit a proposal with all its controls. The ordering places controls
     # first, so finish the current group if a dependency was just observed.
     cohort = set(_comparison_group(order[index], controls)) - used
-    if not required and (len(cohort) > slots or (completed and not reserve)):
+    # If the unseen catalogue no longer fits alongside replay, choose
+    # the next complete experiment by value now. Spending the remainder
+    # in list order could strand an untested storage class or a control.
+    if not required and pending > slots:
         return 0., dict(reason="RESERVE_MEASURED_FINAL_ROUND", price_seconds=observed,
                         slots=available, reserve=reserve, group=sorted(cohort))
     return seconds / max(1, min(pending, max(len(required), slots)) + reserve), None
@@ -5875,7 +5882,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     retained_screen = (retained_counts if preset == "balanced" and not save_all_states
                        and not admitted_fallback and pilot_depth is None and first_probe is None else None)
     if (deadline <= started or not _needs_screen(candidates, groups,
-                                                  pilot_depth if has_certified_extension else None)):
+                                                  pilot_depth if has_certified_extension else None)
+            or (preset == "maxmemory" and not bounded_screen and not has_certified_extension
+                and not fixed_orbits and not local_orbits and not reference_storage)):
         selected, evidence = _compare_execution(graph, candidates, preset, deadline, launch,
                                                 pilot_depth=pilot_depth, early_arenas=early_arenas,
                                                 retained_screen=retained_screen, **options)
@@ -5903,6 +5912,13 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and cap > screen_depth and _small_action_screen(
                 graph, domain_floor, archive=save_all_states, inventory=capacity_inventory)):
         screen_depth = cap
+    if not has_certified_extension and pilot_depth is not None and screen_depth == cap:
+        # Nothing deeper can be requested. Share the caller's cap across
+        # all alternatives once instead of duplicating the same observation.
+        selected, evidence = _compare_execution(graph, candidates, preset, deadline, launch,
+                                                pilot_depth=cap, early_arenas=early_arenas,
+                                                retained_screen=retained_screen, **options)
+        return _keep_dormant_mixed_pull(preset, selected, evidence)
     pressure = None
     if (bounded_screen and not save_all_states and not admitted_fallback and pilot_depth is None
             and not product_screen and "ranked_dense" not in screen_candidates
