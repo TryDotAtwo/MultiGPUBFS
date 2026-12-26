@@ -29,6 +29,7 @@ use std::{
 };
 
 mod csr;
+mod endpoint;
 mod owner_banks;
 mod raw;
 mod receive;
@@ -2744,6 +2745,7 @@ pub(super) struct PacketRuntime {
     sent_header_bytes: u64,
     split_destination_windows: u64,
     rank_route_candidates: u64,
+    product_launch: Option<endpoint::Dispatch>,
     rank_prefilter_removed: u64,
     wide_sender_filter_removed: u64,
     wide_sender_committed: Option<Vec<[u64; 4]>>,
@@ -2909,6 +2911,9 @@ impl PacketRuntime {
         )?;
         transport.route_metadata = route_metadata;
         transport.route_prefetch = route_prefetch;
+        if config.product_rank_route.is_some() && u64::from(plan.world) * u64::from(plan.shards) <= 2 {
+            transport.product_launch = endpoint::Dispatch::resolve();
+        }
         transport.producer_rows = producer_rows;
         transport.route_receive_progress = route_receive_progress;
         transport.route_lookahead = plan.compact_route_lookahead;
@@ -3045,6 +3050,7 @@ impl PacketRuntime {
             sent_header_bytes: 0,
             split_destination_windows: 0,
             rank_route_candidates: 0,
+            product_launch: None,
             rank_prefilter_removed: 0,
             wide_sender_filter_removed: 0,
             wide_sender_committed: config.wide_sender_checkpoints.then(|| vec![[0; 4]]),
@@ -3348,6 +3354,7 @@ impl PacketRuntime {
             "rank_prefilter_policy": self.config.rank_prefilter_policy().0,
             "rank_prefilter_auto": rank_prefilter_auto,
             "rank_route_candidates": self.rank_route_candidates,
+            "product_launch": self.product_launch.as_ref().map(endpoint::Dispatch::report),
             "rank_prefilter_removed_remote_rows": self.rank_prefilter_removed,
             "wide_sender_filter_enabled": self.config.wide_sender_filter_enabled(),
             "wide_sender_filter_policy": self.config.wide_sender_filter_policy(),
@@ -4326,37 +4333,52 @@ impl SegmentedDistributedBfs {
                     program: program.ptr.cast(),
                     generators: *generators,
                 };
-                match route {
-                    DenseProductRoute::Standard(route) => crate::generic_native::checked!(
-                        mgbfs_segmented_compact_product_rank_v1,
-                        unsafe {
-                            route(
-                                &product,
-                                scratch.ptr,
-                                scratch.bytes,
-                                transport.producer_rows,
-                                stream,
-                            )
-                        }
-                    )?,
-                    DenseProductRoute::Weighted(route) => {
-                        let ends = bitmap
-                            .weighted_owners
-                            .as_ref()
-                            .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
-                        crate::generic_native::checked!(
-                            mgbfs_segmented_compact_mixed_weighted_rank_v1,
+                if let Some(dispatch) = &transport.product_launch {
+                    let ends = if matches!(route, DenseProductRoute::Weighted(_)) {
+                        bitmap.weighted_owners.as_ref().ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?
+                            .device_ends.ptr.cast::<u64>().cast_const()
+                    } else {
+                        ptr::null()
+                    };
+                    dispatch.route(
+                        &product, ends, transport.config.mixed_rank_action, scratch.ptr,
+                        scratch.bytes, transport.producer_rows, &self.route_stream,
+                        self.send[slot].states.device, slot, (range.end - cursor) / u64::from(batch),
+                        timing.is_some(),
+                    )?;
+                } else {
+                    match route {
+                        DenseProductRoute::Standard(route) => crate::generic_native::checked!(
+                            mgbfs_segmented_compact_product_rank_v1,
                             unsafe {
                                 route(
                                     &product,
-                                    ends.device_ends.ptr.cast(),
                                     scratch.ptr,
                                     scratch.bytes,
                                     transport.producer_rows,
                                     stream,
                                 )
                             }
-                        )?;
+                        )?,
+                        DenseProductRoute::Weighted(route) => {
+                            let ends = bitmap
+                                .weighted_owners
+                                .as_ref()
+                                .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?;
+                            crate::generic_native::checked!(
+                                mgbfs_segmented_compact_mixed_weighted_rank_v1,
+                                unsafe {
+                                    route(
+                                        &product,
+                                        ends.device_ends.ptr.cast(),
+                                        scratch.ptr,
+                                        scratch.bytes,
+                                        transport.producer_rows,
+                                        stream,
+                                    )
+                                }
+                            )?;
+                        }
                     }
                 }
             } else if let Some(route) = transport.config.rotation_rank_route {
@@ -5380,6 +5402,9 @@ impl SegmentedDistributedBfs {
             }
             // A route waiting on its peer must stay cancellable even on TX1/RX1.
             let progress_during_route = ordinary_route_progress || borrowed_ready.is_some();
+            if let Some(dispatch) = &transport.product_launch {
+                dispatch.reset(trial.is_none(), false);
+            }
             let mut cursor = range.begin;
             let mut prefetched = None;
             while cursor < range.end {
@@ -5502,6 +5527,9 @@ impl SegmentedDistributedBfs {
                 ) {
                     0 => {}
                     1 if *batch > 1 => {
+                        if let Some(dispatch) = &transport.product_launch {
+                            dispatch.reset(trial.is_none(), true);
+                        }
                         *batch = (*batch / 2).max(1);
                         self.queue_batch_ceiling = self.queue_batch_ceiling.min(*batch);
                         self.source_retries += 1;
@@ -5549,6 +5577,11 @@ impl SegmentedDistributedBfs {
                 };
                 if produced > transport.producer_rows || !within_contract {
                     return Err("SEGMENT_PACKET_PRODUCER_COUNT".into());
+                }
+                if let Some(dispatch) = &transport.product_launch {
+                    let available = (range.end - next_cursor) / u64::from(*batch);
+                    let dispatched = u64::from(eager_route && issue_next);
+                    dispatch.observe(slot, parents as u32, available.saturating_sub(dispatched), eager_route)?;
                 }
                 if transport.config.rank_action.is_some() {
                     transport.rank_route_candidates = transport

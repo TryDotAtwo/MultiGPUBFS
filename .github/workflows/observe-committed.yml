@@ -13,6 +13,15 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          git grep -nE 'DenseProductRankArgs|DenseAdjacentRankArgs|dense_product_rank|prepare_product|rank_prefilter|dense_rank_queue|DenseRoute.*Args|dense_map_route' -- crates/mgbfs-runtime/src/segmented* crates/mgbfs-cuda* cuda | head -95
-          git grep -nE 'QueueEntry|queue.*hash|queue.*key' -- cuda/permutation_bitmap.cu cuda/dense*.cuh | head -32
-          git ls-files | grep -Ei 'topspin.*(cu|cuh|\.h|\.rs)$|dihedral.*(cu|cuh|\.h|\.rs)$' | head -45
+          rustup toolchain install 1.75.0 --profile minimal --component rustfmt
+          rustfmt +1.75.0 --edition 2021 --config skip_children=true crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib, subprocess,json
+          for name in ["crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs", "crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs"]:
+              old = subprocess.check_output(["git","show","HEAD:"+name],text=True).splitlines(keepends=True)
+              new = Path(name).read_text().splitlines(keepends=True)
+              changes = [(i,j,old[i:j],new[a:b]) for op,i,j,a,b in difflib.SequenceMatcher(None,old,new,autojunk=False).get_opcodes() if op!="equal"]
+              print("STYLE",json.dumps([name,changes]))
+          PY
+          cargo +1.75.0 check --locked -p mgbfs-runtime --features cuda --tests
