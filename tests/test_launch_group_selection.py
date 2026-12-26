@@ -15,6 +15,10 @@ def test_collective_profile_requires_two_timed_prefixes():
     assert choose([], {}, 50000) is None
     assert choose([base], {}, 50000)["status"] == "INSUFFICIENT_PREFIX_CONSERVATIVE_PROFILE"
     assert choose([base, faster], {}, 50000)["shards"] == 2
+    for generator in ("cuda", "gemm"):
+        other = "gemm" if generator == "cuda" else "cuda"
+        result = choose([dict(base,generator_backend=other),dict(faster,generator_backend=generator)], {}, 50000)
+        assert result["reserve_generator_backend"] == result["generator_backend"] == generator
     short = dict(base, layer_sizes=[1, 40], layer_seconds=[1])
     assert choose([base, short], {}, 50000)["shards"] == 1
     with pytest.raises(RuntimeError, match="EXTERNAL_PROFILE_PREFIX_MISMATCH"):

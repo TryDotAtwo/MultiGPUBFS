@@ -29,7 +29,10 @@ def _external_profile_choice(pilots, hardware_policy, capacity):
         winner = 0
     fields = ("generator_backend", "shards", "batch_fraction", "transport",
               "candidate_order", "history_algorithm", "owner_lanes")
+    # A GEMM pilot at one shard/batch geometry does not reserve its workspace
+    # for a different winning CUDA plan. Keep the winning allocation contract.
     return dict(**{key: pilots[winner][key] for key in fields},
+                reserve_generator_backend=pilots[winner]["generator_backend"],
                 status=("MEASURED_EQUAL_PREFIX_EXTERNAL_PROFILE" if comparable else
                         "INSUFFICIENT_PREFIX_CONSERVATIVE_PROFILE"),
                 pilots=pilots, common_depth=depth, scores_seconds=scores,
@@ -2547,9 +2550,6 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     pinned=native_env.get('MGBFS_GENERIC_GENERATOR')
     if pinned is not None and pinned!=profile['generator_backend']:
      raise RuntimeError('NATIVE_GENERIC_GENERATOR_MISMATCH')
-    # A GEMM pilot at one shard/batch geometry does not reserve its workspace
-    # for a different winning CUDA plan. Keep the winning allocation contract.
-    profile['reserve_generator_backend']=profile['generator_backend']
     # Native live tuning may toggle GEMM off whenever its context exists.
     profile['online_size_tuning']=pinned!='gemm'
    shards=shards if shards is not None else (profile['shards'] if profile else 1)
