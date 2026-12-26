@@ -39,7 +39,7 @@ def test_health_failure_propagates_without_restart():
   with pytest.raises(RuntimeError,match='NO_RESTART'):session.owned_resource_admission(g,'native',{},geometry)
 
 
-def test_same_lrx_action_can_borrow_profile_without_admission_or_pilots():
+def test_same_action_and_owned_geometry_do_not_identify_another_start():
  import multigpubfs.autotune as tune
  n=9;generators=[list(range(1,n))+[0],[n-1]+list(range(n-1)),[1,0]+list(range(2,n))]
  source=GraphDefinition.permutation(generators,list(range(n)))
@@ -47,9 +47,13 @@ def test_same_lrx_action_can_borrow_profile_without_admission_or_pilots():
  plan={'history_algorithm':'HASH','batch':64,'capacity':65536,'generator_backend':'cuda'}
  geometry={'devices':[0],'plan':plan,'rank_plans':[plan]}
  saved=dict(status='MEASURED_FRONTIER_SIZE_PROFILES',identity={'graph':source.digest()},backend='generic',shards=1,batch=64,generator_backend='cuda',history_algorithm='HASH',size_profiles=[{'minimum_frontier':0,'batch':64,'generator_backend':'cuda','measured':True}],measured=True)
- pool=SimpleNamespace(generation=1,size_profile_results={})
+ pool=SimpleNamespace(generation=1,size_profile_results={(1,source.digest(),'context'):(saved,geometry)})
  with patch.object(session,'_active',pool),patch.object(tune,'_session_profile_key',side_effect=lambda p,g,*a,**k:(1,g.digest(),'context')):
-  alias=tune._lrx_resource_alias_key((1,source.digest(),'context'),source);pool.size_profile_aliases={alias:(saved,geometry)}
-  with patch.object(session,'owned_resource_admission',return_value=dict(geometry,graph_digest=target.digest(),owned_resource_admission=True)),patch.object(session,'remember_launch_admission'),patch.object(tune,'_admit') as admit,patch.object(tune,'_choose_size_profile_uncached') as choose:
+  # A stale alias from an older worker pool must not bypass target selection.
+  import json
+  alias=((1,'context'),json.dumps(source.action,sort_keys=True),1)
+  pool.size_profile_aliases={alias:(saved,geometry)}
+  with patch.object(session,'owned_resource_admission',return_value=dict(geometry,graph_digest=target.digest(),owned_resource_admission=True)),patch.object(session,'remember_launch_admission'),patch.object(tune,'_choose_size_profile_uncached',return_value={'status':'TARGET'}) as choose:
    result=tune.choose_size_profile(target,[0],65536,60,'native',{})
-  admit.assert_not_called();choose.assert_not_called();assert result['owned_resource_hit'];assert result['identity']['graph']==target.digest();assert result['source_graph_digest']==source.digest();assert not result['measured']
+  choose.assert_called_once()
+  assert result['status']=='TARGET' and 'cache_hit' not in result

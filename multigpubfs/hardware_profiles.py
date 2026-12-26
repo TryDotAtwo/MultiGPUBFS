@@ -12,15 +12,37 @@ def startup_policy(inventory,plan):
  sm=min((int(i.get('sm_count',1)) for i in inventory),default=1)
  return {'shards':shards,'size_threshold_per_rank':max(1024,sm*512),'probe_capacity_per_rank':min(int(plan['capacity']),max(32768,sm*16384)),'scope':'real selected-device SM,L2,VRAM and exact admitted state bytes; configuration candidates require GPU measurement'}
 
+def _one_wave(inventory):
+ # This is an upper bound on simultaneous threads, not measured throughput
+ # or achieved occupancy. Old inventories may omit the device limit.
+ if not inventory:return 0
+ if any(type(rank.get(k)) is not int or rank[k]<1
+        for rank in inventory for k in ('sm_count','threads_per_sm')):return 0
+ return sum(rank['sm_count']*rank['threads_per_sm'] for rank in inventory)
+
 def small_permutation_workload(graph,inventory):
  """Bound the entire orbit, not the current layer or admitted VRAM capacity."""
- if graph.action['kind']!='permutation' or not inventory:return False
+ limit=_one_wave(inventory)
+ if graph.action['kind']!='permutation' or not limit:return False
  from collections import Counter
  from math import comb
- # One modest wave per SM; tiny GPU graphs do not amortize cold pilots.
- limit=sum(max(1,int(i.get('sm_count',1)))*1024 for i in inventory)
  bound=1;used=0
  for count in Counter(graph.start).values():
   bound*=comb(used+count,count);used+=count
   if bound>limit:return False
  return bound<=limit
+
+def small_matrix_workload(graph,inventory):
+ """Use the same work bound for a canonical, common-modulus action."""
+ if graph.action['kind']!='matrix':return False
+ limit=_one_wave(inventory)
+ if not limit:return False
+ moduli={g['modulo'] for g in graph.action['generators']}
+ if len(moduli)!=1:return False
+ modulus=moduli.pop()
+ if not modulus or any(not 0<=v<modulus for v in graph.start):return False
+ bound=1
+ for _ in graph.start:
+  bound*=modulus
+  if bound>limit:return False
+ return True

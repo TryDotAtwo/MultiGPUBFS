@@ -6,6 +6,7 @@ from .artifact_paths import artifact_path
 from .launch import _PACKET_ENV
 from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query as native_query
 from .profile_cache import read_mapping as _read_profile_cache, write_mapping as _write_profile_cache
+from .profile_families import admission_geometry as _profile_geometry,selector_inputs
 
 _CAPACITY_POLICY = 'physical-gain-v3'
 _PHYSICAL_FIELDS = ('physical_peak_bytes_by_rank','physical_baseline_bytes_by_rank',
@@ -33,8 +34,7 @@ def _system_info(command):
  from .generic_session import _active
  immutable=tuple(command) in (
   ('nvidia-smi','--query-gpu=uuid,driver_version,name','--format=csv,noheader'),
-  ('nvidia-smi','topo','-m'),
-  ('nvidia-smi','--query-gpu=compute_cap','--format=csv,noheader'))
+  ('nvidia-smi','topo','-m'))
  cache=None
  if _active is not None and immutable:
   cache=getattr(_active,'hardware_metadata',None)
@@ -64,10 +64,15 @@ def _content_digest(*paths):
   cache[key]=result
  return result
 
-def _gemm_hardware_available():
- caps=_system_info(['nvidia-smi','--query-gpu=compute_cap','--format=csv,noheader'])
- try:return caps.returncode==0 and bool(caps.stdout.strip()) and all(float(v.strip())>=8.0 for v in caps.stdout.splitlines())
- except ValueError:return False
+def _gemm_hardware_available(inventory,devices):
+ """Match CUDA logical ordinals from native admission, including remapped devices."""
+ if not devices or not inventory:return False
+ by_device={row['device']:row.get('compute_major') for row in inventory
+            if isinstance(row,dict) and type(row.get('device')) is int}
+ # generic_gemm.cuh rejects prop.major < 8. Unknown or ambiguous capability
+ # disables the optional candidate; an explicit generator pin is never changed.
+ return (len(by_device)==len(inventory)
+         and all(type(by_device.get(d)) is int and by_device[d]>=8 for d in devices))
 
 def _dependency_identity_uncached(native,env):
  from .native_distribution import _file_digest
@@ -510,8 +515,23 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   # release their allocations before the next admission. Production queries live VRAM again.
   if baseline.get('inventory'):env['_MGBFS_PROFILE_INVENTORY']=json.dumps(baseline['inventory'])
   require_generator_plan(plan,env)
-  from .hardware_profiles import small_permutation_workload
-  if plan['capacity']<=4096 or max_seconds<10 or small_permutation_workload(graph,baseline.get('inventory',[])):
+  from .hardware_profiles import small_matrix_workload,small_permutation_workload
+  inventory=baseline.get('inventory',[])
+  modest=small_permutation_workload(graph,inventory) or (not segmented and small_matrix_workload(graph,inventory))
+  # A complete orbit bounded by one wave cannot sustain a large-frontier
+  # pilot. Use the already admitted CUDA geometry, regardless of whether a
+  # specialized implementation also recognizes the action.
+  if (modest and not segmented and baseline.get('size_profile_capability')==1
+      and not any(k in env for k in ('MGBFS_GENERIC_HISTORY','MGBFS_GENERIC_TRANSPORT',
+                                     'MGBFS_GENERIC_SORT','MGBFS_GENERIC_GENERATOR'))):
+   batch=plan['batch']
+   return dict(backend='generic',status='FAST_START_LIVE_SIZE_TUNING',shards=baseline_shards,
+               batch=batch,batch_fraction=1.,transport=default_transport,candidate_order=default_order,
+               history_algorithm='HASH',generator_backend='cuda',measured=False,online_size_tuning=True,
+               size_profiles=[dict(minimum_frontier=0,batch=batch,generator_backend='cuda',measured=False,
+                                   status='CONSERVATIVE_LIVE_TUNING_SEED')],
+               seconds=time.monotonic()-started,scope='orbit upper bound fits one device thread wave; unmeasured CUDA seed')
+  if plan['capacity']<=4096 or max_seconds<10 or modest:
    return fallback({'shard_geometry':shard_geometry,'status':'SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE','shards':baseline_shards,'batch_fraction':1.0,'transport':default_transport,'candidate_order':default_order,'measured':False,'seconds':time.monotonic()-started})
   # Native content, graph and driver/topology identity prevent stale reuse.
   hardware=_system_info(['nvidia-smi','--query-gpu=uuid,driver_version,name','--format=csv,noheader'])
@@ -529,12 +549,25 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
     memory_fields=('device','free_bytes','total_bytes','additional_reserve_bytes')
     capacity_inventory=[{k:by_device[d].get(k) for k in memory_fields} for d in selected]
   capacity_cache_safe=not capacity_preset or capacity_inventory is not None
-  identity={'schema':21,'capacity_inventory':capacity_inventory,'selector_sha256':_content_digest(__file__,Path(__file__).with_name('preset_policy.py'),Path(__file__).with_name('gpu_memory.py'),Path(__file__).with_name('execution_selection.py'),Path(__file__).with_name('transport_evidence.py'),Path(__file__).with_name('profile_families.py'),Path(__file__).with_name('profile_cache.py'),Path(__file__).with_name('size_profiles.py'),Path(__file__).with_name('shard_policy.py'),Path(__file__).with_name('workload_geometry.py')),'configuration_digest':_configuration_digest(env),'baseline_geometry':{'plan':{k:plan.get(k) for k in ('capacity','batch','queue_capacity','state_bytes','history_layers','history_algorithm','owner_lanes','sorted_owner_bytes')},'rank_capacities':[p['capacity'] for p in baseline.get('rank_plans',[])]},'hardware_policy':hardware_policy,'allow_specialized':allow_specialized,'native_dependencies':dependency,'graph':graph.digest(),'native_sha256':_content_digest(native),'devices':selected,'hardware':hardware.stdout,'topology':topology.stdout,'capacity_override':capacity,'fixed_shards':fixed_shards,'environment':{k:env.get(k) for k in ('CUDA_VISIBLE_DEVICES','NCCL_P2P_DISABLE','NCCL_SHM_DISABLE','NCCL_SOCKET_IFNAME','NCCL_NET_GDR_LEVEL','NCCL_IB_DISABLE','NCCL_NET','MGBFS_GENERIC_VRAM_RESERVE_BYTES','MGBFS_GENERIC_TRANSPORT','MGBFS_GENERIC_SORT','MGBFS_PEER_TRANSPORT')}}
+  identity={'schema':21,'capacity_inventory':capacity_inventory,'selector_sha256':_content_digest(*selector_inputs()),
+            'configuration_digest':_configuration_digest(env),'baseline_geometry':_profile_geometry(baseline),
+            'hardware_policy':hardware_policy,'allow_specialized':allow_specialized,'native_dependencies':dependency,
+            'graph':graph.digest(),'native_sha256':_content_digest(native),'devices':selected,'hardware':hardware.stdout,
+            'topology':topology.stdout,'capacity_override':capacity,'fixed_shards':fixed_shards,
+            'environment':{k:env.get(k) for k in ('CUDA_VISIBLE_DEVICES','NCCL_P2P_DISABLE','NCCL_SHM_DISABLE',
+              'NCCL_SOCKET_IFNAME','NCCL_NET_GDR_LEVEL','NCCL_IB_DISABLE','NCCL_NET','MGBFS_GENERIC_VRAM_RESERVE_BYTES',
+              'MGBFS_GENERIC_TRANSPORT','MGBFS_GENERIC_SORT','MGBFS_PEER_TRANSPORT')}}
   if any(x is not None for x in (capacity_slowdown_limit,pilot_limit,pilot_wall_seconds)):
    identity['selector_policy']={'capacity_slowdown_limit':capacity_slowdown_limit,'pilot_limit':pilot_limit,'pilot_wall_seconds':pilot_wall_seconds}
   key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
   root=Path(os.environ.get('MGBFS_PROFILE_CACHE',str(Path.home()/'.cache/multigpubfs/profiles')));cache=root/(key+'.json')
   profile_cache_read_status={'status':'DISABLED','stage':'read','errno':None}
+  # SHARD_AB's native owner map requires a power of two, at most eight ranks.
+  # The exact codec check above and these compatibility checks only control
+  # whether that implementation can compete with the generic candidates.
+  specialized_eligible=(allow_specialized and len(selected) in (1,2,4,8)
+                        and not any(env.get(k) for k in ('MGBFS_GENERIC_TRANSPORT',
+                                                         'MGBFS_GENERIC_SORT','MGBFS_GENERIC_HISTORY')))
   if not skip_balanced_anchor and capacity_cache_safe and dependency is not None and hardware.returncode==0 and topology.returncode==0:
    saved,profile_cache_read_status=_read_profile_cache(cache)
    saved=saved or {}
@@ -552,28 +585,9 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
         or not 0<stored['observed_ratio']<=stored['limit']
         or saved.get('segment_runtime_preset') not in ('balanced','max_capacity')):
      saved={}
-   from .specialized import match_lrx
-   specialized_eligible=allow_specialized and len(selected) in (1,2,4,8) and not env.get('MGBFS_GENERIC_TRANSPORT') and not env.get('MGBFS_GENERIC_SORT') and not env.get('MGBFS_GENERIC_HISTORY') and match_lrx(graph) is not None
+   if saved.get('generator_backend')=='gemm' and not _gemm_hardware_available(inventory,selected):saved={}
    if (not segmented or (type(saved.get('segment_exact_exchange')) is bool and (env.get('MGBFS_SEGMENT_EXACT_EXCHANGE') is None or saved['segment_exact_exchange']==(env['MGBFS_SEGMENT_EXACT_EXCHANGE']=='1')))) and (not capacity_preset or (type(saved.get('segment_queue_cap')) is int and saved['segment_queue_cap']>0 and (implicit_queue or saved['segment_queue_cap']==queue_base))) and saved.get('generator_backend','cuda') in (('cuda','gemm') if gemm_supported(graph) else ('cuda',)) and saved.get('identity')==identity and saved.get('status')=='MEASURED_EQUAL_PREFIX_GPU_PROFILE' and type(saved.get('shards')) is int and 1<=saved['shards']<=4096 and saved.get('batch_fraction') in ((1.0,.25,.0625) if segmented else (1.0,.25)) and ((saved.get('backend','generic')=='generic' and (saved.get('shards'),saved.get('batch_fraction'),saved.get('transport'),saved.get('candidate_order'),saved.get('segment_owner_lanes') if segmented else None) in variants and saved.get('history_algorithm','HASH')=='HASH' or saved.get('backend','generic')=='generic' and saved.get('history_algorithm')=='SORTED_RUNS' and saved.get('owner_lanes') in (1,2,4,8) and saved.get('shards')==max(4,saved['owner_lanes']) and saved.get('transport')==default_transport and saved.get('candidate_order')=='none') or (specialized_eligible and saved.get('backend') in ('shard_ab_hash','shard_ab_sort_merge') and type(saved.get('specialized_capacity')) is int and saved['specialized_capacity']>0)):
     saved=dict(saved);saved['cache_hit']=True;saved['profile_cache_read_status']=profile_cache_read_status;saved['seconds']=time.monotonic()-started;saved['_admission_inventory']=baseline.get('inventory',[]);return saved
-  from .profile_families import identity as family_identity,load as family_load,transferred
-  shared_identity=family_identity(graph,plan,identity)
-  if not segmented and dependency is not None and hardware.returncode==0 and topology.returncode==0:
-   borrowed=family_load(root,shared_identity)
-   if borrowed is not None and pinned_generator is not None and (
-       borrowed.get('generator_backend')!=pinned_generator or borrowed.get('backend')!='generic'):
-    borrowed=None
-   if borrowed is not None:
-    candidate_env=dict(env,MGBFS_GENERIC_TRANSPORT=borrowed.get('transport','full'),MGBFS_GENERIC_SORT=borrowed.get('candidate_order','none'),MGBFS_GENERIC_GENERATOR=borrowed.get('generator_backend','cuda'),MGBFS_GENERIC_HISTORY='sorted' if borrowed.get('history_algorithm')=='SORTED_RUNS' else 'hash',MGBFS_GENERIC_OWNER_LANES=str(borrowed.get('owner_lanes',1)))
-    try:
-     if borrowed['backend']=='generic':fresh=_admit(graph,selected,capacity,borrowed['shards'],native,candidate_env,temporary)['plan']
-     else:
-      from .specialized import admit_specialized
-      specialized_env=dict(env,MGBFS_SPECIALIZED_TRANSPORT=borrowed['specialized_transport'])
-      if borrowed['specialized_transport']=='NCCL_LSA':specialized_env['NCCL_CUMEM_ENABLE']='1'
-      fresh=admit_specialized(graph,native,specialized_env,selected,Path(temporary)/'shared-specialized',capacity=capacity,mode=borrowed['specialized_mode'],seconds=min(60,max_seconds))
-     return dict(transferred(borrowed,identity,fresh,time.monotonic()-started),_admission_inventory=baseline.get('inventory',[]))
-    except (RuntimeError,ValueError):pass
   admitted=[]
   for shards,fraction,transport,order,lane in variants:
    if budget_deadline is not None and time.monotonic()>=budget_deadline:break
@@ -787,7 +801,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    pilots.append(pilot)
   # Compare generator on the same graph, history, capacity and transport.
   # GEMM has its own explicit workspace admission and a bounded launch batch.
-  if pilots and pinned_generator is None and env.get('MGBFS_EXPERIMENTAL_SEGMENTED24')!='1' and gemm_supported(graph) and _gemm_hardware_available() and max_seconds-(time.monotonic()-started)>=limit+1 :
+  if pilots and pinned_generator is None and not segmented and gemm_supported(graph) and _gemm_hardware_available(baseline.get('inventory',[]),selected) and max_seconds-(time.monotonic()-started)>=limit+1 :
    base=pilots[0];candidate_env=dict(env,MGBFS_GENERIC_GENERATOR='gemm',MGBFS_GENERIC_TRANSPORT=base['transport'],MGBFS_GENERIC_SORT=base['candidate_order'],MGBFS_GENERIC_HISTORY='sorted' if base.get('history_algorithm')=='SORTED_RUNS' else 'hash',MGBFS_GENERIC_OWNER_LANES=str(base.get('owner_lanes',1)))
    try:
     admission=_admit(graph,selected,common_capacity,base['shards'],native,candidate_env,temporary)
@@ -817,10 +831,9 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
     pilots.append({'candidate':label,'rank_worker_pids':report.get('rank_worker_pids',[]),'backend':'generic','history_algorithm':'SORTED_RUNS','owner_lanes':lane,'candidate_order':'none','transport':transport,'shards':shards,'batch_fraction':1.0,'batch':batch,'layer_sizes':report['layer_sizes'],'layer_seconds':report['layer_seconds'],'status':report['status'],'reason':report['reason']})
   # Specialized candidates preserve only a proved identical LRX action/root.
   # Unsupported definitions/topologies remain on the general exact backend.
-  if allow_specialized and len(selected) in (1,2,4,8) and not env.get('MGBFS_GENERIC_TRANSPORT') and not env.get('MGBFS_GENERIC_SORT') and not env.get('MGBFS_GENERIC_HISTORY') and max_seconds-(time.monotonic()-started)>=8 :
-   from .specialized import match_lrx,admit_specialized,run_specialized
-   matched=match_lrx(graph)
-   if matched is not None and matched['order']>=32768:
+  if specialized_eligible:
+   from .specialized import admit_specialized,run_specialized
+   if max_seconds-(time.monotonic()-started)>=15:
     from .transport import select_peer_transport
     transport_decision=select_peer_transport(native,env,selected,Path(temporary)/'peer-capability',request=env.get('MGBFS_PEER_TRANSPORT','auto'),seconds=max_seconds-(time.monotonic()-started))
     peer_options=['HOST_SIZED_NCCL']
@@ -835,8 +848,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
      remaining=max_seconds-(time.monotonic()-started)
      if remaining<2:break
      report=run_specialized(graph,Path(temporary)/label,native=native,env=candidate_env,devices=selected,capacity=plan['capacity'],batch=plan['batch'],max_seconds=min(15,max(2,int(remaining))),mode=mode,profile_layers=36)
-     if len(report['layer_seconds'])>=4 and sum(report['layer_sizes'][2:])>=32768:
-      pilots.append({'backend':backend,'candidate_order':'none' if mode=='HASH' else 'radix','transport':'specialized_key_first_host','shards':1,'batch_fraction':1.0,'batch':plan['batch'],'specialized_capacity':plan['capacity'],'specialized_mode':mode,'specialized_transport':peer,'transport_selection':transport_decision,'state_bytes':1,'layer_sizes':report['layer_sizes'],'layer_seconds':report['layer_seconds'],'status':report['status'],'reason':report['reason'],'specialized_admission':plan})
+     pilots.append({'backend':backend,'candidate_order':'none' if mode=='HASH' else 'radix','transport':'specialized_key_first_host','shards':1,'batch_fraction':1.0,'batch':plan['batch'],'specialized_capacity':plan['capacity'],'specialized_mode':mode,'specialized_transport':peer,'transport_selection':transport_decision,'state_bytes':1,'layer_sizes':report['layer_sizes'],'layer_seconds':report['layer_seconds'],'status':report['status'],'reason':report['reason'],'specialized_admission':plan})
   # Resource-stopped and too-short probes must not disappear before the
   # completed prefixes have been checked against every other candidate.
   full_layer_digests={}
@@ -932,9 +944,6 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   result['profile_cache_read_status']=profile_cache_read_status
   if capacity_cache_safe and dependency is not None and hardware.returncode==0 and topology.returncode==0:
    result['profile_cache_write_status']=_write_profile_cache(cache,result,prefix=key+'-')
-   if not segmented:
-    from .profile_families import store as family_store
-    result['family_cache_write_status']=family_store(root,shared_identity,result)
    result['seconds']=time.monotonic()-started
   return result
 
@@ -942,7 +951,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
 def _session_profile_key(pool,graph,devices,capacity,max_seconds,native,env,allow_specialized):
  dependency=_dependency_identity(native,env)
  if dependency is None:return None
- files=(native,__file__,Path(__file__).with_name('profile_families.py'),Path(__file__).with_name('profile_cache.py'),Path(__file__).with_name('size_profiles.py'))
+ files=(native,*selector_inputs())
  return (pool.generation,graph.digest(),None if devices is None else tuple(devices),capacity,allow_specialized,_configuration_digest(env),tuple(env.get(k) for k in ('LD_LIBRARY_PATH','LD_PRELOAD','LD_AUDIT','CUDA_DEVICE_ORDER','CUDA_DISABLE_PTX_JIT')),tuple((str(p),_stat_identity(p)) for p in files),tuple((d[1],_stat_identity(d[1])) for d in dependency['resolved_dependencies']))
 
 def _profile_environment(env,result):
@@ -961,28 +970,6 @@ def _profile_environment(env,result):
  if result.get('segment_queue_cap') is not None:selected['MGBFS_SEGMENT_QUEUE_CAP']=str(result['segment_queue_cap'])
  if result.get('segment_exact_exchange') is not None:selected['MGBFS_SEGMENT_EXACT_EXCHANGE']='1' if result['segment_exact_exchange'] else '0'
  return selected
-
-def _profile_geometry(admission):
- return {k:admission.get(k) for k in ('devices','plan','rank_plans','size_profile_capability','owner_cuts')}
-
-def _lrx_resource_alias_key(key,graph):
- from .specialized import match_lrx
- match=match_lrx(graph)
- if key is None or match is None:return None
- preferred=1 if all(0<=v<=255 for v in graph.start) else 8
- return (key[:1]+key[2:],json.dumps(graph.action,sort_keys=True),preferred)
-
-def _rebase_owned_profile(saved,graph):
- import copy
- result=copy.deepcopy(saved);source=result.get('source_graph_digest',result.get('identity',{}).get('graph'))
- result.update(status='REUSED_COMPATIBLE_GPU_PROFILE',measured=False,cache_hit=True,source_graph_digest=source,source_profile_identity=copy.deepcopy(saved.get('identity')),online_size_tuning=True,scope='same LRX action and physically owned exact allocation geometry; source measured size choices reused, target optimum not claimed')
- if result.get('identity'):result['identity']['graph']=graph.digest()
- for profile in result.get('size_profiles',[]):
-  if profile.get('status')=='LIVE_CHUNK_EMPIRICAL_PROFILE':profile['status']='REUSED_SOURCE_LIVE_BUCKET'
-  else:profile['status']='REUSED_SOURCE_SIZE_PROFILE'
-  profile['measured']=False
- return result
-
 
 def _native_probe_failure(error):
  """Only a captured CUDA 999 from an optional native rank job is recoverable."""
@@ -1008,22 +995,6 @@ def choose_size_profile(graph,devices,capacity,max_seconds,native,env,*,allow_sp
  started=time.monotonic();env=dict(env);env.setdefault('MGBFS_PEER_TRANSPORT','auto')
  pool=_active;key=None if pool is None else _session_profile_key(pool,graph,devices,capacity,max_seconds,native,env,allow_specialized)
  cache=None if pool is None else getattr(pool,'size_profile_results',None)
- alias_key=_lrx_resource_alias_key(key,graph)
- aliases={} if pool is None else getattr(pool,'size_profile_aliases',{})
- if alias_key in aliases and (cache is None or key not in cache):
-  saved,geometry=aliases[alias_key]
-  from .specialized import match_lrx
-  bound=match_lrx(graph)['order'];explicit=graph.to_dict()['expected_max_unique_states']
-  if explicit is not None:bound=min(bound,explicit)
-  if all(p['capacity']<=bound for p in geometry.get('rank_plans') or [geometry['plan']]):
-   from .generic_session import owned_resource_admission,remember_launch_admission
-   selected=_profile_environment(env,saved);fresh=owned_resource_admission(graph,native,selected,geometry)
-   if fresh is not None:
-    result=_rebase_owned_profile(saved,graph);result.update(session_profile_hit=True,owned_resource_hit=True,seconds=time.monotonic()-started)
-    remember_launch_admission(graph,native,selected,devices,capacity,result['shards'],result['batch'],fresh)
-    if cache is None:cache={};pool.size_profile_results=cache
-    cache[key]=(copy.deepcopy(result),geometry)
-    return result
  if key is not None and cache is not None and key in cache:
   saved,geometry=cache[key];selected=_profile_environment(env,saved)
   from .generic_session import owned_resource_admission
@@ -1046,11 +1017,6 @@ def choose_size_profile(graph,devices,capacity,max_seconds,native,env,*,allow_sp
    if cache is None:cache={};pool.size_profile_results=cache
    if len(cache)>=256:cache.clear()
    saved=copy.deepcopy(result);saved.pop('_admission_inventory',None);cache[key]=(saved,_profile_geometry(admitted))
-   alias_key=_lrx_resource_alias_key(key,graph)
-   if alias_key is not None:
-    aliases=getattr(pool,'size_profile_aliases',{})
-    if len(aliases)>=256:aliases.clear()
-    aliases[alias_key]=(copy.deepcopy(saved),_profile_geometry(admitted));pool.size_profile_aliases=aliases
    from .generic_session import remember_launch_admission
    remember_launch_admission(graph,native,selected,devices,capacity,result['shards'],result['batch'],admitted)
  result['seconds']=time.monotonic()-started
@@ -1061,21 +1027,6 @@ def _choose_size_profile_uncached(graph,devices,capacity,max_seconds,native,env,
  from .size_profiles import select_size_profiles,valid_profile_entries
  from .generation import gemm_supported
  started=time.monotonic();env=dict(env)
- # Avoid replaying an entire prefix for bounded modest permutation orbits.
- # Large unknown families retain measured selection; matrix GEMM is unchanged.
- from .workload_geometry import certified_frontier_bound
- from .hardware_profiles import small_permutation_workload
- from .specialized import match_lrx
- forced=any(env.get(k) for k in ('MGBFS_GENERIC_HISTORY','MGBFS_GENERIC_TRANSPORT','MGBFS_GENERIC_SORT','MGBFS_GENERIC_GENERATOR'))
- matrix_fast=graph.action['kind']=='matrix' and certified_frontier_bound(graph) is not None and (not gemm_supported(graph) or not _gemm_hardware_available())
- if (graph.action['kind']=='permutation' and match_lrx(graph) is None or matrix_fast) and not forced:
-  with _evidence_directory(env,'mgbfs-fast-profile-') as directory:
-   baseline=_admit(graph,devices,capacity,1,native,env,directory)
-  inventory=baseline.get('inventory',[])
-  modest=[dict(i,sm_count=max(1,int(i.get('sm_count',1)))*128) for i in inventory]
-  if certified_frontier_bound(graph) is not None or small_permutation_workload(graph,modest):
-   plan=baseline['plan'];batch=plan['batch']
-   return {'backend':'generic','status':'FAST_START_LIVE_SIZE_TUNING','shards':1,'batch':batch,'batch_fraction':1.,'transport':'full','candidate_order':'none','history_algorithm':'HASH','generator_backend':'cuda','measured':False,'online_size_tuning':True,'size_profiles':[{'minimum_frontier':0,'batch':batch,'generator_backend':'cuda','measured':False,'status':'CONSERVATIVE_LIVE_TUNING_SEED'}],'seconds':time.monotonic()-started,'scope':'cold prefix replay skipped; actual disjoint GPU chunks tune batch online; no global optimum claim'}
  global_profile=choose_profile(graph,devices,capacity,max_seconds,native,env,allow_specialized=allow_specialized)
  pinned_generator=env.get('MGBFS_GENERIC_GENERATOR')
  if pinned_generator is not None:
@@ -1085,34 +1036,43 @@ def _choose_size_profile_uncached(graph,devices,capacity,max_seconds,native,env,
   # A GEMM workspace enables both generators in the native live tuner.
   # Keep the measured global batch until a GEMM-only tuner is available.
   if pinned_generator=='gemm':return dict(global_profile,online_size_tuning=False)
- if global_profile.get('backend','generic')!='generic' or max_seconds<10 or global_profile.get('status') in ('SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE','TUNING_BUDGET_EXHAUSTED_CONSERVATIVE_PROFILE') or time.monotonic()-started>=max_seconds:return global_profile
+ if global_profile.get('backend','generic')!='generic' or max_seconds<10 or global_profile.get('status') in ('FAST_START_LIVE_SIZE_TUNING','SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE','TUNING_BUDGET_EXHAUSTED_CONSERVATIVE_PROFILE') or time.monotonic()-started>=max_seconds:return global_profile
  shards=global_profile['shards']
  if global_profile.get('_admission_inventory'):env['_MGBFS_PROFILE_INVENTORY']=json.dumps(global_profile['_admission_inventory'])
  env.update(MGBFS_GENERIC_TRANSPORT=global_profile.get('transport','full'),MGBFS_GENERIC_SORT=global_profile.get('candidate_order','none'),MGBFS_GENERIC_HISTORY='sorted' if global_profile.get('history_algorithm')=='SORTED_RUNS' else 'hash',MGBFS_GENERIC_OWNER_LANES=str(global_profile.get('owner_lanes',1)),MGBFS_GENERIC_GENERATOR=global_profile.get('generator_backend','cuda'))
  with _evidence_directory(env,'mgbfs-size-profile-') as temporary:
   first=_admit(graph,devices,capacity,shards,native,env,temporary);selected=first['devices']
+  from .generation import require_generator_plan
+  require_generator_plan(first['plan'],env)
   if first.get('size_profile_capability')!=1:return dict(global_profile,size_tuning_status='NATIVE_SIZE_PROFILE_CAPABILITY_UNAVAILABLE')
   default_generator=env.get('MGBFS_GENERIC_GENERATOR','cuda')
-  eligible=default_generator=='gemm' or (pinned_generator is None and gemm_supported(graph) and _gemm_hardware_available())
+  eligible=default_generator=='gemm' or (pinned_generator is None and gemm_supported(graph) and _gemm_hardware_available(first.get('inventory',[]),selected))
   reserve_env=dict(env,MGBFS_GENERIC_GENERATOR='gemm' if eligible else 'cuda')
   size_generator_rejections=[]
   try:
    reserve=first if reserve_env['MGBFS_GENERIC_GENERATOR']==default_generator else _admit(graph,selected,capacity,shards,native,reserve_env,temporary)
+   require_generator_plan(reserve['plan'],reserve_env)
    common=min(first['plan']['capacity'],reserve['plan']['capacity'])
-   reserve=reserve if capacity==common else _admit(graph,selected,common,shards,native,reserve_env,temporary)
+   if capacity!=common:
+    reserve=_admit(graph,selected,common,shards,native,reserve_env,temporary)
+    require_generator_plan(reserve['plan'],reserve_env)
   except RuntimeError as error:
    # A separate optional generator may not fit the measured owner's geometry.
    # Keep the already admitted measured choice; never hide its own failure.
-   resource_codes=('REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION','REQUESTED_CAPACITY_EXCEEDS_ADMISSION','GEMM_BATCH_EXCEEDS_ADMISSION')
+   resource_codes=('REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION','REQUESTED_CAPACITY_EXCEEDS_ADMISSION','GEMM_BATCH_EXCEEDS_ADMISSION','NATIVE_GEMM_CAPABILITY_REQUIRED')
    if reserve_env['MGBFS_GENERIC_GENERATOR']==default_generator or not any(code in str(error) for code in resource_codes):raise
    size_generator_rejections.append({'generator':reserve_env['MGBFS_GENERIC_GENERATOR'],'stage':'size-profile-workspace-admission','reason':str(error),'selected_generator':default_generator,'selected_capacity':first['plan']['capacity'],'shards':shards,'history_algorithm':first['plan'].get('history_algorithm','HASH')})
    eligible=False;reserve_env=dict(env);reserve=first;common=first['plan']['capacity']
   admitted_generators=['cuda','gemm'] if eligible else [default_generator]
-  large_batch=reserve['plan']['batch'];small_batch=min(4096,large_batch)
+  large_batch=reserve['plan']['batch']
   dependency=_dependency_identity(native,env)
   hardware=_system_info(['nvidia-smi','--query-gpu=uuid,driver_version,name','--format=csv,noheader'])
   topology=_system_info(['nvidia-smi','topo','-m'])
-  identity={'schema':1,'graph':graph.digest(),'devices':selected,'capacity':common,'batch':large_batch,'plan':reserve['plan'],'config':_configuration_digest(env),'native':_content_digest(native),'selector':_content_digest(__file__,Path(__file__).with_name('profile_cache.py'),Path(__file__).with_name('size_profiles.py')),'dependency':dependency,'hardware':hardware.stdout,'topology':topology.stdout,'admitted_generators':admitted_generators}
+  identity={'schema':1,'graph':graph.digest(),'devices':selected,'capacity':common,'batch':large_batch,
+            'plan':reserve['plan'],'geometry':_profile_geometry(reserve),'config':_configuration_digest(env),
+            'native':_content_digest(native),'selector':_content_digest(*selector_inputs()),
+            'dependency':dependency,'hardware':hardware.stdout,'topology':topology.stdout,
+            'admitted_generators':admitted_generators}
   key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
   root=Path(os.environ.get('MGBFS_PROFILE_CACHE',str(Path.home()/'.cache/multigpubfs/profiles')));cache=root/('size-'+key+'.json')
   profile_cache_read_status={'status':'DISABLED','stage':'read','errno':None}
@@ -1122,19 +1082,6 @@ def _choose_size_profile_uncached(graph,devices,capacity,max_seconds,native,env,
    profiles=result.get('size_profiles',[])
    if result.get('identity')==identity and result.get('status')=='MEASURED_FRONTIER_SIZE_PROFILES' and valid_profile_entries(profiles,large_batch,admitted_generators):
     result=dict(result,cache_hit=True,profile_cache_read_status=profile_cache_read_status,global_profile=global_profile,size_generator_rejections=size_generator_rejections,admitted_generators=admitted_generators,seconds=time.monotonic()-started);return result
-  if global_profile.get('status')=='REUSED_COMPATIBLE_GPU_PROFILE':
-   source=global_profile.get('source_pilots',[])
-   compatible=[p for p in source if p.get('backend')=='generic' and p.get('history_algorithm','HASH')==global_profile.get('history_algorithm','HASH') and p.get('shards')==shards and p.get('transport')==global_profile.get('transport') and p.get('candidate_order')==global_profile.get('candidate_order')]
-   threshold=len(selected)*max(1024,min(int(i['sm_count']) for i in first['inventory'])*512)
-   compatible=[dict(p,generator_backend=p.get('generator_backend','cuda')) for p in compatible if p.get('generator_backend','cuda') in admitted_generators]
-   tiers=select_size_profiles(compatible,len(selected),threshold=threshold) if compatible else []
-   profiles=[]
-   for tier in tiers:
-    donor_batch=next((p.get('batch',1) for p in compatible if p.get('generator_backend','cuda')==tier['generator_backend']),1)
-    batch=max(1,min(large_batch,int(large_batch*tier['batch']/max(1,donor_batch))))
-    profiles.append(dict(minimum_frontier=tier['minimum_frontier'],batch=batch,generator_backend=tier['generator_backend'],measured=False,status='REUSED_SOURCE_SIZE_PROFILE',source_maximum_measured_frontier=tier['maximum_measured_frontier']))
-   if not profiles:profiles=[dict(minimum_frontier=0,batch=max(1,int(large_batch*global_profile['batch_fraction'])),generator_backend=default_generator,measured=False,status='REUSED_SOURCE_CONSERVATIVE_PROFILE')]
-   return dict(global_profile,batch=max(1,int(large_batch*global_profile['batch_fraction'])),size_profiles=profiles,online_size_tuning=True,seconds=time.monotonic()-started,global_profile=global_profile,pilot_budget_seconds=0.,target_pilots_executed=0,size_generator_rejections=size_generator_rejections,admitted_generators=admitted_generators)
   base={'backend':'generic','shards':shards,'batch':large_batch,'batch_fraction':1.,'transport':env.get('MGBFS_GENERIC_TRANSPORT','full'),'candidate_order':env.get('MGBFS_GENERIC_SORT','none'),'history_algorithm':reserve['plan'].get('history_algorithm','HASH'),'owner_lanes':reserve['plan'].get('owner_lanes',0),'generator_backend':reserve['plan'].get('generator_backend','cuda'),'size_generator_rejections':size_generator_rejections,'admitted_generators':admitted_generators,'size_profiles':[],'seconds':time.monotonic()-started,'measured':False}
   if max_seconds<10 or common<=4096:return dict(base,status='SMALL_OR_SHORT_WORKLOAD_CONSERVATIVE_PROFILE')
   # Reuse completed matching startup pilots, never rerun the prefix for tiers.

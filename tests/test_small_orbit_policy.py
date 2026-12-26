@@ -2,14 +2,16 @@ from multigpubfs.hardware_profiles import small_permutation_workload
 from multigpubfs.graph_definition import GraphDefinition
 def graph(n):return GraphDefinition.permutation([list(range(n))],list(range(n)))
 def test_small_entire_orbit():
- assert small_permutation_workload(graph(8),[{'sm_count':28},{'sm_count':28}])
- assert not small_permutation_workload(graph(9),[{'sm_count':28},{'sm_count':28}])
+ inventory=[{'sm_count':28,'threads_per_sm':1024}]*2
+ assert small_permutation_workload(graph(8),inventory)
+ assert not small_permutation_workload(graph(9),inventory)
+ assert not small_permutation_workload(graph(8),[{'sm_count':28}]*2)
 def test_capacity_hint_cannot_hide_large_orbit():
  g=GraphDefinition.permutation([list(range(14))],list(range(14)),expected_max_unique_states=100)
- assert not small_permutation_workload(g,[{'sm_count':132}])
+ assert not small_permutation_workload(g,[{'sm_count':132,'threads_per_sm':2048}])
 def test_repeated_symbols():
  g=GraphDefinition.permutation([list(range(14))],[0]*13+[1])
- assert small_permutation_workload(g,[{'sm_count':28}])
+ assert small_permutation_workload(g,[{'sm_count':28,'threads_per_sm':1024}])
 
 def test_api_owns_and_releases_pool(tmp_path):
  import json

@@ -2153,8 +2153,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     if probe.returncode:raise RuntimeError('EXTERNAL_LOCAL_ADMISSION_FAILED '+probe.stderr[-2000:])
     v=json.loads(probe.stdout);store.put(label+f'/inventory/{rank}',v['inventory'][0])
     from .autotune import _gemm_hardware_available
-    store.put(label+f'/gemm/{rank}',_gemm_hardware_available() and 'generator_backend' in v['plan'])
-    store.put(label+f'/size-profile/{rank}',v.get('size_profile_capability')==1)
+    store.put(label+f'/gemm/{rank}',_gemm_hardware_available(v['inventory'],[device]) and 'generator_backend' in v['plan'])
     if rank==0:return [store.get(label+f'/inventory/{i}') for i in range(world)]
    def graph_plan(label,inventory,count,requested,batch,admission_env,*,resident=True):
     if resident_admission:admission_env=_match_resident_reserve(admission_env,inventory)
@@ -2545,11 +2544,12 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       v=phase('pilot-'+str(i),count,proposal['capacity'],fraction,1,128,transport=transport,order=order,history=history,lanes=lanes,generator=generator);pilots.append({'generator_backend':v['plan'].get('generator_backend','cuda'),'history_algorithm':v['plan']['history_algorithm'],'owner_lanes':v['plan'].get('owner_lanes',0),'candidate_order':order,'transport':transport,'shards':count,'batch_fraction':fraction,'layer_sizes':v['layer_sizes'],'layer_seconds':v['layer_seconds'],'status':v['status']})
      profile=_external_profile_choice(pilots,hardware_policy,proposal['capacity'])
    if profile:
-    from .generation import gemm_supported
     pinned=native_env.get('MGBFS_GENERIC_GENERATOR')
     if pinned is not None and pinned!=profile['generator_backend']:
      raise RuntimeError('NATIVE_GENERIC_GENERATOR_MISMATCH')
-    profile['reserve_generator_backend']='gemm' if pinned is None and gemm_supported(graph) and all(store.get('profile-admission'+f'/gemm/{i}') and store.get('profile-admission'+f'/size-profile/{i}') for i in range(world)) else profile['generator_backend']
+    # A GEMM pilot at one shard/batch geometry does not reserve its workspace
+    # for a different winning CUDA plan. Keep the winning allocation contract.
+    profile['reserve_generator_backend']=profile['generator_backend']
     # Native live tuning may toggle GEMM off whenever its context exists.
     profile['online_size_tuning']=pinned!='gemm'
    shards=shards if shards is not None else (profile['shards'] if profile else 1)

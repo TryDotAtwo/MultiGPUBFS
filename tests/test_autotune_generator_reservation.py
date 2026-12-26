@@ -36,12 +36,13 @@ class OptionalGeneratorSizeAdmission(unittest.TestCase):
   except RuntimeError as e:self.fail('Second optional admission aborted measured choice: '+str(e))
   self.assertTrue(result['measured']);self.assertEqual(result['generator_backend'],'cuda')
   self.assertEqual(self.calls,[('cuda',None),('gemm',None),('gemm',50000)])
- def test_compatible_source_tiers_cannot_restore_an_unadmitted_generator(self):
-  self.global_profile.update(status='REUSED_COMPATIBLE_GPU_PROFILE',source_pilots=self.global_profile['pilots'])
-  try:result=self.choose(self.admission)
-  except RuntimeError as e:self.fail('Optional admission aborted compatible measured choice: '+str(e))
-  self.assertTrue(result['measured']);self.assertTrue(all(p['generator_backend']=='cuda' for p in result['size_profiles']))
-  self.assertEqual(len(result['size_generator_rejections']),1)
+ def test_older_plan_that_ignores_gemm_cannot_enable_gemm_tiers(self):
+  def admit(g,devices,capacity,shards,native,env,directory):
+   return self.admission(g,devices,capacity,shards,native,dict(env,MGBFS_GENERIC_GENERATOR='cuda'),directory)
+  result=self.choose(admit)
+  self.assertEqual(result['admitted_generators'],['cuda'])
+  self.assertTrue(all(p['generator_backend']=='cuda' for p in result['size_profiles']))
+  self.assertIn('NATIVE_GEMM_CAPABILITY_REQUIRED',result['size_generator_rejections'][0]['reason'])
  def test_unrecognized_error_is_not_hidden_as_optional_resource_rejection(self):
   def admit(*args,**kwargs):
    if args[5]['MGBFS_GENERIC_GENERATOR']=='gemm':raise RuntimeError('GENERIC_CUDA_700')

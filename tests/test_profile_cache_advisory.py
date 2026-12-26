@@ -61,17 +61,15 @@ def test_programming_error_is_not_swallowed(tmp_path):
     assert not list(p.parent.glob('*.tmp'))
 
 
-def test_family_cache_invalid_type_and_failed_replace(tmp_path, monkeypatch):
+def test_invalid_entry_survives_failed_replacement(tmp_path, monkeypatch):
     import os
-    from multigpubfs import profile_families as family
-    identity={'fixture':'family'}
-    p=family.path(tmp_path,identity)
+    p=tmp_path/'profile.json'
     p.write_text('[]')
-    assert family.load(tmp_path,identity) is None
+    assert read_mapping(p)[0] is None
     def failed_replace(*args):raise OSError(errno.ESTALE,'injected stale file handle')
     monkeypatch.setattr(os,'replace',failed_replace)
     profile={'status':'MEASURED_EQUAL_PREFIX_GPU_PROFILE','measured':True}
-    status=family.store(tmp_path,identity,profile)
+    status=write_mapping(p,profile,prefix='profile-')
     assert status=={'status':'UNAVAILABLE','stage':'replace','errno':errno.ESTALE}
     assert p.read_text()=='[]'
     assert not list(tmp_path.glob('*.tmp'))

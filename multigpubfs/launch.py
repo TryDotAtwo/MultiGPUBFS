@@ -1282,7 +1282,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     return finish(_run_specialized_admitted(graph,output,native,native_env,devices,capacity,remaining,profile['backend'],_batch,_profile_layers,profile))
    from .autotune import _profile_environment
    native_env=_profile_environment(native_env,profile)
-   if (profile.get('measured') or profile.get('apply_profile_batch') is True or profile.get('status')=='REUSED_COMPATIBLE_GPU_PROFILE') and profile.get('backend','generic')=='generic':_batch=profile['batch']
+   if (profile.get('measured') or profile.get('apply_profile_batch') is True) and profile.get('backend','generic')=='generic':_batch=profile['batch']
    max_seconds=remaining_work(max_seconds,profile['seconds'])
   elif segmented:
    from .autotune import _segmented_shard_plan
