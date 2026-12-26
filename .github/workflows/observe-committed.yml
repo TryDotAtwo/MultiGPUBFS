@@ -1,0 +1,90 @@
+name: Inspect planning sources
+on:
+  push:
+    branches: [validation/read-choices-origin-43f06667]
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          import subprocess as sp, re
+          def git(*args):
+              return sp.check_output(["git", *args],text=True,errors="replace")
+          def out(kind,*items):
+              print("AUD",kind,*items)
+          base = git("rev-parse","HEAD^").strip()
+          out("BASE",base)
+          fore = [
+              ("synchronized_coordinates.py",[(64,75)]),
+              ("physical_coordinates.py",[(5,75),(268,309),(535,594)]),
+              ("execution_selection.py",[(60,145)]),
+          ]
+          patterns={
+              "synchronized_coordinates.py":r"4096|100_000|500_000",
+              "physical_coordinates.py":r"maximum_candidates|beam_width|rounds|maximum_row_weight|\[:16\]|cost.*=|_heavy_differences|len\(differences",
+              "execution_selection.py":r"\b110\b|_PILOT|_MAX",
+          }
+          commits=set()
+          for name, scopes in fore:
+              for a,b in scopes:
+                  filename="multigpubfs/"+name
+                  for line in git("blame","-l","-L",f"{a},{b}",base,"--",filename).splitlines():
+                      if re.search(patterns[name],line):
+                          commits.add(line.split()[0].strip("^"))
+                          out("HIST",name,line[:244])
+              if name!="execution_selection.py":
+                  for row in git("log","--format=%h %ad %s","--date=short",base,"--",filename).splitlines():
+                      out("CHANGES",name,row[:200])
+          for c in sorted(commits):
+              out("ORIGIN",c,git("show","-s","--format=%ad %B","--date=short",c).strip().replace("\n"," ")[:1050])
+              out("TOUCHED",c," ".join(git("show","--format=","--name-only",c).splitlines())[:650])
+          for name in ("multigpubfs/api.py","multigpubfs/execution_selection.py","multigpubfs/memory_admission.py","multigpubfs/cluster.py","multigpubfs/resident_route.py"):
+              if not Path(name).is_file():continue
+              for line in git('blame','-l',base,'--',name).splitlines():
+                  if re.search(r"110(?:\.0)?\b|max_seconds.*/ *3|compile_synchronized|compile_affine_layout|\.physical_coordinates",line):
+                      out('CLOCK',name,line[:260])
+          files=git("ls-files").splitlines()
+          paths=[p for p in files if Path(p).suffix in (".py",".rs",".cc",".cxx",".cpp",".hpp",".h",".cu",".cuh",".sh",".yml",".yaml",".toml") and Path(p).is_file()]
+          out("TYPES",len(paths),Counter(p.split('/')[0] for p in paths))
+          sources=Counter()
+          numbers=Counter()
+          for p in paths:
+              code=Path(p).read_text(errors='replace').splitlines()
+              runtime=p.startswith(("crates/","multigpubfs/","cuda/","integrations/","python/"))
+              if not runtime and not p.startswith(("scripts/",".github/","benchmarks/","bindings/","cayleypy/","examples/","adapters/")):continue
+              digits=r'(?<![a-zA-Z_0-9])(?:0?\.\d+|[1-9][\d_]+(?:\.\d+)?|[2-9]\b)'
+              seen=defaultdict(list)
+              for i,x in enumerate(code,1):
+                  l=x.strip()
+                  if not l or l.startswith(("# ","//","* ","///","//!")) or len(l)>1200:continue
+                  if re.search(r"(?i)(?:api.?key|hf_token|github[_-]?token|password|credential|secret|access_token|authorization)",l):continue
+                  cats=[]
+                  if re.search(r"\b(compile_synchronized|compile_affine_layout|compile_affine_.*layout|physical_coordinates|predecessor_owner_peers|compile_.*symmetr\w*|maximum_candidates|maximum_work|maximum_checks)\b",l):cats.append("BASIS")
+                  if re.search(r"\b(max_seconds|time_limit|tuning_budget|tune_seconds|pilot_seconds|tuning_seconds|deadline|budget)\b",l) and re.search(r"(?:/ *3|\b110\b|\* *0\.|\b\d+_\d{3})",l):cats.append("CLOCK2")
+                  if re.search(r"(?i)(?:rapaport|rapoport|pancake|rubik|unitriangular|\bm2\b|\bLRX\b|RTX\s?\d|A100|H100|V100|3060|\bsm_?86\b|\.digest\(\) *==|\bgraph\.(?:name|id)\b)",l):cats.append("ID")
+                  if re.search(r"(?:4096|4_096|100_000\b|100000\b|500_000\b|500000\b|\b65535\b|\b65535u|\b65_535)",l):cats.append("FIX")
+                  if "<<<" in l:cats.append("KERNEL")
+                  if re.search(digits,l) and re.search(r"(?:if |else |max\(|min\(|\.take\(|\[:|limit|cap|budget|cutoff|margin|cost|TAIL|MIN_|MAX_|COST|TRIAL|RATE|DEFAULT|ceil\(|> |< |>= |<= |== |weight|sample|const |range\(|timeout|price|factor|prior|ratio|threshold|width|\b[A-Z_]{4,}\s*=)",l,re.I):
+                      cats.append("RULE")
+                  if not cats:continue
+                  for cat in cats:
+                      seen[cat].append(i)
+                      numbers[cat]+=1
+                  if runtime or "CLOCK2" in cats or "BASIS" in cats or p.startswith((".github/","scripts/vast_bfs/","scripts/package", "scripts/install")):
+                      out("LINE",p,i,','.join(cats),l[:158])
+              if seen:
+                  out("MAP",p,len(code),','.join(k+'='+str(len(v)) for k,v in seen.items()))
+              sources[p.split('/')[0]]+=len(code)
+          out("TOTAL",dict(sources),dict(numbers))
+          
+          PY
