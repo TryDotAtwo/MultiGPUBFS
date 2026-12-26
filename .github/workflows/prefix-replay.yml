@@ -53,9 +53,15 @@ jobs:
           
           choose = selection.choose_execution
           def trace_choice(g, candidates, preset, *args, **kw):
+              observation.update(native=g.digest(),elements=g.state_elements,storage=kw["reference_storage"])
               print("Portfolio", preset, len(candidates), "admitted", len(kw.get("dense_domains") or {}), "dense",
                     {k:kw.get(k) for k in ("first_probe", "fallback", "hash_stop_supported", "reference_storage")})
-              return choose(g, candidates, preset, *args, **kw)
+              deadline, launch, *rest = args
+              def observe(key,*params,**options):
+                  observation["first"] = key
+                  return launch(key,*params,**options)
+              observe.__dict__.update(launch.__dict__)
+              return choose(g, candidates, preset, deadline, observe, *rest, **kw)
           
           write = Path.write_text
           def capture(path, *args, **kw):
@@ -71,21 +77,81 @@ jobs:
                         "_profile_layers", "_profile_hash_row_ceiling", "_profile_isolated")})
               return run(*args, **kw)
           
-          checks = []
+          traced = {}
           with patch.object(api.BfsSession,"_live_inventory",return_value=inventory), patch.object(Path,"write_text",capture), \
                patch.object(selection,"choose_execution",trace_choice), patch.object(api,"run_graph",trace_request):
-              for preset in ("maxmemory", "balanced"):
+              for k,preset in [(41,"maxmemory"),(53,"maxmemory"),(53,"balanced")]:
+                  observation = {}
                   with TemporaryDirectory() as root, open_session(devices=(0,1),output_root=root) as session:
                       try:
-                          session.traverse(graph(4,53),preset=preset,save_all_states=False,max_seconds=600)
+                          session.traverse(graph(4,k),preset=preset,save_all_states=False,max_seconds=600)
                       except First as e:
                           conf = e.args[0]
                           print("Rank configuration",preset, {k:conf.get(k) for k in ("devices","profile_max_layers",
                                 "profile_hash_row_ceiling","owner_cuts","graph_digest")})
-                          checks.append(conf.get("profile_hash_row_ceiling") == sum(r["total_bytes"]//140 for r in inventory)
-                                        and conf.get("profile_max_layers",0)>0 and conf["owner_cuts"] is None)
+                          width = observation["elements"]
+                          storage = observation["storage"]
+                          assert storage["minimum_bytes_per_row"] == width*8+12
+                          assert conf["profile_hash_row_ceiling"] == sum(r["total_bytes"]//(width*8+12) for r in inventory)
+                          assert conf["profile_max_layers"]>0 and conf["owner_cuts"] is None
+                          assert conf["graph_digest"] == observation["native"]
+                          traced[k,preset] = (observation["native"],width,storage,observation["first"])
                       else:
                           raise AssertionError("no first rank launch")
-          assert checks == [True, True], checks
-          print("Reached both first rank launch configs. Simulated hardware inventory, no GPU runs.")
+          print("Reached all first rank launch configs. Simulated hardware inventory, no GPU runs.")
+          import hashlib,io,subprocess,tarfile
+          from multigpubfs.execution_selection import _hash_storage_proof,confirms_execution,_bind_selected_pilot
+          confirmed=[]
+          for tag,revision,sha in [
+            ("a","890991f60776bede8be5a5a8b71dfa1d2e2e6cf2","054f1adbcf894942470b5d7db2ad293cda0a33e43c9e21480d0cb000e552a420"),
+            ("b","388ce0224311ff4ca9b75f7f0901910679c9a6f7","fc291dd4603ff61d0bcc58b4a1126afa55b8955cdb38d21be34d94f1478f8a38")]:
+              url=f"https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/{revision}/runs/ut-capacity-3771828-20261226-{tag}/paired-{tag}.tar"
+              data=subprocess.check_output(["curl","--retry","3","--fail","--silent","--show-error","--location","--max-time","35",url])
+              assert hashlib.sha256(data).hexdigest()==sha
+              with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+                  gpu=json.load(tar.extractfile("provenance.json"))["gpu"]
+                  total=[int(g["memory"].split()[0])*2**20 for g in gpu]
+                  for item in tar:
+                      if "/ut-4-" not in item.name or item.name.count("/")!=1 or not item.name.endswith(".json"):continue
+                      x=json.load(tar.extractfile(item))
+                      e=x["execution_selection"]
+                      if item.name.startswith(("public-", "before/")) and "41-" not in item.name:continue
+                      print("CASE",tag,item.name,"production",e["selected"],"geometry",e.get("production_geometry_confirmed"))
+                      k=int(item.name.split("-")[-2])
+                      preset = x.get("preset", item.name.split("-")[-1][:-5])
+                      original = graph(4,k)
+                      assert x["graph"] == original.digest()
+                      native_digest, width, storage, key = traced[(k,preset)]
+                      print("NATIVE", native_digest, "elements",width,"plan",[(r.get("elements"),r.get("state_bytes")) for r in x["rank_plans"]])
+                      assert [r["elements"] for r in x["rank_plans"]] == [width]*len(total)
+                      assert storage["total_bytes_by_rank"] == total
+                      assert storage["optimistic_rows"] == sum(t//(width*r["state_bytes"]+12) for t,r in zip(total,x["rank_plans"]))
+                      print("SCHEDULE", preset, key, storage["optimistic_rows"])
+                      row=next((a for a in e["attempts"] if a["candidate"]==key),{})
+                      sizes=row.get("layer_sizes") or row.get("checkpoint_layer_sizes") or []
+                      print("EVIDENCE","planes",row.get("fixed_domain"),"depth",len(sizes)-1)
+                      for end in range(1,len(sizes)+1):
+                          proof=_hash_storage_proof(storage,sizes[:end])
+                          if proof:
+                              print("PROOF",end-1,proof)
+                              break
+                      else:
+                          print("NO_PROOF",len(sizes)-1,sum(sizes))
+                      if key != e["selected"] or not row.get("fixed_domain") or x["status"]!="COMPLETE":continue
+                      report=dict(x,world=len(gpu))
+                      if not _hash_storage_proof(storage,sizes):continue
+                      # Replay the production validator with the first provable archived prefix.
+                      # Neither this adapter nor the previous run is a GPU observation of the new code.
+                      decision={k:v for k,v in e.items() if not k.startswith("production_")}
+                      decision.update(status="FIXED_DOMAIN_CAPACITY",scope="COMMITTED_PREFIX",speed_status="UNVERIFIED",
+                                      selected_fixed_domain=row["fixed_domain"],matched_layer_sizes=sizes[:end],
+                                      final_round_skipped="HASH_STORAGE_LOWER_BOUND",hash_storage_proof=proof)
+                      decision.pop("capacity_recovery",None)
+                      _bind_selected_pilot(decision,row)
+                      valid=confirms_execution(decision,report)
+                      print("CONFIRM",valid,{k:v for k,v in decision.items() if k.startswith("production_")})
+                      assert valid and decision["production_geometry_confirmed"] and decision["production_resident_planes_confirmed"]
+                      assert decision["production_performance_status"]=="UNVERIFIED"
+                      confirmed.append(preset)
+          assert set(confirmed)=={"maxmemory","balanced"}
           PY
