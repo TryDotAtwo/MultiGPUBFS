@@ -1,0 +1,41 @@
+name: MultiGPUBFS remote controller
+on:
+  push:
+    branches: [codex/receipt-replay-28246421]
+    paths: [.github/workflows/vast-bfs.yml, 'scripts/vast_bfs/**']
+permissions:
+  actions: read
+  contents: read
+env:
+  BEFORE_SHA: 282464219f629f56cb0014ebc6f7494d3b1f490f
+  AFTER_SHA: 4df550d5fa8f4b64d659b9a54bae7f1139a2268a
+  CLI_RUN: '51949193505'
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.BEFORE_SHA }}
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.AFTER_SHA }}
+          path: after
+          persist-credentials: false
+      - name: Recover the verified CLI if the build artifact is still available
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh run download "$CLI_RUN" --name capacity-cli --dir cli; then
+            echo 'Linked binary unavailable. Build this revision against its matching CUDA assets.'
+          fi
+      - name: Bind the image and assemble the actual installed-package pair
+        run: python3 scripts/vast_bfs/pack.py "$RUNNER_TEMP/bfs-stage"
+      - name: Exercise delivery and recovery over SSH on the hosted CPU runner
+        run: python3 scripts/vast_bfs/fixture.py "$RUNNER_TEMP/bfs-stage"
