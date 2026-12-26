@@ -100,7 +100,7 @@ def _binary_translation_deltas(source, transform, basis, budget):
     return tuple(deltas)
 
 
-def certify_affine_basis(source, transform, *, maximum_work=2_000_000, deadline=None, check=None, _budget=None):
+def certify_affine_basis(source, transform, *, maximum_work=None, deadline=None, check=None, _budget=None):
     """Verify Q inverse and transformed PB/Bc/BM against the original model."""
     budget = _budget or _Budget(maximum_work, deadline, check)
     width, prime = len(source.basis), source.prime
@@ -138,7 +138,7 @@ def certify_affine_basis(source, transform, *, maximum_work=2_000_000, deadline=
 
 @dataclass(frozen=True)
 class AffineLayoutHardware:
-    """Explicit nested factors and relative cost coefficients, not measurements.
+    """Physical group sizes with optional caller-defined operation prices.
 
     Local axes are ordered by existing rank position after removing owner axes.
     Low ``word_bits`` select a bit in a word; the next ``lane_bits`` select a
@@ -150,14 +150,14 @@ class AffineLayoutHardware:
     # A grouped Pull warp reads 32 words. The independent active index uses
     # eight-word tiles and has no bearing on the source grouping here.
     lane_bits: int = 5
-    tile_load_cost: float = 1.0
-    word_load_cost: float = 0.1
-    bit_shuffle_cost: float = 0.01
-    lane_shuffle_cost: float = 0.02
-    network_byte_cost: float = 0.1
-    peer_group_cost: float = 0.1
+    tile_load_cost: float | None = None
+    word_load_cost: float | None = None
+    bit_shuffle_cost: float | None = None
+    lane_shuffle_cost: float | None = None
+    network_byte_cost: float | None = None
+    peer_group_cost: float | None = None
     wire_bytes: int = 8
-    hardware_key: str = "UNMEASURED_RELATIVE_MODEL"
+    hardware_key: str = "UNPRICED"
 
     def axes(self, width):
         if (not isinstance(self.owner_axes, tuple) or len(set(self.owner_axes)) != len(self.owner_axes)
@@ -169,7 +169,7 @@ class AffineLayoutHardware:
             raise ValueError("AFFINE_LAYOUT_HARDWARE")
         costs = (self.tile_load_cost, self.word_load_cost, self.bit_shuffle_cost,
                  self.lane_shuffle_cost, self.network_byte_cost, self.peer_group_cost)
-        if any(type(value) not in (int, float) or not isfinite(value) or value < 0 for value in costs):
+        if any(type(value) not in (int, float) or not isfinite(value) or value < 0 for value in costs if value is not None):
             raise ValueError("AFFINE_LAYOUT_COST")
         local = tuple(axis for axis in range(width) if axis not in self.owner_axes)
         word = local[:self.word_bits]
@@ -195,7 +195,7 @@ class GeneratorSourceClass:
 class AffineLayoutCost:
     """Weighted model work; even ``network_bytes`` is a forecast, not a counter."""
 
-    total: float
+    total: float | None
     weighted_source_tiles: float
     weighted_source_words: float
     bit_permutation_work: float
@@ -227,13 +227,17 @@ def _cost(masks, weights, hardware, axes, budget):
             network += weight * hardware.wire_bytes
             peers[owner] = max(weight, peers.get(owner, 0.0))
     tile_work, word_work, peer_work = sum(tile_groups.values()), sum(word_groups.values()), sum(peers.values())
-    total = (tile_work * hardware.tile_load_cost + word_work * hardware.word_load_cost
-             + bit_work * hardware.bit_shuffle_cost + lane_work * hardware.lane_shuffle_cost
-             + network * hardware.network_byte_cost + peer_work * hardware.peer_group_cost)
-    if not isfinite(total):
-        raise ValueError("AFFINE_LAYOUT_COST_RANGE")
+    components = (tile_work, word_work, bit_work, lane_work, network, peer_work)
+    prices = (hardware.tile_load_cost, hardware.word_load_cost, hardware.bit_shuffle_cost,
+              hardware.lane_shuffle_cost, hardware.network_byte_cost, hardware.peer_group_cost)
+    total = None
+    if any(price is not None for price in prices):
+        total = sum(value * price for value, price in zip(components, prices, strict=True) if price is not None)
+        if not isfinite(total):
+            raise ValueError("AFFINE_LAYOUT_COST_RANGE")
     return AffineLayoutCost(total, tile_work, word_work, bit_work, lane_work, network, peer_work,
-                            len(tile_groups), len(word_groups), tuple(routes))
+                            len(tile_groups), len(word_groups), tuple(routes),
+                            evidence="COST_MODEL_ONLY" if total is not None else "STRUCTURAL_COUNTS")
 
 
 def _changed_masks(rows, masks, budget):
@@ -241,72 +245,96 @@ def _changed_masks(rows, masks, budget):
     return tuple(sum(((row & mask).bit_count() & 1) << bit for bit, row in enumerate(rows)) for mask in masks)
 
 
-def _annihilator(differences, local, budget):
-    rows = {}
-    for difference in differences:
-        residual = _project(difference, local)
-        for pivot, row in sorted(rows.items()):
-            if residual >> pivot & 1:
-                residual ^= row
-        if residual:
-            pivot = (residual & -residual).bit_length() - 1
-            for old_pivot, row in tuple(rows.items()):
-                if row >> pivot & 1:
-                    rows[old_pivot] = row ^ residual
-            rows[pivot] = residual
-    budget.charge(len(differences) * max(1, len(local)) + len(local) ** 2)
-    vectors = []
-    for free in range(len(local)):
-        if free not in rows:
-            vector = 1 << free
-            for pivot, row in rows.items():
-                if row >> free & 1:
-                    vector |= 1 << pivot
-            vectors.append(sum(((vector >> index) & 1) << axis for index, axis in enumerate(local)))
-    return tuple(vectors)
+def _difference_flag(masks, weights, owners, budget):
+    """Weighted independent witnesses of source reuse, without a pair table.
+
+    At any weight threshold, two masks of one owner are both present iff
+    each has a path to the heaviest mask in the threshold star. Their
+    difference is the XOR of the two spokes. The star thus has exactly
+    the rank of *all* above-threshold pairs, including ties. Maximum-weight
+    independent prefixes in this linear matroid give witnesses for every
+    level of the flag. They need not minimize the total number of groups.
+    """
+    groups = {}
+    for mask, weight in zip(masks, weights, strict=True):
+        entries = groups.setdefault(mask & owners, {})
+        entries[mask] = max(entries.get(mask, weight), weight)
+    scores = {}
+    for entries in groups.values():
+        budget.charge(len(entries))
+        center = min(entries, key=lambda m: (-entries[m], m))
+        for mask, weight in entries.items():
+            if mask != center:
+                diff = mask ^ center
+                scores[diff] = max(scores.get(diff, weight), weight)
+    return scores
 
 
-def _heavy_differences(masks, weights, owner_axes):
-    heavy = sorted(range(len(masks)), key=lambda index: (-weights[index], index))[:16]
-    pairs = [(min(weights[left], weights[right]), left, right, masks[left] ^ masks[right])
-             for at, left in enumerate(heavy) for right in heavy[at + 1:]
-             if masks[left] != masks[right]
-             and _project(masks[left], owner_axes) == _project(masks[right], owner_axes)]
-    return tuple(sorted(pairs, key=lambda row: (-row[0], row[1], row[2])))
+def _move_flag(masks, weights, owners, budget):
+    """Maximize the weight of independent labeled displacements on low axes."""
+    from math import fsum
+
+    entries = {}
+    for mask, weight in zip(masks, weights, strict=True):
+        local = mask & ~owners
+        if local:
+            entries.setdefault(local, []).append(weight)
+    budget.charge(len(masks))
+    return {mask: fsum(values) for mask, values in entries.items()}
 
 
-def _proposals(canonical, masks, weights, hardware, axes, budget, maximum_row_weight):
-    local, words, lanes, tiles = axes
-    priority = (*tiles, *lanes, *words)
-    differences = []
-    for _, _, _, difference in _heavy_differences(masks, weights, hardware.owner_axes):
-        if difference in differences:
-            continue
-        differences.append(difference)
-        vectors = _annihilator(differences, local, budget)
-        for target in priority:
-            # Replacing one identity row is reversible exactly when its own
-            # bit is one. Sparse annihilators coalesce heavy source classes.
-            choices = [vector for vector in vectors if vector >> target & 1]
-            if choices:
-                vector = min(choices, key=lambda row: (row.bit_count(), row))
-                if vector != canonical[target] and vector.bit_count() <= maximum_row_weight:
-                    rows = list(canonical)
-                    rows[target] = vector
-                    yield tuple(rows)
-        if len(differences) >= min(16, len(local)):
+def _binary_flag_transform(width, targets, scores, budget):
+    """Map an independent flag to the requested physical bit order.
+
+    Use the original directions as columns. Residuals decide independence
+    only. Complete a partial basis with unit vectors, and leave fixed axes
+    unchanged. There is no restriction on the support of an inverse row.
+    """
+    pivots, chosen = {}, []
+    local_mask = sum(1 << axis for axis in targets)
+    if not targets or not scores:
+        return _identity(width)
+    for direction in sorted(scores, key=lambda d: (-scores[d], d)):
+        budget.charge(1 + len(pivots))
+        residual = direction & local_mask
+        while residual:
+            bit = residual & -residual
+            if bit not in pivots:
+                pivots[bit] = residual
+                chosen.append(direction & local_mask)
+                break
+            residual ^= pivots[bit]
+        if len(chosen) == len(targets):
             break
-    for target in priority:
-        for source in local:
-            if source != target:
-                rows = list(canonical)
-                rows[target] ^= rows[source]
-                yield tuple(rows)
-        for source in local:
-            if source > target:
-                rows = list(canonical)
-                rows[target], rows[source] = rows[source], rows[target]
-                yield tuple(rows)
+    chosen.extend(1 << bit for bit in targets if 1 << bit not in pivots)
+    columns = [1 << bit for bit in range(width)]
+    for axis, mask in zip(targets, chosen, strict=True):
+        columns[axis] = mask
+    inverse = tuple(tuple((col >> bit) & 1 for col in columns) for bit in range(width))
+    return _inverse(inverse, 2, budget)
+
+
+def _translation_proposals(masks, weights, hardware, axes, budget, strategy, owner_count):
+    local, words, lanes, tiles = axes
+    owner_mask = sum(1 << axis for axis in hardware.owner_axes)
+    if strategy == "owner":
+        # A V2 cyclic rank uses the low digits as its physical owner only
+        # for world == 2**owner_count. Take the maximum-weight independent
+        # local flag first, then complete with the remaining owner digits.
+        if hardware.owner_axes or type(owner_count) is not int or not 0 < owner_count < len(local):
+            raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+        targets = local[owner_count:] + local[:owner_count]
+        yield "owner", _binary_flag_transform(len(local), targets, _move_flag(masks, weights, 0, budget), budget)
+        return
+    if strategy not in ("sources", "moves", "all"):
+        raise ValueError("AFFINE_LAYOUT_STRATEGY")
+    width = len(local) + len(hardware.owner_axes)
+    if strategy in ("sources", "all"):
+        scores = _difference_flag(masks, weights, owner_mask, budget)
+        yield "sources", _binary_flag_transform(width, words + lanes + tiles, scores, budget)
+    if strategy in ("moves", "all"):
+        scores = _move_flag(masks, weights, owner_mask, budget)
+        yield "moves", _binary_flag_transform(width, local, scores, budget)
 
 
 @dataclass(frozen=True)
@@ -370,7 +398,7 @@ class AffineLayoutPlan:
         # Comparing serialized types also rejects True in place of integer1.
         if type(canonical_certificate) is not dict or certificate != encode(expected):
             raise ValueError("AFFINE_LAYOUT_CANONICAL_BINDING")
-        proved = certify_affine_basis(source, self.transform, maximum_work=8_000_000, deadline=deadline, check=check)
+        proved = certify_affine_basis(source, self.transform, deadline=deadline, check=check)
         inverse = tuple(_vector(row, width, source.prime) for row in self.inverse_transform)
         if inverse != proved.inverse_transform:
             raise ValueError("AFFINE_LAYOUT_INVERSE_PROOF")
@@ -453,14 +481,20 @@ def native_layout_certificate(canonical, changed, request, world):
     )
 
 
-def compile_delta_layout(source, hardware, *, program, maximum_work=4_000_000, deadline=None, check=None):
+def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadline=None, check=None,
+                         strategy="image"):
     """Compress the row program of u' = Q M Q^-1 u + Q c.
 
     For D = M-I, every changed direction is in the image of D. A basis
     containing its image basis makes a rank-one action write one local row.
     Keep the owner digits fixed, including for moves crossing owner boundaries.
     Project *all* columns, since a local change can depend on an owner digit.
+    The dual construction instead puts independent rows of D into the
+    covector basis. These hypothesize fewer writes or simpler reads,
+    respectively. Neither ranks GPU time by descriptor length.
     """
+    if strategy not in ("image", "dual"):
+        raise ValueError("AFFINE_LAYOUT_STRATEGY")
     width, prime = len(source.basis), source.prime
     if not isinstance(hardware, AffineLayoutHardware):
         raise ValueError("AFFINE_LAYOUT_HARDWARE")
@@ -489,8 +523,10 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=4_000_000, d
     votes = {}
     for matrix, bias in zip(source.M, source.c, strict=True):
         budget.charge(width * (width + 1))
+        if strategy == "dual":
+            matrix = tuple(zip(*matrix))
         directions = {}
-        for j in range(width + int(prime != 2)):
+        for j in range(width + int(prime != 2 and strategy == "image")):
             # A binary bias costs one whole mask in every basis.
             vector = (tuple((matrix[i][j] - int(i == j)) % prime for i in local)
                       if j < width else tuple(bias[i] for i in local))
@@ -504,7 +540,7 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=4_000_000, d
     # The reduced residuals are only for testing independence. Using them
     # as the basis would destroy the original generators' sparse images.
     columns, echelon = list(identity), {}
-    for ray in sorted(votes, key=votes.get, reverse=True):
+    for ray in sorted(votes, key=lambda v: (-votes[v], v)):
         budget.charge(len(local) * (1 + len(echelon)))
         row = ray
         for axis in sorted(echelon):
@@ -524,23 +560,23 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=4_000_000, d
             break
     if tuple(columns) == identity:
         raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
-    transform = _inverse(tuple(zip(*columns)), prime, budget)
+    transform = tuple(columns) if strategy == "dual" else _inverse(tuple(zip(*columns)), prime, budget)
     changed = certify_affine_basis(source, transform, _budget=budget)
     proposed = cost(changed)
-    if proposed.total >= baseline.total:
-        raise ValueError("AFFINE_LAYOUT_NO_SMALLER_DELTA_PROGRAM")
     return AffineLayoutPlan(changed, transform, changed.inverse_transform, hardware.owner_axes,
-                            words, lanes, tiles, baseline, proposed, 2, "IMAGE_BASIS", hardware.hardware_key)
+                            words, lanes, tiles, baseline, proposed, 2,
+                            "IMAGE_BASIS" if strategy == "image" else "DUAL_BASIS", hardware.hardware_key)
 
 
-def compile_affine_layout(source, hardware, *, generator_weights=None, maximum_candidates=128,
-                          beam_width=4, rounds=2, maximum_row_weight=4, maximum_work=1_000_000,
-                          deadline=None, check=None):
-    """Choose an exact host layout using an explicit, unmeasured cost model.
+def compile_affine_layout(source, hardware, *, generator_weights=None, maximum_candidates=None,
+                          maximum_row_weight=None, maximum_work=None, deadline=None, check=None,
+                          strategy="all", owner_count=None):
+    """Construct an independent flag for the requested operation.
 
-    All labels participate in exact routes even with zero forecast weight.
-    Returning the best *certified* candidate on search exhaustion is safe;
-    no native execution or performance certificate is produced.
+    The runtime asks for each structural objective separately. A host caller
+    may supply explicit prices and choose between them here. Unpriced totals
+    are absent. Equality of generator weights represents one use of each
+    original label, including repeated and zero translations.
     """
     width = len(source.basis)
     identity = _identity(width)
@@ -548,67 +584,66 @@ def compile_affine_layout(source, hardware, *, generator_weights=None, maximum_c
         raise ValueError("AFFINE_LAYOUT_BINARY_TRANSLATIONS_REQUIRED")
     if not isinstance(hardware, AffineLayoutHardware):
         raise ValueError("AFFINE_LAYOUT_HARDWARE")
-    for value in (maximum_candidates, beam_width, rounds, maximum_row_weight):
-        if type(value) is not int or value < 1:
+    for value in (maximum_candidates, maximum_row_weight):
+        if value is not None and (type(value) is not int or value < 1):
             raise ValueError("AFFINE_LAYOUT_SEARCH_BUDGET")
     axes = hardware.axes(width)
-    weights = (1.0,) * len(source.labels) if generator_weights is None else tuple(generator_weights)
+    weights = (1,) * len(source.labels) if generator_weights is None else tuple(generator_weights)
     if (len(weights) != len(source.labels)
             or any(type(weight) not in (int, float) or not isfinite(weight) or weight < 0 for weight in weights)
             or not isfinite(sum(weights))):
         raise ValueError("AFFINE_LAYOUT_GENERATOR_WEIGHTS")
     budget = _Budget(maximum_work, deadline, check)
-    canonical = tuple(1 << bit for bit in range(width))
     masks = tuple(sum(value << bit for bit, value in enumerate(delta)) for delta in source.c)
     baseline = _cost(masks, weights, hardware, axes, budget)
-    best = (baseline.total, sum(row.bit_count() for row in canonical), canonical, baseline)
-    beam, seen, count, reason = [best], {canonical}, 1, "SEARCH_COMPLETE"
-    try:
-        for turn in range(rounds):
-            candidates = []
-            for entry in beam:
-                parent = entry[2]
-                proposals = (_proposals(canonical, masks, weights, hardware, axes, budget, maximum_row_weight) if turn == 0 else
-                             (tuple(row ^ parent[source] if index == target else row for index, row in enumerate(parent))
-                              for target in axes[0] for source in axes[0] if source != target))
-                for rows in proposals:
-                    if rows in seen or any(row.bit_count() > maximum_row_weight for row in rows):
-                        continue
-                    if count >= maximum_candidates:
-                        reason = "CANDIDATE_LIMIT"
-                        break
-                    seen.add(rows)
-                    changed = _changed_masks(rows, masks, budget)
-                    cost = _cost(changed, weights, hardware, axes, budget)
-                    count += 1
-                    candidate = (cost.total, sum(row.bit_count() for row in rows), rows, cost)
-                    candidates.append(candidate)
-                    if candidate[:3] < best[:3]:
-                        best = candidate
-                if reason == "CANDIDATE_LIMIT":
+    seen = {identity}
+    transforms = []
+    reason = "FLAG_COMPLETE"
+    if maximum_candidates == 1:
+        reason = "CANDIDATE_LIMIT"
+    else:
+        try:
+            for name, change in _translation_proposals(masks, weights, hardware, axes, budget, strategy, owner_count):
+                if change in seen:
+                    continue
+                if maximum_row_weight is not None and any(sum(row) > maximum_row_weight for row in change):
+                    reason = "ROW_WEIGHT_LIMIT"
+                    continue
+                if maximum_candidates is not None and len(seen) >= maximum_candidates:
+                    reason = "CANDIDATE_LIMIT"
                     break
-            if reason == "CANDIDATE_LIMIT":
-                break
-            beam = sorted([*beam, *candidates], key=lambda row: row[:3])[:beam_width]
-    except AffineBudgetExceeded as error:
-        reason = str(error)
-    selected, selected_cost, inverse = source, best[3], identity
-    transform = tuple(tuple((row >> bit) & 1 for bit in range(width)) for row in best[2])
-    if best[2] != canonical:
+                seen.add(change)
+                rows = tuple(sum(b << j for j, b in enumerate(row)) for row in change)
+                cost = _cost(_changed_masks(rows, masks, budget), weights, hardware, axes, budget)
+                transforms.append((change, cost))
+        except AffineBudgetExceeded as error:
+            reason = str(error)
+    if not transforms:
+        transform, selected_cost = identity, baseline
+    elif strategy != "all":
+        # A single unpriced proposal is a measurement candidate, even if
+        # its descriptor would lose under someone else's cost model.
+        transform, selected_cost = transforms[0]
+    elif baseline.total is not None:
+        transform, selected_cost = min([(identity, baseline), *transforms], key=lambda x: x[1].total)
+    else:
+        # Legacy host API returns one example. The automatic catalog
+        # requests each construction and keeps canonical independently.
+        transform, selected_cost = min([(identity, baseline), *transforms],
+                                       key=lambda x: (x[1].distinct_source_tiles, x[1].distinct_source_words))
+    selected, inverse = source, identity
+    if transform != identity:
         try:
             selected = certify_affine_basis(source, transform, _budget=budget)
         except AffineBudgetExceeded as error:
-            # Only the canonical source certificate survives an unfinished
-            # transform proof. Never return unverified searched coordinates.
             reason = "TRANSFORM_PROOF_" + str(error)
-            selected_cost, transform = baseline, _identity(width)
+            selected_cost, transform = baseline, identity
         else:
             inverse = selected.inverse_transform
-    owner_mask = sum(1 << axis for axis in hardware.owner_axes)
+    owners = hardware.owner_axes
     for axis, row in enumerate(transform):
-        row_mask = sum(value << bit for bit, value in enumerate(row))
-        if ((axis in hardware.owner_axes and row_mask != 1 << axis)
-                or (axis not in hardware.owner_axes and row_mask & owner_mask)):
+        if ((axis in owners and row != identity[axis])
+                or (axis not in owners and any(row[owner] for owner in owners))):
             raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
-    return AffineLayoutPlan(selected, transform, inverse, hardware.owner_axes, axes[1], axes[2], axes[3],
-                            baseline, selected_cost, count, reason, hardware.hardware_key)
+    return AffineLayoutPlan(selected, transform, inverse, owners, axes[1], axes[2], axes[3],
+                            baseline, selected_cost, len(seen), reason, hardware.hardware_key)

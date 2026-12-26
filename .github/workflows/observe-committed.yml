@@ -14,4 +14,5 @@ jobs:
           persist-credentials: false
       - run: |
           python3 -m pip install -q pytest numpy
-          python3 -m pytest -q tests/test_session_api.py::test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe tests/test_cluster_session.py::test_singleton_cluster_prepares_and_launches_direct_rank tests/test_execution_selection.py::test_extended_budget_leaves_time_for_all_three_candidates --tb=short
+          git grep -nE 'AFFINE_LAYOUT_COORDINATES|DENSE_COORDINATE_CODECS|AFFINE_LAYOUT_NO_SMALLER_DELTA_PROGRAM|baseline_model_cost|proposed_model_cost' -- multigpubfs tests
+          python3 -m pytest -q tests/test_xor_orbit.py tests/test_affine_pull_layout_scale.py tests/test_affine_delta_layout.py tests/test_frontier_selection.py::test_affine_layout_catalog_binds_exact_request_control_and_live_memory tests/test_session_api.py::test_public_phase_catalog_passes_and_executes_the_concrete_materialized_recipe --tb=short
