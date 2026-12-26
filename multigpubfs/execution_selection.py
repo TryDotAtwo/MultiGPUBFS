@@ -96,7 +96,6 @@ from .transport_evidence import (
 _CPU_EDGE_LIMIT = 12_000
 _CPU_RAM_BYTES = 4 << 20
 _CPU_SECONDS = 0.18
-AUTO_SELECTION_SECONDS = 110
 # Two disjoint phases and the two samples needed for a difference
 # within each phase. This is a data requirement, not a vertex threshold.
 _PAIRED_OBSERVATIONS = 2 * 2
@@ -278,16 +277,40 @@ def _matched_controls(candidates):
 
 
 def automatic_selection_seconds(max_seconds):
-    if max_seconds in (None, 0):
-        return AUTO_SELECTION_SECONDS
-    return min(AUTO_SELECTION_SECONDS, max_seconds / 3)
+    """External ceiling only. None and zero are the public unlimited modes."""
+    if max_seconds is None:
+        return None
+    if type(max_seconds) not in (int, float) or not isfinite(max_seconds) or max_seconds < 0:
+        raise ValueError("INVALID_MAX_SECONDS")
+    return max_seconds or None
 
 
 def initial_selection_deadline(tune, max_seconds, *, deadline=None):
-    """One caller-owned optional discovery budget, before any semantic prepass."""
+    """Keep a finite caller lease across discovery and all control handoffs."""
     if tune != "auto":
         return None
-    return monotonic() + automatic_selection_seconds(max_seconds) if deadline is None else deadline
+    if deadline is not None:
+        return deadline
+    seconds = automatic_selection_seconds(max_seconds)
+    return None if seconds is None else monotonic() + seconds
+
+
+def portfolio_response_deadline(deadline, candidates, preset, env):
+    """Give the control protocol a finite lease if the request has none.
+
+    Native graph-plan queries have an existing response timeout. Account for
+    a cold plan per candidate and each possible execution trial separately,
+    including dependents. This bounds unanswered RPCs. It is not a measured
+    price, a lower bound on useful work or an obligation to fill the lease.
+    """
+    if deadline is not None:
+        return deadline
+    from .process_control import startup_timeout
+
+    keys = tuple(dict.fromkeys(candidates))
+    queries = len(keys)
+    trials = execution_trial_bound(keys, preset, keys, may_certify=True)
+    return monotonic() + (queries + trials) * startup_timeout(env)
 
 
 def selection_phase_deadline(startup_deadline, seconds):
@@ -3781,7 +3804,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             offer = None
             if screen_width and not pressure_screen and resident_control is None:
                 offer, stop = _screen_offer(order, index, evidence["attempts"], screen_controls,
-                                            screen_width, deadline - now, set(completed_pilots or ()), preset)
+                                            screen_width, deadline - now, set(completed_pilots or ()), preset,
+                                            domains=dense_domains if adaptive_cold_screen else None, stamps=stamps)
                 if stop is not None:
                     evidence["screen_plan"]["stop"] = stop
                     evidence["screening_stop"] = stop["reason"]
@@ -5239,7 +5263,67 @@ def _complete_overheads(screen):
     return prices
 
 
-def _screen_offer(order, index, attempts, controls, width, seconds, completed, preset):
+def _replay_opportunity(rows, domains, *, winner=None, matched=None, stamps=None):
+    """Time a new production pass might avoid, conditional on observed pace.
+
+    A prefix of d commits has expanded W inputs. A domain D permits at
+    most D-W further inputs and D-seen+1 commits, including exhaustion.
+    For nonnegative per-layer and per-input costs, scaling by the larger
+    ratio covers every mixture at unchanged prices. Allow both the whole
+    prefix and a reset to its second block. This is a scheduling forecast,
+    never evidence that the domain is reachable or that rates persist.
+    """
+    if not domains or len(rows) < 2:
+        return None
+    sizes = matched or rows[0].get("layer_sizes")
+    if (not sizes or len(sizes) < 3 or any(type(n) is not int or n <= 0 for n in sizes)
+            or any(r.get("scope") != "MATCHED_PREFIX" or r.get("layer_sizes") != sizes
+                   or r.get("reason") not in ("PROFILE_LAYER_LIMIT", "LAYER_CAPACITY_LIMIT")
+                   or not _seconds(r.get("wall_seconds"))
+                   or any(r.get(k) for k in ("capacity_stop", "comparison_excluded", "external_trial_failure",
+                                             "admission", "reused_full_pilot")) for r in rows)):
+        return None
+    depth = len(sizes) - 1
+    mid = depth // 2
+    expanded = sum(sizes[:-1])
+    seen = expanded + sizes[-1]
+    forecasts = []
+    for row in rows:
+        key = row["candidate"]
+        domain = domains.get(key)
+        if (winner is not None and key != winner) or type(domain) is not int or domain < seen:
+            continue
+        blocks = row.get("matched_commit_blocks")
+        if stamps is not None:
+            ts = stamps.get(key)
+            if not ts or len(ts) != len(sizes):
+                continue
+            blocks = (ts[mid] - ts[0], ts[-1] - ts[mid])
+        if not blocks or len(blocks) != 2 or not all(_seconds(t) for t in blocks):
+            continue
+        wall = row["wall_seconds"]
+        if sum(blocks) > wall:
+            continue
+        pending = domain - expanded
+        levels = domain - seen + 1
+        try:
+            pooled = sum(blocks) * max(pending / expanded, levels / depth)
+            reset = blocks[-1] * max(pending / sum(sizes[mid:-1]), levels / (depth - mid))
+        except OverflowError:
+            continue
+        forecast = wall + max(pooled, reset)
+        if isfinite(forecast):
+            forecasts.append((forecast, key, domain, pooled, reset))
+    if not forecasts:
+        return None
+    forecast, key, domain, pooled, reset = min(forecasts)
+    price = min(r["wall_seconds"] for r in rows)
+    return dict(model="CONDITIONAL_FULL_DOMAIN", anchor=key, expanded=expanded, domain=domain,
+                suffix_seconds=[pooled, reset], avoidable_seconds=forecast, low_wall_seconds=price)
+
+
+def _screen_offer(order, index, attempts, controls, width, seconds, completed, preset, *,
+                  domains=None, stamps=None):
     """Charge fresh wall and reserve whole dependent comparisons.
 
     With no price, cover one control-complete comparison symmetrically.
@@ -5279,6 +5363,13 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
             and _seconds(r.get("native_seconds")) and r["wall_seconds"] >= r["native_seconds"]]
     paid_scope = (preset == "balanced" and len(full) >= 2
                   and observed * pending > min(r["native_seconds"] for r in full))
+    if not required and preset == "balanced" and not completed and domains:
+        opportunity = _replay_opportunity(attempts, domains, stamps=stamps)
+        if opportunity:
+            # If even the cheapest fresh cohort cannot pay for itself,
+            # reprice individual groups in the ordinary finalist decision.
+            if opportunity["low_wall_seconds"] * len(cohort) >= opportunity["avoidable_seconds"]:
+                return 0., dict(reason="REPRICE_OPTIONAL_GROUPS", group=sorted(cohort), **opportunity)
     if not required and (pending > slots or paid_scope):
         return 0., dict(reason="RESERVE_MEASURED_FINAL_ROUND", price_seconds=observed,
                         slots=available, reserve=reserve, group=sorted(cohort))
@@ -6538,6 +6629,17 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"):
         from .pilot_value import rank_challengers
 
+        opportunity = _replay_opportunity(screening["attempts"], dense_domains, winner=winner,
+                                           matched=screening.get("matched_layer_sizes"))
+        if opportunity is not None and not fixed_orbits:
+            # With no completed result, each finalist owes a fresh wall.
+            # Use the lowest observed price for the optimistic veto. A
+            # slow outlier must not eliminate a cheaper complete group.
+            budget = opportunity["avoidable_seconds"]
+            low = opportunity["low_wall_seconds"]
+            slots = min(slots, sum(i * low < budget for i in range(1, slots + 1)))
+            screening["followup_budget"].update(fresh_slots=slots, opportunity=opportunity)
+
         dependencies = _comparison_controls(candidates, excluded=excluded)
         protected = set(_comparison_group(winner, dependencies)) | {candidates[0], winner}
         optional = [k for k in final_order if k in measured and k not in protected and not dependencies.get(k)
@@ -6642,7 +6744,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         reusable = {key for key, report in options["completed_pilots"].items()
                     if len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
         probe = _joint_delegation_probe(screening, final_order, finalists, controls, reusable,
-                                        _cold_pilot_slots(deadline - monotonic(), screening["attempts"]))
+                                        min(slots, _cold_pilot_slots(deadline - monotonic(), screening["attempts"])))
         # A saturated transfer buffer alone also occurs on balanced ranks.
         # Spend three more traversals only when the completed product screen
         # leaves a reason to test migration. Preserve ordinary prefix probes.

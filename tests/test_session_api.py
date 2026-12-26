@@ -2285,8 +2285,7 @@ def test_analytic_sample_timeout_keeps_certified_counts(tmp_path, monkeypatch, m
     def timed(self, depth):
         for index, row in enumerate(original(self, depth)):
             if depth == 1 and index == 1:
-                # Once selected, analytic execution follows max_seconds, not
-                # the optional110s discovery lease.
+                # Only a caller's deadline limits a certified analytic run.
                 clock[0] = 2.0 if max_seconds == 1 else 111.0
             yield row
 
@@ -2816,7 +2815,8 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
     monkeypatch.setattr(_topspin, "rotation_execution_candidates", lambda *_: {})
     monkeypatch.setattr(gpu_memory, "sample_local_peak", lambda *_: nullcontext({}))
     with open_session(devices=(0, 1), output_root=tmp_path) as session:
-        result = session.bfs(graph, save_all_states=colors_archive)
+        # Exercise the inherited, finite caller deadline through the real catalog.
+        result = session.bfs(graph, save_all_states=colors_archive, max_seconds=30)
     assert len(executed) == 1
     assert executed[0][codec.environment] == codec.worker_value
     assert executed[0]["MGBFS_DENSE_PRODUCT_RANK"] == ("1" if binary or sparse or colors_archive else "0")
@@ -2951,7 +2951,7 @@ def test_analytic_discovery_expiry_never_substitutes_a_native_plan(tmp_path, mon
         monkeypatch.setattr(api, "run_graph", launch)
         with open_session(devices=(0,), output_root=tmp_path) as session:
             with pytest.raises(TimeoutError, match="STARTUP_BUDGET_EXHAUSTED"):
-                session.traverse(graph)
+                session.traverse(graph, max_seconds=1)
     assert entered == [analysis]
     if xor:
         assert "_xor_orbit" not in graph.__dict__  # Interrupted discovery is not a negative certificate.
@@ -3368,3 +3368,39 @@ def test_archive_retry_requires_certified_next_ball_on_local_and_external(tmp_pa
         retry = ExternalArchiveRecovery(tmp_path, 0, 2, plan, None, graph=source)
         assert (retry.budgets(report, volumes, arm) is None) == (source is graph)
         assert (_local_archive_limit(tmp_path, report, arm, {}, graph=source) is None) == (source is graph)
+
+
+
+def test_selection_clocks_preserve_user_deadlines_without_a_default_quota(monkeypatch):
+    from multigpubfs import execution_selection as choice
+
+    now = [19.]
+    monkeypatch.setattr(choice, "monotonic", lambda: now[0])
+    assert choice.initial_selection_deadline("auto", None) is None
+    assert choice.initial_selection_deadline("auto", 0) is None
+    assert choice.initial_selection_deadline("off", 1) is None
+    for maximum in (1, 360, 0.5):
+        end = choice.initial_selection_deadline("auto", maximum)
+        assert end == now[0] + maximum
+        now[0] += maximum
+        assert choice.initial_selection_deadline("auto", maximum, deadline=end) == end
+        assert choice.portfolio_response_deadline(end, ["current"], "balanced", {}) == end
+        assert choice.selection_budget_expired(end)
+
+
+def test_replay_opportunity_prices_only_measured_matched_work():
+    from multigpubfs.execution_selection import _replay_opportunity
+
+    sizes = [1, 3, 4, 4, 2]
+    rows = [dict(candidate=k, layer_sizes=sizes, scope="MATCHED_PREFIX",
+                 reason="PROFILE_LAYER_LIMIT", wall_seconds=w, matched_commit_blocks=[1., 2.])
+            for k, w in (("base", 9.), ("other", 10.))]
+    domain = {"base": sum(sizes)}
+    result = _replay_opportunity(rows, domain, winner="base")
+    # Only the last frontier remains. Both rates allow for the terminal barrier.
+    assert result["suffix_seconds"] == [0.75, 1.]
+    assert result["avoidable_seconds"] == 10.
+    assert _replay_opportunity(rows, {}, winner="base") is None
+    assert _replay_opportunity(rows, domain, winner="other") is None
+    rows[-1]["reason"] = "PILOT_DEADLINE"
+    assert _replay_opportunity(rows, domain, winner="base") is None

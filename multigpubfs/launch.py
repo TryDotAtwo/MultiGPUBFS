@@ -1277,9 +1277,12 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
  if shards is None or fixed_segmented_tuning:
   if autotune:
    from .autotune import choose_size_profile,choose_profile
-   # Reserve most of the caller's deadline for BFS, not cold tuning.
-   tuning_ceiling=(_profile_options or {}).get("pilot_wall_seconds",60)
-   tuning_budget=tuning_ceiling if max_seconds is None else min(tuning_ceiling,max(1,max_seconds//3))
+   # Absence of a deadline does not grant a fixed amount of tuning.
+   # The older profile API does arithmetic on durations. Infinity stays
+   # internal and is never sent as a worker lease or an integer work limit.
+   tuning_budget=float("inf") if max_seconds is None else max_seconds
+   if (ceiling:=(_profile_options or {}).get("pilot_wall_seconds")) is not None:
+    tuning_budget=min(tuning_budget,ceiling)
    profile=(choose_profile(graph,devices,capacity,tuning_budget,native,native_env,allow_specialized=False,fixed_shards=shards if fixed_segmented_tuning else None,**(_profile_options or {})) if segmented else choose_size_profile(graph,devices,capacity,tuning_budget,native,native_env,allow_specialized=backend=='auto'))
    shards=profile['shards']
    if segmented:shard_geometry=profile.get('shard_geometry')

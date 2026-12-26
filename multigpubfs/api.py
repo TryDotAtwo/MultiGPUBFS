@@ -1225,12 +1225,12 @@ class BfsSession:
                     catalog=catalog, save_all_states=save_all_states, archive_volumes=archive_volumes,
                 )
 
-            from .execution_selection import AUTO_SELECTION_SECONDS, automatic_selection_seconds
+            from .execution_selection import automatic_selection_seconds, portfolio_response_deadline
 
             tuning = {"capacity_slowdown_limit": "auto"}
             startup_budget = automatic_selection_seconds(max_seconds) if self._tune == "auto" else None
-            if startup_budget is not None:
-                tuning.update(pilot_wall_seconds=AUTO_SELECTION_SECONDS, preserve_implicit_bitmap_banks=True)
+            if self._tune == "auto":
+                tuning.update(preserve_implicit_bitmap_banks=True)
                 deadline = selection_deadline
                 tuning["startup_deadline"] = deadline
 
@@ -1604,7 +1604,7 @@ class BfsSession:
                         baseline, resolve, balanced_key="current", host_budget=host_budget,
                         cold_budget=cold_budget, tmpfs_budget=tmpfs_budget, excluded=excluded,
                     )
-                    phase_limit = deadline or (time.monotonic() + 5)
+                    phase_limit = portfolio_response_deadline(deadline, configurations, preset, env)
                     default = "current" if preset == "balanced" else "capacity_default"
                     pilot_refusal = output_contract.pilot_refusal(capabilities)
                     # The caller's deadline already bounds discovery,
@@ -2296,8 +2296,7 @@ class BfsSession:
                                     reference_storage=reference_storage if retain_counts else None,
                                     hash_stop_supported=capabilities.get("graph_profile_hash_footprint_v1") is True,
                                     allow_route_batch=allow_selected_only and retain_counts and not manual,
-                                    fixed_orbits=(tuple(orbit_requests) if retain_counts and (
-                                        not max_seconds or max_seconds >= startup_budget) else ()),
+                                    fixed_orbits=(tuple(orbit_requests) if retain_counts else ()),
                                     direct_enumerated=request.automatic and admitted.get("current") is True,
                                     reference_prefix=reference_prefix,
                                     adaptive_layout_screen=self._tune == "auto",

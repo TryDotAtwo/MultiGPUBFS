@@ -3024,10 +3024,11 @@ def test_extended_budget_leaves_time_for_all_three_candidates(monkeypatch):
         return _prefix_report(depth, 1.0)
 
     arms = ("generic", "dense", "orbit")
-    budget = execution_selection.automatic_selection_seconds(None)
+    assert execution_selection.automatic_selection_seconds(None) is None
+    budget = execution_selection.portfolio_response_deadline(None, arms, "balanced", {})
     choose_execution(_binary_graph(), arms, "balanced", budget, launch, pilot_depth=23)
     assert stops == pytest.approx([budget / len(arms)] * len(arms))
-    assert execution_selection.automatic_selection_seconds(30) == 10
+    assert execution_selection.automatic_selection_seconds(30) == 30
 
 def test_screening_can_promote_a_candidate_beyond_the_first_three():
     candidates = ("generic", "dense", "packed2", "packed5", "packed7")

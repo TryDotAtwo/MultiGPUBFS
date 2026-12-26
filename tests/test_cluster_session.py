@@ -270,7 +270,10 @@ def test_singleton_cluster_prepares_and_launches_direct_rank(tmp_path, monkeypat
     def profile(_graph, _native, environments, _preset, _fallback, _inventory, _cluster, _deadline, *,
                 candidates, dense_domains, **_):
         assert requests[-1].graph.digest() == _graph.digest()
-        assert requests[-1].deadline == _deadline
+        # The unlimited request has no graph-discovery clock. Only the
+        # frozen peer portfolio receives a finite response watchdog.
+        from time import monotonic
+        assert requests[-1].deadline is None and monotonic() < _deadline < float("inf")
         assert requests[-1].world == 1 and requests[-1].inventory[0]["device"] == 3
         assert requests[-1].output is memory_admission.TraversalOutput.LAYER_COUNTS
         if hashed:

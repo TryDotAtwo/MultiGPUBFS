@@ -358,9 +358,17 @@ The same domain certificate also bounds the ordinary balanced HASH and queued bi
 
 Traversal uses native segmented storage and live GPU admission. `balanced` uses bounded same-graph pilots when a compatible cached profile is unavailable. `maxmemory` considers compact layouts and may select a lossless permutation bitmap when its domain fits the budget. The selector records its same-backend 4× pilot result in `autotune.capacity_slowdown` and exposes it as `same_backend_pilot_slowdown_status`. A measured speed ratio applies to the configurations and graph range in its receipt. The independently selected presets can use different backends, so a same-backend pilot leaves their comparison unverified. `tune="off"` skips performance pilots. `tune="full"` allows the larger existing startup search.
 
-The `tune="auto"` selector reserves up to 110 seconds for profile admission
-and comparison, subject to the caller's deadline. It protects one complete
-comparison and prices follow-up launches from the wall times of this call.
+With `tune="auto"`, a positive caller limit also bounds automatic selection.
+Discovery and handoffs preserve its original deadline. An unlimited request
+has no fixed selection allowance. The control protocol still bounds a missing
+response using the native query timeout and the number of possible calls.
+This watchdog does not estimate traversal time. Matched, non-censored
+balanced prefixes can also price the avoidable cost of a fresh traversal.
+The selector considers both a stable pace and a change to the last measured
+pace, allowing for fixed work per layer and work per expanded state. It uses
+the full address domain as an optimistic workload scenario. It skips a fresh
+cohort that costs at least that much even at the cheapest measured wall.
+Capacity, archive and recovery controls keep their own admission contracts.
 The [pilot policy](committed-pilot-pricing.md) describes how admissible
 controls, useful work and retained results affect the depth and the number
 of fresh launches. Small graphs and usable cached profiles can finish selection earlier. Required native startup and worker teardown have their own deadlines. On a cluster catalog miss, the coordinator can try smaller source batches on the admitted segmented backend and transport. Trials run in separate native processes using each rank's physical free VRAM and cold reserve. The selector compares the same committed BFS prefix and admits any selected batch again for the resident workers. A plan with a confirmed pilot prefix can run without a speed comparison. A failed or untested default cannot replace a measured plan after an inconclusive comparison. A refusal raises `NativeSelectionError` with its reason and the candidate evidence in `.selection`. Every trial process must exit before the next trial or production can start. Count-only `balanced` execution trials without a certified layer forecast can request a collective stop ahead of the wall deadline. The selector compares committed layers after receiving reports from every rank. The trial receipt measures a cold batch comparison for its reported prefix. After a complete run confirms that prefix and the measured batch geometry, the same cluster session can reuse the selection. It runs fresh admission against current memory and reports `REUSED_MEASURED_EXTERNAL_BATCH_PROFILE` when it skips the pilots.
