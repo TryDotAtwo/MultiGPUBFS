@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51959788319 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+          gh run download 51974823389 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
       - name: Compare matched traversals and expose the admission evidence
         run: |
           cd "$RUNNER_TEMP/trial"
@@ -65,7 +65,7 @@ jobs:
                     total_arcs=len(moves)*size,split_bins=cuts,existing_high_digit=all_caps[-1],best_reordered_digit=min(all_caps),
                     per_digit=all_caps[:12],generation=fields(ranks[0].get("bitmap_affine_sparse_generation") or {},"mode changed_rows nonzero_coefficients")))
           lease=json.loads(Path("lease.json").read_text())
-          print("BFS LEASE", fields(lease, "hourly_usd estimated_max_usd reserved_usd start absent_at billing posted_usd posted_over_reservation"))
+          print("BFS LEASE", fields(lease, "hourly_usd live_hourly_usd estimated_max_usd reserved_usd start absent_at billing posted_usd posted_over_reservation"))
           if not Path("paired.tgz").is_file():
               print("BFS NO PAYLOAD")
               raise SystemExit
@@ -74,7 +74,7 @@ jobs:
               def read(p):
                   return json.load(tf.extractfile(p)) if p in names else {}
               print("BFS STATUS",read("status.json"))
-              print("BFS SOURCE",fields(read("source.json"),"before after cuda_library_sha256 new_cli_sha256"))
+              print("BFS SOURCE",fields(read("source.json"),"before after cuda_library_sha256 new_cli_sha256 shared_native"))
               hw=read("hardware.json")
               print("BFS HOST",fields(hw,"gpus python cuda_driver_api mem_available"))
               comparison=read("comparison.json")
@@ -92,9 +92,32 @@ jobs:
                             "states",sum(sizes),"depth",len(sizes)-1,"audit",audit)
                       print("BFS PLAN",side,preset,fields(selection,"selected status final_round_skipped speed_status production_geometry_confirmed production_resident_planes_confirmed production_performance_status production_prefix_confirmed"))
                       print("BFS BASIS",side,preset,fields(selection,"hash_storage_probe hash_storage_proof"))
+                      attempts = selection.get("attempts") or []
+                      budgets = selection.get("resident_layout_offer")
+                      if budgets:
+                          print("BFS OFFER",side,preset,budgets)
+                      comparisons = selection.get("coordinate_layout_comparisons")
+                      if comparisons:
+                          print("BFS MATCH",side,preset,comparisons)
+                      for k,rec in selection.get("dense_plan_recipes",{}).items():
+                          note = rec.get("coordinate_proposal") or {}
+                          if note.get("model_target")=="AFFINE_INTERVAL_CROSSINGS":
+                              print("BFS BOUND",side,preset,k,note.get("bounds"))
+                              break
+                      ranks=row.get("segment_memory_by_rank") or []
+                      metrics = {}
+                      for k in sorted(ranks[0]) if ranks else []:
+                          if any(word in k for word in ("time","peak","stalls","wait","frontier_rows","retries","levels","phase","batches","packets","bandwidth","layouts","occupancy")) and all(isinstance(r.get(k),(int,float,str)) for r in ranks):
+                              metrics[k]=[r.get(k) for r in ranks]
+                      print("BFS WORK",side,preset,str(metrics)[:2100])
+                      times=row.get("layer_committed_seconds") or []
+                      if len(times)==len(sizes) and times[-1]>0:
+                          print("BFS CURVE",side,preset,[round(t,6) for t in times])
+                          if side=="after":print("BFS SIZES",preset,sizes)
+                      print("BFS LAYOUT",side,preset,[r.get("bitmap_owner_layout","cyclic") for r in ranks])
                       print("BFS PEAK",side,preset,row["peak"])
                       for a in selection.get("attempts") or []:
-                          print("BFS PROBE",side,preset,fields(a,"candidate status reason seconds native_stop_reason profile_hash_row_ceiling"),"depth",len(a.get("layer_sizes") or a.get("checkpoint_layer_sizes") or [])-1)
+                          print("BFS PROBE",side,preset,fields(a,"candidate status reason wall_seconds native_seconds native_stop_reason profile_hash_row_ceiling comparison_excluded admission pilot_launch_mode pilot_communicator_reused_by_rank"),"depth",len(a.get("layer_sizes") or a.get("checkpoint_layer_sizes") or [])-1)
                       traffic=row.get("traversal_traffic") or {}
                       print("BFS TRAFFIC",side,preset,fields(traffic,"source totals candidate_bytes messages"),"per rank",[rank.get("remote_candidate_payload_bytes") for rank in traffic.get("by_rank",[])])
                       print("BFS ROUTE",side,preset,[fields(plan,"elements state_bytes transport owner_policy route_mode batch_size batch_per_gpu queue_capacity registry_layout frontier_index frontier_mode") for plan in row.get('rank_plans') or [] if isinstance(plan,dict)])
