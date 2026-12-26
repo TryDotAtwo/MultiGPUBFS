@@ -191,3 +191,50 @@ def test_cluster_publishes_original_cohort_only_after_decode(monkeypatch, tmp_pa
     assert caught.value.capacity_best_prefix["output"] == str(outputs[1])
     assert _receipt(outputs[1], second.digest())["layer_sizes"] == [1, 1]
     assert json.loads((outputs[1] / "states.json").read_bytes())["current"] == [[1, 3, 5, 1, 3, 5]]
+
+
+def test_distance_formula_after_synchronization(tmp_path, monkeypatch):
+    from multigpubfs.api import BfsSession, open_session
+
+    def simultaneous_adjacent_actions(width):
+        # The second copy is conjugated by a reversal. Its symbols are
+        # distinct from those of the first copy.
+        moves = []
+        for i in range(width - 1):
+            row = list(range(2 * width))
+            row[i], row[i + 1] = row[i + 1], row[i]
+            j = 2 * width - 1 - i
+            row[j], row[j - 1] = row[j - 1], row[j]
+            moves.append(row)
+        return GraphDefinition.permutation(moves, list(range(2 * width)))
+
+    def no_native(*args, **kwargs):
+        pytest.fail("missed an exact layer formula on the projected action")
+
+    monkeypatch.setattr(BfsSession, "_native_runtime", no_native)
+    with open_session(output_root=tmp_path) as session:
+        # This traversal cannot be verified by enumerating its vertices.
+        # Inserting the next symbol contributes 0,...,k-1 new inversions.
+        width = 18
+        graph = simultaneous_adjacent_actions(width)
+        result = session.bfs(graph)
+        counts = [1]
+        for k in range(1, width + 1):
+            expanded = [0] * (len(counts) + k - 1)
+            for i, value in enumerate(counts):
+                for j in range(k):
+                    expanded[i + j] += value
+            counts = expanded
+        assert result.bfs_completed and result.layer_sizes == counts
+        assert result.report["native_traversal_coordinates"]["native_state_elements"] == width
+        assert result.report["graph_digest"] == graph.digest()
+        assert result.report["devices"] == []
+        assert list(result.get_layer(result.completed_depth)[0]) == (
+            list(reversed(range(width))) + list(reversed(range(width, 2 * width))))
+
+        # The archive must be compact physically and exact in public coordinates.
+        small = simultaneous_adjacent_actions(4)
+        archive = session.traverse(small, save_all_states=True)
+        assert archive.state_archive["storage"]["state_width"] * 2 == small.state_elements
+        for depth, layer in enumerate(small.exact_layers(24)):
+            assert sorted(archive.iter_states(depth)) == sorted(map(tuple, layer))

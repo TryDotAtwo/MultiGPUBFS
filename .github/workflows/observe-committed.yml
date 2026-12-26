@@ -1,0 +1,17 @@
+name: Check automatic queue geometry
+on:
+  push:
+    branches: [validation/certified-traversal-c822f2d538]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m pip install -q pytest numpy
+          python3 -m pytest -q tests/test_traversal_coordinates.py::test_distance_formula_after_synchronization --tb=short
