@@ -112,6 +112,10 @@ __global__ void bitmap_accept(Input in,uint32_t world,uint32_t owner,uint64_t to
   if(cuda::atomic_ref<uint32_t,cuda::thread_scope_device>(*error).load(cuda::memory_order_relaxed))return;
   uint64_t id=in.hash(child,0,64),local=id/world;
   if(id>=total||id%world!=owner||local>=owner_len){atomicOr(error,uint32_t(MGBFS_SEGMENTED_BAD_REFERENCE));continue;}
+  if(mgbfs_dense_banks(active.banks) && !global_count){
+   mgbfs_dense_monotone_claim(bits,static_cast<uint64_t*>(active.states),active.banks,local,accepted);
+   continue;
+  }
   auto* word=reinterpret_cast<unsigned long long*>(&bits[local/64]);unsigned long long mask=1ull<<(local%64);
   if(atomicOr(word,mask)&mask)continue;
   bool reserved=false;
@@ -307,7 +311,7 @@ __global__ void accept_weighted_bitmap_packet(
             atomicOr(error, uint32_t(MGBFS_SEGMENTED_BAD_REFERENCE));
             continue;
         }
-        mgbfs_dense_claim(visited, frontier, banks, rank - owner_begin, accepted);
+        mgbfs_dense_monotone_claim(visited, frontier, banks, rank - owner_begin, accepted);
     }
 }
 

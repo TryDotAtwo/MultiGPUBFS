@@ -1,7 +1,7 @@
 name: Package native pip wheel
 on:
   push:
-    branches: ['validation/native-endpoints-sm86-7f6c02eca']
+    branches: ['validation/native-word-claim-sm86-2ed2af687']
   workflow_dispatch:
     inputs:
       release_tag:

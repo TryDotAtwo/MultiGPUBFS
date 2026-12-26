@@ -95,9 +95,10 @@ __device__ __forceinline__ void mgbfs_dense_claim(
         atomicAdd(reinterpret_cast<unsigned long long*>(accepted), __popc(winners));
 }
 
-// Owner-local CSR reachability only. Coalesce a subset of active lanes;
-// the atomic on the full word still arbitrates across warps and RX streams.
-__device__ __forceinline__ void mgbfs_csr_claim_word(
+// Set-valued reachability with no retractable claims. A group can
+// include duplicate bits. Arbitration across warps and receive streams
+// remains the device-wide atomic OR, and only its fresh bits count.
+__device__ __forceinline__ void mgbfs_dense_claim_word(
     uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t local, uint64_t* accepted) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned lane = threadIdx.x & 31u;
@@ -122,4 +123,20 @@ __device__ __forceinline__ void mgbfs_csr_claim_word(
     }
 #endif
     mgbfs_dense_claim(visited, frontier, banks, local, accepted);
+}
+
+__device__ __forceinline__ void mgbfs_csr_claim_word(
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t local, uint64_t* accepted) {
+    mgbfs_dense_claim_word(visited, frontier, banks, local, accepted);
+}
+
+// A set bit in the owner bitmap cannot become clear while the committed
+// history and the current layer are live. A stale zero can only cause a
+// redundant claim. The winning test is always atomic, even for one lane.
+// Never use this for speculative reservations or an output with witnesses.
+__device__ __forceinline__ void mgbfs_dense_monotone_claim(
+    uint64_t* visited, uint64_t* frontier, uint32_t banks, uint64_t local, uint64_t* accepted) {
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> word(visited[local >> 6]);
+    if (word.load(cuda::memory_order_relaxed) & (1ull << (local & 63u))) return;
+    mgbfs_dense_claim_word(visited, frontier, banks, local, accepted);
 }
