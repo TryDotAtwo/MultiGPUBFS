@@ -15,6 +15,5 @@ jobs:
       - name: Run the selector and callback consumers
         run: |
           python3 -m pip install -q pytest
-          git grep -nE '(_MIN_WORK|BELOW_MINIMUM_WORK|REFERENCE_BELOW_MEASUREMENT_FLOOR|_observation_depth|committed_seconds_resolution|clock_resolution)' -- '*.py' | head -120
-          git grep -nE 'layer_committed_seconds|elapsed.as_nanos\(' -- 'crates/mgbfs-runtime/*' | head -45
-          python3 -m pytest -q tests/test_affine_owner_interval.py tests/test_execution_selection.py -k 'affine_owner_interval or hash_bound or hard_timeout or phase_interval' --tb=short
+          git grep -nE '(committed_seconds|committed_times|layer_committed|committed_s:|committed_elapsed)' -- 'crates/*.rs' | head -22
+          python3 -m pytest -q tests/test_affine_owner_interval.py tests/test_execution_selection.py tests/test_external_completed_counts.py tests/test_external_pilot_deadline.py tests/test_topspin_frontier.py --tb=short

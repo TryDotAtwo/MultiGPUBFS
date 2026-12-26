@@ -547,6 +547,9 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, so
     else:
         expected = [(direct, cap), ("current", cap)] if preset == "balanced" else [("current", cap), (direct, 16)]
         if source == "hard_timeout":
+            # The optional early-stop search is bounded by the native
+            # checkpoint array. HASH gets the ordinary timing depth.
+            expected[0] = ("current", result["pilot_depth"])
             expected.insert(0, (direct, cap))
             assert result["shorter_storage_retry_depth"] == 16
         assert calls == expected
@@ -2460,7 +2463,7 @@ def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halve
         assert not any(row.get("slowdown_limit") == 10 for row in evidence["attempts"])
 
 
-def test_exact_small_reference_after_an_orbit_probe_needs_no_speed_claim():
+def test_equal_full_timings_after_an_orbit_probe_retain_the_reference():
     from multigpubfs.production_selection import require_native_selection
 
     def launch(key, target, depth, end):
@@ -2469,8 +2472,8 @@ def test_exact_small_reference_after_an_orbit_probe_needs_no_speed_claim():
     selected, receipt = choose_execution(
         _binary_graph(11), ("current", "dihedral_dense"), "balanced", monotonic() + 20, launch,
         first_probe="dihedral_dense", reference_prefix={"layer_sizes": [1, 1], "stop": "WORK_LIMIT"})
-    assert selected == "current" and receipt["status"] == "SMALL_EXACT_GRAPH"
-    assert receipt["speed_status"] == "UNVERIFIED"
+    assert selected == "current" and receipt["status"] == "MEASURED"
+    assert receipt["scope"] == "FULL_BFS" and len(set(receipt["compared_seconds"].values())) == 1
     require_native_selection(receipt, {"current": True, "dihedral_dense": True})
 
 
@@ -2536,7 +2539,7 @@ def test_exhausted_startup_enumeration_skips_timing_only_for_the_original_work(m
 
 
 @pytest.mark.parametrize("states,reason", [
-    (3_750, "BELOW_MINIMUM_WORK"),
+    (3_750, "LAUNCH_DOMINATES_SMALL_BFS"),
     (15_625, "LAUNCH_DOMINATES_SMALL_BFS"),
 ])
 def test_balanced_stops_after_a_verified_small_native_completion(monkeypatch, states, reason):
@@ -2684,7 +2687,7 @@ def test_maxmemory_retains_measured_balanced_if_no_compatible_lower_peak(drift):
 
 
 @pytest.mark.parametrize(("compact_peak", "winner", "slowdown_limit", "status"), [
-    (1000, "current", 4, "NO_ADMISSIBLE_MEMORY_GAIN"),
+    (1600, "current", 4, "MEASURED"),
     (700, "compact", 10, "MEASURED"),
 ])
 def test_maxmemory_uses_balanced_prefix_winner_for_slowdown(compact_peak, winner, slowdown_limit, status):
@@ -2701,14 +2704,14 @@ def test_maxmemory_uses_balanced_prefix_winner_for_slowdown(compact_peak, winner
 
     balanced, baseline = choose("balanced")
     selected, evidence = choose("maxmemory")
-    assert balanced == "current"
+    assert balanced == "marginally_faster"
     assert evidence["scope"] == baseline["scope"] == "MATCHED_PREFIX"
     assert evidence["compared_seconds"] == baseline["compared_seconds"]
     assert evidence["balanced_reference"] == balanced
     assert selected == winner
     assert evidence["status"] == status
     compact = next(row for row in evidence["attempts"] if row["candidate"] == "compact")
-    assert compact["slowdown_vs_balanced"] == 6.0
+    assert compact["slowdown_vs_balanced"] == pytest.approx(60 / 9.5)
     assert compact["slowdown_limit"] == slowdown_limit
 
 
@@ -3117,7 +3120,7 @@ def test_no_optional_replay_when_even_full_domain_saving_cannot_cover_it(monkeyp
 
 
 @pytest.mark.parametrize("bits,late_ratio,stop", [
-    (33, .95, "PROFILE_LAYER_LIMIT"),  # An observed reversal below the promotion margin.
+    (33, .95, "PROFILE_LAYER_LIMIT"),  # A reversal on the measured late block.
     (48, 1.1, "PROFILE_LAYER_LIMIT"),  # A reversal is still possible on the larger suffix.
     (33, 3., "TIME_LIMIT"),            # Partial-layer wall cost cannot price a replay.
 ])
@@ -3436,11 +3439,9 @@ def test_certified_exhaustion_respects_screen_depth_then_compares_full_runs():
 
     selected, evidence = choose_execution(graph, candidates, "balanced", monotonic() + 110, launch)
     assert selected == "dense"
-    from multigpubfs.transport_evidence import _MIN_WORK
     first = evidence["screening"]["pilot_depth"]
     assert first < len(expected)
-    assert min(sum(expected[:first // 2]), sum(expected[first // 2:first])) >= _MIN_WORK
-    assert sum(expected[:(first - 1) // 2]) < _MIN_WORK
+    assert sum(expected[:first - 1]) < sum(expected) / 2 <= sum(expected[:first])
     assert evidence["screening"]["scope"] == "MATCHED_PREFIX"
     assert evidence["final_round"]["pilot_depth"] == 46
     assert evidence["scope"] == "FULL_BFS"
@@ -4448,7 +4449,7 @@ def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof)
     geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
 
     def launch(candidate, _target, depth, _deadline):
-        seconds = {"current": 4.0, push: 1.0, pull: 1.2 if proof == "slower" else 1.02, "other": 2.0}[candidate]
+        seconds = {"current": 4.0, push: 1.0, pull: 1.02 if proof == "slower" else 1., "other": 2.0}[candidate]
         report = _prefix_report(depth, seconds, [3 << 30] * 2)
         if depth > 16:
             report["layer_sizes"] = _layers(16) + [1 << 16] * (depth - 16)
@@ -6333,3 +6334,23 @@ def test_external_recovery_share_requires_observed_capacity_stop(monkeypatch, st
     with pytest.raises(Observed):
         selection._compare_execution(_binary_graph(), arms, "maxmemory", deadline, probe,
                                      pilot_depth=16, capture_counts=lambda *args: False)
+
+
+def test_observation_uses_available_layers_not_a_parent_count_gate():
+    from multigpubfs.execution_selection import _observation_depth
+    a = dict(stop="EDGE_LIMIT", layer_sizes=[1, 4094, 4096, 4096])
+    b = dict(stop="EDGE_LIMIT", layer_sizes=[1, 4095, 4096, 4096])
+    assert _observation_depth(a, 64) == _observation_depth(b, 64) == 6
+    assert _observation_depth(a, 3) == 3
+
+
+@pytest.mark.parametrize("seconds,winner", [(1. - 1e-10, "current"), (.99, "other")])
+def test_prefix_rank_uses_recording_precision_and_matches_the_reported_work(seconds, winner):
+    def launch(key, target, depth, end):
+        return _prefix_report(depth, 1. if key == "current" else seconds)
+
+    key, report = choose_execution(_binary_graph(), ["current", "other"], "balanced", monotonic() + 30,
+                                   launch, pilot_depth=4)
+    assert key == winner
+    assert report["matched_layer_sizes"] == _layers(4)
+    assert report["prefix_timing_support"]["other"]["recording_error_seconds"] > 0

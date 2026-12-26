@@ -476,7 +476,7 @@ def _private_archive(tmp_path, *, wrong_root=False):
     proof = dict(status='SMALL_NATIVE_COMPLETE', selected='balanced_default', scope='FULL_BFS',
                  completed_candidate='balanced_default', completed_pilot_preset='balanced',
                  requested_result_contract='STATE_ARCHIVE', pilot_result_contract='STATE_ARCHIVE',
-                 final_round_skipped='BELOW_MINIMUM_WORK', matched_layer_sizes=report['layer_sizes'],
+                 final_round_skipped='ARCHIVE_SETUP_DOMINATES', matched_layer_sizes=report['layer_sizes'],
                  completed_candidate_layer_sizes=report['layer_sizes'], attempts=[trial])
     execution_selection._bind_selected_pilot(proof, trial)
     return graph, outputs, stages, held, proof
