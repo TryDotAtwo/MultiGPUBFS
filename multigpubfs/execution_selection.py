@@ -1022,6 +1022,9 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
         # Check both actual maps before normalizing those differences away.
         other, base = changed.get("shape"), canonical.get("shape")
         if (not other or not base or changed.get("generation") != "compact-mixed"
+                or changed.get("certificate") != canonical.get("certificate")
+                or changed.get("generation_operator") != canonical.get("generation_operator")
+                or recipe.get("route_geometry") != reference.get("route_geometry")
                 or any(row.get("layout") != "mixed-rank-interval" for row in other)
                 or any(row.get("layout") != "cyclic" for row in base)
                 or _interval_transport(other) != _interval_transport(base)):
@@ -1030,7 +1033,14 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
           or changed.get("shape") != canonical.get("shape")
           or certificate.get("layout", {}).get("canonical") != canonical.get("certificate")):
         return "MATCHED_CANONICAL_CONTROL_UNAVAILABLE"
-    if (not _matched_rank_geometry(candidate, control) or control["candidate"] != reference_key
+    same_geometry = _matched_rank_geometry(candidate, control)
+    if not same_geometry and control and candidate.get("fixed_domain") == control.get("fixed_domain") and (
+            (control.get("fixed_domain") or {}).get("scope") == "RESIDENT_COORDINATE_PLANES"):
+        # Both actual allocations use the certified owner length. Only the
+        # unused legacy HASH estimate may differ across live admissions.
+        same_geometry = (_same_dense_launch_shape(candidate.get("rank_geometry"), control.get("rank_geometry"))
+                         and candidate.get("admitted_queue_capacities") == control.get("admitted_queue_capacities"))
+    if (not same_geometry or control["candidate"] != reference_key
             or candidate.get("admitted_batches") is None
             or candidate["admitted_batches"] != control.get("admitted_batches")
             or recipe.get("generation") not in ("direct", "materialized")
@@ -1174,6 +1184,11 @@ def _fixed_coordinate_planes(report, phase):
     bits = ranks[0].get("bitmap_storage_bits_per_state")
     if bits not in (2, 3):
         return None
+    shape = phase.get("shape") or ()
+    layout = shape[0].get("layout", "cyclic") if shape else "cyclic"
+    if layout != "cyclic" and (layout != "mixed-rank-interval" or bits != 3
+                               or phase["generation"] != "compact-mixed" or len(shape) != len(ranks)):
+        return None
     for rank in ranks:
         owner = rank.get("bitmap_logical_owner")
         if type(owner) is not int or not 0 <= owner < len(ranks) or owner in owners:
@@ -1182,7 +1197,7 @@ def _fixed_coordinate_planes(report, phase):
         size = 8 * ((rows + 31) // 32 if bits == 2 else 3 * ((rows + 63) // 64))
         if (rows < 1 or rank.get("resident_codec") != "dense-ranked-v1"
                 or rank.get("bitmap_frontier") != "dense" or rank.get("bitmap_domain") != domain
-                or rank.get("bitmap_owner_layout", "cyclic") != "cyclic" or rank.get("bitmap_owner_page") != 0
+                or rank.get("bitmap_owner_layout", "cyclic") != layout or rank.get("bitmap_owner_page") != 0
                 or rank.get("bitmap_owner_rows") != rows or rank.get("rows_per_bank") != rows
                 or rank.get("bitmap_storage_bits_per_state") != bits or rank.get("bitmap_storage_bytes") != size
                 or rank.get("capacity_limit_per_rank", 0) is not None or rank.get("dense_archive") is not None):
@@ -2468,7 +2483,8 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
                              or recipe.get("coordinate_control") != template.coordinate_control
                              or codec != template.coordinates or recipe.get("generation") != "direct"
                              or not recipe.get("logical_owners") or report.get("world") == 1
-                             or operator is not None or recipe["frontier_bits"] != 3)):
+                             or (operator is None) != (template.operator is None)
+                             or recipe["frontier_bits"] != 3 or recipe.get("expansion_policy", "push") != "push")):
         return None
     action, pull = "mixed-radix", recipe.get("expansion_policy", "push") == "xor-pull-auto"
     grouped = recipe.get("xor_pull_grouped", False)
@@ -2482,7 +2498,8 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
         definition = next((item for item in codec.generation_operators
                            if isinstance(operator, dict) and item.key == operator.get("key")), None)
         expected_program = coordinate_generation_program(definition, recipe.get("coordinate_certificate"))
-        if (definition is None or recipe.get("generation") != "direct" or not isinstance(operator, dict)
+        if (definition is None or interval and definition != template.operator
+                or recipe.get("generation") != "direct" or not isinstance(operator, dict)
                 or operator.get("receipt_field") != definition.receipt_field
                 or expected_program is None):
             return None
@@ -2494,6 +2511,8 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
                for rank in report.get("segment_memory_by_rank", ())):
             return None
         action = "mixed-radix" if expected_program["mixed_rank_action"] else "xor"
+    if interval and action != "mixed-radix":
+        return None
     if pull and (operator is None or action != "xor" or recipe["frontier_bits"] != 3):
         return None
     phase = _cyclic_phase_rank_evidence(report, domain, coordinate_codec=codec.receipt_codec,
@@ -3395,6 +3414,15 @@ def _orbit_pressure_order(candidates, orbits, domains, inventory):
                 available_bytes_by_rank=budgets, dense_plane_bytes_by_rank=planes)
 
 
+def _committed_times(report, sizes):
+    values = report.get("layer_committed_seconds") or ()
+    if (isinstance(values, (list, tuple)) and len(values) == len(sizes) and len(values) > 1
+            and all(type(value) in (int, float) and isfinite(value) and value >= 0 for value in values)
+            and all(a <= b for a, b in zip(values, values[1:])) and values[-1] > values[0]):
+        return values
+    return None
+
+
 def _hash_bound_probe(key, domains, recipes, storage, controls, domain_floor):
     """A large domain can justify a probe. Only committed layers can exclude HASH."""
     plan = DENSE_COORDINATE_RECIPES.get(key)
@@ -3629,7 +3657,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             and not admitted_fallback and not pull_cohort and first_probe not in candidates
             and allow_small_completion and base in ("balanced_default", "current")):
         pair = _first_layout_pair(candidates, recipes, product_domains, portfolio_domain_floor)
-        if pair and (not direct_first or pair[0] == direct_key):
+        storage_first = (pair and capacity_screen and reference_storage and hash_stop_supported
+                         and base == fallback == "current" and direct_first
+                         and _hash_bound_probe(pair[0], product_domains, recipes, reference_storage,
+                                               _comparison_controls(candidates, excluded=excluded),
+                                               portfolio_domain_floor))
+        if pair and not storage_first and (not direct_first or pair[0] == direct_key):
             leading = pair
             # Reserve the ordinary reference's share. Only move the second
             # trial ahead of it if the canonical run really finishes.
@@ -3676,11 +3709,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         screen_controls = _comparison_controls(candidates, excluded=excluded)
         evidence["screen_plan"] = dict(first_comparison=screen_width, pilot_depth=depth,
                                        depth_basis="CALLER_OR_PAIRED_EXPANDED_WORK")
+    # A committed capacity proof is an executable fallback. One optional
+    # partner can reuse exactly that canonical trial, including its stop.
+    resident_control = None
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             now = monotonic()
             offer = None
-            if screen_width and not pressure_screen:
+            if screen_width and not pressure_screen and resident_control is None:
                 offer, stop = _screen_offer(order, index, evidence["attempts"], screen_controls,
                                             screen_width, deadline - now, set(completed_pilots or ()), preset)
                 if stop is not None:
@@ -3807,7 +3843,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         break
                     continue
                 launch_options = {}
-                if index == 0 and candidate == storage_probe and hash_stop_supported:
+                if (index == 0 and candidate == storage_probe and hash_stop_supported
+                        or resident_control is not None):
+                    # Only an automatic screen can set storage_probe. Ask
+                    # for the first proof within the native checkpoint ABI,
+                    # independently of the ordinary timing screen depth.
+                    trial_depth = _PILOT_DEPTH
+                    attempt["capacity_depth"] = trial_depth
                     ceiling = reference_storage["optimistic_rows"]
                     launch_options["hash_row_ceiling"] = ceiling
                     attempt["profile_hash_row_ceiling"] = ceiling
@@ -4383,6 +4425,28 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["admitted_batches"] = batches
             if "external_trial" in report:
                 attempt["external_trial"] = report["external_trial"]
+            if resident_control is not None:
+                planes = _fixed_coordinate_planes(report, attempt.get("cyclic_phase_rank"))
+                if (reason != "PROFILE_HASH_FOOTPRINT" or report.get("status") != "INCOMPLETE"
+                        or sizes != tuple(resident_control["layer_sizes"]) or "external_trial" in report
+                        or report.get("graph_digest") != graph.digest() or not planes
+                        or planes != resident_control["fixed_domain"] or monotonic() > deadline
+                        or not geometry or not attempt.get("admitted_queue_capacities")
+                        or not attempt.get("admitted_batches") or attempt.get("comparison_excluded")):
+                    attempt["comparison_excluded"] = "RESIDENT_LAYOUT_PREFIX_UNVERIFIED"
+                    break
+                attempt.update(scope="COMMITTED_PREFIX", layer_sizes=list(sizes), fixed_domain=planes,
+                               checkpoint_layer_sizes=list(sizes), native_seconds=_seconds(report.get("bfs_seconds")))
+                committed = _committed_times(report, sizes)
+                if committed:
+                    stamps[candidate] = committed
+                comparison = _coordinate_layout_comparison(attempt, resident_control, evidence, stamps)
+                evidence["coordinate_layout_comparisons"] = {candidate: comparison}
+                if not isinstance(comparison, dict):
+                    attempt["comparison_excluded"] = comparison
+                    break
+                _bind_selected_pilot(evidence, attempt)
+                return finish(candidate)
             if index == 0 and candidate == storage_probe and report.get("status") == "INCOMPLETE":
                 proof = _hash_storage_proof(reference_storage, sizes)
                 footprint_stop = reason == "PROFILE_HASH_FOOTPRINT"
@@ -4390,8 +4454,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     raise RuntimeError("INVALID_HASH_FOOTPRINT_STOP")
                 planes = attempt.get("fixed_domain") or {}
                 if (proof and (footprint_stop or capped or reason in _TIME_REASONS)
-                        and 1 < len(sizes) <= depth + 1 and "external_trial" not in report
-                        and report.get("graph_digest") == graph.digest()
+                        and 1 < len(sizes) <= attempt.get("capacity_depth", depth) + 1
+                        and "external_trial" not in report and report.get("graph_digest") == graph.digest()
                         and planes.get("scope") == "RESIDENT_COORDINATE_PLANES"
                         and sum(sizes) <= planes["domain"] and geometry
                         and len(geometry) == len(planes["owners"]) == len(proof["total_bytes_by_rank"])
@@ -4407,6 +4471,22 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                     unmeasured_baseline=dict(candidate=base, reason="HASH_STORAGE_LOWER_BOUND"),
                                     final_round_skipped="HASH_STORAGE_LOWER_BOUND")
                     _bind_selected_pilot(evidence, attempt)
+                    partner = next((key for key in order[index + 1:] if DENSE_LAYOUT_CONTROLS.get(key) == candidate
+                                    and ((recipes.get(key) or {}).get("coordinate_proposal") or {}).get(
+                                        "model_target") == "AFFINE_INTERVAL_CROSSINGS"), None)
+                    if footprint_stop and partner and partner not in reusable:
+                        from .pilot_value import layout_probe_value
+
+                        committed = _committed_times(report, sizes)
+                        attempt.update(native_seconds=_seconds(report.get("bfs_seconds")), layer_sizes=list(sizes))
+                        value = layout_probe_value(sizes, committed, planes["domain"],
+                                                   attempt["wall_seconds"], deadline - monotonic())
+                        evidence["resident_layout_offer"] = dict(value, candidate=partner, control=candidate)
+                        if value["probe"] and attempt["native_seconds"]:
+                            resident_control = attempt
+                            stamps[candidate] = committed
+                            order[index + 1:] = [partner]
+                            continue
                     return finish(candidate)
             resident = None
             if (recovery_depth is not None and report.get("status") == "INCOMPLETE"
@@ -4523,11 +4603,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 return finish(base)
             if (states < _MIN_WORK and not small_stop) or monotonic() > deadline:
                 continue
-            committed = report.get("layer_committed_seconds") or ()
+            committed = _committed_times(report, sizes)
             commit = None
-            if len(committed) == len(sizes) and all(
-                type(value) in (int, float) and isfinite(value) for value in committed
-            ) and all(previous <= following for previous, following in zip(committed, committed[1:])):
+            if committed:
                 commit = _seconds(committed[-1] - committed[0])
                 if commit is not None:
                     stamps[candidate] = committed
@@ -4700,6 +4778,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 completed_candidate_layer_sizes=list(sizes), matched_layer_sizes=list(sizes),
                                 final_round_skipped=small_stop)
                 return finish(candidate)
+    if resident_control is not None:
+        # Timeout, refusal or insufficient matched evidence leaves the
+        # independently admitted capacity proof and canonical plan intact.
+        return finish(resident_control["candidate"])
     for candidate in archive_reductions.intersection(reports):
         attempt = reports[candidate]
         if (base in archive_reductions or not reports.get(base, {}).get("archive_pilot_output_verified")
@@ -5375,6 +5457,13 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
                 if group.issubset(candidates) and len(group) <= slots < len(group | {placement}):
                     placement = None
                     break
+    if preset == "balanced":
+        partner = next((k for k in candidates if k in DENSE_LAYOUT_CONTROLS
+                        and DENSE_LAYOUT_CONTROLS[k] in candidates
+                        and (((dense_recipes or {}).get(k) or {}).get("coordinate_proposal") or {}).get(
+                            "model_target") == "AFFINE_INTERVAL_CROSSINGS"), None)
+        if partner:
+            order = (partner, *order)
     if preset == "balanced" and DENSE_PHASE_INTERVAL_ARM in candidates:
         # A sampled cut qualifies one matched pair. Neither timing nor
         # reachability is inferred from the sampled positions.

@@ -419,7 +419,10 @@ def coordinate_dense_recipes(codec):
     """Finite executable generation/frontier products for a negotiated exact codec."""
     if codec in RESIDUE_COORDINATES:
         direct = DenseTraversalRecipe(codec.candidate, codec, "direct")
-        return {plan.candidate: plan for plan in (direct, _normal_geometry_recipe(direct))}
+        interval = replace(direct, candidate=direct.candidate + "_interval",
+                           owner_layout="mixed-rank-interval", coordinate_control=direct.candidate)
+        return {plan.candidate: plan for plan in (direct, interval, _normal_geometry_recipe(direct),
+                                                   _normal_geometry_recipe(interval))}
     templates = (
         DenseTraversalRecipe(codec.candidate, codec, None),
         DenseTraversalRecipe(f"{codec.candidate}_materialized", codec, "materialized"),
@@ -441,6 +444,14 @@ def coordinate_dense_recipes(codec):
                 DenseTraversalRecipe(f"{base}_pull_grouped", codec, "direct", operator=operator,
                                      expansion="xor-pull-auto", execution_control=f"{base}_pull", grouped_pull=True),
             )
+    if codec in AFFINE_NATIVE_COORDINATES:
+        # Keep the same generated operator, frontier and route geometry
+        # on both sides. Only the logical partition may change.
+        templates += tuple(
+            replace(plan, candidate=plan.candidate + "_interval", generation="direct",
+                    coordinate_control=plan.candidate, owner_layout="mixed-rank-interval")
+            for plan in templates if plan.expansion == "push" and plan.generation != "materialized"
+            and plan.frontier_bits == 3 and not plan.color_control)
     if codec == CYCLIC_PHASE_COORDINATES:
         templates += (DenseTraversalRecipe(DENSE_PHASE_INTERVAL_ARM, codec, "direct",
                                            coordinate_control=codec.candidate,
@@ -472,6 +483,7 @@ DENSE_LAYOUT_CONTROLS = {
 }
 
 BITMAP_MIXED_INTERVAL_ABI = "bitmap_dense_mixed_rank_interval_v1"
+BITMAP_AFFINE_INTERVAL_ABI = "bitmap_dense_affine_interval_v1"
 BITMAP_WEIGHTED_INTERVAL_ABI = "bitmap_dense_weighted_interval_v1"
 BITMAP_WEIGHTED_GENERATION_ABI = "bitmap_dense_weighted_generation_v1"
 BITMAP_WEIGHTED_ADJACENT_ABI = "bitmap_dense_weighted_adjacent_v1"
@@ -1483,6 +1495,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
             save_all_states=save_all_states, diagnostics=diagnostics, certificate=certificate,
             metadata_bytes=metadata + 8 * _affine_transition_words(coordinates),
             storage_refusal="MODULAR_BOX_AND_PROGRAM_EXCEED_RANK_VRAM",
+            rank_nodes=topology[1] if topology else None,
+            check=_coordinate_analysis_check(deadline, "AFFINE_OWNER_ANALYSIS_DEADLINE"),
         )
     compilation = None
     if bridge is not None:
@@ -1509,6 +1523,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         save_all_states=save_all_states, diagnostics=diagnostics,
         storage_refusal="AFFINE_PLANES_EXCEED_RANK_VRAM", certificate=certificate,
         metadata_bytes=0 if bridge is None else bridge.metadata_floor_bytes, compilation=compilation,
+        rank_nodes=topology[1] if topology else None,
+        check=_coordinate_analysis_check(deadline, "AFFINE_OWNER_ANALYSIS_DEADLINE"),
     )
     if canonical is None:
         return canonical
@@ -1898,7 +1914,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                                   if _sparse_generation_available(certificate, capabilities, env) else None),
     }
     for template in templates.values():
-        if template.operator is None:
+        if template.operator is None or template.owner_layout != "cyclic":
             continue
         program = programs.get(template.operator)
         if program is None:
@@ -1961,6 +1977,33 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
             "status": "EXCLUDED", "reason": ("LOCAL_MATERIALIZED_COORDINATES_UNSUPPORTED" if local else
                                                 "EXPLICIT_DIRECT_RANK" if direct else "DUPLICATE_PRIMARY_RECIPE"),
         }
+    if (codec in AFFINE_NATIVE_COORDINATES and not local and not save_all_states
+            and capabilities.get(BITMAP_AFFINE_INTERVAL_ABI) is True
+            and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is True
+            and MIXED_INTERVAL_ENV not in env and env.get("MGBFS_DENSE_XOR_PULL") in (None, "0")):
+        from .owner_layout_evidence import affine_owner_bounds
+
+        # Keep the native proof and prefer no new probe if analysis expires.
+        try:
+            forecast = affine_owner_bounds(certificate, world, rank_nodes=rank_nodes, check=check)
+        except _CoordinateAnalysisExpired:
+            forecast = None
+        if diagnostics is not None:
+            diagnostics["affine_owner_bounds"] = forecast
+        if forecast and forecast["qualifies"]:
+            for control, _ in tuple(raw):
+                key = control.candidate + "_interval"
+                program = control.operator_certificate
+                if (key not in templates or control.generation != "direct"
+                        or program is not None and program.get("mixed_rank_action") is not True):
+                    continue
+                # The affine origin has certified ordinal 0 on both maps.
+                plan = replace(control, candidate=key, owner_layout="mixed-rank-interval",
+                               coordinate_control=control.candidate,
+                               proposal=dict(model_target="AFFINE_INTERVAL_CROSSINGS",
+                                             bounds=forecast, model_status="SCHEDULING_ONLY",
+                                             actual_generation=program["mode"] if program else "MIXED_AFFINE_PUSH"))
+                raw.append((plan, plan.lower(memory)))
     if preset == "maxmemory":
         # A storage preset must not force every exact coordinate program onto
         # the small-capacity route queue. Reuse its certified semantic program
