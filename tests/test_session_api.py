@@ -3179,6 +3179,25 @@ def test_hash_workspace_proposal_reduces_constrained_queues_without_growing_peer
     assert smaller_hash_geometry(report, arm, 4, {})[0] is None
 
 
+def test_recovery_distinguishes_bitmap_route_allocations_without_repeating_aliases():
+    from multigpubfs.capacity_recovery import recovery_candidates
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory
+
+    def bitmap(preset="maxmemory", **options):
+        return TraversalArm(TraversalMemory("permutation_bitmap", "batch", "default", options),
+                            preset, 1 << 22)
+
+    arms = dict(original=bitmap(), alias=bitmap(), different_policy=bitmap("balanced"),
+                capped=bitmap(queue_capacity=256), same_cap=bitmap(queue_capacity=256),
+                batched=bitmap(_batch=512), sharded=bitmap(shards=2))
+    admitted = dict.fromkeys(arms, True)
+    assert recovery_candidates("original", arms, admitted, {}) == [
+        "different_policy", "capped", "batched", "sharded"]
+    admitted["capped"] = False
+    assert recovery_candidates("original", arms, admitted, {}) == [
+        "different_policy", "same_cap", "batched", "sharded"]
+
+
 def test_series_limit_tries_a_different_lookup_before_relocating_the_same_index():
     from dataclasses import replace
     from multigpubfs.capacity_recovery import recovery_candidates

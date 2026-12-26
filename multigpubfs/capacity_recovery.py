@@ -97,9 +97,14 @@ def _storage(key, arm):
     if key in COLD_HISTORY_MEDIA:
         return ("cold", COLD_HISTORY_MEDIA[key])
     if mem.backend == "permutation_bitmap":
-        layout = mem.launch_options.get("bitmap_owner_layout")
+        # The route preset controls the implicit queue even when there is
+        # no explicit cap. Equal history planes do not imply equal scratch
+        # requirements. Use the resolved launch, not the recipe label.
+        options = mem.launch_options
+        layout = options.get("bitmap_owner_layout")
         return ("bitmap", arm.rank_domain, worker.dense_color_bits or "3",
-                mem.launch_options.get("bitmap_frontier"), str(layout))
+                options.get("bitmap_frontier"), str(layout), arm.preset,
+                options.get("shards"), options.get("_batch"), options.get("queue_capacity"))
     # Generation, transport and peer filtering alone do not increase capacity.
     return ("hash", arm.preset, mem.strategy, worker.affine_packed,
             bool(mem.launch_options.get("resident_alphabet8")), worker.hash_index_host_bytes,
