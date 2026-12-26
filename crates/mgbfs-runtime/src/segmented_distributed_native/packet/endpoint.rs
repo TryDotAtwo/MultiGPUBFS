@@ -49,6 +49,125 @@ enum Phase {
     Fixed,
 }
 
+#[repr(C)]
+struct Schedule {
+    active: *mut u32,
+    capacity: u32,
+    threads: u32,
+}
+
+type ScheduleLaunch = unsafe extern "C" fn(
+    *const DenseProductRankArgs,
+    *const u64,
+    u32,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+    *const Schedule,
+    *mut Geometry,
+    *const c_void,
+) -> i32;
+
+#[derive(Default)]
+struct Widths {
+    active: Vec<u32>,
+    collected: bool,
+    pending: Vec<u32>,
+    incumbent: u32,
+    challenger: u32,
+    tested: Vec<u32>,
+}
+
+impl Widths {
+    // Rank every valid, distinct granularity. Occupancy prices parallel
+    // supply; a tie prefers more independently schedulable CTAs. Lower
+    // supply is not a correctness exclusion.
+    fn rank(&mut self, g: Geometry, parents: u32) {
+        let mut choices = Vec::new();
+        let useful_warps = 1 + (parents - 1) / g.warp;
+        for (i, &per_sm) in self.active.iter().enumerate() {
+            let warps = i as u32 + 1;
+            let t = warps * g.warp;
+            if per_sm == 0 || warps > useful_warps || t == g.compact {
+                continue;
+            }
+            let blocks = (1 + (parents - 1) / t).min(g.max_grid);
+            let lanes = (u64::from(blocks).min(u64::from(g.sm) * u64::from(per_sm)) * u64::from(t))
+                .min(u64::from(parents));
+            choices.push((lanes, g.sm.min(blocks), std::cmp::Reverse(t)));
+        }
+        choices.sort_unstable();
+        self.pending = choices.into_iter().map(|x| x.2 .0).collect();
+        self.incumbent = g.compact;
+        self.collected = true;
+    }
+
+    fn prepare(&mut self, scheduled: bool, full: bool, cross: bool) -> Schedule {
+        let request = scheduled && full && !self.collected && !self.active.is_empty();
+        Schedule {
+            active: if request {
+                self.active.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
+            capacity: if request { self.active.len() as u32 } else { 0 },
+            threads: if !full {
+                0
+            } else if cross {
+                self.challenger
+            } else {
+                self.incumbent
+            },
+        }
+    }
+
+    fn accept(
+        &mut self,
+        g: Geometry,
+        full: bool,
+        parents: u32,
+        schedule: Option<Schedule>,
+    ) -> Result<()> {
+        if !full || self.collected {
+            return Ok(());
+        }
+        match schedule {
+            Some(plan) if plan.capacity != 0 => {
+                if plan.capacity != g.max_threads / g.warp || g.threads != g.compact {
+                    return Err("SEGMENT_PACKET_ENDPOINT_PROFILE_CHANGED".into());
+                }
+                self.rank(g, parents);
+            }
+            Some(_) => self.active.resize((g.max_threads / g.warp) as usize, 0),
+            None => {
+                self.incumbent = g.compact;
+                if g.wide != g.compact {
+                    self.pending.push(g.wide);
+                }
+                self.collected = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Round {
+    fn propose(&mut self, available: u64, extra: u64) {
+        self.phase = Phase::Fixed;
+        self.issued = 0;
+        let planned = CROSS.len() as u64;
+        let deploy = available.saturating_sub(planned + extra);
+        let cost = self.record_ns.saturating_mul(planned);
+        if passes(self.control, deploy, cost) {
+            if let Some(candidate) = self.widths.pending.pop() {
+                self.widths.challenger = candidate;
+                self.phase = Phase::Cross;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Round {
     phase: Phase,
@@ -57,7 +176,7 @@ struct Round {
     control: [u64; SUPPORT],
     cross: [u64; CROSS.len()],
     record_ns: u64,
-    wide: bool,
+    widths: Widths,
     verify_selection: bool,
 }
 
@@ -73,7 +192,7 @@ struct State {
     round: Round,
     timers: [Option<RouteTiming>; 2],
     pending: [Option<Pending>; 2],
-    calls: [u64; 2],
+    calls: std::collections::BTreeMap<u32, u64>,
     observed: u64,
     comparisons: u64,
     promotions: u64,
@@ -84,6 +203,7 @@ struct State {
 
 pub(super) struct Dispatch {
     launch: Launch,
+    schedule: Option<ScheduleLaunch>,
     state: RefCell<State>,
 }
 
@@ -112,7 +232,7 @@ fn passes(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> bool {
     pair.iter().all(|&t| t != 0) && gain > cost
 }
 
-fn choose_wide(times: [u64; CROSS.len()]) -> bool {
+fn choose_challenger(times: [u64; CROSS.len()]) -> bool {
     let [a0, b0, b1, a1] = times;
     b0 != 0 && b1 != 0 && b0 < a0 && b1 < a1
 }
@@ -139,7 +259,15 @@ impl Dispatch {
                 b"mgbfs_segmented_endpoint_launch_v1\0".as_ptr().cast(),
             )
         };
+        let schedule = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_segmented_endpoint_schedule_v1\0".as_ptr().cast(),
+            )
+        };
         (!symbol.is_null()).then(|| Self {
+            schedule: (!schedule.is_null())
+                .then(|| unsafe { std::mem::transmute::<*mut c_void, ScheduleLaunch>(schedule) }),
             launch: unsafe { std::mem::transmute::<*mut c_void, Launch>(symbol) },
             state: RefCell::default(),
         })
@@ -158,7 +286,7 @@ impl Dispatch {
     pub(super) fn report(&self) -> serde_json::Value {
         let s = self.state.borrow();
         serde_json::json!({
-            "compact_launches": s.calls[0], "wide_launches": s.calls[1],
+            "launches_by_threads": s.calls, "full_profile": self.schedule.is_some(),
             "gpu_observations": s.observed, "crossovers": s.comparisons,
             "promotions": s.promotions, "retries": s.restarts,
             "last_launch": s.last.record(), "last_comparison": s.decision,
@@ -189,12 +317,17 @@ impl Dispatch {
         };
         let index = r.issued;
         let probing = !calibration && full > 0 && index < n;
-        let wide = full > 0
-            && !calibration
-            && (r.wide || (probing && r.phase == Phase::Cross && CROSS[index]));
+        let cross = probing && r.phase == Phase::Cross && CROSS[index];
         let applied = full > 0 && !calibration && r.verify_selection;
         let timed = probing && r.phase != Phase::Host;
         let stamp = probing.then(Instant::now);
+        let full_sample = full > 0 && !calibration;
+        let schedule = s
+            .round
+            .widths
+            .prepare(self.schedule.is_some(), full_sample, cross);
+        let wide = schedule.threads != 0 && schedule.threads != s.last.compact;
+
         if timed {
             if s.timers[slot].is_none() {
                 s.timers[slot] = Some(RouteTiming::new(device)?);
@@ -204,23 +337,50 @@ impl Dispatch {
         let mut host_cost = stamp.map_or(0, elapsed);
         let mut geometry = Geometry::default();
         let started = probing.then(Instant::now);
-        let status = unsafe {
-            (self.launch)(
-                product,
-                ends,
-                mixed.into(),
-                scratch,
-                bytes,
-                rows,
-                stream.ptr,
-                wide.into(),
-                &mut geometry,
-            )
+        let status = if let Some(schedule_fn) = self.schedule {
+            let claim_ptr: *const c_void = std::ptr::null();
+            unsafe {
+                schedule_fn(
+                    product,
+                    ends,
+                    mixed.into(),
+                    scratch,
+                    bytes,
+                    rows,
+                    stream.ptr,
+                    &schedule,
+                    &mut geometry,
+                    claim_ptr,
+                )
+            }
+        } else {
+            unsafe {
+                (self.launch)(
+                    product,
+                    ends,
+                    mixed.into(),
+                    scratch,
+                    bytes,
+                    rows,
+                    stream.ptr,
+                    wide.into(),
+                    &mut geometry,
+                )
+            }
         };
         if status != 0 {
             return Err(format!("SEGMENT_PACKET_ENDPOINT_LAUNCH_{status}"));
         }
-        s.calls[usize::from(wide)] += 1;
+        if schedule.threads != 0 && schedule.threads != geometry.threads {
+            return Err("SEGMENT_PACKET_ENDPOINT_WIDTH_MISMATCH".into());
+        }
+        s.round.widths.accept(
+            geometry,
+            full_sample,
+            product.base.parents,
+            self.schedule.map(|_| schedule),
+        )?;
+        *s.calls.entry(geometry.threads).or_default() += 1;
         s.last = geometry;
         if applied {
             if let Some(ref mut decision) = s.decision {
@@ -262,7 +422,7 @@ impl Dispatch {
         let Some(p) = s.pending[slot].take() else {
             return Ok(());
         };
-        if p.geometry.compact == p.geometry.wide {
+        if p.geometry.compact == p.geometry.wide && self.schedule.is_none() {
             s.round.phase = Phase::Fixed;
             s.pending = [None, None];
             return Ok(());
@@ -296,38 +456,37 @@ impl Dispatch {
         if phase == Phase::Control {
             r.control[i] = ns;
             if i + 1 == SUPPORT {
-                let planned = CROSS.len() as u64;
-                let deploy = available.saturating_sub(planned + extra);
-                r.phase = if passes(r.control, deploy, r.record_ns.saturating_mul(planned)) {
-                    Phase::Cross
-                } else {
-                    Phase::Fixed
-                };
-                r.issued = 0;
+                r.propose(available, extra);
             }
         } else if phase == Phase::Cross {
             r.cross[i] = ns;
             if i + 1 == CROSS.len() {
-                r.wide = available > 0 && choose_wide(r.cross);
-                r.phase = Phase::Fixed;
-                r.verify_selection = true;
-                let wide = r.wide;
-                let selected = if wide {
-                    p.geometry.wide
-                } else {
-                    p.geometry.compact
-                };
+                let chosen = available > 0 && choose_challenger(r.cross);
+                let old = r.widths.incumbent;
+                let other = r.widths.challenger;
+                r.widths.tested.push(other);
+                let selected = if chosen { other } else { old };
                 let evidence = serde_json::json!({
                     "scope": "same_rank_range_full_tiles",
                     "geometry": p.geometry.record(), "parents": parents,
                     "readiness_ns": r.span, "control_gpu_ns": r.control,
                     "abba_gpu_ns": r.cross, "max_observation_host_ns": r.record_ns,
                     "remaining_unissued_full_tiles": available,
+                    "incumbent": old, "challenger": other,
+                    "tried_in_range": r.widths.tested, "blocks_per_sm_by_warps": r.widths.active,
                     "chosen_threads": selected,
                     "chosen_blocks": (1 + (parents - 1) / selected).min(p.geometry.max_grid),
                 });
+                r.widths.incumbent = selected;
+                r.verify_selection = true;
+                r.control = if chosen {
+                    [r.cross[1], r.cross[2]]
+                } else {
+                    [r.cross[0], r.cross[3]]
+                };
+                r.propose(available, extra);
                 s.comparisons += 1;
-                s.promotions += u64::from(wide);
+                s.promotions += u64::from(chosen);
                 s.decision = Some(evidence);
             }
         }
@@ -338,6 +497,27 @@ impl Dispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_table_keeps_intermediate_widths_and_reprices_the_next_pair() {
+        let g = Geometry {
+            sm: 2,
+            warp: 32,
+            max_grid: u32::MAX,
+            compact: 32,
+            ..Geometry::default()
+        };
+        let mut round = Round::default();
+        round.widths.active = vec![12, 6, 4, 3, 0, 1];
+        round.widths.rank(g, 4096);
+        assert_eq!(round.widths.pending, [192, 128, 96, 64]);
+        round.control = [20, 110];
+        round.propose(100, 1);
+        assert_eq!(round.widths.challenger, 64);
+        round.propose(CROSS.len() as u64 + 1, 1);
+        assert!(round.phase == Phase::Fixed);
+        assert_eq!(round.widths.pending, [192, 128, 96]);
+    }
 
     #[test]
     fn observation_value_pays_for_both_orders_and_the_unissued_horizon() {
@@ -351,9 +531,9 @@ mod tests {
 
     #[test]
     fn neither_monotone_drift_nor_one_outlier_changes_the_fallback() {
-        assert!(!choose_wide([8, 7, 6, 5]));
-        assert!(!choose_wide([5, 6, 7, 8]));
-        assert!(!choose_wide([9, 1, 8, 7]));
-        assert!(choose_wide([9, 8, 5, 7]));
+        assert!(!choose_challenger([8, 7, 6, 5]));
+        assert!(!choose_challenger([5, 6, 7, 8]));
+        assert!(!choose_challenger([9, 1, 8, 7]));
+        assert!(choose_challenger([9, 8, 5, 7]));
     }
 }
