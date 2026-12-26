@@ -148,6 +148,8 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
     if resident:
         cluster.launch_rank = lambda *args: pytest.fail("unexpected native launch")
     envs = dict.fromkeys(('balanced_default', 'capacity_default'), {'MGBFS_EXPERIMENTAL_SEGMENTED24': '1'})
+    if compare == 'retained':
+        envs['third'] = envs['balanced_default']
     domains = {}
     if direct:
         del envs['capacity_default']
@@ -376,11 +378,15 @@ def test_first_direct_archive_requires_a_complete_local_export(tmp_path, monkeyp
     assert not execution_selection.confirms_execution(dict(proof, requested_result_contract='LAYER_COUNTS'), report)
 
 
-def test_external_balanced_counts_uses_only_fresh_full_winner(tmp_path, monkeypatch):
+@pytest.mark.parametrize('compare', [True, 'retained'])
+def test_external_balanced_counts_uses_only_fresh_full_winner(tmp_path, monkeypatch, compare):
     graph, output, choice, launches, broadcast = _select_counts(
-        tmp_path, monkeypatch, 'balanced', 131101, False, False, compare=True)
+        tmp_path, monkeypatch, 'balanced', 131101, False, False, compare=compare)
     assert launches == ['balanced_default', 'capacity_default']
     proof, held = choice['evidence'], choice['completed_counts']
+    if compare == 'retained':
+        assert proof['final_round_skipped'] == 'RETAINED_EXACT_COUNTS'
+        assert proof['screening_deferred_candidates'] == ['third']
     assert proof['status'] == 'MEASURED' and proof['scope'] == 'FULL_BFS'
     assert proof['selected'] == 'capacity_default' and proof['selected_external_trial'] == 1
     assert 'states_json' not in json.dumps(broadcast)

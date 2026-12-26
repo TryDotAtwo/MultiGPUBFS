@@ -5651,9 +5651,12 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     if (capture_counts is not None and not save_all_states and pilot_depth is None
             and not admitted_fallback and (first_probe is None or first_probe in fixed_orbits)):
         early_arenas = tuple(k for k in fixed_orbits if k in candidates and not groups.get(k))
+    retained_screen = (retained_counts if preset == "balanced" and not save_all_states
+                       and not admitted_fallback and pilot_depth is None and first_probe is None else None)
     if (len(candidates) <= _FINAL_PILOT_COUNT and not has_certified_extension) or deadline - started < 10:
         selected, evidence = _compare_execution(graph, candidates, preset, deadline, launch,
-                                                pilot_depth=pilot_depth, early_arenas=early_arenas, **options)
+                                                pilot_depth=pilot_depth, early_arenas=early_arenas,
+                                                retained_screen=retained_screen, **options)
         return _keep_dormant_mixed_pull(preset, selected, evidence)
 
     placement = None
@@ -5711,8 +5714,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         pressure_screen=pressure,
         portfolio_deadline=deadline if bounded_screen and not product_screen else None,
         single_round_placement=placement,
-        retained_screen=(retained_counts if preset == "balanced" and not save_all_states
-                         and not admitted_fallback and pilot_depth is None and first_probe is None else None),
+        retained_screen=retained_screen,
         early_arenas=() if product_screen else early_arenas,
         adaptive_cold_screen=(preset == "balanced" and not save_all_states and not has_certified_extension
                               and not product_screen and first_probe not in candidates),

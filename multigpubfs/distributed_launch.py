@@ -1089,6 +1089,20 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 )
                 return True
 
+            def retained_counts(selection):
+                # Only the coordinator owns the snapshots. A fast timing
+                # alone cannot eliminate a production launch. Bind this
+                # decision to the same trial used by publication below.
+                if fastest is None:
+                    return False
+                _, key, index, reports = fastest
+                if (len(reports) != world or not 0 <= index < len(trial_plans)
+                        or _measured_counts_trial(selection, key, index, preset) is None):
+                    return False
+                plan, backend = trial_plans[index]
+                return bool(plan and backend and all(
+                    r.get('backend') == backend and r.get('_execution_counts') for r in reports))
+
             # The cohort path returns unused budget to the rest of the catalog
             # instead of splitting a cold startup into short screening rounds.
             compare = _compare_execution if schedule else choose_execution
@@ -1097,6 +1111,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                             adaptive_layout_screen=retain_winner and preset == 'balanced'))
             if retain_counts:
                 options['capture_archive' if save_all_states else 'capture_counts'] = capture_counts
+                if retain_winner and preset == 'balanced' and not schedule:
+                    options['retained_counts'] = retained_counts
                 # An archive trial can start before the communicator is
                 # warm. Use the same per-rank cold snapshot as admission.
                 if save_all_states and not schedule and len(cold) == world:
