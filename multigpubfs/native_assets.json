@@ -2684,6 +2684,24 @@
       "size": 1652701,
       "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-pip-20261121-v41/native-executable.tar.gz"
     },
+    "native-executable-603662d06bf6": {
+      "build": {
+        "controller_run": 51980350019,
+        "packaged_sha256": "f7a34a4c637f94472c930c4a3df2995ad43cb09fc8465ebf113d744f4b9875f9",
+        "scope": "Shared Rust executable from the paired controller input. Existing CUDA images unchanged.",
+        "source_commit": "603662d06bf6e0eced112579ae0422d4c401cca7"
+      },
+      "files": {
+        "bin/mgbfs": {
+          "mode": 493,
+          "sha256": "f7a34a4c637f94472c930c4a3df2995ad43cb09fc8465ebf113d744f4b9875f9",
+          "size": 8088064
+        }
+      },
+      "sha256": "c5027bb9cefd83ccf5b5ae962e8a2ce1adc1845701acaf9a9efcd5f57d5ba2e3",
+      "size": 2798658,
+      "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-cli-603662d06bf6/native-executable-603662d06bf6.tar.gz"
+    },
     "native-executable-7fd457fa2ff7": {
       "build": {
         "actions_wheel": {
@@ -4082,7 +4100,7 @@
   "diagnostics": {},
   "driver_minimum": 12000,
   "executable": "native-executable",
-  "id": "native-runtime-20261226-dev76",
+  "id": "native-runtime-cli-603662d06bf6",
   "native_metadata": {
     "bundled_runtime": [
       {
@@ -4154,16 +4172,16 @@
   "runtime_profiles": {
     "cuda-sm86-8eb0bbd04b18-8eb0bbd04b18": {
       "diagnostics": {},
-      "executable": "native-executable-sm86-8eb0bbd04b18",
+      "executable": "native-executable-603662d06bf6",
       "native_metadata": {
-        "native_binary_source_commit": "8eb0bbd04b18bf556ef4262498af207bfe856bcf"
+        "native_binary_source_commit": "603662d06bf6e0eced112579ae0422d4c401cca7"
       }
     },
     "cuda-universal-8eb0bbd04b18-8eb0bbd04b18": {
       "diagnostics": {},
-      "executable": "native-executable-universal-8eb0bbd04b18",
+      "executable": "native-executable-603662d06bf6",
       "native_metadata": {
-        "native_binary_source_commit": "8eb0bbd04b18bf556ef4262498af207bfe856bcf"
+        "native_binary_source_commit": "603662d06bf6e0eced112579ae0422d4c401cca7"
       }
     }
   },
