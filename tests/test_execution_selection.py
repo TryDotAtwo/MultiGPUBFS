@@ -781,8 +781,13 @@ def test_capacity_screen_survives_finalist_timeouts_but_not_a_new_arena_refusal(
 
 
 @pytest.mark.parametrize("seconds", [8, 110])
-def test_cluster_certified_screen_budget_can_reach_later_work(seconds):
+def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypatch):
+    from multigpubfs import execution_selection
     from multigpubfs.distributed_launch import _execution_pilot_bound
+
+    # A committed prefix cannot take less wall time than its native work.
+    clock = [0.]
+    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
 
     start = list(range(13))
     moves = []
@@ -802,10 +807,11 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds):
         time = {"plain": 0.13, "challenger": 0.15}[key]
         if depth > screen:
             time = {"plain": 7.0, "challenger": 4.0}[key]
+        clock[0] += time
         return dict(_prefix_report(depth, time), layer_sizes=list(certified[:depth + 1]))
 
     winner, evidence = choose_execution(
-        graph, ("plain", "challenger"), "balanced", monotonic() + seconds, launch,
+        graph, ("plain", "challenger"), "balanced", clock[0] + seconds, launch,
         pilot_depth=screen, pilot_layer_sizes=certified,
     )
     assert calls[:2] == [("plain", screen), ("challenger", screen)]
@@ -2993,9 +2999,10 @@ def test_extended_budget_leaves_time_for_all_three_candidates(monkeypatch):
         clock[0] = phase_end
         return _prefix_report(depth, 1.0)
 
-    choose_execution(_binary_graph(), ("generic", "dense", "orbit"), "balanced",
-                     execution_selection.automatic_selection_seconds(None), launch, pilot_depth=23)
-    assert stops == pytest.approx([36.5, 36.5, 36.5])
+    arms = ("generic", "dense", "orbit")
+    budget = execution_selection.automatic_selection_seconds(None)
+    choose_execution(_binary_graph(), arms, "balanced", budget, launch, pilot_depth=23)
+    assert stops == pytest.approx([budget / len(arms)] * len(arms))
     assert execution_selection.automatic_selection_seconds(30) == 10
 
 def test_screening_can_promote_a_candidate_beyond_the_first_three():

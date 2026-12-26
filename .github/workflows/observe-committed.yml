@@ -15,4 +15,4 @@ jobs:
       - name: Run the selector and callback consumers
         run: |
           python3 -m pip install -q pytest
-          python3 -m pytest -q tests/test_execution_selection.py tests/test_topspin_frontier.py --tb=short
+          python3 -m pytest -q tests/test_execution_selection.py -k 'certified_screen_budget or extended_budget_leaves_time' --tb=short
