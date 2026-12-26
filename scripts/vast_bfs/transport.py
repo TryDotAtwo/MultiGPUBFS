@@ -108,7 +108,8 @@ def write_evidence(raw, output, mode):
         raise ValueError("wrong workload result")
     if mode == "gpu" and status["phase"] == "finished":
         manifest = json.loads(records["comparison.json"])
-        for preset in ("maxmemory", "balanced"):
+        from worker import PRESETS
+        for preset in PRESETS:
             for stage in ("before", "after"):
                 key = f"{stage}-{preset}"
                 if key not in manifest or f"{stage}/ut-4-53-{preset}.json" not in records:

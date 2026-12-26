@@ -13,11 +13,14 @@ from provider import (API, GITHUB, VAST, POLL, RESERVE, REPO, choose, cost, endp
                       number, owned, posted_charge, release, seconds, shape)
 from transport import Remote, signed_input
 
-# 4 traversals of up to 600s, up to 110s selection each, warmups and
-# provisioning. The final three minutes are for retrieving partial results.
-LEASE_SECONDS = 64 * 60
+from worker import BOTH, PRESETS, TRAVERSAL_LIMIT
+
 FETCH = 180
 PROVISION = 600
+# The previous 64-minute ceiling covered four traversals at 600 s plus
+# 110 s of selection each. Keep the same non-traversal allowance.
+SETUP_LIMIT = 64 * 60 - PROVISION - FETCH - 4 * (600 + 110)
+LEASE_SECONDS = PROVISION + FETCH + SETUP_LIMIT + len(BOTH) * len(PRESETS) * (TRAVERSAL_LIMIT + 110)
 OBSERVE_LATE_CREATE = 90
 MAX_RUN_USD = Decimal("1")
 ARMED = "Hold the independent cleanup deadline"

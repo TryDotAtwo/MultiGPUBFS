@@ -11,7 +11,8 @@ import time
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "evidence"
 BOTH = ("before", "after")
-PRESETS = ("maxmemory", "balanced")
+PRESETS = ("balanced",)
+TRAVERSAL_LIMIT = 600
 
 
 def run(args, end, **kwargs):
@@ -100,7 +101,7 @@ if admitted.get("current") is not True or sum(oracle(4,3,729))!=729:
     raise RuntimeError(str(excluded))
 cap = _native_key_info(native, os.environ)
 diag = {}
-arm = automatic_affine_coordinates(g, "maxmemory", cap, {}, {}, lambda: inventory,
+arm = automatic_affine_coordinates(g, "balanced", cap, {}, {}, lambda: inventory,
                                    adapter="matrix", compact_allowed=True, topology=(True, [0,0]),
                                    diagnostics=diag)
 if not arm:
@@ -114,7 +115,7 @@ def plan(item):
                      memory_preset=item.preset, _native_env=settings, _prepare_execution_env=True, **opts)
 all_plans = {item.recipe.candidate:item for item in (arm, *arm.alternatives)}
 pairs = [k for k, a in all_plans.items() if a.recipe.owner_layout == "mixed-rank-interval"]
-if bool(pairs) != (sys.argv[1] == "after"):
+if not pairs:
     raise RuntimeError(str(("unexpected owner catalogue", list(all_plans), diag.get("affine_owner_bounds"))))
 if pairs:
     keys = pairs + [all_plans[k].recipe.coordinate_control for k in pairs]
@@ -122,6 +123,25 @@ if pairs:
         g,native,{key:(lambda a=all_plans[key]:plan(a)) for key in keys},inventory,time.monotonic()+30)
     if not all(admissions.get(key) is True for key in keys):
         raise RuntimeError(str(("owner admission failed",exclusions)))
+    # A queue cap can only reduce a plan. Check the separate, fixed-batch
+    # planner entry point on the installed binary before paying for a host.
+    import tempfile
+    from pathlib import Path
+    from multigpubfs.distributed_launch import _execution_graph_plan
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        definition = root/"input.json"
+        definition.write_text(g.to_json())
+        for key in keys:
+            settings = plan(all_plans[key])
+            def geometry(rows=None):
+                admitted = _execution_graph_plan(native,settings,definition,root,inventory,1,rows,raise_refusal=True)
+                return [(row["batch"],row["queue_capacity"]) for row in admitted["rank_plans"]]
+            initial = geometry()
+            target = 2 * min(b for b,_ in initial)
+            expanded = geometry(target)
+            if len(expanded)!=len(inventory) or any(b!=target or q<=old[1] for (b,q),old in zip(expanded,initial)):
+                raise RuntimeError(str(("fixed batch not installed",key,initial,expanded)))
 """
     for name, env in envs.items():
         run([sys.executable, "-c", cmd, name], end, env=env, cwd=ROOT / "bench")
@@ -138,7 +158,7 @@ def paired(envs, end, cuda_sha):
             cwd = OUT / name
             cwd.mkdir(exist_ok=True)
             args = [sys.executable, str(ROOT / "bench/unitriangular.py"), "53", "--preset", preset,
-                    "--seconds", "600", "--gpus", "2"]
+                    "--seconds", str(TRAVERSAL_LIMIT), "--gpus", "2"]
             if name == "after":
                 args.extend(["--reference", str(OUT / "before")])
             run(args, end, env=envs[name], cwd=cwd)
@@ -161,6 +181,8 @@ def paired(envs, end, cuda_sha):
                 payload_bytes=(row.get("traversal_traffic") or {}).get("candidate_bytes"),
                 actual_layout=[r.get("bitmap_owner_layout", "cyclic") for r in row.get("segment_memory_by_rank") or ()],
                 layout_offer=choice.get("resident_layout_offer"), layout_comparison=choice.get("coordinate_layout_comparisons"),
+                batch_experiment=(choice.get("route_batch_experiment") or {}).get("reason"),
+                executed_batches=choice.get("production_admitted_batches"),
                 pilots=[{k: t.get(k) for k in ("candidate", "last_depth", "reason", "wall_seconds",
                                                "native_seconds", "comparison_excluded", "admission")}
                         for t in choice.get("attempts", [])])

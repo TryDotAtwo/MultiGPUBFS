@@ -7,8 +7,8 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: 1a95810fed78fbf7358b644d7621b7efade61c61
-  AFTER_SHA: ec293045f2f7e3273362e743fe993fb768281768
+  BEFORE_SHA: ec293045f2f7e3273362e743fe993fb768281768
+  AFTER_SHA: 2b5b3ca05d2c6977e992dce0e8474b4e54396b18
 jobs:
   prepare:
     environment: bfs-remote

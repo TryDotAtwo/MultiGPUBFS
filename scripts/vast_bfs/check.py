@@ -137,7 +137,7 @@ class Contracts(unittest.TestCase):
                     client.return_value.ready.return_value = True
                     client.return_value.execute.side_effect = RuntimeError("worker failure")
                     with self.assertRaisesRegex((RuntimeError, TimeoutError), "lost after commit|worker failure"):
-                        controller.provision(api, LABEL, root, root, int(time.time()) + 3600, number("1"),
+                        controller.provision(api, LABEL, root, root, int(time.time()) + controller.LEASE_SECONDS, number("1"),
                                              root / "key", "ssh-ed25519 YWJj")
                 self.assertEqual((api.creates, api.deletes, api.readbacks), (1, 1, 1))
                 self.assertEqual(json.loads((root / "lease.json").read_text())["contract"], 12)
