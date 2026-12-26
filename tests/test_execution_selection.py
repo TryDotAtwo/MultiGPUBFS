@@ -484,8 +484,10 @@ def test_storage_bound_uses_admitted_rows_and_all_physical_memory(monkeypatch):
         _rank_launch_config(plan, graph.digest(), bitmap=True, hash_row_ceiling=12)
 
 
-@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
-@pytest.mark.parametrize("source", ["refusal", "hash_bound", "no_native_stop"])
+@pytest.mark.parametrize("preset,source", [
+    (preset, source) for preset in ("balanced", "maxmemory")
+    for source in ("refusal", "hash_bound", "no_native_stop")
+] + [("maxmemory", "hard_timeout")])
 def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, source):
     from multigpubfs.production_selection import require_native_selection
 
@@ -515,6 +517,8 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, so
                         actual_queue_capacity=1024, capacity_limit_per_rank=None)
         plan = dict(world=2, shards=1, batch=512, queue_capacity=1024, capacity=1024, state_bytes=8)
         if hash_row_ceiling is not None:
+            if source == "hard_timeout":
+                raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
             assert hash_row_ceiling == 1 << 15 and source == "hash_bound"
             return dict(_prefix_report(16, .5), reason="PROFILE_HASH_FOOTPRINT", world=2,
                         graph_digest=graph.digest(), segment_memory_by_rank=ranks, rank_plans=[plan]*2)
@@ -524,12 +528,14 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, so
                         segment_memory_by_rank=ranks, rank_plans=[plan]*2)
         return dict(_prefix_report(depth, .5), world=2, segment_memory_by_rank=ranks, rank_plans=[plan]*2)
 
-    arms = ("current", direct, "other", "another", "x", "y", "z", "last")
+    arms = ("current", direct, "other", "another")
+    if source != "refusal":
+        arms += ("x", "y", "z", "last")
     key, result = choose_execution(graph, arms, preset, monotonic() + 90, launch,
                                    dense_domains={direct: domain}, dense_recipes={direct: recipe},
                                    capture_counts=lambda *args: False,
                                    reference_storage=bound if source != "refusal" else None,
-                                   hash_stop_supported=source == "hash_bound")
+                                   hash_stop_supported=source in ("hash_bound", "hard_timeout"))
     require_native_selection(result, dict.fromkeys(arms, True))
     if source == "hash_bound" or (preset == "balanced" and source == "no_native_stop"):
         assert calls == [(direct, 32)]
@@ -538,6 +544,9 @@ def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, so
         assert result["status"] == "FIXED_DOMAIN_CAPACITY"
     else:
         expected = [(direct, 32), ("current", 32)] if preset == "balanced" else [("current", 32), (direct, 16)]
+        if source == "hard_timeout":
+            expected.insert(0, (direct, 32))
+            assert result["shorter_storage_retry_depth"] == 16
         assert calls == expected
         assert result["capacity_recovery"]["layer_sizes"] == _layers(16)
     assert key == direct and result["speed_status"] == "UNVERIFIED"

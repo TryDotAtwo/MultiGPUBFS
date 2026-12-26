@@ -2603,7 +2603,11 @@ fn run_segmented(
         if let Some(ceiling) = launch.profile_hash_row_ceiling {
             largest_layer = largest_layer.max(*sizes.last().unwrap());
             if dense_rank_domain.is_some()
-                && crate::segmented_history::exceeds_hash_rows(visited_count, largest_layer, ceiling)
+                && crate::segmented_history::exceeds_hash_rows(
+                    visited_count,
+                    largest_layer,
+                    ceiling,
+                )
             {
                 break ("INCOMPLETE", "PROFILE_HASH_FOOTPRINT".to_owned());
             }

@@ -3770,14 +3770,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 # timing race against it cannot establish a slowdown bound.
                 # Ask a standalone direct arena to cross that boundary once.
                 # This is a request, not evidence that the arena was installed.
-                if (capacity_screen and preset == "maxmemory" and index == 1 and base == order[0] and not cpu_full
+                follows_hash = (index == 1 and base == order[0] or
+                                index == 2 and candidate == storage_probe and order[1] == base
+                                and "shorter_storage_retry_depth" in evidence)
+                if (capacity_screen and preset == "maxmemory" and follows_hash and not cpu_full
                         and not pressure_screen and candidate in recipes
                         and candidate not in _ADAPTATION_REQUIRES_CONTROL
                         and candidate not in DENSE_COLOR_ARMS and candidate not in _RANK_PREFILTER_CONTROLS
                         and recipes[candidate].get("generation") == "direct"
                         and recipes[candidate].get("coordinate_certificate")
                         and recipes[candidate].get("expansion_policy", "push") == "push"):
-                    failed = evidence["attempts"][0]
+                    failed = evidence["attempts"][index - 1]
                     if (pilot_capacity_stop(failed) in _HASH_CAPACITY_STOPS.values()
                             and failed.get("capacity_prefix_layer_sizes") and failed["last_depth"] < depth):
                         recovery_depth = trial_depth = failed["last_depth"] + 1
@@ -4356,7 +4359,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 history_stop = _COLD_STORAGE_LIMITS.get(history_medium)
                 if stop and (stop not in _COLD_STORAGE_LIMITS.values() or stop == history_stop):
                     attempt.update(capacity_stop=stop, capacity_stop_depth=len(sizes) - 1)
-                    if ((preset == "maxmemory" and not index and candidate in ("current", "balanced_default"))
+                    if ((preset == "maxmemory" and candidate in ("current", "balanced_default")
+                         and (not index or index == 1 and storage_probe and candidate == base))
                             or (preset == "balanced" and candidate == "balanced_default"
                                 and not save_all_states and "external_trial" in report)):
                         attempt["capacity_prefix_layer_sizes"] = list(sizes)
@@ -4429,6 +4433,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     first = evidence["attempts"][0]
                     if first.get("reason") in _PREFIX_REASONS | _TIME_REASONS and first.get("checkpoint_layer_sizes"):
                         failed, resident = attempt, first
+                    elif (first.get("reason") == "PILOT_DEADLINE" and attempt.get("capacity_prefix_layer_sizes")
+                          and attempt["last_depth"] + 1 < depth):
+                        # A hard timeout gave no usable prefix. The actual HASH
+                        # stop now makes a strictly shorter trial informative.
+                        # Share the remaining screen budget with the other arms.
+                        evidence["shorter_storage_retry_depth"] = attempt["last_depth"] + 1
+                        order.insert(index + 1, storage_probe)
             if (resident and (resident.get("fixed_domain") or {}).get("scope") == "RESIDENT_COORDINATE_PLANES"
                     and sum(resident["checkpoint_layer_sizes"]) <= resident["fixed_domain"]["domain"]
                     and len(resident.get("rank_geometry", ())) == len(resident["fixed_domain"]["owners"])
