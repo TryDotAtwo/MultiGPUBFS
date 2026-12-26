@@ -67,7 +67,14 @@ def measure(args):
     devices = tuple(range(args.gpus))
     small, case = graph(4, 3), target
     if args.cayleypy:
-        if any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ):
+        from multigpubfs.cluster import current_cluster
+        cluster = current_cluster()
+        expected = {}
+        if cluster is not None:
+            expected = dict(MGBFS_RUN_ID=cluster.placement.session_id,
+                            MGBFS_CONTROL_PORT=str(cluster.placement.native_port))
+        if any(k.startswith(("MGBFS_", "_MGBFS_")) and expected.get(k) != value
+               for k, value in os.environ.items()):
             raise RuntimeError("clear native overrides for a public installation measurement")
         from multigpubfs.cayleypy_backend import NativeOptions, enable_native
 
@@ -98,7 +105,11 @@ def measure(args):
             digest = sha256(json.dumps(sorted(terminal), separators=(",", ":")).encode()).hexdigest()
         peak.pop("pci_bus_ids_by_rank", None)
         selection = report.get("execution_selection") or {}
-        runtime = report.get("runtime_identity") or {}
+        agreed = report.get("cluster_artifacts") or {}
+        if args.cayleypy and cluster is not None:
+            if agreed.get("scope") != "rank_agreement" or agreed.get("world") != args.gpus:
+                raise ValueError("missing external rank agreement")
+        runtime = report.get("runtime_identity") or agreed
         row = dict(graph=target.digest(), preset=args.preset, seconds=args.seconds, gpus=args.gpus,
                    entry_point="CayleyGraph.bfs" if args.cayleypy else "session.traverse",
                    api_s=wall, peak=peak, layer_sizes=sizes, terminal_set_sha256=digest,
@@ -108,7 +119,8 @@ def measure(args):
                    cuda_library_sha256=report.get("cuda_library_sha256") or runtime.get("cuda_library_sha256"),
                    **{name: report.get(name) for name in (
                        "status", "reason", "bfs_seconds", "execution_selection", "capacity_recovery",
-                       "segment_memory_by_rank", "rank_plans", "layer_committed_seconds", "terminal_states_sha256")})
+                       "cluster_artifacts", "cluster_memory_backend", "segment_memory_by_rank",
+                       "rank_plans", "layer_committed_seconds", "terminal_states_sha256")})
         path = Path(key + ".json")
         path.write_text(json.dumps(row))
         print(key, row["status"], selection.get("selected"), wall, row["pilot_s"], row["bfs_seconds"],

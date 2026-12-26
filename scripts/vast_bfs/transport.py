@@ -87,7 +87,7 @@ PRIVATE = re.compile(rb"(?i)(?:hf_[A-Za-z0-9]{20}|gh[pousr]_[a-z0-9]{18}|github_
                      rb"/root/|@vast|private_key|CONTAINER_API_KEY|VAST_API_KEY|[a-z0-9+-]+://|ssh-ed25519|GPU-[a-f0-9]{8}-)")
 
 
-def write_evidence(raw, output, mode, workload="unitriangular"):
+def write_evidence(raw, output, mode, binding):
     """Never extract remote paths. Strip untrusted tar metadata and retain JSON only."""
     size, records = 0, {}
     if len(raw) > MAX_RESULT:
@@ -108,14 +108,12 @@ def write_evidence(raw, output, mode, workload="unitriangular"):
         raise ValueError("wrong workload result")
     if mode == "gpu" and status["phase"] == "finished":
         manifest = json.loads(records["comparison.json"])
-        from worker import DIMENSION, MODULUS, PRESETS
+        from worker import BOTH, PRESETS, result_key
+        workload = binding["workload"]
         for preset in (("maxmemory",) if workload == "paths" else PRESETS):
-            for stage in ("before", "after"):
-                key = f"{stage}-{preset}"
-                prefix = "permutation" if workload == "permutation" else f"ut-{DIMENSION}-{MODULUS}"
-                if workload == "paths":
-                    prefix = "path"
-                if key not in manifest or f"{stage}/{prefix}-{preset}.json" not in records:
+            filename = result_key(binding, preset) + ".json"
+            for stage in BOTH:
+                if f"{stage}-{preset}" not in manifest or f"{stage}/{filename}" not in records:
                     raise ValueError("incomplete paired traversal evidence")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(output, "x:gz") as tar:
@@ -234,7 +232,7 @@ class Remote:
                 time.sleep(min(15 if mode=="gpu" else 1,remaining))
         finally:
             raw = self.exchange([PYTHON, "-c", COLLECT, root], kill_at, max_bytes=MAX_RESULT)
-            status = write_evidence(raw, output, mode, binding.get("workload", "unitriangular"))
+            status = write_evidence(raw, output, mode, binding)
             print("RETRIEVED", mode, status["phase"], output.stat().st_size, flush=True)
         if status["phase"] != "finished":
             raise RuntimeError("incomplete workload")

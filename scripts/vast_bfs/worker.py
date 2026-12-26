@@ -230,6 +230,18 @@ def analytic(row):
             and not row.get("native_sha256") and not row.get("cuda_library_sha256"))
 
 
+def result_key(config, preset):
+    workload = config["workload"]
+    if workload == "paths":
+        return f"path-{preset}"
+    if workload in ("permutation", "binary"):
+        return f"permutation-{preset}"
+    if workload != "unitriangular":
+        raise ValueError("unsupported result workload")
+    dimension, modulus = config["case"]
+    return f"ut-{dimension}-{modulus}-{preset}"
+
+
 def paired(envs, end, libraries, config):
     if config.get("workload") == "paths":
         return path_queries(envs, end, libraries, config)
@@ -240,7 +252,7 @@ def paired(envs, end, libraries, config):
     for preset in PRESETS:
         rows = []
         audits = []
-        key = f"permutation-{preset}" if permutation else f"ut-{dimension}-{modulus}-{preset}"
+        key = result_key(config, preset)
         for name in BOTH:
             cwd = OUT / name
             cwd.mkdir(exist_ok=True)

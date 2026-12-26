@@ -1,5 +1,6 @@
 """An ephemeral SSH server on a hosted Linux runner, without Vast credentials."""
 import getpass
+import io
 import json
 import os
 from pathlib import Path
@@ -30,11 +31,39 @@ class DisconnectAfterStart(Remote):
         return answer
 
 
+def exercise_result_reader(stage, here):
+    # Use this run's bound parameters. Worker setup alone cannot exercise
+    # the finished GPU report branch that rejected a non-default input.
+    from transport import write_evidence
+    from worker import BOTH, PRESETS
+    binding = json.loads((stage / "binding.json").read_text())
+    kind = binding["workload"]
+    presets = ("maxmemory",) if kind == "paths" else PRESETS
+    stem = "path" if kind == "paths" else "permutation"
+    if kind == "unitriangular":
+        stem = "ut-" + "-".join(map(str, binding["case"]))
+    records = {"status.json": {"mode": "gpu", "phase": "finished"}, "comparison.json": {}}
+    for name in BOTH:
+        for preset in presets:
+            records["comparison.json"][f"{name}-{preset}"] = {}
+            records[f"{name}/{stem}-{preset}.json"] = {}
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w:gz") as archive:
+        for name, value in records.items():
+            entry = tarfile.TarInfo(name)
+            data = json.dumps(value).encode()
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    write_evidence(payload.getvalue(), here / "reader.tgz", "gpu", binding)
+    print("BOUND_RESULT_READER_OK", stem)
+
+
 def run(stage):
     gh = API(GITHUB, os.environ.pop("GH_TOKEN"))
     artifact = int(os.environ["INPUT_ARTIFACT"])
     with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
         here = Path(tmp)
+        exercise_result_reader(stage, here)
         for key in ("client", "host"):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(here / key)], check=True)
         with socket.socket() as assigned:
