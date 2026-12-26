@@ -14,21 +14,41 @@ from rapaport_auto import graph
 
 def cases():
     # The large query uses a nontrivial permutation without a known answer.
-    nearest = graph(11, 1)
-    base = graph(6, 1)
-    moves = base.action["generators"]
-    window = GraphDefinition.permutation(moves + [moves[0], base.start], base.start)
-    for mode, case in (("nearest", nearest), ("window", window)):
-        start = case.start
-        yield mode, case, start[::2] + start[1::2]
+    nearest = graph(13, 1)
+    yield "nearest", nearest, nearest.start[::2] + nearest.start[1::2]
+    # Noncommuting row actions, a repeated label and a loop. Forward
+    # windows must preserve distinct words even at identical endpoints.
+    from unitriangular import graph as triangular
+    base = triangular(4, 7)
+    matrices = [(g["matrix"], g["modulo"]) for g in base.action["generators"]]
+    window = GraphDefinition.matrix(4, 4, matrices + [matrices[0], (base.start, 7)], base.start)
+    target = base.start.copy()
+    target[1], target[2], target[3] = 2, 6, 3
+    target[6], target[7], target[11] = 3, 5, 2
+    yield "window", window, target
+
+
+def operations(case, backwards=False):
+    if case.action["kind"] == "permutation":
+        labels = [itemgetter(*p) for p in case.action["generators"]]
+        root = tuple(case.start)
+        assert all(f(f(root)) == root for f in labels) and len(set(root)) == len(root)
+        return labels
+    # Independent elementary row updates. The inverse of a shear just
+    # negates its coefficient. Each duplicate retains its own label.
+    def shear(row, sign):
+        i = 4 * row
+        def apply(state):
+            values = tuple((state[j] + sign * state[j+4]) % 7 for j in range(i, i + 4))
+            return state[:i] + values + state[i+4:]
+        return apply
+    labels = [shear(i, -s if backwards else s) for i in range(3) for s in (1, -1)]
+    return labels + [labels[0], lambda x: x]
 
 
 def independent(mode, case, target):
-    # Independent tuple actions. Verify that each is its own inverse
-    # before using the same generator for a backward expansion.
     start, goal = tuple(case.start), tuple(target)
-    labels = [itemgetter(*p) for p in case.action["generators"]]
-    assert all(f(f(start)) == start for f in labels) and len(set(start)) == len(start)
+    labels = operations(case)
     if mode == "nearest":
         # The two disjoint balls cover all shorter decompositions. A first
         # intersecting shell is an exact witness at the next total radius.
@@ -44,10 +64,11 @@ def independent(mode, case, target):
             seen[side].update(nxt)
             depth[side] += 1
         return dict(distance=sum(depth), split=depth, balls=list(map(len, seen)))
+    reverse = operations(case, backwards=True)
     distances, todo = {goal: 0}, deque([goal])
     while todo:
         v = todo.popleft()
-        for f in labels:
+        for f in reverse:
             u = f(v)
             if u not in distances:
                 distances[u] = distances[v] + 1
@@ -105,7 +126,7 @@ def run(seconds, proof):
                 raise ValueError("missing physical memory observation")
             peak.pop("pci_bus_ids_by_rank", None)
             rep = result.report
-            labels = [itemgetter(*p) for p in case.action["generators"]]
+            labels = operations(case)
             actual = []
             for record in result.iter_paths():
                 v = tuple(case.start)

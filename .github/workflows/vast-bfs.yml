@@ -7,11 +7,10 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: c172d44df515284386bb1f17b857b73471fc514d
-  AFTER_SHA: fae4e413c296f34a234227e18bc2e110b6f88515
-  PAIR_AXIS: policy
-  PAIR_INSTALLATION: public-components
-  PAIR_WORKLOAD: unitriangular
+  BEFORE_SHA: 7a23198b210c35fc2fc5e7a17445c006013eaf60
+  AFTER_SHA: ecb8eb24159a76837a0375d3c9ecda3406b34f01
+  PAIR_AXIS: paths
+  PAIR_WORKLOAD: paths
 jobs:
   prepare:
     environment: bfs-remote
@@ -67,7 +66,8 @@ jobs:
           from pathlib import Path
           from scripts.vast_bfs.worker import dependencies, DIMENSION, MODULUS
           site = Path(os.environ["RUNNER_TEMP"]) / "frontend"
-          dependencies(site, time.time()+600)
+          if os.environ.get('PAIR_WORKLOAD') != 'paths':
+              dependencies(site, time.time()+600)
           sys.path[:0] = [str(site), str(Path("after").resolve()), str(Path("after/benchmarks/preset-capacity").resolve())]
           if os.environ.get("PAIR_WORKLOAD") == "paths":
               import py_compile
