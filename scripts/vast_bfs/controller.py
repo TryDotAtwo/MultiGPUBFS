@@ -103,10 +103,12 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
     if owned(api, label, request_end) is not None:
         raise RuntimeError("already provisioned")
     horizon = kill_at + RESERVE - begin
-    estimate, offer = choose(api, request_end, horizon, limit)
-    image = json.loads((stage / "binding.json").read_text())["image"]
+    binding = json.loads((stage / "binding.json").read_text())
+    estimate, offer = choose(api, request_end, horizon, limit, binding["driver_minimum"])
+    image = binding["image"]
     body = launch_body(image, label, public, kill_at)
     trace = dict(label=label, offer=offer["id"], machine=offer["machine_id"], image=image,
+                 driver_minimum=binding["driver_minimum"], cuda_max_good=offer["cuda_max_good"],
                  hourly_usd=str(number(offer["dph_total"])), estimated_max_usd=str(estimate),
                  reserved_usd=str(limit), start=begin, destroy_by=kill_at, billing="NOT_RECONCILED")
     atomic(output, "lease.json", trace)

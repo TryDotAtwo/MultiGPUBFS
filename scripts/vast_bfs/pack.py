@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import zipfile
 from urllib.request import Request, urlopen
 
 HERE = Path(__file__).resolve().parent
@@ -69,8 +70,12 @@ def make(root, dest):
         spec[name] = commit
         subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(stage / name), "."],
                        cwd=source, check=True)
-        if len(list((stage / name).glob("multigpubfs-*.whl"))) != 1:
-            raise RuntimeError("expected one MultiGPUBFS wheel per revision")
+        (wheel,) = (stage / name).glob("multigpubfs-*.whl")
+        with zipfile.ZipFile(wheel) as archive:
+            minimum = json.loads(archive.read("multigpubfs/native_assets.json"))["driver_minimum"]
+        if type(minimum) is not int or minimum <= 0:
+            raise RuntimeError("invalid minimum CUDA driver API")
+        spec["driver_minimum"] = max(spec.get("driver_minimum", 0), minimum)
     bench = stage / "bench"
     bench.mkdir()
     for name in BENCH:

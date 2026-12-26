@@ -53,7 +53,12 @@ None of these values belong in a request file, log, worker or benchmark.
 ## Lease and cancellation
 
 A candidate must be an on-demand, verified pair of RTX 3060s with
-a direct SSH endpoint. This constraint applies only to the experiment.
+a direct SSH endpoint. The controller reads the required CUDA driver API
+from both wheels, filters the [market offers](https://docs.vast.ai/api-reference/search/search-offers)
+and checks the actual driver on arrival before fetching large assets.
+The [instance request](https://docs.vast.ai/api-reference/instances/create-instance)
+uses Docker flags for the NVIDIA environment and immediate cancellation
+when the machine is unavailable. These constraints apply only to the experiment.
 The dispatcher chooses the lowest quoted cost over the reservation
 window. It includes the quoted hourly rate, a conservative extra disk
 allowance and transfer prices in both directions. Each direction is

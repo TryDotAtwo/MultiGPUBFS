@@ -56,7 +56,15 @@ def install(end):
     return envs, cuda_sha
 
 
-def describe(end):
+def describe(end, minimum_driver):
+    import ctypes
+
+    version = ctypes.c_int()
+    driver = ctypes.CDLL("libcuda.so.1")
+    if (driver.cuInit(0) != 0 or driver.cuDriverGetVersion(ctypes.byref(version)) != 0
+            or version.value < minimum_driver):
+        raise RuntimeError("installed CUDA driver cannot run this pair")
+
     def query(*args):
         return run(["nvidia-smi", *args], end, text=True, capture_output=True).stdout.strip()
     fields = ("name", "memory.total", "compute_cap", "driver_version", "power.limit")
@@ -64,7 +72,7 @@ def describe(end):
                for line in query("--query-gpu=" + ",".join(fields), "--format=csv,noheader").splitlines()]
     if len(devices) != 2 or any(x["name"].removeprefix("NVIDIA GeForce ") != "RTX 3060" for x in devices):
         raise RuntimeError("provider GPU mismatch")
-    return dict(gpus=devices, topology=query("topo", "-m"), python=sys.version.split()[0],
+    return dict(gpus=devices, cuda_driver_api=version.value, topology=query("topo", "-m"), python=sys.version.split()[0],
                 disk_free_bytes=shutil.disk_usage(ROOT).free,
                 mem_available=next(line for line in Path("/proc/meminfo").read_text().splitlines()
                                    if line.startswith("MemAvailable:")))
@@ -140,7 +148,7 @@ def main(mode, end):
         raise RuntimeError("intentional fixture interruption")
     config = json.loads((ROOT / "inputs.json").read_text())
     if mode == "gpu":
-        record("hardware.json", describe(end))
+        record("hardware.json", describe(end, config["driver_minimum"]))
     elif mode != "cpu":
         raise ValueError("unsupported worker mode")
     envs, cuda_sha = install(end)

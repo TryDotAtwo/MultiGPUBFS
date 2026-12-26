@@ -162,12 +162,23 @@ def cost(row, horizon):
 
 
 def shape(row):
-    return row.get("gpu_name") == GPU_NAME and row.get("num_gpus") == GPUS
+    return str(row.get("gpu_name")).replace("_", " ") == GPU_NAME and row.get("num_gpus") == GPUS
 
 
-def choose(api, end, horizon, limit):
+def cuda_api_version(value):
+    # Offers encode major.minor, the native index uses CUDA's integer API version.
+    major, _, minor = str(value).partition(".")
+    if not major.isdecimal() or (minor and not minor.isdecimal()) or int(minor or 0) >= 100:
+        raise ValueError("invalid CUDA offer version")
+    return int(major) * 1000 + int(minor or 0) * 10
+
+
+def choose(api, end, horizon, limit, minimum_driver):
+    if type(minimum_driver) is not int or minimum_driver <= 0:
+        raise ValueError("missing package driver requirement")
     query = {"type": "on-demand", "verified": {"eq": True}, "rentable": {"eq": True},
-             "rented": {"eq": False}, "gpu_name": {"eq": GPU_NAME}, "num_gpus": {"eq": GPUS},
+             "rented": {"eq": False}, "gpu_name": {"in": [GPU_NAME, GPU_NAME.replace(" ", "_")]},
+             "num_gpus": {"eq": GPUS}, "cuda_max_good": {"gte": minimum_driver // 1000},
              "direct_port_count": {"gte": 1}, "disk_space": {"gte": DISK_GB},
              "allocated_storage": DISK_GB, "duration": {"gte": horizon},
              "order": [["dph_total", "asc"]], "limit": 100}
@@ -175,7 +186,8 @@ def choose(api, end, horizon, limit):
     admitted = []
     for row in offers:
         try:
-            if (not shape(row) or row.get("verification") != "verified" or row.get("rented")
+            if (not shape(row) or row.get("verification", row.get("verified")) not in ("verified", True)
+                    or row.get("rented") or row.get("is_bid") or cuda_api_version(row["cuda_max_good"]) < minimum_driver
                     or not row.get("rentable") or row["direct_port_count"] < 1
                     or row["disk_space"] < DISK_GB or row["duration"] < horizon
                     or row.get("cpu_arch", "amd64") not in ("x86_64", "amd64")
@@ -215,4 +227,5 @@ def launch_body(image, label, public, kill_at):
         + " </dev/null >/tmp/mgbfs-timer.log 2>&1 &\n"
     )
     return dict(client_id="me", image=image, disk=DISK_GB, label=label,
-                runtype="ssh_direct", onstart=start, env={"NVIDIA_DRIVER_CAPABILITIES": "compute,utility"})
+                runtype="ssh_direct", target_state="running", cancel_unavail=True,
+                onstart=start, env="-e NVIDIA_DRIVER_CAPABILITIES=compute,utility")

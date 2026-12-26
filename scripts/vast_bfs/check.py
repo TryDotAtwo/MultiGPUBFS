@@ -18,7 +18,7 @@ from timer import arm
 
 LABEL = "mgbfs-123-0123456789ab"
 IMAGE = "python@sha256:" + "a" * 64
-OFFER = dict(id=7, machine_id=8, num_gpus=2, gpu_name="RTX 3060", duration=86400,
+OFFER = dict(id=7, machine_id=8, num_gpus=2, gpu_name="RTX 3060", duration=86400, cuda_max_good=12.0,
              verification="verified", rentable=True, rented=False, direct_port_count=1, disk_space=80,
              dph_total=.25, storage_cost=.12, inet_down_cost=.001, inet_up_cost=0)
 OTHER = {"id": 11, "label": "unrelated"}
@@ -33,9 +33,12 @@ class Provider:
 
     def call(self, path, end, method="GET", data=None):
         if method == "POST" and path == "v0/bundles/":
-            return {"offers": [dict(OFFER, num_gpus=1, dph_total=.01), dict(OFFER, dph_total=12), OFFER]}
+            return {"offers": [dict(OFFER, num_gpus=1, dph_total=.01), dict(OFFER, dph_total=12),
+                               dict(OFFER, id=9, cuda_max_good=11.8, dph_total=.01), OFFER]}
         if method == "PUT" and path == "v0/asks/7/":
             assert data["label"] == LABEL and data["image"] == IMAGE
+            assert data["env"].split() == ["-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility"]
+            assert data["target_state"] == "running" and data["cancel_unavail"] is True
             self.creates += 1
             self.live = True
             if self.lost:
@@ -73,7 +76,9 @@ class Contracts(unittest.TestCase):
     def test_offer_and_live_rate(self):
         self.assertGreater(cost(OFFER, 3600), number(".25"))
         with self.assertRaises(RuntimeError):
-            choose(Provider(), time.time()+1, 3600, number(".25"))
+            choose(Provider(), time.time()+1, 3600, number(".25"), 12000)
+        with self.assertRaises(RuntimeError):
+            choose(Provider(), time.time()+1, 3600, number("1"), 12010)
         with self.assertRaises(RuntimeError):
             controller.check_live(dict(OUR, dph_total=2), OFFER, 3600, number("1"))
         with self.assertRaises(RuntimeError):
@@ -108,7 +113,7 @@ class Contracts(unittest.TestCase):
     def test_release_on_lost_reply_and_on_worker_error(self):
         with tempfile.TemporaryDirectory() as tmp, patch("provider.time.sleep", lambda _: None):
             root = Path(tmp)
-            (root / "binding.json").write_text(json.dumps({"image": IMAGE}))
+            (root / "binding.json").write_text(json.dumps({"image": IMAGE, "driver_minimum": 12000}))
             for lost in (True, False):
                 api = Provider(lost=lost)
                 with patch("controller.Remote") as client, patch("controller.endpoint", return_value=("test", 2222)):
