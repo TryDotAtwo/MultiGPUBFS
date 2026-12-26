@@ -45,24 +45,27 @@ def install(end, config, gpu):
     sys.path[:0] = [str(ROOT / "after/site"), str(ROOT / "bench")]
     from multigpubfs.native_assets import AssetManager, index_path, cache_path
 
-    index = json.loads(index_path().read_text())
-    if json.loads((ROOT / "before/site/multigpubfs/native_assets.json").read_text()) != index:
-        raise RuntimeError("nonmatching component indexes")
+    candidate = json.loads(index_path().read_text())
     public = config.get("installation") == "public-components"
-    manager = AssetManager(index, cache_path() if public and gpu else ROOT / "assets")
-    cuda, common = index["production"]["86"], index["common"]
-    cli = index["runtime_profiles"][cuda]["executable"]
-    paths = manager._components([common, cuda] + ([cli] if public else []),
-                                time.monotonic() + max(.1, end - time.time()))
-    binary = paths[cli] / "bin/mgbfs" if public else ROOT / "mgbfs"
-    if sha256(binary.read_bytes()).hexdigest() != config["new_cli_sha256"]:
-        raise RuntimeError("resolved executable mismatch")
     if public and gpu:
         dependencies(ROOT / "frontend", end)
-    cuda_sha = index["components"][cuda]["files"]["libmgbfs_cuda.so"]["sha256"]
-    libs = [paths[cuda], paths[common] / "lib", Path("/usr/lib/x86_64-linux-gnu")]
-    envs = {}
+    envs, libraries = {}, {}
     for name in BOTH:
+        index = json.loads((ROOT / name / "site/multigpubfs/native_assets.json").read_text())
+        if config.get("axis") != "cuda" and index != candidate:
+            raise RuntimeError("nonmatching component indexes")
+        manager = AssetManager(index, cache_path() if public and gpu else ROOT / "assets")
+        cuda, common = index["production"]["86"], index["common"]
+        cli = index["runtime_profiles"][cuda]["executable"]
+        paths = manager._components([common, cuda] + ([cli] if public else []),
+                                    time.monotonic() + max(.1, end - time.time()))
+        binary = paths[cli] / "bin/mgbfs" if public else ROOT / "mgbfs"
+        if sha256(binary.read_bytes()).hexdigest() != config["new_cli_sha256"]:
+            raise RuntimeError("resolved executable mismatch")
+        libraries[name] = index["components"][cuda]["files"]["libmgbfs_cuda.so"]["sha256"]
+        if config.get("axis") == "cuda" and libraries[name] != config["cuda_by_side"][name]:
+            raise RuntimeError("installed CUDA component differs from the prepared pair")
+        libs = [paths[cuda], paths[common] / "lib", Path("/usr/lib/x86_64-linux-gnu")]
         env = dict(os.environ, PYTHONPATH=str(ROOT / name / "site"), PYTHONNOUSERSITE="1")
         planner = dict(env, MGBFS_EXECUTABLE=str(binary),
                        LD_LIBRARY_PATH=":".join([*map(str, libs), os.getenv("LD_LIBRARY_PATH", "")]))
@@ -75,7 +78,7 @@ def install(end, config, gpu):
             envs[name] = env
         else:
             envs[name] = planner
-    return envs, cuda_sha
+    return envs, libraries
 
 
 def describe(end, minimum_driver):
@@ -181,7 +184,7 @@ if pairs:
             raise RuntimeError(f"installed graph plan {name}: {tail[:320]}") from None
 
 
-def paired(envs, end, cuda_sha, config):
+def paired(envs, end, libraries, config):
     from verify_unitriangular import verify
     summary = {}
     for preset in PRESETS:
@@ -200,7 +203,9 @@ def paired(envs, end, cuda_sha, config):
             run(args, end, env=envs[name], cwd=cwd)
             path = cwd / (key + ".json")
             row = json.loads(path.read_text())
-            if row.get("cuda_library_sha256") and row["cuda_library_sha256"] != cuda_sha:
+            if config.get("axis") == "cuda" and not (row.get("cuda_library_sha256") and row.get("native_sha256")):
+                raise RuntimeError("missing installed runtime identity in GPU report")
+            if row.get("cuda_library_sha256") and row["cuda_library_sha256"] != libraries[name]:
                 raise RuntimeError("loaded another CUDA library")
             loaded = config["new_cli_sha256"]
             if row.get("native_sha256") and row["native_sha256"] != loaded:
@@ -252,10 +257,13 @@ def main(mode, end):
         record("hardware.json", describe(end, config["driver_minimum"]))
     elif mode != "cpu":
         raise ValueError("unsupported worker mode")
-    envs, cuda_sha = install(end, config, mode == "gpu")
-    record("source.json", dict(config, cuda_library_sha256=cuda_sha))
+    envs, libraries = install(end, config, mode == "gpu")
+    if len(set(libraries.values())) == 1:
+        record("source.json", dict(config, cuda_library_sha256=libraries["after"]))
+    else:
+        record("source.json", dict(config, cuda_by_side=libraries))
     if mode == "gpu":
-        paired(envs, end, cuda_sha, config)
+        paired(envs, end, libraries, config)
     else:
         cpu_admission(envs, end)
     record("status.json", {"phase": "finished", "mode": mode})
