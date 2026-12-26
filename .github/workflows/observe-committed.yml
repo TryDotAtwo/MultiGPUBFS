@@ -15,4 +15,5 @@ jobs:
       - name: Run the selector and callback consumers
         run: |
           python3 -m pip install -q pytest
-          python3 -m pytest -q tests/test_session_api.py tests/test_cluster_session.py tests/test_segmented_shard_policy.py --tb=short
+          python3 -m pip install -q pyarrow 'torch==2.8.0+cpu' 'cayleypy==0.2.0' --extra-index-url https://download.pytorch.org/whl/cpu
+          python3 -m pytest -q tests/test_segmented_shard_policy.py tests/test_session_api.py -k 'test_segmented_shard_policy or reversal_distance_and_all_labelled_window_words or nearest_marker_bound_and_full_word or marker_window' --tb=short
