@@ -15,4 +15,4 @@ jobs:
       - name: Run the selector and callback consumers
         run: |
           python3 -m pip install -q pytest
-          python3 -m pytest -q tests/test_execution_selection.py -k "small_complete_graph or heavy_window_uses or optional_pilots_allow or mixed_pull or hash_bound or hard_timeout or maxmemory_uses_balanced_prefix_winner" --tb=short
+          python3 -m pytest -q tests/test_execution_selection.py -k 'affine_layout_requires_actual or phase_interval_matches_only' --tb=short
