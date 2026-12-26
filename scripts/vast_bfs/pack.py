@@ -62,6 +62,12 @@ def make(root, dest):
     stage = dest / "stage"
     stage.mkdir(parents=True)
     spec = {"image": image()}
+    # The only experimental factor is whether Python negotiates and
+    # prices the alternate map. Share every byte of the native engine.
+    inputs = ["git", "ls-tree", "HEAD", "--", "crates", "cuda", "Cargo.toml", "Cargo.lock", ".cargo"]
+    control = subprocess.check_output(inputs, cwd=root / "before")
+    if not control or control != subprocess.check_output(inputs, cwd=root / "after"):
+        raise ValueError("shared binary requires identical native sources")
     for name in ("before", "after"):
         source = root / name
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=source).strip()
@@ -82,16 +88,8 @@ def make(root, dest):
         shutil.copyfile(root / "after/benchmarks/preset-capacity" / name, bench / name)
     shutil.copyfile(HERE / "worker.py", stage / "worker.py")
     binary = stage / "mgbfs"
-    cached = root / "cli"
-    if (cached / "receipt.json").is_file():
-        receipt = json.loads((cached / "receipt.json").read_text())
-        if receipt["source"] != spec["after"]:
-            raise RuntimeError("cached CLI built at another revision")
-        shutil.copyfile(cached / "mgbfs", binary)
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != receipt["sha256"]:
-            raise RuntimeError("corrupt CLI artifact")
-    else:
-        rebuild(root / "after", binary, dest)
+    rebuild(root / "after", binary, dest)
+    spec["shared_native"] = True
     binary.chmod(0o755)
     spec["new_cli_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     (stage / "inputs.json").write_text(json.dumps(spec))
@@ -106,4 +104,13 @@ def make(root, dest):
 
 
 if __name__ == "__main__":
-    make(Path.cwd(), Path(sys.argv[1]).resolve())
+    destination = Path(sys.argv[1]).resolve()
+    if (destination / "binding.json").is_file():
+        spec = json.loads((destination / "binding.json").read_text())
+        if (any(spec.get(side) != os.environ[side.upper() + "_SHA"] for side in ("before", "after"))
+                or not spec.get("shared_native")
+                or hashlib.sha256((destination / "payload.tgz").read_bytes()).hexdigest() != spec["payload_sha256"]):
+            raise ValueError("controller preparation mismatch")
+        print("REUSED_PARENT_BUNDLE", spec["payload_sha256"])
+    else:
+        make(Path.cwd(), destination)

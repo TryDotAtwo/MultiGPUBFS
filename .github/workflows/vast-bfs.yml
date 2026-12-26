@@ -7,9 +7,8 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: 282464219f629f56cb0014ebc6f7494d3b1f490f
-  AFTER_SHA: 4df550d5fa8f4b64d659b9a54bae7f1139a2268a
-  CLI_RUN: '51949193505'
+  BEFORE_SHA: 1a95810fed78fbf7358b644d7621b7efade61c61
+  AFTER_SHA: 55ee185abcdeb418d82b6cb81bff596b7ddc19b0
 jobs:
   prepare:
     environment: bfs-remote
@@ -41,12 +40,16 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.11'
-      - name: Recover the verified CLI if the build artifact is still available
+      - name: Reuse the successfully exercised input for a ticket-only push
         env:
           GH_TOKEN: ${{ github.token }}
+          PARENT: ${{ github.event.before }}
         run: |
-          if ! gh run download "$CLI_RUN" --name capacity-cli --dir cli; then
-            echo 'Linked binary unavailable. Build this revision against its matching CUDA assets.'
+          if [[ "$(git diff --name-only HEAD^ HEAD)" == ".github/vast-bfs.json" ]]; then
+            prior=$(gh run list --workflow vast-bfs.yml --branch codex/prime-orders-delivery --event push --status success --commit "$PARENT" --json databaseId --jq '.[0].databaseId // empty')
+            if [[ -n "$prior" ]]; then
+              gh run download "$prior" --name bfs-input --dir "$RUNNER_TEMP/bfs-stage"
+            fi
           fi
       - name: Bind the image and assemble the actual installed-package pair
         run: python3 scripts/vast_bfs/pack.py "$RUNNER_TEMP/bfs-stage"

@@ -39,9 +39,8 @@ def install(end):
         raise RuntimeError("nonmatching component indexes")
     manager = AssetManager(index, ROOT / "assets")
     cuda, common = index["production"]["86"], index["common"]
-    cli = manager._executable(cuda)
-    paths = manager._components([common, cuda, cli], time.monotonic() + max(.1, end - time.time()))
-    binaries = {"before": paths[cli] / "bin/mgbfs", "after": ROOT / "mgbfs"}
+    paths = manager._components([common, cuda], time.monotonic() + max(.1, end - time.time()))
+    binaries = dict.fromkeys(BOTH, ROOT / "mgbfs")
     cuda_sha = index["components"][cuda]["files"]["libmgbfs_cuda.so"]["sha256"]
     libs = [paths[cuda], paths[common] / "lib", Path("/usr/lib/x86_64-linux-gnu")]
     envs = {}
@@ -50,8 +49,9 @@ def install(end):
                    PYTHONPATH=str(ROOT / name / "site"), PYTHONNOUSERSITE="1",
                    LD_LIBRARY_PATH=":".join([*map(str, libs), os.getenv("LD_LIBRARY_PATH", "")]))
         info = json.loads(run([str(binaries[name]), "key-info"], end, env=env, capture_output=True).stdout)
-        if (info.get("graph_profile_hash_footprint_v1") is True) != (name == "after"):
-            raise RuntimeError("unexpected profile boundary ABI")
+        if not all(info.get(key) is True for key in ("graph_profile_hash_footprint_v1",
+                "bitmap_dense_affine_interval_v1", "bitmap_dense_mixed_rank_interval_v1")):
+            raise RuntimeError("missing common profile or owner ABI")
         envs[name] = env
     return envs, cuda_sha
 
@@ -82,7 +82,10 @@ def cpu_admission(envs, end):
     # Exercise the actual installed package + native planner on the same
     # transport as the paid worker. Never fabricate a GPU traversal.
     cmd = """
-import os,time
+import os,time,sys
+from multigpubfs.api import _traversal_exchange_env
+from multigpubfs.launch import _native_key_info
+from multigpubfs.memory_admission import automatic_affine_coordinates
 from multigpubfs.distributed_launch import preflight_execution_candidates
 from multigpubfs.launch import run_graph
 from unitriangular import graph,oracle
@@ -95,9 +98,33 @@ inventory=[dict(device=i,free_bytes=11<<30,total_bytes=12<<30,additional_reserve
 admitted,excluded=preflight_execution_candidates(g,native,{"current":lambda:prepared},inventory,time.monotonic()+20)
 if admitted.get("current") is not True or sum(oracle(4,3,729))!=729:
     raise RuntimeError(str(excluded))
+cap = _native_key_info(native, os.environ)
+diag = {}
+arm = automatic_affine_coordinates(g, "maxmemory", cap, {}, {}, lambda: inventory,
+                                   adapter="matrix", compact_allowed=True, topology=(True, [0,0]),
+                                   diagnostics=diag)
+if not arm:
+    raise RuntimeError(str(diag))
+def plan(item):
+    opts, settings = item.memory.compile_launch(os.environ.copy())
+    settings = _traversal_exchange_env(settings, cap, 2, opts.pop("transport"), item.preset,
+                                      False, lambda: "127.0.0.1:30000")
+    return run_graph(g,None,devices=[0,1],executable=native,backend="generic",autotune=False,
+                     memory_backend=item.memory.backend,segment_strategy=item.memory.strategy,
+                     memory_preset=item.preset, _native_env=settings, _prepare_execution_env=True, **opts)
+all_plans = {item.recipe.candidate:item for item in (arm, *arm.alternatives)}
+pairs = [k for k, a in all_plans.items() if a.recipe.owner_layout == "mixed-rank-interval"]
+if bool(pairs) != (sys.argv[1] == "after"):
+    raise RuntimeError(str(("unexpected owner catalogue", list(all_plans), diag.get("affine_owner_bounds"))))
+if pairs:
+    keys = pairs + [all_plans[k].recipe.coordinate_control for k in pairs]
+    admissions, exclusions = preflight_execution_candidates(
+        g,native,{key:(lambda a=all_plans[key]:plan(a)) for key in keys},inventory,time.monotonic()+30)
+    if not all(admissions.get(key) is True for key in keys):
+        raise RuntimeError(str(("owner admission failed",exclusions)))
 """
-    for env in envs.values():
-        run([sys.executable, "-c", cmd], end, env=env, cwd=ROOT / "bench")
+    for name, env in envs.items():
+        run([sys.executable, "-c", cmd, name], end, env=env, cwd=ROOT / "bench")
 
 
 def paired(envs, end, cuda_sha):
@@ -130,12 +157,27 @@ def paired(envs, end, cuda_sha):
                 audit=audit, states=sum(row["layer_sizes"]), native_sha256=loaded, api_s=row["api_s"],
                 pilot_s=row["pilot_s"], native_s=row["bfs_seconds"], selected=choice.get("selected"),
                 first_stop=(choice.get("attempts") or [{}])[0].get("reason"),
-                selection_reason=choice.get("final_round_skipped"), physical_peak=row["peak"])
+                selection_reason=choice.get("final_round_skipped"), physical_peak=row["peak"],
+                payload_bytes=(row.get("traversal_traffic") or {}).get("candidate_bytes"),
+                actual_layout=[r.get("bitmap_owner_layout", "cyclic") for r in row.get("segment_memory_by_rank") or ()],
+                layout_offer=choice.get("resident_layout_offer"), layout_comparison=choice.get("coordinate_layout_comparisons"),
+                pilots=[{k: t.get(k) for k in ("candidate", "last_depth", "reason", "wall_seconds",
+                                               "native_seconds", "comparison_excluded", "admission")}
+                        for t in choice.get("attempts", [])])
             record("comparison.json", summary)
         if all(row["status"] == "COMPLETE" for row in rows):
-            if audits[0]["sample_sha256"] != audits[1]["sample_sha256"]:
-                raise ValueError("terminal samples disagree")
-            summary[preset] = dict(scope="COMPLETE", api_speedup=rows[0]["api_s"] / rows[1]["api_s"])
+            # Owner-local sampling need not select the same partial subset.
+            # Both full cardinalities, projection bounds and all individual
+            # sampled states have already been checked by verify().
+            matching = audits[0]["sample_sha256"] == audits[1]["sample_sha256"]
+            same_layout = summary["before-" + preset]["actual_layout"] == summary["after-" + preset]["actual_layout"]
+            if not matching and (same_layout or any(a["all_rows_sampled"] for a in audits)
+                                 or audits[0]["sampled_rows"] != audits[1]["sampled_rows"]
+                                 or not all(a["terminal_equals_projection_boundary_by_count"] for a in audits)):
+                raise ValueError("terminal sets or samples disagree without a proof")
+            summary[preset] = dict(scope="COMPLETE", api_speedup=rows[0]["api_s"] / rows[1]["api_s"],
+                                   native_speedup=rows[0]["bfs_seconds"] / rows[1]["bfs_seconds"],
+                                   identical_samples=matching)
         else:
             summary[preset] = dict(scope="PREFIX_ONLY", layers=min(len(x["layer_sizes"]) for x in rows))
         record("comparison.json", summary)
