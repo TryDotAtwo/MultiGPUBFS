@@ -73,6 +73,15 @@ def install(end, config, gpu):
         if not all(info.get(key) is True for key in ("graph_profile_hash_footprint_v1",
                 "bitmap_dense_affine_interval_v1", "bitmap_dense_mixed_rank_interval_v1")):
             raise RuntimeError("missing common profile or owner ABI")
+        if name == "after" and config.get("product_queue_consumer"):
+            # Separate process. No test options or contexts survive into BFS.
+            args = [sys.executable, str(ROOT / "product_queue_consumer.py"),
+                    str(paths[cuda] / "libmgbfs_cuda.so"), "gpu" if gpu else "cpu"]
+            observation = json.loads(run(args, end, env=planner, stdout=subprocess.PIPE).stdout)
+            if observation["status"] != ("GPU_MULTISET_OK" if gpu else "ABI_SYMBOLS_ONLY"):
+                raise RuntimeError("compact queue consumer did not run")
+            config["queue_observation"] = observation
+            print("QUEUE_ABI", observation["status"], len(observation["cases"]), flush=True)
         if public and gpu:
             env["PYTHONPATH"] += ":" + str(ROOT / "frontend")
             envs[name] = env

@@ -7,9 +7,10 @@ permissions:
   actions: read
   contents: read
 env:
-  BEFORE_SHA: 3ae25cb73f7078f898b1a91bc416fba7d4ef35f8
-  AFTER_SHA: bc27352e7d25af3236aaa83d68bea0ac436340e0
+  BEFORE_SHA: bc27352e7d25af3236aaa83d68bea0ac436340e0
+  AFTER_SHA: ad68747886894e929ae2ec7d6ed7fc4afbddd09a
   PAIR_AXIS: cuda
+  CHECK_PRODUCT_QUEUES: 'true'
 jobs:
   prepare:
     environment: bfs-remote
