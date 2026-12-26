@@ -1365,3 +1365,32 @@ def test_native_queue_envelope_survives_warm_admission_and_restart(tmp_path, res
 def test_native_queue_recovery_agrees_before_collective():
     result = path_capacity._proposal([dict(native_queue_envelope=True), {}], None, None, False)
     assert result == {"blocked": "PATH_QUEUE_ABI_MISMATCH"}
+
+
+def test_direction_covers_equal_radius_independently_of_label_order():
+    start = list(range(4))
+    swaps = []
+    for j in start[1:]:
+        action = start.copy()
+        action[0], action[j] = action[j], action[0]
+        swaps.append(action)
+    for actions in (swaps, [start] * 33 + swaps, swaps[::-1] + [start] * 33):
+        graph = GraphDefinition.permutation(actions, start)
+        target = tuple(reversed(start))
+        plan = path_search._auto_nearest_direction(graph, [target], "nearest")
+        assert plan["selected"] == "bidirectional"
+        assert plan["forward_labelled_edges"] == 3 * len(actions)
+        assert plan["reverse_labelled_edges"] == len(actions)
+        assert plan["forward_second_rows_lower"] >= plan["reverse_ball_rows"] == 4
+        direct = path_search._auto_nearest_direction(graph, [tuple(swaps[0])], "nearest")
+        assert direct["reason"] == "DIRECT_TARGET"
+
+
+def test_direction_charges_distinct_reverse_rows_before_choosing_two_arenas():
+    state = list(range(7))
+    graph = GraphDefinition.permutation([state[i:] + state[:i] for i in range(1, 5)], state)
+    target = tuple(state[6:] + state[:6])
+    plan = path_search._auto_nearest_direction(graph, [target], "nearest")
+    assert plan["selected"] == "forward"
+    assert plan["forward_second_rows_lower"] == 2 and plan["reverse_ball_rows"] == 5
+    assert plan["reason"] == "REVERSE_BALL_REQUIRES_MORE_ROWS"

@@ -1615,14 +1615,14 @@
             "state_commit"
           ],
           "native_module_counts": {
-            "100": 29,
-            "103": 29,
-            "120": 29,
             "75": 29,
             "80": 29,
             "86": 29,
             "89": 29,
-            "90": 29
+            "90": 29,
+            "100": 29,
+            "103": 29,
+            "120": 29
           },
           "ptx_module_counts": {
             "80": 29
@@ -4095,12 +4095,30 @@
       "sha256": "235e75b8c35f07a23a15a27dace5067a7c48a93a52590933a4da744431f3ae14",
       "size": 2699966,
       "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-universal-20261217-r8/native-executable-universal-fe810c32d75b.tar.gz"
+    },
+    "native-executable-bd8f54d4c7d4": {
+      "sha256": "13644838d3e78377d69e22e991fe50591020d8277f7968183c199306413ede98",
+      "size": 2806170,
+      "files": {
+        "bin/mgbfs": {
+          "sha256": "21f26bc73bd7a06f3517392d21314991fb308cba8916c4b72192ea6a4477e9f4",
+          "size": 8101560,
+          "mode": 493
+        }
+      },
+      "build": {
+        "controller_run": 51996415920,
+        "source_commit": "bd8f54d4c7d4aa06fbfda6497ca9ec3eb5554691",
+        "packaged_sha256": "21f26bc73bd7a06f3517392d21314991fb308cba8916c4b72192ea6a4477e9f4",
+        "scope": "Shared CLI including segmented path resource admission"
+      },
+      "url": "https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-executable-bd8f54d4c7d4/native-executable-bd8f54d4c7d4.tar.gz"
     }
   },
   "diagnostics": {},
   "driver_minimum": 12000,
   "executable": "native-executable",
-  "id": "native-runtime-cli-603662d06bf6",
+  "id": "candidate-path-bd8f54d4c7d4",
   "native_metadata": {
     "bundled_runtime": [
       {
@@ -4138,15 +4156,15 @@
   },
   "platform": "linux_x86_64",
   "production": {
-    "100": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
-    "103": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
-    "120": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "70": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "75": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "80": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "86": "cuda-sm86-8eb0bbd04b18-8eb0bbd04b18",
     "89": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "90": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
+    "100": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
+    "103": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
+    "120": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18",
     "universal": "cuda-universal-8eb0bbd04b18-8eb0bbd04b18"
   },
   "retired_diagnostic_controls": [
@@ -4172,16 +4190,16 @@
   "runtime_profiles": {
     "cuda-sm86-8eb0bbd04b18-8eb0bbd04b18": {
       "diagnostics": {},
-      "executable": "native-executable-603662d06bf6",
+      "executable": "native-executable-bd8f54d4c7d4",
       "native_metadata": {
-        "native_binary_source_commit": "603662d06bf6e0eced112579ae0422d4c401cca7"
+        "native_binary_source_commit": "bd8f54d4c7d4aa06fbfda6497ca9ec3eb5554691"
       }
     },
     "cuda-universal-8eb0bbd04b18-8eb0bbd04b18": {
       "diagnostics": {},
-      "executable": "native-executable-603662d06bf6",
+      "executable": "native-executable-bd8f54d4c7d4",
       "native_metadata": {
-        "native_binary_source_commit": "603662d06bf6e0eced112579ae0422d4c401cca7"
+        "native_binary_source_commit": "bd8f54d4c7d4aa06fbfda6497ca9ec3eb5554691"
       }
     }
   },
