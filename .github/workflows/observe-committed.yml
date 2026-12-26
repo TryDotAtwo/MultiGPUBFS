@@ -1,89 +1,99 @@
-name: Assemble checked shared BFS executable
+name: Deliver verified BFS runtime and thin wheel
 on:
   push:
     branches: [validation/bfs-committed-pace-782e5f14]
     paths: [.github/workflows/observe-committed.yml]
 permissions:
-  actions: read
   contents: read
+  actions: read
+env:
+  SOURCE: "a60e4c640e2167025355eae14182a57e9a4c9153"
+  TAG: "native-runtime-cli-603662d06bf6"
+  ARCHIVE: "native-executable-603662d06bf6.tar.gz"
+  ARCHIVE_SHA: "c5027bb9cefd83ccf5b5ae962e8a2ce1adc1845701acaf9a9efcd5f57d5ba2e3"
+  WHEEL: multigpubfs-0.2.0.dev77-py3-none-any.whl
 jobs:
-  check:
-    if: github.repository == 'TryDotAtwo/MultiGPUBFS'
+  wheel:
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.actor == github.repository_owner
     runs-on: ubuntu-22.04
-    timeout-minutes: 12
-    env:
-      TRIAL: '51980350019'
-      SOURCE: '603662d06bf6e0eced112579ae0422d4c401cca7'
-      HEAD_REV: 'b40abc925a5326a249c5d94d3c35966c96b1bbe0'
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ env.SOURCE }}
           persist-credentials: false
-      - name: Fetch the successful paired controller input by run
+      - name: Build the thin wheel from the runtime index commit
+        run: |
+          python3 -m pip wheel --no-deps --no-cache-dir -w dist .
+          python3 - <<'PY'
+          import os, json, zipfile
+          from pathlib import Path
+          wheel = Path("dist") / os.environ["WHEEL"]
+          with zipfile.ZipFile(wheel) as z:
+              index = z.read("multigpubfs/native_assets.json")
+              assert index == Path("multigpubfs/native_assets.json").read_bytes()
+              index = json.loads(index)
+              assert index["id"] == os.environ["TAG"]
+              for profile in index["runtime_profiles"].values():
+                  component = index["components"][profile["executable"]]
+                  assert component["sha256"] == os.environ["ARCHIVE_SHA"]
+                  assert component["url"].endswith("/" + os.environ["TAG"] + "/" + os.environ["ARCHIVE"])
+              assert not any("/_native/bin/" in n for n in z.namelist())
+          PY
+          cd dist
+          sha256sum "$WHEEL" > SHA256SUMS
+          echo WHEEL_DIGEST "$(cut -d' ' -f1 SHA256SUMS)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: thin-wheel
+          path: dist/*
+          retention-days: 7
+          if-no-files-found: error
+  publish:
+    needs: wheel
+    if: github.run_attempt == 1
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Publish the immutable candidate as a pre-release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$TRIAL" --jq '[.path,.head_sha,.conclusion,.head_branch] | join(" ")' | grep -Fx ".github/workflows/vast-bfs.yml $HEAD_REV success codex/prime-orders-delivery"
-          gh run download "$TRIAL" --name bfs-input --dir "$RUNNER_TEMP/input"
-      - name: Recover the exact CLI and load both existing CUDA cohorts
+          gh run download "51980754349" -R "$GITHUB_REPOSITORY" -n verified-cli -D dist
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n thin-wheel -D dist
+          cd dist
+          echo "$ARCHIVE_SHA  $ARCHIVE" >> SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SOURCE" --prerelease --latest=false \
+            --title "MultiGPUBFS dev77 paired runtime preview" --notes "Python counts selector with exact affine interval routing. The SM86 and universal CUDA libraries share this verified executable. Native component check https://github.com/$GITHUB_REPOSITORY/actions/runs/51980754349. GPU results apply only to the measured setup. The wheel downloads checked components on first use. Source $SOURCE." \
+            "$ARCHIVE" "$WHEEL" SHA256SUMS
+  readback:
+    needs: publish
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Install the public wheel by digest and exercise the on-demand loader
         run: |
+          curl --retry 4 -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/SHA256SUMS" -o sums
+          DIGEST=$(awk -v f="$WHEEL" '$2==f{print $1}' sums)
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          python3 -m pip install --no-deps --no-cache-dir "multigpubfs @ https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$WHEEL#sha256=$DIGEST"
           python3 - <<'PY'
-          import json, os, sys, tarfile, shutil, time, subprocess
+          import os,json,subprocess,time,sys
           from pathlib import Path
-          from scripts.package_runtime_pair import emit_component, digest_file, cuda_source_identity
-          from multigpubfs.native_assets import AssetManager, index_path
-          src = os.environ["SOURCE"]
-          stage = Path(os.environ["RUNNER_TEMP"])
-          out = stage / "checked"
-          out.mkdir()
-          data = stage / "input"
-          spec = json.loads((data / "binding.json").read_text())
-          assert spec["after"] == src and spec["shared_native"] is True
-          payload = data / "payload.tgz"
-          assert digest_file(payload) == spec["payload_sha256"]
-          cli = stage / "mgbfs"
-          with tarfile.open(payload) as bundle:
-              member, = [m for m in bundle if m.name == "mgbfs"]
-              assert member.isfile()
-              with cli.open("wb") as f:
-                  shutil.copyfileobj(bundle.extractfile(member), f)
-          cli.chmod(0o755)
-          checksum = digest_file(cli)
-          assert checksum == spec["new_cli_sha256"]
+          from multigpubfs import open_session
+          from multigpubfs.native_assets import AssetManager,index_path
           index = json.loads(index_path().read_text())
-          kernels = cuda_source_identity(Path.cwd(), "HEAD")["cuda_kernel_source_sha256"]
-          name = "native-executable-" + src[:12]
-          tag = "native-runtime-cli-" + src[:12]
-          build = dict(source_commit=src, packaged_sha256=checksum, controller_run=int(os.environ["TRIAL"]),
-                       scope="Shared Rust executable from the paired controller input. Existing CUDA images unchanged.")
-          comp = emit_component(out, name, "bin/mgbfs", cli, 0o755, build, tag)
-          assert name not in index["components"]
-          index["components"][name] = comp
-          index["id"] = tag
-          assert set(index["production"].values()) == set(index["runtime_profiles"])
-          for lib, profile in index["runtime_profiles"].items():
-              assert kernels == index["components"][lib]["build"]["cuda_kernel_source_sha256"]
-              profile.update(executable=name, native_metadata={"native_binary_source_commit": src})
-          manager = AssetManager(index, stage / "cache")
-          path = manager.cache / "components" / comp["sha256"] / "bin/mgbfs"
-          path.parent.mkdir(parents=True)
-          shutil.copy2(cli, path)
-          report = manager.prefetch(all_architectures=True)
-          print("PREFETCH", report["targets"], report["status"])
-          for selected in index["runtime_profiles"]:
-              root = manager._assemble(manager._bundle(selected), selected, time.monotonic()+manager.timeout)
-              binary = root/"bin/mgbfs"
-              env = dict(os.environ, LD_LIBRARY_PATH=str(root/"lib"))
-              capabilities = json.loads(subprocess.check_output([str(binary),"key-info"], env=env))
-              assert all(capabilities.get(k) is True for k in ("graph_profile_hash_footprint_v1", "bitmap_dense_affine_interval_v1", "bitmap_dense_mixed_rank_interval_v1"))
-              print("LOADED", selected, checksum)
-          print("CHECKED_CLI", json.dumps({"id":tag,"component":name,"metadata":comp}))
+          assert index["id"] == os.environ["TAG"]
+          manager = AssetManager(index, Path(os.environ["RUNNER_TEMP"]) / "cache")
+          result = manager.prefetch(all_architectures=True)
+          for component in index["runtime_profiles"]:
+              root = manager._assemble(manager._bundle(component), component, time.monotonic()+manager.timeout)
+              env = dict(os.environ, LD_LIBRARY_PATH=str(root / "lib"))
+              caps=json.loads(subprocess.check_output([str(root / "bin/mgbfs"),"key-info"],env=env))
+              assert caps["graph_profile_hash_footprint_v1"] and caps["bitmap_dense_affine_interval_v1"]
+              print("READBACK_OK", component, result["status"])
           PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: verified-cli
-          path: ${{ runner.temp }}/checked/*.tar.gz
-          compression-level: 0
-          retention-days: 7
-          if-no-files-found: error
