@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51984604883 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+          gh run download 51991399838 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
       - name: Compare matched traversals and expose the admission evidence
         run: |
           cd "$RUNNER_TEMP/trial"
@@ -74,7 +74,7 @@ jobs:
               def read(p):
                   return json.load(tf.extractfile(p)) if p in names else {}
               print("BFS STATUS",read("status.json"))
-              print("BFS SOURCE",fields(read("source.json"),"before after cuda_library_sha256 new_cli_sha256 shared_native installation control_wheel_sha256"))
+              print("BFS SOURCE",fields(read("source.json"),"before after axis cuda_by_side cuda_library_sha256 new_cli_sha256 shared_native installation control_wheel_sha256"))
               hw=read("hardware.json")
               print("BFS HOST",fields(hw,"gpus python cuda_driver_api mem_available"))
               comparison=read("comparison.json")
