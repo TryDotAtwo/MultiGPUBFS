@@ -127,11 +127,12 @@ def _csr_batch(dataset, policy, inventory, *, resident_batch=None):
     if policy not in _REMOTE_ONLY_POLICIES or len(dataset.shards) != 2 or inventory is None:
         return _CSR_BATCH
     edges = min(shard.edge_count for shard in dataset.shards)
-    if edges < (1 << 19):
+    if edges <= _CSR_BATCH:
         return _CSR_BATCH
-    # Aim for 128 or more windows per shard, rounded down to whole powers
-    # of two. Reserve headroom for communicator, context and route scratch.
-    window = min(32768, 1 << (edges.bit_length() - 8))
+    # The compact queue is half a batch. A larger batch cannot reduce
+    # the number of chunks once all edges fit in one. Round up to the
+    # first whole batch that can do so, within the existing window cap.
+    window = min(32768, 1 << ((edges - 1).bit_length() - 1))
     rows = inventory()
     # Inventory already excludes the immutable GPU adjacency of a live
     # generation. Do not charge it twice or enlarge its admitted window.

@@ -181,7 +181,9 @@ def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
     limited = {"physical_free_bytes": 256 << 20, "free_bytes": 4 << 30}
     large = dataset(3_000_000)
     combined = _csr_route_policy({}, 2, "auto", CAPS)
-    assert _csr_batch(large, combined, lambda: [fast, fast]) == 32_768
+    assert _csr_batch(large, combined, lambda: [fast, fast]) == 65_536
+    assert _csr_batch(dataset(4096), combined, lambda: pytest.fail("already fits")) == 4096
+    assert _csr_batch(dataset(4097), combined, lambda: [fast, fast]) == 8192
     parked = {"physical_free_bytes": (1 << 30) + 24 + (16 << 20)}
     assert _csr_batch(large, combined, lambda: [parked, parked]) == 4096
     assert _csr_batch(large, combined, lambda: [parked, parked], resident_batch=lambda: 32_768) == 32_768
@@ -199,7 +201,7 @@ def test_auto_window_needs_enough_memory_and_edges_on_both_ranks(tmp_path):
     assert _csr_batch(large, combined, lambda: [left, right]) == 8192
     assert _csr_batch(large, combined, lambda: [fast, constrained(large.shards[1], (4 << 20) - 1)]) == 4096
     assert _csr_batch(large, combined, lambda: [fast, dict(right, additional_reserve_bytes=-1)]) == 4096
-    assert _csr_batch(large, "AUTO_REMOTE_ONLY", lambda: [fast, fast]) == 32_768
+    assert _csr_batch(large, "AUTO_REMOTE_ONLY", lambda: [fast, fast]) == 65_536
     assert _csr_batch(large, "AUTO_REMOTE_ONLY", lambda: [fast, limited]) == 4096
     assert _csr_batch(large, "EXPLICIT_LOCAL_CLAIM", None) == 4096
     assert _csr_batch(dataset(1), "AUTO_REMOTE_ONLY", lambda: pytest.fail("unexpected probe")) == 4096
