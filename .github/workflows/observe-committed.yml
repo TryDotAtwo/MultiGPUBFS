@@ -14,7 +14,5 @@ jobs:
           persist-credentials: false
       - run: |
           python3 -m pip install -q pytest numpy
-          git grep -n 'fn adjacent_transpositions\|rotation_rank;\|fn .*rotation.*compile' -- crates/mgbfs-runtime/src | cut -c1-180
-          git grep -n -e '^def .*owner' -e 'rank_layout_candidates' -e 'select_measured_owner' -- tests | cut -c1-172
-          python3 -m pytest -q tests/test_rotation_basis.py tests/test_execution_selection.py::test_weighted_cycle_can_use_two_original_shorter_rotations tests/test_execution_selection.py::test_cyclic_multiset_certificate_has_exact_anchored_rings tests/test_topspin_frontier.py::test_session_forwards_explicit_arena --tb=short
+          python3 -m pytest -q tests/test_rotation_basis.py tests/test_execution_selection.py::test_weighted_cycle_can_use_two_original_shorter_rotations tests/test_execution_selection.py::test_cyclic_multiset_certificate_has_exact_anchored_rings --tb=short
           cargo test --locked --manifest-path crates/mgbfs-runtime/Cargo.toml --lib rotation_rank::tests

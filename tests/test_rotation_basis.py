@@ -22,12 +22,12 @@ def test_shift_basis_optimizes_label_multiplicity_and_keeps_original_edges():
     distractors = [m for m in permutations(unit) if all(m[i] != i for i in unit)
                    and sum(m[m[i]] == i for i in unit) == 2]
     for moves in ([direct, pairs, pairs], [*distractors, shift3, shift2]):
-        graph = GraphDefinition.permutation(moves, list(unit))
+        graph = GraphDefinition.permutation(list(map(list, moves)), list(unit))
         orbit = discover_cyclic_orbit(graph)
         assert orbit is not None
         optimum = max(_shifts((0, *tail), moves) for tail in permutations(unit[1:]))
         assert _shifts(orbit.coordinates, moves) == optimum
-        reverse = GraphDefinition.permutation(list(reversed(moves)), list(unit))
+        reverse = GraphDefinition.permutation(list(map(list, reversed(moves))), list(unit))
         assert discover_cyclic_orbit(reverse).describe() == orbit.describe()
         assert graph.generator_count == len(moves)
     assert discover_cyclic_orbit(graph, legacy=True) is None

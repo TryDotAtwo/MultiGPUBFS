@@ -70,15 +70,20 @@ fn powers(row: &[u32], order: usize) -> impl Iterator<Item = Vec<u32>> + '_ {
 
 struct ShiftSearch<'a> {
     labels: BTreeMap<&'a [u32], usize>,
-    best: Option<(std::cmp::Reverse<usize>, bool, Vec<u32>)>,
+    best: Option<(std::cmp::Reverse<usize>, bool, usize, Vec<u32>)>,
 }
 
 impl ShiftSearch<'_> {
-    fn offer(&mut self, cycle: Vec<u32>) {
+    fn offer(&mut self, cycle: Vec<u32>, extension: usize) {
         let score = powers(&cycle, cycle.len())
             .map(|row| self.labels.get(row.as_slice()).copied().unwrap_or(0))
             .sum();
-        let candidate = (std::cmp::Reverse(score), !self.labels.contains_key(cycle.as_slice()), cycle);
+        let candidate = (
+            std::cmp::Reverse(score),
+            !self.labels.contains_key(cycle.as_slice()),
+            extension,
+            cycle,
+        );
         if self.best.as_ref().map_or(true, |old| candidate < *old) {
             self.best = Some(candidate);
         }
@@ -112,7 +117,7 @@ impl ShiftSearch<'_> {
                     cycle[pos] = next as u32;
                 }
             }
-            self.offer(cycle);
+            self.offer(cycle, parts.len());
         }
     }
 }
@@ -158,14 +163,14 @@ fn rotation_cycle(generators: &[Vec<u32>]) -> Option<Vec<u32>> {
     }
     let mut search = ShiftSearch { labels, best: None };
     for row in direct {
-        search.offer(row.to_vec());
+        search.offer(row.to_vec(), 1);
     }
-    if !search.best.as_ref().is_some_and(|(count, _, _)| count.0 == generators.len()) {
+    if !search.best.as_ref().is_some_and(|(count, _, _, _)| count.0 == generators.len()) {
         let factors: Vec<_> = components.into_values().collect();
         let unit: Vec<_> = (0..n as u32).collect();
         search.join(&factors, &unit);
     }
-    search.best.map(|(_, _, row)| row)
+    search.best.map(|(_, _, _, row)| row)
 }
 
 // For a prefix with `ways` completions, this token starts exactly
