@@ -13,6 +13,8 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          git grep -nE '(owner_suffix|OWNER_SUFFIX|suffix_length|interval_suffix|SUFFIX_ENV|COMPOSED_CYCLE|take\(32\)|composed_cycle|order_owner|relative_order)' -- 'crates/*/src/*.rs' 'cuda/*.cu' 'cuda/*.cuh' | cut -c1-200
-          git grep -nE '(rank_layout_candidates|select_measured_owner|_score\(|OWNER_LAYOUT_PILOT|holdout_cost|comparable_holdout_strata|discover_cyclic_orbit|_composed_cycle|OWNER_EVIDENCE_CANDIDATE_BUDGET|suffix_length.?[=: ]+[5-9])' -- tests | cut -c1-220
-          git grep -nE '(rank_layout_candidates|select_measured_owner|collect_owner_layout_evidence|proposed_model_cost|exact_domain_aggregate_cost|OWNER_LAYOUT_BASELINE_FASTER|def .*cycle.*compose|_MAX_COMPOSED_CYCLE_ROWS)' -- multigpubfs scripts | cut -c1-210
+          python3 -m pip install -q pytest numpy
+          git grep -n 'fn adjacent_transpositions\|rotation_rank;\|fn .*rotation.*compile' -- crates/mgbfs-runtime/src | cut -c1-180
+          git grep -n -e '^def .*owner' -e 'rank_layout_candidates' -e 'select_measured_owner' -- tests | cut -c1-172
+          python3 -m pytest -q tests/test_rotation_basis.py tests/test_execution_selection.py::test_weighted_cycle_can_use_two_original_shorter_rotations tests/test_execution_selection.py::test_cyclic_multiset_certificate_has_exact_anchored_rings tests/test_topspin_frontier.py::test_session_forwards_explicit_arena --tb=short
+          cargo test --locked --manifest-path crates/mgbfs-runtime/Cargo.toml --lib rotation_rank::tests
