@@ -20,6 +20,7 @@ PROVISION = 600
 OBSERVE_LATE_CREATE = 90
 MAX_RUN_USD = Decimal("1")
 ARMED = "Hold the independent cleanup deadline"
+CLEANUP = "Verify absence independently of benchmark exit"
 
 
 def job(gh, run, name, end):
@@ -38,20 +39,30 @@ def guard_ready(gh, run, end):
 
 
 def watch(api, gh, run, label, kill_at, *, pause=time.sleep):
-    # No dependency on a file, job output or credential supplied by the
-    # renting process. Still runs when creation succeeds but the reply is lost.
+    # A single PUT is allowed for this immutable run label. Seeing its ID
+    # once distinguishes deletion after a worker error from a lost create
+    # response. Never infer that distinction from an empty first inventory.
+    contract = None
     while time.time() < kill_at:
         try:
             owner = job(gh, run, "owner", min(kill_at, time.time() + 60))
             if owner.get("status") == "completed":
-                # On a lost owner, absence can mean delayed visibility after
-                # an accepted PUT. Keep watching through the absolute cutoff.
-                until = 0 if owner.get("conclusion") == "success" else kill_at
-                return release(api, label, kill_at + RESERVE, discovery_until=until, pause=pause)
+                checked = contract is not None and any(
+                    step.get("name") == CLEANUP and step.get("conclusion") == "success"
+                    for step in owner.get("steps", [])
+                )
+                uncertain = not checked and owner.get("conclusion") != "success"
+                return release(api, label, kill_at + RESERVE, contract=contract,
+                               discovery_until=kill_at if uncertain else 0, pause=pause)
+            if contract is None:
+                live = owned(api, label, min(kill_at, time.time() + POLL))
+                if live:
+                    contract = live["id"]
         except (OSError, RuntimeError, KeyError):
             pass  # Keep the provider deadline even if GitHub is temporarily unavailable.
         pause(min(30, max(0, kill_at - time.time())))
-    return release(api, label, kill_at + RESERVE, discovery_until=kill_at + OBSERVE_LATE_CREATE, pause=pause)
+    return release(api, label, kill_at + RESERVE, contract=contract,
+                   discovery_until=kill_at + OBSERVE_LATE_CREATE, pause=pause)
 
 
 def atomic(folder, filename, evidence):

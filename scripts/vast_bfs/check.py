@@ -137,6 +137,23 @@ class Contracts(unittest.TestCase):
             controller.watch(api, None, 3, LABEL, 600, pause=pause)
         self.assertEqual((api.deletes, api.readbacks), (1, 1))
 
+    def test_guard_distinguishes_closed_lease_from_lost_create(self):
+        api = Provider(live=True)
+        ticks = [0]
+
+        def pause(n):
+            ticks[0] += n
+            api.live = False  # The owner removed the VM, but the benchmark failed.
+
+        checked = {"name": controller.CLEANUP, "conclusion": "success"}
+        replies = [{"status": "in_progress"},
+                   {"status": "completed", "conclusion": "failure", "steps": [checked]}]
+        with patch("controller.job", side_effect=replies), \
+                patch("controller.time.time", side_effect=lambda: ticks[0]):
+            observed = controller.watch(api, None, 3, LABEL, 600, pause=pause)
+        self.assertEqual((observed, api.deletes), (OUR["id"], 0))
+        self.assertLess(ticks[0], 600)
+
     def test_posted_amount_is_scoped_and_optional_after_release(self):
         from unittest.mock import Mock
         api = Mock()

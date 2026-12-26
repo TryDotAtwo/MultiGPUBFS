@@ -88,7 +88,12 @@ per preset and retrieval. A further five minutes are reserved for cleanup.
   its status and retrieve the evidence within the same lease deadline.
   Connection loss never triggers a second rental.
 - A separate Actions runner observes the owner and can recover without
-  its output. The worker also starts a detached timer using Vast's
+  its output. The watcher remembers the contract ID it observes directly
+  in Vast inventory. Once the owner exits it checks for that same lease,
+  even if the benchmark failed. On a failure, early exit requires both
+  a known contract and a successful owner cleanup check. An ambiguous
+  creation or owner loss keeps the deadline guard active.
+- The worker also starts a detached timer using Vast's
   [instance-only credential](https://docs.vast.ai/guides/instances/docker-environment).
   The timer has no account-wide authority. Loss of both runners before
   the container starts can defeat these measures. An unavailable API can

@@ -63,7 +63,7 @@ each rank, after any certified coordinate reduction. Using the public
 state width here could exclude a HASH layout that fits. Let
 `B = elements * state_bytes + 12`. A sorted segment stores the state,
 an eight-byte key and a four-byte position per row. The unsorted table
-requires at least as much storage. With physical device capacities `T_i`,
+requires at least as much storage. With total CUDA device capacities `T_i`,
 even perfect placement permits at most `H = sum_i floor(T_i / B)` rows.
 The bound credits every byte of every device, including memory that is
 currently in use. It ignores queues, scratch, reservations and skew.
@@ -161,6 +161,83 @@ the new boundary stop. Use the same public session, input, matched device
 placement and sampling scope as below. Record the first pilot and its
 committed counts, any subsequent reference launch, and the terminal
 result. Compare wall time and simultaneous peak over the full API call.
+
+## Measured storage boundary on 26 December 2026
+
+The [BFS controller](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51959788319)
+installed 2824642 and 4df550d separately on one host with two RTX 3060
+cards, 12,288 MiB each, 170 W limits, driver 570.133.07 and Python 3.11.18.
+Both used the same SM86 CUDA library. For each preset the baseline ran
+first, then the candidate. Each call warmed its session on UT(4,3) before
+timing UT(4,53) with the same six signed moves and identity start.
+The public session chose the plan. No additional load was injected.
+
+- [Public measurements and terminal samples](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/dd46824b1450da002333296e70626edfdc0a5320/runs/capacity-controller-51959788319)
+- [Matched calls, transfer counters and potential interval cuts](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51963770371)
+
+| Preset | Revision | API s | Selection s | Native s | Native M states/s | GPU 0 peak B | GPU 1 peak B | Peak B in one poll |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| maxmemory | 2824642 | 457.77 | 23.97 | 432.41 | 51.258 | 12,617,777,152 | 12,605,194,240 | 25,195,708,416 |
+| maxmemory | 4df550d | 425.85 | 8.50 | 415.92 | 53.290 | 5,551,554,560 | 5,551,554,560 | 11,103,109,120 |
+| balanced | 2824642 | 478.75 | 39.74 | 437.68 | 50.641 | 10,737,811,456 | 10,737,811,456 | 21,475,622,912 |
+| balanced | 4df550d | 451.68 | 2.45 | 448.05 | 49.468 | 5,315,493,888 | 5,315,493,888 | 10,630,987,776 |
+
+All four calls exhausted the frontier after 22,164,361,129 states
+at depth 78. Each pair matched all 79 counts. Independent row operations
+checked the first six counts. All four terminal samples of 1,000 distinct
+rows agreed and satisfied the projection test. They cover a subset of
+the terminal layer of 1,191,016. The nominal 5 ms device-wide NVML
+sampling covered the whole API call, including all pilots. Every call
+started at 712,245,248 bytes per device. The highest simultaneous sample
+fell by factors of 2.27 and 2.02 respectively.
+
+The [native inventory](../crates/mgbfs-runtime/src/generic_session.rs)
+reported 12,499,812,352 total CUDA bytes per rank. The selector used that
+total, including allocated bytes. The 12 GiB replay input and device-wide
+NVML counters have different scopes. This explains why the live
+balanced pilot crossed its ceiling one layer earlier than the replay.
+
+| Preset | Row B | Ceiling H | Stop depth | Committed C | Largest layer L | min(C, 3L) |
+|---|---:|---:|---:|---:|---:|---:|
+| maxmemory | 108 | 231,478,006 | 19 | 307,615,837 | 125,665,434 | 307,615,837 |
+| balanced | 140 | 178,568,746 | 18 | 181,950,403 | 79,829,152 | 181,950,403 |
+
+Each baseline paid for a HASH pilot that returned RESOURCE_10. Each
+candidate stopped its only pilot at PROFILE_HASH_FOOTPRINT and verified
+the planes and geometry again in production. The maxmemory pair used the
+sparse affine program with normal route geometry. The balanced pair used
+the tagged affine program. The selected production route stayed unchanged
+within each pair. The API savings were 31.92 s and 27.07 s. Selection
+accounted for 15.47 s and 37.29 s. In balanced, native time rose by 10.37 s.
+One pair per preset cannot attribute the native variance to the selector.
+The capacity decision keeps its unverified performance status. These
+measurements predate the [live pilot pricing change](committed-pilot-pricing.md).
+
+### A bound on the next placement experiment
+
+Every production call submitted 702,590,899,328 candidate bytes, equally
+split between the senders, plus 2,029,800 metadata bytes in 253,725 NCCL
+sends. Each remote row used one eight-byte owner-local ID. This measures
+submitted payload. It does not measure link utilization.
+
+For a radix q, let B be the number of ranks per value of the highest
+digit, so D = qB. Under w balanced contiguous owner intervals, consider a
+label translating just that digit by h modulo q. First hold all lower
+digits fixed. A crossing can occur only within `min(h,q-h) B` ranks
+of a cut on the circle. Count at most w cuts including the wrap.
+If a label also changes lower digits, add B per distinct highest-digit
+bin split by an internal cut. Only these bins can change the owner again.
+Cap the result at D and use D for any label whose highest digit is not a
+translation. Summing over labels includes multiplicity. The bound counts
+one expansion per state. A reachable subset can only reduce the count.
+
+For this certificate B = 53⁵. Two labels translate the highest digit by
+one unit in opposite directions and leave the lower digits unchanged.
+Four alter only lower digits. There is one split bin. This yields at most
+8B = 3,345,563,944 cross-owner candidates, or 26,764,511,552 bytes at
+the same ID width. The 87,823,862,416 cyclic sends are measured records.
+The interval value is an upper bound on logical crossings. It gives no
+speed ratio, message count, load balance or guarantee of a legal binary.
 
 ## Measurements on 26 December 2026 before the storage bound
 

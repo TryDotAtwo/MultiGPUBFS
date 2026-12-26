@@ -41,6 +41,14 @@ its limits](docs/bfs-session.md#finishing-a-traversal-under-memory-pressure).
 - [Understand exact coordinates and execution proofs](docs/coordinate-codecs.md)
 - [Reuse verified profiles and publish committed results to BFS Atlas](docs/bfs-session.md#profile-registry-and-atlas)
 
+## Remote execution and measurements
+
+The [MultiGPUBFS controller](scripts/vast_bfs/README.md) assembles the
+installed-package comparison on GitHub, runs the public API on the
+leased worker and verifies the [public dataset](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results)
+after releasing the worker. See the [matched capacity results](docs/resident-capacity-recovery.md#measured-storage-boundary-on-26-december-2026)
+for the executed revisions, sampling scope and limitations.
+
 ## Code
 
 | Area | Entry point |
