@@ -1,0 +1,57 @@
+name: Release current Vast instances
+on:
+  push:
+    branches: ['codex/prime-orders-delivery']
+    paths: ['.github/workflows/release-vast-once.yml']
+permissions:
+  contents: read
+jobs:
+  release:
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '70007cb1784c7e72cc9bf9f6f1010c5b521c5a6b' && github.run_attempt == 1
+    runs-on: ubuntu-22.04
+    environment: bfs-remote
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 70007cb1784c7e72cc9bf9f6f1010c5b521c5a6b
+          persist-credentials: false
+          sparse-checkout: scripts/vast_bfs
+      - name: Release the account snapshot and confirm inventory
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
+        run: |
+          python3 -u - <<'PY'
+          import os, sys, time
+          sys.path.insert(0, "scripts/vast_bfs")
+          from provider import API, VAST, inventory
+          api = API(VAST, os.environ.pop("VAST_API_KEY"))
+          end = time.time() + 240
+          def listed():
+              ids = set()
+              for row in inventory(api, end):
+                  ident = row.get("id")
+                  if type(ident) is not int or ident <= 0:
+                      raise RuntimeError("Incomplete instance identity")
+                  ids.add(ident)
+              return ids
+          initial = listed()
+          print("SNAPSHOT", len(initial))
+          for instance in sorted(initial):
+              try:
+                  api.call(f"v0/instances/{instance}/", end, "DELETE")
+              except Exception as exc:
+                  print("RECONCILE", type(exc).__name__)
+          current = listed()
+          while initial & current and time.time() < end:
+              time.sleep(4)
+              for instance in sorted(initial & current):
+                  try:
+                      api.call(f"v0/instances/{instance}/", end, "DELETE")
+                  except Exception as exc:
+                      print("RECONCILE", type(exc).__name__)
+              current = listed()
+          print("RELEASED", len(initial-current), "REMAINING", len(current), "NEW", len(current-initial))
+          if current:
+              raise RuntimeError("Nonempty account inventory")
+          PY
