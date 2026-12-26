@@ -111,9 +111,9 @@ def _growing_beyond_block(sizes, domain):
     return earlier > 0 and (domain - sum(sizes)) * earlier > later * later
 
 
-# Below the comparison floor no timing pair can qualify. For larger, still
-# small traversals stop only when the observed launch dominates a full BFS.
-_SMALL_COMPLETE_STATE_LIMIT = 1 << 16
+# Budget for speculative extra layers, in logical i64 successor/output
+# bytes. This limits work, not device allocation or result eligibility.
+_SCREEN_WORK_BYTES = 64 << 20
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
 _SHORT_LOCAL_COUNTS = "LOCAL_COUNTS_SETUP_DOMINATES"
 _SHORT_ARCHIVE = "ARCHIVE_SETUP_DOMINATES"
@@ -5360,22 +5360,27 @@ def _small_action_screen(graph, domain_floor=None, *, archive=False):
     from collections import Counter
     from .permutation_coordinates import multiset_domain, position_components
 
-    if graph.state_elements > 256 or graph.generator_count > 256:
+    width, degree = graph.state_elements, graph.generator_count
+    # Each visited state emits one successor per action and at most one
+    # additional archive row. No speed or compression assumption enters.
+    if not width or not degree:
         return False
-    limit = min(_SMALL_COMPLETE_STATE_LIMIT, 4 * _SMALL_COMPLETE_STATE_LIMIT // graph.generator_count)
-    if archive:
-        # Bound the extra depth by both emitted work and physical i64
-        # output. Promotion still needs a verified, launch-dominated BFS.
-        limit = max(limit, min(1 << 19, (1 << 20) // graph.generator_count,
-                               (64 << 20) // (8 * graph.state_elements)))
+    limit = _SCREEN_WORK_BYTES // (8 * width * (degree + int(archive)))
+    if not limit:
+        return False
     # The smallest admitted rank box bounds reachable states even when the
     # first probe uses hash storage. Never substitute a user size estimate.
     if type(domain_floor) is int and 0 < domain_floor <= limit:
         return True
+    # graph.action makes a deep copy. Bound the total entries before
+    # requesting it, using the startup inspection budget. Matrix rows
+    # cannot exceed the flattened width, even for a single column.
+    entries = width * degree
     if graph.action_kind == "matrix":
-        # Limit the copy and inspection of square generator matrices.
-        if graph.state_elements ** 2 * graph.generator_count > 1 << 18:
-            return False
+        entries *= width
+    if entries > _CPU_EDGE_LIMIT:
+        return False
+    if graph.action_kind == "matrix":
         action, seed = graph.action, graph.start
         moves = action["generators"]
         rows, cols = action["rows"], action["cols"]

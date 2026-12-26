@@ -517,7 +517,9 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
     cycle = list(range(1, 9)) + [0]
     swap = [1, 0] + list(range(2, 9))
     graph = GraphDefinition.permutation([cycle, swap], list(range(9)))
-    assert _small_action_screen(graph, archive=True) and not _small_action_screen(graph)
+    assert not _small_action_screen(graph, archive=True) and _small_action_screen(graph)
+    graph = GraphDefinition.permutation([cycle, swap], [*range(7), 7, 7])
+    assert _small_action_screen(graph, archive=True)
     from multigpubfs.execution_selection import _cold_archive_probe
     cold = dict(nccl_warmed=False, cold_additional_reserve_bytes=2 << 30,
                 additional_reserve_bytes=2 << 30, free_bytes=9 << 30)
@@ -577,7 +579,7 @@ def test_large_fast_archive_requires_complete_first_reference(key, external, nat
     assert not confirms_execution(selection, dict(result, state_archive=dict(archive, archive_status="INCOMPLETE")))
 
 
-def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
+def test_small_matrix_screen_counts_fixed_entries_and_external_seed(monkeypatch):
     from multigpubfs import GraphDefinition
     from multigpubfs.execution_selection import _small_action_screen
 
@@ -585,11 +587,14 @@ def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
         moves = [([1, 1, 0, 1], m) for m in moduli]
         return _small_action_screen(GraphDefinition.matrix(2, 1, moves, start))
 
-    assert fits([0, 1], [65536, 7])
-    assert not fits([-1, 1], [65536, 7])
-    assert not fits([0, 7], [65536, 7])
+    # Exactly one modular box fits, but an external seed adds a row.
+    with monkeypatch.context() as scoped:
+        scoped.setattr("multigpubfs.execution_selection._SCREEN_WORK_BYTES", 65536 * 2 * 2 * 8)
+        assert fits([0, 1], [65536, 7])
+        assert not fits([-1, 1], [65536, 7])
+        assert not fits([0, 7], [65536, 7])
+        assert not fits([0, 1], [65536] * 5)
     assert not fits([0, 1], [65536, 0])
-    assert not fits([0, 1], [65536] * 5)
 
     # One varying entry despite two output columns and a nonidentity
     # second row. The other column stays zero under all words.
@@ -601,8 +606,9 @@ def test_small_matrix_screen_counts_fixed_entries_and_external_seed():
         ([1, 1, 0, 0, 1, 0, 0, 0, 1], 257),
         ([1, 0, 0, 0, 1, 1, 0, 0, 1], 257),
     ], [0, 0, 1])
-    assert not _small_action_screen(graph)
-    assert _small_action_screen(graph, archive=True)
+    monkeypatch.setattr("multigpubfs.execution_selection._SCREEN_WORK_BYTES", 257**2 * 3 * 2 * 8)
+    assert _small_action_screen(graph)
+    assert not _small_action_screen(graph, archive=True)
     # A fixed point needs no modulus to bound its orbit.
     assert _small_action_screen(GraphDefinition.matrix(1, 1, [([-1], 0)], [0]))
 
