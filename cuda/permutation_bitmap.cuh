@@ -11,28 +11,8 @@ struct BitmapDeviceDomain {
  uint64_t total;
 };
 
-// Keep the new reduced affine scratch out of historical mixed-route inlining.
-static __device__ __noinline__ uint64_t bitmap_affine_rank_move(
-    const uint64_t* program, uint32_t move, uint64_t rank) {
-    // Tagged exact affine program: [UINT64_MAX,p,r,G], then each original
-    // generator's c[r], M[r*r]. Every output digit reads the original input;
-    // integer carries must never couple field coordinates.
-        const uint32_t p = uint32_t(program[1]), r = uint32_t(program[2]);
-        if (p < 2 || p >= (1u << 31) || r > 64 || move >= program[3]) return UINT64_MAX;
-        uint32_t digits[64];
-        for (uint32_t i = 0; i < r; ++i) { digits[i] = uint32_t(rank % p); rank /= p; }
-        if (rank) return UINT64_MAX;
-        const uint64_t* delta = program + 4 + uint64_t(move) * (r + uint64_t(r) * r);
-        const uint64_t* matrix = delta + r;
-        uint64_t target = 0, stride = 1;
-        for (uint32_t i = 0; i < r; ++i) {
-            uint64_t value = delta[i];
-            for (uint32_t j = 0; j < r; ++j) value = (value + matrix[uint64_t(i) * r + j] * digits[j]) % p;
-            target += value * stride;
-            if (i + 1 < r) stride *= p;
-        }
-        return target;
-}
+#include "bitmap_affine_parent.cuh"
+
 // Historical programs replace independent mixed-radix digits. A tagged affine
 // program is evaluated separately and retains every original generator label.
 static __device__ __noinline__ uint64_t bitmap_affine_binary_rank_move(
@@ -53,68 +33,12 @@ static __device__ __noinline__ uint64_t bitmap_affine_binary_rank_move(
     }
     return target;
 }
-// Sparse GF(p) correction of the identity. The physical codec, rank digits,
-// original label order and route/receive/archive paths are unchanged.
-static __device__ __noinline__ uint64_t bitmap_affine_sparse_rank_move(
-    const uint64_t* program, uint32_t move, uint64_t rank) {
-    // [UINT64_MAX-2,p,r,G,offsets[G+1]], each absolute action span:
-    // [nbias,(digit,c)*nbias,nrows,(dst,nnz,(src,(M-I)[dst,src])*nnz)*nrows].
-    if (program[1] < 2 || program[1] >= (1ull << 31) || program[2] > 63
-        || program[3] > 8187 || move >= program[3]) return UINT64_MAX;
-    const uint32_t p = uint32_t(program[1]), r = uint32_t(program[2]);
-    const uint64_t begin = program[4 + move], end = program[5 + move];
-    if (begin < program[3] + 5 || end < begin + 2 || end > 8192) return UINT64_MAX;
-    const uint64_t nbias = program[begin];
-    if (nbias > r || end - begin < 2 + 2*nbias) return UINT64_MAX;
-    const uint64_t bias_begin = begin + 1;
-    uint64_t at = bias_begin + 2*nbias;
-    const uint64_t nrows = program[at++];
-    if (nrows > r) return UINT64_MAX;
-    // One bounded source-digit array, as in the historical tagged helper.
-    // No target vector, allocations, CPU readback, or new synchronization.
-    uint32_t original[64];
-    for (uint32_t i = 0; i < r; ++i) { original[i] = uint32_t(rank % p); rank /= p; }
-    if (rank) return UINT64_MAX;
-    uint64_t target = 0, stride = 1, bias = 0, row = 0;
-    for (uint32_t i = 0; i < r; ++i) {
-        uint64_t value = original[i];
-        if (bias < nbias) {
-            const uint64_t dst = program[bias_begin + 2*bias];
-            const uint64_t delta = program[bias_begin + 2*bias + 1];
-            if (dst < i || dst >= r || !delta || delta >= p) return UINT64_MAX;
-            if (dst == i) { value = (value + delta) % p; ++bias; }
-        }
-        if (row < nrows) {
-            if (end - at < 2) return UINT64_MAX;
-            const uint64_t dst = program[at], count = program[at + 1];
-            if (dst < i || dst >= r || !count || count > r
-                || end - at - 2 < 2*count) return UINT64_MAX;
-            if (dst == i) {
-                at += 2;
-                uint64_t previous = 0;
-                for (uint64_t j = 0; j < count; ++j) {
-                    const uint64_t src = program[at++], coefficient = program[at++];
-                    if (src >= r || (j && src <= previous) || !coefficient || coefficient >= p)
-                        return UINT64_MAX;
-                    previous = src;
-                    // Each product is <2^62 and value<p. Reduce every term;
-                    // accumulating a long unbounded sum would overflow u64.
-                    value = (value + coefficient * uint64_t(original[src])) % p;
-                }
-                ++row;
-            }
-        }
-        // Host compilation proved p^r fits u64; every value is a field digit.
-        target += value * stride;
-        if (i + 1 < r) stride *= p;
-    }
-    return bias == nbias && row == nrows && at == end ? target : UINT64_MAX;
-}
+// Repeated products share one exact input decomposition across labels.
 __device__ __forceinline__ uint64_t bitmap_mixed_rank_move(
-    const uint64_t* program, uint32_t move, uint64_t rank) {
-    if(program[0]==UINT64_MAX)return bitmap_affine_rank_move(program,move,rank);
-    if(program[0]==UINT64_MAX-1)return bitmap_affine_binary_rank_move(program,move,rank);
-    if(program[0]==UINT64_MAX-2)return bitmap_affine_sparse_rank_move(program,move,rank);
+    const uint64_t* program, uint32_t move, uint64_t rank, const BitmapAffineParent& parent) {
+    if (program[0] == UINT64_MAX) return bitmap_parent_affine_move(program, move, parent);
+    if (program[0] == UINT64_MAX-1) return bitmap_affine_binary_rank_move(program, move, rank);
+    if (program[0] == UINT64_MAX-2) return bitmap_parent_sparse_move(program, move, rank, parent);
     uint64_t target = rank;
     for (uint64_t at = program[move]; at < program[move + 1]; at += 3) {
         const uint64_t stride = program[at];
@@ -122,6 +46,11 @@ __device__ __forceinline__ uint64_t bitmap_mixed_rank_move(
         target = target - digit * stride + program[program[at + 2] + digit] * stride;
     }
     return target;
+}
+
+__device__ __forceinline__ uint64_t bitmap_mixed_rank_move(
+    const uint64_t* program, uint32_t move, uint64_t rank) {
+    return bitmap_mixed_rank_move(program, move, rank, bitmap_affine_parent(program, rank));
 }
 
 // Computes floor(ways * fraction / remaining) without overflowing uint64_t.
