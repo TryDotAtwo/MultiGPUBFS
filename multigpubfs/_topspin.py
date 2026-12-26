@@ -613,6 +613,13 @@ def _native_call(request):
     seconds = request["max_seconds"]
     deadline = None
     pilot_end = request.get("pilot_soft_deadline")
+    reserve = None
+    if pilot_end is not None and "pilot_dispatch" in request:
+        # The isolated child has no measured exit cost on first entry.
+        # Use this call's process handoff and loader time as a proxy.
+        # The parent always enforces the original absolute deadline.
+        reserve = max(0., time.monotonic() - request["pilot_dispatch"])
+        pilot_end -= reserve
     live = request.get("live_budget") if pilot_end is not None else None
     decision = None
     pending_layer = None
@@ -669,6 +676,7 @@ def _native_call(request):
                         decision = diagnostics
                     decision["layer_count"] = count
                     decision["at_commit"] = bool(fresh)
+                    decision["return_reserve_seconds"] = reserve
                 else:
                     decision = dict(decision="INVALID_COMMIT_EVIDENCE", layer_count=count)
             except Exception as error:
@@ -725,7 +733,7 @@ def _invoke(request, env, pilot_deadline=None):
         receipt = Path(directory) / "native.json"
         command = [sys.executable, os.fspath(Path(__file__).resolve()), os.fspath(receipt)]
         if pilot_deadline is not None and not request.get("probe_abi"):
-            request = dict(request, pilot_soft_deadline=pilot_deadline - 0.25)
+            request = dict(request, pilot_soft_deadline=pilot_deadline, pilot_dispatch=time.monotonic())
         kwargs = {"env": env, "input": json.dumps(request), "text": True, "capture_output": True}
         if pilot_deadline is None:
             process = run(command, timeout=None if seconds is None else seconds + 180, **kwargs)

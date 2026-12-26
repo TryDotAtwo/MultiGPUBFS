@@ -304,7 +304,9 @@ def _observed_paces(sizes, stamps, domain, wall):
     for i, size in enumerate(sizes[:-2], 1):
         prior += size
         if stamps[0] < stamps[i] < stamps[-1]:
-            split = min(split or (expanded, i, prior), (abs(2 * prior - expanded), i, prior))
+            candidate = (abs(2 * prior - expanded), i, prior)
+            if split is None or candidate < split:
+                split = candidate
     if split is None:
         return None
     _, i, first = split
@@ -348,11 +350,12 @@ def completion_window(paces, wall, slot, remaining, screening_cost):
     """
     caps = {slot}
     if remaining is not None:
-        if not isfinite(remaining) or remaining < slot:
+        if not isfinite(remaining):
             return None
         spare = remaining - screening_cost - slot
-        if spare > slot:
-            caps.add(spare)
+        if spare <= 0:
+            return None
+        caps = {min(slot, spare), spare}
     choices = [_price(paces, cap, wall, screening_cost) for cap in sorted(caps)]
     best = max(choices, key=lambda choice: choice["net_seconds_range"][0])
     gains = [choice["net_seconds_range"][0] for choice in choices]
@@ -375,14 +378,16 @@ def completion_decision(sizes, stamps, domain, wall, slot, *, remaining=None, sc
     if window is None:
         return None
     first = window["choices"][0]
+    priced = max(window["choices"], key=lambda choice: choice["net_seconds_range"][0])
     single = "TRY_COMPLETION" if min(first["net_seconds_range"]) > 0 else "CONTINUE_SCREEN"
     return dict(model="committed_pace_v2", calibration="UNVERIFIED",
                 decision=window["decision"], single_slot_decision=single,
                 window=window if remaining is not None else None,
                 slot_seconds=slot, assumed_next_launch_seconds=saving,
                 prefix_replay_seconds=wall, **evidence,
-                reuse_probability_range=first["reuse_probability_range"],
-                net_seconds_range=first["net_seconds_range"])
+                priced_seconds=priced["seconds"],
+                reuse_probability_range=priced["reuse_probability_range"],
+                net_seconds_range=priced["net_seconds_range"])
 
 
 def _live_policy(paces, budget, saving, *, observe=True):
