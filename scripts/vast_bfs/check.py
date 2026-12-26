@@ -137,6 +137,32 @@ class Contracts(unittest.TestCase):
             controller.watch(api, None, 3, LABEL, 600, pause=pause)
         self.assertEqual((api.deletes, api.readbacks), (1, 1))
 
+    def test_posted_amount_is_scoped_and_optional_after_release(self):
+        from unittest.mock import Mock
+        api = Mock()
+        unrelated = dict(type="instance", source="instance-112", amount=999)
+        first = dict(success=True, results=[unrelated], next_token="page2")
+        row = dict(type="instance", source="instance-12", amount=.17,
+                   metadata=dict(label=LABEL), items=[dict(type="gpu", amount=.16)])
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            path = output / "lease.json"
+            for response, expected in [(dict(success=True, results=[row]), "POSTED_TO_DATE"),
+                                       (dict(success=True, results=[]), "PENDING"),
+                                       (RuntimeError("no billing scope"), "UNAVAILABLE")]:
+                api.call.side_effect = [first, response]
+                path.write_text(json.dumps(dict(label=LABEL, start=int(time.time()), reserved_usd=".5")))
+                controller.record_billing(api, output, LABEL, 12)
+                trace = json.loads(path.read_text())
+                self.assertEqual(trace["billing"], expected)
+                self.assertIn("after_token=page2", api.call.call_args.args[0])
+                self.assertNotIn("instance-112", path.read_text())
+                if expected == "POSTED_TO_DATE":
+                    self.assertEqual(trace["posted_usd"], "0.17")
+                    self.assertFalse(trace["posted_over_reservation"])
+                else:
+                    self.assertNotIn("posted_usd", trace)
+
     def test_instance_timer(self):
         with tempfile.TemporaryDirectory() as tmp:
             ticks = [0]

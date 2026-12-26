@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from provider import (API, GITHUB, VAST, POLL, RESERVE, REPO, choose, cost, endpoint, launch_body,
-                      number, owned, release, seconds, shape)
+                      number, owned, posted_charge, release, seconds, shape)
 from transport import Remote
 
 # 4 traversals of up to 600s, up to 110s selection each, warmups and
@@ -135,6 +135,32 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
         atomic(output, "lease.json", trace)
 
 
+def record_billing(api, output, label, recovered):
+    # This runs only after release and cannot delay lease termination.
+    path = output / "lease.json"
+    if not path.is_file():
+        return
+    trace = json.loads(path.read_text())
+    contract = trace.get("contract") or recovered
+    if (trace.get("label") != label or type(contract) is not int or contract <= 0
+            or recovered not in (None, contract)):
+        return
+    now = int(time.time())
+    trace.update(contract=contract, billing_checked_at=now)
+    trace.setdefault("absent_at", now)
+    try:
+        amount = posted_charge(api, label, contract, trace["start"], now, time.time() + 30)
+    except (OSError, RuntimeError, ArithmeticError, ValueError, KeyError, TypeError, AttributeError):
+        trace["billing"] = "UNAVAILABLE"
+    else:
+        trace["billing"] = "PENDING" if amount is None else "POSTED_TO_DATE"
+        if amount is not None:
+            trace["posted_usd"] = str(amount)
+            trace["posted_over_reservation"] = amount > number(trace["reserved_usd"])
+    atomic(output, "lease.json", trace)
+    print("BILLING", label, trace["billing"], trace.get("posted_usd", "unknown"), flush=True)
+
+
 def main(command):
     run = int(os.environ["GITHUB_RUN_ID"])
     revision = os.environ["GITHUB_SHA"]
@@ -164,7 +190,8 @@ def main(command):
     elif command == "cleanup":
         # Backup for a killed controller. The independent watcher also
         # reconciles late visibility if the charge was not acknowledged.
-        release(api, label, time.time() + RESERVE)
+        recovered = release(api, label, time.time() + RESERVE)
+        record_billing(api, Path(os.environ["RUNNER_TEMP"]) / "trial", label, recovered)
     else:
         raise ValueError("unknown operation")
 

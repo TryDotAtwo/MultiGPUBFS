@@ -82,6 +82,16 @@ per preset and retrieval. A further five minutes are reserved for cleanup.
   delay deletion. Treat missing provider confirmation as an unresolved
   charge and check the same run label before another request.
 
+## Posted charges
+
+After confirmed deletion the owner requests [Vast instance charges](https://docs.vast.ai/api-reference/billing/show-charges)
+for the relevant UTC days. Only the aggregate for this contract can enter
+`lease.json`. It already includes the itemized charges. The controller
+does not publish the account response. `POSTED_TO_DATE` records a snapshot.
+`PENDING`, `UNAVAILABLE` and `NOT_RECONCILED` leave the amount unknown.
+Keep the reservation until accounting is complete. No billing request
+runs while the instance awaits deletion.
+
 ## Evidence and interpretation
 
 Each version is installed separately. The ordinary public `open_session`

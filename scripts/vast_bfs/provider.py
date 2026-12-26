@@ -150,6 +150,32 @@ def release(api, label, end, *, contract=None, discovery_until=0, pause=None):
         pause(min(POLL if not sent else 4, seconds(end)))
 
 
+def posted_charge(api, label, contract, start, now, end):
+    """Read only the aggregate for our contract. Never log or save other account rows."""
+    day = start - start % 86400
+    filters = {"day": {"gte": day, "lte": now}, "type": {"in": ["instance"]}}
+    params = {"select_filters": json.dumps(filters), "format": "table"}
+    seen, amount = set(), None
+    while True:
+        result = api.call("v0/charges/?" + urlencode(params), end)
+        if result.get("success") is not True or not isinstance(result.get("results"), list):
+            raise RuntimeError("invalid charge response")
+        for row in result["results"]:
+            if row.get("type") != "instance" or row.get("source") != f"instance-{contract}":
+                continue
+            if amount is not None or (row.get("metadata") or {}).get("label") not in (None, "", label):
+                raise RuntimeError("ambiguous contract charge")
+            # This parent already includes GPU, storage and network items.
+            amount = number(row["amount"])
+        cursor = result.get("next_token")
+        if not cursor:
+            return amount
+        if not isinstance(cursor, str) or cursor in seen:
+            raise RuntimeError("invalid charge cursor")
+        seen.add(cursor)
+        params["after_token"] = cursor
+
+
 def cost(row, horizon):
     # dph_total can already include the default disk. Overcount the
     # requested disk for admission instead of subtracting the default.
