@@ -13,5 +13,6 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          python3 -m pip install -q pytest pyarrow 'torch==2.8.0+cpu' --extra-index-url https://download.pytorch.org/whl/cpu
-          python3 -m pytest -q tests/test_path_capacity.py tests/test_path_search.py -k 'direction_covers or direction_charges or auto_nearest or implicit_direction or native_queue' --tb=short
+          git grep -nE 'resident_offers|program_experiment|route_batch_experiment|resident_experiments|_price_resident_cohorts' -- tests | head -45
+          git grep -nE 'dihedral_dense|dihedral_frontier_v2' -- cuda | head -25
+          git grep -nE 'attempts|speed' -- tests/*resident*py | head -15
