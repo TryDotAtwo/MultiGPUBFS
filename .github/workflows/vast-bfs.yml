@@ -10,8 +10,7 @@ env:
   BEFORE_SHA: 5dde5f6d428b9b4d1fadf752d104c2dfa02c2227
   AFTER_SHA: 277ebecacd4d5b14df545c1ae78c094be1e7cc7d
   PAIR_AXIS: cuda
-  PAIR_WORKLOAD: unitriangular
-  CHECK_PRODUCT_QUEUES: 'true'
+  PAIR_WORKLOAD: binary
 jobs:
   prepare:
     environment: bfs-remote
@@ -73,6 +72,12 @@ jobs:
           if os.environ.get("PAIR_WORKLOAD") == "paths":
               import py_compile
               py_compile.compile("benchmarks/preset-capacity/path_pair.py", doraise=True)
+          elif os.environ.get("PAIR_WORKLOAD") == "binary":
+              sys.path.insert(0, str(Path("benchmarks/preset-capacity").resolve()))
+              from permutation_pair import binary_basis, convert
+              for width in (4, 32):
+                  convert(binary_basis(width))
+                  print("CAYLEY_DEFINITION_OK", width)
           elif os.environ.get("PAIR_WORKLOAD") == "permutation":
               sys.path.insert(0, str(Path("benchmarks/preset-capacity").resolve()))
               from permutation_pair import graph, convert

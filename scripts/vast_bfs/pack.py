@@ -87,7 +87,7 @@ def make(root, dest):
         raise ValueError("unknown comparison axis")
     spec["axis"] = axis
     workload = os.environ.get("PAIR_WORKLOAD", "unitriangular")
-    if workload not in ("unitriangular", "permutation", "paths") or (axis == "paths") != (workload == "paths"):
+    if workload not in ("unitriangular", "permutation", "binary", "paths") or (axis == "paths") != (workload == "paths"):
         raise ValueError("unknown paired workload")
     spec["workload"] = workload
     inputs = ["git", "ls-tree", "HEAD", "--", "crates", "Cargo.toml", "Cargo.lock", ".cargo"]
@@ -157,7 +157,7 @@ def make(root, dest):
         shutil.copyfile(HERE.parents[1] / "benchmarks/preset-capacity/path_pair.py", script)
         subprocess.run([sys.executable, str(script), "oracle", str(bench / "path_proof.json")],
                        env=dict(os.environ, PYTHONPATH=str(root / "after")), check=True)
-    if workload == "permutation":
+    if workload in ("permutation", "binary"):
         shutil.copyfile(HERE.parents[1] / "benchmarks/preset-capacity/permutation_pair.py", bench / "permutation_pair.py")
     shutil.copyfile(HERE / "worker.py", stage / "worker.py")
     if os.environ.get("CHECK_PRODUCT_QUEUES") == "true":

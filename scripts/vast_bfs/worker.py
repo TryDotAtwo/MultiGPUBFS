@@ -225,7 +225,7 @@ def paired(envs, end, libraries, config):
     if config.get("workload") == "paths":
         return path_queries(envs, end, libraries, config)
     from verify_unitriangular import verify
-    permutation = config.get("workload") == "permutation"
+    permutation = config.get("workload") in ("permutation", "binary")
     summary = {}
     for preset in PRESETS:
         rows = []
@@ -241,7 +241,7 @@ def paired(envs, end, libraries, config):
             if name == "after":
                 args.extend(["--reference", str(OUT / "before")])
             if permutation:
-                args = [sys.executable, str(ROOT / "bench/permutation_pair.py"), preset, str(TRAVERSAL_LIMIT)]
+                args = [sys.executable, str(ROOT / "bench/permutation_pair.py"), preset, str(TRAVERSAL_LIMIT), config["workload"]]
             run(args, end, env=envs[name], cwd=cwd)
             path = cwd / (key + ".json")
             row = json.loads(path.read_text())

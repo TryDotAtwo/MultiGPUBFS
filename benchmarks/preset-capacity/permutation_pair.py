@@ -38,28 +38,58 @@ def convert(g):
     return case
 
 
-def measure(preset, seconds):
+def binary_basis(bits):
+    """Dependent-looking involutions with an invertible change of GF(2) basis."""
+    from multigpubfs import GraphDefinition
+    start = list(range(2 * bits))
+    moves = []
+    for i in range(bits):
+        move = start.copy()
+        for b in ((0, i) if i else (0,)):
+            j = 2 * b
+            move[j], move[j + 1] = move[j + 1], move[j]
+        moves.append(move)
+    return GraphDefinition.permutation(moves, start)
+
+
+def basis_distance(row):
+    # x_j = z_j for j > 0, x_0 = sum z_j mod 2. A generator
+    # toggles exactly one z, so the inverse word weight is exact.
+    bits = []
+    for j in range(0, len(row), 2):
+        if sorted(row[j:j + 2]) != [j, j + 1]:
+            raise ValueError("sample outside the pair orbit")
+        bits.append(int(row[j] != j))
+    return sum(bits[1:]) + (sum(bits) % 2)
+
+
+def measure(preset, seconds, workload="permutation"):
     from multigpubfs.cayleypy_backend import NativeOptions, enable_native
     if any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ):
         raise RuntimeError("clear native overrides for the installed API pair")
     enable_native(NativeOptions(max_seconds=seconds))
-    target = graph(13, 1)
-    case, small = convert(target), convert(graph(7, 2))
+    binary = workload == "binary"
+    target = binary_basis(32) if binary else graph(13, 1)
+    warm_graph = binary_basis(4) if binary else graph(7, 2)
+    case, small = convert(target), convert(warm_graph)
     key = "permutation-" + preset
     with open_session(gpus=2, output_root=Path(key).resolve(), tune="auto") as session:
         def run(g):
             return g.bfs(session=session, gpus=2, preset=preset, save_all_states=False)
         warm = run(small)
-        assert warm.bfs_completed and warm.num_vertices() == 2520
+        assert warm.bfs_completed and warm.num_vertices() == (1 << 4 if binary else 2520)
         with sample_local_peak((0, 1), os.environ, interval=.005) as peak:
             t = perf_counter()
             result = run(case)
             wall = perf_counter() - t
         sizes = list(result.layer_sizes)
         report = result.report
-        if not sizes or sizes != REFERENCE[:len(sizes)] or result.graph_definition.digest() != target.digest():
-            raise ValueError("the committed prefix disagrees with the archived graph")
-        if result.bfs_completed and (sizes != REFERENCE or sum(sizes) != 6227020800):
+        from math import comb
+        dimension = len(target.start) // 2
+        reference = [comb(dimension, i) for i in range(dimension + 1)] if binary else REFERENCE
+        if not sizes or sizes != reference[:len(sizes)] or result.graph_definition.digest() != target.digest():
+            raise ValueError("the committed prefix disagrees with the independent oracle")
+        if result.bfs_completed and (sizes != reference or sum(sizes) != (1 << dimension if binary else 6227020800)):
             raise ValueError("wrong full cardinality")
         rows = result.layer_samples.get(result.completed_depth, [])
         if hasattr(rows, "tolist"):
@@ -67,7 +97,11 @@ def measure(preset, seconds):
         if (len(rows) > sizes[-1] or len(set(map(tuple, rows))) != len(rows)
                 or any(sorted(r) != sorted(target.start) for r in rows)):
             raise ValueError("invalid returned permutation set")
-        proof = dict(depth=len(sizes)-1, status=report.get("status"), reference=ARCHIVE,
+        if binary and (any(basis_distance(r) != len(sizes)-1 for r in rows)
+                       or (result.bfs_completed and len(rows) != sizes[-1])):
+            raise ValueError("wrong inverse weight or incomplete singleton terminal set")
+        proof = dict(depth=len(sizes)-1, status=report.get("status"),
+                     reference="independent GF(2) word weights" if binary else ARCHIVE,
                      all_recorded_layers_equal=True, sampled_rows=len(rows), all_rows_sampled=len(rows)==sizes[-1],
                      sample_sha256=sha256(json.dumps(sorted(rows), separators=(",", ":")).encode()).hexdigest())
         if peak.get("error"):
@@ -102,4 +136,4 @@ def measure(preset, seconds):
 
 if __name__ == "__main__":
     import sys
-    measure(sys.argv[1], int(sys.argv[2]))
+    measure(sys.argv[1], int(sys.argv[2]), *sys.argv[3:])
