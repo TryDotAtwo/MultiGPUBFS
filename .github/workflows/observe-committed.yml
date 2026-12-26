@@ -1,105 +1,18 @@
-name: Deliver verified BFS runtime and thin wheel
+name: Committed pilot pricing and callback
 on:
   push:
     branches: [validation/bfs-committed-pace-782e5f14]
-    paths: [.github/workflows/observe-committed.yml]
 permissions:
   contents: read
-  actions: read
-env:
-  SOURCE: "a60e4c640e2167025355eae14182a57e9a4c9153"
-  TAG: "native-runtime-cli-603662d06bf6"
-  ARCHIVE: "native-executable-603662d06bf6.tar.gz"
-  ARCHIVE_SHA: "c5027bb9cefd83ccf5b5ae962e8a2ce1adc1845701acaf9a9efcd5f57d5ba2e3"
-  WHEEL: multigpubfs-0.2.0.dev77-py3-none-any.whl
 jobs:
-  wheel:
-    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.actor == github.repository_owner
+  check:
     runs-on: ubuntu-22.04
-    timeout-minutes: 8
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ env.SOURCE }}
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: '3.11'
-      - name: Build the thin wheel from the runtime index commit
+      - name: Run the selector and callback consumers
         run: |
-          python3 -m pip wheel --no-deps --no-cache-dir -w dist .
-          python3 - <<'PY'
-          import os, json, zipfile
-          from pathlib import Path
-          wheel = Path("dist") / os.environ["WHEEL"]
-          with zipfile.ZipFile(wheel) as z:
-              index = z.read("multigpubfs/native_assets.json")
-              assert index == Path("multigpubfs/native_assets.json").read_bytes()
-              index = json.loads(index)
-              assert index["id"] == os.environ["TAG"]
-              for profile in index["runtime_profiles"].values():
-                  component = index["components"][profile["executable"]]
-                  assert component["sha256"] == os.environ["ARCHIVE_SHA"]
-                  assert component["url"].endswith("/" + os.environ["TAG"] + "/" + os.environ["ARCHIVE"])
-              assert not any("/_native/bin/" in n for n in z.namelist())
-          PY
-          cd dist
-          sha256sum "$WHEEL" > SHA256SUMS
-          echo WHEEL_DIGEST "$(cut -d' ' -f1 SHA256SUMS)"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: thin-wheel
-          path: dist/*
-          retention-days: 7
-          if-no-files-found: error
-  publish:
-    needs: wheel
-    if: github.run_attempt == 1
-    permissions:
-      actions: read
-      contents: write
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
-    steps:
-      - name: Publish the immutable candidate as a pre-release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh run download "51980754349" -R "$GITHUB_REPOSITORY" -n verified-cli -D dist
-          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n thin-wheel -D dist
-          cd dist
-          echo "$ARCHIVE_SHA  $ARCHIVE" >> SHA256SUMS
-          sha256sum -c SHA256SUMS
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SOURCE" --prerelease --latest=false \
-            --title "MultiGPUBFS dev77 paired runtime preview" --notes "Python counts selector with exact affine interval routing. The SM86 and universal CUDA libraries share this verified executable. Native component check https://github.com/$GITHUB_REPOSITORY/actions/runs/51980754349. GPU results apply only to the measured setup. The wheel downloads checked components on first use. Source $SOURCE." \
-            "$ARCHIVE" "$WHEEL" SHA256SUMS
-  readback:
-    needs: publish
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: '3.11'
-      - name: Install the public wheel by digest and exercise the on-demand loader
-        run: |
-          curl --retry 4 -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/SHA256SUMS" -o sums
-          DIGEST=$(awk -v f="$WHEEL" '$2==f{print $1}' sums)
-          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
-          python3 -m pip install --no-deps --no-cache-dir "multigpubfs @ https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$WHEEL#sha256=$DIGEST"
-          python3 - <<'PY'
-          import os,json,subprocess,time,sys
-          from pathlib import Path
-          from multigpubfs import open_session
-          from multigpubfs.native_assets import AssetManager,index_path
-          index = json.loads(index_path().read_text())
-          assert index["id"] == os.environ["TAG"]
-          manager = AssetManager(index, Path(os.environ["RUNNER_TEMP"]) / "cache")
-          result = manager.prefetch(all_architectures=True)
-          for component in index["runtime_profiles"]:
-              root = manager._assemble(manager._bundle(component), component, time.monotonic()+manager.timeout)
-              env = dict(os.environ, LD_LIBRARY_PATH=str(root / "lib"))
-              caps=json.loads(subprocess.check_output([str(root / "bin/mgbfs"),"key-info"],env=env))
-              assert caps["graph_profile_hash_footprint_v1"] and caps["bitmap_dense_affine_interval_v1"]
-              print("READBACK_OK", component, result["status"])
-          PY
+          python3 -m pip install -q pytest
+          python3 -m pytest -q tests/test_affine_owner_interval.py --tb=short

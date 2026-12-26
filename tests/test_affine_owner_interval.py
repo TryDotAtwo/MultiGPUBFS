@@ -99,11 +99,18 @@ def test_layout_value_charges_replay_and_distinguishes_domain_from_remaining_wor
     ("balanced", "timeout"), ("maxmemory", "unmatched_program"), ("balanced", "slower"),
     ("balanced", "different_group"), ("balanced", "route_gain"), ("balanced", "route_pressure"),
     ("balanced", "route_timeout"), ("balanced", "route_drift"), ("balanced", "route_no_resize"),
-    ("balanced", "route_slow"),
+    ("balanced", "route_slow"), ("balanced", "program_both"), ("balanced", "program_tight"),
+    ("balanced", "program_drift"), ("balanced", "program_reverse"), ("balanced", "program_timeout"),
+    ("balanced", "program_loses"),
 ])
 def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkeypatch, preset, issue):
     graph = _binary_graph()
     catalog = _catalog(preset)
+    arithmetic = str(issue).startswith("program_")
+    if str(issue).startswith("route_"):
+        # Exercise the original width-only portfolio on a runtime
+        # without a negotiated compact arithmetic operator.
+        catalog = {k: v for k, v in catalog.items() if v.recipe.operator is None}
     control = "ranked_dense_affine_matrix"
     if preset == "maxmemory":
         control += "_sparse_normal_geometry"
@@ -112,17 +119,25 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
     domain = catalog[control].rank_domain
     recipes = {key: item.recipe.evidence() for key, item in catalog.items()}
     calls, widths, clock = [], [], [monotonic()]
-    adaptive = str(issue).startswith("route_")
+    adaptive = arithmetic or str(issue).startswith("route_")
+    op_pair = {k: v for k,v in catalog.items() if v.recipe.operator and not v.recipe.color_control
+               and v.recipe.frontier_bits == 3 and v.recipe.owner_layout == "mixed-rank-interval"}
+    if arithmetic:
+        alternate, = op_pair
+        alternate_control = memory.DENSE_LAYOUT_CONTROLS[alternate]
     monkeypatch.setattr(selection, "monotonic", lambda: clock[0])
 
     def launch(key, output, depth, cutoff, *, hash_row_ceiling=None, route_batch=None):
         widths.append(route_batch)
-        wide = route_batch is not None
+        wide = route_batch is not None and route_batch > 512
+        changed = arithmetic and key in (alternate, alternate_control)
+        if changed and issue == "program_timeout":
+            raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
         if wide and issue == "route_timeout":
             raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
         batch = route_batch or 512
         calls.append(key)
-        assert key in (control, partner)
+        assert key in (control, partner) or changed
         if hash_row_ceiling is not None:
             assert depth >= 16 and hash_row_ceiling == 1 << 15
             depth = 16
@@ -151,7 +166,7 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
                 op = recipe["generation_operator"]
                 rank[op["receipt_field"]] = op["certificate"]
         seconds = 1.
-        if key == partner:
+        if key == partner or changed and key == alternate:
             if issue == "timeout":
                 raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
             if issue == "wrong_owner":
@@ -161,24 +176,45 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
             seconds = 1.5 if issue == "slower" else .6
         if wide:
             seconds *= 1.1 if issue == "route_slow" else .7
+        if changed:
+            if issue == "program_drift":
+                ranks[0]["packet_transport"]["tx_exchange_slots"] += 1
+            seconds *= 1.1 if issue == "program_loses" else .7
         clock[0] += seconds + .2
+        commits = [seconds * (2**i - 1) / 2**depth for i in range(depth+1)]
+        if changed and issue == "program_reverse":
+            commits[:-1] = [v / 4 for v in commits[:-1]]
         plan = dict(world=2, shards=1, batch=batch, queue_capacity=3 * batch if adaptive else 1024,
                     capacity=1 << 20, state_bytes=8, compact_transport=True)
         mode = "resident" if issue == "different_group" and key == partner else "isolated"
         return dict(_prefix_report(depth, seconds), world=2, graph_digest=graph.digest(), pilot_launch_mode=mode,
                     reason="PROFILE_HASH_FOOTPRINT" if hash_row_ceiling is not None else "PROFILE_LAYER_LIMIT",
-                    layer_committed_seconds=[seconds * (2**i - 1) / 2**depth for i in range(depth+1)],
+                    layer_committed_seconds=commits,
                     segment_memory_by_rank=ranks, rank_plans=[plan] * 2)
 
     winner, result = selection.choose_execution(
         graph, arms, preset, clock[0] + 90, launch, dense_domains=dict.fromkeys(catalog, domain),
         dense_recipes=recipes, adaptive_layout_screen=True, capture_counts=lambda *args: False,
         allow_route_batch=adaptive, capacity_inventory=[
-            dict(free_bytes=(4 << 30 if issue == "route_pressure" and i else 8 << 30),
+            dict(free_bytes=(4 << 30 if i and (issue == "route_pressure"
+                                              or arithmetic and issue != "program_both") else 8 << 30),
                  additional_reserve_bytes=256 << 20) for i in range(2)],
         reference_storage=dict(minimum_bytes_per_row=28, total_bytes_by_rank=[28 * (1 << 14)] * 2,
                                optimistic_rows=1 << 15), hash_stop_supported=True)
-    if adaptive and issue != "route_pressure":
+    if arithmetic:
+        opt = result["program_experiment"]
+        assert opt["promoted"] == (issue in ("program_tight", "program_both")), opt.get("reason")
+        assert widths[:2] == [None, None] and widths[2] == 512
+        if issue == "program_reverse":
+            assert opt["reason"] == "UNCONFIRMED_PHASE_GAIN"
+        if issue == "program_both":
+            assert opt["competing"][0]["kind"] == "route"
+            assert result["route_batch_experiment"]["promoted"]
+            assert calls[2:6] == [alternate_control, alternate, alternate_control, alternate]
+            assert len(set(zip(calls, widths))) == len(calls)
+        if opt["promoted"]:
+            partner = alternate
+    elif adaptive and issue != "route_pressure":
         opt = result["route_batch_experiment"]
         assert opt["promoted"] == (issue == "route_gain"), opt.get("reason")
         assert widths[:2] == [None, None]
@@ -188,7 +224,7 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
     assert winner == (control if issue and not adaptive else partner), result.get("coordinate_layout_comparisons")
     assert result["status"] == "FIXED_DOMAIN_CAPACITY" and result["speed_status"] == "UNVERIFIED"
     require_native_selection(result, dict.fromkeys(arms, True))
-    production = launch(winner, None, 20, None, route_batch=1 << 14 if issue == "route_gain" else None)
+    production = launch(winner, None, 20, None, route_batch=1 << 14 if issue in ("route_gain", "program_both") else None)
     assert selection.confirms_execution(result, production)
     if issue == "route_gain":
         production["segment_memory_by_rank"][0]["actual_queue_capacity"] -= 1

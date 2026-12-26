@@ -4499,6 +4499,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if observed_route:
                     attempt["committed_route"] = observed_route
                     attempt["native_seconds"] = _seconds(report.get("bfs_seconds"))
+                    attempt["layer_sizes"] = list(sizes)
             if resident_control is not None:
                 planes = _fixed_coordinate_planes(report, attempt.get("cyclic_phase_rank"))
                 if (reason != "PROFILE_HASH_FOOTPRINT" or report.get("status") != "INCOMPLETE"
@@ -5976,9 +5977,14 @@ def _same_route_program(old, new, world):
     return True
 
 
-def _route_comparison(original, wider, target):
-    """Separate an owner-map change from a tile change at constant ownership."""
-    rows = {row["candidate"]: row for row in original["attempts"]}
+def _cohort_comparison(original, wider, offer, record):
+    """Hold the physical map fixed for each matched change of tile or program."""
+    from .pilot_value import matched_rate_evidence
+
+    target = offer["proposed_batch"]
+    program = offer["kind"] == "program"
+    replacements = offer["alternatives"]
+    rows = {replacements[row["candidate"]]["replacement"]: row for row in original["attempts"]}
     attempts = wider["attempts"]
     for row in attempts:
         part = row.get("layer_sizes") or row.get("checkpoint_layer_sizes")
@@ -5999,13 +6005,25 @@ def _route_comparison(original, wider, target):
                 or row.get("comparison_excluded") not in (None, "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING")
                 or any(row.get(k) != previous.get(k) for k in (
                     "pilot_launch_mode", "pilot_communicator_reused_by_rank"))
-                or not _same_route_program(previous.get("cyclic_phase_rank"), row.get("cyclic_phase_rank"),
-                                           len(initial))
+                or not program and not _same_route_program(
+                    previous.get("cyclic_phase_rank"), row.get("cyclic_phase_rank"), len(initial))
                 or not plans or len(plans) != len(initial)
                 or not row.get("admitted_batches") or not row.get("admitted_queue_capacities")
                 or len(row["admitted_batches"]) != len(plans)
                 or len(row["admitted_queue_capacities"]) != len(plans)):
             return "ROUTE_RECEIPT_UNAVAILABLE"
+        if program:
+            old, new = previous.get("cyclic_phase_rank"), row.get("cyclic_phase_rank")
+            if (not old or not new
+                    or old.get("generation_operator") == new.get("generation_operator")
+                    or dict(old, generation_operator=None) != dict(new, generation_operator=None)
+                    or not _same_dense_launch_shape(initial, plans)
+                    or row["admitted_batches"] != previous["admitted_batches"]
+                    or row["admitted_queue_capacities"] != previous["admitted_queue_capacities"]
+                    or [r["queue_batch_ceiling"] for r in route["ranks"]] != [
+                        r["queue_batch_ceiling"] for r in previous["committed_route"]["ranks"]]):
+                return "PROGRAM_OR_ROUTE_DRIFT"
+            continue
         for i, (a, b) in enumerate(zip(initial, plans)):
             if (b["batch"] != target or b["capacity"] < target
                     or any(a[k] != b[k] for k in ("shards", "world", "state_bytes"))
@@ -6014,34 +6032,73 @@ def _route_comparison(original, wider, target):
                     or route["ranks"][i]["queue_batch_ceiling"] <=
                     previous["committed_route"]["ranks"][i]["queue_batch_ceiling"]):
                 return "WIDER_ROUTE_NOT_INSTALLED"
-    leader = rows[original["selected"]]
-    chosen = next(row for row in attempts if row["candidate"] == wider["selected"])
+    leader = rows[replacements[original["selected"]]["replacement"]]
+    chosen = next((row for row in attempts if row["candidate"] == wider.get("selected")), None)
+    if not chosen or not _seconds(chosen.get("native_seconds")):
+        return "COHORT_INCOMPLETE"
     # Require a strict win against both the earlier winning plan and
     # the same ownership policy at the previous geometry.
+    comparisons = record.setdefault("matched_rates", {})
     for previous in (leader, rows[wider["selected"]]):
+        if previous["candidate"] in comparisons:
+            continue
         a, b = previous["committed_route"]["stamps"], chosen["committed_route"]["stamps"]
+        rates = matched_rate_evidence(original["matched_layer_sizes"], a, b)
+        comparisons[previous["candidate"]] = rates
         if (len(a) != len(b) or len(a) <= 2 or not _seconds(chosen.get("native_seconds"))
                 or (a[-1] - a[1]) - (b[-1] - b[1]) <= _clock_error(a[-1], b[-1])
                 or previous["native_seconds"] - chosen["native_seconds"] <= _clock_error(
                     previous["native_seconds"], chosen["native_seconds"])):
             return "NO_MATCHED_IMPROVEMENT"
-    return "MEASURED_WIDER_PREFIX"
+        if not rates or not rates["improves"]:
+            return "UNCONFIRMED_PHASE_GAIN"
+    return "MEASURED_PROGRAM_PREFIX" if program else "MEASURED_WIDER_PREFIX"
 
 
-def _price_route_cohort(graph, launch, options, deadline, selected, evidence):
-    from .resident_route import route_offer
+def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence):
+    from .resident_route import resident_offers
 
     start = monotonic()
-    offer = route_offer(evidence, options.get("capacity_inventory"), deadline - start)
-    if offer is None:
-        return selected, evidence
-    result = evidence
-    record = dict(offer=offer, promoted=False)
-    if offer["probe"]:
-        trials = tuple(offer["alternatives"])
-        target = offer["proposed_batch"]
+    initial_seconds = evidence["seconds"]
+    attempted = set()
+    measured = {row["candidate"] for row in evidence["attempts"]}
+    history = []
+    snapshots = {}
+    while monotonic() < deadline:
+        choices = []
+        for offer in resident_offers(evidence, options.get("capacity_inventory"), deadline - monotonic()):
+            target = offer["proposed_batch"]
+            trials = tuple(row["replacement"] for row in offer["alternatives"].values())
+            current = tuple(offer["alternatives"])
+            # Do not re-buy an arm at a geometry that was already observed.
+            attempted.add((current, offer["current_batch"]))
+            if (trials, target) not in attempted:
+                choices.append((offer, trials, target))
+        if not choices:
+            break
+        # The less favorable of the two models sets the net value.
+        # When the observations do not distinguish two new effects,
+        # prefer the smaller projected allocation at equal expected value.
+        def value(item):
+            offer = item[0]
+            return (offer["probe"], min(m["net_seconds"] for m in offer["scenarios"].values()),
+                    -offer["projected_extra_bytes_per_rank"])
+
+        offer, trials, target = max(choices, key=value)
+        record = dict(offer=offer, promoted=False, competing=[
+            {k: row[k] for k in ("kind", "proposed_batch", "projected_extra_bytes_per_rank", "scenarios")}
+            for row, _, _ in choices if row is not offer])
+        history.append(record)
+        field = "program_experiment" if offer["kind"] == "program" else "route_batch_experiment"
+        if not offer["probe"] or any(m["charged_seconds"] > deadline - monotonic()
+                                     for m in offer["scenarios"].values()):
+            record["reason"] = "NO_POSITIVE_FEASIBLE_TRIAL"
+            snapshots.setdefault(field, record)
+            break
+        snapshots[field] = record
+        attempted.add((trials, target))
         domain = evidence["selected_fixed_domain"]["domain"]
-        winner, wider = _compare_execution(
+        winner, other = _compare_execution(
             graph, ("current", *trials), "balanced", deadline, launch,
             dense_domains={key: domain for key in trials},
             dense_recipes=evidence["dense_plan_recipes"], pilot_directory=options.get("pilot_directory"),
@@ -6049,22 +6106,30 @@ def _price_route_cohort(graph, launch, options, deadline, selected, evidence):
             portfolio_domain_floor=domain, reference_storage=options["reference_storage"],
             capacity_screen=True, hash_stop_supported=True, route_batch=target,
         )
-        decision = _route_comparison(evidence, wider, target)
-        promote = decision == "MEASURED_WIDER_PREFIX"
+        measured.update(row["candidate"] for row in other["attempts"])
+        decision = _cohort_comparison(evidence, other, offer, record)
+        promote = decision in ("MEASURED_WIDER_PREFIX", "MEASURED_PROGRAM_PREFIX")
         record.update(reason=decision, promoted=promote, other_selected=(selected if promote else winner))
-        other = evidence if promote else wider
-        record["other"] = {k: other[k] for k in (
+        secondary = evidence if promote else other
+        record["other"] = {k: secondary[k] for k in (
             "attempts", "coordinate_layout_comparisons", "resident_layout_offer", "status", "seconds"
-        ) if k in other}
+        ) if k in secondary}
         if promote:
             selected = winner
-            result = dict(wider, candidates=evidence["candidates"], excluded=evidence.get("excluded", {}),
-                          dense_plan_recipes=evidence["dense_plan_recipes"],
-                          coordinate_rank_domains=evidence["coordinate_rank_domains"],
-                          product_rank_domains=evidence["product_rank_domains"],
-                          screening_deferred_candidates=evidence.get("screening_deferred_candidates", []))
-    return selected, dict(result, route_batch_experiment=record,
-                          seconds=evidence["seconds"] + (monotonic() - start))
+            evidence = dict(other, candidates=evidence["candidates"], excluded=evidence.get("excluded", {}),
+                            dense_plan_recipes=evidence["dense_plan_recipes"],
+                            coordinate_rank_domains=evidence["coordinate_rank_domains"],
+                            product_rank_domains=evidence["product_rank_domains"])
+        # Any further replay must be priced from the current cohort. A failed
+        # launch or worker drift invalidates the availability assumptions.
+        elif decision not in ("NO_MATCHED_IMPROVEMENT", "UNCONFIRMED_PHASE_GAIN"):
+            break
+    if not history:
+        return selected, evidence
+    return selected, dict(evidence, **snapshots, resident_experiments=history,
+                          screening_deferred_candidates=[k for k in evidence["candidates"]
+                                                         if k != "current" and k not in measured],
+                          seconds=initial_seconds + (monotonic() - start))
 
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, allow_route_batch=False, **options):
@@ -6072,7 +6137,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, allow_route
     if (allow_route_batch and preset == "balanced" and not options.get("save_all_states")
             and options.get("hash_stop_supported") and options.get("reference_storage")
             and evidence.get("final_round_skipped") == "HASH_STORAGE_LOWER_BOUND"):
-        selected, evidence = _price_route_cohort(graph, launch, options, deadline, selected, evidence)
+        selected, evidence = _price_resident_cohorts(graph, launch, options, deadline, selected, evidence)
     if options.get("save_all_states"):
         return selected, evidence
     return _retain_fixed_capacity(selected, evidence, options.get("dense_domains") or {})
