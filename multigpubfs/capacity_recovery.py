@@ -324,7 +324,49 @@ def _queue_savings(report, geometry):
     return released
 
 
-def recovery_candidates(selected, configs, admitted, execution, *, save_all_states=False, stop=None):
+def _order_bitmap_prefixes(order, configs, execution, measured, archive, evidence):
+    """Reorder tied slots only. A prefix never establishes completion or speed."""
+    from .execution_selection import _PREFIX_REASONS
+
+    if not execution or execution.get("reused"):
+        return
+    contract = "STATE_ARCHIVE" if archive else "LAYER_COUNTS"
+    if any(execution.get(field, contract) != contract
+           for field in ("pilot_result_contract", "requested_result_contract")):
+        return
+    latest = {r["candidate"]: r for r in execution.get("attempts", ()) if r.get("candidate")}
+    groups = {}
+    for i, key in enumerate(order):
+        arm = configs[key]
+        if key in measured or arm.memory.backend != "permutation_bitmap" or not arm.rank_domain:
+            continue
+        row = latest.get(key, {})
+        sizes = row.get("layer_sizes")
+        seconds = row.get("commit_seconds")
+        if (row.get("scope") != "MATCHED_PREFIX" or row.get("reason") not in _PREFIX_REASONS
+                or any(row.get(k) for k in ("comparison_excluded", "reused_full_pilot", "admission",
+                                            "external_trial_failure", "archive_stop", "capacity_stop"))
+                or archive and not row.get("archive_pilot_output_verified")
+                or not isinstance(sizes, (list, tuple)) or len(sizes) < 2
+                or sizes[0] != 1 or any(type(n) is not int or n <= 0 for n in sizes)
+                or row.get("last_depth") != len(sizes) - 1
+                or type(seconds) not in (float, int) or not math.isfinite(seconds) or seconds <= 0):
+            continue
+        group = (arm.rank_domain, int(arm.memory.workers.dense_color_bits or 3), tuple(sizes))
+        groups.setdefault(group, []).append(i)
+    for (_, _, sizes), slots in groups.items():
+        if len(slots) < 2:
+            continue
+        times = {order[i]: latest[order[i]]["commit_seconds"] for i in slots}
+        ranked = sorted(times, key=times.get)
+        for i, key in zip(slots, ranked, strict=True):
+            order[i] = key
+        if evidence is not None:
+            evidence.append(dict(layer_sizes=list(sizes), commit_seconds=times, order=ranked))
+
+
+def recovery_candidates(selected, configs, admitted, execution, *, save_all_states=False, stop=None,
+                        prefix_evidence=None):
     """Try one exact, supported plan per distinct storage arrangement."""
     from .execution_selection import admission_only_execution_eligible
 
@@ -362,7 +404,9 @@ def recovery_candidates(selected, configs, admitted, execution, *, save_all_stat
               and arm.memory.backend in {"segmented24", "permutation_bitmap"}
               and admission_only_execution_eligible(k)]
     result = []
-    for key in sorted(usable, key=priority):
+    order = sorted(usable, key=priority)
+    _order_bitmap_prefixes(order, configs, execution, measured, save_all_states, prefix_evidence)
+    for key in order:
         arm = configs[key]
         placement = _storage(key, arm)
         if placement in seen:

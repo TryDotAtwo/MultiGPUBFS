@@ -757,6 +757,36 @@ def test_archive_keeps_live_mapped_group_only_when_cold_reserve_cannot_fit():
     assert choose() is None
 
 
+@pytest.mark.parametrize("change,expected", [
+    ({}, "compact"),
+    ({"layer_sizes": [1, 5001, 4999]}, "wide"),
+    ({"reason": "TIME_LIMIT"}, "wide"),
+    ({"commit_seconds": float("nan")}, "wide"),
+])
+def test_capacity_replan_uses_only_matched_bitmap_commits(change, expected):
+    from multigpubfs.memory_admission import TraversalArm, TraversalMemory
+    from multigpubfs.production_selection import select_native_plan
+
+    plans = _capacity_plans()
+    for key, batch in (("wide", 512), ("compact", 128)):
+        plans[key] = TraversalArm(TraversalMemory("permutation_bitmap", "batch", "default",
+                                                 {"_batch": batch}), "maxmemory", 1 << 20)
+    refused = dict(candidate="current", admission="SEGMENTED_BATCH_ROUTE_ADMISSION",
+                   reason="NativeGraphAdmissionError")
+    wide = dict(candidate="wide", reason="PROFILE_LAYER_LIMIT", scope="MATCHED_PREFIX",
+                layer_sizes=[1, 5000, 5000], last_depth=2, commit_seconds=.8)
+    compact = dict(wide, candidate="compact", commit_seconds=.2)
+    compact.update(change)
+    decision = dict(selected="current", attempts=[refused, wide, compact], status="INCONCLUSIVE")
+    assert select_native_plan(decision, dict.fromkeys(plans, True), plans, "maxmemory") == expected
+    assert decision["speed_status"] == "UNVERIFIED"
+    comparisons = decision["pilot_capacity_replan"].get("bitmap_prefix_comparisons")
+    if change:
+        assert not comparisons
+    else:
+        assert comparisons[0]["order"] == ["compact", "wide"]
+
+
 def test_only_maxmemory_can_replan_a_measured_memory_refusal():
     from multigpubfs.production_selection import select_native_plan
 

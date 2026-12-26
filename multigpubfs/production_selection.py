@@ -780,8 +780,9 @@ def select_native_plan(selection, admitted, configs, preset, *, save_all_states=
                     or not (trial.get("scope") or pilot_capacity_stop(trial)
                             or trial.get("checkpoint_layer_sizes"))):
                 eligible[name] = False
+        prefix_evidence = []
         choices = recovery_candidates(key, configs, eligible, selection, save_all_states=save_all_states,
-                                      stop=stopped or refusal)
+                                      stop=stopped or refusal, prefix_evidence=prefix_evidence)
         if not choices:
             raise
         selected = choices[0]
@@ -811,6 +812,8 @@ def select_native_plan(selection, admitted, configs, preset, *, save_all_states=
         }
         if pressure is not None:
             revised["pilot_capacity_replan"]["warm_placement"] = pressure
+        if prefix_evidence:
+            revised["pilot_capacity_replan"]["bitmap_prefix_comparisons"] = prefix_evidence
         for field in ("catalog_digest", "cache_decision", "owner_layout_screening", "external_trials"):
             if field in selection:
                 revised[field] = selection[field]
