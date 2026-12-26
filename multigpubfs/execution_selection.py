@@ -2863,6 +2863,10 @@ def confirms_execution(selection, report):
         coordinate_phase = _coordinate_recipe_evidence(report, coordinate_domain, recipe, candidate=selected)
         selected_phase = selection.get("selected_cyclic_phase_rank")
         confirmed = coordinate_phase is not None and (selected_phase is None or coordinate_phase == selected_phase)
+        if selection.get("final_round_skipped") == "RESIDENT_DOMAIN_BEYOND_CAPACITY_STOP":
+            actual_planes = _fixed_coordinate_planes(report, coordinate_phase)
+            confirmed = confirmed and bool(actual_planes) and actual_planes == selection.get("selected_fixed_domain")
+            selection["production_resident_planes_confirmed"] = confirmed
         selection["production_cyclic_phase_rank_confirmed"] = confirmed
         if coordinate_phase is not None and coordinate_phase["generation"] != "materialized":
             selection["production_direct_rank_confirmed"] = confirmed
@@ -3389,7 +3393,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
                      pressure_screen=None, retained_screen=None, portfolio_deadline=None,
-                     single_round_placement=None):
+                     single_round_placement=None, capacity_screen=False):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3690,6 +3694,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             evidence["attempts"].append(attempt)
             previous = reusable.get(candidate)
             live_domain = None
+            recovery_depth = None
             if previous is not None:
                 report = previous
                 attempt["reused_full_pilot"] = True
@@ -3721,6 +3726,22 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     # among the reference and complete comparison groups.
                     phase_end = max(phase_end, now + (portfolio_deadline - now - .5) / len(remaining))
                 trial_depth = depth
+                # Once the reference hit a real allocation/series stop, a
+                # timing race against it cannot establish a slowdown bound.
+                # Ask a standalone direct arena to cross that boundary once.
+                # This is a request, not evidence that the arena was installed.
+                if (capacity_screen and index == 1 and base == order[0] and not cpu_full
+                        and not pressure_screen and candidate in recipes
+                        and candidate not in _ADAPTATION_REQUIRES_CONTROL
+                        and candidate not in DENSE_COLOR_ARMS and candidate not in _RANK_PREFILTER_CONTROLS
+                        and recipes[candidate].get("generation") == "direct"
+                        and recipes[candidate].get("coordinate_certificate")
+                        and recipes[candidate].get("expansion_policy", "push") == "push"):
+                    failed = evidence["attempts"][0]
+                    if (pilot_capacity_stop(failed) in _HASH_CAPACITY_STOPS.values()
+                            and failed.get("capacity_prefix_layer_sizes") and failed["last_depth"] < depth):
+                        recovery_depth = trial_depth = failed["last_depth"] + 1
+                        attempt["recovery_probe_depth"] = trial_depth
                 if fixed_trial and candidate == fixed_trial["selected"]:
                     # This backend has a bounded native layer array and can
                     # report exhaustion independently of transport sampling.
@@ -4320,6 +4341,28 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["admitted_batches"] = batches
             if "external_trial" in report:
                 attempt["external_trial"] = report["external_trial"]
+            if (recovery_depth is not None and report.get("status") == "INCOMPLETE"
+                    and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == recovery_depth + 1
+                    and (attempt.get("fixed_domain") or {}).get("scope") == "RESIDENT_COORDINATE_PLANES"
+                    and sum(sizes) <= attempt["fixed_domain"]["domain"]
+                    and geometry and len(geometry) == report["world"]
+                    and attempt.get("admitted_batches") and attempt.get("admitted_queue_capacities")
+                    and not attempt.get("comparison_excluded") and not attempt.get("external_trial_failure")):
+                # _check_prefix has already compared every shared layer. All
+                # owners have now installed the entire closed domain, without
+                # a row cap. No remaining storage probe can extend that domain.
+                # The normal production path still readmits and checks the
+                # recipe. A prefix cannot certify speed or eventual completion.
+                attempt["checkpoint_layer_sizes"] = list(sizes)
+                recovery = _recover_capacity(failed, [attempt], preferred=fallback)
+                if recovery is not None:
+                    _, coverage = recovery
+                    evidence.update(status="CAPACITY_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED",
+                                    unmeasured_baseline=dict(candidate=base, reason=coverage["reason"]),
+                                    capacity_recovery=coverage, selected_fixed_domain=attempt["fixed_domain"],
+                                    final_round_skipped="RESIDENT_DOMAIN_BEYOND_CAPACITY_STOP")
+                    _bind_selected_pilot(evidence, attempt)
+                    return finish(candidate)
             if held_quota is not None:
                 attempt.update(scope="COMMITTED_PREFIX", layer_sizes=list(sizes), states=states,
                                native_seconds=_seconds(report.get("bfs_seconds")))
@@ -5711,6 +5754,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         pressure = _orbit_pressure_order(screen_candidates, pressure_orbits, dense_domains or {}, capacity_inventory)
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, screen_end, launch,
+        capacity_screen=(preset == "maxmemory" and pilot_depth is None and not save_all_states
+                         and not admitted_fallback and not first_probe),
         pressure_screen=pressure,
         portfolio_deadline=deadline if bounded_screen and not product_screen else None,
         single_round_placement=placement,
@@ -5722,7 +5767,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
         ), **options,
     )
-    if screening.get("single_round_budget"):
+    if (screening.get("single_round_budget")
+            or screening.get("final_round_skipped") == "RESIDENT_DOMAIN_BEYOND_CAPACITY_STOP"):
         tried = {a["candidate"] for a in screening["attempts"]}
         return _keep_dormant_mixed_pull(preset, winner, dict(screening, candidates=list(candidates),
             screening_deferred_candidates=[k for k in candidates if k not in tried]))

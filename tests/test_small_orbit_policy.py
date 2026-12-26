@@ -24,10 +24,12 @@ def test_api_owns_and_releases_pool(tmp_path):
   assert generic_session._active is not None
   output.mkdir();(output/'states.json').write_text(json.dumps({'current':[],'previous_small':[]}))
   return {'status':'COMPLETE','layer_sizes':[1]}
- with patch.object(api,'run_graph',side_effect=run):api.bfs(g,output=tmp_path/'one')
+ # Only the explicit legacy route owns a scoped generic worker pool here.
+ options=api.NativeOptions(memory_backend="legacy")
+ with patch.object(api,'run_graph',side_effect=run):api.bfs(g,output=tmp_path/'one',native_options=options)
  assert generic_session._active is None
  with generic_session.persistent_graph_workers():
   pool=generic_session._active
-  with patch.object(api,'run_graph',side_effect=run):api.bfs(g,output=tmp_path/'two')
+  with patch.object(api,'run_graph',side_effect=run):api.bfs(g,output=tmp_path/'two',native_options=options)
   assert generic_session._active is pool
  assert generic_session._active is None

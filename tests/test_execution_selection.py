@@ -451,6 +451,48 @@ def test_fixed_finalist_finishes_without_racing_an_unbounded_history():
     assert selection["matched_layer_sizes"] == list(_layers(30))
 
 
+def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal():
+    from multigpubfs.production_selection import require_native_selection
+
+    direct = "ranked_dense_affine_matrix_normal_geometry"
+    domain = 1 << 30
+    certificate = {"domain": domain}
+    recipe = dict(coordinate_codec="affine-coordinates-v1", coordinate_certificate=certificate,
+                  coordinate_certificate_field="bitmap_affine_coordinates", logical_owners=[0, 1],
+                  generation="direct", frontier_bits=3)
+    calls = []
+
+    def launch(key, output, depth, cutoff):
+        calls.append((key, depth))
+        if key == "current":
+            return dict(_prefix_report(15, 1.), reason="RESOURCE_10", segment_memory_by_rank=[
+                dict(resource_detail=dict(reason="hash_lookup_series_limit", completed_depth=15))])
+        assert key == direct
+        ranks = _mixed_pull_ranks(domain)
+        for rank in ranks:
+            rank.update(bitmap_coordinate_codec=recipe["coordinate_codec"],
+                        bitmap_affine_coordinates=certificate, rows_per_bank=domain // 2,
+                        bitmap_storage_bits_per_state=3, bitmap_storage_bytes=3 * domain // 16,
+                        actual_queue_capacity=1024, capacity_limit_per_rank=None)
+        plan = dict(world=2, shards=1, batch=512, queue_capacity=1024, capacity=1024, state_bytes=8)
+        return dict(_prefix_report(depth, .5), world=2, segment_memory_by_rank=ranks, rank_plans=[plan]*2)
+
+    arms = ("current", direct, "other", "another")
+    key, result = choose_execution(_binary_graph(), arms, "maxmemory", monotonic() + 90, launch,
+                                   dense_domains={direct: domain}, dense_recipes={direct: recipe})
+    require_native_selection(result, dict.fromkeys(arms, True))
+    assert key == direct and calls == [("current", 32), (direct, 16)]
+    assert result["capacity_recovery"]["layer_sizes"] == _layers(16)
+    assert result["speed_status"] == "UNVERIFIED"
+    assert result["screening_deferred_candidates"] == ["other", "another"]
+    production = launch(key, None, 20, None)
+    confirms_execution(result, production)
+    assert result["production_resident_planes_confirmed"]
+    production["segment_memory_by_rank"][0]["capacity_limit_per_rank"] = 1
+    assert not confirms_execution(result, production)
+    assert not result["production_resident_planes_confirmed"]
+
+
 def test_resident_coordinate_planes_require_full_allocation_on_every_rank():
     from multigpubfs.execution_selection import _fixed_coordinate_planes, _retain_fixed_capacity
 

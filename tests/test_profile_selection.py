@@ -264,7 +264,11 @@ def test_public_session_registry_preserves_manual_options_and_refuses_unverified
 
     def native_runtime(executable=None, *, devices=None):
         assert devices == case["devices"]
-        return "test-native", dict(os.environ)
+        # The synthetic topology was exported with no NCCL overrides. Only
+        # registry activation belongs to the host running this fixture.
+        return "test-native", {key: os.environ[key] for key in (
+            "MGBFS_PROFILE_REGISTRY_CACHE", "MGBFS_PROFILE_REGISTRY_OFFLINE",
+        )}
 
     def unavailable_preflight(definition, native, candidates, rows, deadline):
         assert definition.digest() == graph.digest() and native == "test-native"
@@ -276,6 +280,7 @@ def test_public_session_registry_preserves_manual_options_and_refuses_unverified
         }
 
     monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setenv("NCCL_VERSION", "host-image-version")
     monkeypatch.setattr(api, "native_runtime", native_runtime)
     monkeypatch.setattr(api, "_require_memory_backend", lambda native, env, backend: case["capabilities"])
     monkeypatch.setattr(autotune, "_system_info", smi)
