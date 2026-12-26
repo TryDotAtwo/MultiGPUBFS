@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51959788319 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+          gh run download 51976808193 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
       - name: Compare matched traversals and expose the admission evidence
         run: |
           cd "$RUNNER_TEMP/trial"
@@ -94,6 +94,8 @@ jobs:
                       print("BFS BASIS",side,preset,fields(selection,"hash_storage_probe hash_storage_proof"))
                       attempts = selection.get("attempts") or []
                       budgets = selection.get("resident_layout_offer")
+                      if selection.get("route_batch_experiment"):
+                          print("BFS WIDEN",side,preset,str(selection["route_batch_experiment"])[:2300])
                       if budgets:
                           print("BFS OFFER",side,preset,budgets)
                       comparisons = selection.get("coordinate_layout_comparisons")
@@ -109,7 +111,7 @@ jobs:
                       for k in sorted(ranks[0]) if ranks else []:
                           if any(word in k for word in ("time","peak","stalls","wait","frontier_rows","retries","levels","phase","batches","packets","bandwidth","layouts","occupancy")) and all(isinstance(r.get(k),(int,float,str)) for r in ranks):
                               metrics[k]=[r.get(k) for r in ranks]
-                      print("BFS FLOW",side,preset,[fields(r,"source_retries admitted_batch queue_batch_ceiling admitted_queue_capacity bitmap_storage_bytes compact_batch_routed_candidates active_batch physical_peak_bytes") for r in ranks])
+                      print("BFS FLOW",side,preset,[fields(r,"source_retries admitted_batch queue_batch_ceiling batch_recoveries actual_queue_capacity bitmap_storage_bytes compact_batch_routed_candidates active_batch physical_peak_bytes transport_device_peak_bytes transport_allocated_bytes queues_allocated_bytes batch_route_scratch_bytes frontier_workspace_bytes device_total_bytes reserve_bytes storage_allocated_bytes owner_control_allocated_bytes storage_budget_bytes") for r in ranks])
                       print("BFS WORK",side,preset,str(metrics)[:2100])
                       times=row.get("layer_committed_seconds") or []
                       if len(times)==len(sizes) and times[-1]>0:
