@@ -2201,22 +2201,32 @@ impl SegmentedDistributedBfs {
         }
         let words = usize::try_from(bitmap.owner_len.div_ceil(64)).map_err(|_| "XOR_PULL_SIZE")?;
         let global = self.counts.iter().copied().sum::<u64>();
-        let minimum_density_divisor = if plan.mixed() { 4 } else { 8 };
         let forced = plan.policy == PullPolicy::Force;
-        let below_density = global < bitmap.domain.total.div_ceil(minimum_density_divisor);
         let mut tail_pull = false;
-        if !forced && below_density {
-            if let Some(unseen) = &self.dense_pull_unseen_by_rank {
-                let max_unseen = unseen.iter().copied().max().unwrap_or(0);
-                let max_frontier = self.counts.iter().copied().max().unwrap_or(0);
-                tail_pull = crate::segmented_strategy::dense_mixed_tail_worth_trying(
-                    words as u64,
-                    max_unseen,
-                    max_frontier,
-                    self.base.generators,
-                );
-            }
-            if !tail_pull {
+        if !forced {
+            let max_frontier = self.counts.iter().copied().max().unwrap_or(0);
+            // Every peer has the same counts and word geometry. XOR probes
+            // one word per label even in the warp-grouped implementation.
+            // Mixed inverse steps can each touch a distinct bit. A complete
+            // word shortcut still needs at least one unseen bit to run.
+            let inverse_units = if !plan.mixed() {
+                words as u64
+            } else if let Some(unseen) = &self.dense_pull_unseen_by_rank {
+                tail_pull = true;
+                unseen.iter().copied().max().unwrap_or(0)
+            } else {
+                // Density-only requests carry no visited ledger. The
+                // frontier is necessarily visited. Use all other valid
+                // bits as a safe upper bound, independent of local rank.
+                let largest = bitmap.domain.total.div_ceil(world as u64);
+                largest.saturating_sub(self.counts.iter().copied().min().unwrap_or(0))
+            };
+            if !crate::segmented_strategy::dense_pull_contacts_favor_inverse(
+                words as u64,
+                inverse_units,
+                max_frontier,
+                self.base.generators,
+            ) {
                 return Ok(None);
             }
         }

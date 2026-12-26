@@ -291,32 +291,34 @@ pub(crate) fn decode_boundary_generation_rate(word: u64, staged: bool) -> u32 {
     }
 }
 
-/// Compare the hottest ranks using operation counts as a heuristic. Mixed
-/// pull reads every bitmap word and can try every move at each unseen bit.
-/// This is a compute gate only; the runtime checks exchange and scratch too.
-pub(crate) fn dense_mixed_tail_worth_trying(
+/// Logical bitmap references on the hottest source and destination. Push
+/// assigns one visited decision to every unfiltered transition. Pull reads
+/// visited and writes visited and next for each word, plus at most one
+/// frontier reference per inverse label per unit. In the scalar mixed kernel
+/// each unit is an unseen bit. In a word-permutation kernel it is a word.
+/// These are logical contacts, never a byte count at DRAM or a time bound.
+pub(crate) fn dense_pull_contacts_favor_inverse(
     owner_words: u64,
-    max_unseen: u64,
+    inverse_units: u64,
     max_frontier: u64,
     moves: u32,
 ) -> bool {
     let moves = u128::from(moves);
-    let pull_work = u128::from(owner_words) + u128::from(max_unseen) * moves;
-    let push_work = u128::from(max_frontier) * moves;
-    max_unseen != 0 && 2 * pull_work <= push_work
+    let scan = u128::from(owner_words);
+    let pull = scan + scan + scan + u128::from(inverse_units) * moves;
+    let push = u128::from(max_frontier) * moves;
+    inverse_units != 0 && pull < push
 }
 
 #[test]
-fn mixed_pull_tail_charges_full_scan_and_the_hottest_ranks() {
-    assert!(dense_mixed_tail_worth_trying(1, 1, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(1, 2, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(10, 1, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(1, 0, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        u32::MAX
+fn dense_pull_contacts_charge_scan_and_keep_push_on_equality() {
+    // One read and two writes plus two inverse probes per label.
+    assert!(dense_pull_contacts_favor_inverse(1, 2, 3, 4));
+    assert!(!dense_pull_contacts_favor_inverse(1, 2, 3, 3));
+    assert!(!dense_pull_contacts_favor_inverse(2, 2, 3, 4));
+    assert!(!dense_pull_contacts_favor_inverse(1, 0, 3, 4));
+    assert!(!dense_pull_contacts_favor_inverse(
+        u64::MAX, u64::MAX, u64::MAX, u32::MAX
     ));
 }
 

@@ -4566,7 +4566,11 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
     plans = ("current", push, "other", pull)
     geometry = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=domain, state_bytes=1)
     calls = []
-    boundary = 10 if final_pull == "early-cutoff" else 11
+    # At source 8 the 3,649 sources cannot pay for up to 2,896
+    # unseen bits on one owner. At source 10 the pessimistic owner
+    # needs 486 scan contacts and 176 * 16 inverse references. The
+    # hottest Push rank has at least 364 * 16 labels.
+    boundary = 8 if final_pull == "early-cutoff" else 10
 
     def launch(candidate, _target, depth, _deadline):
         screening = not any(key == candidate for key, _ in calls) and depth < 64
@@ -4596,7 +4600,7 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
     else:
         assert calls[4:7] == [(key, False) for key in ("current", push, pull)]
         assert evidence["screening"]["mixed_pull_late_probe"] == {
-            "source_depth": 11, "frontier": 160, "remaining": 16,
+            "source_depth": 10, "frontier": 728, "remaining": 176,
         }
     assert evidence["matched_layer_sizes"] == sizes
     # A wider budget can admit the matched hybrid even without priority.
