@@ -5132,7 +5132,7 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced", live
     ]))
 
 
-def execution_trial_bound(candidates, preset, external_candidates, *, certified_pilot_depth=None):
+def execution_trial_bound(candidates, preset, external_candidates, *, certified_pilot_depth=None, may_certify=False):
     """Allocate collective sequence numbers, never a quota for optional measurements.
 
     Each remote candidate occurs at most once in the screen and once in
@@ -5141,7 +5141,8 @@ def execution_trial_bound(candidates, preset, external_candidates, *, certified_
     """
     ordered = tuple(dict.fromkeys(candidates))
     external = set(ordered).intersection(external_candidates)
-    rounds = 1 if not _needs_screen(ordered, _comparison_controls(ordered), certified_pilot_depth) else 2
+    extend = may_certify and len(ordered) > 1
+    rounds = 2 if extend or _needs_screen(ordered, _comparison_controls(ordered), certified_pilot_depth) else 1
     return len(external) * rounds
 
 
@@ -5154,6 +5155,35 @@ def _needs_screen(candidates, controls, certified):
         return True
     return not any({candidates[0], *_comparison_group(key, controls)} >= set(candidates)
                    for key in candidates)
+
+
+def _certified_cold_depth(sizes, cap):
+    """Minimax multiplicative exposure before observing any native price.
+
+    For a committed prefix d let C(d) = setup + barrier*d + rate*W(d).
+    W counts expanded parents, including repeated labels through the
+    common rate. With unknown nonnegative coefficients and unknown
+    feasible depth in [lo, hi], the worst cost ratio in either direction
+    is attained at an endpoint and on a single term. Setup gives 1.
+    This is a scale-free scheduling loss, not a traversal-time prediction.
+    Observed replay costs take over after the first real measurement.
+    """
+    from fractions import Fraction
+    from itertools import accumulate
+
+    hi = min(len(sizes), cap)
+    lo = min(_PAIRED_OBSERVATIONS, hi)
+    if lo == hi:
+        return hi
+    work = (0, *accumulate(sizes[:hi]))
+    if work[lo] <= 0 or any(n <= 0 for n in sizes[:hi]):
+        raise ValueError("INVALID_CERTIFIED_WORK_CURVE")
+
+    def exposure(d):
+        return max(Fraction(d, lo), Fraction(hi, d),
+                   Fraction(work[d], work[lo]), Fraction(work[hi], work[d]))
+
+    return min(range(lo, hi + 1), key=exposure)
 
 
 def _observation_depth(prefix, cap):
@@ -6666,6 +6696,19 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             pilot_layer_sizes, final_depth, finalists, screening["attempts"], deadline - monotonic(),
         )
         screening["certified_screen_depth"] = screen_depth
+        screening["certified_coverage_ceiling"] = final_depth
+        # A retained completion may replace production. A required
+        # capacity witness or an archive has a different loss function.
+        productive = capture_counts is not None and final_depth == len(pilot_layer_sizes)
+        if (preset == "balanced" and not save_all_states and not admitted_fallback and not productive
+                and screening.get("status") == "MEASURED" and final_depth > screen_depth
+                and winner in finalists and set(finalists) <= set(measured)):
+            from .pilot_value import certified_replay
+
+            price = certified_replay(pilot_layer_sizes, screen_depth, final_depth, winner, finalists,
+                                     screening["attempts"], deadline - monotonic())
+            screening["certified_replay"] = price or dict(probe=False, reason="NO_MATCHED_REPLAY_PRICE")
+            final_depth = price["depth"] if price and price["probe"] else screen_depth
         screening["certified_final_depth"] = final_depth
     # A short screening slot can expire before any alternate finishes.
     # Preserve the original external stop as the comparison anchor. Only

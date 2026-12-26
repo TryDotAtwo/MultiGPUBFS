@@ -538,29 +538,45 @@ def preflight_execution_candidates(graph, native, candidates, inventory, deadlin
     return admitted, excluded
 
 
-def _execution_pilot_bound(graph):
-    from .workload_geometry import _unit_interval_product, coxeter_frontier_bound
+def _execution_pilot_bound(prefix):
+    from .execution_selection import _certified_cold_depth
+    from .transport_evidence import _PILOT_DEPTH
 
-    if coxeter_frontier_bound(graph) is None:
+    # Only the coordinator computes this reference. The same proof is
+    # consumed by every arm. Exhaustive CPU traversals already have their
+    # own direct-result policy and do not need an external extension.
+    if (prefix.get("stop") != "EXHAUSTED" or prefix.get("checked_edges") != 0
+            or not prefix.get("layer_sizes")):
         return None, None, None
-    # The exact q-factorial counts let all arms stop after the same work.
-    sizes = tuple(_unit_interval_product(range(1, graph.state_elements + 1)))
-    total = 0
-    for depth, count in enumerate(sizes[:65]):
-        if depth > 1 and total + count > 50_000_000:
-            return depth - 1, total, sizes
-        total += count
-    return None, None, sizes
+    sizes = tuple(prefix["layer_sizes"])
+    depth = _certified_cold_depth(sizes, _PILOT_DEPTH)
+    # The receipt counts the destination frontier. The launch price only
+    # counts its parents, including the final empty expansion if requested.
+    return depth, sum(sizes[:depth+1]), sizes
 
 
-# A scheduling hint, not an NCCL bandwidth or traversal speed estimate. At
-# 50 ms per control write even 20 serial round trips cost a second. Require
-# both independent writes on a remote rank to reach this threshold.
-SLOW_EXTERNAL_CONTROL_SECONDS = 0.050
+def _remote_control_budget(control_seconds, remaining):
+    """Price the cheapest two-arm comparison on observed peer writes.
+
+    A participating rank sends ready and reaped in order for every
+    fresh probe. Peers overlap, so use the slowest peer's faster write
+    observation supplied by agree_catalog. Ignore reads, cold setup and
+    native work here. This is an optimistic scenario, not a network SLA.
+    """
+    from math import isfinite
+
+    if not (type(control_seconds) in (float, int) and isfinite(control_seconds) and control_seconds > 0
+            and type(remaining) in (float, int) and isfinite(remaining) and remaining > 0):
+        return None
+    per_launch = control_seconds + control_seconds
+    comparison = per_launch + per_launch
+    return dict(observed_write_seconds=control_seconds, remaining_seconds=remaining,
+                launch_writes_seconds=per_launch, comparison_writes_seconds=comparison,
+                pair_fits=comparison < remaining)
 
 
 def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipes, excluded,
-                              *, control_seconds=0.0, admission_candidate=None):
+                              *, control_seconds=0.0, admission_candidate=None, remaining=None):
     """Amortize cold multi-node startup over one reference and a certified Push.
 
     Domain size and the compiled operator only affect order. All candidates
@@ -583,13 +599,14 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
         challenger = next((key for key in ("ranked_dense_product", "ranked_dense") if key in eligible), None)
     # Remote control latency alone cannot price the traversal. A ranked
     # challenger can finish much earlier than its segmented reference.
-    if (challenger is None and control_seconds >= SLOW_EXTERNAL_CONTROL_SECONDS
-            and reference == admission_candidate):
+    budget = _remote_control_budget(control_seconds, remaining)
+    if (challenger is None and reference == admission_candidate and budget and not budget['pair_fits']):
         # Two fresh communicators can consume the entire selection budget
         # before either produces a report. Verify the requested reference
         # once, without treating a single expansion as a throughput sample.
         return {"evidence_key": "external_launch_schedule", "candidates": [reference],
-                "node_count": len(hosts), "reason": "HIGH_LATENCY_PREFIX_ADMISSION",
+                "node_count": len(hosts), "reason": "REMOTE_COMPARISON_OUTSIDE_BUDGET",
+                "control_budget": budget,
                 "remote_control_seconds": control_seconds, "admission_depth": 1}
     if challenger is None or len(candidates) == 2:
         return None
@@ -864,7 +881,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, _direct_counts_arm,
                                       _retain_fixed_capacity, check_hash_dedup_receipt, choose_execution,
-                                      execution_trial_bound)
+                                      execution_trial_bound, startup_prefix)
     from .external_pilots import (
         ExternalTrialUnavailable, ResidentTrials, launch_trial, quota_archive_receipt, run_execution_trials,
     )
@@ -886,7 +903,6 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         return {'selected': fallback, 'evidence': {'status': 'COLD_INVENTORY_UNAVAILABLE', 'selected': fallback}}
     candidates = tuple(environments) if candidates is None else tuple(candidates)
     geometry_by_arm = geometry_by_arm or {}
-    depth, states, certified_layers = _execution_pilot_bound(graph)
     save_all_states = archive_directory is not None
     retained_output = archive_output if save_all_states else counts_output
     retain_counts = (preset in ('balanced', 'maxmemory') and retained_output is not None
@@ -1033,12 +1049,15 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             capacity_reports = {}
             remaining_bytes = 64 << 20
             schedule = None
+            prefix = startup_prefix(graph, time.monotonic() + max(0.0, end - time.perf_counter()))
+            depth, states, certified_layers = _execution_pilot_bound(prefix)
             if preset == 'balanced' and local_probe is None and certified_layers is None:
                 verify = (not save_all_states and fallback == 'balanced_default'
                           and environments.get(fallback, {}).get('MGBFS_EXPERIMENTAL_SEGMENTED24') == '1')
                 schedule = _external_launch_schedule(
                     inventory, candidates, dense_domains or {}, dense_recipes or {}, excluded,
                     control_seconds=remote_control_seconds, admission_candidate=fallback if verify else None,
+                    remaining=end - time.perf_counter(),
                 )
             admission_depth = (schedule or {}).get("admission_depth")
             group = compact_hash_pilot_group(tuple(key for key in candidates if key not in geometry_by_arm))
@@ -1210,7 +1229,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 if preset == 'balanced' else None,
                 dense_domains=dense_domains, dense_recipes=dense_recipes, fallback=fallback,
                 pilot_depth=admission_depth or depth, excluded=excluded, admitted_fallback=admitted_fallback,
-                save_all_states=save_all_states, **options,
+                save_all_states=save_all_states, reference_prefix=prefix, **options,
             )
             # Scheduled cold-node cohorts call _compare_execution directly.
             # Apply the same capacity decision as choose_execution before
@@ -1220,7 +1239,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             if admission_depth is not None:
                 evidence.update(pilot_bound='EXTERNAL_ADMISSION_DEPTH', pilot_target_depth=admission_depth)
             elif depth is not None:
-                evidence.update(pilot_bound='CERTIFIED_COXETER_STATE_COUNT', pilot_target_states=states)
+                evidence.update(pilot_bound='CERTIFIED_PREFIX_COST_ENVELOPE', pilot_target_states=states,
+                                pilot_target_expanded=sum(certified_layers[:depth]), pilot_target_depth=depth)
             geometry = None
             completion_fallback = evidence['status'] == 'COMPLETION_FALLBACK_UNVERIFIED'
             capacity_fallback = evidence['status'] == 'CAPACITY_FALLBACK_UNVERIFIED'
@@ -1325,7 +1345,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
         signature = hashlib.sha256(json.dumps([preset, save_all_states, context, resident is not None,
                                                retain_counts, retain_winner],
                                               sort_keys=True).encode()).hexdigest()
-        max_trials = execution_trial_bound(candidates, preset, environments, certified_pilot_depth=depth)
+        # A peer must reserve sequence IDs for a possible extension
+        # before the coordinator knows whether it can certify the curve.
+        max_trials = execution_trial_bound(candidates, preset, environments, may_certify=True)
         try:
             choice = run_execution_trials(store, rank, world, deadline, admit_cold, launch, choose,
                                           prefix=f'job/{cluster.sequence}/execution-portfolio', max_trials=max_trials,
