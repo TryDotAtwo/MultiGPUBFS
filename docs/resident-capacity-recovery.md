@@ -1,4 +1,4 @@
-# Recovery after a hash capacity stop
+# Resident capacity checks and recovery
 
 ## Decision in the public session
 
@@ -50,7 +50,98 @@ account for background VRAM by rank when comparing Registry peaks and allow
 reversals in the optional balanced pilot model. The latter has uncalibrated
 cost priors. Neither capacity shortcut makes a Bayesian speed prediction.
 
-## Measurements on 26 December 2026
+## Excluding an unpacked device HASH before launch
+
+For automatic local layer counts, the public session can reuse the HASH
+admission plan and device inventory. The selector can try an independent
+direct Push first when its certified coordinate domain exceeds the most
+optimistic capacity of the ordinary resident HASH. A coordinate domain
+is an upper bound on the reachable states. **It only orders the probe.**
+
+Let `B = elements * state_bytes + 12`. A sorted segment stores the state,
+an eight-byte key and a four-byte position per row. The unsorted table
+requires at least as much storage. With physical device capacities `T_i`,
+even perfect placement permits at most `H = sum_i floor(T_i / B)` rows.
+The bound credits every byte of every device, including memory that is
+currently in use. It ignores queues, scratch, reservations and skew.
+It requires the matching native rank plans, graph and device order.
+Host or disk history, alternative resident encodings and unknown layouts
+do not get this bound.
+
+For committed global layer counts let `C` be their sum and `L` their
+maximum. Append-only storage needs at least C rows. Rolling storage uses
+three equal banks for every owner. Each owner's bank capacity must cover
+its share of the largest layer, so the total allocation needs at least
+3L rows. The sufficient exclusion test is
+
+```text
+min(C, 3L) > H    iff    C > H and L > floor(H / 3)
+```
+
+The right-hand form avoids multiplication overflow. Equality cannot
+exclude the reference. Ranks agree on H in the existing launch descriptor.
+Each checks the same committed global counts at the layer boundary, after
+the stop vote and exact domain exhaustion. No extra collective is needed.
+Only a bitmap counts pilot can emit `PROFILE_HASH_FOOTPRINT`. The selector
+recomputes the bound, checks the shared CPU prefix and verifies the
+installed planes, batches and queues on every rank. The receipt records
+`HASH_STORAGE_LOWER_BOUND`, `hash_storage_proof` and
+`FIXED_DOMAIN_CAPACITY`. It makes no claim of a native HASH refusal,
+an optimal peak, or completed traversal. The bound applies only to the
+specific unpacked HASH reference.
+
+Without the native capability, maxmemory keeps the previous order.
+Balanced may use a direct prefix it already collected. If the first
+maxmemory pilot times out without a report and the HASH then returns
+a typed capacity stop, the remaining screen budget can fund one strictly
+shorter trial to the first layer beyond that stop. A timeout supplies
+no counts.
+
+Production starts from the seed with a fresh admission. A bitmap run
+can change the legacy HASH row estimate after readmission. Confirmation
+still requires the same actual planes, owner map, batch and queue, all
+other launch dimensions and the shared layer counts. The result carries
+`speed_status=UNVERIFIED` and is excluded from performance caching.
+
+### Replay on archived inputs
+
+[Replaying the selector on the two public archives](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51947909354)
+used the saved candidates and recipes, with capability support enabled.
+The replay stopped at the first launch request, then evaluated the bound
+on the recorded layers separately. It selected the direct plan first
+among 45 maxmemory candidates and 27 balanced candidates. The device
+inventory and unpacked state width give H = 184,070,026 rows
+(two 12 GiB devices, 140 bytes per row).
+
+| Archived direct pilot | Minimum rows at depth 18 | Minimum rows at depth 19 | First exclusion |
+|---|---:|---:|---:|
+| UT(4,41) maxmemory, 27dc2fb | 167,251,995 | 262,629,333 | 19 |
+| UT(4,53) balanced, 8231b72 | 181,950,403 | 307,615,837 | 19 |
+| UT(4,53) maxmemory, 3771828 | 181,950,403 | unavailable | none in this prefix |
+
+The last pilot stopped at depth 18. The balanced trace cannot supply a
+missing maxmemory observation. These replays do not measure API time,
+physical peak memory or throughput of the changed selector on GPUs.
+
+The [production replay before the admission fix](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51948020497)
+rejected the first case because the legacy HASH estimate on each rank
+moved from 23,912,352 to 29,784,378. Bitmap storage, owners, batch 174,762
+and queue 524,286 matched. The [replay on 4df550d](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51948336140)
+confirmed both long prefixes against the recorded production layouts
+and preserved the unverified speed status. It used original rank plans,
+segment receipts and production counts with a reconstructed selection
+record. It did not rerun the GPU traversal.
+
+For a GPU comparison against [2824642](https://github.com/TryDotAtwo/MultiGPUBFS/commit/282464219f629f56cb0014ebc6f7494d3b1f490f),
+build each native executable from its own revision with the same CUDA
+configuration. Check that the candidate advertises
+`graph_profile_hash_footprint_v1`. A previously published binary lacks
+the new boundary stop. Use the same public session, input, matched device
+placement and sampling scope as below. Record the first pilot and its
+committed counts, any subsequent reference launch, and the terminal
+result. Compare wall time and simultaneous peak over the full API call.
+
+## Measurements on 26 December 2026 before the storage bound
 
 Each pair used two 12 GiB RTX 3060 GPUs, the same SM86 artifacts and
 one warmed run per input and revision. Both installations reported the
