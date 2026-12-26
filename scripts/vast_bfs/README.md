@@ -74,6 +74,10 @@ per preset and retrieval. A further five minutes are reserved for cleanup.
   request. Lost create responses are reconciled by a unique run label.
   The controller never retries the charge. Inventory reads handle
   pagination and rate limiting.
+- The on-start script creates `/root/.no_auto_tmux` before installing the
+  ephemeral SSH public key. [Vast's automatic tmux login](https://github.com/vast-ai/base-image/blob/main/README.template.md)
+  can otherwise intercept the non-interactive payload stream. An explicit
+  terminal failure ends provisioning immediately.
 - The owner checks machine identity, live prices, the provider's direct
   address/port pair and the running instance timer. It checks the actual
   devices again on the worker. Cleanup checks absence after deletion.

@@ -247,7 +247,9 @@ def launch_body(image, label, public, kill_at):
     timer = Path(__file__).with_name("timer.py").read_bytes()
     loader = "import base64;exec(base64.b64decode(" + repr(base64.b64encode(timer)) + "))"
     start = (
-        "set -eu\numask 077\nmkdir -p /root/.ssh\n"
+        # The controller uses non-interactive SSH, including binary streams.
+        # Vast's auto-tmux otherwise consumes the command before Python runs.
+        "set -eu\numask 077\n: > /root/.no_auto_tmux\nmkdir -p /root/.ssh\n"
         "printf '\\n%s\\n' " + shlex.quote(public) + " >>/root/.ssh/authorized_keys\n"
         "nohup /usr/local/bin/python3 -c " + shlex.quote(loader) + " " + str(int(kill_at))
         + " </dev/null >/tmp/mgbfs-timer.log 2>&1 &\n"

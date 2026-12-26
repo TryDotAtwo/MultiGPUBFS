@@ -128,9 +128,12 @@ class Remote:
             if response.returncode or len(result) > max_bytes:
                 err.seek(0)
                 tail = err.read(8192).splitlines()[-10:]
+                if any(b"open terminal failed: not a terminal" in line for line in tail):
+                    raise ValueError("non-interactive SSH command intercepted by the login shell")
                 for line in tail:
                     if not PRIVATE.search(line):
-                        print("Remote diagnostic:", ascii(line[:200]), flush=True)
+                        safe = re.sub(rb"(?:[0-9]{1,3}\.){3}[0-9]{1,3}", b"[address]", line[:200])
+                        print("Remote diagnostic:", ascii(safe), flush=True)
                 raise RuntimeError(f"remote exit {response.returncode}")
             return result
 

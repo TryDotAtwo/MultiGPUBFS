@@ -189,7 +189,7 @@ def check_detached_timer():
                               "from urllib.request import Request\ndef urlopen(*a, **kw): os._exit(0)")
         with patch.object(Path, "read_bytes", return_value=timer.encode()):
             body = launch_body(IMAGE, LABEL, key, deadline)
-        command = body["onstart"].replace("/root/.ssh", tmp + "/ssh").replace("/tmp/mgbfs", tmp + "/mgbfs")
+        command = body["onstart"].replace("/root/", tmp + "/").replace("/tmp/mgbfs", tmp + "/mgbfs")
         command = command.replace("/usr/local/bin/python3", sys.executable)
         env = dict(PATH=os.environ["PATH"], CONTAINER_ID="12", CONTAINER_API_KEY="fixture")
         subprocess.run(["sh", "-c", command], env=env, check=True)
@@ -200,7 +200,8 @@ def check_detached_timer():
         assert (instance, end) == ("12", str(deadline))
         os.kill(int(pid), 0)
         assert (root / "ssh/authorized_keys").read_text().strip() == key
-        print("TIMER_ALIVE_AFTER_START_SHELL_EXIT")
+        assert (root / ".no_auto_tmux").is_file()
+        print("NONINTERACTIVE_SSH_AND_TIMER_READY_AFTER_START_SHELL_EXIT")
 
 
 def exercise(role):
