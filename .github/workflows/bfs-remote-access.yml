@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check the current controller lease by run identity with no provider writes
+      - name: Restore the existing owner public key on this stalled, still-owned lease only
         env:
           GH_TOKEN: ${{ github.token }}
           VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
@@ -49,6 +49,11 @@ jobs:
                     host_key_supplied=bool(key),timer_requested=bool(timer),startup_bytes=len(start),
                     seconds_left=int(timer[1])-int(time.time()) if timer else None,
                     ssh_login_fields=[s for s in ("ssh_key","ssh_keys","ssh_host","ssh_port") if live.get(s)]))
+              if (label=="mgbfs-51957263617-be5fff30e509" and r["status"]=="in_progress"
+                      and os.environ["GITHUB_RUN_ATTEMPT"]=="1" and canonical and status=="running"
+                      and int(timer[1])>time.time() and stats.get("gpu_util")==0):
+                  result=api.call(f"v0/instances/{int(live['id'])}/ssh",end,"POST",{"ssh_key":key[0]})
+                  print("BFS AUTH", "provider attached existing public key" if result.get("success") is True else "unconfirmed")
           PY
       - name: Check write permission for only the BFS result dataset
         env:
