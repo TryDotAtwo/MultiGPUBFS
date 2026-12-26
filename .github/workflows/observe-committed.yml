@@ -13,5 +13,5 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          python3 -m pip install -q pytest numpy
-          python3 -m pytest -q tests/test_execution_selection.py -k 'mixed_pull' --tb=short
+          git grep -En 'SENDER_PREFILTER_MIN_REMOTE_ROWS|SenderPrefilterBatch|sender_prefilter_comparable_volume|link_ns_per_kib|link_samples|last_comparable_trial|last_decision.*filter|PREFILTER_MIN_TILE_ROWS|wide_sender_filter_auto|rank_prefilter_auto|PREFILTER_UNMEASURED_LINK_NS_PER_KIB' -- crates multigpubfs tests scripts ':!crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs' ':!crates/mgbfs-runtime/src/segmented_strategy.rs' | cut -c1-195
+          git ls-files tests | grep -E 'dense|rank_prefilter|sender_filter|pull|prefilter|adaptive|select|transport|xor'
