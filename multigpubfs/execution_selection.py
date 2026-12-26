@@ -3045,6 +3045,10 @@ def confirms_execution(selection, report):
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
                 or retained_reference and not _completed_reference_result(selection, expected)
                 or not retained_reference
+                and not (selection.get("production_result_source") == "COMPLETED_LOCAL_PILOT"
+                         and selected == "current" and "external_trial" not in report
+                         and not selection.get("attempts") and not selection.get("reused")
+                         and not selection.get("final_round_skipped") and actual == expected)
                 and not (selected == "current" and selection.get("completed_candidate_geometry")
                          and selection["completed_candidate_geometry"] == selection.get("selected_rank_geometry")
                          and selection.get("selected_admitted_batches")

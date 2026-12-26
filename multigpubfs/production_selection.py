@@ -473,6 +473,11 @@ class LocalPilotResult:
         proof = deepcopy(selection)
         if retained_base:
             proof["production_result_source"] = "COMPLETED_UNRATED_LOCAL_PILOT"
+        elif (selection.get("status") == "SMALL_NATIVE_COMPLETE" and not selection.get("attempts")
+              and not selection.get("final_round_skipped") and key == "current" and winner is self.retained):
+            # An in-process output can establish completion without
+            # establishing timing, launch savings or a reusable profile.
+            proof["production_result_source"] = "COMPLETED_LOCAL_PILOT"
         if key != selection["selected"] or not confirms_execution(proof, report):
             if selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED":
                 return None  # Run the selected plan when its pilot cannot attest execution.

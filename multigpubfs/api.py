@@ -1826,7 +1826,12 @@ class BfsSession:
                                 # A complete first archive may become the public result.
                                 # Use the session's idle ranks so the next request inherits
                                 # their communicator. A domain bound is not a depth proof.
+                                # The archive generation pair must see the same
+                                # communicator state. A cold preflight on only the
+                                # first side would charge the control alone.
                                 if (first_probe_pending and not single_export and key == "current"
+                                        and not (preset == "balanced" and all(
+                                            arm in candidates for arm in resident_arms))
                                         and allow_selected_only and save_all_states and not safe_fallback
                                         and len(devices) > 1 and admitted.get(key) is True
                                         and configurations[key].memory.backend == "segmented24"
