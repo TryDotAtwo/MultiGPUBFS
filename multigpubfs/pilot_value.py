@@ -200,14 +200,15 @@ def completion_decision(sizes, stamps, domain, wall, slot, *, remaining=None, sc
             decisions.append(dict(reuse_probability=success, probe=choice["probe"],
                                   gain_seconds=success * alternative - (1 - success) * slot))
     actions = {d["probe"] for d in decisions}
+    decision = ("KEEP_SCHEDULE" if len(actions) > 1 else
+                "TRY_COMPLETION" if "complete" in actions else "CONTINUE_SCREEN")
+    single_slot_decision = decision
     window = None
     if remaining and screening_cost and remaining >= 4 * slot:
-        # Use the same posterior under both noise scales. Keep a bounded
-        # observation even when a sparse prefix predicts no dense speedup.
         window = completion_window(times, scenarios, slot, remaining, screening_cost)
+        decision = window["decision"]
     return dict(model="frontier_cost_v1", calibration="UNVERIFIED",
-                decision=("KEEP_SCHEDULE" if len(actions) > 1 else
-                          "TRY_COMPLETION" if "complete" in actions else "CONTINUE_SCREEN"),
+                decision=decision, single_slot_decision=single_slot_decision,
                 window=window, block_layers=width, input_rows=[x, y], seconds=[early, late],
                 slot_seconds=slot, assumed_next_launch_seconds=alternative,
                 reuse_probability_range=[min(d["reuse_probability"] for d in decisions),
@@ -228,13 +229,21 @@ def completion_window(predictions, scenarios, slot, remaining, screening_cost):
     # production tail there to avoid numerical loss in the comparison.
     times = tuple(min(t, remaining) for t in predictions for _ in range(3))
     signals = tuple(round(log(t / slot, 2)) + error for t in predictions for error in (-1, 0, 1))
-    caps = (slot, 2 * slot, min(3 * slot, remaining / 3))
+    caps = sorted({slot, 2 * slot, min(3 * slot, remaining / 3)})
     rows = []
+    baselines = []
+    direct = []
     for prior in scenarios:
         weights = tuple(p * q for p in prior for q in (1, 2, 1))
+        baselines.append(fsum(w * (t + screening_cost) for w, t in zip(weights, times)) / sum(weights))
         costs = []
+        no_retry = []
         for cap in caps:
             done = tuple(t + .5 <= cap for t in times)
+            # A hard timeout may return no usable stamps. The first launch
+            # must also pay for itself when no restart can be priced.
+            no_retry.append(fsum(w * (screening_cost if ok else -cap)
+                                 for w, ok in zip(weights, done)) / sum(weights))
             cost = fsum(w * (t if ok else cap) for w, t, ok in zip(weights, times, done))
             left = (remaining - cap) / 2
             for signal in set(signals):
@@ -254,17 +263,17 @@ def completion_window(predictions, scenarios, slot, remaining, screening_cost):
                 cost += sum(branch) * choice["expected_seconds"]
             costs.append(cost / sum(weights))
         rows.append(costs)
-    gains = [min(row[0] - row[i] for row in rows) for i in range(len(caps))]
-    best = max(range(len(caps)), key=gains.__getitem__)
-    # If every scenario misses the observation window, the prefix
-    # cannot distinguish a fast dense phase from a long tail. Bound the
-    # extra spend by one slot and the cost of the pending launches.
-    # A restart can waste the first cap; a miss wastes the extension.
-    uncertain = min(predictions) > max(caps)
-    seconds = min(2 * slot, slot + screening_cost) if uncertain else caps[best]
-    return dict(model="conditional_window_v1", calibration="UNVERIFIED",
-                seconds=seconds, caps=list(caps), expected_seconds=rows,
-                unsupported_tail=uncertain, min_gain_seconds=None if uncertain else gains[best],
+        direct.append(no_retry)
+    gains = [min(base - row[i] for base, row in zip(baselines, rows)) for i in range(len(caps))]
+    floors = [min(row[i] for row in direct) for i in range(len(caps))]
+    feasible = [i for i in range(len(caps)) if floors[i] > 0 and gains[i] > 0]
+    best = max(feasible, key=gains.__getitem__, default=None)
+    return dict(model="conditional_window_v2", calibration="UNVERIFIED",
+                decision="TRY_COMPLETION" if best is not None else "CONTINUE_SCREEN",
+                seconds=caps[best] if best is not None else 0., caps=caps, expected_seconds=rows,
+                screen_seconds=baselines, min_direct_gain_seconds_by_cap=floors,
+                min_gain_seconds_by_cap=gains, min_gain_seconds=gains[best] if best is not None else 0.,
+                unsupported_tail=min(predictions) > max(caps),
                 assumed_screen_seconds=screening_cost)
 
 

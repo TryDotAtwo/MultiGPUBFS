@@ -534,6 +534,17 @@ def test_optional_completion_uses_only_observed_work_and_preserves_uncertainty()
     assert completion_decision(sizes, stamps, 30, 1., 5.5)["decision"] == "TRY_COMPLETION"
     assert completion_decision(sizes, stamps, 20000, 1., 5.5)["decision"] == "CONTINUE_SCREEN"
 
+    # Even fixed per-layer work takes 3.5s with this plateau. A 3s
+    # deadline always loses, while 6s avoids another 4s of screening.
+    wider = completion_decision(sizes, stamps, 96, 1., 3., remaining=18., screening_cost=4.)
+    assert wider["single_slot_decision"] == "CONTINUE_SCREEN"
+    assert wider["decision"] == "TRY_COMPLETION"
+    assert wider["window"]["seconds"] == 6.
+    assert wider["window"]["min_direct_gain_seconds_by_cap"] == pytest.approx([-3., 4.])
+    tail = completion_decision(sizes, stamps, 20000, 1., 3., remaining=18., screening_cost=4.)
+    assert tail["decision"] == "CONTINUE_SCREEN"
+    assert tail["window"]["seconds"] == 0.
+
 
 def test_completion_after_timeout_charges_restart_and_preserves_screen_budget():
     from multigpubfs.pilot_value import completion_retry

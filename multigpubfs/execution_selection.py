@@ -3929,7 +3929,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
 
                 forecast = completion_decision(sizes, report.get("layer_committed_seconds"),
                                                allocation["domain"], attempt["wall_seconds"],
-                                               slot, remaining=deadline - monotonic(),
+                                               slot, remaining=deadline - monotonic() if preset == "balanced" else None,
                                                screening_cost=cold * attempt["wall_seconds"])
                 window = (forecast or {}).get("window") if preset == "balanced" else None
                 predicted = (forecast or {}).get("decision")
