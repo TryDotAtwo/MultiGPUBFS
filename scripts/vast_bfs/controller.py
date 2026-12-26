@@ -3,6 +3,7 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -85,10 +86,43 @@ def check_live(row, offer, horizon, limit):
         raise RuntimeError("live price exceeds reserved amount")
 
 
+def previous_machine(folder, run):
+    """Exclude a failed provision only for the explicitly linked retry."""
+    folder = Path(folder)
+    receipt = json.loads((folder / "lease.json").read_text())
+    machine = receipt.get("machine")
+    if (type(machine) is not int or machine <= 0 or (folder / "paired.tgz").exists()
+            or not re.fullmatch(rf"mgbfs-{run}-[0-9a-f]{{12}}", receipt.get("label", ""))
+            or not receipt.get("contract") or not receipt.get("absent_at")):
+        raise RuntimeError("retry requires an identified, closed attempt without a payload")
+    return machine
+
+
+def retry_exclusions(request, gh):
+    failed = set()
+    for run in request.get("retry_of", ()):
+        if type(run) is not int or run <= 0:
+            raise ValueError("invalid retry run")
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["gh", "run", "download", str(run), "--repo", REPO, "--name", "bfs-capacity-results",
+                            "--dir", tmp], check=True, timeout=60, env=dict(os.environ, GH_TOKEN=gh.token))
+            failed.add(previous_machine(tmp, run))
+    if failed:
+        print("EXCLUDED_PRIOR_FAILED_MACHINES", len(failed), flush=True)
+    return failed
+
+
 def connect(api, label, contract, offer, key, started, kill_at, limit, trace):
     end = min(kill_at - FETCH, started + PROVISION)
     while True:
         row = owned(api, label, end, contract)
+        status = row.get("actual_status") if row else "not_listed"
+        if status not in ("not_listed", "creating", "created", "starting", "scheduling", "loading",
+                          "downloading", "running", "offline", "exited", "stopped", "error"):
+            status = "pending"
+        if trace.get("provider_phase") != status:
+            trace["provider_phase"] = status
+            print("PROVISION", status, int(time.time()) - started, flush=True)
         if row and row.get("actual_status") in ("offline", "exited", "stopped", "error"):
             raise RuntimeError("lease failed to start")
         if row and row.get("actual_status") == "running":
@@ -103,7 +137,8 @@ def connect(api, label, contract, offer, key, started, kill_at, limit, trace):
         time.sleep(min(POLL, seconds(end)))
 
 
-def provision(api, label, stage, output, kill_at, limit, key, public, expires=None, *, download=None):
+def provision(api, label, stage, output, kill_at, limit, key, public, expires=None, *, download=None,
+              failed_machines=()):
     if not 0 < limit <= MAX_RUN_USD:
         raise ValueError("allocation outside the authorized trial")
     begin = int(time.time())
@@ -115,7 +150,8 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
         raise RuntimeError("already provisioned")
     horizon = kill_at + RESERVE - begin
     binding = json.loads((stage / "binding.json").read_text())
-    estimate, offer = choose(api, request_end, horizon, limit, binding["driver_minimum"])
+    estimate, offer = choose(api, request_end, horizon, limit, binding["driver_minimum"],
+                             failed_machines=failed_machines)
     image = binding["image"]
     body = launch_body(image, label, public, kill_at)
     trace = dict(label=label, offer=offer["id"], machine=offer["machine_id"], image=image,
@@ -190,6 +226,8 @@ def main(command):
     elif command == "watch":
         watch(api, gh, run, label, kill_at)
     elif command == "owner":
+        request = json.loads(Path(".github/vast-bfs.json").read_text())
+        failed = retry_exclusions(request, gh)
         guard_ready(gh, run, min(kill_at - PROVISION, time.time() + 300))
         root = Path(os.environ["RUNNER_TEMP"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -198,7 +236,7 @@ def main(command):
             public = " ".join(key.with_suffix(".pub").read_text().split()[:2])
             provision(api, label, root / "bundle", root / "trial", kill_at,
                       number(os.environ["ALLOCATION"]), key, public,
-                      json.loads(Path(".github/vast-bfs.json").read_text())["expires"],
+                      request["expires"], failed_machines=failed,
                       download=lambda end: signed_input(gh, os.environ["INPUT_ARTIFACT"], end))
     elif command == "cleanup":
         # Backup for a killed controller. The independent watcher also

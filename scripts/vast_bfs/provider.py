@@ -199,7 +199,7 @@ def cuda_api_version(value):
     return int(major) * 1000 + int(minor or 0) * 10
 
 
-def choose(api, end, horizon, limit, minimum_driver):
+def choose(api, end, horizon, limit, minimum_driver, *, failed_machines=()):
     if type(minimum_driver) is not int or minimum_driver <= 0:
         raise ValueError("missing package driver requirement")
     query = {"type": "on-demand", "verified": {"eq": True}, "rentable": {"eq": True},
@@ -218,7 +218,8 @@ def choose(api, end, horizon, limit, minimum_driver):
                     or row["disk_space"] < DISK_GB or row["duration"] < horizon
                     or row.get("cpu_arch", "amd64") not in ("x86_64", "amd64")
                     or type(row["id"]) is not int or row["id"] <= 0
-                    or type(row["machine_id"]) is not int or row["machine_id"] <= 0):
+                    or type(row["machine_id"]) is not int or row["machine_id"] <= 0
+                    or row["machine_id"] in failed_machines):
                 continue
             quoted = cost(row, horizon)
             if quoted <= limit:

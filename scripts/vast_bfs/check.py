@@ -86,6 +86,23 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             endpoint(dict(OUR, public_ipaddr="127.0.0.1"))
 
+    def test_retry_uses_a_different_machine_after_confirmed_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lease.json"
+            receipt = dict(machine=OFFER["machine_id"], label=LABEL, contract=OUR["id"])
+            path.write_text(json.dumps(receipt))
+            with self.assertRaises(RuntimeError):
+                controller.previous_machine(tmp, 123)
+            path.write_text(json.dumps(dict(receipt, absent_at=1)))
+            with self.assertRaises(RuntimeError):
+                controller.previous_machine(tmp, 124)
+            failed = {controller.previous_machine(tmp, 123)}
+            with self.assertRaisesRegex(RuntimeError, "no eligible offer"):
+                choose(Provider(), time.time()+1, 3600, number("1"), 12000, failed_machines=failed)
+            (Path(tmp) / "paired.tgz").touch()
+            with self.assertRaises(RuntimeError):
+                controller.previous_machine(tmp, 123)
+
     def test_no_stale_contract_or_false_absence(self):
         with self.assertRaises(RuntimeError):
             owned(Provider(live=True), LABEL, time.time()+10, 9)
