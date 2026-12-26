@@ -1,5 +1,6 @@
 """Plan the path index and tighten packet queues on a resource restart."""
 
+from math import isqrt
 from pathlib import Path
 
 from .host_memory import cold_history_inventory, mapped_hash_inventory
@@ -67,9 +68,12 @@ def _common_directory(choices):
     return "" if mask & 1 else "-fresh" if mask & 2 else None
 
 
-def _packet_directory(trial, rows, generators, mapped):
+def _packet_directory(trial, rows, generators, mapped, *, envelope=False):
     if rows == generators:
         return _DEVICE_FLOOR if mapped else _MAPPED_FLOOR
+    if envelope:
+        # The preceding measured-to-floor interval was already split.
+        return _FLOOR
     return _SHRUNK if trial == 0 and rows // 2 >= 32 * generators else _FLOOR
 
 
@@ -92,7 +96,7 @@ def window_root(root, receipt):
     history = receipt.get("path_capacity_recovery", {})
     # A refused graph plan normally leaves the original location available.
     # A local communication rehearsal may already have used its evidence path.
-    if history.get("selected_attempt") in (2, 3, 4):
+    if type(history.get("selected_attempt")) is int and history["selected_attempt"] >= 2:
         name = history.get("selected_directory", _FLOOR)
         if not any(name in (base, base + "-fresh")
                    for base in (_SHRUNK, _FLOOR, _MAPPED_FLOOR, _DEVICE_FLOOR, _GROWN_FLOOR)):
@@ -118,7 +122,8 @@ def _observation(native, env, output, window, remaining, generator_count):
     # Missing host evidence rules out a mapped index. The unchanged device
     # index can still use a strictly smaller packet after a resource stop.
     capabilities = _native_key_info(native, env)
-    row = {"parent_host": capabilities.get("path_parent_host_v1") is True}
+    row = {"parent_host": capabilities.get("path_parent_host_v1") is True,
+           "native_queue_envelope": capabilities.get("path_queue_envelope_v1") is True}
     if not mapped_hash_index_available(capabilities, env, save_all_states=False):
         row["mapped_index_blocked"] = "MAPPED_INDEX_UNAVAILABLE"
     else:
@@ -132,7 +137,8 @@ def _observation(native, env, output, window, remaining, generator_count):
     queue_cap = None
     if (_QUEUE_CAP not in env and "MGBFS_SEGMENT_TEST_QUEUE_CAP" not in env
             and type(generator_count) is int and 0 < generator_count < 0x7fff_ffff):
-        queue_cap = max(_MAXMEMORY_QUEUE_ROWS, generator_count)
+        queue_cap = (generator_count if row["native_queue_envelope"]
+                     else max(_MAXMEMORY_QUEUE_ROWS, generator_count))
     row["queue_cap"] = queue_cap
     if window is not None:
         disk = cold_history_inventory(output)
@@ -185,6 +191,13 @@ def _packet_geometry(config, env, world, generators):
             isinstance(entry, dict) and type(entry.get(key)) is int for entry in entries
         ):
             geometry[field] = [entry[key] for entry in entries]
+    note = config.get("path_queue_admission")
+    if note is not None:
+        if (not isinstance(note, dict) or note.get("method") != "SEGMENTED_PATH_RESOURCE_ENVELOPE_V1"
+                or note.get("scope") != "PLAN_ONLY" or note.get("batch") != batch
+                or note.get("queue_rows") != rows or note.get("producer_rows") != parents * generators):
+            raise RuntimeError("PATH_QUEUE_ADMISSION_MISMATCH")
+        geometry["queue_admission"] = note
     return geometry
 
 
@@ -215,8 +228,27 @@ def _admitted_packet_rows(output, env, world, generators, first):
     return geometry["admitted_queue_rows"]
 
 
+def _envelope_retry(output, env, world, generators, first, before_launch):
+    """The set of distinct smaller packet ceilings is [generators, previous - 1]."""
+    if before_launch:
+        # Without a launched packet there is no observed upper endpoint.
+        return {"cap": generators}
+    previous = _admitted_packet_rows(output, env, world, generators, first)
+    if previous is None or previous < generators:
+        return {"blocked": "PACKET_PLAN_UNVERIFIED"}
+    if previous == generators:
+        return {"blocked": "NO_DISTINCT_PACKET_PLAN", "previous_queue_rows": previous}
+    # With no fitted latency or success curve, minimize the worst relative
+    # distance to an unknown ceiling: max(c / low, high / c). The optimum
+    # straddles sqrt(low * high). Compare the two integer losses exactly.
+    product = generators * (previous - 1)
+    k = isqrt(product)
+    cap = k + int(k * (k + 1) < product)
+    return {"cap": cap, "previous_queue_rows": previous}
+
+
 def _normal_packet_rows(world, generators):
-    # The automatic maxmemory path caps parents at 8192 before live admission.
+    # Legacy CLI without path_queue_envelope_v1 caps implicit parent batches at 8192.
     return max(generators, (8192 * generators + world - 1) // world)
 
 
@@ -294,6 +326,8 @@ def _proposal(rows, window, first, bidirectional):
     for row in rows:
         if row.get("blocked"):
             return {"blocked": row["blocked"]}
+    if len({row.get("native_queue_envelope", False) for row in rows}) != 1:
+        return {"blocked": "PATH_QUEUE_ABI_MISMATCH"}
     seconds = min((row["remaining"] for row in rows if row["remaining"] is not None), default=None)
     if seconds is not None and seconds <= 0:
         return {"blocked": "WORK_DEADLINE"}
@@ -462,7 +496,11 @@ def preselect_path_index(inventory, *, native, env, bidirectional, remaining, wo
     # A first launch has no retained CSR. Keep its original window contract,
     # including disk admission, and charge the bounded index to shared RAM.
     observation = _observation(native, env, None, None, remaining, generator_count)
-    if "blocked" not in observation:
+    if observation.get("native_queue_envelope"):
+        # The common native admission accounts for all simultaneous arenas
+        # and the actual representation after the placement decision.
+        observation["queue_cap"] = None
+    elif "blocked" not in observation:
         automatic_cap = observation["queue_cap"]
         observation["queue_cap"] = _warm_queue_cap(
             risk, world, generator_count, state_elements, bidirectional, automatic_cap)
@@ -654,7 +692,21 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # A pre-seed window has no retained disk lineage yet, but it still
         # stores every labelled edge rather than a nearest-parent column.
         observation["parent_host"] = False
-    if initial is None and observation.get("queue_cap") is not None:
+    envelope = observation.get("native_queue_envelope", False)
+    if envelope and observation.get("queue_cap") is not None:
+        first_env = {**env, **(initial or {}).get("env", {})}
+        packet = _envelope_retry(output, first_env, world, generator_count, first, before_seed and not drained)
+        observation["queue_only"] = packet
+        if packet.get("previous_queue_rows") is not None:
+            observation["previous_queue_rows"] = packet["previous_queue_rows"]
+        # A distinct placement may still be legal without any reducible
+        # packet. In that case request exactly one parent's labels.
+        observation["queue_cap"] = packet.get("cap", generator_count)
+        if packet.get("blocked") == "PACKET_PLAN_UNVERIFIED" and initial is not None:
+            observation = {"blocked": "PACKET_PLAN_UNVERIFIED"}
+        else:
+            observation["remaining"] = remaining()
+    elif initial is None and observation.get("queue_cap") is not None:
         # Each peer offers its fallback even when its own mapped budget is
         # available. Only the collective plan decides whether to use it.
         observation["queue_only"] = _queue_only_retry(
@@ -772,7 +824,16 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
     # Allow one placement change at minimum packet size if the original
     # collective lacked RAM evidence. Never retry an identical mapped plan.
     reconsider = queue_only and plan.get("mapped_index_blocked") in ("RAM_UNVERIFIED", "RAM_BUDGET")
-    for trial in range(4):
+    # A collective phase name owns a single vote and result namespace.
+    # Preserve the old worker protocol for pre-envelope clients.
+    from .distributed_launch import _PATH_PHASES
+    unused = set(_PATH_PHASES) - {"production"}
+    for trial in range(len(unused) if envelope else 4):
+        if envelope:
+            phase = plan.get("packet_phase", "path-replay")
+            if phase not in unused:
+                return blocked("NO_DISTINCT_PACKET_PLAN")
+            unused.remove(phase)
         requested_limits = _requested_limits(plan)
         replay = launch(folder, plan)
         if replay is None:
@@ -808,8 +869,9 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         can_grow = (mapped and search_stop and history.get("replay_plan") != "GROW_MAPPED_INDEX"
                     and not any(a.get("next_index_reason") == "RAM_BUDGET_GREW" for a in history["attempts"]))
         can_move = reconsider or (mapped and not device_floor_seen) or can_grow
-        if trial == 3 or (not can_move and (
-                trial == 2 or requested_limits.get("requested_queue_cap_rows", 0) <= generator_count)):
+        floor_request = requested_limits.get("requested_queue_cap_rows", 0) <= generator_count
+        if (not unused or (not can_move and floor_request)
+                or (not envelope and (trial == 3 or (not can_move and trial == 2)))):
             break
         if search_stop:
             if _prefer_replay(best, replay, window, target_count, generator_count):
@@ -841,7 +903,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             key = f"path-replan/packet-{trial}"
             choices = (0 if rows is None else
                        _directory_choices(output, _MAPPED_FLOOR if after_warp and rows > generator_count
-                                          else _packet_directory(trial, rows, generator_count, mapped)))
+                                          else _packet_directory(trial, rows, generator_count, mapped, envelope=envelope)))
             growth = _directory_choices(output, _GROWN_FLOOR) if can_grow and rows == generator_count else 0
             store.put(f"{key}/{rank}", {"seconds": seconds, "rows": rows, "choices": choices, "host": host,
                                        "parents": _directory_choices(output, _DEVICE_PARENTS) if parent_regression else 0,
@@ -931,7 +993,8 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
         # transient refusal clears. Keep it only for at least a warp of
         # complete parent label sets. The last attempt always uses the floor.
         grow_floor = grow and rows == generator_count
-        directory = _GROWN_FLOOR if grow_floor else _packet_directory(trial, rows, generator_count, mapped)
+        directory = _GROWN_FLOOR if grow_floor else _packet_directory(
+            trial, rows, generator_count, mapped, envelope=envelope)
         if after_warp and rows > generator_count:
             directory = _MAPPED_FLOOR
         reduced = directory == _SHRUNK
@@ -946,7 +1009,7 @@ def _recover_path(first, *, native, env, output, window, world, bidirectional, t
             attempt["next_parent_reason"] = "MAPPED_PARENT_PREFIX_REGRESSED"
         elif nearest and search_stop and rows > generator_count and mapped and live and not grow:
             if reached is not None and prior is not None and reached > 0:
-                if (not after_warp and not reduced and rows >= 2 * 32 * generator_count
+                if (not envelope and not after_warp and not reduced and rows >= 2 * 32 * generator_count
                       and seconds is not None and elapsed is not None and elapsed > 0
                       and seconds * (32 * generator_count) < elapsed * rows
                       and history["selected_attempt"] != len(history["attempts"]) - 1):
