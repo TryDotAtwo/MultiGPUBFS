@@ -1,4 +1,4 @@
-name: Inspect installed affine instruction paths
+name: Resolve discharged affine kernel names and registers
 on:
   push:
     branches: [validation/bfs-committed-pace-782e5f14]
@@ -59,23 +59,9 @@ jobs:
               elif sym and "REG:" in s:
                   resources[sym]=s
                   sym=""
-          programs = {}
-          total = 0
-          for s in dump("--dump-sass"):
-              if s.startswith("Function "):
-                  sym=name_of(s)
-                  if sym:
-                      programs.setdefault(sym,collections.Counter())
-                  continue
-              if not sym: continue
-              m=re.match(r"/\*[a-fA-F0-9]+\*/\s+(?:@\S+\s+)?([A-Z][A-Z0-9_.]*)",s)
-              if m: programs[sym][m.group(1).split(".")[0]]+=1
-          for sym,cnt in sorted(programs.items()):
-              if sum(cnt.values())==0:
-                  continue
-              name = subprocess.check_output(["c++filt",sym],text=True).split("(")[0].strip()
-              ops="LDL STL SHFL VOTE LDS STS BAR IMAD IADD3 MUFU CALL BRA ATOM RED LOP3".split()
-              print("SASS",name[:112],resources.get(sym,"RESOURCE_UNKNOWN"),"STATIC",sum(cnt.values()),{k:cnt[k] for k in ops if cnt[k]})
-              total+=1
-          if not total: raise SystemExit("No matching symbols in the installed image")
+          for sym,spec in sorted(resources.items()):
+              name=subprocess.check_output(["c++filt",sym],text=True).strip()
+              print("SASS",name.replace("(anonymous namespace)::","").split("(")[0],spec)
+          if not resources:
+              raise SystemExit("No matching resource symbols")
           PY
