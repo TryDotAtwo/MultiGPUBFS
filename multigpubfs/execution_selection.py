@@ -6008,7 +6008,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                                   screening.get("matched_layer_sizes"), slot,
                                   domain=(dense_domains or {}).get(winner))
         if scores:
-            # Keep the measured order if either the phase prior or frontier
+            # Keep the measured order if either the phase model or frontier
             # growth changes the preference. Both trials can hit the same cap.
             ranked_probes = list(scores)
             for i in range(1, len(ranked_probes)):
@@ -6022,7 +6022,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             final_order = [next(queue) if k in scores else k for k in final_order]
             uneconomic = {k for k in scores if scores[k]["defer"] and k not in fixed_orbits}
             screening["bayesian_challengers"] = dict(
-                model="paired_log_cost_v2", calibration="UNVERIFIED", anchor=winner,
+                model="paired_rate_v3", calibration="UNVERIFIED", anchor=winner,
                 estimated_slot_seconds=slot, scores=scores, order=ranked_probes,
                 priors=["persistent", "reset"], workloads=["plateau", "growth"],
                 defer_candidates=[k for k in ranked_probes if k in uneconomic], deferred=[],

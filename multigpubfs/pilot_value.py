@@ -6,7 +6,7 @@ caller. Include noise in the worlds when measurements are not deterministic.
 """
 
 from dataclasses import dataclass
-from math import erf, erfc, exp, fsum, isfinite, log, sqrt
+from math import erf, exp, fsum, isfinite, log, log1p, sqrt
 
 
 @dataclass(frozen=True)
@@ -85,29 +85,41 @@ def choose_probe(weights, losses, probes, budget, *, horizon=2):
     return solve([i for i in range(n) if prior[i]], tuple(probes), budget, horizon)
 
 
-def _normal_cdf(z):
-    return .5 * erfc(-z / sqrt(2))
+def _challenger_value(count, total, work, replay, incumbent, cap):
+    """Expected gain from one more matched block after paying for prefix replay.
 
-
-def _challenger_value(mean, variance, noise, work, replay, incumbent, cap):
-    """Value of one discarded, noisy comparison, conditional on the current leader.
-
-    X is log relative cost, Y = X + observation noise. The trial costs
-    replay + work * exp(Y), capped at the slot. A censored observation
-    cannot win. The only actionable signal modelled here is a faster
-    completed block. Keep the leader if even that signal is unprofitable.
+    Model a positive relative duration Y by an exponential given its rate.
+    With only a mean constraint this maximizes entropy on positive durations.
+    The scale-invariant prior d(rate)/rate gives Gamma(count, rate=total)
+    after the paired observations. Use either the last block or both.
     """
-    observed = variance + noise
-    sd = sqrt(observed)
-    deadline = (log((cap - replay) / work) - mean) / sd
-    # Integrate min(work * exp(Y), cap - replay) under the predictive law.
-    charge = cap - max(0., (cap - replay) * _normal_cdf(deadline)
-                       - work * exp(mean + observed / 2) * _normal_cdf(deadline - sd))
-    cutoff = min(deadline, -mean / sd)
-    # E[exp(X) 1{Y < t}] shifts Y's mean by Cov(X,Y) = variance.
-    # Decide after grouping by observable outcome, never by the hidden X.
-    gain = ((incumbent - replay + work) * _normal_cdf(cutoff)
-            - work * exp(mean + variance / 2) * _normal_cdf(cutoff - variance / sd))
+    # Predictive survival is (total / (total + y)) ** count. Integrate
+    # survival up to the timeout, so the censored branch pays the full cap.
+    deadline = (cap - replay) / work
+    if count == 1:
+        spent = total * log1p(deadline / total)
+    else:
+        spent = total * (deadline / (total + deadline))
+    charge = min(cap, replay + work * spent)
+
+    # Only a completed measurement can change the incumbent. After y the
+    # posterior mean relative duration for production is (total+y)/count.
+    # The reset model has no finite predictive mean *before* observing y.
+    # We need only a bounded probe cost and the mean after an actual commit.
+    available = incumbent - replay + work
+    cutoff = min(deadline, count * available / work - total)
+    if cutoff <= 0:
+        return -charge
+    # Integrate gain on 0 < Y < cutoff. This prices the choice conditioned
+    # on the observed duration rather than on the unobservable true rate.
+    p = cutoff / (total + cutoff)
+    if count == 1:
+        probability = p
+        moment = total * (log1p(cutoff / total) - p)
+    else:
+        probability = p * (2 - p)
+        moment = total * p * p
+    gain = probability * (available - work * total / count) - work * moment / count
     return max(0., gain) - charge
 
 
@@ -146,9 +158,6 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     blocks = ((domain - sum(matched[:-1])) / later
               if type(domain) is int and domain >= sum(matched) else None)
     scales = [min(s, blocks) if blocks is not None else s for s in (1., growth)]
-    noise = log(2) ** 2
-    variance = noise / 2
-    sd = sqrt(variance)
     scores = {}
     for key in ordered:
         row = arms.get(key)
@@ -156,25 +165,29 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
             continue
         a, b = row["matched_commit_blocks"]
         wall = row["wall_seconds"]
-        before, now = log(a / first), log(b / last)
-        # Normal priors on log ratio with the same scale as the likelihood.
-        # Persistent uses block one. Reset forgets it at a phase change.
-        # Condition each on block two exactly once. Both allow reversals.
-        means = ((before + now) / 2, now / 2)
-        net = [_challenger_value(mu, variance, noise, scale * last, wall,
+        before, now = a / first, b / last
+        if not (0 < now and 0 < before and isfinite(before + now)):
+            continue
+        # Both scenarios use each included observation once. The phase
+        # reset discards the early block. Neither needs a fixed noise scale.
+        scenarios = ((2, before + now), (1, now))
+        net = [_challenger_value(count, total, scale * last, wall,
                                  anchor["wall_seconds"], budget)
-               for mu in means for scale in scales]
-        # Perfect information is only an optimistic veto on pruning. Allow
-        # the whole remaining domain at the modelled rate, free observation
-        # after replay and even a separate choice for the production prefix.
+               for count, total in scenarios for scale in scales]
+        if not all(isfinite(value) for value in net):
+            continue
+        # Even a free suffix and a separate choice for the prefix must
+        # cover the replay. This veto uses no posterior odds. The leader's
+        # extrapolated cost is conditional on the observed rate persisting.
         optimistic = None
         if blocks is not None:
-            saving = max(_normal_cdf(-mu / sd) - exp(mu + variance / 2)
-                         * _normal_cdf(-mu / sd - sd) for mu in means)
-            optimistic = max(0., anchor["wall_seconds"] - wall) + blocks * last * saving - wall
-        reversal = before > 0 > now
+            optimistic = max(0., anchor["wall_seconds"] - wall) + blocks * last - wall
+        reversal = before > 1 > now
+        # Gamma survival at rate 1 is the probability of a faster mean.
+        wins = [exp(-total) * (1 + total) if count == 2 else exp(-total)
+                for count, total in scenarios]
         scores[key] = dict(launch_seconds=wall, net_seconds=net, full_domain_net_seconds=optimistic,
-                           late_reversal=reversal, win_probability=[_normal_cdf(-mu / sd) for mu in means],
+                           late_reversal=reversal, win_probability=wins, block_ratios=[before, now],
                            defer=not reversal and optimistic is not None and max(*net, optimistic) <= 0)
     return scores
 

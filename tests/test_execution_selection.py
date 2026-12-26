@@ -2932,6 +2932,17 @@ def test_screening_can_promote_a_candidate_beyond_the_first_three():
     assert "packed5" in evidence["final_round"]["candidates"]
 
 
+def test_capped_comparison_accounts_for_censoring_before_the_next_decision():
+    from math import log
+    from multigpubfs.pilot_value import _challenger_value
+
+    # One second remains after replay. At unit relative cost every
+    # completed observation is actionable. For one block the predictive
+    # survival is 1/(1+y). For two it is 4/(2+y)^2. Integrate on [0,1].
+    assert _challenger_value(1, 1., 1., 1., 2., 2.) == pytest.approx(-2 * log(2))
+    assert _challenger_value(2, 2., 1., 1., 2., 2.) == pytest.approx(-11 / 9)
+
+
 def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch):
     from multigpubfs import execution_selection
 
@@ -2948,7 +2959,16 @@ def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch)
                     layer_committed_seconds=[duration * i / depth for i in range(depth + 1)])
 
     _, result = choose_execution(_binary_graph(), candidates, "balanced", 110., launch)
-    assert result["screening"]["bayesian_challengers"]["order"] == ["cheap", "expensive"]
+    comparison = result["screening"]["bayesian_challengers"]
+    assert comparison["order"] == ["cheap", "expensive"]
+    assert comparison["model"] == "paired_rate_v3"
+    # Both challengers observed the same pair. Their observation laws
+    # agree even though replay costs differ. A reset keeps only block two.
+    from math import exp
+    for name in comparison["order"]:
+        row = comparison["scores"][name]
+        assert row["block_ratios"] == pytest.approx([1.5, 1.5])
+        assert row["win_probability"] == pytest.approx([4 * exp(-3), exp(-1.5)])
     assert {k for k, d in calls if d > calls[0][1]} == {"reference", "leader", "cheap"}
 
 
