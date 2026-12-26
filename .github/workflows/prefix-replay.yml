@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 52004759861 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+          gh run download 52006913624 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
       - name: Compare matched traversals and expose the admission evidence
         run: |
           cd "$RUNNER_TEMP/trial"
@@ -154,6 +154,8 @@ jobs:
                       for j,rank in enumerate(ranks):
                           for info in geometry_found(rank):
                               print("BFS GEOMETRY", side,preset,j,info)
+                      if row.get("cluster_artifacts"):
+                          print("BFS CLUSTER",side,row["cluster_artifacts"],row.get("cluster_memory_backend"),len(ranks))
                       print("BFS FLOW",side,preset,[fields(r,"source_retries admitted_batch queue_batch_ceiling batch_recoveries actual_queue_capacity bitmap_storage_bytes compact_batch_routed_candidates active_batch physical_peak_bytes transport_device_peak_bytes transport_allocated_bytes queues_allocated_bytes batch_route_scratch_bytes frontier_workspace_bytes device_total_bytes reserve_bytes storage_allocated_bytes owner_control_allocated_bytes storage_budget_bytes") for r in ranks])
                       print("BFS WORK",side,preset,str(metrics)[:2100])
                       times=row.get("layer_committed_seconds") or []
