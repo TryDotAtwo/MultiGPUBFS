@@ -1,5 +1,8 @@
 # Capacity selection with a live arena
 
+For measured recovery after a hash resource stop, see
+[Recovery after a hash capacity stop](resident-capacity-recovery.md).
+
 [Raw comparisons and reproduction scripts](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/tree/0a1cb98e8cb416dce548b0aac6a96ae7c836a232/runs/capacity-892ad6b-20261226)
 
 On 26 December 2026 one host with two RTX 3060s ran one warmed pair per

@@ -6,7 +6,7 @@ The parent packing and result routing use preallocated device buffers. The same 
 
 For generic legacy traversal, leave `MGBFS_GENERIC_GENERATOR` unset to compare eligible generators. Setting it to `cuda` or `gemm` pins that generator for local and external ranks, including short jobs. A conflicting profile or native admission fails before traversal. A GEMM pin retains the global batch choice and disables live size trials because that tuner also tries CUDA. A CUDA pin still allows batch tuning. Segmented traversal requires the CUDA generator.
 
-The autotuner now considers permutation GEMM before optional sorted-owner lane variants. Family caches accept eligible permutation GEMM profiles. Live candidate timing drains shared retirement/reseed work at a collective boundary before starting the first candidate timer. This boundary runs only when profiling a new frontier-size bucket; normal chunks do not gain a synchronization.
+The autotuner considers permutation GEMM before optional sorted-owner lane variants. Eligibility uses the native capabilities of all selected CUDA devices. [Profile reuse](sweep-profile-reuse.md) requires a matching graph, start, runtime and admission geometry. Live candidate timing drains shared retirement and reseeding work at a collective boundary before starting the first candidate timer. This boundary runs only when profiling a new frontier-size bucket. Normal chunks do not gain a synchronization.
 
 ## RTX 3060 evidence, 2026-10-10
 

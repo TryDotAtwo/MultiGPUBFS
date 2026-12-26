@@ -449,3 +449,11 @@ Compare bit width and routing independently on the same host and matched
 layers. Check API time, physical peaks, traffic and exact output. Determine
 whether distinct viable routes were dropped and price recovery using the
 remaining budget, completion probability and comparable observations.
+
+### Follow-up on 26 December 2026
+
+[Recovery after a hash capacity stop](resident-capacity-recovery.md)
+records the new same-host comparison, including per-attempt stops, rank
+peaks and a completed run. The older refusal lacked those details. The
+new comparison does not isolate bit width from routing or establish the
+cause of the older refusal.
