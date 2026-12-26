@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   replay:
-    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == 'def4fa85b0218d988d533191252308e40d5f5d74'
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '9803f293f1c5e1bd54f5f71fdbe482088d7867a7'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -20,7 +20,7 @@ jobs:
           python3 - <<'PY'
           import hashlib, io, json, subprocess, tarfile
           from time import monotonic
-          from multigpubfs.execution_selection import choose_execution, _hash_storage_proof
+          from multigpubfs.execution_selection import choose_execution, _hash_storage_proof, confirms_execution, _bind_selected_pilot, _rank_geometry, _same_dense_launch_shape
           from multigpubfs.graph_definition import GraphDefinition
           class FirstLaunch(Exception): pass
           def first(key, target, depth, cutoff, **options):
@@ -40,9 +40,6 @@ jobs:
                       e=x["execution_selection"]
                       if item.name.startswith(("public-", "before/")) and "41-" not in item.name:continue
                       print("CASE",tag,item.name,"production",e["selected"],"geometry",e.get("production_geometry_confirmed"))
-                      if item.name.startswith("after/") and tag=="b":
-                          print("FIELDS", sorted(x),sorted(e))
-                          print("TRACES",[m.name for m in tar if m.name.endswith(".json")][:16])
                       k=int(item.name.split("-")[-2])
                       identity=[int(i==j) for i in range(4) for j in range(4)]
                       actions=[]
@@ -78,4 +75,18 @@ jobs:
                               break
                       else:
                           print("NO_PROOF",len(sizes)-1,sum(sizes))
+                      if key != e["selected"] or not row.get("fixed_domain") or x["status"]!="COMPLETE":continue
+                      report=dict(x,world=len(gpu))
+                      print("PHYSICAL",row["rank_geometry"]==_rank_geometry(report),_same_dense_launch_shape(row["rank_geometry"],_rank_geometry(report)),_rank_geometry(report))
+                      if not _hash_storage_proof(storage,sizes):continue
+                      # Replay the production validator with the first provable archived prefix.
+                      # Neither this adapter nor the previous run is a GPU observation of the new code.
+                      decision={k:v for k,v in e.items() if not k.startswith("production_")}
+                      decision.update(status="FIXED_DOMAIN_CAPACITY",scope="COMMITTED_PREFIX",speed_status="UNVERIFIED",
+                                      selected_fixed_domain=row["fixed_domain"],matched_layer_sizes=sizes[:end],
+                                      final_round_skipped="HASH_STORAGE_LOWER_BOUND",hash_storage_proof=proof)
+                      decision.pop("capacity_recovery",None)
+                      _bind_selected_pilot(decision,row)
+                      valid=confirms_execution(decision,report)
+                      print("CONFIRM",valid,{k:v for k,v in decision.items() if k.startswith("production_")})
           PY
