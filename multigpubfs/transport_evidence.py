@@ -8,7 +8,6 @@ from collections import Counter
 
 
 _PILOT_DEPTH = 64
-_MIN_WORK = 4096
 
 
 def _heavy_prefix_window(sizes):
@@ -18,7 +17,7 @@ def _heavy_prefix_window(sizes):
         return None
     sources = sizes[:-1]
     peak = max(range(len(sources)), key=sources.__getitem__)
-    target = max(_MIN_WORK, (sum(sources) + 1) // 2)
+    target = (sum(sources) + 1) // 2
     first = work = 0
     best = None
     for last, count in enumerate(sources, start=1):

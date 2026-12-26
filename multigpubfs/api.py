@@ -1614,15 +1614,16 @@ class BfsSession:
                     phase_limit = deadline or (time.monotonic() + 5)
                     default = "current" if preset == "balanced" else "capacity_default"
                     pilot_refusal = output_contract.pilot_refusal(capabilities)
-                    time_for_probe = (
-                        automatic and not prepare_registry_recovery and pilot_refusal is None
-                        and (max_seconds in (None, 0) or max_seconds >= 6)
-                    )
+                    # The caller's deadline already bounds discovery,
+                    # admission and pilots. No fixed wall time predicts a
+                    # launch on a cold, cached or resident process group.
+                    time_for_probe = (automatic and not prepare_registry_recovery and pilot_refusal is None
+                                      and not selection_budget_expired(phase_limit))
                     geometry_arms = {}
                     probe_inventory = None
                     if (time_for_probe and len(devices) > 1 and candidate is None and orbit is None and not rotations
                             and configurations[default].memory.backend == "segmented24"
-                            and phase_limit - time.monotonic() >= 10):
+                            and not selection_budget_expired(phase_limit)):
                         probe_inventory = _cold_profile_inventory(load_inventory())
                         if probe_inventory is not None:
                             base = configurations[default]
@@ -1707,7 +1708,7 @@ class BfsSession:
                                 and "current" in prepare and baseline.backend == "segmented24"
                                 and len(devices) > 1 and len(prepare) > 1 and probe_inventory
                                 and all(row.get("nccl_warmed") is False for row in probe_inventory)
-                                and phase_limit - time.monotonic() >= 10):
+                                and not selection_budget_expired(phase_limit)):
                             from .execution_selection import fully_enumerated, startup_prefix
 
                             reference_prefix = startup_prefix(graph, phase_limit)
@@ -1812,7 +1813,7 @@ class BfsSession:
                                         and len(resident_inventory) == len(devices)
                                         and all(row.get("nccl_warmed") is True for row in resident_inventory)
                                         and configurations[key].memory.backend == "segmented24"
-                                        and end - time.monotonic() >= 10):
+                                        and not selection_budget_expired(end)):
                                     settings = prepare[key]()
                                     if (not settings.get(_PACKET_ADDR)
                                             and settings.get("MGBFS_SEGMENT_EXACT_EXCHANGE") == "1"):
@@ -1829,7 +1830,7 @@ class BfsSession:
                                         and allow_selected_only and save_all_states and not safe_fallback
                                         and len(devices) > 1 and admitted.get(key) is True
                                         and configurations[key].memory.backend == "segmented24"
-                                        and resident_inventory and end - time.monotonic() >= 10):
+                                        and resident_inventory and not selection_budget_expired(end)):
                                     from .execution_selection import _small_action_screen
 
                                     settings = prepare[key]()

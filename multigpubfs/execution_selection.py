@@ -1,7 +1,7 @@
 """Select exact traversal candidates with one bounded, comparable pilot."""
 
 import json
-from math import isfinite
+from math import isfinite, ulp
 from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
@@ -72,7 +72,6 @@ from .preset_policy import (
 from .process_control import NativeGraphAdmissionError, PilotWallDeadline, ProfileBudgetExpired, profile_budget
 from .transport_evidence import (
     _PILOT_DEPTH,
-    _MIN_WORK,
     _boundary_filter_shape,
     _cold_history_evidence,
     _compact_carousel_shape,
@@ -98,6 +97,9 @@ _CPU_EDGE_LIMIT = 12_000
 _CPU_RAM_BYTES = 4 << 20
 _CPU_SECONDS = 0.18
 AUTO_SELECTION_SECONDS = 110
+# Two disjoint phases and the two samples needed for a difference
+# within each phase. This is a data requirement, not a vertex threshold.
+_PAIRED_OBSERVATIONS = 2 * 2
 
 
 def _growing_beyond_block(sizes, domain):
@@ -384,6 +386,40 @@ def _check_prefix(sizes, complete, known, known_complete):
             complete and len(sizes) < len(known) or
             known_complete and len(known) < len(sizes)):
         raise RuntimeError("EXECUTION_PILOT_PREFIX_MISMATCH")
+
+
+def _clock_error(*values):
+    """Representational error for elapsed intervals, not device noise.
+
+    Rust Duration stores seconds and integer nanoseconds. A difference
+    can lose a tick at its endpoints. Use the larger binary64 spacing
+    for long timestamps. Add the errors of independent intervals.
+    """
+    return sum(max(1 / 10**9, ulp(value)) for value in values)
+
+
+def _resolved_prefix(row, control, timing, stamps, evidence):
+    """Use actual matched cost, keeping uncertainty about the next block separate."""
+    if row is control:
+        return False
+    start, end = evidence.get("heavy_window_checkpoints", (0, control["last_depth"]))
+    left, right = ((stamps or {}).get(r["candidate"]) for r in (row, control))
+    gap = control[timing] - row[timing]
+    bound = _clock_error(row[timing], control[timing])
+    support = dict(observed_saving_seconds=gap, timing_basis=timing)
+    if (timing != "native_seconds" and left and right and 0 <= start < end < min(len(left), len(right))):
+        bound = _clock_error(left[end], right[end])
+        mid = (start + end) // 2
+        if start < mid < end:
+            durations = [(t[mid] - t[start], t[end] - t[mid]) for t in (left, right)]
+            if all(min(pair) > _clock_error(t[end]) for pair, t in zip(durations, (left, right))):
+                deltas = [b - a for a, b in zip(*durations)]
+                support.update(block_savings_seconds=deltas, direction_changes=min(deltas) < 0 < max(deltas))
+    # This decision ranks only the observed common work. Disagreement
+    # is passed on to replay pricing rather than adding a fixed margin.
+    support["recording_error_seconds"] = bound
+    evidence.setdefault("prefix_timing_support", {})[row["candidate"]] = support
+    return gap > bound
 
 
 def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes=None):
@@ -901,8 +937,10 @@ def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes
     if len(comparable) < 2:
         return base["candidate"], evidence
     fastest = min(comparable, key=lambda row: row[timing])
-    margin = 0.9 if base["scope"] == "MATCHED_PREFIX" else 1.0
-    balanced = fastest if fastest[timing] < margin * base[timing] else base
+    prefix = base["scope"] == "MATCHED_PREFIX"
+    resolved = {row["candidate"] for row in comparable
+                if (_resolved_prefix(row, base, timing, stamps, evidence) if prefix else row[timing] < base[timing])}
+    balanced = fastest if fastest["candidate"] in resolved else base
     if balanced_reference_work is not None:
         evidence["balanced_reference_work"] = balanced_reference_work
         balanced = next((row for row in comparable if row["candidate"] == balanced_reference_work["candidate"]), None)
@@ -915,7 +953,7 @@ def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes
     if preset == "balanced":
         return balanced["candidate"], dict(evidence, status="MEASURED")
 
-    return _choose_capacity_cohort(base, comparable, balanced, timing, margin, evidence)
+    return _choose_capacity_cohort(base, comparable, balanced, timing, resolved, evidence)
 
 
 def confirmed_capacity_cohort(selection, row):
@@ -946,13 +984,14 @@ def confirmed_capacity_cohort(selection, row):
     reference = min(cohort, key=lambda r: r['native_seconds'])
     if reference['candidate'] != selection.get('balanced_reference'):
         return False
-    winner, decision = _choose_capacity_cohort(cohort[0], cohort, reference, 'native_seconds', 1.0, {})
+    resolved = {row['candidate'] for row in cohort if row['native_seconds'] < cohort[0]['native_seconds']}
+    winner, decision = _choose_capacity_cohort(cohort[0], cohort, reference, 'native_seconds', resolved, {})
     if winner != key or decision['status'] != status:
         return False
     return True
 
 
-def _choose_capacity_cohort(base, comparable, balanced, timing, margin, evidence):
+def _choose_capacity_cohort(base, comparable, balanced, timing, resolved, evidence):
     """Apply the same capacity policy during selection and full-result publication."""
     # A separately requested Balanced run can select outside this cohort
     # or use different admitted geometry. These measurements guard only
@@ -964,7 +1003,7 @@ def _choose_capacity_cohort(base, comparable, balanced, timing, margin, evidence
     reference = max(reference_peaks)
     shared = min(
         (row for row in comparable if row["candidate"] in (BALANCED_COMPACT_CONTROL_ARM, COMPACT_CAROUSEL_ARM)
-         and row[timing] < margin * base[timing]),
+         and row["candidate"] in resolved),
         key=lambda row: row[timing], default=None,
     )
     if shared is balanced:
@@ -1046,13 +1085,14 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
     window = evidence.get("heavy_window_checkpoints")
     if window and window[0] >= 1 and window[1] <= last:
         first, last = window
-    if first >= last or sum(candidate["layer_sizes"][first:last]) < _MIN_WORK:
+    if first >= last:
         return "POST_START_COMMIT_WORK_UNAVAILABLE"
     changed_seconds, canonical_seconds = _seconds(left[last] - left[first]), _seconds(right[last] - right[first])
     changed_total, canonical_total = _seconds(candidate.get("native_seconds")), _seconds(control.get("native_seconds"))
     if any(value is None for value in (changed_seconds, canonical_seconds, changed_total, canonical_total)):
         return "MATCHED_CANONICAL_TIMING_UNAVAILABLE"
-    if changed_seconds >= canonical_seconds or changed_total >= canonical_total:
+    if (canonical_seconds - changed_seconds <= _clock_error(left[last], right[last])
+            or canonical_total - changed_total <= _clock_error(changed_total, canonical_total)):
         return "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING"
     return dict(control=control["candidate"], generation=recipe["generation"],
                 comparison_scope=("LAYOUT_AND_GROUPING" if reference_key != DENSE_LAYOUT_CONTROLS[key]
@@ -1323,7 +1363,7 @@ def _bind_selected_pilot(evidence, attempt):
             evidence.pop(key, None)
 
 
-def _dormant_mixed_pull_pair(preset, selected, evidence, attempts=None):
+def _dormant_mixed_pull_pair(preset, selected, evidence, attempts=None, *, for_probe=False):
     if (preset != "balanced" or evidence.get("status") != "MEASURED"
             or evidence.get("scope") != "MATCHED_PREFIX"
             or selected != _dense_pull_control(_MIXED_PULL_ARM, evidence["candidates"])):
@@ -1342,7 +1382,8 @@ def _dormant_mixed_pull_pair(preset, selected, evidence, attempts=None):
             or hybrid["rank_geometry"] != evidence.get("selected_rank_geometry")
             or hybrid.get("admitted_queue_capacities") != evidence.get("selected_admitted_queue_capacities")
             or batches != evidence.get("selected_admitted_batches")
-            or control_seconds is None or hybrid_seconds is None or hybrid_seconds > 1.1 * control_seconds):
+            or control_seconds is None or hybrid_seconds is None
+            or not for_probe and hybrid_seconds - control_seconds > _clock_error(hybrid_seconds, control_seconds)):
         return None
     return control, hybrid
 
@@ -1365,7 +1406,10 @@ def _keep_dormant_mixed_pull(preset, selected, evidence, attempts=None):
 
 
 def _mixed_pull_boundary_probe(preset, selected, screening, final_depth):
-    pair = _dormant_mixed_pull_pair(preset, selected, screening)
+    # A mandatory Push control cannot prove the unexercised Pull cost.
+    # The native tail gate can qualify a measured comparison, never a
+    # production promotion of a demonstrably slower dormant policy.
+    pair = _dormant_mixed_pull_pair(preset, selected, screening, for_probe=True)
     if pair is None:
         return None
     _, hybrid = pair
@@ -1387,6 +1431,14 @@ def _mixed_pull_boundary_probe(preset, selected, screening, final_depth):
     moves = shape[0]["product_route_generators"]
     max_unseen = min(remaining, largest_owner)
     min_hottest = (frontier + world - 1) // world
+    # Even eliminating the rest of the observed-rate work must be able
+    # to pay any excess already seen on the Push-only prefix. Contrast
+    # cost per layer and cost per source. Both are conditional forecasts.
+    push_seconds = pair[0]["commit_seconds"]
+    excess = hybrid["commit_seconds"] - push_seconds
+    if (source <= 0 or excess >= push_seconds * max(
+            (frontier + remaining) / sum(layers[:-1]), (remaining + 1) / source)):
+        return None
     # Use bounds in the same direction as the native mixed tail gate.
     if 2 * (words + max_unseen * moves) > min_hottest * moves:
         return None
@@ -1408,10 +1460,8 @@ def _seconds(value):
     return value if type(value) in (int, float) and isfinite(value) and value > 0 else None
 
 
-def _small_completion_reason(states, native, wall):
+def _small_completion_reason(native, wall):
     """The maximum possible native saving on a single query is one full BFS."""
-    if states < _MIN_WORK:
-        return "BELOW_MINIMUM_WORK"
     if _seconds(native) and _seconds(wall) and wall - native >= native:
         return "LAUNCH_DOMINATES_SMALL_BFS"
     return None
@@ -1439,7 +1489,7 @@ def _first_direct_counts(candidates, domains, recipes):
     eligible = []
     for key in candidates:
         domain = domains.get(key)
-        if type(domain) is not int or domain < _MIN_WORK or not _direct_counts_arm(key):
+        if type(domain) is not int or domain < 1 or not _direct_counts_arm(key):
             continue
         if key == _MIXED_PUSH_ARM:
             if domains.get(_MIXED_PULL_ARM) != domain:
@@ -1507,8 +1557,6 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             return None
         if not (local or external):
             return None
-        if sum(sizes) < _MIN_WORK:
-            return "BELOW_MINIMUM_WORK"
         if contract == "STATE_ARCHIVE":
             if covers:
                 return _SHORT_ARCHIVE
@@ -1587,7 +1635,7 @@ def _external_reference_setup(selection, expected):
             and all(trial.get(k) and trial[k] == selection.get("selected_" + k)
                     for k in ("rank_geometry", "admitted_batches", "admitted_queue_capacities"))
             and selection.get("final_round_skipped") == "LAUNCH_DOMINATES_SMALL_BFS"
-            and _small_completion_reason(sum(expected), trial.get("native_seconds"),
+            and _small_completion_reason(trial.get("native_seconds"),
                                          trial.get("wall_seconds")) == selection["final_round_skipped"])
 
 
@@ -1646,7 +1694,7 @@ def _completed_reference_result(selection, expected):
 
 def _first_layout_pair(candidates, recipes, domains, floor):
     """Prefer an admitted direct comparison on the smallest certified domain."""
-    if type(floor) is not int or floor < _MIN_WORK:
+    if type(floor) is not int or floor < 1:
         return None
     for key in candidates:
         control = DENSE_LAYOUT_CONTROLS.get(key)
@@ -1844,8 +1892,7 @@ def _align_balanced_prefixes(reports, stamps):
         if row_stamps:
             depth = min(row["last_depth"], base["last_depth"])
             if (_seconds(row_stamps[depth] - row_stamps[0]) is not None and
-                    _seconds(base_stamps[depth] - base_stamps[0]) is not None and
-                    sum(base["layer_sizes"][:depth + 1]) >= _MIN_WORK):
+                    _seconds(base_stamps[depth] - base_stamps[0]) is not None):
                 if row["scope"] == base["scope"] == "FULL_BFS":
                     full_depths.append(depth)
                 else:
@@ -2978,7 +3025,7 @@ def confirms_execution(selection, report):
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
                 or retained_reference and not _completed_reference_result(selection, expected)
-                or not retained_reference and sum(expected) >= _MIN_WORK
+                or not retained_reference
                 and not (selected == "current" and selection.get("completed_candidate_geometry")
                          and selection["completed_candidate_geometry"] == selection.get("selected_rank_geometry")
                          and selection.get("selected_admitted_batches")
@@ -3564,7 +3611,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         matched_layer_sizes=list(known), enumerated_reference=True,
                         scope="FULL_BFS", final_round_skipped="STARTUP_EDGE_SET_EXHAUSTED")
         return finish(base)
-    if cpu_full and sum(known) < _MIN_WORK and not single_export:
+    # Actual enumeration already paid for every labelled edge. An
+    # analytic formula supplies counts, not a bound on traversal time.
+    # Fewer than two input layers per phase cannot supply paired
+    # spreads. A known complete curve can still end in fewer commits.
+    if cpu_full and (fully_enumerated(graph, cpu) or len(known) < _PAIRED_OBSERVATIONS) and not single_export:
         if not admitted_fallback:
             evidence["status"] = "SMALL_EXACT_GRAPH"
         return finish()
@@ -3613,7 +3664,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         allow_small_completion and retain_direct
         and preset == "balanced" and base in ("balanced_default", "current") and not admitted_fallback
         and first_probe not in candidates and not pull_cohort
-        and type(direct_domain) is int and direct_domain >= _MIN_WORK
+        and type(direct_domain) is int and direct_domain > 0
         and (portfolio_domain_floor is None or portfolio_domain_floor >= direct_domain)
         and all(not (type(n) is int and 0 < n < direct_domain)
                 for n in (dense_domains.get(key) for key in candidates))
@@ -3675,7 +3726,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if screen_width:
         screen_controls = _comparison_controls(candidates, excluded=excluded)
         evidence["screen_plan"] = dict(first_comparison=screen_width, pilot_depth=depth,
-                                       depth_basis="CALLER_OR_PAIRED_EXPANDED_WORK")
+                                       depth_basis="CALLER_OR_AVAILABLE_EXPANSIONS")
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             now = monotonic()
@@ -3808,6 +3859,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     continue
                 launch_options = {}
                 if index == 0 and candidate == storage_probe and hash_stop_supported:
+                    # The automatic first-conflict stop uses the full
+                    # checkpoint capacity. A timeout cannot raise the
+                    # common timing depth for the next alternatives.
+                    trial_depth = _PILOT_DEPTH
+                    attempt["capacity_depth"] = trial_depth
                     ceiling = reference_storage["optimistic_rows"]
                     launch_options["hash_row_ceiling"] = ceiling
                     attempt["profile_hash_row_ceiling"] = ceiling
@@ -4390,7 +4446,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     raise RuntimeError("INVALID_HASH_FOOTPRINT_STOP")
                 planes = attempt.get("fixed_domain") or {}
                 if (proof and (footprint_stop or capped or reason in _TIME_REASONS)
-                        and 1 < len(sizes) <= depth + 1 and "external_trial" not in report
+                        and 1 < len(sizes) <= attempt.get("capacity_depth", depth) + 1
+                        and "external_trial" not in report
                         and report.get("graph_digest") == graph.digest()
                         and planes.get("scope") == "RESIDENT_COORDINATE_PLANES"
                         and sum(sizes) <= planes["domain"] and geometry
@@ -4503,25 +4560,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 elif (candidate == "balanced_default" and type(report.get("external_trial")) is int
                       and report["external_trial"] == 0 and geometry and _admitted_batches(report)
                       and _admitted_queue_capacities(report) and not _partial_admission(report)):
-                    small_stop = _small_completion_reason(states, native, attempt["wall_seconds"])
-                elif states < _MIN_WORK:
-                    # Without a retained result contract the reference has
-                    # to run again. Its setup is not a saving from stopping.
-                    small_stop = "BELOW_MINIMUM_WORK"
-            reordered_reference = (preset == "balanced" and first_probe in candidates
-                                   and not admitted_fallback and not save_all_states and base == "current"
-                                   and not report.get("state_archive") and "external_trial" not in report
-                                   and not attempt.get("comparison_excluded"))
-            if ((direct_first or reordered_reference) and index > 0 and candidate == base and complete and states < _MIN_WORK
-                    and not attempt.get("reused_full_pilot") and monotonic() <= deadline):
-                # A rank domain bounds capacity, not reachability. The first
-                # trial could not be retained. A tiny complete reference is
-                # useful for correctness even below the timing threshold.
-                evidence.update(status="SMALL_EXACT_GRAPH", speed_status="UNVERIFIED",
-                                matched_layer_sizes=list(sizes), scope="FULL_BFS",
-                                final_round_skipped="REFERENCE_BELOW_MEASUREMENT_FLOOR")
-                return finish(base)
-            if (states < _MIN_WORK and not small_stop) or monotonic() > deadline:
+                    small_stop = _small_completion_reason(native, attempt["wall_seconds"])
+            if monotonic() > deadline:
                 continue
             committed = report.get("layer_committed_seconds") or ()
             commit = None
@@ -4871,7 +4911,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if preset == "balanced" and decision.get("scope") == "MATCHED_PREFIX":
         layers = decision.get("matched_layer_sizes") or []
         last = len(layers) - 1
-        if last >= 4:
+        if last >= _PAIRED_OBSERVATIONS:
             # Keep raw wall cost but condition only on the shared prefix.
             for row in decision["attempts"]:
                 key = row["candidate"]
@@ -5009,26 +5049,26 @@ def _needs_screen(candidates, controls, certified):
 
 
 def _observation_depth(prefix, cap):
-    """Earliest existing paired timing window with useful work in each half.
+    """Set a cold observation boundary without assuming a rate per vertex.
 
-    Use expanded sources, not the newly generated frontier. For unknown
-    layers the last observed width is a plateau scenario for scheduling
-    only. It never certifies work or substitutes for the native receipts.
+    Use the work already available. For an exact curve, split the total
+    expansion cost under a constant per-input rate at its work median.
+    Otherwise compare the known block of input layers with one new
+    block of equal length. Two observations per block permit a timing
+    spread; a shorter explicit cap or actual exhaustion always wins.
     """
     sizes = prefix.get("layer_sizes") or ()
-    if not sizes or prefix.get("stop") == "TIME_LIMIT" and len(sizes) == 1:
+    if not sizes or len(sizes) == 1 and prefix.get("stop") != "EXHAUSTED":
         return cap
-    exhausted = prefix.get("stop") == "EXHAUSTED"
-    totals = [0]
-    for depth in range(1, cap + 1):
-        if exhausted and depth >= len(sizes):
-            return len(sizes)
-        totals.append(totals[-1] + sizes[min(depth - 1, len(sizes) - 1)])
-        # Two disjoint nontrivial blocks are required by rank_challengers.
-        mid = depth // 2
-        if mid >= 2 and min(totals[mid], totals[-1] - totals[mid]) >= _MIN_WORK:
-            return depth
-    return cap
+    minimum = _PAIRED_OBSERVATIONS
+    if prefix.get("stop") == "EXHAUSTED":
+        total = sum(sizes)
+        left = 0
+        for depth, count in enumerate(sizes, 1):
+            left += count
+            if left >= total - left:
+                return min(len(sizes), cap, max(minimum, depth))
+    return min(cap, max(minimum, 2 * (len(sizes) - 1)))
 
 
 def _screen_width(candidates, controls, preset, speed_probe=None):
@@ -5130,12 +5170,10 @@ def _memory_retry_checkpoint(attempts, reference, screen_depth):
         if baseline_sizes:
             checkpoint = min(limit, capped_depth(baseline))
         else:
-            # A killed process supplied no checkpoint. Leave the reference
-            # room to finish while keeping the represented work nontrivial.
-            checkpoint = 1
-            while checkpoint < limit and sum(sizes[:checkpoint + 1]) < _MIN_WORK:
-                checkpoint += 1
-        if checkpoint < 1 or sum(sizes[:checkpoint + 1]) < _MIN_WORK:
+            # The reference process supplied no commit. Reuse the
+            # shortest actually observed block, with no guessed rate.
+            checkpoint = min(limit, 1)
+        if checkpoint < 1:
             continue
         priority = (checkpoint, bool(arm.get("physical_peak_bytes_by_rank")), arm["reason"] not in _PILOT_TIMEOUTS)
         if retry is None or priority > retry[0]:
@@ -5312,7 +5350,7 @@ def _binary_pull_cohort(candidates, domains, recipes, seconds, excluded):
         domain = domains.get(key)
         if (not isinstance(grouping, (list, tuple)) or len(grouping) != 3
                 or any(type(x) is not int or x < 1 for x in grouping)
-                or grouping[0] >= grouping[1] or type(domain) is not int or domain < _MIN_WORK):
+                or grouping[0] >= grouping[1] or type(domain) is not int or domain < 1):
             continue
         dependencies = _comparison_group(key, controls)
         if any(arm not in candidates or domains.get(arm) != domain for arm in dependencies):
@@ -5864,7 +5902,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             priority = list(dict.fromkeys((candidates[0], "ranked_dense", *matched)))
             # A truncated screen would spend the entire first round on
             # materialized variants. Reserve one comparable direct family.
-            if (type(domain) is int and domain >= _MIN_WORK and domain == domain_floor
+            if (type(domain) is int and domain > 0 and domain == domain_floor
                     and all(k in candidates for k in priority)
                     and all(domains.get(k) == domain for k in matched)
                     and _first_direct_counts(candidates, domains, dense_recipes or {}) == _MIXED_PUSH_ARM):

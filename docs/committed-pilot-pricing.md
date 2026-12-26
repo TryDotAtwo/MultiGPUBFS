@@ -72,12 +72,30 @@ legal observations it can afford before comparing their results.
 * The caller owns the hard deadline. The transport receipt keeps checkpoints
   through 64 expansions. An explicit depth stays a cap unless the caller
   supplies the certified extension curve. The CPU prefix is computed once.
-* The existing paired timing comparison splits at the middle commit. The
-  first proposed depth is the first for which both halves can cover the
-  existing timing minimum of 4,096 expanded parents. Future widths use a
-  plateau at the last observed width. For exact counts, the empty expansion
-  can end the observation earlier. Neither forecast qualifies an actual
-  sample. Observed, matched native work still decides comparability.
+* A cold trial has no GPU rate estimate. For an exact work curve,
+  the first observation aims at its median expanded input. For a partial
+  curve, use the known input layers followed by an equal number of new
+  layers. Two phases need two observations apiece for within-phase
+  differences. Actual exhaustion and caller limits take precedence.
+  The CPU oracle's edge, memory and time limits bound that oracle only.
+  They do not qualify a native timing or project a GPU speed.
+* With a native first-conflict stop enabled, an automatic resident plan
+  can instead look for a storage proof up to the transport limit. The
+  deadline and the ordinary comparison depth survive a failed probe.
+* On a matched prefix, compare measured elapsed times on common inputs.
+  A duration stored by Rust has nanosecond units. Account for a tick per
+  elapsed interval or the larger binary64 spacing. This bounds recording
+  precision only. A real clock can be coarser and execution can vary.
+  Report the block differences and their signs where available. The
+  measured window can have a different winner than the complete run.
+  Keep pooled and late rates in the decision to buy further observations.
+  Small graphs need no special vertex cutoff. A completed enumeration,
+  an actual reusable result, or measured startup covering even the whole
+  traversal can avoid further launches under the relevant contract.
+* A dormant Pull policy can request a comparison if a later expansion
+  could pay the observed overhead and the native shape admits that
+  expansion. A resolved loss on the Push-only prefix precludes carrying
+  that dormant policy directly into production.
 * Before launch prices exist, the first comparison includes the reference
   and enough room for the largest applicable set of dependent controls.
   Capacity comparison also protects a speed witness. An indivisible
