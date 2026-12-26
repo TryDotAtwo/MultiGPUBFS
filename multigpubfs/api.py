@@ -1614,15 +1614,16 @@ class BfsSession:
                     phase_limit = deadline or (time.monotonic() + 5)
                     default = "current" if preset == "balanced" else "capacity_default"
                     pilot_refusal = output_contract.pilot_refusal(capabilities)
-                    time_for_probe = (
-                        automatic and not prepare_registry_recovery and pilot_refusal is None
-                        and (max_seconds in (None, 0) or max_seconds >= 6)
-                    )
+                    # The caller's deadline already bounds discovery,
+                    # admission and pilots. No fixed wall time predicts a
+                    # launch on a cold, cached or resident process group.
+                    time_for_probe = (automatic and not prepare_registry_recovery and pilot_refusal is None
+                                      and not selection_budget_expired(phase_limit))
                     geometry_arms = {}
                     probe_inventory = None
                     if (time_for_probe and len(devices) > 1 and candidate is None and orbit is None and not rotations
                             and configurations[default].memory.backend == "segmented24"
-                            and phase_limit - time.monotonic() >= 10):
+                            and not selection_budget_expired(phase_limit)):
                         probe_inventory = _cold_profile_inventory(load_inventory())
                         if probe_inventory is not None:
                             base = configurations[default]
@@ -1707,7 +1708,7 @@ class BfsSession:
                                 and "current" in prepare and baseline.backend == "segmented24"
                                 and len(devices) > 1 and len(prepare) > 1 and probe_inventory
                                 and all(row.get("nccl_warmed") is False for row in probe_inventory)
-                                and phase_limit - time.monotonic() >= 10):
+                                and not selection_budget_expired(phase_limit)):
                             from .execution_selection import fully_enumerated, startup_prefix
 
                             reference_prefix = startup_prefix(graph, phase_limit)
@@ -1799,6 +1800,7 @@ class BfsSession:
                             pilot_selection = cold_selection if single_export else None
                             pilot_used = False
                             first_probe_pending = True
+                            footprint_group = None
 
                             def resident_setup(key, end, depth):
                                 nonlocal pilot_selection, resident_inventory
@@ -1812,7 +1814,7 @@ class BfsSession:
                                         and len(resident_inventory) == len(devices)
                                         and all(row.get("nccl_warmed") is True for row in resident_inventory)
                                         and configurations[key].memory.backend == "segmented24"
-                                        and end - time.monotonic() >= 10):
+                                        and not selection_budget_expired(end)):
                                     settings = prepare[key]()
                                     if (not settings.get(_PACKET_ADDR)
                                             and settings.get("MGBFS_SEGMENT_EXACT_EXCHANGE") == "1"):
@@ -1825,11 +1827,16 @@ class BfsSession:
                                 # A complete first archive may become the public result.
                                 # Use the session's idle ranks so the next request inherits
                                 # their communicator. A domain bound is not a depth proof.
+                                # The archive generation pair must see the same
+                                # communicator state. A cold preflight on only the
+                                # first side would charge the control alone.
                                 if (first_probe_pending and not single_export and key == "current"
+                                        and not (preset == "balanced" and all(
+                                            arm in candidates for arm in resident_arms))
                                         and allow_selected_only and save_all_states and not safe_fallback
                                         and len(devices) > 1 and admitted.get(key) is True
                                         and configurations[key].memory.backend == "segmented24"
-                                        and resident_inventory and end - time.monotonic() >= 10):
+                                        and resident_inventory and not selection_budget_expired(end)):
                                     from .execution_selection import _small_action_screen
 
                                     settings = prepare[key]()
@@ -1959,8 +1966,9 @@ class BfsSession:
 
                             first_archive = save_all_states and self._tune == "auto"
 
-                            def probe(key, target, depth, end, *, live_budget=None, hash_row_ceiling=None):
-                                nonlocal pilot_selection, pilot_used, first_archive, first_probe_pending
+                            def probe(key, target, depth, end, *, live_budget=None, hash_row_ceiling=None,
+                                      route_batch=None):
+                                nonlocal pilot_selection, pilot_used, first_archive, first_probe_pending, footprint_group
                                 sample_archive, first_archive = first_archive, False
                                 sampler = (sample_local_peak(devices, env)
                                            if preset == "maxmemory" or sample_archive else nullcontext({}))
@@ -1985,8 +1993,32 @@ class BfsSession:
                                         memory = arm.memory
                                         if compact_geometry is not None and key in compact_geometry['arms']:
                                             memory = apply_compact_geometry(memory)
+                                        if route_batch is not None:
+                                            if (hash_row_ceiling is None or not allow_selected_only or manual
+                                                    or memory.backend != "permutation_bitmap"
+                                                    or any(k in memory.launch_options for k in ("_batch", "queue_capacity"))):
+                                                raise FrontierUnavailable("EXPLICIT_OR_UNSUPPORTED_ROUTE_GEOMETRY")
+                                            memory = replace(memory, launch_options=dict(
+                                                memory.launch_options, _batch=route_batch))
                                         try:
-                                            resident, arm_inventory = resident_setup(key, end, depth)
+                                            # Price and replay a committed prefix on the exact same
+                                            # group. A cold second launch would confound the map and
+                                            # queue comparison and invalidate the measured startup price.
+                                            if hash_row_ceiling is not None and footprint_group is not None:
+                                                if footprint_group is False:
+                                                    resident, arm_inventory = None, probe_inventory
+                                                else:
+                                                    settings = prepare[key]()
+                                                    if generic_session.owner_pilot_selection(
+                                                            native, devices, settings, resident_inventory,
+                                                    ) != footprint_group:
+                                                        raise FrontierUnavailable("FOOTPRINT_WORKERS_CHANGED")
+                                                    resident, arm_inventory = resident_inventory_for(
+                                                        footprint_group, settings, end, require_warm=True)
+                                            else:
+                                                resident, arm_inventory = resident_setup(key, end, depth)
+                                                if hash_row_ceiling is not None:
+                                                    footprint_group = resident.selection if resident else False
                                         finally:
                                             first_probe_pending = False
                                         soft_profile_deadline = (
@@ -2270,6 +2302,7 @@ class BfsSession:
                                     capacity_inventory=live,
                                     reference_storage=reference_storage if retain_counts else None,
                                     hash_stop_supported=capabilities.get("graph_profile_hash_footprint_v1") is True,
+                                    allow_route_batch=allow_selected_only and retain_counts and not manual,
                                     fixed_orbits=(tuple(orbit_requests) if retain_counts and (
                                         not max_seconds or max_seconds >= startup_budget) else ()),
                                     direct_enumerated=request.automatic and admitted.get("current") is True,

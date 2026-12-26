@@ -97,6 +97,9 @@ def test_layout_value_charges_replay_and_distinguishes_domain_from_remaining_wor
 @pytest.mark.parametrize("preset,issue", [
     ("balanced", None), ("maxmemory", None), ("balanced", "wrong_owner"),
     ("balanced", "timeout"), ("maxmemory", "unmatched_program"), ("balanced", "slower"),
+    ("balanced", "different_group"), ("balanced", "route_gain"), ("balanced", "route_pressure"),
+    ("balanced", "route_timeout"), ("balanced", "route_drift"), ("balanced", "route_no_resize"),
+    ("balanced", "route_slow"),
 ])
 def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkeypatch, preset, issue):
     graph = _binary_graph()
@@ -108,17 +111,23 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
     arms = ("current", *catalog, "other")
     domain = catalog[control].rank_domain
     recipes = {key: item.recipe.evidence() for key, item in catalog.items()}
-    calls, clock = [], [monotonic()]
+    calls, widths, clock = [], [], [monotonic()]
+    adaptive = str(issue).startswith("route_")
     monkeypatch.setattr(selection, "monotonic", lambda: clock[0])
 
-    def launch(key, output, depth, cutoff, *, hash_row_ceiling=None):
+    def launch(key, output, depth, cutoff, *, hash_row_ceiling=None, route_batch=None):
+        widths.append(route_batch)
+        wide = route_batch is not None
+        if wide and issue == "route_timeout":
+            raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
+        batch = route_batch or 512
         calls.append(key)
         assert key in (control, partner)
         if hash_row_ceiling is not None:
             assert depth >= 16 and hash_row_ceiling == 1 << 15
             depth = 16
         recipe = recipes[key]
-        ranks = _mixed_pull_ranks(domain, moves=6)
+        ranks = _mixed_pull_ranks(domain, moves=6, batch=batch)
         for index, rank in enumerate(ranks):
             rows = domain // 2 + int(not index)
             rank.update(bitmap_coordinate_codec=recipe["coordinate_codec"],
@@ -127,6 +136,17 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
                         bitmap_owner_rows=rows, rows_per_bank=rows, bitmap_storage_bits_per_state=3,
                         bitmap_storage_bytes=24 * ((rows + 63) // 64), actual_queue_capacity=1024,
                         capacity_limit_per_rank=None)
+            if adaptive:
+                rank.update(actual_queue_capacity=batch * 3, queue_batch_ceiling=batch // 2,
+                            transport_device_peak_bytes=batch * 128, transport_allocated_bytes=batch * 128,
+                            storage_allocated_bytes=24, reserve_bytes=0, owner_control_allocated_bytes=0,
+                            owner_spill_allocated_bytes=0, queues_allocated_bytes=0,
+                            batch_route_scratch_bytes=32 * batch, frontier_workspace_bytes=4096)
+                rank["packet_transport"].update(producer_rows=6 * batch)
+                if issue == "route_no_resize" and wide:
+                    rank["queue_batch_ceiling"] = 256
+                if issue == "route_drift" and wide:
+                    rank["packet_transport"]["tx_exchange_slots"] += 1
             if recipe.get("generation_operator"):
                 op = recipe["generation_operator"]
                 rank[op["receipt_field"]] = op["certificate"]
@@ -139,9 +159,13 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
             if issue == "unmatched_program":
                 ranks[0].pop(recipe["generation_operator"]["receipt_field"])
             seconds = 1.5 if issue == "slower" else .6
+        if wide:
+            seconds *= 1.1 if issue == "route_slow" else .7
         clock[0] += seconds + .2
-        plan = dict(world=2, shards=1, batch=512, queue_capacity=1024, capacity=1024, state_bytes=8)
-        return dict(_prefix_report(depth, seconds), world=2, graph_digest=graph.digest(),
+        plan = dict(world=2, shards=1, batch=batch, queue_capacity=3 * batch if adaptive else 1024,
+                    capacity=1 << 20, state_bytes=8, compact_transport=True)
+        mode = "resident" if issue == "different_group" and key == partner else "isolated"
+        return dict(_prefix_report(depth, seconds), world=2, graph_digest=graph.digest(), pilot_launch_mode=mode,
                     reason="PROFILE_HASH_FOOTPRINT" if hash_row_ceiling is not None else "PROFILE_LAYER_LIMIT",
                     layer_committed_seconds=[seconds * (2**i - 1) / 2**depth for i in range(depth+1)],
                     segment_memory_by_rank=ranks, rank_plans=[plan] * 2)
@@ -149,14 +173,26 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
     winner, result = selection.choose_execution(
         graph, arms, preset, clock[0] + 90, launch, dense_domains=dict.fromkeys(catalog, domain),
         dense_recipes=recipes, adaptive_layout_screen=True, capture_counts=lambda *args: False,
+        allow_route_batch=adaptive, capacity_inventory=[
+            dict(free_bytes=(4 << 30 if issue == "route_pressure" and i else 8 << 30),
+                 additional_reserve_bytes=256 << 20) for i in range(2)],
         reference_storage=dict(minimum_bytes_per_row=28, total_bytes_by_rank=[28 * (1 << 14)] * 2,
                                optimistic_rows=1 << 15), hash_stop_supported=True)
-    assert calls == [control, partner], result.get("resident_layout_offer")
-    assert winner == (control if issue else partner), result.get("coordinate_layout_comparisons")
+    if adaptive and issue != "route_pressure":
+        opt = result["route_batch_experiment"]
+        assert opt["promoted"] == (issue == "route_gain"), opt.get("reason")
+        assert widths[:2] == [None, None]
+        assert widths[2:] == [1 << 14] * (1 if issue == "route_timeout" else 2)
+    else:
+        assert calls == [control, partner], result.get("resident_layout_offer")
+    assert winner == (control if issue and not adaptive else partner), result.get("coordinate_layout_comparisons")
     assert result["status"] == "FIXED_DOMAIN_CAPACITY" and result["speed_status"] == "UNVERIFIED"
     require_native_selection(result, dict.fromkeys(arms, True))
-    production = launch(winner, None, 20, None)
+    production = launch(winner, None, 20, None, route_batch=1 << 14 if issue == "route_gain" else None)
     assert selection.confirms_execution(result, production)
+    if issue == "route_gain":
+        production["segment_memory_by_rank"][0]["actual_queue_capacity"] -= 1
+        assert not selection.confirms_execution(result, production)
     if not issue:
         production["segment_memory_by_rank"][1]["bitmap_owner_layout"] = "cyclic"
         assert not selection.confirms_execution(result, production)
