@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51976808193 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+          gh run download 51980751640 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
       - name: Compare matched traversals and expose the admission evidence
         run: |
           cd "$RUNNER_TEMP/trial"
@@ -95,7 +95,12 @@ jobs:
                       attempts = selection.get("attempts") or []
                       budgets = selection.get("resident_layout_offer")
                       if selection.get("route_batch_experiment"):
-                          print("BFS WIDEN",side,preset,str(selection["route_batch_experiment"])[:2300])
+                          exp = selection["route_batch_experiment"]
+                          print("BFS WIDEN",side,preset,fields(exp,"reason promoted other_selected"),
+                                fields(exp.get("offer",{}),"probe reason current_batch proposed_batch hard_seconds scenarios"))
+                          for attempt in (exp.get("other") or {}).get("attempts",[]):
+                              print("BFS CONTROL",side,preset,fields(attempt,"candidate reason status requested_route_batch admitted_batches admitted_queue_capacities pilot_launch_mode pilot_communicator_reused_by_rank wall_seconds native_seconds comparison_excluded"),
+                                    "rank_limits",[r.get("queue_batch_ceiling") for r in (attempt.get("committed_route") or {}).get("ranks",[])])
                       if budgets:
                           print("BFS OFFER",side,preset,budgets)
                       comparisons = selection.get("coordinate_layout_comparisons")
@@ -111,6 +116,7 @@ jobs:
                       for k in sorted(ranks[0]) if ranks else []:
                           if any(word in k for word in ("time","peak","stalls","wait","frontier_rows","retries","levels","phase","batches","packets","bandwidth","layouts","occupancy")) and all(isinstance(r.get(k),(int,float,str)) for r in ranks):
                               metrics[k]=[r.get(k) for r in ranks]
+                      print("BFS SELECTION",side,preset,sorted(selection.keys())[:85])
                       print("BFS FLOW",side,preset,[fields(r,"source_retries admitted_batch queue_batch_ceiling batch_recoveries actual_queue_capacity bitmap_storage_bytes compact_batch_routed_candidates active_batch physical_peak_bytes transport_device_peak_bytes transport_allocated_bytes queues_allocated_bytes batch_route_scratch_bytes frontier_workspace_bytes device_total_bytes reserve_bytes storage_allocated_bytes owner_control_allocated_bytes storage_budget_bytes") for r in ranks])
                       print("BFS WORK",side,preset,str(metrics)[:2100])
                       times=row.get("layer_committed_seconds") or []
