@@ -13,4 +13,6 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          PYTHONPATH=. python3 benchmarks/preset-capacity/path_pair.py oracle "$RUNNER_TEMP/paths.json"
+          git grep -nE 'DenseProductRankArgs|DenseAdjacentRankArgs|dense_product_rank|prepare_product|rank_prefilter|dense_rank_queue|DenseRoute.*Args|dense_map_route' -- crates/mgbfs-runtime/src/segmented* crates/mgbfs-cuda* cuda | head -95
+          git grep -nE 'QueueEntry|queue.*hash|queue.*key' -- cuda/permutation_bitmap.cu cuda/dense*.cuh | head -32
+          git ls-files | grep -Ei 'topspin.*(cu|cuh|\.h|\.rs)$|dihedral.*(cu|cuh|\.h|\.rs)$' | head -45
