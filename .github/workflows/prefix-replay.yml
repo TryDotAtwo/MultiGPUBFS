@@ -1,4 +1,4 @@
-name: Replay paired rollups on archived GPU evidence
+name: Trace first pilot from installed public API
 on:
   push:
     branches: [codex/receipt-replay-28246421]
@@ -7,75 +7,85 @@ permissions:
   contents: read
   actions: read
 jobs:
-  archive:
+  trace:
     if: github.repository == 'TryDotAtwo/MultiGPUBFS'
     runs-on: ubuntu-22.04
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
-          persist-credentials: false
-      - name: Identify project environments when repository access is unavailable
+          python-version: '3.11'
+      - name: Reuse the controller's verified input
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/environments" --jq '{count:.total_count, relevant:[.environments[].name|select(test("bfs|vast|gpu|hugging";"i"))]}' || echo 'environment metadata unavailable'
-      - name: Rehearse the controller without credentials or a new GPU traversal
+          gh run download 51952706486 --name bfs-input --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/input"
+      - name: Trace public session through actual native planning until the first rank config
         run: |
-          python3 - <<'PY'
-          import hashlib, io, json, os, sys, subprocess, tarfile, tempfile
+          cd "$RUNNER_TEMP/input"
+          python3 -c 'import hashlib,json,pathlib; spec=json.load(open("binding.json")); assert spec["after"]=="4df550d5fa8f4b64d659b9a54bae7f1139a2268a" and hashlib.sha256(pathlib.Path("payload.tgz").read_bytes()).hexdigest()==spec["payload_sha256"]'
+          mkdir work
+          tar -xzf payload.tgz -C work
+          cd work
+          chmod +x mgbfs
+          python3 -u - <<'PY'
+          import json, os, time
           from pathlib import Path
-          from types import SimpleNamespace
-          sys.path[:0]=["scripts/vast_bfs","benchmarks/preset-capacity"]
-          from transport import COLLECT,write_evidence
-          from publish import publish
-          from verify_unitriangular import verify
-          url="https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/890991f60776bede8be5a5a8b71dfa1d2e2e6cf2/runs/ut-capacity-3771828-20261226-a/paired-a.tar"
-          data=subprocess.check_output(["curl","-fsSL","--max-time","90","--retry","2",url])
-          assert hashlib.sha256(data).hexdigest()=="054f1adbcf894942470b5d7db2ad293cda0a33e43c9e21480d0cb000e552a420"
-          root=Path(tempfile.mkdtemp())
-          out=root/"evidence"
-          out.mkdir()
-          mapping={"before":"before","after":"after","public-balanced":"before","final-balanced":"after"}
-          expected={}
-          with tarfile.open(fileobj=io.BytesIO(data)) as tf:
-              for member in tf:
-                  prefix,_,name=member.name.partition("/")
-                  if prefix not in mapping or not name.startswith("ut-4-53-") or not name.endswith(".json"):continue
-                  path=out/mapping[prefix]/name
-                  path.parent.mkdir(exist_ok=True,parents=True)
-                  row=json.load(tf.extractfile(member))
-                  if path.name=="report.json":
-                      row["private_test_field"]="/root/dummy"
-                  path.write_text(json.dumps(row))
-              for side in ("before","after"):
-                  for preset in ("maxmemory","balanced"):
-                      file=out/side/f"ut-4-53-{preset}.json"
-                      expected[f"{side}-{preset}"]=verify(file,4,53)
-          # The comparison and status wrappers below exercise serialization only.
-          for name,obj in (("comparison",expected),("status",{"phase":"finished","mode":"gpu"}),("hardware",{}),("source",{})):
-              (out/(name+".json")).write_text(json.dumps(obj))
-          raw=subprocess.check_output([sys.executable,"-c",COLLECT,str(root)])
-          payload=root/"result.tgz"
-          write_evidence(raw,payload,"gpu")
-          with tarfile.open(payload) as tf:
-              restored=root/"restored"
-              for m in tf:
-                  dst=restored/m.name
-                  dst.parent.mkdir(exist_ok=True,parents=True)
-                  body=tf.extractfile(m).read()
-                  assert b"private_test_field" not in body
-                  dst.write_bytes(body)
-              for side in ("before","after"):
-                  for preset in ("maxmemory","balanced"):
-                      proof=verify(restored/side/f"ut-4-53-{preset}.json",4,53)
-                      assert proof==expected[f"{side}-{preset}"]
-                      print("ARCHIVE",side,preset,proof)
-          class LocalHub:
-              def upload_file(self,**kwargs):
-                  self.data=Path(kwargs["path_or_fileobj"]).read_bytes()
-                  return SimpleNamespace(oid="0"*40)
-          hub=LocalHub()
-          publish(payload,1,hub,fetch=lambda url,timeout:io.BytesIO(hub.data))
-          print("FIXTURE_ONLY_NO_UPLOAD")
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+          import worker
+          envs, cuda_sha = worker.install(time.time()+300)
+          os.environ.update(envs["after"])
+          import multigpubfs.api as api
+          import multigpubfs.execution_selection as selection
+          from multigpubfs import open_session
+          from unitriangular import graph
+          
+          inventory = [dict(device=i, free_bytes=11<<30, physical_free_bytes=11<<30,
+                            total_bytes=12<<30, additional_reserve_bytes=2<<30,
+                            cold_additional_reserve_bytes=2<<30, nccl_warmed=False,
+                            compute_major=8, compute_minor=6, sm_count=28, warp_size=32,
+                            threads_per_block=1024, threads_per_sm=1536,
+                            shared_bytes_per_sm=102400, l2_bytes=3145728) for i in range(2)]
+          
+          class First(BaseException):
+              pass
+          
+          choose = selection.choose_execution
+          def trace_choice(g, candidates, preset, *args, **kw):
+              print("Portfolio", preset, len(candidates), "admitted", len(kw.get("dense_domains") or {}), "dense",
+                    {k:kw.get(k) for k in ("first_probe", "fallback", "hash_stop_supported", "reference_storage")})
+              return choose(g, candidates, preset, *args, **kw)
+          
+          write = Path.write_text
+          def capture(path, *args, **kw):
+              value = write(path, *args, **kw)
+              if path.name == "launch.json":
+                  raise First(json.loads(path.read_text()))
+              return value
+          
+          run = api.run_graph
+          def trace_request(*args, **kw):
+              if not kw.get("_prepare_execution_env"):
+                  print("First request", {k:kw.get(k) for k in ("memory_backend", "bitmap_frontier", "memory_preset",
+                        "_profile_layers", "_profile_hash_row_ceiling", "_profile_isolated")})
+              return run(*args, **kw)
+          
+          checks = []
+          with patch.object(api.BfsSession,"_live_inventory",return_value=inventory), patch.object(Path,"write_text",capture), \
+               patch.object(selection,"choose_execution",trace_choice), patch.object(api,"run_graph",trace_request):
+              for preset in ("maxmemory", "balanced"):
+                  with TemporaryDirectory() as root, open_session(devices=(0,1),output_root=root) as session:
+                      try:
+                          session.traverse(graph(4,53),preset=preset,save_all_states=False,max_seconds=600)
+                      except First as e:
+                          conf = e.args[0]
+                          print("Rank configuration",preset, {k:conf.get(k) for k in ("devices","profile_max_layers",
+                                "profile_hash_row_ceiling","owner_cuts","graph_digest")})
+                          checks.append(conf.get("profile_hash_row_ceiling") == sum(r["total_bytes"]//140 for r in inventory)
+                                        and conf.get("profile_max_layers",0)>0 and conf["owner_cuts"] is None)
+                      else:
+                          raise AssertionError("no first rank launch")
+          assert checks == [True, True], checks
+          print("Reached both first rank launch configs. Simulated hardware inventory, no GPU runs.")
           PY
