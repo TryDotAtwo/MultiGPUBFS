@@ -206,6 +206,48 @@ Both traversals matched all 110 reference counts and agreed on the
 bytes. The lower physical peak applies to the whole API call. Both
 versions completed, so this pair cannot establish increased capacity.
 
+### Pricing an optional balanced candidate
+
+The `paired_rate_v3` model in [pilot_value.py](../multigpubfs/pilot_value.py)
+applies only to optional competitors in an automatic, counts-only
+balanced screen. Required controls stay in the schedule. The [capacity
+recovery measurements](resident-capacity-recovery.md) did not invoke this
+model. Their timing says nothing about the accuracy of its predictions.
+
+Use the same committed layers for each candidate and the measured leader.
+A timed-out or trimmed attempt can contribute to a prefix comparison but
+cannot price a complete replay. For each of two consecutive blocks, let
+`r` be candidate seconds divided by leader seconds. The persistent
+scenario retains both ratios. The reset scenario keeps only the last
+one. An observed change from slower to faster prevents deferral.
+
+Given a rate λ, model a positive ratio by an exponential distribution
+with mean `1/λ`. This is the maximum entropy density on positive values
+at a fixed mean. Conditional independence of the ratios and this choice
+of likelihood are assumptions. Multiplying the scale-invariant reference
+prior `dλ/λ` by the likelihood of n observations with sum b gives a
+Gamma posterior with shape n and rate b. The posterior is proper after
+one observation. Its probability of a faster mean is the mass above
+λ = 1. This quantity is conditional on the model and remains uncalibrated.
+
+For a new ratio Y, predictive survival at y is `(b/(b+y))^n`. Charge
+the measured prefix replay plus the integral of survival up to the
+remaining time limit, expressed in units of projected leader time.
+A timeout pays the entire slot and leaves the leader in place. A finished
+block with observed ratio y gives a posterior mean production ratio
+`(b+y)/n`. Credit a potential switch only when replay and projected expansion
+together favor the challenger. Actual selection uses the measured result. The one-block
+reset has an infinite unconditional predictive mean, so only the capped
+trial and the decision after a completed observation are priced.
+
+The report records ratios, win probabilities and net savings in seconds
+for a plateau and continued growth. Preserve the current ranking when
+the scenarios disagree. Before deferral, allow even a free challenger
+suffix over the entire remaining domain at the measured leader rate.
+That rate may change. The comparison cannot certify future throughput
+or that the whole domain is reachable. The separate completion and retry
+models below retain their own assumptions.
+
 ### Pricing a retry after a time limit
 
 The balanced and maxmemory selectors can try to finish a counts-only
