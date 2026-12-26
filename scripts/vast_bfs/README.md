@@ -44,7 +44,10 @@ The file is a JSON object with these fields.
 Each request reserves its own allowance. Reconcile any previous run
 against the provider's billing before reusing money. A rerun cannot create
 a second lease. This controller does not impose an account-wide credit
-limit. The repository needs authorized Vast access in GitHub Actions
+limit. All four jobs run in the GitHub Actions environment `bfs-remote`, with
+its deployment policy restricted to `codex/prime-orders-delivery`.
+Keep the provider and dataset credentials in this environment. The
+controller needs authorized Vast access
 (`VAST_API_KEY`, `VASTAI_API_KEY` or `VAST_AI_API_KEY`). Without that
 access the verification jobs can run, but no paid request can proceed.
 An additional `HF_TOKEN` for the project's dataset enables publication.

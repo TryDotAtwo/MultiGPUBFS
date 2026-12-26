@@ -12,6 +12,7 @@ env:
   CLI_RUN: '51949193505'
 jobs:
   prepare:
+    environment: bfs-remote
     runs-on: ubuntu-22.04
     timeout-minutes: 18
     outputs:
@@ -72,6 +73,7 @@ jobs:
   watch:
     needs: prepare
     if: always() && needs.prepare.result == 'success'
+    environment: bfs-remote
     runs-on: ubuntu-22.04
     timeout-minutes: 76
     env:
@@ -103,6 +105,7 @@ jobs:
 
   owner:
     needs: prepare
+    environment: bfs-remote
     runs-on: ubuntu-22.04
     timeout-minutes: 74
     env:
@@ -149,6 +152,7 @@ jobs:
   publish:
     needs: [prepare, owner, watch]
     if: needs.prepare.outputs.authorized == 'true' && needs.prepare.outputs.publish == 'true'
+    environment: bfs-remote
     runs-on: ubuntu-22.04
     timeout-minutes: 8
     steps:
