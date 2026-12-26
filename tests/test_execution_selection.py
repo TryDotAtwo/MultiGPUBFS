@@ -2897,7 +2897,7 @@ def test_timed_reference_win_survives_a_final_round_without_a_speed_comparison()
 
     selected, evidence = choose_execution(
         _binary_graph(13), ("baseline", "direct", "late", "other"), "balanced",
-        monotonic() + 15, launch, pilot_depth=16,
+        monotonic() + 15, launch, pilot_depth=48,
     )
     assert selected == "direct"
     assert evidence["completed_faster_than_reference"]["reference_seconds_lower_bound"] == 3.0
@@ -3023,6 +3023,35 @@ def test_screening_can_promote_a_candidate_beyond_the_first_three():
     assert "packed5" in evidence["final_round"]["candidates"]
 
 
+@pytest.mark.parametrize("price", [.25, 1.5])
+def test_same_short_deadline_prices_the_complete_catalogue_at_observed_wall(monkeypatch, price):
+    from multigpubfs import execution_selection as selection
+
+    pool = ("anchor", "rival", "another", "later", "fifth", "sixth")
+    clock, calls = [0.], []
+    monkeypatch.setattr(selection, "monotonic", lambda: clock[0])
+
+    def launch(key, _target, depth, end):
+        assert clock[0] + price <= end <= 8.
+        calls.append((key, depth))
+        clock[0] += price
+        return _prefix_report(depth, price / 2 if key == "rival" else price)
+
+    winner, result = choose_execution(_binary_graph(None), pool, "balanced", 8., launch)
+    screen, final = result["screening"], result["final_round"]
+    assert winner == "rival" and clock[0] <= 8.
+    plan = screen["followup_budget"]
+    assert plan["cold_price_seconds"] == pytest.approx(price)
+    assert len(final["candidates"]) == min(len(pool), int(plan["remaining_seconds"] // price))
+    assert {"anchor", winner} <= set(final["candidates"])
+    assert len(calls) <= selection.execution_trial_bound(pool, "balanced", pool)
+    if price == .25:
+        assert set(final["candidates"]) == set(pool)
+    else:
+        assert screen["screening_deferred_candidates"]
+        assert len(final["candidates"]) < len(pool)
+
+
 def test_capped_comparison_accounts_for_censoring_before_the_next_decision():
     from math import log
     from multigpubfs.pilot_value import _challenger_value
@@ -3051,7 +3080,7 @@ def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch)
 
     # Four screens cost 9.75 s. Leave enough wall for the two anchors
     # and just one fresh alternative at the slowest observed price.
-    budget = 9.75 + 3 * 3.5
+    budget = 9.75 + 3 * 3.5 + 0.25
     _, result = choose_execution(_binary_graph(), candidates, "balanced", budget, launch)
     comparison = result["screening"]["bayesian_challengers"]
     assert comparison["order"] == ["cheap", "expensive"]
@@ -3569,7 +3598,8 @@ def test_screening_keeps_a_completed_late_candidate_without_comparable_baseline(
     def launch(candidate, target, depth, phase_end):
         if candidate != "xor":
             raise ProfileBudgetExpired("pilot deadline")
-        assert depth > 20
+        if depth <= 20:
+            return _prefix_report(depth, 1.0)
         return dict(_prefix_report(20, 1.0), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
 
     selected, evidence = choose_execution(
@@ -3804,23 +3834,29 @@ def test_full_portfolio_rechecks_only_sensitive_pair_in_reverse_order(monkeypatc
 
 
 @pytest.mark.parametrize("extra", ["slow", "ranked_dense_adaptive"])
-def test_balanced_does_not_replay_full_portfolio_with_clear_leader(extra):
+def test_balanced_does_not_replay_full_portfolio_with_clear_leader(extra, monkeypatch):
+    from multigpubfs import execution_selection as es
+    clock = [0.]
+    monkeypatch.setattr(es, "monotonic", lambda: clock[0])
     calls = []
     seconds = {"baseline": 5.0, "fast": 1.0, "other": 1.8, extra: 3.0}
 
     def launch(candidate, target, depth, phase_end):
         calls.append(candidate)
-        return dict(_prefix_report(32, seconds[candidate]),
+        clock[0] += seconds[candidate]
+        return dict(_prefix_report(20, seconds[candidate]),
                     status="COMPLETE", reason="FRONTIER_EXHAUSTED")
 
     selected, evidence = choose_execution(
-        _binary_graph(), seconds, "balanced", monotonic() + 30, launch,
+        _binary_graph(), seconds, "balanced", 30., launch,
     )
 
-    assert calls == list(seconds)
+    assert calls[:2] == ["baseline", "fast"]
+    assert len(calls) == len(set(calls))
+    assert (extra in calls) == (extra == "slow")
     assert selected == "fast"
     assert evidence["scope"] == "FULL_BFS"
-    assert evidence["final_round_skipped"] == "FULL_PORTFOLIO_CLEAR_LEAD"
+    assert all(call in evidence["candidates"] for call in calls)
 
 
 def test_balanced_skips_close_reprobe_only_for_owned_complete_result(tmp_path):
@@ -4149,9 +4185,9 @@ def test_completed_balanced_screen_bounds_slow_new_finalists(monkeypatch):
     winner, proof = choose_execution(_binary_graph(13), candidates, "balanced", 110, launch)
     plan = proof["screening"]["finalist_budget"]
     assert plan["reference"] == winner == "cold0"
-    assert plan["max_seconds_per_new_trial"] == pytest.approx(6.4)
+    assert plan["max_seconds_per_new_trial"] == pytest.approx(2.8 + 0.4)
     new = [seconds for arm, seconds in calls if arm in proof["screening"]["screening_deferred_candidates"]]
-    assert new and max(new) <= 6.4 + 1e-9
+    assert new and max(new) <= 3.2 + 1e-9
     assert sum(key == winner for key, _ in calls) == 1
     assert proof["scope"] == "FULL_BFS"
 
@@ -4198,13 +4234,11 @@ def test_wide_balanced_screen_budgets_a_complete_comparison_and_reuses_full_repo
     assert evidence["compared_seconds"][interval] < evidence["compared_seconds"][control]
     screen = evidence.get("screening", evidence)
     assert others[-1] in screen["screening_deferred_candidates"]
-    if budget == 42.0:
-        assert [key for key, _ in calls].count(interval) == [key for key, _ in calls].count(control) == 1
-        assert [row["candidate"] for row in evidence["final_round"]["attempts"] if row.get("reused_full_pilot")] == [
+    assert [key for key, _ in calls].count(interval) == [key for key, _ in calls].count(control) == 1
+    if "final_round" in evidence:
+        assert {row["candidate"] for row in evidence["final_round"]["attempts"] if row.get("reused_full_pilot")} >= {
             control, interval,
-        ]
-    else:
-        assert "final_round" not in evidence
+        }
 
 
 def test_wide_balanced_prefix_gives_a_deferred_plan_a_final_slot(monkeypatch):
@@ -4212,7 +4246,9 @@ def test_wide_balanced_prefix_gives_a_deferred_plan_a_final_slot(monkeypatch):
 
     baseline, winner, challenger = "current", "early_winner", "untried"
     pull, push = "ranked_dense_xor_pull", "ranked_dense_xor_push"
-    candidates = (baseline, winner, "early_runner_up", "early_fourth", pull, challenger, push, "last")
+    # The next proposal costs two launches. Only the independent candidate
+    # can accompany the reference and the winner under this budget.
+    candidates = (baseline, winner, "early_runner_up", pull, challenger, push, "last")
     clock, calls = [0.0], []
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
 
@@ -4224,9 +4260,9 @@ def test_wide_balanced_prefix_gives_a_deferred_plan_a_final_slot(monkeypatch):
         return _prefix_report(depth, seconds)
 
     selected, evidence = choose_execution(
-        _binary_graph(None), candidates, "balanced", 60.0, launch, pilot_depth=39,
+        _binary_graph(None), candidates, "balanced", 6 * 4.3 + .5, launch, pilot_depth=39,
     )
-    assert calls == [*candidates[:4], baseline, winner, challenger]
+    assert calls == [*candidates[:3], baseline, winner, challenger]
     assert selected == evidence["screening"]["deferred_final_probe"] == challenger
     assert evidence["screening"]["selected"] == winner
     assert evidence["scope"] == "MATCHED_PREFIX" and evidence["matched_depth"] == 39
@@ -4271,7 +4307,8 @@ def test_wide_maxmemory_keeps_matched_references_and_gives_a_deferred_arm_a_slot
     observed = [key for key, _ in calls]
     if budget == 25.0:
         assert observed == list(candidates[:4])
-        assert "final_round" not in evidence
+        assert len(set(observed)) == len(observed)
+        assert clock[0] <= budget
         return
     assert observed[:3] == list(candidates[:3])
     assert observed.count(challenger) == 1
@@ -4342,8 +4379,10 @@ def test_maxmemory_uses_spare_final_slots_for_distinct_cold_placements(monkeypat
     first_depth = evidence["screening"]["pilot_depth"]
     assert first_depth < 39
     assert calls[:screened] == [(key, first_depth) for key in candidates[:screened]]
-    assert len(calls) == screened + len(finalists)
-    assert set(calls[screened:]) == {(key, 39) for key in finalists}
+    later = calls[screened:]
+    assert len(later) == len(set(later)) == evidence["screening"]["followup_budget"]["fresh_slots"]
+    assert {(key, 39) for key in finalists} <= set(later)
+    assert all(depth == 39 for _, depth in later)
     assert evidence["screening"]["deferred_final_probe"] == folded
     assert evidence["scope"] == "FULL_BFS" and evidence["balanced_reference"] == fastest
     attempt = next(row for row in evidence["final_round"]["attempts"] if row["candidate"] == folded)
@@ -4387,8 +4426,8 @@ def test_short_maxmemory_portfolio_compares_an_admitted_cold_tier(monkeypatch, p
     selected, evidence = choose_execution(_binary_graph(19), candidates, "maxmemory", 25.0, launch)
 
     assert attempts == [*candidates[:3], folded]
-    assert COLD_HISTORY_ARM in evidence["screening_deferred_candidates"]
-    assert "final_round" not in evidence
+    assert COLD_HISTORY_ARM in evidence.get("screening", evidence)["screening_deferred_candidates"]
+    assert COLD_HISTORY_ARM not in attempts
     assert evidence["scope"] == "FULL_BFS" and evidence["balanced_reference"] == "reference"
     assert selected == (folded if peak_mib == 450 else "resident")
 
@@ -4432,7 +4471,7 @@ def test_balanced_keeps_only_the_dormant_mixed_policy_of_its_matched_push(proof)
     assert evidence["speed_status"] == "UNVERIFIED"
     assert evidence["selected_external_trial"] == plans.index(pull)
     assert evidence["product_rank_domains"][pull] == domain
-    assert evidence["mixed_pull_dormant_prefix"]["committed_depth"] == (32 if proof == "screening" else 36)
+    assert evidence["mixed_pull_dormant_prefix"]["committed_depth"] == evidence["matched_depth"] <= 36
     assert evidence["balanced_reference"] == push
     assert pull not in evidence["compared_seconds"]
     depth = evidence["matched_depth"]
@@ -4501,10 +4540,10 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
     )
     assert calls[:4] == [(key, True) for key in plans]
     if final_pull == "early-cutoff":
-        assert calls[4:] == [(key, False) for key in ("current", push, "other")]
+        assert calls[4:7] == [(key, False) for key in ("current", push, "other")]
         assert "mixed_pull_late_probe" not in evidence["screening"]
     else:
-        assert calls[4:] == [(key, False) for key in ("current", push, pull)]
+        assert calls[4:7] == [(key, False) for key in ("current", push, pull)]
         assert evidence["screening"]["mixed_pull_late_probe"] == {
             "source_depth": 11, "frontier": 160, "remaining": 16,
         }

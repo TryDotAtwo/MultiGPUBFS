@@ -3666,7 +3666,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             order = [proposed, *(key for key in order if key != proposed)]
             evidence["hash_storage_probe"] = proposed
     if pressure_screen:
-        priority = [k for k in order if k == base or k in pressure_screen["orbits"]]
+        # Compare one admitted orbit with the reference and the bitmap
+        # before spending a launch on another width of the same arena.
+        first_orbit = next(k for k in order if k in pressure_screen["orbits"])
+        priority = [k for k in order if k in (base, first_orbit)]
         order = list(dict.fromkeys((*priority, "ranked_dense", *order)))
         evidence["orbit_pressure_screen"] = pressure_screen
     if screen_width:
@@ -3685,25 +3688,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     evidence["screening_stop"] = stop["reason"]
                     evidence["screening_deferred_candidates"] = list(order[index:])
                     break
-            # Avoid setting the API peak with a wider pilot when a packed
-            # arena already covers this domain. Keep the wider trial next
-            # unless the ordinary bitmap actually refuses admission.
-            if (pressure_screen and preset == "maxmemory" and candidate in pressure_screen["orbits"]
-                    and index + 1 < len(order) and order[index + 1] == "ranked_dense"
-                    and base in reports):
-                packed = next((reports[k] for k in pressure_screen["orbits"] if k in reports
-                               and (reports[k].get("fixed_domain") or {}).get("bits") == 2
-                               and not reports[k].get("comparison_excluded")), {})
-                proof = packed.get("fixed_domain") or {}
-                layers = packed.get("layer_sizes") or ()
-                if (proof.get("bits") == 2 and proof.get("domain") == pressure_screen["domain"]
-                        and layers == reports[base].get("layer_sizes") and len(layers) >= 3
-                        and _growing_beyond_block(layers, proof["domain"])
-                        and all(r.get("scope") == "MATCHED_PREFIX" and not r.get("comparison_excluded")
-                                for r in (packed, reports[base]))):
-                    order[index:index + 2] = ["ranked_dense", candidate]
-                    candidate = order[index]
-                    evidence["bitmap_before_wide_arena"] = True
+            if (pressure_screen and preset == "maxmemory" and candidate == "ranked_dense"
+                    and any((reports.get(k, {}).get("fixed_domain") or {}).get("bits") == 2
+                            for k in pressure_screen["orbits"])
+                    and any(k in pressure_screen["orbits"] for k in order[index + 1:])):
+                evidence["bitmap_before_wide_arena"] = True
             # A committed reference prefix by itself cannot be compared
             # against a direct launch that never returned a layer. Keep
             # the prefix as evidence and give finalists longer trials.
@@ -5094,7 +5083,13 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
     # If the unseen catalogue no longer fits alongside replay, choose
     # the next complete experiment by value now. Spending the remainder
     # in list order could strand an untested storage class or a control.
-    if not required and pending > slots:
+    # Once an entire comparison finished, price the unseen candidates
+    # against that incumbent before committing more cold starts.
+    full = [r for r in attempts if r["candidate"] in completed and not r.get("comparison_excluded")
+            and _seconds(r.get("native_seconds")) and r["wall_seconds"] >= r["native_seconds"]]
+    paid_scope = (preset == "balanced" and len(full) >= 2
+                  and observed * pending > min(r["native_seconds"] for r in full))
+    if not required and (pending > slots or paid_scope):
         return 0., dict(reason="RESERVE_MEASURED_FINAL_ROUND", price_seconds=observed,
                         slots=available, reserve=reserve, group=sorted(cohort))
     return seconds / max(1, min(pending, max(len(required), slots)) + reserve), None
@@ -5980,10 +5975,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                     if row.get("scope") == "FULL_BFS" and row.get("native_seconds") is not None
                     and not row.get("comparison_excluded")}
         # When only some arms finish, the all-complete fast exit below
-        # cannot fire. Apply its same clear-lead rule to the completed
-        # cohort and spend the remaining time on unfinished challengers.
+        # cannot fire. Retain the exact comparable cohort and spend
+        # the remaining time on unfinished challengers.
         times = screening.get("compared_seconds") or {}
-        ordered_times = sorted(times.values())
         clear_partial = (
             1 < len(cached) < len(candidates) and screening.get("scope") == "FULL_BFS"
             # A timed-out reference only supplies a lower bound. Preserve
@@ -5991,7 +5985,6 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and not screening.get("completed_faster_than_reference")
             and candidates[0] in cached
             and screening["status"] == "MEASURED" and set(times) == set(cached)
-            and 0 < ordered_times[0] <= ordered_times[1] / 1.5
             and all(row["candidate"] in cached or row.get("reason") in _PILOT_TIMEOUTS
                     for row in screening["attempts"])
         )
@@ -6030,11 +6023,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and attempt.get("comparison_excluded") is None
         }
         if full_arms == set(candidates):
-            fastest, runner_up = sorted(times.values())[:2]
-            # A close race still gets a second sample. With a clear lead
-            # and no unmeasured arms, it would only repeat the same work.
-            if fastest > 0 and runner_up >= fastest * 1.5:
-                return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_CLEAR_LEAD")
+            fastest = min(times.values())
             # A second full run is a precision check. Avoid paying for another
             # worker launch if even the cheapest observed setup covers
             # the entire incumbent traversal. Repeats cannot fill missing arms.
@@ -6050,6 +6039,13 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                     launch_overheads[key] = min(wall - native, launch_overheads.get(key, wall - native))
             if fastest > 0 and launch_overheads.keys() == times.keys() and min(launch_overheads.values()) >= fastest:
                 return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_REPROBE_OVERHEAD")
+            # A precision replay of both completed arms has to beat
+            # executing the incumbent once, even under perfect information.
+            # Invalid cross-clock timings cannot justify this deferral.
+            if (fastest > 0 and launch_overheads.keys() == times.keys()
+                    and min(launch_overheads.values()) >= 0):
+                return winner, dict(screening, final_round_skipped="FULL_PORTFOLIO_REPLAY_COST",
+                                    remaining_native_seconds=fastest)
     if (
         preset == "maxmemory"
         and screening.get("scope") == "FULL_BFS"
@@ -6076,7 +6072,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         chosen = [row for row in screening["attempts"] if row["candidate"] == winner]
         if (anchor["candidate"] == "current" and "external_trial" not in anchor
                 and cost and 0 < (anchor.get("native_seconds") or 0) <= cost
-                and screening["seconds"] >= 4 * cost and len(chosen) == 1
+                and len(chosen) == 1 and cost >= (chosen[0].get("native_seconds") or cost)
                 and confirmed_capacity_cohort(screening, chosen[0])):
             return winner, dict(screening, candidates=list(candidates),
                                 final_round_skipped="COMPLETE_CAPACITY_SCREEN_COST")
