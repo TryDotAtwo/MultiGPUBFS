@@ -553,6 +553,7 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
         assert reason(.5, 1.49) == f"{label}_COUNTS_SETUP_DOMINATES"
         assert reason(1.01, 4) == f"{label}_COUNTS_SETUP_DOMINATES"
         assert not reason(.5, .99)
+        assert reason(.5, 1.) == f"{label}_COUNTS_SETUP_DOMINATES"
     assert not _completion_reason("balanced", "balanced_default", [1, 2000000], .4, 2, "LAYER_COUNTS", 1)
 
 

@@ -166,8 +166,9 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
             plan, request = admit(variant, cutoff)
             assert request['retain_counts'] is True and request['soft_deadline'] is soft
             # The winner-publication case needs a competitive second trial.
-            # At 3 s wall for 0.3 s native the first result already qualifies.
-            clock.now += 0.5 if resident else (0.6 if compare and preset == 'balanced' else 3)
+            # Keep setup strictly cheaper than the 0.3 s traversal in the
+            # comparison case, independent of the monotonic clock origin.
+            clock.now += 0.5 if resident or (compare and preset == 'balanced') else 3
             if compare == 'recovery' and variant[0] == 'balanced_default':
                 detail = dict(reason='segment_budget', completed_depth=11)
                 return plan, [dict(row, status='INCOMPLETE', reason='RESOURCE_10',
