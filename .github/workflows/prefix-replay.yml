@@ -91,7 +91,16 @@ jobs:
                       print("BFS CALL",side,preset,fields(row,"status reason api_s pilot_s bfs_seconds terminal_sample_count"),
                             "states",sum(sizes),"depth",len(sizes)-1,"audit",audit)
                       print("BFS PLAN",side,preset,fields(selection,"selected status final_round_skipped speed_status production_geometry_confirmed production_resident_planes_confirmed production_performance_status production_prefix_confirmed"))
-                      print("BFS BASIS",side,preset,fields(selection,"hash_storage_probe hash_storage_proof"))
+                      if side=="after":
+                          print("BFS CATALOG", selection.get("candidates"), selection.get("screening_deferred_candidates"))
+                          for k,val in (selection.get("dense_plan_recipes") or {}).items():
+                              print("BFS OPERATOR",k, fields(val,"generation route_geometry owner_layout coordinate_control frontier_bits expansion_policy logical_owners"),(val.get("generation_operator") or {}).get("certificate",{}).get("mode"))
+                          print("BFS RANK_SHAPE",str(selection.get("selected_cyclic_phase_rank",{}).get("shape"))[:600])
+                          print("BFS RANK_FIELDS",list(selection.get("selected_cyclic_phase_rank",{})))
+                          print("BFS ATTEMPT_FIELDS",list(selection.get("attempts",[{}])[0]))
+                          print("BFS WARM_CONTROL",fields(selection.get("attempts",[{}])[0],"pilot_launch_mode pilot_communicator_reused_by_rank"))
+                          print("BFS CONTROL_FIELDS",list((selection.get("route_batch_experiment") or {}).get("other",{})))
+                          print("BFS PLANE_BINDING",str(selection.get("selected_fixed_domain"))[:640])
                       attempts = selection.get("attempts") or []
                       budgets = selection.get("resident_layout_offer")
                       if selection.get("route_batch_experiment"):
