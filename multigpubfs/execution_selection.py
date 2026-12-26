@@ -1412,8 +1412,7 @@ def _small_completion_reason(states, native, wall):
     """The maximum possible native saving on a single query is one full BFS."""
     if states < _MIN_WORK:
         return "BELOW_MINIMUM_WORK"
-    if (states <= _SMALL_COMPLETE_STATE_LIMIT and _seconds(native)
-            and _seconds(wall) and wall - native >= native):
+    if _seconds(native) and _seconds(wall) and wall - native >= native:
         return "LAUNCH_DOMINATES_SMALL_BFS"
     return None
 
@@ -1485,74 +1484,45 @@ def _reused_direct_group(row):
 
 
 def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None, *, evidence=None):
-    # Work is already complete. The state bound for extending a *probe*
-    # says nothing about the cost of replacing this verified archive.
+    # Called only for a complete first trial, then again on the normalized
+    # receipt. Capture and publication separately validate the actual output.
+    if (contract not in _CAPACITY_COMPLETIONS or not _seconds(native)
+            or not _seconds(wall) or native > wall):
+        return None
     local = candidate == "current" and external_trial is None
     external = candidate == "balanced_default" and type(external_trial) is int and external_trial == 0
-    cheap_reference = ((local or external) and _seconds(native) and native <= 1
-                       and _seconds(wall) and native <= wall)
-    cheap_archive = contract == "STATE_ARCHIVE" and cheap_reference
+    covers = wall - native >= native
+    warm = _reused_direct_group(evidence)
+    resident = (evidence or {}).get("pilot_launch_mode") == "resident"
     if preset == "balanced":
         if _direct_counts_arm(candidate):
-            # A cheap first exact rank program already produced this query.
-            # Charge the launch against its own observed traversal, without
-            # claiming a speed comparison against an unexecuted reference.
-            # Reusing workers removes the setup cost itself. A complete
-            # sub-half-second resident call needs no further cold comparison.
-            if (contract in ("LAYER_COUNTS", "STATE_ARCHIVE") and external_trial is None and _reused_direct_group(evidence)
-                    and native is not None and _seconds(wall) and native <= wall <= 0.5):
+            if external_trial is None and warm:
                 return _RESIDENT_DIRECT_ARCHIVE if contract == "STATE_ARCHIVE" else _RESIDENT_DIRECT_COUNTS
-            if (native is not None and native <= 0.5 and _seconds(wall)
-                    and wall - native >= 2 * native):
-                if contract == "STATE_ARCHIVE" and external_trial is None:
-                    return _SHORT_LOCAL_DIRECT_ARCHIVE
-                if contract == "LAYER_COUNTS" and external_trial is None:
-                    return _SHORT_LOCAL_DIRECT_COUNTS
-                if contract == "LAYER_COUNTS" and type(external_trial) is int and external_trial == 0:
-                    return _SHORT_EXTERNAL_DIRECT_COUNTS
+            if not covers:
+                return None
+            if external_trial is None:
+                return _SHORT_LOCAL_DIRECT_ARCHIVE if contract == "STATE_ARCHIVE" else _SHORT_LOCAL_DIRECT_COUNTS
+            if contract == "LAYER_COUNTS" and type(external_trial) is int and external_trial == 0:
+                return _SHORT_EXTERNAL_DIRECT_COUNTS
             return None
-        states = sum(sizes)
-        reason = _small_completion_reason(states, native, wall)
-        if not reason and cheap_archive and wall - native >= 2 * native:
-            return _SHORT_ARCHIVE
-        # A warm reference can finish without significant setup overhead.
-        if (not reason and local and cheap_archive and (states <= 1 << 19 or native <= 0.5)
-                and (evidence or {}).get("pilot_launch_mode") == "resident"):
-            return _RESIDENT_REFERENCE_ARCHIVE
-        # Rank count and generator cost can make a large traversal finish
-        # cheaply. Bound this shortcut by *measured* complete work. It needs
-        # a fresh publishable first trial and never certifies another query.
-        if not reason and contract == "LAYER_COUNTS" and cheap_reference:
-            if wall - native >= 2 * native:
-                return _SHORT_LOCAL_COUNTS if local else _SHORT_EXTERNAL_COUNTS
-            if local and wall <= 0.5 and _reused_direct_group(evidence):
-                return _SHORT_LOCAL_COUNTS
-        return reason
-    # A complete, retained result has already met the capacity objective.
-    # Compare the cost of a new launch with the entire traversal it could
-    # save. This works across codecs with very different widths and degrees.
-    reference = (candidate == "current" and external_trial is None
-                 or candidate == "balanced_default" and contract in _CAPACITY_COMPLETIONS and external_trial == 0)
-    if (preset == "maxmemory" and candidate == "current" and external_trial is None
-            and contract == "LAYER_COUNTS" and _reused_direct_group(evidence)
-            and _seconds(native) and native <= 0.150 and _seconds(wall) and native <= wall <= 0.5):
-        return _CAPACITY_COMPLETIONS[contract]
-    # A resident replay can skip initialization. Its eligibility depends
-    # on the full communicator and admission evidence checked below.
-    if (preset == "maxmemory" and reference and contract in _CAPACITY_COMPLETIONS
-            and not (local and contract == "LAYER_COUNTS"
-                     and (evidence or {}).get("pilot_launch_mode") == "resident")
-            and _seconds(native) and _seconds(wall) and wall - native >= native):
-        return _CAPACITY_COMPLETIONS[contract]
-    # A completed counts request already met its capacity objective. A
-    # verified warm group can spend up to one second including launch and
-    # receipt handling. Keep the shorter cold bound and reject partial hits.
-    warm = _reused_direct_group(evidence)
-    # A resident first reference with a complete admission record has
-    # answered the capacity query. More pilots cannot improve this answer.
-    # The same predicate runs on the normalized receipt before publication.
-    if (warm and preset == "maxmemory" and local and contract == "LAYER_COUNTS"
-            and _seconds(native) and _seconds(wall) and 1.0 < wall and native <= wall):
+        if not (local or external):
+            return None
+        if sum(sizes) < _MIN_WORK:
+            return "BELOW_MINIMUM_WORK"
+        if contract == "STATE_ARCHIVE":
+            if covers:
+                return _SHORT_ARCHIVE
+            return _RESIDENT_REFERENCE_ARCHIVE if local and resident else None
+        if covers or (local and warm):
+            return _SHORT_LOCAL_COUNTS if local else _SHORT_EXTERNAL_COUNTS
+        return None
+    if preset != "maxmemory" or not (local or external):
+        return None
+    if local and contract == "LAYER_COUNTS" and resident:
+        # Partial communicator reuse or missing admission data cannot
+        # establish the resident contract, even on a very short traversal.
+        if not warm:
+            return None
         group = len(evidence["pilot_communicator_reused_by_rank"])
         if "rank_plans" in evidence:
             geometry = _rank_geometry(evidence)
@@ -1565,9 +1535,10 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
         if (geometry and len(geometry) == group and all(plan.get("world") == group for plan in geometry)
                 and batches and queues and len(batches) == len(queues) == group):
             return _RESIDENT_CAPACITY_COUNTS
-    if (preset == "maxmemory" and local and contract == "LAYER_COUNTS"
-            and ((evidence or {}).get("pilot_launch_mode") != "resident" or warm)
-            and _seconds(native) and _seconds(wall) and native <= wall <= (1.0 if warm else 0.5)):
+        return None
+    if covers:
+        return _CAPACITY_COMPLETIONS[contract]
+    if local and contract == "LAYER_COUNTS":
         return _FAST_CAPACITY_COUNTS
     return None
 
@@ -1600,6 +1571,24 @@ def _recovery_matches(trials, key, sizes, *, external=False):
         return False
     return (pilot_capacity_stop(first) is not None and isinstance(prefix, list)
             and len(prefix) == first["last_depth"] + 1 and prefix == list(sizes[:len(prefix)]))
+
+
+def _external_reference_setup(selection, expected):
+    trials = selection.get("attempts") or ()
+    if len(trials) != 1 or selection.get("selected") != "balanced_default":
+        return False
+    trial = trials[0]
+    return (trial.get("candidate") == selection["selected"]
+            and trial.get("scope") == "FULL_BFS" and trial.get("reason") in _FULL_REASONS
+            and not trial.get("comparison_excluded") and not trial.get("reused_full_pilot")
+            and type(trial.get("external_trial")) is int and trial["external_trial"] == 0
+            and selection.get("selected_external_trial") == 0
+            and tuple(trial.get("layer_sizes", ())) == expected
+            and all(trial.get(k) and trial[k] == selection.get("selected_" + k)
+                    for k in ("rank_geometry", "admitted_batches", "admitted_queue_capacities"))
+            and selection.get("final_round_skipped") == "LAUNCH_DOMINATES_SMALL_BFS"
+            and _small_completion_reason(sum(expected), trial.get("native_seconds"),
+                                         trial.get("wall_seconds")) == selection["final_round_skipped"])
 
 
 def _completed_reference_result(selection, expected):
@@ -2984,7 +2973,12 @@ def confirms_execution(selection, report):
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
                 or retained_reference and not _completed_reference_result(selection, expected)
-                or not (capacity_result or short_result) and sum(expected) > _SMALL_COMPLETE_STATE_LIMIT):
+                or not retained_reference and sum(expected) >= _MIN_WORK
+                and not (selection.get("final_round_skipped") == "STARTUP_EDGE_SET_EXHAUSTED"
+                         and selected == "current" and requested_contract == "STATE_ARCHIVE"
+                         and (selection.get("cpu_prefix") or {}).get("stop") == "EXHAUSTED"
+                         and tuple(selection["cpu_prefix"].get("layer_sizes", ())) == expected)
+                and not _external_reference_setup(selection, expected)):
             return False
         resident_reason = selection.get("final_round_skipped")
         if resident_reason in (_RESIDENT_CAPACITY_COUNTS, _RESIDENT_DIRECT_COUNTS, _RESIDENT_DIRECT_ARCHIVE):

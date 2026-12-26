@@ -533,7 +533,8 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
     for wall, expected in [(1.0, "RESIDENT_REFERENCE_ARCHIVE_COMPLETE"), (4.0, "ARCHIVE_SETUP_DOMINATES")]:
         assert _completion_reason("balanced", "current", [1, 362879], .6, wall, "STATE_ARCHIVE",
                                   evidence=resident) == expected
-    assert not _completion_reason("balanced", "current", [1, 524288], .6, 1, "STATE_ARCHIVE", evidence=resident)
+    assert _completion_reason("balanced", "current", [1, 524288], .6, 1, "STATE_ARCHIVE",
+                              evidence=resident) == "RESIDENT_REFERENCE_ARCHIVE_COMPLETE"
     assert _completion_reason("balanced", "current", [1, 524288], .4, .6, "STATE_ARCHIVE",
                               evidence=resident) == "RESIDENT_REFERENCE_ARCHIVE_COMPLETE"
     assert _completion_reason("maxmemory", "current", [1, 524288], .4, .9, "STATE_ARCHIVE")
@@ -547,8 +548,9 @@ def test_medium_archive_screen_limits_work_and_requires_a_cheap_complete_trial()
 
         assert reason(.16, .5) == f"{label}_COUNTS_SETUP_DOMINATES"
         assert reason(1, 3) == f"{label}_COUNTS_SETUP_DOMINATES"
-        assert not reason(.5, 1.49)
-        assert not reason(1.01, 4)
+        assert reason(.5, 1.49) == f"{label}_COUNTS_SETUP_DOMINATES"
+        assert reason(1.01, 4) == f"{label}_COUNTS_SETUP_DOMINATES"
+        assert not reason(.5, .99)
     assert not _completion_reason("balanced", "balanced_default", [1, 2000000], .4, 2, "LAYER_COUNTS", 1)
 
 
@@ -570,7 +572,7 @@ def test_large_fast_archive_requires_complete_first_reference(key, external, nat
     archive = dict(archive_status="COMPLETE", layer_sizes=sizes, completed_through_depth=1)
     result = dict(status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes, state_archive=archive)
     assert confirms_execution(selection, result)
-    for change in (dict(native_seconds=1.01, wall_seconds=4), dict(wall_seconds=2*native), dict(reused_full_pilot=True)):
+    for change in (dict(native_seconds=1.01, wall_seconds=1), dict(wall_seconds=1.9*native), dict(reused_full_pilot=True)):
         assert not confirms_execution(dict(selection, attempts=[dict(trial, **change)]), result)
     assert not confirms_execution(selection, dict(result, state_archive=dict(archive, archive_status="INCOMPLETE")))
 
@@ -858,13 +860,17 @@ def test_local_capacity_uses_exact_retained_winner(tmp_path, peak, winner, statu
     assert not list(tmp_path.glob(".bfs-first-*"))
 
 
-def test_warm_capacity_counts_shortcut_needs_complete_group_and_wall_budget():
-    from multigpubfs.execution_selection import _completion_reason, _FAST_CAPACITY_COUNTS
+def test_warm_capacity_counts_shortcut_needs_complete_group_and_admission():
+    from multigpubfs.execution_selection import _completion_reason, _RESIDENT_CAPACITY_COUNTS
 
-    def decide(wall, hits):
+    def decide(wall, hits, **admission):
         return _completion_reason("maxmemory", "current", [1, 1000000], 0.443, wall, "LAYER_COUNTS",
-                                  evidence=dict(pilot_launch_mode="resident", pilot_communicator_reused_by_rank=hits))
+                                  evidence=dict(pilot_launch_mode="resident", pilot_communicator_reused_by_rank=hits,
+                                                **admission))
 
-    assert decide(0.584, [True, True]) == _FAST_CAPACITY_COUNTS
-    assert decide(0.584, [True, False]) is None
-    assert decide(1.001, [True, True]) is None
+    admission = dict(rank_geometry=[dict(world=2)] * 2, admitted_batches=[32]*2,
+                     admitted_queue_capacities=[64]*2)
+    for wall in (0.584, 1.001):
+        assert decide(wall, [True, True]) is None
+        assert decide(wall, [True, False], **admission) is None
+        assert decide(wall, [True, True], **admission) == _RESIDENT_CAPACITY_COUNTS

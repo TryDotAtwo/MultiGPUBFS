@@ -264,10 +264,10 @@ def automatic_requests(graph, max_seconds, env, *, explore_coordinates=False):
         return general if explore_coordinates else general[:1]
     coordinates, k = relation
     n = len(coordinates)
-    if not 8 <= n <= _MAX_DEGREE:
+    if n > _MAX_DEGREE:
         return ()
-    layout, rings = _rank_layout(n, k)
-    if rings * n < 1 << 16 or n > 13 and layout in {"permutations", "even_permutations"}:
+    layout, _ = _rank_layout(n, k)
+    if n > _MAX_ROTATION_DEGREE and layout in {"permutations", "even_permutations"}:
         return ()
     return (prepare(graph, max_seconds, {"topspin_frontier": "dense"}),)
 

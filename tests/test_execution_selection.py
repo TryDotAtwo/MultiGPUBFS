@@ -3760,7 +3760,8 @@ def test_capacity_counts_shortcut_requires_all_resident_ranks():
             "maxmemory", "current", (1, 1048604), .1, .15, "LAYER_COUNTS",
             evidence={"pilot_launch_mode": "resident", "pilot_communicator_reused_by_rank": flags})
 
-    assert reason([True, True]) == module._CAPACITY_COMPLETIONS["LAYER_COUNTS"]
+    # Reuse flags alone do not prove the admission geometry.
+    assert reason([True, True]) is None
     assert reason([True, False]) is None
 
 
