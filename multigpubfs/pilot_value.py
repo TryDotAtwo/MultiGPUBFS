@@ -98,6 +98,24 @@ def _ratio_integrals(count, scale, limit):
     return scale * p, p * (2 - p), scale * p * p
 
 
+def _replay_cost_basis(times, split, depth, work):
+    """Fit seconds per parent and barrier under a nonnegative decomposition.
+
+    Each block's mean cost per layer equals a + b*mean_width. If the
+    two mean widths are indistinguishable, the pure barrier case is
+    retained alongside the pure input model. Outside the positive cone
+    use its nonnegative boundary, preserving the total elapsed time.
+    """
+    total = sum(times)
+    slope = 0.
+    if len(times) == 2:
+        determinant = work[depth] * split - work[split] * depth
+        if determinant:
+            slope = (times[1] * split - times[0] * (depth - split)) / determinant
+            slope = max(0., min(slope, total / work[depth]))
+    return slope, max(0., total - slope * work[depth]) / depth
+
+
 def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds):
     """Value a *decision* on a known layer curve, charging every fresh control.
 
@@ -134,6 +152,11 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
         blocks = {k: [r["native_seconds"]] for k, r in rows.items()}
     n = len(blocks[leader])
     scenarios = [("whole", 1, 0)] if n == 1 else [("pooled", 2, 0), ("reset", 1, split)]
+    # A pure input model can greatly overprice an unvisited suffix if
+    # most measured time was per-layer work. Also require the extension
+    # to pay for itself under the fitted nonnegative cost decomposition.
+    basis = {k: _replay_cost_basis(t, split, depth, curve) for k, t in blocks.items()}
+    scenarios.append(("barrier_and_input", n, 0))
     base = rows[leader]
     future = curve[-1] - curve[depth]
     if future <= 0:
@@ -152,28 +175,35 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
                 measured = curve[depth] - curve[start]
                 if measured <= 0:
                     return None
-                pace = {k: sum(t[-count:]) / measured for k, t in blocks.items()}
-                if any(rows[k]["wall_seconds"] + more * pace[k] > slot
-                       for k in rows if k != challenger):
+                if name == "barrier_and_input":
+                    extension = {k: more * b + (target-depth) * a for k, (b, a) in basis.items()}
+                    marginal, barrier = basis[leader]
+                    tail = future * marginal + (len(sizes)-depth) * barrier
+                else:
+                    pace = {k: sum(t[-count:]) / measured for k, t in blocks.items()}
+                    extension = {k: more * rate for k, rate in pace.items()}
+                    tail = future * pace[leader]
+                if any(rows[k]["wall_seconds"] + extension[k] > slot for k in rows if k != challenger):
                     break
                 # Jeffreys scale prior over the positive relative duration,
                 # exactly as for rank_challengers. Integrate time up to
                 # cancellation. Credit a switch only when the entire new
                 # common prefix could actually beat the measured leader.
                 scale = sum(b / a for b, a in zip(blocks[challenger][-count:], blocks[leader][-count:]))
-                trial = more * pace[leader]
-                tail = future * pace[leader]
+                trial = extension[leader]
                 delta = base["native_seconds"] - rows[challenger]["native_seconds"]
                 if not all(isfinite(x) and x > 0 for x in (trial, tail, scale)):
                     return None
                 cap = (slot - rows[challenger]["wall_seconds"]) / trial
                 spent, _, _ = _ratio_integrals(count, scale, cap)
-                _, wins, moment = _ratio_integrals(count, scale, min(cap, 1 + delta / trial))
+                # Charge the whole replay even when an aligned heavy
+                # window would distinguish only the new expansions.
+                _, wins, moment = _ratio_integrals(count, scale, min(cap, 1., 1 + delta / trial))
                 # Value one named challenger without assuming independence
                 # between alternatives. The rest of the cohort, including
                 # the leader, is charged at the scenario's own observed pace.
                 gain = (delta + tail) * wins - tail * moment
-                charge = charges + spent * trial + more * sum(pace[k] for k in rows if k != challenger)
+                charge = charges + spent * trial + sum(extension[k] for k in rows if k != challenger)
                 if not (isfinite(gain) and isfinite(charge)):
                     return None
                 values[name] = dict(gain_seconds=gain, charged_seconds=charge, net_seconds=gain-charge)

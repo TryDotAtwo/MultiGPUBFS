@@ -823,7 +823,8 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypat
             time = {"plain": 2.0, "challenger": 1.0}[key]
         assert clock[0] + time <= _deadline
         clock[0] += time
-        return dict(_prefix_report(depth, time), layer_sizes=list(certified[:depth + 1]))
+        return dict(_prefix_report(depth, time), layer_sizes=list(certified[:depth + 1]),
+                    layer_committed_seconds=[time * (n / cost[depth]) for n in cost[:depth + 1]])
 
     winner, evidence = choose_execution(
         graph, ("plain", "challenger"), "balanced", clock[0] + seconds, launch,
@@ -6428,6 +6429,11 @@ def test_price_certified_extension_charges_control_and_respects_phase_drift():
     assert not short["probe"] and long["probe"]
     assert long["expanded_inputs"] == screen[-1] and long["remaining_inputs"] == screen[-1]+4096
     assert min(v["charged_seconds"] for v in long["scenarios"].values()) > a["wall_seconds"] + b["wall_seconds"]
+    flat = quote(screen+[4096], receipt("leader", [.5, .5], .2),
+                 receipt("alternative", [.55, .55], .2))
+    assert flat["scenarios"]["pooled"]["net_seconds"] > 0
+    assert flat["scenarios"]["barrier_and_input"]["net_seconds"] < 0
+    assert not flat["probe"]
     timed = receipt("control", [3., 7.], 1.)
     costly = quote(screen+[4096], a, b, timed)
     assert costly["replay_wall_seconds"] == a["wall_seconds"] + b["wall_seconds"] + timed["wall_seconds"]
