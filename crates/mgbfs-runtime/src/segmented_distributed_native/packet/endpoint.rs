@@ -73,6 +73,7 @@ struct State {
     round: Round,
     timers: [Option<RouteTiming>; 2],
     pending: [Option<Pending>; 2],
+    direct: Direct,
     calls: [u64; 2],
     observed: u64,
     comparisons: u64,
@@ -82,8 +83,127 @@ struct State {
     decision: Option<serde_json::Value>,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Claim {
+    pub(super) visited: *mut u64,
+    pub(super) frontier: *mut u64,
+    pub(super) accepted: *mut u32,
+    pub(super) banks: u32,
+    pub(super) rank: u32,
+}
+const _: [(); 32] = [(); std::mem::size_of::<Claim>()];
+
+type ClaimLaunch = unsafe extern "C" fn(
+    *const DenseProductRankArgs, *const u64, u32, *mut c_void, usize, u32,
+    *mut c_void, u32, *mut Geometry, *const Claim,
+) -> i32;
+
+#[derive(Default)]
+struct Handling {
+    phase: Phase,
+    issued: usize,
+    span: [u64; SUPPORT],
+    cross: [u64; CROSS.len()],
+    clocks: u64,
+    local_control: u64,
+    fused: bool,
+    slot: [bool; 2],
+    pending: [Option<(Instant, usize)>; 2],
+}
+
+#[derive(Default)]
+struct Direct {
+    round: Handling,
+    tiles: u64,
+    local: u64,
+    winners: u64,
+    comparisons: u64,
+    promotions: u64,
+    decision: Option<serde_json::Value>,
+    join_ns: u64,
+}
+
+impl Direct {
+    // Compare complete work up to delivery. A route-only event would
+    // incorrectly treat the extra work done by the fused kernel as loss.
+    fn start(&mut self, slot: usize, eligible: bool, calibration: bool) -> (bool, bool) {
+        let r = &mut self.round;
+        r.slot[slot] = false;
+        if !eligible {
+            return (false, calibration);
+        }
+        let n = match r.phase {
+            Phase::Host => SUPPORT,
+            Phase::Cross => CROSS.len(),
+            _ => 0,
+        };
+        let blocked = n != 0;
+        if !calibration && r.issued < n {
+            let i = r.issued;
+            let stamp = Instant::now();
+            r.pending[slot] = Some((stamp, i));
+            r.slot[slot] = r.phase == Phase::Cross && CROSS[i];
+            r.issued += 1;
+            r.clocks = r.clocks.max(elapsed(stamp));
+        } else {
+            r.slot[slot] = r.fused;
+        }
+        (r.slot[slot], calibration || blocked)
+    }
+
+    fn delivered(&mut self, slot: usize, local: u64, winners: u32, available: u64, eager: bool) {
+        let r = &mut self.round;
+        if r.slot[slot] {
+            self.tiles += 1;
+            self.local += local;
+            self.winners += u64::from(winners);
+        }
+        let Some((start, i)) = r.pending[slot].take() else { return };
+        let end = Instant::now();
+        let ns = elapsed(start);
+        if r.phase == Phase::Host {
+            r.span[i] = ns;
+            r.local_control += local;
+            r.clocks = r.clocks.max(elapsed(end));
+            if i + 1 == SUPPORT {
+                // One marginal count publication per layer. Until observed,
+                // budget a complete measured tile as its cost scenario.
+                let join = if self.join_ns == 0 {
+                    r.span[0].max(r.span[1])
+                } else {
+                    self.join_ns
+                };
+                let n = CROSS.len() as u64;
+                let deploy = available.saturating_sub(n + u64::from(eager));
+                let clocks = r.clocks.saturating_mul(n).saturating_mul(2);
+                r.phase = if r.local_control > 0 && passes(r.span, deploy, clocks.saturating_add(join)) {
+                    Phase::Cross
+                } else {
+                    Phase::Fixed
+                };
+                r.issued = 0;
+            }
+        } else if r.phase == Phase::Cross {
+            r.cross[i] = ns;
+            if i + 1 == CROSS.len() {
+                r.fused = available != 0 && choose_wide(r.cross);
+                r.phase = Phase::Fixed;
+                self.comparisons += 1;
+                self.promotions += u64::from(r.fused);
+                self.decision = Some(serde_json::json!({
+                    "scope": "issue_through_delivery_with_pipeline",
+                    "control_ns": r.span, "abba_ns": r.cross, "selected_direct": r.fused,
+                    "remaining_unissued_full_tiles": available,
+                }));
+            }
+        }
+    }
+}
+
 pub(super) struct Dispatch {
     launch: Launch,
+    claim: Option<ClaimLaunch>,
     state: RefCell<State>,
 }
 
@@ -139,7 +259,11 @@ impl Dispatch {
                 b"mgbfs_segmented_endpoint_launch_v1\0".as_ptr().cast(),
             )
         };
+        let claim = unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT, b"mgbfs_segmented_endpoint_claim_v1\0".as_ptr().cast())
+        };
         (!symbol.is_null()).then(|| Self {
+            claim: (!claim.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, ClaimLaunch>(claim) }),
             launch: unsafe { std::mem::transmute::<*mut c_void, Launch>(symbol) },
             state: RefCell::default(),
         })
@@ -149,10 +273,24 @@ impl Dispatch {
         let mut s = self.state.borrow_mut();
         s.pending = [None, None];
         s.round = Round::default();
+        s.direct.round = Handling::default();
         s.restarts += u64::from(retry);
         if enabled {
             s.round.phase = Phase::Host;
+            s.direct.round.phase = Phase::Host;
         }
+    }
+
+    pub(super) fn claimed(&self, slot: usize) -> bool {
+        self.state.borrow().direct.round.slot[slot]
+    }
+
+    pub(super) fn delivered(&self, slot: usize, local: u64, winners: u32, available: u64, eager: bool) {
+        self.state.borrow_mut().direct.delivered(slot, local, winners, available, eager);
+    }
+
+    pub(super) fn note_publication(&self, started: Instant) {
+        self.state.borrow_mut().direct.join_ns = elapsed(started);
     }
 
     pub(super) fn report(&self) -> serde_json::Value {
@@ -162,6 +300,12 @@ impl Dispatch {
             "gpu_observations": s.observed, "crossovers": s.comparisons,
             "promotions": s.promotions, "retries": s.restarts,
             "last_launch": s.last.record(), "last_comparison": s.decision,
+            "direct": {
+                "available": self.claim.is_some(), "tiles": s.direct.tiles,
+                "local_rows": s.direct.local, "winners": s.direct.winners,
+                "crossovers": s.direct.comparisons, "promotions": s.direct.promotions,
+                "last_comparison": s.direct.decision, "last_join_ns": s.direct.join_ns,
+            },
         })
     }
 
@@ -179,8 +323,11 @@ impl Dispatch {
         slot: usize,
         full: u64,
         calibration: bool,
+        claim: Option<Claim>,
     ) -> Result<()> {
         let mut s = self.state.borrow_mut();
+        let eligible = full > 0 && self.claim.is_some() && claim.is_some();
+        let (fuse, calibration) = s.direct.start(slot, eligible, calibration);
         let r = &s.round;
         let n = match r.phase {
             Phase::Host | Phase::Control => SUPPORT,
@@ -204,7 +351,12 @@ impl Dispatch {
         let mut host_cost = stamp.map_or(0, elapsed);
         let mut geometry = Geometry::default();
         let started = probing.then(Instant::now);
-        let status = unsafe {
+        let status = if fuse {
+            unsafe {
+                (self.claim.unwrap())(product, ends, mixed.into(), scratch, bytes, rows,
+                    stream.ptr, wide.into(), &mut geometry, &claim.unwrap())
+            }
+        } else { unsafe {
             (self.launch)(
                 product,
                 ends,
@@ -216,7 +368,7 @@ impl Dispatch {
                 wide.into(),
                 &mut geometry,
             )
-        };
+        }};
         if status != 0 {
             return Err(format!("SEGMENT_PACKET_ENDPOINT_LAUNCH_{status}"));
         }

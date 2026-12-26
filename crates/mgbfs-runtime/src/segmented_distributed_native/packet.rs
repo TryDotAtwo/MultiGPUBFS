@@ -4206,6 +4206,7 @@ impl SegmentedDistributedBfs {
         received: Option<ReceivedGeneration<'_>>,
         timing: Option<&RouteTiming>,
         use_sender_prefilter: bool,
+        future: u32,
     ) -> Result<()> {
         let stream = self.route_stream.ptr;
         let p = &self.plan;
@@ -4360,6 +4361,29 @@ impl SegmentedDistributedBfs {
                         slot,
                         (range.end - cursor) / u64::from(batch),
                         timing.is_some(),
+                        // The future bank is private until a successful layer
+                        // commit. No owner retry, borrowed address or color tag
+                        // may affect a claim made during generation.
+                        (received.is_none()
+                            && self.capacity_limit.is_none()
+                            && self.nearest.is_none()
+                            && self.window.is_none()
+                            && self.ownership.is_none()
+                            && !self.input_stats_active()
+                            && !dense.colored()
+                            && range.bank != future
+                            && self.segments.len() == 1
+                            && self.segments[0].len() == 1
+                            && p.shards == 1
+                            && u64::from(batch) * u64::from(*generators) <= u64::from(p.queue_capacity))
+                            .then(|| endpoint::Claim {
+                                visited: bitmap.bits.ptr.cast(),
+                                frontier: dense.bank(future),
+                                // Separate, pre-cleared word in the slot metadata.
+                                accepted: unsafe { error.add(1) },
+                                banks: dense.destination_kind(),
+                                rank: self.rank,
+                            }),
                     )?;
                 } else {
                     match route {
@@ -5398,6 +5422,7 @@ impl SegmentedDistributedBfs {
             None
         };
         let mut sequence = 0u64;
+        let mut route_winners = 0u64;
         'ranges: for (range_index, (range, received)) in imported
             .filter(|_| parent_ready.is_none())
             .into_iter()
@@ -5482,6 +5507,7 @@ impl SegmentedDistributedBfs {
                             received,
                             route_timing,
                             filtered,
+                            future,
                         )?;
                         0
                     }
@@ -5507,6 +5533,7 @@ impl SegmentedDistributedBfs {
                         received,
                         next_timing,
                         next_filtered,
+                        future,
                     )?;
                     self.copy_route_metadata(
                         transport,
@@ -5531,16 +5558,20 @@ impl SegmentedDistributedBfs {
                 let published =
                     unsafe { std::slice::from_raw_parts(metadata[slot], metadata_words) };
                 let (counts, errors) = published.split_at(queue_count);
-                let (regeneration_error, removed) = if filtered {
-                    (0, errors[1])
+                let claimed = !filtered && transport.product_launch.as_ref().is_some_and(|d| d.claimed(slot));
+                let (regeneration_error, removed, local_winners) = if filtered {
+                    (0, errors[1], 0)
+                } else if claimed {
+                    (0, 0, errors[1])
                 } else {
-                    (errors[1], 0)
+                    (errors[1], 0, 0)
                 };
                 match crate::segmented_history::classify_route_and_regeneration(
                     errors[0],
                     regeneration_error,
                 ) {
                     0 => {}
+                    1 if claimed => return Err("SEGMENT_PACKET_DIRECT_UNEXPECTED_RETRY".into()),
                     1 if *batch > 1 => {
                         if let Some(dispatch) = &transport.product_launch {
                             dispatch.reset(trial.is_none(), true);
@@ -5633,6 +5664,7 @@ impl SegmentedDistributedBfs {
                             received,
                             next_timing,
                             next_filtered,
+                            future,
                         )?;
                     }
                     prefetched = Some(next_slot);
@@ -5721,11 +5753,31 @@ impl SegmentedDistributedBfs {
                         }
                     }
                 }
+                let local_rows = spans[local_start..local_end].iter()
+                    .map(|span| u64::from(span.rows)).sum::<u64>();
+                let local_range = if claimed {
+                    if u64::from(local_winners) > local_rows {
+                        return Err("SEGMENT_PACKET_DIRECT_WINNERS".into());
+                    }
+                    route_winners = route_winners.checked_add(u64::from(local_winners))
+                        .ok_or("SEGMENT_PACKET_DIRECT_COUNTER_OVERFLOW")?;
+                    for span in &spans[local_start..local_end] {
+                        if stats_on {
+                            stats.received[span.queue as usize] += u64::from(span.rows);
+                        }
+                        stats.max_received_bucket = stats.max_received_bucket.max(span.rows);
+                    }
+                    // Preserve remote descriptor offsets and traffic. Only
+                    // suppress the owner read of the unstored local span.
+                    local_start..local_start
+                } else {
+                    local_start..local_end
+                };
                 self.deliver_packet_route(
                     transport,
                     &p,
                     slot,
-                    local_start..local_end,
+                    local_range,
                     spans,
                     local_owner,
                     runs,
@@ -5736,6 +5788,10 @@ impl SegmentedDistributedBfs {
                     &mut stats,
                     stop,
                 )?;
+                if let Some(dispatch) = transport.product_launch.as_ref().filter(|_| !filtered) {
+                    let remaining = (range.end - next_cursor) / u64::from(*batch);
+                    dispatch.delivered(slot, local_rows, local_winners, remaining.saturating_sub(u64::from(issue_next)), issue_next);
+                }
                 cursor = next_cursor;
             }
         }
@@ -5743,13 +5799,39 @@ impl SegmentedDistributedBfs {
             stats.generation_rate = rate;
             stats.route_sample_parents = parents;
         }
-        self.finish_packet_layer(
+        let result = self.finish_packet_layer(
             transport,
             future,
             stats,
             parent_ready.filter(|_| incoming.is_none()),
             stop,
-        )
+        )?;
+        // RX may have claimed duplicates concurrently but its count was
+        // independent. Publish their disjoint union once all readers retired.
+        if route_winners != 0 {
+            let started = Instant::now();
+            let bank = future as usize;
+            let seg = &mut self.segments[0][0];
+            let total = seg.banks[bank].checked_add(route_winners)
+                .ok_or("SEGMENT_PACKET_DIRECT_TOTAL_OVERFLOW")?;
+            let bitmap = self.bitmap.as_ref().ok_or("SEGMENT_PACKET_DIRECT_BITMAP")?;
+            if total > bitmap.owner_len || self.bank_totals[bank] != seg.banks[bank] {
+                return Err("SEGMENT_PACKET_DIRECT_COUNT_CONFLICT".into());
+            }
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                cudaMemcpy(seg.counts.at::<c_void>(bank * 8), (&total as *const u64).cast(), 8, 1)
+            })?;
+            seg.banks[bank] = total;
+            self.bank_totals[bank] = total;
+            let live = self.bank_totals.iter().try_fold(0u64, |a, &v| {
+                a.checked_add(v).ok_or("SEGMENTED_LIVE_COUNT_OVERFLOW")
+            })?;
+            self.peak_live_rows = self.peak_live_rows.max(live);
+            if let Some(dispatch) = &transport.product_launch {
+                dispatch.note_publication(started);
+            }
+        }
+        Ok(result)
     }
 
     pub(super) fn advance_packets(
