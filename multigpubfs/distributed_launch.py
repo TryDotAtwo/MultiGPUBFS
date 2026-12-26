@@ -1095,6 +1095,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                             adaptive_layout_screen=retain_winner and preset == 'balanced'))
             if retain_counts:
                 options['capture_archive' if save_all_states else 'capture_counts'] = capture_counts
+                # An archive trial can start before the communicator is
+                # warm. Use the same per-rank cold snapshot as admission.
+                if save_all_states and not schedule and len(cold) == world:
+                    options['capacity_inventory'] = cold
                 if local_probe is not None and not schedule and not save_all_states:
                     options['capacity_inventory'] = inventory
                     options['local_orbits'] = tuple(k for k in candidates if k not in environments)

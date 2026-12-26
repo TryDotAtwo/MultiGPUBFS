@@ -1821,7 +1821,9 @@ class BfsSession:
                                     warmed = resident_inventory[0].get("nccl_warmed")
                                     if (warmed is False and not settings.get(_PACKET_ADDR)
                                             and settings.get("MGBFS_SEGMENT_EXACT_EXCHANGE") == "1"
-                                            and _small_action_screen(graph, archive=True)):
+                                            and len(resident_inventory) == len(devices)
+                                            and _small_action_screen(graph, archive=True,
+                                                                     inventory=resident_inventory)):
                                         group = generic_session.owner_pilot_selection(
                                             native, devices, settings, resident_inventory, warmed=warmed)
                                         if group:

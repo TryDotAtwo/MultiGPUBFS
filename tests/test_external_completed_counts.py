@@ -623,10 +623,20 @@ def test_external_quota_prefix_publishes_only_sealed_layers(tmp_path, monkeypatc
     envs = dict.fromkeys(('balanced_default', 'capacity_default'),
                          {'MGBFS_EXPERIMENTAL_SEGMENTED24': '1', host_memory.STATE_ARCHIVE_DISK_ENV: str(budget)})
     inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
+    from multigpubfs import execution_selection
+    choose = execution_selection.choose_execution
+    snapshots = []
+
+    def observe(*args, **kwargs):
+        snapshots.append(kwargs.get('capacity_inventory'))
+        return choose(*args, **kwargs)
+
+    monkeypatch.setattr(execution_selection, 'choose_execution', observe)
     choice = distributed_launch.profile_external_execution(
         graph, 'native', envs, preset, 'balanced_default', inventory, cluster, monotonic() + 110,
         dense_domains={}, archive_directory=tmp_path, archive_output=output,
         geometry_by_arm=dict.fromkeys(envs, (1, 64)))
+    assert snapshots == [distributed_launch._cold_profile_inventory(inventory)]
     proof, held = choice['evidence'], choice['completed_counts']
     votes = {}
     store = SimpleNamespace(put=votes.__setitem__, get=votes.__getitem__)
