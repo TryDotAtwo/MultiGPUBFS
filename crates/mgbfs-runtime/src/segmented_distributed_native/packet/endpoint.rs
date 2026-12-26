@@ -24,8 +24,15 @@ struct Geometry {
 const _: [(); 13 * 4] = [(); std::mem::size_of::<Geometry>()];
 
 type Launch = unsafe extern "C" fn(
-    *const DenseProductRankArgs, *const u64, u32, *mut c_void, usize, u32,
-    *mut c_void, u32, *mut Geometry,
+    *const DenseProductRankArgs,
+    *const u64,
+    u32,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+    u32,
+    *mut Geometry,
 ) -> i32;
 
 // Two distinct observations are the minimum support for an empirical
@@ -127,7 +134,10 @@ impl Geometry {
 impl Dispatch {
     pub(super) fn resolve() -> Option<Self> {
         let symbol = unsafe {
-            libc::dlsym(libc::RTLD_DEFAULT, b"mgbfs_segmented_endpoint_launch_v1\0".as_ptr().cast())
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_segmented_endpoint_launch_v1\0".as_ptr().cast(),
+            )
         };
         (!symbol.is_null()).then(|| Self {
             launch: unsafe { std::mem::transmute::<*mut c_void, Launch>(symbol) },
@@ -157,9 +167,18 @@ impl Dispatch {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn route(
-        &self, product: &DenseProductRankArgs, ends: *const u64, mixed: bool,
-        scratch: *mut c_void, bytes: usize, rows: u32, stream: &Stream,
-        device: i32, slot: usize, full: u64, calibration: bool,
+        &self,
+        product: &DenseProductRankArgs,
+        ends: *const u64,
+        mixed: bool,
+        scratch: *mut c_void,
+        bytes: usize,
+        rows: u32,
+        stream: &Stream,
+        device: i32,
+        slot: usize,
+        full: u64,
+        calibration: bool,
     ) -> Result<()> {
         let mut s = self.state.borrow_mut();
         let r = &s.round;
@@ -170,8 +189,9 @@ impl Dispatch {
         };
         let index = r.issued;
         let probing = !calibration && full > 0 && index < n;
-        let wide = full > 0 && !calibration && (r.wide ||
-            (probing && r.phase == Phase::Cross && CROSS[index]));
+        let wide = full > 0
+            && !calibration
+            && (r.wide || (probing && r.phase == Phase::Cross && CROSS[index]));
         let applied = full > 0 && !calibration && r.verify_selection;
         let timed = probing && r.phase != Phase::Host;
         let stamp = probing.then(Instant::now);
@@ -185,8 +205,17 @@ impl Dispatch {
         let mut geometry = Geometry::default();
         let started = probing.then(Instant::now);
         let status = unsafe {
-            (self.launch)(product, ends, mixed.into(), scratch, bytes, rows,
-                stream.ptr, wide.into(), &mut geometry)
+            (self.launch)(
+                product,
+                ends,
+                mixed.into(),
+                scratch,
+                bytes,
+                rows,
+                stream.ptr,
+                wide.into(),
+                &mut geometry,
+            )
         };
         if status != 0 {
             return Err(format!("SEGMENT_PACKET_ENDPOINT_LAUNCH_{status}"));
@@ -210,14 +239,25 @@ impl Dispatch {
                 host_cost = host_cost.saturating_add(elapsed(start));
             }
             s.round.issued += 1;
-            s.pending[slot] = Some(Pending { index, start, host_cost, geometry });
+            s.pending[slot] = Some(Pending {
+                index,
+                start,
+                host_cost,
+                geometry,
+            });
         }
         Ok(())
     }
 
     // Called only after normal metadata readiness AND the produced-count check.
     // A speculative successor has already been issued and cannot benefit.
-    pub(super) fn observe(&self, slot: usize, parents: u32, available: u64, eager: bool) -> Result<()> {
+    pub(super) fn observe(
+        &self,
+        slot: usize,
+        parents: u32,
+        available: u64,
+        eager: bool,
+    ) -> Result<()> {
         let mut s = self.state.borrow_mut();
         let Some(p) = s.pending[slot].take() else {
             return Ok(());
@@ -272,7 +312,11 @@ impl Dispatch {
                 r.phase = Phase::Fixed;
                 r.verify_selection = true;
                 let wide = r.wide;
-                let selected = if wide { p.geometry.wide } else { p.geometry.compact };
+                let selected = if wide {
+                    p.geometry.wide
+                } else {
+                    p.geometry.compact
+                };
                 let evidence = serde_json::json!({
                     "scope": "same_rank_range_full_tiles",
                     "geometry": p.geometry.record(), "parents": parents,

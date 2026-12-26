@@ -2911,7 +2911,9 @@ impl PacketRuntime {
         )?;
         transport.route_metadata = route_metadata;
         transport.route_prefetch = route_prefetch;
-        if config.product_rank_route.is_some() && u64::from(plan.world) * u64::from(plan.shards) <= 2 {
+        if config.product_rank_route.is_some()
+            && u64::from(plan.world) * u64::from(plan.shards) <= 2
+        {
             transport.product_launch = endpoint::Dispatch::resolve();
         }
         transport.producer_rows = producer_rows;
@@ -4335,15 +4337,28 @@ impl SegmentedDistributedBfs {
                 };
                 if let Some(dispatch) = &transport.product_launch {
                     let ends = if matches!(route, DenseProductRoute::Weighted(_)) {
-                        bitmap.weighted_owners.as_ref().ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?
-                            .device_ends.ptr.cast::<u64>().cast_const()
+                        bitmap
+                            .weighted_owners
+                            .as_ref()
+                            .ok_or("BITMAP_WEIGHTED_RANK_OWNER_ENDS_MISSING")?
+                            .device_ends
+                            .ptr
+                            .cast::<u64>()
+                            .cast_const()
                     } else {
                         ptr::null()
                     };
                     dispatch.route(
-                        &product, ends, transport.config.mixed_rank_action, scratch.ptr,
-                        scratch.bytes, transport.producer_rows, &self.route_stream,
-                        self.send[slot].states.device, slot, (range.end - cursor) / u64::from(batch),
+                        &product,
+                        ends,
+                        transport.config.mixed_rank_action,
+                        scratch.ptr,
+                        scratch.bytes,
+                        transport.producer_rows,
+                        &self.route_stream,
+                        self.send[slot].states.device,
+                        slot,
+                        (range.end - cursor) / u64::from(batch),
                         timing.is_some(),
                     )?;
                 } else {
@@ -5581,7 +5596,12 @@ impl SegmentedDistributedBfs {
                 if let Some(dispatch) = &transport.product_launch {
                     let available = (range.end - next_cursor) / u64::from(*batch);
                     let dispatched = u64::from(eager_route && issue_next);
-                    dispatch.observe(slot, parents as u32, available.saturating_sub(dispatched), eager_route)?;
+                    dispatch.observe(
+                        slot,
+                        parents as u32,
+                        available.saturating_sub(dispatched),
+                        eager_route,
+                    )?;
                 }
                 if transport.config.rank_action.is_some() {
                     transport.rank_route_candidates = transport
