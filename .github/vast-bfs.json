@@ -1,11 +1,12 @@
 {
   "retry_of": [
-    51974823389
+    51974823389,
+    51999362145
   ],
   "mode": "paired",
-  "parent": "f8f24bf733e6c948e7a287d8d485399be0eb47a6",
+  "parent": "3a9ccce9abb6b334022012c7eefdfac7ad758eb7",
   "before": "7a23198b210c35fc2fc5e7a17445c006013eaf60",
   "after": "ecb8eb24159a76837a0375d3c9ecda3406b34f01",
   "allocation_usd": "1",
-  "expires": 1798315505
+  "expires": 1798316242
 }
