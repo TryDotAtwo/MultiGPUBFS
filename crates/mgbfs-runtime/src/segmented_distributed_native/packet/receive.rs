@@ -195,9 +195,6 @@ impl PacketRuntime {
         if layout.total > buffer_bytes {
             return Err("SEGMENT_PACKET_BUFFER_BOUNDS".into());
         }
-        if source {
-            self.start_rank_link_sample(packet, layout.total as u64);
-        }
         if let Some(diagnostics) = &self.wire_timing {
             diagnostics.begin(source, stream);
         }
@@ -239,9 +236,6 @@ impl PacketRuntime {
         crate::native_fault::finish(status)?;
         if let Some(diagnostics) = &self.wire_timing {
             diagnostics.end(source, stream);
-        }
-        if source {
-            self.end_rank_link_sample(packet);
         }
         Ok(())
     }

@@ -291,28 +291,33 @@ pub(crate) fn decode_boundary_generation_rate(word: u64, staged: bool) -> u32 {
     }
 }
 
-/// Compare the hottest ranks using operation counts as a heuristic. Mixed
-/// pull reads every bitmap word and can try every move at each unseen bit.
-/// This is a compute gate only; the runtime checks exchange and scratch too.
-pub(crate) fn dense_mixed_tail_worth_trying(
+/// Logical bitmap references on the hottest source and destination. Push
+/// assigns one visited decision to every unfiltered transition. Pull reads
+/// visited and writes visited and next for each word, plus at most one
+/// frontier reference per inverse label per unit. In the scalar mixed kernel
+/// each unit is an unseen bit. In a word-permutation kernel it is a word.
+/// These are logical contacts, never a byte count at DRAM or a time bound.
+pub(crate) fn dense_pull_contacts_favor_inverse(
     owner_words: u64,
-    max_unseen: u64,
+    inverse_units: u64,
     max_frontier: u64,
     moves: u32,
 ) -> bool {
     let moves = u128::from(moves);
-    let pull_work = u128::from(owner_words) + u128::from(max_unseen) * moves;
-    let push_work = u128::from(max_frontier) * moves;
-    max_unseen != 0 && 2 * pull_work <= push_work
+    let scan = u128::from(owner_words);
+    let pull = scan + scan + scan + u128::from(inverse_units) * moves;
+    let push = u128::from(max_frontier) * moves;
+    inverse_units != 0 && pull < push
 }
 
 #[test]
-fn mixed_pull_tail_charges_full_scan_and_the_hottest_ranks() {
-    assert!(dense_mixed_tail_worth_trying(1, 1, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(1, 2, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(10, 1, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(1, 0, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(
+fn dense_pull_contacts_charge_scan_and_keep_push_on_equality() {
+    // One read and two writes plus two inverse probes per label.
+    assert!(dense_pull_contacts_favor_inverse(1, 2, 3, 4));
+    assert!(!dense_pull_contacts_favor_inverse(1, 2, 3, 3));
+    assert!(!dense_pull_contacts_favor_inverse(2, 2, 3, 4));
+    assert!(!dense_pull_contacts_favor_inverse(1, 0, 3, 4));
+    assert!(!dense_pull_contacts_favor_inverse(
         u64::MAX,
         u64::MAX,
         u64::MAX,
@@ -898,94 +903,6 @@ fn generation_transfer_accounts_for_link_cost_on_both_streams() {
         generation_transfer_rows(u64::MAX, u64::MAX, 0, u64::MAX, 0, 0, 1),
         Some((u128::from(u64::MAX) * u128::from(u64::MAX - 1), 0, 1)),
     );
-}
-
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-pub(crate) const SENDER_PREFILTER_MIN_REMOTE_ROWS: u64 = 1024;
-
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SenderPrefilterBatch {
-    pub(crate) accepted: Option<u32>,
-    attempted_scales: u32,
-}
-
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-impl SenderPrefilterBatch {
-    pub(crate) fn applies(self, batch: u32) -> bool {
-        self.accepted == Some(batch)
-    }
-
-    pub(crate) fn can_probe(
-        self,
-        batch: u32,
-        trials: u32,
-        highest_volume: u32,
-        remote: u64,
-    ) -> bool {
-        const INITIAL_TRIALS: u32 = 6;
-        const RETRY_VOLUME_LOG2_GAP: u32 = 2;
-        remote >= SENDER_PREFILTER_MIN_REMOTE_ROWS
-            && (trials < INITIAL_TRIALS
-                || remote.ilog2() >= highest_volume + RETRY_VOLUME_LOG2_GAP
-                // Changing the route shape can change the CUDA cost at the
-                // same layer volume. Allow one extra trial per size class.
-                || self.attempted_scales & (1 << batch.ilog2()) == 0)
-    }
-
-    pub(crate) fn record_attempt(&mut self, batch: u32) {
-        self.attempted_scales |= 1 << batch.ilog2();
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn sender_prefilter_does_not_reuse_a_trial_after_batch_resize() {
-    let full = 1024;
-    let retry = full / 2;
-    let mut policy = SenderPrefilterBatch {
-        accepted: Some(full),
-        ..Default::default()
-    };
-    policy.record_attempt(full);
-    assert!(policy.applies(full));
-    assert!(!policy.applies(retry));
-    assert!(!policy.can_probe(retry, 6, 12, SENDER_PREFILTER_MIN_REMOTE_ROWS - 1));
-    assert!(!policy.can_probe(full, 6, 12, 1 << 12));
-    assert!(policy.can_probe(retry, 6, 12, 1 << 12));
-    policy.record_attempt(retry);
-    assert!(!policy.can_probe(retry, 7, 12, 1 << 12));
-    assert!(!policy.can_probe(retry + 1, 7, 12, 1 << 12));
-    assert!(policy.can_probe(retry, 5, 12, 1 << 12));
-    assert!(!policy.can_probe(retry, 7, 12, (1 << 14) - 1));
-    assert!(policy.can_probe(retry, 7, 12, 1 << 14));
-    assert!(!policy.can_probe(retry, 32, 63, u64::MAX));
-    policy.accepted = Some(retry);
-    assert!(policy.applies(retry) && !policy.applies(full));
-}
-
-#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-pub(crate) fn sender_prefilter_comparable_volume(
-    unfiltered_rows: u64,
-    filtered_raw_rows: u64,
-    minimum_rows: u64,
-) -> bool {
-    let small = unfiltered_rows.min(filtered_raw_rows);
-    let big = unfiltered_rows.max(filtered_raw_rows);
-    small >= minimum_rows && 5 * u128::from(small) >= 4 * u128::from(big)
-}
-
-#[cfg(test)]
-#[test]
-fn sender_prefilter_requires_a_comparable_unfiltered_remote_volume() {
-    assert!(sender_prefilter_comparable_volume(4096, 5120, 1024));
-    assert!(!sender_prefilter_comparable_volume(4096, 5121, 1024));
-    assert!(!sender_prefilter_comparable_volume(1023, 1023, 1024));
-    assert!(!sender_prefilter_comparable_volume(
-        u64::MAX / 2,
-        u64::MAX,
-        1024
-    ));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

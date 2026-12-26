@@ -1437,7 +1437,7 @@ def _mixed_pull_boundary_probe(preset, selected, screening, final_depth):
     domain = shape[0]["domain"]
     frontier = layers[-1]
     remaining = domain - sum(layers)
-    if remaining <= 0 or 4 * frontier >= domain:
+    if remaining <= 0:
         return None
 
     world = len(shape)
@@ -1454,8 +1454,11 @@ def _mixed_pull_boundary_probe(preset, selected, screening, final_depth):
     if (source <= 0 or excess >= push_seconds * max(
             (frontier + remaining) / sum(layers[:-1]), (remaining + 1) / source)):
         return None
-    # Use bounds in the same direction as the native mixed tail gate.
-    if 2 * (words + max_unseen * moves) > min_hottest * moves:
+    # One logical visited read, one visited write and one next write per
+    # word plus at most one reference per inverse transition. Bound the
+    # hottest source from below and the hottest destination from above.
+    # This can justify a comparison. Elapsed cost still needs a real pair.
+    if words + words + words + max_unseen * moves >= min_hottest * moves:
         return None
     policy = hybrid["dense_mixed_tail_policy"]
     received_bytes = policy["workspace_bytes_per_rank"]

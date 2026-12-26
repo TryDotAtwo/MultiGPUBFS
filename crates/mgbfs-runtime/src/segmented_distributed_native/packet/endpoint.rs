@@ -37,8 +37,8 @@ type Launch = unsafe extern "C" fn(
 
 // Two distinct observations are the minimum support for an empirical
 // spread. Compare each ordering once to avoid choosing by issue order.
-const CROSS: [bool; 4] = [false, true, true, false];
-const SUPPORT: usize = 2;
+pub(super) const CROSS: [bool; 4] = [false, true, true, false];
+pub(super) const SUPPORT: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Phase {
@@ -164,7 +164,7 @@ impl Widths {
 // warps within one block. The mixture's time ratio lies between the
 // extreme resource ratios. This is a scenario model, not a hardware bound.
 #[derive(Clone, Copy, serde::Serialize)]
-struct Price {
+pub(super) struct Price {
     min_ratio: f64,
     max_ratio: f64,
     deploy: u64,
@@ -174,7 +174,7 @@ struct Price {
 }
 
 impl Price {
-    fn worthwhile(self) -> bool {
+    pub(super) fn worthwhile(self) -> bool {
         self.skip_regret_ns > self.probe_regret_ns
     }
 }
@@ -187,7 +187,7 @@ impl Price {
 // and that of two is E[p²(1-p)²], p ~ Beta(1,1) from the two observations.
 // These events add equal fast and slow counts, preserving the future mean.
 // With no odds over bottlenecks, minimize worst posterior expected regret.
-fn price_cross(
+pub(super) fn price_cross(
     pair: [u64; SUPPORT],
     deploy: u64,
     observation_ns: u64,
