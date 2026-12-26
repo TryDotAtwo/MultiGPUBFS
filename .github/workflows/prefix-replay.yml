@@ -16,7 +16,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 51974823389 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
+          gh run download 51959788319 --repo "$GITHUB_REPOSITORY" --name bfs-capacity-results --dir "$RUNNER_TEMP/trial"
       - name: Compare matched traversals and expose the admission evidence
         run: |
           cd "$RUNNER_TEMP/trial"
@@ -29,7 +29,7 @@ jobs:
               ranks=row.get("segment_memory_by_rank") or []
               if not ranks:
                   return
-              keys="bitmap_coordinate_codec bitmap_logical_owner bitmap_owner_rows bitmap_owner_layout bitmap_owner_page bitmap_domain remote_payload_transfers_scope remote_records_sent remote_padded_records remote_candidate_payload_bytes remote_nccl_send_calls queue_batch_ceiling"
+              keys="bitmap_coordinate_codec bitmap_logical_owner bitmap_owner_rows bitmap_owner_layout bitmap_owner_page bitmap_domain remote_payload_transfers_scope remote_records_sent remote_padded_records remote_candidate_payload_bytes remote_nccl_send_calls queue_batch_ceiling source_retries admitted_batch admitted_queue_capacity bitmap_storage_bytes compact_batch_routed_candidates device_allocated_peak_bytes"
               print("BFS COMM", [fields(rank,keys) for rank in ranks])
               pk="product_rank_action mixed_rank_action rank_prefilter_enabled rank_prefilter_removed_remote_rows destination_local_rank_bytes destination_global_rank_bytes wire_record_bytes_per_row wire_state_bytes_per_row wide_sender_filter_raw_remote_rows producer_rows"
               for rank in ranks:
@@ -109,6 +109,7 @@ jobs:
                       for k in sorted(ranks[0]) if ranks else []:
                           if any(word in k for word in ("time","peak","stalls","wait","frontier_rows","retries","levels","phase","batches","packets","bandwidth","layouts","occupancy")) and all(isinstance(r.get(k),(int,float,str)) for r in ranks):
                               metrics[k]=[r.get(k) for r in ranks]
+                      print("BFS FLOW",side,preset,[fields(r,"source_retries admitted_batch queue_batch_ceiling admitted_queue_capacity bitmap_storage_bytes compact_batch_routed_candidates active_batch physical_peak_bytes") for r in ranks])
                       print("BFS WORK",side,preset,str(metrics)[:2100])
                       times=row.get("layer_committed_seconds") or []
                       if len(times)==len(sizes) and times[-1]>0:
@@ -120,7 +121,7 @@ jobs:
                           print("BFS PROBE",side,preset,fields(a,"candidate status reason wall_seconds native_seconds native_stop_reason profile_hash_row_ceiling comparison_excluded admission pilot_launch_mode pilot_communicator_reused_by_rank"),"depth",len(a.get("layer_sizes") or a.get("checkpoint_layer_sizes") or [])-1)
                       traffic=row.get("traversal_traffic") or {}
                       print("BFS TRAFFIC",side,preset,fields(traffic,"source totals candidate_bytes messages"),"per rank",[rank.get("remote_candidate_payload_bytes") for rank in traffic.get("by_rank",[])])
-                      print("BFS ROUTE",side,preset,[fields(plan,"elements state_bytes transport owner_policy route_mode batch_size batch_per_gpu queue_capacity registry_layout frontier_index frontier_mode") for plan in row.get('rank_plans') or [] if isinstance(plan,dict)])
+                      print("BFS ROUTE",side,preset,[fields(plan,"elements state_bytes transport owner_policy route_mode batch batch_size batch_per_gpu queue_capacity registry_layout frontier_index frontier_mode capacity device_bytes compact_transport compact_route_lookahead") for plan in row.get('rank_plans') or [] if isinstance(plan,dict)])
                       if side=='after':
                           interval_offer(row)
                       if row['status']=='COMPLETE' and row.get('bfs_seconds'):
