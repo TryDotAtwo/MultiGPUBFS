@@ -7,13 +7,13 @@ permissions:
   contents: read
 jobs:
   replay:
-    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '9803f293f1c5e1bd54f5f71fdbe482088d7867a7'
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.event.before == '42a6d14fd18f8dc89dcd69f14cd0f5738baf9a88'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 7af5bcb433dc3912589b9b5d13d9db7342ab902a
+          ref: 4df550d5fa8f4b64d659b9a54bae7f1139a2268a
           persist-credentials: false
       - name: Read original evidence directly from the pinned public HF revisions
         run: |
@@ -25,6 +25,7 @@ jobs:
           class FirstLaunch(Exception): pass
           def first(key, target, depth, cutoff, **options):
               raise FirstLaunch(key,depth,options.get("hash_row_ceiling"))
+          confirmed=[]
           for tag,revision,sha in [
             ("a","890991f60776bede8be5a5a8b71dfa1d2e2e6cf2","054f1adbcf894942470b5d7db2ad293cda0a33e43c9e21480d0cb000e552a420"),
             ("b","388ce0224311ff4ca9b75f7f0901910679c9a6f7","fc291dd4603ff61d0bcc58b4a1126afa55b8955cdb38d21be34d94f1478f8a38")]:
@@ -89,4 +90,8 @@ jobs:
                       _bind_selected_pilot(decision,row)
                       valid=confirms_execution(decision,report)
                       print("CONFIRM",valid,{k:v for k,v in decision.items() if k.startswith("production_")})
+                      assert valid and decision["production_geometry_confirmed"] and decision["production_resident_planes_confirmed"]
+                      assert decision["production_performance_status"]=="UNVERIFIED"
+                      confirmed.append(preset)
+          assert set(confirmed)=={"maxmemory","balanced"}
           PY
