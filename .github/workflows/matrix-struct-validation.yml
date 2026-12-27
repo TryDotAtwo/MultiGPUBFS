@@ -1,0 +1,20 @@
+name: Check pilot admission and expiry at rank boundaries
+on:
+  push:
+    branches: ['validation/bfs-pilot-853b04a57236']
+    paths: ['.github/workflows/matrix-struct-validation.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: faf2387e21e1cadd5104c7477526b01a710ce636
+      - name: Exercise real layer and path consumers
+        run: |
+          python3 -m pip install -q pytest numpy pyarrow
+          python3 -m pytest -q -s --tb=short tests/test_pilot_timing.py tests/test_execution_selection.py::test_isolated_current_hard_timeout_records_bound_phases_without_scoring tests/test_session_api.py::test_balanced_interval_arms_pin_only_uniform_worker_group tests/test_session_api.py::test_balanced_archive_generator_pair_reuses_only_warm_ranks tests/test_segmented_failure_supervisor.py::FailureSupervisorTests::test_tmpfs_history_is_private_and_only_cleaned_after_rank_retirement tests/test_execution_selection.py::test_interleaved_path_work_budget_declines_before_allocating_histograms 'tests/test_session_api.py::test_analytic_discovery_expiry_never_substitutes_a_native_plan[public-path-histogram]' 'tests/test_session_api.py::test_analytic_discovery_expiry_never_substitutes_a_native_plan[prefix-path-histogram]'
