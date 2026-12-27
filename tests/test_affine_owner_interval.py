@@ -268,3 +268,29 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
     if not issue:
         production["segment_memory_by_rank"][1]["bitmap_owner_layout"] = "cyclic"
         assert not selection.confirms_execution(result, production)
+
+
+def test_continuation_charges_restart_and_requires_two_busy_blocks():
+    from math import log
+    from multigpubfs.resident_route import continuation_cost, _block_share
+
+    assert _block_share(1, 2) == pytest.approx(2 * log(2) - 1)
+    assert _block_share(2, 1) + _block_share(1, 2) == pytest.approx(1)
+    assert _block_share(2**60, 2**60 + 1) == pytest.approx(0.5)
+    sizes = [1, 4, 8, 16]
+
+    def row(wall, stamps, width):
+        return dict(rank_geometry=[dict(batch=width)], wall_seconds=wall,
+                    committed_route=dict(stamps=stamps), layer_sizes=sizes)
+
+    baseline = row(15, [0, 1, 5, 13], 1)
+
+    def compare(wall, width):
+        return continuation_cost(baseline, row(wall, [0, 1, 3, 7], width),
+                                 sizes, 100, selection._clock_error)
+
+    # Saving half a second per parent on the pending sixteen pays up to
+    # eight seconds of extra setup. A tie cannot justify switching.
+    assert compare(22, 2)["improves"]
+    assert not compare(23, 2)["improves"]
+    assert compare(22, 4) is None
