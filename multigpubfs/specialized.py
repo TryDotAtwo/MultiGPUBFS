@@ -94,6 +94,9 @@ def _environment(env,match,devices,capacity,batch,mode,query=False,profile_layer
 from .work_limits import wire, phase_expired
 
 def _workers(native,root,match,devices,batch,env,seconds,query=False):
+ from .process_control import profile_remaining,ProfileBudgetExpired
+ remaining=profile_remaining()
+ end=None if remaining is None else time.monotonic()+remaining
  (root/'native').mkdir();jobs=[];logs=[];started=time.monotonic();stop_at=None
  try:
   for rank,device in enumerate(devices):
@@ -109,6 +112,7 @@ def _workers(native,root,match,devices,batch,env,seconds,query=False):
    elapsed=time.monotonic()-started
    timeout=(elapsed>max(600,seconds or 0)) if not controlled else any(
     phase_expired(phase,time.time(),seconds) for phase in phases)
+   if end is not None and time.monotonic()>=end:timeout=True
    if timeout and stop_at is None:
     stop_at=time.monotonic()
     for p in jobs:
@@ -124,6 +128,7 @@ def _workers(native,root,match,devices,batch,env,seconds,query=False):
       if hasattr(p,'request_cancel'):p.request_cancel()
       else:p.terminate()
    time.sleep(.02)
+  if end is not None and time.monotonic()>=end:raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
   return [p.returncode for p in jobs],time.monotonic()-started,stop_at is not None
  finally:
   for p in jobs:
