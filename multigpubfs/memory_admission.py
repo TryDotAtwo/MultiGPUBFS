@@ -432,7 +432,8 @@ _AFFINE_BASIS_ALTERNATIVES = {
 
 # A distinct control graph for the joint action: compare Q to the
 # *same interval map*, and compare that map to its cyclic control.
-_INTERVAL_OBJECTIVES = {"interval_aggregate": "aggregate", "interval_busiest": "busiest"}
+_INTERVAL_OBJECTIVES = {"interval_aggregate": "aggregate", "interval_busiest": "busiest",
+                        "interval_support": "support"}
 _AFFINE_INTERVAL_LAYOUTS = {
     (codec.canonical_candidate, objective): replace(codec, candidate=codec.candidate + "_" + objective)
     for codec in AFFINE_LAYOUT_COORDINATES for objective in _INTERVAL_OBJECTIVES
@@ -1864,7 +1865,7 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
         objectives.extend(_INTERVAL_OBJECTIVES)
     # A measurement of the full box depends on Q, the affine action and
     # the partition. This cache lives for precisely one action and world.
-    interval_counts = {}
+    interval_counts, interval_spaces = {}, {}
     plans, seen, results = [], {}, {}
     for objective in objectives:
         status = results[objective] = {}
@@ -1877,7 +1878,7 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
                 graph, preset, canonical_codec, coordinates, canonical_certificate, capabilities,
                 env, ranks, direct=direct, save_all_states=save_all_states, diagnostics=status,
                 deadline=deadline, topology=topology, objective=objective, bridge=bridge,
-                interval_counts=interval_counts)
+                interval_counts=interval_counts, interval_spaces=interval_spaces)
         if plan is not None:
             # The same Q can expose additional operators. Deduplicate only
             # identical transformed coordinates *and* matching control arms.
@@ -1920,7 +1921,7 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
 
 def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canonical_certificate,
                              capabilities, env, ranks, *, direct, save_all_states, diagnostics, deadline,
-                             topology, objective, bridge=None, interval_counts=None):
+                             topology, objective, bridge=None, interval_counts=None, interval_spaces=None):
     from time import monotonic
 
     started = monotonic()
@@ -1982,7 +1983,8 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
         if interval:
             from .affine_interval_plan import plan_intervals
             layout, basis_proof = plan_intervals(
-                coordinates, hardware, world, objective=_INTERVAL_OBJECTIVES[objective], deadline=deadline)
+                coordinates, hardware, world, objective=_INTERVAL_OBJECTIVES[objective], deadline=deadline,
+                _space_cache=interval_spaces)
         elif owner_program:
             from .affine_owner_coordinates import compile_owner_layout
             layout = compile_owner_layout(coordinates, hardware, world, deadline=deadline)

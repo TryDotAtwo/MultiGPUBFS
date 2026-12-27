@@ -24,14 +24,18 @@ def graph_with_coupled_spans():
     return GraphDefinition.matrix(5, 1, ops, [0]*4 + [1])
 
 
-@pytest.mark.parametrize("objective", ("aggregate", "busiest"))
+@pytest.mark.parametrize("objective", ("aggregate", "busiest", "support"))
 def test_block_bound_keeps_labels_and_does_not_assume_divisible_owner_lengths(objective):
     graph = graph_with_coupled_spans()
     source = compile_matrix_coordinates(graph, precompress=False, maximum_work=None)
     world = 5
     owner = lambda rank: _balanced_interval_owner(rank, source.domain, world)
     plan, proof = plan_intervals(source, AffineLayoutHardware(), world, objective=objective)
-    assert sorted(proof["dimension_multiplicity"]) == [(1, 1), (1, 1), (2, 4)]
+    if objective == "support":
+        assert sum(proof["labels_by_highest_digit"]) == graph.generator_count - 1
+        assert proof["support_bound"] == plan.selected_cost.total
+    else:
+        assert sorted(proof["dimension_multiplicity"]) == [(1, 1), (1, 1), (2, 4)]
     q = plan.coordinates
     sent = Counter()
     for i in range(source.domain):
@@ -42,11 +46,13 @@ def test_block_bound_keeps_labels_and_does_not_assume_divisible_owner_lengths(ob
             b = q.step(a, label)
             assert q.decode(b) == tuple(graph.successor(list(original), label))
             sent[owner(a)] += owner(a) != owner(b)
-    observed = sum(sent.values()) if objective == "aggregate" else max(sent.values())
-    assert observed <= plan.selected_cost.total <= proof["block_bound"]
+    observed = sum(sent.values()) if objective != "busiest" else max(sent.values())
+    assert observed <= plan.selected_cost.total
     assert plan.selected_cost.exact is False
-    lengths = [d for d, _ in proof["dimension_multiplicity"]]
-    assert sum(lengths) == len(source.basis)
+    if objective != "support":
+        assert plan.selected_cost.total <= proof["block_bound"]
+        lengths = [d for d, _ in proof["dimension_multiplicity"]]
+        assert sum(lengths) == len(source.basis)
 
 
 def test_dp_minimizes_whole_block_bound_over_all_orders():
