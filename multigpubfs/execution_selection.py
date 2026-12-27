@@ -5748,14 +5748,24 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
     """
     pending = len(order) - index
     observed = _cold_price(attempts)
-    if index < width:
-        return max(0., seconds) / (width - index), None
     if seconds <= 0.:
         return 0., dict(reason="DEADLINE")
-    if not observed:
-        # A refusal prices no subsequent admissible execution. In particular
-        # never strand an exact recovery after a series of admission failures.
-        return seconds / pending, None
+    if index and not observed:
+        # Refusals consume wall time but supply neither a timing witness
+        # nor a launch price. Rebuild the next contrast from the live tail.
+        # A control and its treatment already form a pair. With a standalone
+        # first plan, protect the next distinct plan and its controls.
+        tail = order[index:]
+        fresh = set(tail) - completed
+        needed = set(_next_cold_comparison(order, index - 1, completed, controls))
+        if not completed and len(needed) == 1:
+            partner = next((k for k in tail if k in fresh and k not in needed), None)
+            if partner is not None:
+                needed.update(fresh.intersection(_comparison_group(partner, controls)))
+        # A cached result can be consumed even with no fresh calls left.
+        return seconds / len(needed) if needed else seconds, None
+    if index < width:
+        return seconds / (width - index), None
     used = set(order[:index])
     required = set().union(*(_comparison_group(k, controls) for k in used)) - used
     # A direct-first reorder must not orphan the corresponding controls.
