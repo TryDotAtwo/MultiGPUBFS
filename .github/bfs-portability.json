@@ -1,7 +1,7 @@
 {
   "mode": "portability",
-  "parent": "da3d985ec0faa7e7789b584edb4ec79c5570daad",
-  "expires": 1798371575,
+  "parent": "7750562cd533708f39cee413b7059ecbcff3efaf",
+  "expires": 1798371767,
   "source": "23b1bb64b8cd77229bae34420f1b6196eb291316",
   "tag": "native-runtime-universal-20261227-r52098307262",
   "wheel": "multigpubfs-0.2.0.dev89-py3-none-any.whl",
@@ -12,7 +12,10 @@
   ],
   "seconds": 1500,
   "allocation_usd": "1",
-  "available_usd": "7.48",
+  "available_usd": "6.48",
   "lease_seconds": 2880,
-  "full_runtime_api": true
+  "full_runtime_api": true,
+  "rejected_offers": [
+    67917717
+  ]
 }
