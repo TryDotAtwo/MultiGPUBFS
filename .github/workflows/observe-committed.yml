@@ -1,0 +1,23 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/stop-52146385253']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Release only the interrupted BFS lease
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: |
+          PYTHONPATH=scripts/vast_bfs python3 - <<'PY'
+          from provider import API,VAST,release,RESERVE
+          import os,time
+          release(API(VAST,os.environ.pop("VAST_API_KEY")),"mgbfs-52146385253-dd1c31350829",time.time()+RESERVE)
+          PY
