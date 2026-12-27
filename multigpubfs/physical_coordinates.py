@@ -346,6 +346,15 @@ class AffineProgramCost:
 
 
 @dataclass(frozen=True)
+class AffineOwnerCost:
+    """Logical crossings over one expansion of the full coordinate box."""
+
+    total: int
+    exact: bool
+    guaranteed_local_labels: int
+
+
+@dataclass(frozen=True)
 class AffineLayoutPlan:
     coordinates: object
     transform: tuple
@@ -354,8 +363,8 @@ class AffineLayoutPlan:
     word_axes: tuple
     lane_axes: tuple
     tile_axes: tuple
-    baseline_cost: AffineLayoutCost | AffineProgramCost
-    selected_cost: AffineLayoutCost | AffineProgramCost
+    baseline_cost: AffineLayoutCost | AffineProgramCost | AffineOwnerCost
+    selected_cost: AffineLayoutCost | AffineProgramCost | AffineOwnerCost
     candidate_count: int
     search_stop_reason: str
     hardware_key: str
@@ -363,18 +372,24 @@ class AffineLayoutPlan:
     native_lowering: str = "PENDING_EXPLICIT_LAYOUT_ABI"
     measured_speed_status: str = "UNVERIFIED"
 
-    def native_request(self, canonical_certificate, *, cyclic_owner_world=None, deadline=None, check=None):
+    def native_request(self, canonical_certificate, *, cyclic_owner_world=None, deadline=None, check=None,
+                       matrix_bridge=None):
         """Bind an explicit layout to the current native canonical hull ABI.
 
         Native must independently recompute this digest and prove Q/ownership.
-        Producing a request changes neither execution nor speed status. The
-        factored matrix host codec has no matching physical native ABI yet.
+        A factored matrix also needs its proved physical projection and
+        reconstruction. Bind those to the same canonical source via the bridge.
         """
         changed = self.coordinates
         source = changed.source if isinstance(changed, AffineBasisCoordinates) else changed
-        if (not isinstance(source, AffineCoordinates)
-                or source.adapter_kind not in ("matrix-left-gx", "cyclic-complete-local-tables", "permutation-symbols")
-                or source.matrix_structure is not None):
+        if not isinstance(source, AffineCoordinates):
+            raise ValueError("AFFINE_LAYOUT_NATIVE_SOURCE_UNAVAILABLE")
+        if matrix_bridge is None:
+            if (source.adapter_kind not in ("matrix-left-gx", "cyclic-complete-local-tables", "permutation-symbols")
+                    or source.matrix_structure is not None):
+                raise ValueError("AFFINE_LAYOUT_NATIVE_SOURCE_UNAVAILABLE")
+        elif (matrix_bridge.coordinates is not source or source.adapter_kind != "matrix-structural"
+              or source.matrix_structure is None):
             raise ValueError("AFFINE_LAYOUT_NATIVE_SOURCE_UNAVAILABLE")
         width = len(source.basis)
         if not 1 <= width <= 63 or not 1 < source.domain < 1 << 64:
@@ -391,6 +406,10 @@ class AffineLayoutPlan:
         def encode(value):
             return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
+        if matrix_bridge is not None:
+            physical = matrix_bridge.certificate()
+            expected.update(matrix_structure=physical["matrix_structure"],
+                            device_metadata_words=len(matrix_bridge.device_metadata))
         try:
             certificate = encode(canonical_certificate)
         except (TypeError, ValueError) as error:
@@ -481,6 +500,16 @@ def native_layout_certificate(canonical, changed, request, world):
     )
 
 
+def _native_layout_work(source):
+    """Match AffineRank::with_layout, including its identity shortcut."""
+    width = len(source.basis)
+    identity = _identity(width)
+    active = sum(move != identity for move in source.M)
+    work = width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
+    if work > 2_000_000:
+        raise AffineBudgetExceeded("BITMAP_AFFINE_LAYOUT_WORK_LIMIT")
+
+
 def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadline=None, check=None,
                          strategy="image"):
     """Compress the row program of u' = Q M Q^-1 u + Q c.
@@ -501,12 +530,9 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
     local, words, lanes, tiles = hardware.axes(width)
     identity = _identity(width)
     active = sum(move != identity for move in source.M)
-    if not active or len(local) < 2:
+    if (not active and (prime == 2 or strategy == "dual")) or len(local) < 2:
         raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
-    # Match the native layout validator's independent arithmetic budget.
-    native_work = width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
-    if native_work > 2_000_000:
-        raise AffineBudgetExceeded("BITMAP_AFFINE_LAYOUT_WORK_LIMIT")
+    _native_layout_work(source)
     budget = _Budget(maximum_work, deadline, check)
 
     def cost(coordinates):

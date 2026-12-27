@@ -399,8 +399,10 @@ AFFINE_LAYOUT_COORDINATES = tuple(
 # The shape of this registry does not depend on the graph or the device name.
 _AFFINE_BASIS_ALTERNATIVES = {
     (codec.canonical_candidate, objective): replace(codec, candidate=codec.candidate + "_" + objective)
-    for codec in AFFINE_LAYOUT_COORDINATES if codec.worker_value != "matrix-structural"
-    for objective in ("moves", "dual", "owner")
+    for codec in AFFINE_LAYOUT_COORDINATES
+    # The original structural layout identifier belongs to the central extension.
+    for objective in (("image", "sources", "moves", "dual", "owner")
+                      if codec.worker_value == "matrix-structural" else ("moves", "dual", "owner"))
 }
 
 
@@ -1547,15 +1549,11 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
     if canonical is None:
         return canonical
     layout_status = {}
-    if structural:
-        layout = _automatic_central_layout(
-            graph, preset, bridge, capabilities, env, ranks, save_all_states, layout_status, deadline)
-    else:
-        layout = _automatic_affine_layout(
-            graph, preset, codec, coordinates, certificate, capabilities, env, ranks,
-            direct=direct, save_all_states=save_all_states, diagnostics=layout_status,
-            deadline=deadline, topology=topology,
-        )
+    layout = _automatic_affine_layout(
+        graph, preset, codec, coordinates, certificate, capabilities, env, ranks,
+        direct=direct, save_all_states=save_all_states, diagnostics=layout_status,
+        deadline=deadline, topology=topology, bridge=bridge,
+    )
     if diagnostics is not None:
         diagnostics["layout_proposal"] = layout_status
         diagnostics.setdefault("plans_excluded", {}).update(layout_status.get("plans_excluded", {}))
@@ -1633,28 +1631,49 @@ def _automatic_central_layout(graph, preset, bridge, capabilities, env, ranks,
 
 def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canonical_certificate,
                              capabilities, env, ranks, *, direct, save_all_states, diagnostics,
-                             deadline=None, topology=None):
+                             deadline=None, topology=None, bridge=None):
     """Offer independent, proved physical objectives. No conversion to seconds."""
     from .affine_coordinates import _identity
 
     width = len(coordinates.basis)
     identity = _identity(width)
     delta = any(matrix != identity for matrix in coordinates.M)
-    objectives = ["image", "dual"] if delta else ["sources", "moves"]
+    objectives = ["central"] if bridge is not None else []
+    if delta:
+        objectives += ["image", "dual"]
+    elif coordinates.prime == 2:
+        objectives += ["sources", "moves"]
+    else:
+        # Odd-field translations have explicit sparse bias entries.
+        objectives.append("image")
     world = len(ranks)
-    if (not delta and coordinates.prime == 2 and 1 < world <= 128
-            and not world & (world - 1) and world < coordinates.domain
+    if (1 < world <= 128 and world < coordinates.domain
             and capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is True):
         objectives.append("owner")
     plans, seen, results = [], {}, {}
     for objective in objectives:
         status = results[objective] = {}
-        plan = _affine_layout_objective(
-            graph, preset, canonical_codec, coordinates, canonical_certificate, capabilities,
-            env, ranks, direct=direct, save_all_states=save_all_states, diagnostics=status,
-            deadline=deadline, topology=topology, objective=objective, seen=seen)
+        if objective == "central":
+            plan = _automatic_central_layout(
+                graph, preset, bridge, capabilities, env, ranks, save_all_states, status, deadline)
+        else:
+            plan = _affine_layout_objective(
+                graph, preset, canonical_codec, coordinates, canonical_certificate, capabilities,
+                env, ranks, direct=direct, save_all_states=save_all_states, diagnostics=status,
+                deadline=deadline, topology=topology, objective=objective, bridge=bridge)
         if plan is not None:
-            plans.extend((plan, *plan.alternatives))
+            # The same Q can expose additional operators. Deduplicate only
+            # identical transformed coordinates *and* matching control arms.
+            transform = tuple(map(tuple, plan.recipe.certificate["layout"]["transform"]))
+            for arm in (plan, *plan.alternatives):
+                key = (transform, arm.recipe.coordinate_control)
+                if key in seen:
+                    status["candidate_recipes"].pop(arm.recipe.candidate)
+                    continue
+                seen[key] = objective
+                plans.append(replace(arm, alternatives=()))
+            if not status["candidate_recipes"]:
+                status.update(status="EXCLUDED", reason="IDENTICAL_TRANSFORMATION", equivalent_to=seen[key])
         if status.get("reason") == "AFFINE_COMPILE_DEADLINE":
             break
     first = next((value for value in results.values() if value.get("status") == "CANDIDATE"),
@@ -1673,7 +1692,7 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
 
 def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canonical_certificate,
                              capabilities, env, ranks, *, direct, save_all_states, diagnostics, deadline,
-                             topology, objective, seen):
+                             topology, objective, bridge=None):
     from time import monotonic
 
     started = monotonic()
@@ -1695,7 +1714,9 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
         remaining //= coordinates.prime
     width = len(coordinates.basis)
     identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
-    delta_program = any(matrix != identity for matrix in coordinates.M)
+    delta_program = objective in ("image", "dual")
+    owner_program = objective == "owner" and (remaining != 1 or coordinates.prime != 2
+                                              or any(matrix != identity for matrix in coordinates.M))
     cyclic_world = None
     if objective == "owner":
         cyclic_world, owner_count = world, 0
@@ -1721,7 +1742,10 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
     hardware_key = sha256(json.dumps(hardware_description, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     hardware = AffineLayoutHardware(owner_axes=tuple(range(owner_count)), hardware_key=hardware_key)
     try:
-        if delta_program:
+        if owner_program:
+            from .affine_owner_coordinates import compile_owner_layout
+            layout = compile_owner_layout(coordinates, hardware, world, deadline=deadline)
+        elif delta_program:
             if _binary_generation_available(canonical_certificate, capabilities, env):
                 program = affine_binary_program
             elif _sparse_generation_available(canonical_certificate, capabilities, env):
@@ -1735,14 +1759,16 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
                                                 owner_count=world.bit_length() - 1)
         if layout.transform == identity:
             return reject("NO_NONIDENTITY_MODEL_PROPOSAL", search_stop_reason=layout.search_stop_reason)
-        if layout.transform in seen:
-            return reject("IDENTICAL_TRANSFORMATION", equivalent_to=seen[layout.transform])
         # A change of basis can leave every transition unchanged while
         # permuting frontier addresses. Only a proven identical Q is merged.
         # The helper independently proves Q/Qinv and canonical binding and owns
         # the only native request serializer, including its 24KiB UTF8 bound.
-        request = layout.native_request(canonical_certificate, cyclic_owner_world=cyclic_world, deadline=deadline)
+        request = layout.native_request(canonical_certificate, cyclic_owner_world=cyclic_world,
+                                        deadline=deadline, matrix_bridge=bridge)
         certificate = native_layout_certificate(canonical_certificate, layout.coordinates, json.loads(request), world)
+        if bridge is not None:
+            # Same extra Q descriptor as _structural_layout_certificate at replay.
+            certificate["device_metadata_words"] += width * width
     except AffineBudgetExceeded as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED")
     except ValueError as error:
@@ -1762,7 +1788,13 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
     )
     if cyclic_world is not None:
         proposal.update(owner_mode="cyclic_rank", owner_world=world, owner_reassignment_possible=True)
-    if delta_program:
+    if owner_program:
+        proposal.update(model_target="AFFINE_CYCLIC_OWNER_CUT", scope="FULL_COORDINATE_DOMAIN",
+                        labelled_arcs=coordinates.domain * len(coordinates.M),
+                        crossing_count="EXACT" if layout.selected_cost.exact else "UPPER_BOUND",
+                        before_guaranteed_local_labels=layout.baseline_cost.guaranteed_local_labels,
+                        after_guaranteed_local_labels=layout.selected_cost.guaranteed_local_labels)
+    elif delta_program:
         proposal.update(canonical_program_mode=layout.baseline_cost.mode,
                         proposed_program_mode=layout.selected_cost.mode)
     else:
@@ -1785,11 +1817,10 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
     plan = _coordinate_dense_catalog(
         graph, preset, codec, changed, capabilities, env, ranks, direct=direct,
         save_all_states=save_all_states, diagnostics=diagnostics, certificate=certificate,
-        request=request, proposal=proposal, metadata_bytes=4 * width * width,
+        request=request, proposal=proposal,
+        metadata_bytes=4 * width * width + (bridge.metadata_floor_bytes if bridge is not None else 0),
         storage_refusal="AFFINE_LAYOUT_PLANES_AND_METADATA_EXCEED_RANK_VRAM",
     )
-    if plan is not None:
-        seen[layout.transform] = objective
     return plan
 
 
