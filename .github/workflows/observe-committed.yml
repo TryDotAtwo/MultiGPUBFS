@@ -1,0 +1,47 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-trade3dev88-8155cc42e335']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          PYTHONPATH=".:tests" python3 - <<'PY'
+          import hashlib,tarfile,io,urllib.request,json
+          
+          for label,(url,digest) in {"p85c":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/8d977a9d643e3f7335b276bff6ea7fccb6941e28/runs/portability-52049455173/observation.tar.gz","0014b7d249ecd1e062bb5fbc0a073e005090c9b73cfc95e23315a1cc0dfbcf51"],"p88r3":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/9e154664fc5dc0bb3a992ee8ae0f06c18fc6371b/runs/portability-52081531736/observation.tar.gz","424d13935a1327b74298c1634d91174a94b766f48606b3c46097c0aff800282a"]}.items():
+              data=urllib.request.urlopen(url,timeout=75).read()
+              assert hashlib.sha256(data).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  rows=json.load(tf.extractfile("comparison.json"))
+                  print("FILES", label,tf.getnames()[:15])
+              for name,row in rows.items():
+                  if row.get("status")!="COMPLETE":continue
+                  e=row['execution_selection']
+                  for a in e.get('attempts',[]):
+                      print("TRIAL",label,name,a['candidate'],{k:a.get(k) for k in ("requested_route_batch","admitted_batches","last_depth","native_seconds","wall_seconds","pilot_admission_wall_seconds","reason")})
+                  for k,v in e.get('resident_layout_decisions',{}).items():
+                      print("LAYOUT",label,name,k,json.dumps(v)[:1000])
+                  for a in e.get("resident_experiments",[]):
+                      print("RESIDENT",label,name, {k:v for k,v in a.items() if k not in ("offer","other","matched_rates")})
+                      print("OFFERS",label,name,json.dumps(a.get("offer"))[:1850])
+                      print("PAIRS",label,name,json.dumps(a.get("matched_rates"))[:600])
+                  print("RANK_TIMES", label,name, {k:v for k,v in row['segment_memory_by_rank'][0].items() if any(s in k for s in ("_ns", "queue_batch","congestion","stall")) and type(v) in (int,float) and v})
+                  with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                      hw=json.load(tf.extractfile("hardware.json"))
+                  print("CLASS",label,name, list(hw)[:12],str(hw.get("gpu",hw.get("gpus",None)))[:250])
+          PY
+          git grep -n 'states_sha256' -- crates/mgbfs-runtime/src/generic_distributed_run.rs crates/mgbfs-runtime/src/*report* multigpubfs/ | cut -c1-195 | head -45 || true
+          git grep -n 'path_queue::plan\|heterogeneous_plans_with_history_memory(' -- crates | cut -c1-195
