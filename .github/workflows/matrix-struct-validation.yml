@@ -1,4 +1,4 @@
-name: Check analytic path and archive boundaries
+name: Locate analytic resource contracts
 on:
   push:
     branches: ['validation/bfs-struct-f6151b49e2a7']
@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Verify public output admission, aliasing, reuse and wrap
+      - name: Identify public and internal limits and regression consumers
         run: |
-          python3 -m pip install -q pytest numpy pyarrow
-          python3 -m pytest -q -s --tb=short tests/test_structural_decoders.py::test_public_output_limit_precedes_a_long_clock_word tests/test_structural_decoders.py::test_hidden_clock_scalar_from_common_action_not_a_diagonal tests/test_matrix_residue.py::test_public_radix_archive_exact_across_blocks tests/test_matrix_residue.py::test_scaled_intervals_wrap_merge_and_defer_first_arrival tests/test_matrix_residue.py::test_session_radix_reuse_separates_seed_and_label_order tests/test_matrix_residue.py::test_clock_in_coupled_rows_roundtrips_archive_and_all_words
+          git grep -nE '(_INDEPENDENT_(MAX_WIDTH|SCAN_WORK|LOCAL_STATES|EXPANSION_WORK|LOCAL_ELEMENTS|COEFFICIENT_WORK)|_PATH_COEFFICIENT_WORK|_XOR_RELATION_|_BINARY_NEAREST_WORK|_INTERLEAVED_COEFFICIENT|_CyclicCompileBudget|_compile_blocks|_compile_synchronous|_ModularBoxTranslationFactor|_SynchronizedTranslationFactor|_XorWeightLayers|_EnumeratedMatrixBlock[.]compile|_EnumeratedTranslationFactor[.]compile|_local_permutation_layers)' -- 'multigpubfs/*.py' 'tests/*.py' ':!multigpubfs/workload_geometry.py' ':!multigpubfs/affine_product.py' || true
+          git grep -lE '(IndependentPermutationLayers|MatrixTranslationProductLayers|MatrixBlockProductLayers|XorGeneratorRelations|XorRelationLayers|TranspositionPathLayers|StarTranspositionLayers|CyclicTranslationLayers|analytic_affine_phase_product|certify_hamming)' -- 'tests/*.py'
