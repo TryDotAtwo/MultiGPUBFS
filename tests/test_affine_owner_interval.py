@@ -43,7 +43,7 @@ def test_crossing_inequalities_include_wrap_skew_dependent_rows_and_label_multip
         assert forecast["labelled_arcs"] == domain * len(maps)
 
 
-def _catalog(preset, *, interval=True):
+def _catalog(preset, *, interval=True, joint=False):
     d, q = 4, 53
     unit = [int(i == j) for i in range(d) for j in range(d)]
     moves = []
@@ -61,6 +61,9 @@ def _catalog(preset, *, interval=True):
     ), True)
     if interval:
         features[memory.BITMAP_AFFINE_INTERVAL_ABI] = True
+    if joint:
+        features[memory.BITMAP_AFFINE_INTERVAL_LAYOUT_ABI] = True
+        features[memory.BITMAP_AFFINE_LAYOUT_ABI] = True
     diagnostics = {}
     arm = memory.automatic_affine_coordinates(
         graph, preset, features, {}, {}, lambda: [dict(free_bytes=12 << 30)] * 2,
@@ -101,11 +104,13 @@ def test_layout_value_charges_replay_and_distinguishes_domain_from_remaining_wor
     ("balanced", "route_timeout"), ("balanced", "route_drift"), ("balanced", "route_no_resize"),
     ("balanced", "route_slow"), ("balanced", "program_both"), ("balanced", "program_tight"),
     ("balanced", "program_drift"), ("balanced", "program_reverse"), ("balanced", "program_timeout"),
-    ("balanced", "program_loses"),
+    ("balanced", "program_loses"), ("balanced", "basis_recovers"), ("balanced", "basis_trails"),
+    ("balanced", "basis_timeout"), ("balanced", "basis_receipt"),
 ])
 def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkeypatch, preset, issue):
     graph = _binary_graph()
-    catalog = _catalog(preset)
+    joint = str(issue).startswith("basis_")
+    catalog = _catalog(preset, joint=joint)
     arithmetic = str(issue).startswith("program_")
     if str(issue).startswith("route_"):
         # Exercise the original width-only portfolio on a runtime
@@ -115,6 +120,9 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
     if preset == "maxmemory":
         control += "_sparse_normal_geometry"
     partner = next(k for k in catalog if memory.DENSE_LAYOUT_CONTROLS.get(k) == control)
+    transformed = next((k for k in catalog if memory.DENSE_LAYOUT_CONTROLS.get(k) == partner), None)
+    if joint:
+        assert transformed
     arms = ("current", *catalog, "other")
     domain = catalog[control].rank_domain
     recipes = {key: item.recipe.evidence() for key, item in catalog.items()}
@@ -137,7 +145,7 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
             raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
         batch = route_batch or 512
         calls.append(key)
-        assert key in (control, partner) or changed
+        assert key in (control, partner, transformed) or changed
         if hash_row_ceiling is not None:
             assert depth >= 16 and hash_row_ceiling == 1 << 15
             depth = 16
@@ -174,6 +182,16 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
             if issue == "unmatched_program":
                 ranks[0].pop(recipe["generation_operator"]["receipt_field"])
             seconds = 1.5 if issue == "slower" else .6
+        if joint and key == partner:
+            # A lost parent remains a legitimate control for its descendants.
+            seconds = .6 if issue == "basis_timeout" else 1.5
+        if joint and key == transformed:
+            if issue == "basis_timeout":
+                raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
+            if issue == "basis_receipt":
+                ranks[-1]["bitmap_affine_coordinates"] = recipes[partner]["coordinate_certificate"]
+            # 1.2 beats the immediate reference but loses to the incumbent.
+            seconds = 1.2 if issue == "basis_trails" else .5
         if wide:
             seconds *= 1.1 if issue == "route_slow" else .7
         if changed:
@@ -226,13 +244,24 @@ def test_bound_reuses_canonical_prefix_and_requires_actual_matched_layout(monkey
         assert opt["promoted"] == (issue == "route_gain"), opt.get("reason")
         assert widths[:2] == [None, None]
         assert widths[2:] == [1 << 14] * (1 if issue == "route_timeout" else 2)
+    elif joint:
+        assert calls == [control, partner, transformed], result.get("resident_layout_offers")
+        assert result["resident_layout_offers"][-1]["control"] == partner
+        assert result["resident_layout_offers"][-1]["incumbent"] == (
+            partner if issue == "basis_timeout" else control)
     else:
         assert calls == [control, partner], result.get("resident_layout_offer")
-    assert winner == (control if issue and not adaptive else partner), result.get("coordinate_layout_comparisons")
+    expected = (transformed if issue == "basis_recovers" else
+                partner if issue == "basis_timeout" else control if issue and not adaptive else partner)
+    assert winner == expected, result.get("coordinate_layout_comparisons")
     assert result["status"] == "FIXED_DOMAIN_CAPACITY" and result["speed_status"] == "UNVERIFIED"
     require_native_selection(result, dict.fromkeys(arms, True))
     production = launch(winner, None, 20, None, route_batch=1 << 14 if issue in ("route_gain", "program_both") else None)
     assert selection.confirms_execution(result, production)
+    if issue == "basis_recovers":
+        assert result["resident_layout_decisions"][winner]["matched_rates"]["improves"]
+        result["dense_plan_recipes"][winner]["coordinate_request_digest"] = "0" * 64
+        assert not selection.confirms_execution(result, production)
     if issue == "route_gain":
         production["segment_memory_by_rank"][0]["actual_queue_capacity"] -= 1
         assert not selection.confirms_execution(result, production)
