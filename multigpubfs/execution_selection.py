@@ -2631,10 +2631,18 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
             return None
         proof = expected.get("layout")
         if codec.canonical_candidate and codec.worker_value == "matrix-structural":
-            if (not isinstance(proof, dict) or expected.get("adapter") != "matrix-structural"
-                    or recipe.get("coordinate_plan") != candidate
-                    or recipe.get("generation") != "direct" or pull
-                    or not isinstance(operator, dict) or operator.get("key") != "affine-binary-v1"):
+            # The structure certificate proves the coordinate transform.
+            # Rank action, generation operator and expansion are separate
+            # axes. Check the registered executable combination, including
+            # all-rank program equality verified above.
+            if (not isinstance(proof, dict) or expected.get("adapter") != codec.worker_value
+                    or template is None or recipe.get("coordinate_plan") != candidate
+                    or template.expansion != recipe.get("expansion_policy", "push")
+                    or template.frontier_bits != recipe["frontier_bits"]
+                    or template.grouped_pull != grouped
+                    or recipe.get("generation") not in ("direct", "materialized")
+                    or template.generation is not None and recipe.get("generation") != template.generation
+                    or (None if operator is None else definition) != template.operator):
                 return None
             canonical = proof.get("canonical")
             if (not isinstance(canonical, dict) or canonical.get("adapter") != "matrix-structural"
@@ -2785,6 +2793,17 @@ def _archive_quota_prefix(report):
                 rank_budgets_bytes=quotas, state_width=width)
 
 
+def _owned_layout_answer(selection, key):
+    """A completed, privately held result never authorizes replay of Q."""
+    return (selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED"
+            and selection.get("completed_candidate") == key and not selection.get("reused")
+            and selection.get("scope") == "FULL_BFS" and selection.get("speed_status") == "UNVERIFIED"
+            and selection.get("requested_result_contract") == "LAYER_COUNTS"
+            and selection.get("final_round_skipped") == "RETAINED_EXACT_COUNTS"
+            and key in DENSE_LAYOUT_CONTROLS and key not in DENSE_COORDINATE_PULL_CONTROLS
+            and bool((selection.get("dense_plan_recipes", {}).get(key) or {}).get("coordinate_request_digest")))
+
+
 def confirms_execution(selection, report):
     """Check a production result against the recorded pilot before reuse."""
     actual = tuple(report["layer_sizes"])
@@ -2795,7 +2814,10 @@ def confirms_execution(selection, report):
         comparison = selection.get("coordinate_pull_comparisons", {}).get(selected)
         if not isinstance(comparison, dict) or comparison.get("control") != DENSE_COORDINATE_PULL_CONTROLS[selected]:
             return False
-    if selected in DENSE_LAYOUT_CONTROLS:
+    if selected in DENSE_LAYOUT_CONTROLS and not (
+            _owned_layout_answer(selection, selected)
+            and selection.get("production_result_source") == "COMPLETED_UNRATED_LOCAL_PILOT"
+            and selection.get("selected_cyclic_phase_rank")):
         comparison = selection.get("coordinate_layout_comparisons", {}).get(selected)
         if (not isinstance(comparison, dict)
                 or comparison.get("control") != _layout_control(selected, selection.get("candidates", ()))):
@@ -3544,7 +3566,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
-                     pressure_screen=None, retained_screen=None, screen_width=None,
+                     pressure_screen=None, retained_screen=None, screen_width=None, ready_counts=None,
                      capacity_screen=False, reference_storage=None,
                      hash_stop_supported=False, capacity_direct=None, route_batch=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
@@ -3643,7 +3665,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if not isinstance(comparison, dict) or comparison.get("control") != DENSE_COORDINATE_PULL_CONTROLS[selected]:
                 control = DENSE_COORDINATE_PULL_CONTROLS[selected]
                 selected = result["selected"] = control if control in candidates else base
-        if selected in DENSE_LAYOUT_CONTROLS:
+        if selected in DENSE_LAYOUT_CONTROLS and not _owned_layout_answer(result, selected):
             comparison = result.get("coordinate_layout_comparisons", {}).get(selected)
             control = _layout_control(selected, candidates)
             if not isinstance(comparison, dict) or comparison.get("control") != control:
@@ -4880,6 +4902,28 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["comparison_excluded"] = "PULL_NOT_EXERCISED"
                 continue
             reports[candidate] = attempt
+            # A one-shot counts request has zero remaining traversal loss
+            # once a publishable exact answer exists. It need not prove a
+            # speed ordering. Preserve separate control requirements for
+            # adapting, archiving, caching or rating a recipe.
+            if (ready_counts is not None and complete and not held_contract
+                    and not attempt.get("comparison_excluded") and not previous
+                    and "external_trial" not in report and report.get("state_archive") is None
+                    and _seconds(attempt.get("native_seconds"))
+                    and (admission_only_execution_eligible(candidate) or candidate in DENSE_LAYOUT_CONTROLS)):
+                pending = list(order[index + 1:])
+                proposed = dict(evidence, scope="FULL_BFS", requested_result_contract="LAYER_COUNTS",
+                                status="COMPLETION_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED",
+                                completed_candidate=candidate, completed_candidate_geometry=geometry,
+                                completed_candidate_layer_sizes=list(sizes), matched_layer_sizes=list(sizes),
+                                matched_depth=len(sizes)-1, matched_states=sum(sizes),
+                                final_round_skipped="RETAINED_EXACT_COUNTS",
+                                screening_deferred_candidates=pending,
+                                pilot_value=dict(reason="ZERO_REMAINING_TRAVERSAL", selected=candidate,
+                                                 remaining_bfs_seconds=0., avoided_round=pending))
+                chosen, ready = finish(candidate, proposed)
+                if chosen == candidate and ready_counts(ready):
+                    return chosen, ready
             if (retained_screen is not None and complete and index + 1 < len(order)
                     and base in reports and len(reports) >= 2 and not leading
                     and not pressure_screen and not product_screen and not pull_cohort
@@ -6521,6 +6565,12 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                    pilot_directory=pilot_directory, save_all_states=save_all_states, capture_archive=capture_archive,
                    capture_counts=capture_counts, direct_enumerated=direct_enumerated, reference_prefix=reference_prefix)
     started = monotonic()
+    # Only the caller owning the immutable output may close the decision.
+    # A benchmark callback with measurements alone is not a result holder.
+    if (preset == "balanced" and not save_all_states and not admitted_fallback
+            and capture_counts is not None and retained_counts is not None
+            and pilot_depth is None):
+        options["ready_counts"] = retained_counts
     # An explicit capacity comparison must retain the other measured
     # arms even if the first launch happens to exhaust the graph.
     if preset == "maxmemory" and not save_all_states and pilot_depth is not None and len(candidates) > 1:
@@ -7137,6 +7187,14 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),
     )
+    if final.get("final_round_skipped") == "RETAINED_EXACT_COUNTS":
+        for trial in screening["attempts"]:
+            prior = trial.get("layer_sizes") or trial.get("checkpoint_layer_sizes")
+            if prior:
+                _check_prefix(tuple(final["matched_layer_sizes"]), True, tuple(prior), trial.get("scope") == "FULL_BFS")
+        return selected, dict(final, candidates=list(candidates), screening=screening, final_round=final,
+                              attempts=[*screening["attempts"], *final["attempts"]],
+                              seconds=monotonic() - started)
     if final.get("final_round_skipped") in (_EXTERNAL_RECOVERY, _EXTERNAL_ARCHIVE_RECOVERY, "COMPLETE_FIXED_DOMAIN"):
         return selected, dict(final, candidates=list(candidates), screening=screening, final_round=final,
                               attempts=[*screening["attempts"], *final["attempts"]],

@@ -6502,3 +6502,45 @@ def test_unknown_work_exposure_follows_reachable_work_and_receipt_cap():
     # A restriction on the first probe is independent of the work to solve.
     for allowed in (lo, open_domain - 1, open_domain, 64):
         assert _uncertain_work_depth(sizes, 2, allowed, horizon=64) == min(allowed, open_domain)
+
+
+def test_one_shot_stops_on_retained_completion_after_partial_controls(tmp_path):
+    """The second round need not relaunch peers to price an answer we own."""
+    from contextlib import ExitStack
+    from hashlib import sha256
+    from multigpubfs import execution_selection
+    from multigpubfs.production_selection import LocalPilotResult
+
+    cap = execution_selection._PILOT_DEPTH
+    graph = _binary_graph(cap - 1)
+    calls = []
+    with ExitStack() as stack:
+        pilot = LocalPilotResult(stack, tmp_path / "out")
+
+        def launch(key, target, depth, end):
+            calls.append((key, depth))
+            target.mkdir()
+            if depth < cap:
+                report = _prefix_report(depth, 0.25 if key == "ready" else 0.5)
+            elif key == "current":
+                raise ProfileBudgetExpired("pilot deadline")
+            else:
+                assert key == "ready"
+                data = b'{"terminal":[]}'
+                (target / "states.json").write_bytes(data)
+                report = dict(_prefix_report(cap-1, 0.75), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                              graph_digest=graph.digest(), states_sha256=sha256(data).hexdigest())
+            pilot.capture(key, target, report, layout_graph=graph)
+            return report
+
+        key, proof = choose_execution(
+            graph, ("current", "ready", "alternative"), "balanced", monotonic() + 100, launch,
+            capture_counts=pilot.confirm_direct_counts, retained_counts=pilot.can_publish_counts)
+        assert calls[-1] == (key, cap) == ("ready", cap)
+        assert proof["pilot_value"]["remaining_bfs_seconds"] == 0.
+        assert proof["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+        assert proof["speed_status"] == "UNVERIFIED"
+        assert "compared_seconds" not in proof
+        assert pilot.can_publish_counts(proof)
+        assert pilot.publish(proof)["layer_sizes"] == _layers(cap-1)
+        assert proof["production_result_source"] == "COMPLETED_UNRATED_LOCAL_PILOT"

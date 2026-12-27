@@ -172,7 +172,17 @@ class ColdHistoryBudgetTests(unittest.TestCase):
                 def observe():
                     return cold_history_inventory(scratch, proc, medium="tmpfs")
 
-                original = observe()
+                policy = root / "shmem_enabled"
+                with patch("multigpubfs.host_memory._SHMEM_POLICY", policy):
+                    policy.write_text("always [force] never")
+                    self.assertIsNone(observe())
+                    policy.write_text("force [never]")
+                    original = observe()
+                    with patch("multigpubfs.host_memory.os.sysconf", return_value=65536):
+                        large_pages = observe()
+                    self.assertEqual(large_pages["tmpfs_page_reserve_bytes"], (64 + 2) * 65536)
+                    limited = dict(large_pages, tmpfs_bytes=2 * 4 * (1 << 20))
+                    self.assertFalse(tmpfs_history_budgets([limited]))
                 budgets = tmpfs_history_budgets([original] * 2, external=True)
                 self.assertEqual(len(budgets), 2)
                 self.assertEqual(budgets[0].tmpfs_cgroup_identity, original["tmpfs_cgroup_identity"])

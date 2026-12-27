@@ -353,11 +353,9 @@ class Cluster:
         return job
 
     def inventory(self, native, env, device, *, timeout=60):
+        from .generic_session import resident_inventory
         worker = self._worker(native, env, device)
-        job = worker.submit("inventory", [], env)
-        if job.wait(timeout):
-            raise RuntimeError(f"CLUSTER_RESIDENT_INVENTORY_FAILED: {job.response!r}")
-        return job.response["result"]
+        return resident_inventory([worker], env, timeout, failure="CLUSTER_RESIDENT_INVENTORY_FAILED")[0]
 
     def _local_device(self):
         return _local_cuda_device(self.placement.local_rank, os.environ)

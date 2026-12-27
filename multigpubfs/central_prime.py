@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from time import monotonic, perf_counter
 
-from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _prime
+from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _check_map_storage, _prime
 
 
 def _digits(rank, width, p):
@@ -140,6 +140,7 @@ def _compile(coords, budget):
     _prime(p, budget)
     span = _Span(n, p, budget)
     places = tuple(p**i for i in range(n))
+    _check_map_storage(n, len(coords.labels), budget)
     differences, updates = [], []
     for matrix, bias in zip(coords.move_linear, coords.move_deltas, strict=True):
         budget.charge(n*n)
@@ -181,12 +182,17 @@ def _compile(coords, budget):
     # (p odd, D^2=0), so inverses are positive words. Independent constants
     # spanning Z and the verified quotient basis suffice for full reachability.
     commutators = _Span(z, p, budget)
+    # B(g,h) = L_g a_h - L_h a_g is alternating and bilinear in (a,L).
+    # Each label is a combination of quotient axes plus a vector with a=0.
+    # Two such residuals pair to zero. All commutators therefore lie in
+    # the span of label-axis pairs, including labels with dependent a.
     for g, left in enumerate(rows):
-        for h in range(g):
-            budget.charge(2*z*(n-z))
-            a = _apply(left, projections[h], p)
-            b = _apply(rows[h], projections[g], p)
-            commutators.insert(tuple((x-y) % p for x, y in zip(a, b)))
+        for j, h in enumerate(axes):
+            if g == h:
+                continue
+            budget.charge(z*(1+n-z))
+            right = _apply(rows[h], projections[g], p)
+            commutators.insert(tuple((row[j]-value) % p for row, value in zip(left, right)))
             if len(commutators.columns) == z:
                 break
         if len(commutators.columns) == z:
@@ -198,11 +204,11 @@ def _compile(coords, budget):
 
 def compile_prime_central_extension(coords, *, deadline=None):
     """Compile an odd-prime plan within the central traversal's perf_counter deadline."""
-    if not isinstance(coords, AffineCoordinates) or coords.prime <= 2 or not 1 <= len(coords.basis) <= 256:
+    if not isinstance(coords, AffineCoordinates) or coords.prime <= 2 or not coords.basis:
         return None
     end = None if deadline is None else monotonic() + (deadline - perf_counter())
     try:
-        return _compile(coords, _Budget(4_000_000, end, None))
+        return _compile(coords, _Budget(None, end, None))
     except AffineBudgetExceeded:
         return None
     except ValueError as exc:

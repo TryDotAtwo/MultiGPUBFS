@@ -993,7 +993,12 @@ impl AffineRank {
             .map(|&pivot| (x[pivot] + self.prime - self.origin[pivot]) % self.prime)
             .collect();
         let digits = if let Some(layout) = &self.layout {
-            matvec(&layout.transform, &digits, self.prime, &mut Budget::default())?
+            matvec(
+                &layout.transform,
+                &digits,
+                self.prime,
+                &mut Budget::default(),
+            )?
         } else {
             digits
         };
