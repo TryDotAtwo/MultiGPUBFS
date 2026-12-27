@@ -158,6 +158,43 @@ def _segmented_deep_prefix_candidates(pilots):
  excluded=[dict(p,completed_depth=len(p['layer_seconds']),minimum_comparable_depth=threshold,reason='SHORT_COMMON_PREFIX_RELATIVE_TO_BEST_COMPLETED_DEPTH') for p in pilots if len(p['layer_seconds'])<threshold]
  return deep,excluded
 
+def _segment_proposals(geometry, plan, inventory, fixed, forced):
+ """Structural contrasts only. Native admission and timing decide feasibility and speed."""
+ from .shard_policy import MAX_LOGICAL_SHARDS
+ # Segment owner stream ABI. One lane cannot schedule more concurrent
+ # owners than there are shards. Device SM counts are proposals, not caps.
+ lane_limit=64
+ floor=geometry['admitted_shards']
+ ceiling=min(MAX_LOGICAL_SHARDS,geometry['minimum_shard_segment_budget'])
+ if fixed is not None and forced and forced>fixed:
+  raise ValueError('SEGMENTED_FIXED_SHARDS_LANES_CONFLICT')
+ if fixed is None and forced and forced>ceiling:
+  raise RuntimeError('SEGMENTED_LANES_EXCEED_SHARD_STORAGE_BUDGET')
+ sms=list(dict.fromkeys(r['sm_count'] for r in inventory or ()
+                         if type(r.get('sm_count')) is int and r['sm_count']>0))
+ rows=geometry['estimated_peak_bank_rows_per_rank']
+ target=geometry['target_rows_per_shard']
+ need=(rows+target-1)//target
+ # Include the unrounded storage crossover. Skew and lazy allocation make
+ # the balanced occupancy estimate a proposal, never a feasibility floor.
+ widths=[fixed] if fixed is not None else list(dict.fromkeys(
+  max(forced or 1,min(ceiling,n)) for n in (floor,need,1,2,*sms,lane_limit,ceiling)))
+ batch=plan['batch']
+ queue=plan.get('queue_capacity')
+ for sh in widths:
+  parallel=min(sh,lane_limit)
+  lanes=[forced] if forced else dict.fromkeys(
+   min(parallel,n) for n in (parallel,1,2,*sms))
+  # Full batch, one batch shared by simultaneous owners, and the queue
+  # boundary. Fractions are replayed relative to the fresh native plan.
+  for lane in lanes:
+   yield sh,1.,lane
+  for lane in lanes:
+   sizes=[max(1,batch//lane)]
+   if type(queue) is int and 0<queue<batch:sizes.append(queue)
+   for size in dict.fromkeys(sizes):
+    if size<batch:yield sh,size/batch,lane
+
 def _segmented_shard_plan(graph,devices,capacity,native,env,directory,baseline=None,fixed_shards=None,*,minimum_shards=1):
  from .shard_policy import choose_segmented_shards
  if baseline is None:baseline=_admit(graph,devices,capacity,fixed_shards or 1,native,env,directory)
@@ -479,7 +516,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   from .hardware_profiles import startup_policy
   from .hardware_profiles import sorted_lane_contrast
   hardware_policy=startup_policy(baseline.get('inventory',[]),plan)
-  shard_choices=(list(dict.fromkeys([1,4,8]+hardware_policy['shards'])) if segmented else hardware_policy['shards'])
+  shard_choices=hardware_policy['shards']
   variants=[(*v,None) for v in _transport_variants(graph,env,shard_choices)]
   if segmented:
    forced=None if implicit_lanes else env.get('MGBFS_SEGMENT_OWNER_LANES')
@@ -487,35 +524,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
     try:forced=int(forced)
     except ValueError:raise ValueError('INVALID_SEGMENTED_OWNER_LANES') from None
     if not 1<=forced<=64:raise ValueError('INVALID_SEGMENTED_OWNER_LANES')
-   # Start with inexpensive, empirically useful geometries, then vary batch
-   # and shard count. The timer limits the number actually executed.
-   trial=[(4,.0625,4),(8,.0625,4),(8,.0625,8),(16,.0625,8),
-          (16,.0625,16),(4,1.0,4),(8,1.0,8),(1,.25,1)]
-   trial.extend((sh,.0625,min(sh,8)) for sh in shard_choices)
-   floor=baseline_shards
-   if floor>1:
-    # Probe the memory-sized geometry first, then more shards/lanes. Never
-    # silently benchmark a geometry below the admitted segment target.
-    trial=[(floor,.0625,min(floor,8)),(floor,.0625,min(floor,16)),
-           (min(4096,floor*2),.0625,min(floor*2,16)),
-           (floor,1.0,min(floor,8))]+[v for v in trial if v[0]>=floor]
-   ceiling=shard_geometry['minimum_shard_segment_budget']
-   if fixed_shards is not None:
-    # A user-selected shard count is a constraint, not a reason to skip
-    # empirical lane and batch selection or silently alter that count.
-    if forced is not None and forced>fixed_shards:raise ValueError('SEGMENTED_FIXED_SHARDS_LANES_CONFLICT')
-    primary_lane=forced if forced is not None else min(fixed_shards,8)
-    lanes=([forced] if forced is not None else list(dict.fromkeys((primary_lane,1,min(fixed_shards,4)))))
-    trial=[(fixed_shards,.0625,lane) for lane in lanes]+[(fixed_shards,f,primary_lane) for f in (.25,1.0)]
-   else:
-    trial=[v for v in trial if v[0]<=ceiling]
-    if forced is not None:
-     if forced>ceiling:raise RuntimeError('SEGMENTED_LANES_EXCEED_SHARD_STORAGE_BUDGET')
-     trial=[(max(sh,forced),f,forced) for sh,f,_ in trial]
-   if capacity_preset and implicit_lanes and fixed_shards is None:
-    # Preserve the memory-conservative geometry as a measured candidate.
-    trial.insert(0,(floor,.0625,1))
-    trial.insert(1,(floor,.0625,min(floor,4)))
+   trial=_segment_proposals(shard_geometry,plan,baseline.get('inventory'),fixed_shards,forced)
    variants=list(dict.fromkeys((sh,f,default_transport,default_order,lane) for sh,f,lane in trial))
   # The same sequential startup owns these selected devices; pilot processes
   # release their allocations before the next admission. Production queries live VRAM again.
@@ -592,12 +601,17 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
         or saved.get('segment_runtime_preset') not in ('balanced','max_capacity')):
      saved={}
    if saved.get('generator_backend')=='gemm' and not _gemm_hardware_available(inventory,selected):saved={}
-   if (not segmented or (type(saved.get('segment_exact_exchange')) is bool and (env.get('MGBFS_SEGMENT_EXACT_EXCHANGE') is None or saved['segment_exact_exchange']==(env['MGBFS_SEGMENT_EXACT_EXCHANGE']=='1')))) and (not capacity_preset or (type(saved.get('segment_queue_cap')) is int and saved['segment_queue_cap']>0 and (implicit_queue or saved['segment_queue_cap']==queue_base))) and saved.get('generator_backend','cuda') in (('cuda','gemm') if gemm_supported(graph) else ('cuda',)) and saved.get('identity')==identity and saved.get('status')=='MEASURED_EQUAL_PREFIX_GPU_PROFILE' and type(saved.get('shards')) is int and 1<=saved['shards']<=4096 and saved.get('batch_fraction') in ((1.0,.25,.0625) if segmented else (1.0,.5)) and ((saved.get('backend','generic')=='generic' and (saved.get('shards'),saved.get('batch_fraction'),saved.get('transport'),saved.get('candidate_order'),saved.get('segment_owner_lanes') if segmented else None) in variants and saved.get('history_algorithm','HASH')=='HASH' or saved.get('backend','generic')=='generic' and saved.get('history_algorithm')=='SORTED_RUNS' and (saved.get('shards'),saved.get('owner_lanes')) in sorted_lane_contrast(env,shard_choices) and saved.get('transport')==default_transport and saved.get('candidate_order')=='none') or (specialized_eligible and saved.get('backend') in ('shard_ab_hash','shard_ab_sort_merge') and type(saved.get('specialized_capacity')) is int and saved['specialized_capacity']>0)):
+   if (not segmented or (type(saved.get('segment_exact_exchange')) is bool and (env.get('MGBFS_SEGMENT_EXACT_EXCHANGE') is None or saved['segment_exact_exchange']==(env['MGBFS_SEGMENT_EXACT_EXCHANGE']=='1')))) and (not capacity_preset or (type(saved.get('segment_queue_cap')) is int and saved['segment_queue_cap']>0 and (implicit_queue or saved['segment_queue_cap']==queue_base))) and saved.get('generator_backend','cuda') in (('cuda','gemm') if gemm_supported(graph) else ('cuda',)) and saved.get('identity')==identity and saved.get('status')=='MEASURED_EQUAL_PREFIX_GPU_PROFILE' and type(saved.get('shards')) is int and 1<=saved['shards']<=4096 and (segmented or saved.get('batch_fraction') in (1.0,.5)) and ((saved.get('backend','generic')=='generic' and (saved.get('shards'),saved.get('batch_fraction'),saved.get('transport'),saved.get('candidate_order'),saved.get('segment_owner_lanes') if segmented else None) in variants and saved.get('history_algorithm','HASH')=='HASH' or saved.get('backend','generic')=='generic' and saved.get('history_algorithm')=='SORTED_RUNS' and (saved.get('shards'),saved.get('owner_lanes')) in sorted_lane_contrast(env,shard_choices) and saved.get('transport')==default_transport and saved.get('candidate_order')=='none') or (specialized_eligible and saved.get('backend') in ('shard_ab_hash','shard_ab_sort_merge') and type(saved.get('specialized_capacity')) is int and saved['specialized_capacity']>0)):
     saved=dict(saved);saved['cache_hit']=True;saved['profile_cache_read_status']=profile_cache_read_status;saved['seconds']=time.monotonic()-started;saved['_admission_inventory']=baseline.get('inventory',[]);return saved
   admitted=[]
   for shards,fraction,transport,order,lane in variants:
    if budget_deadline is not None and time.monotonic()>=budget_deadline:break
    if segmented and pilot_limit is not None and len(admitted)>=max(2,pilot_limit):break
+   # Balanced pilots are admitted once, at the point of execution. A
+   # speculative graph-plan for every layout can exhaust the entire budget.
+   if segmented and not capacity_preset:
+    admitted.append((shards,fraction,transport,order,lane,None))
+    continue
    candidate_env=dict(env,MGBFS_GENERIC_TRANSPORT=transport,MGBFS_GENERIC_SORT=order)
    if lane is not None:candidate_env['MGBFS_SEGMENT_OWNER_LANES']=str(lane)
    try:admission=_admit(graph,selected,capacity,shards,native,candidate_env,temporary)
@@ -624,9 +638,9 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   # Segments are allocated lazily. Capping them to the legacy probe budget
   # prematurely ended every pilot on the same small layer and selected a
   # geometry that was slow on the larger layers of the actual graph.
-  capacity_limits=[p['capacity'] for _,_,_,_,_,p in admitted]+[p['capacity'] for _,_,_,p in sorted_admitted]
+  capacity_limits=[p['capacity'] for _,_,_,_,_,p in admitted if p is not None]+[p['capacity'] for _,_,_,p in sorted_admitted]
   if not segmented:capacity_limits.append(hardware_policy['probe_capacity_per_rank'])
-  common_capacity=min(capacity_limits)
+  common_capacity=min(capacity_limits,default=None)
   pilots=[];trial_decisions=[];limit=5;candidate_failures=[];resource_rejections=[];timed_out_trials=[]
   from .launch import run_graph
   def measure(label,candidate_env,run):
@@ -681,7 +695,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    # Explicit user settings are never relaxed. Native admission remains live.
    base_lane=1 if implicit_lanes else int(env['MGBFS_SEGMENT_OWNER_LANES'])
    base=next((e for e in admitted if e[0]==baseline_shards and e[4]==base_lane),admitted[0])
-   fast=next((e for e in admitted if e[0]==base[0] and e[4]==min(base[0],4)),base)
+   fast=max((e for e in admitted if e[0]==base[0]),key=lambda e:e[4])
    def wider(entry):
     q=entry[-1].get('queue_capacity')
     return max(queue_base,q) if implicit_queue and type(q) is int and q>0 else queue_base
@@ -711,7 +725,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   scheduled=[(*r,runtime_preset) for r in runs]
   if bounded_capacity and not skip_balanced_anchor:
    balanced_env=_balanced_segment_environment(env)
-   first_admitted=next((e for e in admitted if e[0]==baseline_shards and e[4]==min(baseline_shards,4)),admitted[0])
+   first_admitted=max((e for e in admitted if e[0]==baseline_shards),key=lambda e:e[4],default=admitted[0])
    balanced_queue=int(balanced_env.get('MGBFS_SEGMENT_QUEUE_CAP',first_admitted[-1]['queue_capacity']))
    anchor_exchange=forced_exchange or ('1' if env.get('_MGBFS_SEGMENT_EXCHANGE_CAPABLE')=='1' and len(selected)>1 else '0')
    scheduled.insert(0,(first_admitted,anchor_exchange,balanced_queue,'balanced'))
@@ -746,6 +760,9 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
     timed_out_trials.append('pilot-'+str(index))
     break
    except RuntimeError as error:
+    if segmented and not capacity_preset and any(code in str(error) for code in (
+     'REQUESTED_CAPACITY_EXCEEDS_ADMISSION','GENERIC_DISTRIBUTED_NO_CAPACITY',
+     'GENERIC_DISTRIBUTED_HEADROOM','GENERIC_VRAM_CAPACITY')):continue
     if pilot_deadline is None or not str(error).startswith('NATIVE_STARTUP_QUERY_TIMEOUT: standalone query child terminated'):raise
     timed_out_trials.append('pilot-'+str(index));continue
    if pilot_deadline is not None and time.monotonic()>=pilot_deadline:

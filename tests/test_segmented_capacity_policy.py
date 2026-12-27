@@ -499,3 +499,17 @@ def test_balanced_stops_when_no_suffix_remains(tmp_path, bitmap):
     assert len(calls) == 1
     assert result['trial_decisions'][0]['reason'] == 'COLD_REFERENCE'
     assert not result['measured']
+
+
+def test_segment_proposals_preserve_integer_crossovers_and_pins():
+    geometry = dict(admitted_shards=8, minimum_shard_segment_budget=23,
+                    estimated_peak_bank_rows_per_rank=49, target_rows_per_shard=10)
+    plan = dict(batch=100, queue_capacity=19)
+    def proposals(fixed=None, forced=None):
+        return set(autotune._segment_proposals(
+            geometry, plan, [{'sm_count': 7}, {'sm_count': 13}], fixed, forced))
+    choices = proposals()
+    assert (5, 1., 5) in choices
+    assert (13, .19, 7) in choices
+    assert (7, .14, 7) in choices
+    assert {(s, l) for s, _, l in proposals(11, 3)} == {(11, 3)}
