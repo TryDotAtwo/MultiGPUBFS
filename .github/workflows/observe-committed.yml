@@ -1,0 +1,28 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-fixture86-98a4748a8424']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          python3 - <<'PY'
+          from benchmarks.portability.observe import PROBLEMS, independent_oracle
+          from multigpubfs.api import _analytic_plan
+          graph, facts=PROBLEMS['flag6']()
+          seed, actions, standard, n, proof=independent_oracle('flag6',facts)
+          print('MATRIX_READY',graph.digest(),graph.state_elements,graph.generator_count,n,proof)
+          assert standard(graph.start)==seed
+          PY
