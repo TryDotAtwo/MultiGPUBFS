@@ -49,3 +49,27 @@ def test_ordinary_launch_receives_priced_depth(tmp_path, monkeypatch):
     price = result["screening"]["prefix_extension"]
     assert calls[0][1] < price["depth"] == calls[-1][1] < selector._PILOT_DEPTH
     assert calls[-1][2] <= end - price["production_prefix_seconds"]
+
+
+def test_information_ceiling_prices_only_discarded_comparisons():
+    from math import exp, isclose
+
+    sizes = [1, 2, 4, 8, 16]
+    attempts = [dict(candidate=k, scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                     layer_sizes=sizes, wall_seconds=4., native_seconds=2.,
+                     matched_commit_blocks=[1., 1.]) for k in ("a", "b")]
+    screen = dict(matched_layer_sizes=sizes, attempts=attempts)
+
+    def price(domain, **kwargs):
+        return _priced_prefix_extension(screen, "a", ("a", "b"), 2, domain, 20, 100., **kwargs)
+
+    result = price(sum(sizes))
+    gains = result["information"]["fractional_gain_ceiling"]["b"]
+    assert isclose(gains["reset"], exp(-1) / 2)
+    assert isclose(gains["pooled"], 3 * exp(-2) * 2 / 5)
+    assert result["stop"] == "PREFIX_REPLAY_EXCEEDS_INFORMATION"
+    assert price(sum(sizes), can_retain=True)["depth"] > 4
+    assert price(None)["depth"] > 4
+    assert price(1000)["depth"] > 4
+    attempts[1].pop("matched_commit_blocks")
+    assert price(sum(sizes))["depth"] > 4

@@ -5897,7 +5897,7 @@ def _recover_screening_capacity(winner, screening, final):
     return recovery
 
 
-def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, seconds):
+def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, seconds, *, can_retain=False):
     """Price the whole cold cohort and leave room to resume productive work.
 
     Through d commits we expanded W parents. A further commit expands
@@ -5944,6 +5944,19 @@ def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, sec
     decision = dict(model="CONDITIONAL_LINEAR_PREFIX", cohort=list(finalists),
                     production_prefix_seconds=reserve,
                     remaining_seconds=seconds, depth=d, proxy_arms=[k for k in finalists if k not in rows])
+    # A retained terminal answer can save a production pass even if
+    # the selected implementation never changes. Do not veto that work.
+    if not can_retain:
+        from .pilot_value import prefix_information_ceiling
+
+        value = prefix_information_ceiling(rows, winner, finalists, sizes, limit)
+        if value:
+            decision["information"] = value
+            replay = sum(rows[k]["wall_seconds"] for k in finalists)
+            value["cold_replay_seconds"] = replay
+            if replay >= value["optimistic_seconds"]:
+                decision["stop"] = "PREFIX_REPLAY_EXCEEDS_INFORMATION"
+                return decision
     wave, work = sizes[-1], 0
     for extra in range(1, cap - d + 1):
         work += wave
@@ -7466,14 +7479,15 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and not options.get("fixed_trial") and not options.get("first_probe")
             and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"):
         extension = _priced_prefix_extension(screening, winner, finalists, graph.generator_count,
-                                             domain_floor, cap, deadline - monotonic())
+                                             domain_floor, cap, deadline - monotonic(),
+                                             can_retain=capture_counts is not None or retained_counts is not None)
         if extension:
             screening["prefix_extension"] = extension
             final_depth = extension["depth"]
             if final_depth <= len(screening["matched_layer_sizes"]) - 1:
                 return _keep_dormant_mixed_pull(preset, winner, dict(
                     screening, candidates=list(candidates), seconds=monotonic() - started,
-                    final_round_skipped="EXTENSION_OUTSIDE_REMAINING_WALL"))
+                    final_round_skipped=extension.get("stop", "EXTENSION_OUTSIDE_REMAINING_WALL")))
             comparison_deadline -= extension["production_prefix_seconds"]
     selected, final = _compare_execution(
         graph, finalists, preset, comparison_deadline, launch, pilot_depth=final_depth,

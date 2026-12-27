@@ -1,0 +1,21 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-cohort-information95']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest numpy pyarrow
+          python3 -m pytest --tb=short -q tests/test_prefix_price.py tests/test_execution_selection.py -k 'prefix_price or same_short_deadline or matched_challenger_charges or certified_exhaustion_respects or one_shot_stops_on_retained'
