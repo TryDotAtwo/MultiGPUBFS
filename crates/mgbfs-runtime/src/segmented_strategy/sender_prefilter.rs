@@ -635,9 +635,13 @@ mod tests {
 
     #[test]
     fn sender_prefilter_does_not_price_missing_peers_or_cheaper_input_as_savings() {
-        let mut opposed=sample(1000,3,0);
-        opposed.service=100;
-        assert!(!Offer::initial(&[opposed,sample(500,3,0)],u64::MAX,0.0,0.0).unwrap().approved);
+        let mut opposed = sample(1000, 3, 0);
+        opposed.service = 100;
+        assert!(
+            !Offer::initial(&[opposed, sample(500, 3, 0)], u64::MAX, 0.0, 0.0)
+                .unwrap()
+                .approved
+        );
         let mut same_peer = sample(500, 3, 1);
         same_peer.work.active_queues.push(7);
         let a = sample(1000, 3, 0);

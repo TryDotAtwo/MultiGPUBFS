@@ -175,15 +175,22 @@ impl Sample<Traffic> {
     // comparison. Otherwise no outcome on this empirical support can
     // pass the actual decision. Opposite-order loss can exceed the
     // smaller joint gain, especially with a different queue mix.
-    pub(crate) fn support(a: &Self, b: &Self) -> ([u64; 2],u64) {
-        let (fast, slow) = if a.service < b.service { (a,b) } else { (b,a) };
-        let adjusted = |ns| slow.work.scaled_ns(ns,&fast.work);
-        let reverse = |ns| fast.work.scaled_ns(ns,&slow.work);
-        let gain = adjusted(slow.service).saturating_sub(fast.service)
+    pub(crate) fn support(a: &Self, b: &Self) -> ([u64; 2], u64) {
+        let (fast, slow) = if a.service < b.service {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let adjusted = |ns| slow.work.scaled_ns(ns, &fast.work);
+        let reverse = |ns| fast.work.scaled_ns(ns, &slow.work);
+        let gain = adjusted(slow.service)
+            .saturating_sub(fast.service)
             .min(adjusted(slow.elapsed).saturating_sub(fast.elapsed));
-        let loss = slow.service.saturating_sub(reverse(fast.service))
+        let loss = slow
+            .service
+            .saturating_sub(reverse(fast.service))
             .max(slow.elapsed.saturating_sub(reverse(fast.elapsed)));
-        ([fast.service,fast.service.saturating_add(gain)],loss)
+        ([fast.service, fast.service.saturating_add(gain)], loss)
     }
 }
 
@@ -212,8 +219,14 @@ mod tests {
         assert!(!row(60, 50, 2, [20, 20]).wins_over(&control, 0));
         assert!(row(60, 50, 1, [20, 20]).wins_over(&control, 0));
         assert!(!row(60, 50, 1, [20, 20]).wins_over(&control, 25));
-        assert_eq!(Sample::support(&control,&row(110,50,1,[20,20])).0,[50,50]);
-        assert_eq!(Sample::support(&control,&row(60,50,1,[20,20])),([50,75],40));
+        assert_eq!(
+            Sample::support(&control, &row(110, 50, 1, [20, 20])).0,
+            [50, 50]
+        );
+        assert_eq!(
+            Sample::support(&control, &row(60, 50, 1, [20, 20])),
+            ([50, 75], 40)
+        );
         let split = Traffic::capture(&[0, 2], [(0, 1), (1, 2), (2, 3)].into_iter());
         assert!(!split.matches(&[1, 2], [0, 1, 2].into_iter()));
         assert!(split.matches(&[0, 2], [0, 1, 2].into_iter()));
