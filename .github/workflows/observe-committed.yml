@@ -1,0 +1,50 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-outcomes-previous-89']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 - <<'PY'
+          import hashlib,tarfile,io,urllib.request,json
+          by_graph={}
+          for key,(url,digest) in {"52043900073":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/be3ff09679f076f69c0ecb999e5b9eac7e5b713a/runs/portability-52043900073/observation.tar.gz","2fafa472757d51659e43239fec9b23ab2dcca1bfa41b11e148decb073e6e3ca5"],"52045170755":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/54155dbdedf21cea56342b7d1700c9a21fa1ca57/runs/portability-52045170755/observation.tar.gz","e8120f88b27f62cffaa9bf0b00999c86042984082ba3c44c7ad69e8ac426afaf"],"52048382708":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/92d632e94ecccd1f5a5564bb5d25c75a96d11e8c/runs/portability-52048382708/observation.tar.gz","6c8f732b368d11268b6aeb07f090e3b62f594861c145567635cc7fb809101b21"]}.items():
+              data=urllib.request.urlopen(url,timeout=75).read()
+              assert hashlib.sha256(data).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  rows=json.load(tf.extractfile('comparison.json'))
+              for name,r in rows.items():
+                  if name not in ('perm','wide'):continue
+                  info={k:r.get(k) for k in ('package','gpus','status','stage','reason','failure','backend','selected','completed_depth','vertices','total_s','api_s','pilot_s','bfs_seconds','sent_bytes','devices')}
+                  print('RESULT',key,name,json.dumps(info))
+                  print('PEAK',key,str(r.get('peak'))[:320],str(r.get('sampled_used_bytes_by_device'))[:130])
+                  e=r.get('execution_selection') or {}
+                  print('CHOICE',key,e.get('status'),e.get('scope'),e.get('timing_basis'),len(e.get('attempts',[])),e.get('final_round_skipped'))
+                  for a in e.get('attempts',[]):
+                      print('ARM',key,a.get('candidate'),a.get('last_depth'),a.get('wall_seconds'),a.get('native_seconds'),a.get('reason'),a.get('comparison_excluded'))
+                  if r.get('status') not in ('COMPLETE','INCOMPLETE'):
+                      print('DIAG',key,str(r.get('diagnostic'))[:400])
+                      continue
+                  graph=r['graph']
+                  sizes=r['layer_sizes']
+                  terminal=(r.get('verification') or {}).get('terminal_set_sha256')
+                  print('LAYERS',key,graph[:12],len(sizes),hashlib.sha256(json.dumps(sizes).encode()).hexdigest()[:16],terminal)
+                  for other,counts,tail in by_graph.get(graph,[]):
+                      n=min(len(counts),len(sizes))
+                      assert n and sizes[:n]==counts[:n]
+                      if len(counts)==len(sizes) and terminal and tail:assert terminal==tail
+                      print('MATCH',key,other,n,bool(len(counts)==len(sizes) and terminal and tail))
+                  by_graph.setdefault(graph,[]).append((key,sizes,terminal))
+          PY
