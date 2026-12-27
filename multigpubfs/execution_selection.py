@@ -4371,7 +4371,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
 
             for stage in ("pilot_admission_wall_seconds", "launch_wall_seconds", "pilot_launch_mode",
                           "pilot_communicator_reused_by_rank", "pilot_soft_deadline_ms_by_rank",
-                          "pilot_native_setup_seconds"):
+                          "pilot_native_setup_seconds", "pilot_launch_phases"):
                 if stage in report:
                     attempt[stage] = report[stage]
             sizes = tuple(report.get("layer_sizes", ()))
