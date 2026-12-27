@@ -379,19 +379,24 @@ def test_old_auto_mode_barrier_preserves_exact_result_without_a_layout_speed_cla
     from time import monotonic
     from multigpubfs import execution_selection as selection
 
-    # Both maps swap x and y, one also translates x. The rank-one image
-    # of M-I initially touches both digits. In an image basis it touches one.
-    graph = GraphDefinition.matrix(3, 1, [
-        ([0, 1, 0, 1, 0, 0, 0, 0, 1], 2), ([0, 1, 1, 1, 0, 0, 0, 0, 1], 2),
-    ], [0, 0, 1])
+    # M = I + J over GF(2) has rank-one displacement but every coefficient
+    # changes. A full set of independent translations gives a nontrivial
+    # reference BFS. A single image axis suffices to encode all changed rows.
+    width = 8
+    moves = []
+    for digit in range(width):
+        rows = [[int(i != j) for j in range(width)] + [int(i == digit)] for i in range(width)]
+        rows.append([0] * width + [1])
+        moves.append(([v for row in rows for v in row], 2))
+    graph = GraphDefinition.matrix(width + 1, 1, moves, [0] * width + [1])
     arms = _catalog(graph, 1)
     arm = next(arm for arm in arms.values() if arm.recipe.unrepresentable_control
-               and arm.recipe.operator == policy.AFFINE_BINARY_GENERATION)
+               and arm.recipe.operator == policy.AFFINE_SPARSE_GENERATION)
     key = arm.recipe.candidate
     recipe = arm.recipe.evidence()
     barrier = recipe["coordinate_proposal"]["canonical_program_barrier"]
     assert barrier["reason"] == "AFFINE_AUTO_DECODER_MODE_MISMATCH"
-    assert barrier["canonical_mode"] == "tagged-affine-v1" and barrier["installed_mode"] == "binary-delta-rows-v1"
+    assert barrier["canonical_mode"] == "tagged-affine-v1" and barrier["installed_mode"] == "prime-delta-rows-v1"
     assert arm.recipe.unrepresentable_control not in arms
     layers = list(map(len, graph.exact_layers(arm.rank_domain)))
     report = _local_receipt(arm, layers)
@@ -410,7 +415,7 @@ def test_old_auto_mode_barrier_preserves_exact_result_without_a_layout_speed_cla
         graph, ("ranked_dense", key), "balanced", monotonic() + 3, launch,
         dense_domains={key: arm.rank_domain}, dense_recipes={key: recipe},
     )
-    assert winner == key
+    assert winner == key, (decision["status"], [(r["candidate"], r.get("reason")) for r in decision["attempts"]])
     assert key not in decision.get("coordinate_layout_comparisons", {})
     assert selection.confirms_execution(decision, report)
     assert decision["production_layout_feasibility"] == barrier
@@ -421,24 +426,27 @@ def test_old_auto_mode_barrier_preserves_exact_result_without_a_layout_speed_cla
         selection.confirms_execution(decision, missing)
     assert not selection.confirms_execution(dict(decision, coordinate_layout_comparisons={key: {}}), report)
     # Even jointly changing the recorded recipe and every rank's receipt
-    # must fail. Swapping biases preserves all binary program length fields.
+    # must fail. Swap two distinct biases of the same support size.
     altered = deepcopy(recipe)
     proof = altered["coordinate_certificate"]
-    proof["move_deltas"].reverse()
+    biases = proof["move_deltas"]
+    i, j = next((i, j) for i in range(width) for j in range(i)
+                if biases[i] != biases[j] and sum(biases[i]) == sum(biases[j]))
+    biases[i], biases[j] = biases[j], biases[i]
     wrong = deepcopy(report)
     wrong["segment_memory_by_rank"][0]["bitmap_affine_coordinates"] = proof
-    assert arm.recipe.operator_certificate == policy.affine_binary_program(proof)
+    assert arm.recipe.operator_certificate == policy.affine_sparse_program(proof)
     assert check(wrong, arm.rank_domain, altered, candidate=key) is None
     assert check(report, arm.rank_domain, dict(recipe, coordinate_request_digest="0" * 64), candidate=key) is None
     altered = deepcopy(recipe)
     altered["coordinate_proposal"]["canonical_program_barrier"]["canonical_words"] += 1
     assert check(report, arm.rank_domain, altered, candidate=key) is None
 
-    # A new ABI can force the same binary mode on both sides. Merely
+    # A new ABI can force the same sparse mode on both sides. Merely
     # omitting its canonical measurement must not create a standalone plan.
     modern = _catalog(graph, 1, features={policy.BITMAP_AFFINE_DELTA_ABI: True})
     matched = next(a for a in modern.values() if a.recipe.coordinate_control
-                   and a.recipe.operator == policy.AFFINE_BINARY_DELTA_GENERATION)
+                   and a.recipe.operator == policy.AFFINE_SPARSE_DELTA_GENERATION)
     assert matched.recipe.coordinate_control in modern
     assert not selection.admission_only_execution_eligible(matched.recipe.candidate)
     assert not any(a.recipe.unrepresentable_control for a in modern.values())
