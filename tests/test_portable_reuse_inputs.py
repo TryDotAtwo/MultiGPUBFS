@@ -15,6 +15,9 @@ class RepackInputs(unittest.TestCase):
 
     def test_delivery_paths_and_native_boundaries(self):
         cases = (
+            (".github/bfs-ledger.json", True, True),
+            (".github/bfs-portability.json", True, True),
+            ("benchmarks/portability/observe.py", True, True),
             ("scripts/segmented_benchmark_gpu.py", True, True),
             ("benchmarks/preset-capacity/heisenberg_auto.py", True, True),
             ("scripts/build_count_trace_cli.py", True, True),
