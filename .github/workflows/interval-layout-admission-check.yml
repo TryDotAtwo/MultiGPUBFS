@@ -1,0 +1,19 @@
+name: Check affine interval admission
+on:
+  push:
+    branches: ['validation/bfs-interval-admission-8e254435fa69-check']
+permissions:
+  contents: read
+jobs:
+  admission:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - run: |
+          python3 -m pip install pytest
+          python3 -m pytest -q --tb=short tests/test_interval_layout_admission.py tests/test_affine_owner_interval.py::test_catalog_respects_negotiated_abi_and_operator
