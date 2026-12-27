@@ -30,7 +30,7 @@ def test_expired_startup_budget_does_not_start_optional_admission(monkeypatch):
 def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
             capacity_loss=False, bitmap=False, slow_baseline=False, use_cache=False, free_bytes=100000, very_short=False, include_inventory=True, invalid_queue_receipt=False, cached_bytes=0, pool_bytes=0, total_bytes=200000, reserve_bytes=1000,
             bounded=False, budget_seconds=None, preserve_implicit_bitmap_banks=False, timeout_first=False, trace=None,
-            pilot_limit=3, slowdown_limit=4.0, physical_memory=None, speed_by_call=None, balanced=False, exchange=False):
+            pilot_limit=3, slowdown_limit=4.0, physical_memory=None, speed_by_call=None, balanced=False, exchange=False, purchase=False):
     native = tmp_path / 'native'
     native.write_bytes(b'native test executable')
     graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
@@ -102,7 +102,16 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
             'pci_bus_ids_by_rank': ['GPU-a', 'GPU-b'],
             'scope': 'device-wide NVML used bytes, including the pressure holder and CUDA contexts',
         }
+    # The fixture reports synthetic layer times without waiting for GPU work.
+    # Ranking tests supply their measurements as already purchased. The
+    # purchase tests below exercise the real chooser, including clock rejection.
+    from contextlib import nullcontext
+    def purchased(pilots, layout, remaining):
+        return dict(probe=True, reason='FIXTURE', native_seconds=1,
+                    layout=layout, depth=(1 << 32) - 1)
     with (
+        (nullcontext() if balanced or purchase else
+         patch('multigpubfs.hardware_profiles.profile_offer', side_effect=purchased)),
         patch.dict(os.environ, {'MGBFS_PROFILE_CACHE': str(tmp_path / 'profiles')}),
         patch.object(autotune, '_admit', side_effect=admit),
         patch.object(autotune, '_system_info', return_value=missing),
@@ -523,3 +532,17 @@ def test_single_geometry_keeps_exchange_choice(tmp_path):
     # Completion of the first probe, not the number of geometries, stops the next.
     assert len(calls) == 1
     assert result['trial_decisions'][0]['layout']['exact_exchange'] is False
+
+
+def test_capacity_auto_requires_evidence_before_another_trial(tmp_path):
+    trace = []
+    result, calls, _ = measure(tmp_path, bounded=True, slowdown_limit='auto',
+                               trace=trace, purchase=True)
+    assert len(calls) == 1
+    assert not result['measured']
+    decisions = result['trial_decisions']
+    assert decisions[0]['reason'] == 'COLD_REFERENCE'
+    assert decisions[0]['layout']['memory_preset'] == 'balanced'
+    assert decisions[0]['native_seconds'] == trace[0][-1] == 1
+    assert len(decisions) > 1 and all(not d['probe'] for d in decisions[1:])
+    assert decisions[1]['layout']['memory_preset'] == 'max_capacity'
