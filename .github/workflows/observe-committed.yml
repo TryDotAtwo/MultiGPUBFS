@@ -1,0 +1,16 @@
+name: Stop redundant bundled package
+on:
+  push:
+    branches: ['validation/bfs-stop-redundant-52128811115']
+permissions:
+  actions: write
+jobs:
+  stop:
+    runs-on: ubuntu-22.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          route="repos/$GITHUB_REPOSITORY/actions/runs/52128811115"
+          state=$(gh api "$route" | jq -er 'select(.head_sha=="358a5cc9b642e9e913f8c9a93f1bee69c242564c" and .path==".github/workflows/package-native.yml")|.status')
+          if [ "$state" != completed ]; then gh api --method POST "$route/cancel"; fi
