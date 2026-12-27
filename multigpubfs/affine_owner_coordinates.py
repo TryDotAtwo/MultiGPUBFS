@@ -13,7 +13,7 @@ from fractions import Fraction
 from .affine_coordinates import _Budget, _identity
 from .matrix_coordinates import _inverse, _product, _rref
 from .physical_coordinates import (
-    AffineLayoutPlan, AffineOwnerCost, _native_layout_work, certify_affine_basis,
+    AffineLayoutPlan, AffineOwnerCost, certify_affine_basis,
 )
 
 
@@ -147,7 +147,6 @@ def compile_owner_layout(source, hardware, world, *, maximum_work=None, deadline
     width, p = len(source.basis), source.prime
     if (hardware.owner_axes or type(world) is not int or not 2 <= world <= min(128, source.domain)):
         raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
-    _native_layout_work(source)
     _, words, lanes, tiles = hardware.axes(width)
     budget = _Budget(maximum_work, deadline, check)
     # Symmetric representatives expose opposite weights over arbitrary

@@ -25,7 +25,7 @@ pub(super) fn compile(graph: &GraphDefinitionV2) -> Result<AffineCoordinates, &'
     if !(3..(1 << 31)).contains(&q) || graph.start.iter().any(|&x| x < 0 || x >= i64::from(q)) {
         return Err("BITMAP_MATRIX_QUADRATIC_DOMAIN");
     }
-    let mut budget = Budget(MAX_WORK);
+    let mut budget = Budget::default();
     budget.charge(1)?;
     for g in generators {
         budget.charge(n * n)?;

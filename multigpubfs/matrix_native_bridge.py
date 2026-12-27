@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import json
 
 from .affine_coordinates import AffineBudgetExceeded, _Budget, _identity, compile_matrix_coordinates
-from .matrix_coordinates import MAX_AUX_WORDS, _V1_PREPARATION_WORK, _product, compile_structural_matrix_coordinates
+from .matrix_coordinates import MAX_AUX_WORDS, _product, compile_structural_matrix_coordinates
 
 
 CAPABILITY = "bitmap_dense_matrix_structural_v1"
@@ -129,8 +129,8 @@ def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, chec
     if require_dense_domain and graph.state_elements > 256:
         raise ValueError("MATRIX_STRUCTURAL_NATIVE_PHYSICAL_WIDTH_LIMIT")
     legacy = capabilities.get(FLAG_V2) is not True
-    if legacy and maximum_work is None:
-        maximum_work = _V1_PREPARATION_WORK
+    # Only the historical preparation probe determines the v1 descriptor.
+    # Replaying an accepted descriptor does not spend a second worker budget.
     limits = {"maximum_work": maximum_work, "deadline": deadline, "check": check}
     coordinates = compile_structural_matrix_coordinates(graph, _native_probe=legacy, **limits)
     if coordinates is None:
@@ -144,7 +144,7 @@ def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, chec
     except AffineBudgetExceeded as error:
         # A larger control model's algebra limit must not exclude an exact
         # compressed model. A shared deadline/cancellation still stops both.
-        if str(error) != "AFFINE_COMPILE_WORK_LIMIT":
+        if str(error) not in ("AFFINE_COMPILE_WORK_LIMIT", "AFFINE_MAP_STORAGE_UNAVAILABLE"):
             raise
         canonical, canonical_exclusion = None, str(error)
     except ValueError as error:

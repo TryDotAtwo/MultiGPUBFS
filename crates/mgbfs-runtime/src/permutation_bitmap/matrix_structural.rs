@@ -393,7 +393,7 @@ pub(super) fn compile(
     if n.checked_mul(columns) != Some(width) || width == 0 || width > MAX_SOURCE_ELEMENTS {
         return Err("BITMAP_AFFINE_DIMENSION_LIMIT");
     }
-    budget.charge(n * n * generators.len())?;
+    budget.charge(super::map_entries(n, generators.len())?)?;
     let mut matrices = Vec::new();
     for g in generators {
         if g.matrix.len() != n * n
@@ -528,6 +528,7 @@ pub(super) fn compile(
         .filter(|(i, _)| !variable.contains(i))
         .map(|(i, &v)| (i, v))
         .collect();
+    super::map_entries(variable.len(), transformed.len())?;
     let mut maps = Vec::new();
     let mut translations = Vec::new();
     for g in &transformed {

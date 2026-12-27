@@ -630,7 +630,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                super::super::structural::compile(&graph, &mut super::super::Budget(1)).err(),
+                super::super::structural::compile(&graph, &mut super::super::Budget(Some(1))).err(),
                 Some("BITMAP_AFFINE_COMPILE_WORK_LIMIT")
             );
         }

@@ -1,5 +1,5 @@
 //! Explicit u=Qz lowering. Never infer a speed or orbit certificate from Q.
-use super::{addmul, AffineRank, Budget, MAX_WORK};
+use super::{addmul, AffineRank, Budget};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -210,7 +210,7 @@ impl AffineRank {
             }
         }
         request.validate_ownership(world)?;
-        let mut budget = Budget(MAX_WORK);
+        let mut budget = Budget::default();
         if !identity(&product(
             &request.transform,
             &request.inverse_transform,
