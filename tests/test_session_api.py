@@ -393,6 +393,9 @@ def test_balanced_archive_generator_pair_reuses_only_warm_ranks(tmp_path, monkey
         if options.get("_prepare_execution_env"):
             return _native_env
         assert options["save_all_states"] is True
+        if "_profile_layers" not in options:
+            assert 0 < options["max_seconds"] <= 27 - 9
+            assert options["_work_deadline"] == request_end[0]
         if "_profile_layers" in options:
             launches.append((_native_env.get("MGBFS_SEGMENT_REDUCE_GENERATORS"),
                              options["_profile_isolated"], options.get("_resident_owner_pilot")))
@@ -401,11 +404,15 @@ def test_balanced_archive_generator_pair_reuses_only_warm_ranks(tmp_path, monkey
         return {"status": "COMPLETE", "layer_sizes": sizes, "graph_digest": actual.digest(),
                 "archive_layer_committed_seconds": list(map(float, range(len(layers))))}
 
+    request_end = []
     def choose(_graph, candidates, _preset, end, probe, **options):
+        request_end.append(end)
         assert options["save_all_states"] is True and all(key in candidates for key in pair)
         for index, key in enumerate(pair):
             result = probe(key, tmp_path / f"pilot-{index}", 6, end)
             assert result["layer_committed_seconds"] == result["archive_layer_committed_seconds"]
+        clock = api.time.monotonic
+        monkeypatch.setattr(api.time, "monotonic", lambda: clock() + 9)
         return "current", {"status": "INCONCLUSIVE", "selected": "current", "attempts": []}
 
     monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("native", {}))
@@ -3409,3 +3416,15 @@ def test_replay_opportunity_prices_only_measured_matched_work():
     assert _replay_opportunity(rows, domain, winner="other") is None
     rows[-1]["reason"] = "PILOT_DEADLINE"
     assert _replay_opportunity(rows, domain, winner="base") is None
+
+
+def test_native_launch_rechecks_same_absolute_budget(monkeypatch):
+    import time
+    from multigpubfs.work_limits import launch_seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: 18.25)
+    assert launch_seconds(20, 22.) == 3
+    assert launch_seconds(2, 22.) == 2
+    assert launch_seconds(None, None) is None
+    with pytest.raises(TimeoutError, match="WORK_DEADLINE"):
+        launch_seconds(20, 19.)

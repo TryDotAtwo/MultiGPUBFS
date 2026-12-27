@@ -719,7 +719,7 @@ def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_s
          'csr_resident_workers':resident}
 
 
-def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_path_deadline=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_live_batch_retry=False,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False,_profile_hash_row_ceiling=None,_profile_observations=None):
+def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_path_deadline=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_live_batch_retry=False,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False,_profile_hash_row_ceiling=None,_profile_observations=None,_work_deadline=None):
  """Launch on all visible GPUs by default, or an explicit device/device list.
 
  Memory is admitted from actual free VRAM. With shards omitted, bounded
@@ -1516,7 +1516,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                       shards=requested_shards,autotune=False,backend='generic',memory_backend='segmented24',
                       segment_rows=segment_rows,memory_preset=memory_preset,
                       segment_strategy=None if implicit_strategy else segment_strategy,peer_transport=peer_transport,
-                      transport=transport,candidate_order=candidate_order,_native_env=_native_env)
+                      transport=transport,candidate_order=candidate_order,_native_env=_native_env,_work_deadline=_work_deadline)
     except NativeGraphAdmissionError as error:
      if error.native_code not in EXECUTION_MEMORY_REFUSALS or output.exists():raise
   if owner_auto:
@@ -1556,6 +1556,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     native_env['MGBFS_SEGMENT_EXPECTED_ROWS']=str(max(32,expected))
   if admission.get('owned_resource_admission'):native_env=dict(native_env,MGBFS_REQUIRE_OWNED_RAW='1')
   if profile and profile.get('size_profiles'):admission.update(size_profiles=profile['size_profiles'],online_size_tuning=profile.get('online_size_tuning',False))
+  from .work_limits import launch_seconds
+  max_seconds=launch_seconds(max_seconds,_work_deadline)
   if _path_targets is None and not segmented and max_seconds is not None and admission['plan'].get('generator_backend','cuda')!='gemm' and admission['plan'].get('history_algorithm','HASH')=='HASH' and len(devices)==1 and shards==1 and _profile_layers is None and not (profile and profile.get('size_profiles')) and admission['plan'].get('history_layers',1)==1 and not admission['plan'].get('parent_transport',False) and not admission['plan'].get('sort_candidates',False):
    command=[str(native),'graph',str(definition),str(output),'--device',str(devices[0]),'--seconds',str(wire(max_seconds))]
    if capacity is not None:command+=['--capacity',str(capacity)]
@@ -1627,6 +1629,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      raise NativeGraphAdmissionError(code,code) from error
    if _path_targets is not None:
     path_sample=path_sampling.enter_context(sample_local_peak(devices,native_env))
+   # Convert once per cohort, after admission and worker setup. Every
+   # rank must receive the same limit even across a clock tick.
+   max_seconds=launch_seconds(max_seconds,_work_deadline)
    for rank in range(len(devices)):
     if _profile_deadline is not None and time.monotonic()>=_profile_deadline:raise pilot_timeout_error()
     log=(output/f'rank-{rank}.log').open('w');logs.append(log)
