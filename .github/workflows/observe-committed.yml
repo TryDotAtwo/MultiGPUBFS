@@ -1,0 +1,24 @@
+name: Inspect billing and failed offer
+on:
+  push:
+    branches: ['validation/bfs-fetch-error-52131432425']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  receipt:
+    runs-on: ubuntu-22.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52131432425 -R "$GITHUB_REPOSITORY" -n bfs-capacity-results
+          find . -name lease.json -exec jq -c '{offer,machine,estimated_max_usd,posted_usd,reserved_usd,provider_phase,absent_at,start}' {} \;
+          python3 - <<'PY'
+          import tarfile, json
+          with tarfile.open('paired.tgz') as t:
+              print('FILES',[(m.name,m.size) for m in t])
+              for m in t:
+                  if m.name in ('status.json','comparison.json','hardware.json'):
+                      print('SUMMARY',str(json.load(t.extractfile(m)))[:600])
+          PY
