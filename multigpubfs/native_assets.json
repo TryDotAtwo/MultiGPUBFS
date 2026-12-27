@@ -4526,7 +4526,7 @@
   "diagnostics": {},
   "driver_minimum": 12000,
   "executable": "native-executable",
-  "id": "native-runtime-bb92e1cb28ab",
+  "id": "native-runtime-single-91f42219e2ea",
   "native_metadata": {
     "bundled_runtime": [
       {
@@ -4567,7 +4567,7 @@
     "70": "cuda-universal-2a81d1645946-2a81d1645946",
     "75": "cuda-universal-2a81d1645946-2a81d1645946",
     "80": "cuda-universal-2a81d1645946-2a81d1645946",
-    "86": "cuda-sm86-abeca302dcda-abeca302dcda",
+    "86": "cuda-universal-2a81d1645946-2a81d1645946",
     "89": "cuda-universal-2a81d1645946-2a81d1645946",
     "90": "cuda-universal-2a81d1645946-2a81d1645946",
     "100": "cuda-universal-2a81d1645946-2a81d1645946",
@@ -4596,13 +4596,6 @@
     }
   ],
   "runtime_profiles": {
-    "cuda-sm86-abeca302dcda-abeca302dcda": {
-      "diagnostics": {},
-      "executable": "native-executable-sm86-abeca302dcda",
-      "native_metadata": {
-        "native_binary_source_commit": "abeca302dcdae6142a09fc9e9011eedd8ebc1ec8"
-      }
-    },
     "cuda-universal-2a81d1645946-2a81d1645946": {
       "diagnostics": {},
       "executable": "native-executable-universal-2a81d1645946",
