@@ -16,6 +16,7 @@ use crate::segmented_packet_transport::{
 use crate::segmented_strategy::sender_prefilter::{
     AutoSenderPrefilter, Choice as FilterChoice, Work as FilterWork,
 };
+use crate::segmented_strategy::source_timing::SourcePhase;
 use crate::segmented_strategy::{generation_rate_sample, MIN_GENERATION_TIMED_PARENTS};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{
@@ -3145,13 +3146,15 @@ impl PacketRuntime {
         }
     }
 
-    fn outstanding_tail(&self, first: u64, next: u64) -> Option<(u64,u64)> {
+    fn outstanding_tail(&self, first: u64, next: u64) -> Option<(u64, u64)> {
         // A tile without outbound rows must not inherit a preceding
         // tile's TX. A synchronous or already retired send has no tail.
-        if first == next { return None; }
+        if first == next {
+            return None;
+        }
         let packet = self.carousel.as_ref()?.queue.back()?.packet;
         (packet.depth == self.epoch && packet.sequence.checked_add(1) == Some(next))
-            .then_some((packet.depth,packet.sequence))
+            .then_some((packet.depth, packet.sequence))
     }
 
     // Keep owner calibration on the unfiltered route. A filtered trial
@@ -3193,7 +3196,7 @@ impl PacketRuntime {
         shards: u32,
         local: u64,
         removed: u32,
-        last: Option<(u64,u64)>,
+        last: Option<(u64, u64)>,
     ) {
         let Some(auto) = &mut self.auto_prefilter else {
             return;
@@ -4727,6 +4730,7 @@ impl SegmentedDistributedBfs {
         spans: &[RouteSpan],
         local_owner: &mut Vec<PacketOwnerShard>,
         runs: &mut Vec<ShardRun>,
+        mut packet_ends: Option<&mut Vec<u32>>,
         sequence: &mut u64,
         future: u32,
         overlap_local_owner: bool,
@@ -4778,6 +4782,11 @@ impl SegmentedDistributedBfs {
             while let Some(first) = peer.first() {
                 let tile_begin = first.tile_begin;
                 let (used, rows) = packet_window(peer, p.shards, p.queue_capacity, runs);
+                if let Some(ends)=packet_ends.as_mut() {
+                    // This is the actual partition into credit windows, including
+                    // multi-packet peers. Each active queue is emitted just once.
+                    ends.push(peer[used-1].queue);
+                }
                 peer = &peer[used..];
                 let outgoing = Packet {
                     depth: transport.epoch,
@@ -5040,6 +5049,7 @@ impl SegmentedDistributedBfs {
         };
         let mut sequence = 0u64;
         let mut route_winners = 0u64;
+        let mut packet_ends=Vec::new();
         'ranges: for (range, received) in imported
             .filter(|_| parent_ready.is_none())
             .into_iter()
@@ -5058,11 +5068,18 @@ impl SegmentedDistributedBfs {
             }
             // A route waiting on its peer must stay cancellable even on TX1/RX1.
             let progress_during_route = ordinary_route_progress || borrowed_ready.is_some();
+            let mut source=SourcePhase {
+                rank:self.rank, world:p.world, shards:p.shards,
+                source_depth:self.depth, depth:self.depth.saturating_add(1),
+                epoch:transport.epoch,batch:*batch,
+                begin:range.begin,end:range.end,shard:range.shard,segment:range.segment,
+                bank:range.bank,borrowed:received.is_some(),
+            };
             if let Some(dispatch) = &transport.product_launch {
-                dispatch.reset(true, false);
+                dispatch.reset(source, false);
             }
             if let Some(auto) = &mut transport.auto_prefilter {
-                auto.reset();
+                auto.begin_range(source);
             }
             let mut cursor = range.begin;
             let mut prefetched: Option<(usize, FilterChoice)> = None;
@@ -5205,13 +5222,15 @@ impl SegmentedDistributedBfs {
                     0 => {}
                     1 if claimed => return Err("SEGMENT_PACKET_DIRECT_UNEXPECTED_RETRY".into()),
                     1 if *batch > 1 => {
+                        *batch = (*batch / 2).max(1);
+                        source.batch=*batch;
+                        source.begin=cursor;
                         if let Some(dispatch) = &transport.product_launch {
-                            dispatch.reset(true, true);
+                            dispatch.reset(source, true);
                         }
                         if let Some(auto) = &mut transport.auto_prefilter {
-                            auto.reset();
+                            auto.begin_range(source);
                         }
-                        *batch = (*batch / 2).max(1);
                         self.queue_batch_ceiling = self.queue_batch_ceiling.min(*batch);
                         self.source_retries += 1;
                         if dense_owner_sampling {
@@ -5259,10 +5278,17 @@ impl SegmentedDistributedBfs {
                 if let Some(dispatch) = &transport.product_launch {
                     let unissued = if eager_route && issue_next {
                         next_cursor.saturating_add(u64::from(*batch))
-                    } else { next_cursor };
+                    } else {
+                        next_cursor
+                    };
                     let full = range.end.saturating_sub(unissued) / u64::from(*batch);
-                    let reserved = full_samples.as_ref().map_or(0, |s|s.remaining(unissued));
-                    dispatch.observe(slot,parents as u32,full.saturating_sub(reserved),eager_route)?;
+                    let reserved = full_samples.as_ref().map_or(0, |s| s.remaining(unissued));
+                    dispatch.observe(
+                        slot,
+                        parents as u32,
+                        full.saturating_sub(reserved),
+                        eager_route,
+                    )?;
                 }
                 if transport.config.rank_action.is_some() {
                     transport.rank_route_candidates = transport
@@ -5371,6 +5397,8 @@ impl SegmentedDistributedBfs {
                     local_start..local_end
                 };
                 let first_sequence = sequence;
+                packet_ends.clear();
+                let trace=!filtered && transport.product_launch.as_ref().is_some_and(|d|d.trace_packets(slot));
                 self.deliver_packet_route(
                     transport,
                     &p,
@@ -5379,6 +5407,7 @@ impl SegmentedDistributedBfs {
                     spans,
                     local_owner,
                     runs,
+                    trace.then_some(&mut packet_ends),
                     &mut sequence,
                     future,
                     overlap_local_owner,
@@ -5386,14 +5415,21 @@ impl SegmentedDistributedBfs {
                     &mut stats,
                     stop,
                 )?;
-                let last = transport.outstanding_tail(first_sequence,sequence);
+                let last = transport.outstanding_tail(first_sequence, sequence);
                 transport.observe_sender_filter(
                     choice, spans, rank, p.shards, local_rows, removed, last,
                 );
                 if let Some(dispatch) = transport.product_launch.as_ref().filter(|_| !filtered) {
-                    dispatch.delivered(
-                        slot, local_rows, local_winners, sequence-first_sequence, spans, last,
-                    );
+                    if dispatch.delivered(
+                        slot,
+                        local_rows,
+                        local_winners,
+                        &packet_ends,
+                        spans,
+                        last,
+                    ) {
+                        if let Some(auto)=&mut transport.auto_prefilter {auto.invalidate_control();}
+                    }
                 }
                 cursor = next_cursor;
             }

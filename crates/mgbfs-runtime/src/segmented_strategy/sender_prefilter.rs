@@ -10,8 +10,8 @@
 //! overlapping work. This is a local decision about the sender pipeline.
 //! It does not estimate a remote owner's finish time or a layer barrier.
 
+use super::source_timing::{nanos, PacketId, SourcePhase, Stamp, Window};
 use serde::Serialize;
-use super::source_timing::{nanos, PacketId, Stamp, Window};
 type Sample = super::source_timing::Sample<Work>;
 use std::time::Instant;
 
@@ -236,6 +236,7 @@ impl Posterior {
 
 #[derive(Clone, Copy, Serialize)]
 struct Comparison {
+    source: Option<SourcePhase>,
     epoch: u64,
     batch: u32,
     incumbent: Incumbent,
@@ -268,6 +269,7 @@ struct Scope {
 #[derive(Default)]
 pub(crate) struct AutoSenderPrefilter {
     scope: Scope,
+    source:Option<SourcePhase>,
     offer: Option<Offer>,
     comparison: Option<Comparison>,
     link_override_ns_per_kib: Option<u64>,
@@ -296,6 +298,18 @@ impl AutoSenderPrefilter {
 
     pub(crate) fn reset(&mut self) {
         self.scope = Scope::default();
+        self.source = None;
+    }
+
+    pub(crate) fn begin_range(&mut self,source:SourcePhase) {
+        self.reset();
+        self.source=Some(source);
+    }
+
+    // A queued successor keeps its choice. Discard its observation
+    // until a fresh, settled physical control is available.
+    pub(crate) fn invalidate_control(&mut self) {
+        self.scope = Scope { fixed:true, ..Scope::default() };
     }
 
     // Called at issuance, including speculative issuance. A later policy
@@ -312,7 +326,8 @@ impl AutoSenderPrefilter {
         }
         let context = (epoch, batch, incumbent);
         if self.scope.context != Some(context) {
-            self.reset();
+            self.scope=Scope::default();
+            self.source=self.source.filter(|s|s.epoch==epoch && s.batch==batch);
             self.scope.context = Some(context);
         }
         if self.scope.fixed {
@@ -405,6 +420,7 @@ impl AutoSenderPrefilter {
             let gain = s.posterior.advantage();
             s.selected = s.posterior.removed != 0 && gain > 0.0;
             self.comparison = Some(Comparison {
+                source:self.source,
                 epoch,
                 batch,
                 incumbent: s.context.unwrap().2,
@@ -464,7 +480,7 @@ impl AutoSenderPrefilter {
         if s.fixed {
             return;
         }
-        s.window.delivered(stamp,work,last,started);
+        s.window.delivered(stamp, work, last, started);
         if last.is_some() {
             self.deferred += 1;
         }
@@ -474,7 +490,9 @@ impl AutoSenderPrefilter {
     }
 
     pub(crate) fn retired(&mut self, id: PacketId) {
-        let Some(started) = self.scope.window.retired(id) else { return; };
+        let Some(started) = self.scope.window.retired(id) else {
+            return;
+        };
         self.complete_ready();
         let s = &mut self.scope;
         s.retire_ns = s.retire_ns.max(nanos(started, Instant::now()));

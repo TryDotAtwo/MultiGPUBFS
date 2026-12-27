@@ -2,7 +2,7 @@
 //! A range belongs to one layer, producer, program, owner and batch.
 //! No performance evidence crosses a range, retry or sender-filter trial.
 use super::{c_void, DenseProductRankArgs, Instant, Result, RouteTiming, Stream};
-use crate::segmented_strategy::source_timing::{PacketId, Sample, Stamp, Traffic, Window};
+use crate::segmented_strategy::source_timing::{PacketId, Sample, SourcePhase, Stamp, Traffic, Window};
 use std::cell::RefCell;
 
 #[repr(C)]
@@ -410,6 +410,7 @@ type ClaimLaunch = unsafe extern "C" fn(
 
 #[derive(Default)]
 struct Handling {
+    source:SourcePhase,
     phase: Phase,
     issued: usize,
     span: [u64; SUPPORT],
@@ -438,6 +439,12 @@ struct Handling {
 }
 
 impl Handling {
+    fn monitoring_cost(&self) -> u64 {
+        // Deployment uses a read-only queue/window check. Price the
+        // extra check with a measured full capture of those same fields.
+        if self.selected == Mode::default() { self.capture_ns } else { 0 }
+    }
+
     fn target(&self) -> usize {
         match self.phase {
             Phase::Host => SUPPORT,
@@ -614,7 +621,10 @@ impl Delivery {
         if !calibration && r.issued < n {
             let i = r.issued;
             let stamp = Instant::now();
-            r.pending[slot] = Some(Stamp { start:stamp, issue: r.issued_tiles });
+            r.pending[slot] = Some(Stamp {
+                start: stamp,
+                issue: r.issued_tiles,
+            });
             r.slot[slot] = if r.phase == Phase::Cross && CROSS[i] {
                 r.challenger
             } else {
@@ -637,15 +647,20 @@ impl Delivery {
         // already excludes prefetched and reserved calibration tiles.
         let lag = r.window.lag;
         let deploy = available.saturating_sub(n.saturating_add(lag));
-        let per_observation = r.clocks.saturating_mul(2)
+        let per_observation = r
+            .clocks
+            .saturating_mul(2)
             .saturating_add(r.capture_ns)
             .saturating_add(r.retire_ns);
-        let clocks = per_observation.saturating_mul(n).saturating_add(r.review_ns);
+        let clocks = per_observation
+            .saturating_mul(n)
+            .saturating_add(r.review_ns);
         // The bank publication is only observed after this layer ends.
         // Keep it in diagnostics. Price a new publication with the
         // current range's measured issue-to-completion envelope.
         let join = r.latency_ns.max(r.span[0]).max(r.span[1]);
         let candidate = r.candidate(interior, join);
+        let review = r.monitoring_cost();
         if r.inspectable && candidate.is_none() {
             let unseen = r.unseen(interior, join);
             if unseen.is_empty() {
@@ -665,15 +680,17 @@ impl Delivery {
                 let next = mask | mode.bit();
                 let quotation =
                     fixed.saturating_add(r.submit_ns.saturating_mul(u64::from(next.count_ones())));
-                if r.submit_ns == 0 || !passes(r.span, after_inspect, quotation) {
+                let (benefit,price) = delivery_offer(r.span, after_inspect, quotation, review);
+                if r.submit_ns == 0 || r.span.contains(&0) || benefit <= price {
                     break;
                 }
                 mask = next;
                 cost = quotation;
             }
-            let (gain, charge) = offer(r.span, after_inspect, cost);
+            let (gain, charge) = delivery_offer(r.span, after_inspect, cost, review);
             self.registers.setup_offer = Some(serde_json::json!({
                 "scope":"profile_then_compare", "control_ns":r.span,
+                "source":r.source, "deployment_review_ns":review,
                 "completion_lag_tiles":lag, "observation_ns":per_observation,
                 "max_submission_per_kernel_ns":r.submit_ns,
                 "unseen_kernels":unseen.len(), "requested_mask":mask,
@@ -691,10 +708,11 @@ impl Delivery {
             return;
         };
         let cost = clocks.saturating_add(extra);
-        let approved = passes(r.span, deploy, cost);
-        let (gain, charge) = offer(r.span, deploy, cost);
+        let (gain, charge) = delivery_offer(r.span, deploy, cost, review);
+        let approved = !r.span.contains(&0) && gain > charge;
         self.offer = Some(serde_json::json!({
             "model": "empirical_service_endpoints", "control_ns": r.span,
+            "source":r.source, "deployment_review_ns":review,
             "completion_lag_tiles":lag,"observation_ns":per_observation,
             "publication_scenario_ns":join,
             "incumbent": r.selected.name(interior), "challenger": candidate.name(interior),
@@ -717,12 +735,20 @@ impl Delivery {
             // preceding TX. Its zero exposed time is not a measurement.
             self.unresolved += 1;
             r.phase = Phase::Fixed;
-            r.pending = [None,None];
+            r.pending = [None, None];
         }
     }
 
-    fn delivered(&mut self, slot:usize, local:u64, winners:u32, packets:u64,
-                 spans:&[super::RouteSpan], last:Option<PacketId>, interior:bool) {
+    fn delivered(
+        &mut self,
+        slot: usize,
+        local: u64,
+        winners: u32,
+        packet_ends: &[u32],
+        spans: &[super::RouteSpan],
+        last: Option<PacketId>,
+        interior: bool,
+    ) {
         let r = &mut self.round;
         if r.slot[slot].alternate {
             self.tiles += 1;
@@ -730,26 +756,34 @@ impl Delivery {
             self.winners += u64::from(winners);
             r.claim_pending |= !interior && winners != 0;
         }
-        let Some(stamp) = r.pending[slot].take() else { return; };
+        let Some(stamp) = r.pending[slot].take() else {
+            return;
+        };
         let at = Instant::now();
-        if r.phase == Phase::Host { r.local_control += local; }
-        let work = Traffic::capture(packets,spans.iter().map(|s|(s.queue,s.rows)));
-        r.window.delivered(stamp,work,last,at);
+        if r.phase == Phase::Host {
+            r.local_control += local;
+        }
+        let work = Traffic::capture(packet_ends, spans.iter().map(|s| (s.queue, s.rows)));
+        r.window.delivered(stamp, work, last, at);
         self.deferred_samples += u64::from(last.is_some());
         self.collect();
         self.round.capture_ns = self.round.capture_ns.max(elapsed(at));
     }
 
-    fn retired(&mut self, id:PacketId) {
-        let Some(at) = self.round.window.retired(id) else { return; };
+    fn retired(&mut self, id: PacketId) {
+        let Some(at) = self.round.window.retired(id) else {
+            return;
+        };
         self.collect();
         self.round.retire_ns = self.round.retire_ns.max(elapsed(at));
     }
 
-    fn review(&mut self, available:u64, interior:bool) {
+    fn review(&mut self, available: u64, interior: bool) {
         let r = &mut self.round;
         let target = r.target();
-        if target == 0 || r.window.samples.len() != target { return; }
+        if target == 0 || r.window.samples.len() != target {
+            return;
+        }
         let at = Instant::now();
         let samples = std::mem::take(&mut r.window.samples);
         let reference = r.phase_input.as_ref().unwrap_or(&samples[0].work);
@@ -762,19 +796,27 @@ impl Delivery {
             return;
         }
         if r.phase != Phase::Control {
-            for s in &samples { r.latency_ns = r.latency_ns.max(s.elapsed); }
+            for s in &samples {
+                r.latency_ns = r.latency_ns.max(s.elapsed);
+            }
         }
         if r.phase == Phase::Host {
             r.span = Sample::support(&samples[0], &samples[1]);
-            r.phase_input = samples.into_iter().next().map(|s|s.work);
+            r.phase_input = samples.into_iter().next().map(|s| s.work);
         } else if r.phase == Phase::Cross {
-            let [a,b,c,d] = samples.as_slice() else { unreachable!() };
+            let [a, b, c, d] = samples.as_slice() else {
+                unreachable!()
+            };
             let old = r.selected;
             let next = r.challenger;
-            let promote = available != 0 && b.wins_over(a) && c.wins_over(d);
-            if promote { r.selected = next; }
+            let review=r.monitoring_cost();
+            let promote = available != 0 && b.wins_over(a, review) && c.wins_over(d, review);
+            if promote {
+                r.selected = next;
+            }
             let evidence = serde_json::json!({
                 "scope":"same_range_source_delivery_and_last_local_tx",
+                "source": r.source, "deployment_review_ns":review,
                 "control_ns":r.span, "abba_ns":[a.elapsed,b.elapsed,c.elapsed,d.elapsed],
                 "service_ns":[a.service,b.service,c.service,d.service],
                 "completion_lag_tiles":r.window.lag,
@@ -794,12 +836,15 @@ impl Delivery {
                 self.registers.promotions += u64::from(promote);
                 self.registers.last_decision = Some(evidence);
             }
-            r.span = if promote { Sample::support(b,c) } else { Sample::support(a,d) };
+            r.span = if promote {
+                Sample::support(b, c)
+            } else {
+                Sample::support(a, d)
+            };
         }
         r.review_ns = r.review_ns.max(elapsed(at));
-        self.propose(available,interior);
+        self.propose(available, interior);
     }
-
 }
 
 pub(super) struct Dispatch {
@@ -829,6 +874,14 @@ fn offer(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> (f64, f64) {
     let gain = deploy as f64 * gap / (outcomes * outcomes * SUPPORT as f64);
     let cost = charge as f64 + gap / SUPPORT as f64;
     (gain, cost)
+}
+
+fn delivery_offer(pair: [u64; SUPPORT], deploy:u64, charge:u64, review:u64) -> (f64,f64) {
+    let (gain,base)=offer(pair,deploy,charge);
+    // In the same two-endpoint sensitivity model, only the strict
+    // win in both orders deploys the new monitoring work.
+    let outcomes = (SUPPORT + 1) as f64;
+    (gain,base + deploy as f64 * review as f64 / (outcomes*outcomes))
 }
 
 fn passes(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> bool {
@@ -912,17 +965,20 @@ impl Dispatch {
         self.register.is_some() || self.schedule.is_some() || self.partition.is_some()
     }
 
-    pub(super) fn reset(&self, enabled: bool, retry: bool) {
+    pub(super) fn reset(&self, source:SourcePhase, retry: bool) {
         let mut s = self.state.borrow_mut();
         s.pending = [None, None];
-        s.round = Round::default();
-        s.delivery.round = Handling::default();
+        s.round = Round { phase:Phase::Host, ..Round::default() };
+        s.delivery.round = Handling {source,phase:Phase::Host,inspectable:self.register.is_some(),
+            ..Handling::default()
+        };
         s.restarts += u64::from(retry);
-        if enabled {
-            s.round.phase = Phase::Host;
-            s.delivery.round.phase = Phase::Host;
-            s.delivery.round.inspectable = self.register.is_some();
-        }
+    }
+
+    pub(super) fn trace_packets(&self,slot:usize) -> bool {
+        let s=self.state.borrow();
+        let r=&s.delivery.round;
+        r.pending[slot].is_some() || (r.slot[slot] != Mode::default() && r.phase_input.is_some())
     }
 
     // During an active comparison there is no single unfiltered control
@@ -946,12 +1002,26 @@ impl Dispatch {
     }
 
     pub(super) fn delivered(
-        &self, slot:usize, local:u64, winners:u32, packets:u64,
+        &self, slot:usize, local:u64, winners:u32, packet_ends:&[u32],
         spans:&[super::RouteSpan], last:Option<PacketId>,
-    ) {
-        self.state.borrow_mut().delivery.delivered(
-            slot,local,winners,packets,spans,last,self.partition.is_some()
-        );
+    ) -> bool {
+        let mut s=self.state.borrow_mut();
+        let r=&s.delivery.round;
+        let changed=r.pending[slot].is_none() && r.slot[slot] != Mode::default()
+            && r.phase_input.as_ref().is_some_and(|p| !p.matches(packet_ends,spans.iter().map(|span|span.queue)));
+        s.delivery.delivered(slot,local,winners,packet_ends,spans,last,self.partition.is_some());
+        if changed {
+            // A prefetch may already have claimed its local rows. Preserve
+            // the issued mode bits until its count-checked delivery while
+            // dropping all timing data from the previous traffic pattern.
+            let r=&s.delivery.round;
+            s.delivery.round=Handling {source:r.source,slot:r.slot,claim_pending:r.claim_pending,
+                phase:Phase::Host, inspectable:self.register.is_some(), ..Handling::default()};
+            s.pending=[None,None];
+            s.round=Round{phase:Phase::Host,..Round::default()};
+            s.delivery.changed_phase += 1;
+        }
+        changed
     }
 
     pub(super) fn retired(&self, id: PacketId) {
@@ -1019,7 +1089,14 @@ impl Dispatch {
         };
         let eligible = full > 0 && (legal || self.register.is_some());
         if eligible && !calibration {
-            s.delivery.review(full,partition);
+            let r=&mut s.delivery.round;
+            let minimum = SUPPORT + CROSS.len() + usize::from(r.inspectable);
+            if r.phase==Phase::Host && r.issued==0 && full <= minimum as u64 {
+                // There cannot be any deployment after observing support,
+                // a mandatory first profile and both comparison orders.
+                r.phase=Phase::Fixed;
+            }
+            s.delivery.review(full, partition);
         }
         let inspect = full > 0
             && !calibration
@@ -1353,20 +1430,27 @@ mod tests {
         let mut d = Delivery::default();
         d.round.phase = Phase::Cross;
         d.round.challenger.split = true;
-        let sample = |elapsed,service| Sample {
-            work:Traffic::capture(1,[(0,1),(1,1)].into_iter()),elapsed,service
+        let sample = |elapsed, service| Sample {
+            work: Traffic::capture(&[1], [(0, 1), (1, 1)].into_iter()),
+            elapsed,
+            service,
         };
-        d.round.window.samples=vec![sample(90,60),sample(80,40),sample(80,75),sample(90,60)];
-        d.review(1,true);
+        d.round.window.samples = vec![
+            sample(90, 60),
+            sample(80, 40),
+            sample(80, 75),
+            sample(90, 60),
+        ];
+        d.review(1, true);
         assert!(!d.round.selected.split);
-        assert_eq!(d.registers.comparisons,1);
-        d.round.phase=Phase::Host;
-        d.start(0,true,false);
-        d.delivered(0, 0, 0, 1, &[], Some((5, 11)), true);
-        d.retired((5,10));
+        assert_eq!(d.registers.comparisons, 1);
+        d.round.phase = Phase::Host;
+        d.start(0, true, false);
+        d.delivered(0, 0, 0, &[1], &[], Some((5, 11)), true);
+        d.retired((5, 10));
         assert!(d.round.window.samples.is_empty());
-        d.retired((5,11));
-        assert_eq!(d.round.window.samples.len(),1);
+        d.retired((5, 11));
+        assert_eq!(d.round.window.samples.len(), 1);
     }
 
     #[test]
