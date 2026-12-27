@@ -1,23 +1,55 @@
 """Select compatible GPU profiles separately by measured parent-frontier size."""
-import math
+
 
 def select_size_profiles(pilots, world, *, threshold=None):
- threshold=threshold or world*16384
- if not pilots:return []
- depth=min(len(p['layer_seconds']) for p in pilots)
- sizes=pilots[0]['layer_sizes'][:depth+1]
- if any(p['layer_sizes'][:depth+1]!=sizes for p in pilots):raise RuntimeError('AUTOTUNE_PREFIX_CORRECTNESS_MISMATCH')
- results=[]
- for lower,upper in ((0,threshold),(threshold,None)):
-  indices=[i for i in range(1,depth) if sizes[i]>=lower and (upper is None or sizes[i]<upper)]
-  scores=[sum(p['layer_seconds'][i] for i in indices) for p in pilots]
-  if any(not math.isfinite(v) or v<0 for v in scores):raise RuntimeError('AUTOTUNE_INVALID_TIMING')
-  measured=len(pilots)>=2 and len(indices)>=2 and min(scores,default=0)>=.002
-  winner=min(range(len(scores)),key=scores.__getitem__) if measured else 0
-  if scores and scores[winner]>=scores[0]*.95:winner=0
-  p=pilots[winner]
-  results.append(dict(minimum_frontier=lower,batch=p['batch'],generator_backend=p['generator_backend'],measured=measured,scores_seconds=scores,depths=indices,maximum_measured_frontier=max((sizes[i] for i in indices),default=0),status='MEASURED_SIZE_PROFILE' if measured else 'UNMEASURED_CONSERVATIVE_PROFILE'))
- return results
+    """Use only matched observed frontiers, never an assumed size in rows/SM.
+
+    With B admitted parents per rank, n <= B needs at most one batch on
+    every rank and n > world * B needs more than one on at least one rank.
+    Between those bounds the owner counts matter. These boundaries define
+    comparison strata, not timing predictions. Actual live measurements in
+    the native per-rank bucket still override these seeds.
+    """
+    from .hardware_profiles import matched_choice
+
+    if not pilots:
+        return []
+    depth = min(len(p["layer_seconds"]) for p in pilots)
+    sizes = pilots[0]["layer_sizes"][:depth+1]
+    if any(p["layer_sizes"][:depth+1] != sizes for p in pilots):
+        raise RuntimeError("AUTOTUNE_PREFIX_CORRECTNESS_MISMATCH")
+    if type(world) is not int or world < 1:
+        raise ValueError("INVALID_PROFILE_WORLD")
+    if threshold is not None and (type(threshold) is not int or threshold < 1):
+        raise ValueError("INVALID_PROFILE_THRESHOLD")
+    cuts = ({threshold} if threshold is not None else
+            {p["batch"] * ranks + 1 for p in pilots for ranks in (1, world)})
+    # Input zero is the required default of the native lookup. The seed
+    # expansion is not a steady-state frontier measurement.
+    groups = {}
+    for i in range(1, depth):
+        groups.setdefault(sum(c <= sizes[i] for c in cuts), []).append(i)
+
+    def entry(lower, winner=0, indices=(), scores=None, evidence=None):
+        row = pilots[winner]
+        return dict(minimum_frontier=lower, batch=row["batch"], generator_backend=row["generator_backend"],
+                    measured=evidence is not None, scores_seconds=scores or [], depths=list(indices),
+                    maximum_measured_frontier=max((sizes[i] for i in indices), default=0),
+                    status="MEASURED_SIZE_PROFILE" if evidence else "UNMEASURED_CONSERVATIVE_PROFILE",
+                    comparison=evidence)
+
+    results = [entry(0)]
+    for _, indices in sorted(groups.items()):
+        winner, scores, evidence = matched_choice(pilots, indices)
+        if evidence is None:
+            continue
+        lo, hi = min(sizes[i] for i in indices), max(sizes[i] for i in indices)
+        if results[-1]["minimum_frontier"] == lo:
+            results.pop()
+        results.append(entry(lo, winner, indices, scores, evidence))
+        if hi < (1 << 64) - 1:  # minimum_frontier is a native u64
+            results.append(entry(hi+1))
+    return results
 
 
 def save_online_profiles(report):
