@@ -579,7 +579,7 @@ def ownership_probe_value(observations, domain, budget):
                 reason="POSITIVE_OWNER_TRIAL_VALUE" if probe else "NO_ROBUST_OWNER_TRIAL_VALUE")
 
 
-def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=None):
+def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=None, pace_floor=0.):
     """Price one cold replay after a certified resident prefix.
 
     A layout probe keeps the arithmetic and route fixed. A program
@@ -589,6 +589,10 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
     The exchangeability assumption is for scheduling only. If the same
     measured layout effect persists, observing it lets production use the
     cheaper rate. If all variation is noise the value is minus trial cost.
+
+    A caller can also test a mechanistic hypothesis X_actual=max(X, floor).
+    The floor is conditional on the assumptions supplied by that caller.
+    It is neither an observation nor an exclusion from the legal catalog.
     """
     if not (type(wall) in (int, float) and isfinite(wall) and 0 < wall <= budget
             and isfinite(budget)):
@@ -638,15 +642,25 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
             spent = scale * (limit / (scale + limit))
             probability = p * (2 - p)
             moment = scale * p * p
+        # Under a floor f, E[(a-X)+] loses E[(min(f,a)-X)+].
+        # The same term increases the time paid before cancellation.
+        # Integrate the posterior analytically without introducing a grid.
+        def clipped_gain(a):
+            if count == 1:
+                return max(0., a - scale * log1p(a / scale))
+            return a * (a / (scale + a))
+
+        spent += clipped_gain(min(limit, pace_floor))
         cost = min(budget, overhead + work * spent)
-        unit = max(0., incumbent * probability - moment)
+        unit = (0. if pace_floor >= cutoff else
+                max(0., incumbent * probability - moment - clipped_gain(pace_floor)))
         posteriors[name] = dict(expected_trial_seconds=cost,
             break_even_states=cost / unit if unit > 0 else None,
             net_seconds={key: n * unit - cost for key, n in scenarios.items()})
     probe = all(row["net_seconds"]["growth"] > 0 for row in posteriors.values())
     return dict(probe=probe, reason="PERSISTENT_LAYOUT_EFFECT" if probe else "NO_ROBUST_REPLAY_VALUE",
                 model="exchangeable_layout_pace_v1", observed=data, remaining_states=scenarios,
-                posteriors=posteriors, hard_seconds=budget)
+                posteriors=posteriors, hard_seconds=budget, conditional_pace_floor=pace_floor)
 
 
 def _price(paces, cap, replay, saving):

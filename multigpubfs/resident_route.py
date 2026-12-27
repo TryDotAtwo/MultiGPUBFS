@@ -362,6 +362,51 @@ def price_repeated_axis(evidence, offer, accepted):
                                      scope="LOCAL_RESPONSE_SENSITIVITY_ONLY"))
 
 
+def _price_width_response(common, alternatives, trials, selected, layers, domain, budget):
+    """Price changing only a tile before observing its response.
+
+    Contrast the unrestricted proposal with an unchanged per-input cost
+    plus any nonnegative per-wave costs on any ranks. In the continuous
+    stream approximation those terms scale as 1 / usable tile width. For
+    a sum or the maximum across ranks the smallest retained fraction is
+    a lower bound on the new pace within this model. Take the best
+    attainable pace over the whole cohort, including losing layouts.
+    Waves need not be full in production, and changes to contention, cache
+    or overlap can violate this model. It never certifies a speed or fit.
+    """
+    floors = {}
+    constrained = {}
+    work = sum(layers[:-1])
+    for row in trials:
+        key = row["candidate"]
+        ranks = alternatives[key]["by_rank"]
+        stamps = row["committed_route"]["stamps"]
+        fraction = min(r["live_batch"] / r["projected_live_batch"] for r in ranks)
+        floors[key] = fraction * (stamps[-1] - stamps[0]) / work
+        constrained[key] = layout_probe_value(
+            layers, stamps, domain, row["wall_seconds"], budget, pace_floor=floors[key])
+    best = min(floors.values())
+    leader = next(r for r in trials if r["candidate"] == selected)
+    value = layout_probe_value(layers, leader["committed_route"]["stamps"], domain,
+                               leader["wall_seconds"], budget, pace_floor=best)
+    scenarios = {}
+    for name, old in common["scenarios"].items():
+        result = value["posteriors"][name]
+        gain = result["net_seconds"]["growth"] + result["expected_trial_seconds"]
+        cost = sum(max(row["wall_seconds"], constrained[row["candidate"]]["posteriors"][name][
+            "expected_trial_seconds"]) for row in trials)
+        scenarios[name] = dict(exchangeable_saving_seconds=old["projected_saving_seconds"],
+                               projected_saving_seconds=gain, charged_seconds=cost,
+                               net_seconds=gain - cost)
+    buy = common["probe"] and all(x["net_seconds"] > 0 and x["charged_seconds"] <= budget
+                                  for x in scenarios.values())
+    reason = ("NO_NET_WAVE_VALUE" if common["probe"] and not buy else common["reason"])
+    return dict(common, probe=buy, scenarios=scenarios, reason=reason,
+                response=dict(model="continuous_nonnegative_wave_cost_v1",
+                              scope="CONDITIONAL_FORECAST_ONLY", best_pace_floor=best,
+                              pace_floor_by_candidate=floors))
+
+
 def resident_offers(evidence, inventory, budget):
     """Reprice after each decision using only the current matched cohort.
 
@@ -429,9 +474,106 @@ def resident_offers(evidence, inventory, budget):
         after = _wave_count(layers, projected)
         if after >= before:
             return
+        ranks = [dict(r, projected_live_batch=b) for r, b in zip(ranks, projected)]
         extra = max(extra, *(r["observed_workspace_bytes"] * (size - r["active_batch"])
                              // r["active_batch"] for r in ranks))
         offers[key] = dict(batch=current, limit=limit, by_rank=ranks, price=prices[key],
                            observed_wave_floor=before, projected_wave_floor=after, replacement=key)
-    yield dict(common, kind="route", proposed_batch=size, alternatives=offers,
+    route = _price_width_response(common, offers, trials, selected, layers, domain, budget)
+    yield dict(route, kind="route", proposed_batch=size, alternatives=offers,
                projected_extra_bytes_per_rank=extra)
+
+
+def _block_share(a, b):
+    """Mean share of work of block A under a paired Bayesian bootstrap."""
+    from decimal import Decimal, localcontext
+    from sys import float_info
+
+    if a == b:
+        return 0.5  # symmetry
+    with localcontext() as ctx:
+        # Squared difference of adjacent integer exposures can cost twice
+        # their digit count in precision in the analytic integral.
+        ctx.prec = 2 * len(str(max(a, b))) + len(str(1 << float_info.mant_dig))
+        x, y = Decimal(a), Decimal(b)
+        return float(x * ((x - y) - y * (x / y).ln()) / (x - y) ** 2)
+
+
+def continuation_cost(before, after, sizes, domain, clock_error):
+    """Conditional expected saving on restart given a matched busy phase.
+
+    The caller checks matched operators, worker state, proof and prefix.
+    Only the contiguous suffix requiring multiple batches on both arms
+    informs the marginal pace. The entire cold prefix is charged once.
+    """
+    from math import fsum
+
+    if (not sizes or not all(map(_positive, sizes)) or not _positive(domain)
+            or sum(sizes) >= domain):
+        return None
+    limits, times, walls = [], [], []
+    for row in (before, after):
+        stamps = (row.get("committed_route") or {}).get("stamps") or ()
+        wall = row.get("wall_seconds")
+        plans = row.get("rank_geometry") or ()
+        widths = [p.get("batch") for p in plans]
+        if (not widths or not all(map(_positive, widths))
+                or row.get("layer_sizes") != sizes or len(stamps) != len(sizes)
+                or not all(type(t) in (float, int) and isfinite(t) and t >= 0 for t in stamps)
+                or any(t > u for t, u in zip(stamps, stamps[1:]))
+                or type(wall) not in (int, float) or not isfinite(wall)
+                or not 0 < stamps[-1] - stamps[0] <= wall):
+            return None
+        limits.append(sum(widths))
+        times.append(stamps)
+        walls.append(wall)
+    # Even an ideal owner assignment cannot fit in a single producer round.
+    ceiling = max(limits)
+    if sizes[-1] <= ceiling:
+        return None
+    end = start = len(sizes) - 1
+    while start and sizes[start - 1] > ceiling:
+        start -= 1
+    total = sum(sizes[start:end])
+    split = None
+    first = 0
+    for i in range(start + 1, end):
+        first += sizes[i - 1]
+        if all(t[start] < t[i] < t[end] for t in times):
+            point = (abs(total - 2 * first), i, first)
+            if split is None or point < split:
+                split = point
+    if split is None:
+        return None
+    _, mid, first = split
+    last = total - first
+    # One observed count per matched block, no added observations. The
+    # random frequency W has law Beta(1,1). Integrate W*a/(W*a+(1-W)*b)
+    # to average the ratio of elapsed time to work for a long stream.
+    share = _block_share(first, last)
+
+    def saving(i, j, n):
+        a, b = times
+        return (fsum((a[j], -a[i], -b[j], b[i])) / n,
+                clock_error(a[j], a[i], b[j], b[i]) / n)
+
+    early, early_err = saving(start, mid, first)
+    late, late_err = saving(mid, end, last)
+    average = share * early + (1 - share) * late
+    error = share * early_err + (1 - share) * late_err
+    replay = walls[0] - walls[1]
+    # Work is unknown. Check the endpoints of its interval since predicted
+    # saving is affine in work. The full box is only an upper bound.
+    remaining = [sizes[-1], domain - sum(sizes[:-1])]
+    scenarios = {}
+    for model, rate, err in (("paired", average, error), ("reset", late, late_err)):
+        scenarios[model] = dict(seconds_saved_per_parent=rate,
+                                net_seconds=[replay + rate * n for n in remaining],
+                                clock_error_seconds=[clock_error(*walls) + err * n for n in remaining])
+    improves = all(v > err for row in scenarios.values()
+                   for v, err in zip(row["net_seconds"], row["clock_error_seconds"]))
+    return dict(model="paired_work_bootstrap_v1", scope="CONDITIONAL_MULTI_BATCH_CONTINUATION",
+                admitted_parent_limits=limits, checkpoints=[start, mid, end],
+                expanded_inputs=[first, last], earlier_work_share=share,
+                replay_saving_seconds=replay, remaining_inputs=remaining,
+                scenarios=scenarios, improves=improves)
