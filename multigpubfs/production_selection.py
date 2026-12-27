@@ -118,6 +118,7 @@ class LocalPilotResult:
         self._direct_counts = None
         self.layouts = {}
         self._capacity = {}
+        self._fixed_counts = set()
         self._capacity_remaining = 64 << 20
 
     def capture_capacity(self, graph, key, target, report, *, fixed_completion=False):
@@ -138,6 +139,8 @@ class LocalPilotResult:
                 if size > self._capacity_remaining:
                     return
         self._capacity[key] = (graph.digest(), self._hold(target), report)
+        if fixed_completion:
+            self._fixed_counts.add(key)
         self._capacity_remaining -= size
 
     def capture(self, key, target, report, *, layout_graph=None):
@@ -391,6 +394,11 @@ class LocalPilotResult:
         if self.retained and self.retained[0] == key:
             digest = self._first_counts_digest
             _, held, report = self.retained
+        elif key in self._fixed_counts:
+            # A fixed-domain live launch may exhaust after another arm timed
+            # out. Its privately held counts have the same publication checks
+            # as a challenger. Do not convert a capacity-only trial into one.
+            digest, held, report = self._capacity[key]
         elif key in self.layouts:
             digest, held, report = self.layouts[key]
         elif self._challenger and self._challenger[0] == key:
@@ -503,6 +511,7 @@ class LocalPilotResult:
         self._quota_graph = None
         self.layouts.clear()
         self._capacity.clear()
+        self._fixed_counts.clear()
         selection["production_result_source"] = (
             "COMPLETED_UNRATED_LOCAL_PILOT" if retained_base else
             "QUOTA_LIMITED_LOCAL_ARCHIVE_PILOT" if quota else

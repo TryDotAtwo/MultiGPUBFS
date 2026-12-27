@@ -6513,7 +6513,8 @@ def test_unknown_work_exposure_follows_reachable_work_and_receipt_cap():
         assert _uncertain_work_depth(sizes, 2, allowed, horizon=64) == min(allowed, open_domain)
 
 
-def test_one_shot_stops_on_retained_completion_after_partial_controls(tmp_path):
+@pytest.mark.parametrize("fixed_completion", [False, True])
+def test_one_shot_stops_on_retained_completion_after_partial_controls(tmp_path, fixed_completion):
     """The second round need not relaunch peers to price an answer we own."""
     from contextlib import ExitStack
     from hashlib import sha256
@@ -6539,7 +6540,10 @@ def test_one_shot_stops_on_retained_completion_after_partial_controls(tmp_path):
                 (target / "states.json").write_bytes(data)
                 report = dict(_prefix_report(cap-1, 0.75), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
                               graph_digest=graph.digest(), states_sha256=sha256(data).hexdigest())
-            pilot.capture(key, target, report, layout_graph=graph)
+            if fixed_completion and report['status'] == 'COMPLETE':
+                pilot.capture_capacity(graph, key, target, report, fixed_completion=True)
+            else:
+                pilot.capture(key, target, report, layout_graph=graph)
             return report
 
         key, proof = choose_execution(
