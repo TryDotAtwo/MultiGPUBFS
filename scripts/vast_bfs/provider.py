@@ -188,7 +188,9 @@ def cost(row, horizon):
 
 def shape(row, stand=None):
     stand = stand or PAIRED_STAND
-    if row.get("num_gpus") != stand["gpus"]:
+    count = row.get("num_gpus")
+    if type(count) is not int or count < stand["gpus"] or (
+            count != stand["gpus"] and not stand.get("allow_subset")):
         return False
     if "name" in stand:
         return str(row.get("gpu_name")).replace("_", " ") == stand["name"].replace("_", " ")
@@ -219,7 +221,7 @@ def choose(api, end, horizon, limit, minimum_driver, *, failed_machines=(), stan
         raise ValueError("missing package driver requirement")
     stand = stand or PAIRED_STAND
     query = {"type": "on-demand", "verified": {"eq": True}, "rentable": {"eq": True},
-             "rented": {"eq": False}, "num_gpus": {"eq": stand["gpus"]}, "cuda_max_good": {"gte": minimum_driver // 1000},
+             "rented": {"eq": False}, "num_gpus": {("gte" if stand.get("allow_subset") else "eq"): stand["gpus"]}, "cuda_max_good": {"gte": minimum_driver // 1000},
              "direct_port_count": {"gte": 1}, "disk_space": {"gte": DISK_GB},
              "allocated_storage": DISK_GB, "duration": {"gte": horizon},
              "order": [["dph_total", "asc"]], "limit": 100}

@@ -49,7 +49,10 @@ def hardware(end):
     raw = run(["nvidia-smi", "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"], end)
     devices = [dict(zip(fields, (v.strip() for v in row), strict=True))
                for row in csv.reader(raw.splitlines())]
-    if len(devices) != CONFIG["stand"]["gpus"]:
+    # Keep the full hardware inventory. open_session receives only the
+    # requested count and observe verifies every participating rank.
+    required = CONFIG["stand"]["gpus"]
+    if len(devices) < required or (len(devices) != required and not CONFIG["stand"].get("allow_subset")):
         raise ValueError("physical device count")
     topology = []
     try:
