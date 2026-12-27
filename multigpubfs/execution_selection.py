@@ -3967,6 +3967,35 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             # Include model evaluation time in the same deadline.
                             now = monotonic()
                             offer = min(offer, max(0., deadline-now))
+                if (stop is None and forecast is None and adaptive_cold_screen
+                        and ready_counts is not None and depth < _PILOT_DEPTH and not cpu_full
+                        and not first_probe and not fixed_trial and not product_screen and not pull_cohort
+                        and index >= screen_width and not completed_pilots and base in reports
+                        and not any(r.get("capacity_stop") or r.get("scope") == "FULL_BFS"
+                                    for r in evidence["attempts"])):
+                    # A positive measured intervention has priority. Without
+                    # one, price the *depth* of the next experiment, leaving
+                    # the exact same candidate and all its controls available.
+                    used = set(order[:index])
+                    outstanding = {k for a in used for k in _comparison_group(a, screen_controls)
+                                   if k not in used and k in candidates}
+                    group = _comparison_group(candidate, screen_controls)
+                    fresh = [k for k in group if k not in used]
+                    anchors = [k for k in reports if set(_comparison_group(k, screen_controls)) <= reports.keys()
+                               and not reports[k].get("comparison_excluded")]
+                    if (not outstanding and fresh and base in anchors and len(anchors) >= 2
+                            and set(fresh) <= set(order[index:]) and admission_only_execution_eligible(fresh[0])):
+                        from .experiment_design import depth_purchase
+
+                        buy = depth_purchase(reports, stamps, anchors, fresh, deadline-now,
+                                             domain=portfolio_domain_floor)
+                        now = monotonic()
+                        offer = min(offer, max(0., deadline-now))
+                        if buy is not None:
+                            evidence["deepen_decision"] = buy
+                            if buy["decision"] == "PRODUCTIVE_PROBE":
+                                stop = dict(reason="BUY_DEEPER_OBSERVATION", group=list(group),
+                                            next=fresh[0], after=index)
                 if stop is not None:
                     evidence["screen_plan"]["stop"] = stop
                     evidence["screening_stop"] = stop["reason"]
@@ -7244,6 +7273,19 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         if finalists == [winner] and set(candidates) == uneconomic | {winner}:
             return winner, dict(screening, candidates=list(candidates), seconds=monotonic() - started,
                                 final_round_skipped="NO_POSITIVE_CHALLENGER_VALUE")
+    promoted = screening.get("deepen_decision", {})
+    if (promoted.get("decision") == "PRODUCTIVE_PROBE" and screening.get("status") == "MEASURED"
+            and not options.get("first_probe") and not options.get("retry_direct") and not late_probe
+            and not options.get("fixed_trial") and not options.get("completed_pilots")
+            and not screening.get("joint_delegation_probe") and final_depth is None):
+        # Spend the very next attempt on the same unseen arm. Preserve
+        # every prerequisite, caller limit, and the cold-slot calculation.
+        # A later speed decision still has to match work and controls.
+        arm = promoted["fresh"][0]
+        controls_due = set(_comparison_group(arm, controls))
+        if arm in finalists and controls_due <= set(finalists):
+            options["first_probe"] = arm
+            promoted["scheduled"] = arm
     # Do not burn the residual budget on a lone replay, or on the
     # same certified work when the price of one extra layer does not fit.
     if (not options.get("retry_direct") and not options.get("fixed_trial")
