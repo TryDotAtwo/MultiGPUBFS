@@ -1,0 +1,35 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-wire-count97']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 - <<'PY'
+          import hashlib,tarfile,io,urllib.request,json
+          by_graph={}
+          for key,(url,digest) in {"52099903185":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/e22f354a63e9f33cb0548fa7ee7d40b77b847e83/runs/portability-52099903185/observation.tar.gz","3f29a4ad5c6025266bbf4dee08d622dab2168a2fd60fa1d6fda98ba5b8b5f536"],"52082871453":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/aedea4061e4251f313d429b133aac1c76a682889/runs/portability-52082871453/observation.tar.gz","4c0a44fc8bed874b9d511a07ddfcac44e7e9c907ec91fe4bfdf81fc427b7d9c4"],"52081531736":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/9e154664fc5dc0bb3a992ee8ae0f06c18fc6371b/runs/portability-52081531736/observation.tar.gz","424d13935a1327b74298c1634d91174a94b766f48606b3c46097c0aff800282a"]}.items():
+              data=urllib.request.urlopen(url,timeout=75).read()
+              assert hashlib.sha256(data).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  rows=json.load(tf.extractfile('comparison.json'))
+                  hw=json.load(tf.extractfile('hardware.json'))
+                  print('PHYSICAL',key,hw.get('installation_seconds'),[a['name'] for a in hw.get('gpus',[])])
+              for name,r in rows.items():
+                  if not isinstance(r,dict):continue
+                  mem=r.get("segment_memory_by_rank") or []
+                  for rank in mem:
+                      print("WIRE",key,rank.get("rank"),{k:v for k,v in rank.items() if any(x in k for x in ('traffic','sent','packet','transmit','exchange','receive','transport','remote')) and type(v) in (int,str,float)})
+          PY
