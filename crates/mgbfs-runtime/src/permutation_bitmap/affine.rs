@@ -1645,7 +1645,10 @@ mod tests {
         assert_eq!(forced.describe(&plan)["mode"], "binary-delta-rows-v1");
         for code in 0..plan.size() {
             for label in 0..graph.generator_names.len() {
-                assert_eq!(binary_step(&forced, label, code), code ^ compiled.words[label]);
+                assert_eq!(
+                    binary_step(&forced, label, code),
+                    code ^ compiled.words[label]
+                );
             }
         }
         let q = vec![vec![1, 0, 0], vec![0, 1, 1], vec![0, 0, 1]];
@@ -1757,11 +1760,15 @@ mod tests {
             if binary {
                 let p = plan.compile_binary(mode).unwrap();
                 assert_eq!(p.describe(&plan)["mode"], "binary-delta-rows-v1");
-                check(p.describe(&plan), &|label, code| binary_step(&p, label, code));
+                check(p.describe(&plan), &|label, code| {
+                    binary_step(&p, label, code)
+                });
             } else {
                 let p = plan.compile_sparse(mode).unwrap();
                 assert_eq!(p.describe(&plan)["mode"], "prime-delta-rows-v1");
-                check(p.describe(&plan), &|label, code| sparse::step(&p, label, code));
+                check(p.describe(&plan), &|label, code| {
+                    sparse::step(&p, label, code)
+                });
             }
 
             // One additional identity would exceed the decoder's bound.

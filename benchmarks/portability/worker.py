@@ -81,6 +81,7 @@ def experiment(name, row, end):
         args = [sys.executable, "observe.py", "--case", name, "--devices", str(row["gpus"]),
                 "--seconds", str(CONFIG["seconds"]), "--output", tmp]
         samples = []
+        row["external_budget_s"] = max(0, end - time.time())
         process = subprocess.Popen(["nvidia-smi", "--query-gpu=" + ",".join(FIELDS),
                                     "--format=csv,noheader,nounits", "--loop=1"],
                                    stdout=subprocess.PIPE, text=True)
@@ -92,6 +93,7 @@ def experiment(name, row, end):
                     code = worker.wait(timeout=max(0, end - time.time()))
                 except subprocess.TimeoutExpired:
                     import signal
+                    row["supervisor_kill"] = "JOB_WALL_LIMIT"
                     try:
                         os.killpg(worker.pid, signal.SIGKILL)
                     except ProcessLookupError:
@@ -104,6 +106,7 @@ def experiment(name, row, end):
         if target.is_file():
             row.update(json.loads(target.read_text()))
         row["exit"] = code
+        row["external_remaining_s"] = max(0, end - time.time())
         row["monitor"] = samples
 
 

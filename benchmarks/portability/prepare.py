@@ -74,6 +74,17 @@ def prepare(dest):
                     observer=env["GITHUB_SHA"], cases=req["cases"], stand=stand,
                     seconds=req["seconds"], image=image(), workload="portability",
                     driver_minimum=index["driver_minimum"])
+    # A native cubin can run with CUDA minor compatibility. A deployment
+    # experiment may explicitly require a driver covering the whole linked
+    # runtime after a symbol lookup failed. Never change selector policy.
+    if "full_runtime_api" in req and type(req["full_runtime_api"]) is not bool:
+        raise ValueError("invalid driver contrast")
+    if req.get("full_runtime_api"):
+        targets = ({index["production"].get(str(sm), index["production"]["universal"])
+                    for sm in stand["allowed_sm"]} if stand["allowed_sm"] else set(index["production"].values()))
+        manifest["driver_minimum"] = max(manifest["driver_minimum"], *(
+            toolkit_driver_api(index["components"][target]["build"]["cuda_toolkit"]) for target in targets))
+        print("LINKED_RUNTIME_API", manifest["driver_minimum"])
     payload = dest / "payload.tgz"
     with tarfile.open(payload, "w:gz") as tar:
         for name in ("worker.py", "observe.py"):

@@ -3548,6 +3548,48 @@ def _hash_bound_probe(key, domains, recipes, storage, controls, domain_floor):
                 and (recipe.get("coordinate_certificate") or {}).get("domain") == domain)
 
 
+def _smaller_storage_witness(key, pending, domains, recipes, storage):
+    """Try the same capacity proof in strictly fewer resident bytes.
+
+    Keep the rank function, generated actions, owner map and route fixed.
+    No speed order is implied. A speed claim still requires its control.
+    """
+    plan = DENSE_COORDINATE_RECIPES.get(key)
+    recipe = recipes.get(key) or {}
+    domain = domains.get(key)
+    world = len(storage.get("total_bytes_by_rank", ()))
+    if (not plan or not world or type(domain) is not int or domain < world
+            or recipe.get("generation") != "direct" or plan.expansion != "push"
+            or not recipe.get("coordinate_certificate")):
+        return None
+
+    def bytes_per_owner(bits):
+        # One word stores 32 color rows. Each independent bitmap plane
+        # rounds up to 64 rows. Compare both possible owner lengths.
+        lengths = sorted({domain // world, (domain + world - 1) // world})
+        return tuple(8 * ((n + 31) // 32 if bits == 2 else 3 * ((n + 63) // 64)) for n in lengths)
+
+    before = bytes_per_owner(plan.frontier_bits)
+    for alternative in pending:
+        other = DENSE_COORDINATE_RECIPES.get(alternative)
+        alt = recipes.get(alternative) or {}
+        if (not other or not admission_only_execution_eligible(alternative)
+                or other.coordinate_control or other.execution_control or other.color_control
+                or other.expansion != "push" or other.coordinates != plan.coordinates
+                or other.operator != plan.operator or other.owner_layout != plan.owner_layout
+                or other.route_geometry != plan.route_geometry or domains.get(alternative) != domain
+                or alt.get("frontier_bits") != other.frontier_bits
+                or any(alt.get(k) != recipe.get(k) for k in (
+                    "generation", "generation_operator", "coordinate_codec", "coordinate_certificate",
+                    "logical_owners", "coordinate_request_digest", "route_geometry"))):
+            continue
+        after = bytes_per_owner(other.frontier_bits)
+        if all(a < b for a, b in zip(after, before, strict=True)):
+            return dict(refused=key, candidate=alternative, domain=domain,
+                        owner_bytes_before=before, owner_bytes_after=after)
+    return None
+
+
 def _hash_storage_proof(storage, sizes):
     # Append-only HASH holds the entire ball. A rolling layout allocates
     # three equal banks, each large enough for the largest committed layer.
@@ -3814,6 +3856,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             storage_probe = proposed
             order = [proposed, *(key for key in order if key != proposed)]
             evidence["hash_storage_probe"] = proposed
+    if storage_probe and preset == "balanced":
+        order = list(order)
     if pressure_screen:
         # Compare one admitted orbit with the reference and the bitmap
         # before spending a launch on another width of the same arena.
@@ -3859,6 +3903,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             forecast = None
+            probing_storage = candidate == storage_probe and (not index or "capacity_replans" in evidence)
             if route_batch is not None and (not storage_probe or (index and resident_control is None)):
                 # This replay owns only the measured prefix and its dependent control.
                 # A refusal never opens a second general screening round.
@@ -4052,7 +4097,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                            comparison_excluded=price["reason"])
                             continue
                 launch_options = {}
-                if (index == 0 and candidate == storage_probe and hash_stop_supported
+                if (probing_storage and hash_stop_supported
                         or resident_control is not None):
                     # Only an automatic screen can set storage_probe. Ask
                     # for the first proof within the native checkpoint ABI,
@@ -4157,6 +4202,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         attempt["external_trial_failure"] = error.trial_evidence
                     if isinstance(error, NativeGraphAdmissionError) and error.native_code:
                         attempt["admission"] = error.native_code
+                        if (probing_storage and preset == "balanced" and hash_stop_supported
+                                and route_batch is None and error.native_code in
+                                {"BITMAP_DOMAIN_NO_VRAM", "DENSE_BITMAP_NO_VRAM"}):
+                            witness = _smaller_storage_witness(
+                                candidate, order[index + 1:], product_domains, recipes, reference_storage)
+                            if witness:
+                                storage_probe = witness["candidate"]
+                                evidence.setdefault("capacity_replans", []).append(witness)
+                                order.insert(index + 1, order.pop(order.index(storage_probe, index + 1)))
                         if candidate == base and error.native_code in EXECUTION_MEMORY_REFUSALS:
                             baseline_refusal = error.native_code
                         if (pressure_screen and candidate == "ranked_dense"
@@ -4490,8 +4544,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     continue
                 attempt["cyclic_phase_rank"] = phase
                 if (not save_all_states and candidate not in _ADAPTATION_REQUIRES_CONTROL
-                        and candidate not in DENSE_COLOR_ARMS and candidate not in _RANK_PREFILTER_CONTROLS
-                        and candidate not in _DENSE_PULL_CONTROLS):
+                        and (candidate not in DENSE_COLOR_ARMS or candidate == storage_probe)
+                        and candidate not in _RANK_PREFILTER_CONTROLS and candidate not in _DENSE_PULL_CONTROLS):
                     planes = _fixed_coordinate_planes(report, phase)
                     if planes:
                         attempt["fixed_domain"] = planes
@@ -4638,7 +4692,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if "external_trial" in report:
                 attempt["external_trial"] = report["external_trial"]
             if (reason == "PROFILE_HASH_FOOTPRINT" and preset == "balanced"
-                    and (resident_control is not None or not index and candidate == storage_probe)):
+                    and (resident_control is not None or probing_storage)):
                 from .resident_route import record_transport
 
                 observed_route = record_transport(report, _committed_times(report, sizes))
@@ -4673,7 +4727,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     break
                 _bind_selected_pilot(evidence, attempt)
                 return finish(candidate)
-            if index == 0 and candidate == storage_probe and report.get("status") == "INCOMPLETE":
+            if probing_storage and report.get("status") == "INCOMPLETE":
                 proof = _hash_storage_proof(reference_storage, sizes)
                 footprint_stop = reason == "PROFILE_HASH_FOOTPRINT"
                 if footprint_stop and (not proof or not attempt.get("profile_hash_row_ceiling")):

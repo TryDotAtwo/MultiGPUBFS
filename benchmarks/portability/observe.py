@@ -34,11 +34,10 @@ def flatten(rows):
     return [value for row in rows for value in row]
 
 
-def flag_problem():
+def flag_problem(d=5, p=11):
     """Change coordinates by an invertible rank-one update of identity."""
     from multigpubfs import GraphDefinition
 
-    d, p = 5, 11
     u, v = tuple(range(1, d+1)), tuple(range(d, 0, -1))
     scale = pow(1 + sum(x * y for x, y in zip(u, v)), -1, p)
     unit = identity(d)
@@ -96,7 +95,7 @@ def product_problem():
     return GraphDefinition.permutation(moves, root), widths
 
 
-PROBLEMS = {"flag": flag_problem, "perm": lambda: perm_problem(13),
+PROBLEMS = {"flag": flag_problem, "flag6": lambda: flag_problem(6, 5), "perm": lambda: perm_problem(13),
             "wide": lambda: perm_problem(14), "product": product_problem}
 
 
@@ -123,7 +122,7 @@ def cayley_graph(definition):
 
 def independent_oracle(name, facts):
     """Independent elementary actions and orbit-size proofs, in original coordinates."""
-    if name == "flag":
+    if name in ("flag", "flag6"):
         d, p, forward, back = facts
 
         def children(x):
@@ -395,15 +394,27 @@ def measure(args):
                         "allocated_bytes_by_device", "sampled_used_bytes_by_device", "frontier_peak_bytes",
                         "orbit_storage_layout", "orbit_storage_bits_per_state", "orbit_local_generators",
                         "orbit_crossing_generators", "rotation_shifts", "rotation_direct_steps",
-                        "register_selection", "rank_codec", "generator_layout", "observation_horizon",
+                        "analytic_count_seconds", "rank_domain", "register_selection", "rank_codec", "generator_layout", "observation_horizon",
                         "rotation_off_ring_generators", "live_decision", "product_launch", "partition") if k in report})
                 require(result.graph_definition.digest() == definition.digest(), "EXECUTED_GRAPH_MISMATCH")
-                require(devices == list(range(args.devices)), "REQUESTED_DEVICES_UNCONFIRMED")
+                # A proved answer can avoid device execution entirely. Audit
+                # its graph and counts, but keep it out of device comparisons.
+                analytic = (devices == [] and result.bfs_completed
+                            and result.execution_backend == report.get("backend")
+                            and result.execution_backend.startswith("analytic_")
+                            and report.get("graph_digest") == definition.digest()
+                            and report.get("reason") == "GRAPH_EXHAUSTED"
+                            and report.get("analytic_count_seconds", -1) >= 0)
+                if not analytic:
+                    require(devices == list(range(args.devices)), "REQUESTED_DEVICES_UNCONFIRMED")
                 require(report["status"] in ("COMPLETE", "INCOMPLETE"), "INVALID_STATUS")
                 samples = {depth: data.reshape(-1, definition.state_elements).tolist()
                            for depth, data in result.layer_samples.items()}
                 observation["verification"] = verify(args.case, facts, sizes, result.bfs_completed, samples)
-                if args.devices > 1:
+                observation["device_execution"] = not analytic
+                if analytic:
+                    observation["allocation_evidence"] = "analytic_no_devices"
+                elif args.devices > 1:
                     # The resident orbit backend allocates by device and has
                     # no segmented rank plans. Validate the actual contract.
                     if report.get("rank_plans") is not None:

@@ -6544,3 +6544,51 @@ def test_one_shot_stops_on_retained_completion_after_partial_controls(tmp_path):
         assert pilot.can_publish_counts(proof)
         assert pilot.publish(proof)["layer_sizes"] == _layers(cap-1)
         assert proof["production_result_source"] == "COMPLETED_UNRATED_LOCAL_PILOT"
+
+
+def test_storage_proof_can_change_bit_layout_after_a_real_device_refusal():
+    from multigpubfs.memory_admission import DENSE_COORDINATE_RECIPES
+    from multigpubfs.production_selection import require_native_selection
+
+    graph = _binary_graph()
+    direct = "ranked_dense_affine_matrix"
+    color = direct + "_colors"
+    domain = 1 << 30
+    bound = dict(minimum_bytes_per_row=28, total_bytes_by_rank=[28 * (1 << 14)] * 2, optimistic_rows=1 << 15)
+    certificate = {"domain": domain}
+    arms = ("current", direct, "other", direct + "_colors_control", color, "another", "fallback")
+    recipes = {key: dict(DENSE_COORDINATE_RECIPES[key].evidence(), generation="direct",
+                         logical_owners=[0, 1], coordinate_certificate=certificate)
+               for key in arms if key in DENSE_COORDINATE_RECIPES}
+    calls = []
+
+    def launch(key, output, depth, cutoff, *, hash_row_ceiling=None):
+        calls.append((key, hash_row_ceiling))
+        if key == direct:
+            raise NativeGraphAdmissionError("bitmap refused", "BITMAP_DOMAIN_NO_VRAM")
+        assert key == color, calls
+        ranks = _mixed_pull_ranks(domain)
+        for rank in ranks:
+            rank.update(bitmap_coordinate_codec=recipes[key]["coordinate_codec"],
+                        bitmap_affine_coordinates=certificate, rows_per_bank=domain // 2,
+                        bitmap_storage_bits_per_state=2, bitmap_storage_bytes=domain // 8,
+                        frontier_workspace_bytes=4096, remote_payload_transfers=0,
+                        actual_queue_capacity=1024, capacity_limit_per_rank=None)
+            rank["frontier_tile_index"]["capacity_tiles"] = 0
+        plan = dict(world=2, shards=1, batch=512, queue_capacity=1024, capacity=1024, state_bytes=8)
+        return dict(_prefix_report(16, .5), reason="PROFILE_HASH_FOOTPRINT", world=2,
+                    graph_digest=graph.digest(), segment_memory_by_rank=ranks, rank_plans=[plan]*2)
+
+    chosen, decision = choose_execution(graph, arms, "balanced", monotonic() + 90, launch,
+        dense_domains=dict.fromkeys(recipes, domain), dense_recipes=recipes, capture_counts=lambda *args: False,
+        reference_storage=bound, hash_stop_supported=True)
+    require_native_selection(decision, dict.fromkeys(arms, True))
+    assert calls == [(direct, bound["optimistic_rows"]), (color, bound["optimistic_rows"])]
+    assert chosen == color and decision["status"] == "FIXED_DOMAIN_CAPACITY"
+    assert decision["selected_fixed_domain"]["bits"] == 2 and decision["speed_status"] == "UNVERIFIED"
+    assert decision["hash_storage_proof"]["required_rows"] > bound["optimistic_rows"]
+    assert decision["capacity_replans"][0]["owner_bytes_after"] == (domain // 8,)
+    production = launch(chosen, None, 20, None)
+    assert confirms_execution(decision, production)
+    production["segment_memory_by_rank"][0]["capacity_limit_per_rank"] = 1
+    assert not confirms_execution(decision, production)
