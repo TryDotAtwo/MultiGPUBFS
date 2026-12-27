@@ -1,0 +1,24 @@
+name: Check sender decisions with local TX retirement
+on:
+  push:
+    branches: ['validation/bfs-tx-4dc8f456e45e']
+    paths:
+      - 'crates/mgbfs-runtime/src/**'
+      - '.github/workflows/check-bfs-source-completion-4dc8.yml'
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Format changed Rust sources
+        run: |
+          cargo fmt -p mgbfs-runtime
+          git diff --no-color -U0 -- crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs crates/mgbfs-runtime/src/segmented_strategy/sender_prefilter.rs crates/mgbfs-runtime/src/segmented_strategy.rs crates/mgbfs-runtime/src/segmented_strategy/source_timing.rs
+      - name: Check only timing and sender decision cases
+        run: cargo test --locked -p mgbfs-runtime --lib -- segmented_strategy::source_timing::tests segmented_strategy::sender_prefilter::tests
+      - name: Check packet route and CUDA consumer without linking a GPU
+        run: MGBFS_CUDA_LIB_DIR="$PWD/cuda" cargo check --locked -p mgbfs-runtime --features cuda --lib --tests

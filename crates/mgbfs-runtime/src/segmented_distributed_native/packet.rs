@@ -3136,9 +3136,22 @@ impl PacketRuntime {
         if let Some(diagnostics) = &self.wire_timing {
             diagnostics.collect(true);
         }
+        let id = (packet.depth, packet.sequence);
         if let Some(auto) = &mut self.auto_prefilter {
-            auto.retired((packet.depth, packet.sequence));
+            auto.retired(id);
         }
+        if let Some(dispatch) = &self.product_launch {
+            dispatch.retired(id);
+        }
+    }
+
+    fn outstanding_tail(&self, first: u64, next: u64) -> Option<(u64,u64)> {
+        // A tile without outbound rows must not inherit a preceding
+        // tile's TX. A synchronous or already retired send has no tail.
+        if first == next { return None; }
+        let packet = self.carousel.as_ref()?.queue.back()?.packet;
+        (packet.depth == self.epoch && packet.sequence.checked_add(1) == Some(next))
+            .then_some((packet.depth,packet.sequence))
     }
 
     // Keep owner calibration on the unfiltered route. A filtered trial
@@ -3180,7 +3193,7 @@ impl PacketRuntime {
         shards: u32,
         local: u64,
         removed: u32,
-        sequence: u64,
+        last: Option<(u64,u64)>,
     ) {
         let Some(auto) = &mut self.auto_prefilter else {
             return;
@@ -3200,26 +3213,12 @@ impl PacketRuntime {
         let mut work = FilterWork::default();
         work.local = local;
         work.removed = u64::from(removed);
-        let mut remote = false;
         for span in spans {
             let peer = span.queue / shards;
             if peer != rank {
                 work.add_queue(peer, span.rows);
-                remote = true;
             }
         }
-        // The carousel offers and retires in FIFO order. The back is this
-        // tile's final packet if still outstanding. With synchronous TX the
-        // final packet has already retired when delivery returns.
-        let last = self
-            .carousel
-            .as_ref()
-            .and_then(|tx| tx.queue.back())
-            .map(|slot| slot.packet)
-            .filter(|p| {
-                remote && p.depth == self.epoch && p.sequence.checked_add(1) == Some(sequence)
-            })
-            .map(|p| (p.depth, p.sequence));
         auto.delivered(choice, work, last, started);
     }
 
@@ -3845,6 +3844,7 @@ impl SegmentedDistributedBfs {
         batch: u32,
         received: Option<ReceivedGeneration<'_>>,
         timing: Option<&RouteTiming>,
+        reserved: Option<&FullTileRouteSamples>,
         use_sender_prefilter: bool,
         future: u32,
     ) -> Result<()> {
@@ -3999,8 +3999,9 @@ impl SegmentedDistributedBfs {
                         &self.route_stream,
                         self.send[slot].states.device,
                         slot,
-                        (range.end - cursor) / u64::from(batch),
-                        timing.is_some(),
+                        ((range.end - cursor) / u64::from(batch))
+                            .saturating_sub(reserved.map_or(0, |s| s.remaining(cursor))),
+                        timing.is_some() || reserved.is_some_and(|s| s.index(cursor).is_some()),
                         // The future bank is private until a successful layer
                         // commit. No owner retry, borrowed address or color tag
                         // may affect a claim made during generation.
@@ -5124,6 +5125,7 @@ impl SegmentedDistributedBfs {
                             *batch,
                             received,
                             timer.or(sample.and(timing.as_ref())),
+                            full_samples.as_ref(),
                             choice.filtered,
                             future,
                         )?;
@@ -5157,6 +5159,7 @@ impl SegmentedDistributedBfs {
                         *batch,
                         received,
                         next_sample_timing,
+                        full_samples.as_ref(),
                         next_choice.filtered,
                         future,
                     )?;
@@ -5254,14 +5257,12 @@ impl SegmentedDistributedBfs {
                     return Err("SEGMENT_PACKET_PRODUCER_COUNT".into());
                 }
                 if let Some(dispatch) = &transport.product_launch {
-                    let available = (range.end - next_cursor) / u64::from(*batch);
-                    let dispatched = u64::from(eager_route && issue_next);
-                    dispatch.observe(
-                        slot,
-                        parents as u32,
-                        available.saturating_sub(dispatched),
-                        eager_route,
-                    )?;
+                    let unissued = if eager_route && issue_next {
+                        next_cursor.saturating_add(u64::from(*batch))
+                    } else { next_cursor };
+                    let full = range.end.saturating_sub(unissued) / u64::from(*batch);
+                    let reserved = full_samples.as_ref().map_or(0, |s|s.remaining(unissued));
+                    dispatch.observe(slot,parents as u32,full.saturating_sub(reserved),eager_route)?;
                 }
                 if transport.config.rank_action.is_some() {
                     transport.rank_route_candidates = transport
@@ -5297,6 +5298,7 @@ impl SegmentedDistributedBfs {
                             *batch,
                             received,
                             next_sample_timing,
+                            full_samples.as_ref(),
                             next_choice.filtered,
                             future,
                         )?;
@@ -5368,6 +5370,7 @@ impl SegmentedDistributedBfs {
                 } else {
                     local_start..local_end
                 };
+                let first_sequence = sequence;
                 self.deliver_packet_route(
                     transport,
                     &p,
@@ -5383,17 +5386,13 @@ impl SegmentedDistributedBfs {
                     &mut stats,
                     stop,
                 )?;
+                let last = transport.outstanding_tail(first_sequence,sequence);
                 transport.observe_sender_filter(
-                    choice, spans, rank, p.shards, local_rows, removed, sequence,
+                    choice, spans, rank, p.shards, local_rows, removed, last,
                 );
                 if let Some(dispatch) = transport.product_launch.as_ref().filter(|_| !filtered) {
-                    let remaining = (range.end - next_cursor) / u64::from(*batch);
                     dispatch.delivered(
-                        slot,
-                        local_rows,
-                        local_winners,
-                        remaining.saturating_sub(u64::from(prefetched.is_some())),
-                        prefetched.is_some(),
+                        slot, local_rows, local_winners, sequence-first_sequence, spans, last,
                     );
                 }
                 cursor = next_cursor;

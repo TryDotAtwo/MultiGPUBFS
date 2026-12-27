@@ -11,7 +11,8 @@
 //! It does not estimate a remote owner's finish time or a layer barrier.
 
 use serde::Serialize;
-use std::collections::VecDeque;
+use super::source_timing::{nanos, PacketId, Stamp, Window};
+type Sample = super::source_timing::Sample<Work>;
 use std::time::Instant;
 
 // Two observations give an empirical spread. One adjacent comparison in
@@ -21,7 +22,6 @@ const CROSS: [bool; 4] = [false, true, true, false];
 const PAIRS: usize = CROSS.len() / CONTROL;
 
 pub(crate) type Incumbent = (&'static str, Option<u32>);
-pub(crate) type PacketId = (u64, u64);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Choice {
@@ -40,12 +40,6 @@ impl Choice {
     pub(crate) fn sampled(self) -> bool {
         self.stamp.is_some()
     }
-}
-
-#[derive(Clone, Copy)]
-struct Stamp {
-    start: Instant,
-    issue: u64,
 }
 
 #[derive(Default)]
@@ -105,21 +99,6 @@ impl Work {
         }
         Some(scale)
     }
-}
-
-struct Pending {
-    stamp: Stamp,
-    work: Work,
-    // None means a blocking send, an already retired packet or no TX.
-    last: Option<PacketId>,
-    delivered: Instant,
-}
-
-struct Sample {
-    work: Work,
-    elapsed: u64,
-    // Never sell the overlapping part of two observations twice.
-    service: u64,
 }
 
 impl Sample {
@@ -278,13 +257,10 @@ struct Scope {
     selected: bool,
     issued: usize,
     tiles: u64,
-    lag: u64,
     issue_ns: u64,
     capture_ns: u64,
     retire_ns: u64,
-    pending: VecDeque<Pending>,
-    samples: Vec<Sample>,
-    prior: Option<Instant>,
+    window: Window<Work>,
     posterior: Posterior,
     comparing: bool,
 }
@@ -308,12 +284,6 @@ pub(crate) struct AutoSenderPrefilter {
     first_depth: Option<u64>,
     first_removal: Option<u64>,
     pub(crate) committed_policy_removed_rows: u64,
-}
-
-fn nanos(start: Instant, end: Instant) -> u64 {
-    end.saturating_duration_since(start)
-        .as_nanos()
-        .min(u128::from(u64::MAX)) as u64
 }
 
 impl AutoSenderPrefilter {
@@ -354,7 +324,7 @@ impl AutoSenderPrefilter {
         } else {
             CONTROL
         };
-        if self.scope.samples.len() == target {
+        if self.scope.window.samples.len() == target {
             self.decide(epoch, batch, full);
         }
         let scope = &mut self.scope;
@@ -394,8 +364,8 @@ impl AutoSenderPrefilter {
         let s = &mut self.scope;
         s.fixed = true;
         s.issued = 0;
-        let rows = std::mem::take(&mut s.samples);
-        let deploy = full.saturating_sub((CROSS.len() as u64).saturating_add(s.lag));
+        let rows = std::mem::take(&mut s.window.samples);
+        let deploy = full.saturating_sub((CROSS.len() as u64).saturating_add(s.window.lag));
         let overhead =
             (s.issue_ns as f64 + s.capture_ns as f64 + s.retire_ns as f64) * CROSS.len() as f64;
         if !s.comparing {
@@ -475,7 +445,7 @@ impl AutoSenderPrefilter {
         if !unique.eq(s.peers.iter().copied()) {
             s.selected = false;
             s.fixed = true;
-            s.pending.clear();
+            s.window = Window::default();
             self.changed_peers += 1;
         }
     }
@@ -494,12 +464,7 @@ impl AutoSenderPrefilter {
         if s.fixed {
             return;
         }
-        s.pending.push_back(Pending {
-            stamp,
-            work,
-            last,
-            delivered: started,
-        });
+        s.window.delivered(stamp,work,last,started);
         if last.is_some() {
             self.deferred += 1;
         }
@@ -509,15 +474,7 @@ impl AutoSenderPrefilter {
     }
 
     pub(crate) fn retired(&mut self, id: PacketId) {
-        let Some(row) = self.scope.pending.front_mut() else {
-            return;
-        };
-        if row.last != Some(id) {
-            return;
-        }
-        let started = Instant::now();
-        row.last = None;
-        row.delivered = started;
+        let Some(started) = self.scope.window.retired(id) else { return; };
         self.complete_ready();
         let s = &mut self.scope;
         s.retire_ns = s.retire_ns.max(nanos(started, Instant::now()));
@@ -525,29 +482,13 @@ impl AutoSenderPrefilter {
 
     fn complete_ready(&mut self) {
         let s = &mut self.scope;
-        while s.pending.front().is_some_and(|row| row.last.is_none()) {
-            let row = s.pending.pop_front().unwrap();
-            let elapsed = nanos(row.stamp.start, row.delivered);
-            let from = s
-                .prior
-                .map_or(row.stamp.start, |prev| prev.max(row.stamp.start));
-            let service = nanos(from, row.delivered);
-            if service == 0 || elapsed == 0 {
-                self.unresolved += 1;
-                s.fixed = true;
-                s.selected = false;
-                self.offer = None;
-                s.pending.clear();
-                break;
-            }
-            s.prior = Some(row.delivered);
-            s.lag = s.lag.max(s.tiles.saturating_sub(row.stamp.issue));
-            s.samples.push(Sample {
-                work: row.work,
-                elapsed,
-                service,
-            });
-            self.observed += 1;
+        if let Some(n) = s.window.collect(s.tiles) {
+            self.observed += n;
+        } else {
+            self.unresolved += 1;
+            s.fixed = true;
+            s.selected = false;
+            self.offer = None;
         }
     }
 
@@ -614,13 +555,13 @@ mod tests {
         // No fixed row gate. This batch has 11 rows and duplicates can survive.
         let submit = |s: &mut AutoSenderPrefilter| {
             s.scope.context = Some((1, 11, route));
-            s.scope.samples = vec![sample(1000, 7, 0), sample(2000, 7, 0)];
+            s.scope.window.samples = vec![sample(1000, 7, 0), sample(2000, 7, 0)];
             s.scope.issued = CONTROL;
             s.scope.issue_ns = 10;
         };
         submit(&mut s);
-        s.scope.lag = 2;
-        let horizon = CROSS.len() as u64 + s.scope.lag + 1;
+        s.scope.window.lag = 2;
+        let horizon = CROSS.len() as u64 + s.scope.window.lag + 1;
         assert!(!s.choose(1, 11, horizon, route).sampled());
         assert_eq!(s.offer.unwrap().deployable_full_tiles, 1);
         assert!(!s.offer.unwrap().approved);
@@ -634,7 +575,7 @@ mod tests {
         // The lookahead may already be in flight. Its recorded choice
         // cannot be relabeled as a production removal after the decision.
         let lookahead = s.choose(1, 11, 196, route);
-        s.scope.samples = vec![
+        s.scope.window.samples = vec![
             sample(1800, 7, 0),
             sample(1100, 7, 1),
             sample(1200, 7, 1),
@@ -681,16 +622,16 @@ mod tests {
         s.delivered(issue, sample(500, 5, 0).work, Some((8, 9)), Instant::now());
         s.retired((8, 8));
         s.retired((7, 9));
-        assert_eq!(s.scope.pending.len(), 1);
-        assert!(s.scope.samples.is_empty());
+        assert_eq!(s.scope.window.pending_count(), 1);
+        assert!(s.scope.window.samples.is_empty());
         s.retired((8, 9));
-        assert!(s.scope.pending.is_empty());
+        assert_eq!(s.scope.window.pending_count(), 0);
         assert_eq!(s.observed, 1);
         let next = s.choose(8, 11, 99, route);
         s.delivered(next, sample(500, 5, 0).work, Some((8, 10)), Instant::now());
         s.reset();
         s.retired((8, 10));
-        assert!(s.scope.samples.is_empty());
+        assert!(s.scope.window.samples.is_empty());
         assert_eq!(s.observed, 1);
         assert_eq!(s.trials, 0);
     }

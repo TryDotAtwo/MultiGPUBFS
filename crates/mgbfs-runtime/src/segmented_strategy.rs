@@ -902,6 +902,8 @@ fn generation_transfer_accounts_for_link_cost_on_both_streams() {
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 pub(crate) mod sender_prefilter;
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) mod source_timing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentStrategy {
