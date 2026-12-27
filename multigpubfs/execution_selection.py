@@ -3814,8 +3814,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 owner_leaves[k] = control
             elif k in DENSE_LAYOUT_CONTROLS:
                 basis_leaves[k] = _layout_control(k, candidates)
+    factors_by_arm = {}
+    if (screen_width and recipes and preset == "balanced" and not save_all_states
+            and not admitted_fallback and not first_probe and not pressure_screen
+            and not product_screen and not route_batch and not fixed_trial and not pull_cohort):
+        from .experiment_design import experiment_values, factors
+        factors_by_arm = {k: factors(dict(r, color_control=DENSE_COORDINATE_RECIPES[k].color_control))
+                          for k, r in recipes.items()}
+        order = list(order)
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
+            forecast = None
             if route_batch is not None and (not storage_probe or (index and resident_control is None)):
                 # This replay owns only the measured prefix and its dependent control.
                 # A refusal never opens a second general screening round.
@@ -3826,6 +3835,46 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 offer, stop = _screen_offer(order, index, evidence["attempts"], screen_controls,
                                             screen_width, deadline - now, set(completed_pilots or ()), preset,
                                             domains=dense_domains if adaptive_cold_screen else None, stamps=stamps)
+                if (factors_by_arm and index >= screen_width and len(reports) >= 3
+                        and not completed_pilots and not any(r.get("capacity_stop") for r in evidence["attempts"])):
+                    # Re-evaluate the optional queue after each new observation.
+                    # Never split a pending control group or replace the reference.
+                    protected = required.union((base, fallback))
+                    if candidate not in protected and not (set(order[index:]) & {
+                            k for arm in order[:index] for k in screen_controls.get(arm, ())}):
+                        available = deadline-now
+                        if stop is not None and stop.get("reason") == "RESERVE_MEASURED_FINAL_ROUND":
+                            fresh = stop["slots"] - stop["reserve"]
+                            if fresh > 0:
+                                offer = available / stop["slots"]
+                        if offer > 0:
+                            values = experiment_values(order[index:], screen_controls, factors_by_arm,
+                                                       reports, stamps, dense_domains, offer, protected=protected)
+                            if values:
+                                worthwhile = [k for k, value in values.items() if value["probe"]]
+                                decision = dict(after=len(reports), offers=values)
+                                evidence.setdefault("probe_decisions", []).append(decision)
+                                if worthwhile:
+                                    candidate = max(worthwhile, key=lambda k: values[k]["net_range_seconds"][0])
+                                    order.insert(index, order.pop(order.index(candidate, index)))
+                                    forecast = values[candidate]
+                                    decision["next"] = candidate
+                                    stop = None
+                                elif candidate in values and stop is None:
+                                    # Other transformations lack a usable contrast.
+                                    # Preserve their original control-complete order.
+                                    unknown = [k for k in order[index:] if k not in values]
+                                    if unknown:
+                                        order[index:] = [*unknown, *values]
+                                        candidate = order[index]
+                                        decision["next"] = candidate
+                                    else:
+                                        stop = dict(reason="NO_ROBUST_INTERVENTION_VALUE")
+                                if stop is not None and not worthwhile:
+                                    evidence["priced_optional_deferrals"] = list(values)
+                            # Include model evaluation time in the same deadline.
+                            now = monotonic()
+                            offer = min(offer, max(0., deadline-now))
                 if stop is not None:
                     evidence["screen_plan"]["stop"] = stop
                     evidence["screening_stop"] = stop["reason"]
@@ -3949,7 +3998,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if not reusable:
                         break
                     continue
-                if candidate in owner_leaves and resident_control is None and recovery_depth is None:
+                if forecast is None and candidate in owner_leaves and resident_control is None and recovery_depth is None:
                     price = _owner_replay_value(candidate, owner_leaves[candidate], reports, stamps,
                                                 dense_domains, phase_end - now)
                     if price:
@@ -3958,7 +4007,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             attempt.update(reason="OPTIONAL_OWNER_REPLAY_DEFERRED", wall_seconds=0.,
                                            comparison_excluded=price["reason"])
                             continue
-                if candidate in basis_leaves and resident_control is None:
+                if forecast is None and candidate in basis_leaves and resident_control is None:
                     proposal = (recipes.get(candidate) or {}).get("coordinate_proposal") or {}
                     price = _basis_replay_value(candidate, basis_leaves[candidate], proposal, reports, stamps,
                                                 dense_domains, phase_end - now)
@@ -5715,25 +5764,23 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
     controls = _comparison_controls(candidates, excluded=excluded)
     order = candidates
     if preset == "balanced":
-        # Keep each candidate with the operator that can check it.
-        # An equal or larger descriptor can still expose a useful basis.
-        for key in candidates:
-            plan = DENSE_COORDINATE_RECIPES.get(key)
-            proposal = ((dense_recipes or {}).get(key) or {}).get("coordinate_proposal") or {}
-            if (key in DENSE_LAYOUT_CONTROLS and plan.frontier_bits == 3 and not plan.color_control
-                    and proposal.get("model_target") in ("AFFINE_DELTA_PROGRAM_WORDS", "CENTRAL_BINARY_LOCAL_PHASES")):
-                group = {candidates[0], *_comparison_group(key, controls)}
-                if len(group) <= slots and group.issubset(candidates):
-                    order = (key, *order)
-                    break
-        # A new layout may be the only one able to reuse source words.
-        # Reserve one coherent comparison, only if the entire group fits.
-        for key in candidates:
-            if key in DENSE_LAYOUT_CONTROLS and DENSE_COORDINATE_RECIPES[key].grouped_pull:
-                group = {candidates[0], *_comparison_group(key, controls)}
-                if len(group) <= slots and group.issubset(candidates):
-                    order = (key, *order)
-                    break
+        # No timing prior exists on a fresh invocation. A connected closure
+        # with n plans identifies n-1 independent within-group contrasts.
+        # Cover the most such contrasts per fresh launch in the first
+        # indivisible experiment. Ties carry no speed claim. Once costs
+        # arrive the catalogue is reordered by current-call observations.
+        from fractions import Fraction
+        reference = {candidates[0]}
+        available = set(candidates)
+        def initial_information(arm):
+            group = set(_comparison_group(arm, controls))
+            bundle = group | reference
+            if placement is not None:
+                bundle.add(placement)
+            if not bundle <= available or len(bundle) > slots:
+                return -1
+            return Fraction(len(group) - 1, len(bundle))
+        order = sorted(candidates, key=initial_information, reverse=True)
     if speed_probe is not None:
         # Color controls disable the active index. They cannot stand in for
         # the ordinary direct program even with the same route queue.
@@ -5751,15 +5798,6 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
                 if group.issubset(candidates) and len(group) <= slots < len(group | {placement}):
                     placement = None
                     break
-    if preset == "balanced":
-        partner = next((k for k in candidates if k in DENSE_LAYOUT_CONTROLS
-                        and DENSE_LAYOUT_CONTROLS[k] in candidates
-                        and (((dense_recipes or {}).get(k) or {}).get("coordinate_proposal") or {}).get(
-                            "model_target") == "AFFINE_INTERVAL_CROSSINGS"
-                        and ((((dense_recipes or {}).get(k) or {}).get("coordinate_proposal")
-                              or {}).get("bounds") or {}).get("qualifies")), None)
-        if partner:
-            order = (partner, *order)
     reserved = () if placement is None else (placement,)
     chosen = [candidates[0]]
     for arm in order:
@@ -6686,6 +6724,14 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                  or attempts[key] in _PILOT_TIMEOUTS | {"STARTUP_BUDGET"}]
         priorities = [winner, screening["balanced_reference"], *retry, *priorities]
     final_order = list(dict.fromkeys([candidates[0], *priorities, *candidates]))
+    if (screening.get("priced_optional_deferrals") and screening.get("scope") == "MATCHED_PREFIX"
+            and screening.get("status") == "MEASURED" and not has_certified_extension):
+        # Don't silently schedule a declined optional trial in a fresh process.
+        # A changed phase, recovery or mandatory control has its own decision.
+        priced = set(screening["priced_optional_deferrals"])
+        required = {k for group in groups.values() for k in group}
+        priced.difference_update(required | {candidates[0], winner})
+        final_order = [k for k in final_order if k not in priced]
     late_probe = None
     if _MIXED_PULL_ARM in final_order:
         late_probe = _mixed_pull_boundary_probe(preset, winner, screening, final_depth)
