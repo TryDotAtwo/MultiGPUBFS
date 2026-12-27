@@ -6036,7 +6036,7 @@ def _joint_certified_replay(sizes, depth, leader, order, controls, attempts, sec
             continue
         offer = certified_replay(sizes, depth, ceiling, leader, group, attempts,
                                  seconds, only=challenger)
-        if not offer or not offer.get("probe"):
+        if not offer or "net_seconds" not in offer:
             continue
         if best is None or offer["net_seconds"] > best["net_seconds"]:
             best = dict(offer, cohort=group, coverage_ceiling=ceiling)
@@ -7517,7 +7517,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             else:
                 price = _joint_certified_replay(pilot_layer_sizes, screen_depth, winner, finalists, controls,
                                                 screening["attempts"], deadline - monotonic())
-            if price and "cohort" in price:
+            if price and price["probe"] and "cohort" in price:
                 finalists = price["cohort"]
                 screening["certified_coverage_ceiling"] = price["coverage_ceiling"]
             screening["certified_replay"] = price or dict(probe=False, reason="NO_MATCHED_REPLAY_PRICE")
