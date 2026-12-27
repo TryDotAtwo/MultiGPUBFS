@@ -258,6 +258,74 @@ def record(path, row):
     temporary.replace(path)
 
 
+
+def failure_evidence(exc):
+    """Capture package locations and typed rank failures, never raw logs."""
+    import traceback
+
+    def names(value):
+        # A code can be followed by rank tuples, detail, or a receipt path.
+        return sorted(set(re.findall(
+            r"\b(?:MGBFS|NATIVE|GENERIC|RESIDENT|AUTOTUNE|OWNER|GRAPH|SEGMENT|SEGMENTED|"
+            r"PACKET|AFFINE|NCCL|CUDA|DENSE|CUB|BITMAP|CSR|TRAVERSAL|PACKED|CATALOG|"
+            r"EXECUTION|BOOTSTRAP|EXTERNAL|ROUTE|INVENTORY|TASK|DISTRIBUTED|RANK|"
+            r"STATE|ARCHIVE|SHARD|ALLOC|HASH|DEVICE|COMPACT|INVALID|UNKNOWN|PROFILE)"
+            r"(?:_[A-Z0-9]+)+\b", str(value))))
+
+    summary, attempts, ranks = [], [], {}
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        fault = dict(type=type(exc).__name__, codes=names(exc), frames=[])
+        for frame, line in traceback.walk_tb(exc.__traceback__):
+            module = frame.f_globals.get("__name__", "")
+            if module.split(".")[0] not in ("multigpubfs", "cayleypy", "__main__"):
+                continue
+            fault["frames"].append([module, frame.f_code.co_name, line])
+            if not module.startswith("multigpubfs"):
+                continue
+            local = frame.f_locals
+            for key in ("candidate", "selected", "reason", "phase", "status", "rank", "depth"):
+                if type(local.get(key)) in (str, int):
+                    fault[key] = local[key]
+            for key in ("evidence", "execution_selection", "screening"):
+                data = local.get(key)
+                if isinstance(data, dict) and isinstance(data.get("attempts"), list):
+                    rows = [{k: a[k] for k in ("candidate", "reason", "scope", "admission", "last_depth",
+                             "wall_seconds", "budget_seconds", "native_seconds", "comparison_excluded")
+                             if k in a} for a in data["attempts"] if isinstance(a, dict)]
+                    if rows and rows not in attempts:
+                        attempts.append(rows)
+            if isinstance(local.get("jobs"), (list, tuple)):
+                for rank, job in enumerate(local["jobs"]):
+                    response = getattr(job, "response", None)
+                    if not isinstance(response, dict):
+                        continue
+                    row = ranks.setdefault(rank, {})
+                    row["exit"] = getattr(job, "returncode", None)
+                    row["codes"] = names(response.get("error", ""))
+            for key in ("phases", "faults", "log_faults"):
+                items = local.get(key)
+                if not isinstance(items, (list, tuple)):
+                    continue
+                for index, entry in enumerate(items):
+                    rank = index
+                    if isinstance(entry, tuple) and len(entry) == 2:
+                        rank, entry = entry
+                    if type(rank) is not int or not isinstance(entry, dict):
+                        continue
+                    event = entry.get("native_error") or entry
+                    if not isinstance(event, dict):
+                        continue
+                    row = ranks.setdefault(rank, {})
+                    row.update({k: event[k] for k in ("code", "phase", "depth", "status")
+                                if type(event.get(k)) in (int, str)})
+                    row["native_codes"] = names(event.get("message", ""))
+        summary.append(fault)
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return dict(errors=summary, attempts=attempts, ranks=ranks)
+
+
 def measure(args):
     started = perf_counter()
     epoch = time_ns()
@@ -336,12 +404,15 @@ def measure(args):
         observation.update(status=report["status"], stage="finished")
         code = 0
     except Exception as exc:
-        # Only a symbolic error identifier may leave the worker. Neither the
-        # call arguments nor subprocess logs nor arbitrary text are evidence.
-        err = str(exc).partition(":")[0].strip()
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", err):
-            err = "UNCLASSIFIED_FAILURE"
+        code_match = re.match(r"([A-Z][A-Z0-9_]+)\b", str(exc))
+        err = code_match[1] if code_match else "UNCLASSIFIED_FAILURE"
         observation.update(status="ERROR", failure=err, failure_type=type(exc).__name__)
+        try:
+            observation["diagnostic"] = failure_evidence(exc)
+        except Exception as diagnostic_error:
+            observation["diagnostic_error"] = type(diagnostic_error).__name__
+        if "peak" in locals():
+            observation["peak"] = peak
         if "selection" in vars(exc) and isinstance(exc.selection, dict):
             observation.setdefault("execution_selection", exc.selection)
         code = 1
