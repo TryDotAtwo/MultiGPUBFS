@@ -52,14 +52,15 @@ def unpack(raw):
 
 
 def main():
-    digest, size, mode, end = sys.argv[1:]
+    digest, size, mode, end, collect_at = sys.argv[1:]
     deadline = int(end)
     raw = fetch(sys.stdin.readline().strip(), int(size), digest, min(deadline, time.time()+180))
     unpack(raw)
     Path("unpacked").touch()
-    # The benchmark is still governed by the absolute lease deadline.
+    # The worker stops computation at end. Allow its cleanup and atomic
+    # evidence writes until the controller starts collecting.
     subprocess.run([sys.executable, "-u", "worker.py", mode, end],
-                   stdin=subprocess.DEVNULL, timeout=max(.1,deadline-time.time()), check=True)
+                   stdin=subprocess.DEVNULL, timeout=max(0, int(collect_at)-time.time()), check=True)
 
 
 if __name__ == "__main__":
