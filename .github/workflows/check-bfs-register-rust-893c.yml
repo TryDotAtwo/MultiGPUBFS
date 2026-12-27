@@ -1,0 +1,22 @@
+name: Check sender decisions register Rust
+on:
+  push:
+    branches: ['validation/bfs-register-893c19d0dfcf']
+    paths:
+      - 'crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs'
+      - '.github/workflows/check-bfs-register-rust-893c.yml'
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Format changed Rust module
+        run: |
+          cargo fmt -p mgbfs-runtime
+          git diff --no-color -U0 -- crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs
+      - name: Type-check the real packet consumer with tests
+        run: MGBFS_CUDA_LIB_DIR="$PWD/cuda" cargo check --locked -p mgbfs-runtime --features cuda --lib --tests

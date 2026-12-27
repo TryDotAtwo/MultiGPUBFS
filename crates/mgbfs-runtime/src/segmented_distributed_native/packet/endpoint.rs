@@ -97,6 +97,91 @@ type PartitionLaunch = unsafe extern "C" fn(
     *mut PartitionInfo,
 ) -> i32;
 
+// Register lifetimes and delivery methods form a Cartesian product. The
+// table is filled by the loaded CUDA kernels for the current device.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Profiles {
+    mode: [[Geometry; 2]; 2],
+}
+const _: [(); 4 * 13 * 4] = [(); std::mem::size_of::<Profiles>()];
+
+#[repr(C)]
+struct RegisterPolicy {
+    inspect: *mut Profiles,
+    split: u32,
+    active: u32,
+    workers: u32,
+    reserved: u32,
+}
+const _: [(); 24] = [(); std::mem::size_of::<RegisterPolicy>()];
+
+type RegisterLaunch = unsafe extern "C" fn(
+    *const DenseProductRankArgs, *const u64, u32, *mut c_void, usize, u32, *mut c_void,
+    *const Schedule, *mut Geometry, *const Claim, u32,
+    *mut PartitionInfo, *mut RegisterPolicy,
+) -> i32;
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, serde::Serialize)]
+struct Mode {
+    alternate: bool,
+    split: bool,
+}
+
+impl Mode {
+    fn name(self, interior: bool) -> &'static str {
+        match (interior, self.alternate, self.split) {
+            (true, false, false) => "radix",
+            (true, true, false) => "counting",
+            (false, false, false) => "endpoint",
+            (false, true, false) => "endpoint_claim",
+            (true, false, true) => "radix_split",
+            (true, true, true) => "counting_split",
+            (false, false, true) => "endpoint_split",
+            (false, true, true) => "endpoint_claim_split",
+        }
+    }
+
+    fn geometry(self, profiles: &Profiles) -> Geometry {
+        profiles.mode[self.alternate as usize][self.split as usize]
+    }
+}
+
+#[derive(Default)]
+struct RegisterStats {
+    launches: [[u64; 2]; 2],
+    last_profiles: Option<Profiles>,
+    setup_calls: u64,
+    setup_ns: u64,
+    setup_offer: Option<serde_json::Value>,
+    comparisons: u64,
+    promotions: u64,
+    last_decision: Option<serde_json::Value>,
+}
+
+impl RegisterStats {
+    fn report(&self, interior: bool) -> serde_json::Value {
+        let mut modes = serde_json::Map::new();
+        for alternate in [false,true] {
+            for split in [false,true] {
+                let mode = Mode { alternate,split };
+                let kernel = self.last_profiles.as_ref().map(|p|mode.geometry(p))
+                    .filter(|g|g.threads != 0).map(Geometry::record);
+                modes.insert(mode.name(interior).into(), serde_json::json!({
+                    "launches": self.launches[alternate as usize][split as usize],
+                    "last_inspected_shape": kernel,
+                }));
+            }
+        }
+        serde_json::json!({
+            "modes": modes, "profiled_ranges": self.setup_calls, "last_profile_offer": self.setup_offer,
+            "setup_including_productive_submission_ns": self.setup_ns,
+            "crossovers": self.comparisons, "promotions": self.promotions,
+            "last_comparison": self.last_decision,
+        })
+    }
+}
+
 #[derive(Default)]
 struct PartitionStats {
     last_full: PartitionInfo,
@@ -257,6 +342,7 @@ struct Pending {
     geometry: Geometry,
     work: u32,
     partitioned: bool,
+    split: bool,
 }
 
 #[derive(Default)]
@@ -307,10 +393,70 @@ struct Handling {
     cross: [u64; CROSS.len()],
     clocks: u64,
     local_control: u64,
-    selected: bool,
+    selected: Mode,
+    challenger: Mode,
+    profiles: Option<Profiles>,
+    inspectable: bool,
+    alternate_legal: bool,
+    submit_ns: u64,
+    tried: [[bool; 2]; 2],
+    workers: [[u32; 2]; 2],
     unavailable: bool,
-    slot: [bool; 2],
+    slot: [Mode; 2],
     pending: [Option<(Instant, usize)>; 2],
+}
+
+impl Handling {
+    fn inspect(&mut self, profiles: Profiles, info: PartitionInfo, product: &DenseProductRankArgs) {
+        let parents = product.base.parents;
+        for alternate in [false,true] {
+            for split in [false,true] {
+                let mode = Mode {alternate,split};
+                let g = mode.geometry(&profiles);
+                if g.threads == 0 { continue; }
+                let active = if alternate && info.eligible != 0 {
+                    parents.min(info.tiles.saturating_mul(g.warp))
+                } else { parents };
+                self.workers[alternate as usize][split as usize] =
+                    if split { active.saturating_mul(product.generators) } else { active };
+            }
+        }
+        self.profiles = Some(profiles);
+    }
+
+    // No target-time conversion from occupancy or register counts.
+    // They break an acquisition tie between equally priced unmeasured
+    // modes. Every resident option remains eligible for a later comparison.
+    fn candidate(&self, interior: bool, join_ns: u64) -> Option<(Mode,u64)> {
+        let mut candidates = Vec::new();
+        for alternate in [false,true] {
+            for split in [false,true] {
+                let mode = Mode { alternate,split };
+                if mode == Mode::default() || self.tried[alternate as usize][split as usize] {
+                    continue;
+                }
+                let g = if let Some(profiles) = &self.profiles {
+                    let g = mode.geometry(profiles);
+                    if g.threads == 0 { continue; }
+                    g
+                } else {
+                    // V1 libraries have just the original delivery crossover.
+                    if split || !self.alternate_legal { continue; }
+                    Geometry::default()
+                };
+                let needs_claim = !interior && alternate;
+                if needs_claim && self.local_control == 0 && self.profiles.is_none() { continue; }
+                let extra = if needs_claim && !self.selected.alternate { join_ns } else { 0 };
+                let workers = self.workers[alternate as usize][split as usize];
+                let blocks = u64::from(g.blocks).min(u64::from(g.sm)*u64::from(g.compact_active));
+                let lanes = (blocks*u64::from(g.threads)).min(u64::from(workers));
+                let key = (std::cmp::Reverse(extra), lanes, g.sm.min(g.blocks),
+                    std::cmp::Reverse(g.local_bytes),std::cmp::Reverse(g.regs));
+                candidates.push((key,mode,extra));
+            }
+        }
+        candidates.into_iter().max_by_key(|x| x.0).map(|(_,mode,cost)|(mode,cost))
+    }
 }
 
 #[derive(Default)]
@@ -324,20 +470,21 @@ struct Delivery {
     decision: Option<serde_json::Value>,
     join_ns: u64,
     offer: Option<serde_json::Value>,
+    registers: RegisterStats,
 }
 
 impl Delivery {
-    // Issue through delivery includes histogram clear, generation, scan
-    // or radix, capacity validation, scatter and the packet consumer.
-    // A route-only event could also penalize work done by a fused claim.
-    fn start(&mut self, slot: usize, eligible: bool, calibration: bool) -> (bool, bool) {
+    // Each slot stores the issued choice. An eager successor never changes
+    // meaning when a comparison retires before its metadata becomes ready.
+    fn start(&mut self, slot: usize, eligible: bool, calibration: bool) -> (Mode, bool) {
         let r = &mut self.round;
-        r.slot[slot] = false;
+        r.slot[slot] = Mode::default();
         if !eligible {
-            return (false, calibration);
+            return (Mode::default(), calibration);
         }
         let n = match r.phase {
             Phase::Host => SUPPORT,
+            Phase::Control => 1, // One in-band resource inspection.
             Phase::Cross => CROSS.len(),
             _ => 0,
         };
@@ -346,7 +493,9 @@ impl Delivery {
             let i = r.issued;
             let stamp = Instant::now();
             r.pending[slot] = Some((stamp, i));
-            r.slot[slot] = r.phase == Phase::Cross && CROSS[i];
+            r.slot[slot] = if r.phase == Phase::Cross && CROSS[i] {
+                r.challenger
+            } else { r.selected };
             r.issued += 1;
             r.clocks = r.clocks.max(elapsed(stamp));
         } else {
@@ -355,78 +504,105 @@ impl Delivery {
         (r.slot[slot], calibration || blocked)
     }
 
+    fn propose(&mut self, available: u64, eager: bool, interior: bool) {
+        let r = &mut self.round;
+        r.phase = Phase::Fixed;
+        r.issued = 0;
+        let n = CROSS.len() as u64;
+        let deploy = available.saturating_sub(n + u64::from(eager));
+        let clocks = r.clocks.saturating_mul(n).saturating_mul(2);
+        if r.inspectable && r.profiles.is_none() {
+            // Known at this point: two productive control submissions and
+            // admission of the alternate delivery. For each additional
+            // kernel use a whole observed host submission as a setup cost
+            // scenario. Actual inclusive setup is reported separately.
+            let new_kernels = (1 + u64::from(r.alternate_legal)) * 2 - 1;
+            let setup = r.submit_ns.saturating_mul(new_kernels);
+            let cost = setup.saturating_add(clocks).saturating_add(r.clocks.saturating_mul(2));
+            let after_inspect = deploy.saturating_sub(1 + u64::from(eager));
+            let approved = r.submit_ns != 0 && passes(r.span,after_inspect,cost);
+            let (gain,charge) = offer(r.span,after_inspect,cost);
+            self.registers.setup_offer = Some(serde_json::json!({
+                "scope":"profile_then_compare", "control_ns":r.span,
+                "max_submission_ns":r.submit_ns,"additional_kernels":new_kernels,
+                "deployable_full_tiles":after_inspect,"expected_gain_ns":gain,
+                "expected_charge_ns":charge,"approved":approved,
+            }));
+            if approved {
+                r.phase = Phase::Control;
+                return;
+            }
+            // Independent unprofiled delivery remains available even when
+            // inspection would not pay for itself on the remaining work.
+            r.inspectable = false;
+        }
+        let join = if self.join_ns != 0 { self.join_ns } else { r.span[0].max(r.span[1]) };
+        let Some((candidate,extra)) = r.candidate(interior,join) else { return; };
+        let cost = clocks.saturating_add(extra);
+        let approved = passes(r.span, deploy, cost);
+        let (gain,charge) = offer(r.span,deploy,cost);
+        self.offer = Some(serde_json::json!({
+            "model": "empirical_timing_endpoints", "control_ns": r.span,
+            "incumbent": r.selected.name(interior), "challenger": candidate.name(interior),
+            "deployable_full_tiles": deploy, "expected_gain_ns": gain,
+            "expected_charge_ns": charge, "approved": approved,
+        }));
+        if approved {
+            r.challenger = candidate;
+            r.tried[candidate.alternate as usize][candidate.split as usize] = true;
+            r.phase = Phase::Cross;
+        }
+    }
+
     fn delivered(
-        &mut self,
-        slot: usize,
-        local: u64,
-        winners: u32,
-        available: u64,
-        eager: bool,
-        partition: bool,
+        &mut self,slot: usize,local: u64,winners: u32,available: u64,eager: bool,partition: bool,
     ) {
         let r = &mut self.round;
-        if r.slot[slot] {
+        if r.slot[slot].alternate {
             self.tiles += 1;
             self.local += local;
             self.winners += u64::from(winners);
         }
-        let Some((start, i)) = r.pending[slot].take() else {
-            return;
-        };
+        let Some((start,i)) = r.pending[slot].take() else { return; };
         let end = Instant::now();
         let ns = elapsed(start);
+        r.clocks = r.clocks.max(elapsed(end));
         if r.phase == Phase::Host {
             r.span[i] = ns;
             r.local_control += local;
-            r.clocks = r.clocks.max(elapsed(end));
             if i + 1 == SUPPORT {
-                // A counting scatter has no separate count publication.
-                // For a fused claim, budget a measured tile until the first
-                // marginal publication has been observed on this rank.
-                let join = if partition {
-                    0
-                } else if self.join_ns == 0 {
-                    r.span[0].max(r.span[1])
-                } else {
-                    self.join_ns
-                };
-                let n = CROSS.len() as u64;
-                let deploy = available.saturating_sub(n + u64::from(eager));
-                let clocks = r.clocks.saturating_mul(n).saturating_mul(2);
-                let cost = clocks.saturating_add(join);
-                let approved = (partition || r.local_control > 0) && passes(r.span, deploy, cost);
-                if partition {
-                    let (gain, charge) = offer(r.span, deploy, cost);
-                    self.offer = Some(serde_json::json!({
-                        "model": "empirical_timing_endpoints",
-                        "control_ns": r.span, "deployable_full_tiles": deploy,
-                        "expected_gain_ns": gain, "expected_charge_ns": charge,
-                        "approved": approved,
-                    }));
-                }
-                r.phase = if approved { Phase::Cross } else { Phase::Fixed };
-                r.issued = 0;
+                self.propose(available,eager,partition);
             }
+        } else if r.phase == Phase::Control {
+            self.propose(available,eager,partition);
         } else if r.phase == Phase::Cross {
             r.cross[i] = ns;
             if i + 1 == CROSS.len() {
-                r.selected = available != 0 && choose_challenger(r.cross);
-                r.phase = Phase::Fixed;
-                self.comparisons += 1;
-                self.promotions += u64::from(r.selected);
-                self.decision = Some(if partition {
-                    serde_json::json!({
-                        "scope": "issue_through_delivery_with_pipeline",
-                        "control_ns": r.span, "abba_ns": r.cross, "selected_counting": r.selected,
-                        "remaining_unissued_full_tiles": available,
-                    })
-                } else {
-                    serde_json::json!({
-                        "scope": "issue_through_delivery_with_pipeline",
-                        "control_ns": r.span, "abba_ns": r.cross, "selected_direct": r.selected,
-                        "remaining_unissued_full_tiles": available,
-                    })
+                let old = r.selected;
+                let next = r.challenger;
+                let promote = available != 0 && choose_challenger(r.cross);
+                if promote { r.selected = next; }
+                let evidence = serde_json::json!({
+                    "scope": "issue_through_delivery_with_pipeline",
+                    "control_ns": r.span,"abba_ns": r.cross,
+                    "incumbent": old.name(partition), "challenger": next.name(partition),
+                    "winner": r.selected.name(partition), "selected_split": r.selected.split,
+                    "selected_counting": partition && r.selected.alternate,
+                    "selected_direct": !partition && r.selected.alternate,
+                    "remaining_unissued_full_tiles": available,
                 });
+                if old.alternate != next.alternate {
+                    self.comparisons += 1;
+                    self.promotions += u64::from(promote);
+                    self.decision = Some(evidence.clone());
+                }
+                if old.split != next.split {
+                    self.registers.comparisons += 1;
+                    self.registers.promotions += u64::from(promote);
+                    self.registers.last_decision = Some(evidence);
+                }
+                r.span = if promote { [r.cross[1],r.cross[2]] } else { [r.cross[0],r.cross[3]] };
+                self.propose(available,eager,partition);
             }
         }
     }
@@ -437,6 +613,7 @@ pub(super) struct Dispatch {
     schedule: Option<ScheduleLaunch>,
     claim: Option<ClaimLaunch>,
     partition: Option<PartitionLaunch>,
+    register: Option<RegisterLaunch>,
     state: RefCell<State>,
 }
 
@@ -518,7 +695,13 @@ impl Dispatch {
         } else {
             None
         };
+        let register = unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_segmented_product_register_v1\0".as_ptr().cast())
+        };
         (!symbol.is_null()).then(|| Self {
+            register: (!register.is_null()).then(|| unsafe {
+                std::mem::transmute::<*mut c_void,RegisterLaunch>(register)
+            }),
             partition,
             schedule: (!schedule.is_null())
                 .then(|| unsafe { std::mem::transmute::<*mut c_void, ScheduleLaunch>(schedule) }),
@@ -530,7 +713,7 @@ impl Dispatch {
     }
 
     fn scheduled(&self) -> bool {
-        self.schedule.is_some() || self.partition.is_some()
+        self.register.is_some() || self.schedule.is_some() || self.partition.is_some()
     }
 
     pub(super) fn reset(&self, enabled: bool, retry: bool) {
@@ -542,6 +725,7 @@ impl Dispatch {
         if enabled {
             s.round.phase = Phase::Host;
             s.delivery.round.phase = Phase::Host;
+            s.delivery.round.inspectable = self.register.is_some();
         }
     }
 
@@ -557,17 +741,12 @@ impl Dispatch {
         {
             return None;
         }
-        let route = match (self.partition.is_some(), d.selected) {
-            (true, false) => "radix",
-            (true, true) => "counting",
-            (false, false) => "endpoint",
-            (false, true) => "endpoint_claim",
-        };
+        let route = d.selected.name(self.partition.is_some());
         Some((route, Some(s.round.widths.incumbent)))
     }
 
     pub(super) fn claimed(&self, slot: usize) -> bool {
-        self.partition.is_none() && self.state.borrow().delivery.round.slot[slot]
+        self.partition.is_none() && self.state.borrow().delivery.round.slot[slot].alternate
     }
 
     pub(super) fn delivered(
@@ -610,6 +789,10 @@ impl Dispatch {
             report["direct"] = serde_json::json!({"available": false});
             report["partition"] = s.partition.report(&s.delivery);
         }
+        if self.register.is_some() {
+            report["registers"] = s.delivery.registers.report(self.partition.is_some());
+            report["registers"]["last_offer"] = serde_json::json!(s.delivery.offer);
+        }
         report
     }
 
@@ -636,8 +819,13 @@ impl Dispatch {
         } else {
             self.claim.is_some() && claim.is_some()
         };
-        let eligible = full > 0 && legal;
-        let (alternate, calibration) = s.delivery.start(slot, eligible, calibration);
+        let eligible = full > 0 && (legal || self.register.is_some());
+        let inspect = full > 0 && !calibration
+            && s.delivery.round.phase == Phase::Control && s.delivery.round.issued == 0;
+        let meter = full > 0 && !calibration && s.delivery.round.inspectable
+            && s.delivery.round.phase == Phase::Host && s.delivery.round.issued < SUPPORT;
+        let (mode, calibration) = s.delivery.start(slot, eligible, calibration);
+        let alternate = mode.alternate;
         let r = &s.round;
         let n = match r.phase {
             Phase::Host | Phase::Control => SUPPORT,
@@ -667,7 +855,23 @@ impl Dispatch {
         // resource-derived width. Width comparisons start only after that
         // decision, so no timing crosses algorithm or allocation boundaries.
         let mut info = PartitionInfo::default();
-        let status = if let Some(partition_fn) = self.partition {
+        let mut profiles = Profiles::default();
+        let mut policy = RegisterPolicy {
+            inspect: if inspect { &mut profiles } else { std::ptr::null_mut() },
+            split: mode.split.into(), active: 0, workers: 0, reserved: 0,
+        };
+        let setup = (meter || inspect).then(Instant::now);
+        let status = if let Some(register_fn) = self.register {
+            let admissible = if partition {
+                std::ptr::null()
+            } else {
+                claim.as_ref().map_or(std::ptr::null(), |c| c as *const Claim)
+            };
+            unsafe {
+                register_fn(product, ends, mixed.into(), scratch, bytes, rows, stream.ptr,
+                    &schedule, &mut geometry, admissible, alternate.into(), &mut info, &mut policy)
+            }
+        } else if let Some(partition_fn) = self.partition {
             unsafe {
                 partition_fn(
                     product,
@@ -736,12 +940,20 @@ impl Dispatch {
         if status != 0 {
             return Err(format!("SEGMENT_PACKET_ENDPOINT_LAUNCH_{status}"));
         }
+        let submitted = setup.map_or(0, elapsed);
+        if full > 0 {
+            let d = &mut s.delivery.round;
+            d.alternate_legal = if partition { info.eligible != 0 } else { legal };
+            if meter {
+                d.submit_ns = d.submit_ns.max(submitted);
+            }
+        }
         let mut work = product.base.parents;
         if partition {
             if info.active != u32::from(alternate) {
                 return Err("SEGMENT_PACKET_PARTITION_CHANGED".into());
             }
-            if full > 0 && info.eligible == 0 {
+            if self.register.is_none() && full > 0 && info.eligible == 0 {
                 // The CUDA fallback ran the exact control. Its timing
                 // cannot qualify a variant that does not fit this geometry.
                 s.delivery.round = Handling {
@@ -753,6 +965,22 @@ impl Dispatch {
                 work = work.min(info.tiles.saturating_mul(geometry.warp));
             }
             s.partition.record(info, geometry, full > 0);
+        }
+        if self.register.is_some() {
+            if mode.split {
+                work = work.checked_mul(product.generators).ok_or("SEGMENT_PACKET_PRODUCT_WORK_OVERFLOW")?;
+            }
+            if policy.workers != work || policy.active != u32::from(mode.split) {
+                return Err("SEGMENT_PACKET_PRODUCT_LIFETIME_MISMATCH".into());
+            }
+            if inspect {
+                s.delivery.round.inspect(profiles,info,product);
+                let stats = &mut s.delivery.registers;
+                stats.last_profiles = Some(profiles);
+                stats.setup_calls += 1;
+                stats.setup_ns = stats.setup_ns.saturating_add(submitted);
+            }
+            s.delivery.registers.launches[mode.alternate as usize][mode.split as usize] += 1;
         }
         if schedule.threads != 0 && schedule.threads != geometry.threads {
             return Err("SEGMENT_PACKET_ENDPOINT_WIDTH_MISMATCH".into());
@@ -787,6 +1015,7 @@ impl Dispatch {
                 geometry,
                 work,
                 partitioned: info.active != 0,
+                split: mode.split,
             });
         }
         Ok(())
@@ -860,6 +1089,7 @@ impl Dispatch {
                     "chosen_threads": selected,
                     "chosen_blocks": (1 + (p.work - 1) / selected).min(p.geometry.max_grid),
                     "counting_partition": p.partitioned,
+                    "split_labels": p.split,
                 });
                 r.widths.incumbent = selected;
                 r.verify_selection = true;
@@ -881,6 +1111,47 @@ impl Dispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_price_does_not_suppress_a_cheaper_delivery_comparison() {
+        let mut costly = Delivery::default();
+        costly.round.inspectable = true;
+        costly.round.alternate_legal = true;
+        costly.round.span = [100, 118];
+        costly.round.submit_ns = 100;
+        costly.propose(100, false, true);
+        assert!(costly.round.phase == Phase::Cross);
+        assert!(costly.round.challenger.alternate && !costly.round.challenger.split);
+
+        let mut affordable = Delivery::default();
+        affordable.round.inspectable = true;
+        affordable.round.alternate_legal = true;
+        affordable.round.span = [100, 118];
+        affordable.round.submit_ns = 1;
+        affordable.propose(100, false, true);
+        assert!(affordable.round.phase == Phase::Control);
+    }
+
+    #[test]
+    fn split_lifetime_remains_eligible_without_partition_scratch() {
+        let g = Geometry {
+            sm: 2, compact_active: 2, threads: 64, blocks: 4,
+            ..Geometry::default()
+        };
+        let mut d = Delivery::default();
+        d.round.span = [100, 118];
+        d.round.profiles = Some(Profiles {
+            mode: [[g, Geometry { regs: 42, ..g }], [Geometry::default(); 2]]
+        });
+        d.round.workers = [[64, 1024], [0, 0]];
+        d.propose(100, false, true);
+        assert!(d.round.phase == Phase::Cross);
+        assert!(!d.round.challenger.alternate && d.round.challenger.split);
+        d.start(0, true, false);
+        d.start(1, true, false);
+        assert!(!d.round.slot[0].split && d.round.slot[1].split);
+        assert!(d.round.candidate(true, 0).is_none());
+    }
 
     #[test]
     fn hardware_table_keeps_intermediate_widths_and_reprices_the_next_pair() {
