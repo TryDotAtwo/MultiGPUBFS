@@ -2030,6 +2030,7 @@ impl SegmentedDistributedBfs {
                         delivery_spans,
                         local_owner,
                         runs,
+                        None,
                         &mut sequence,
                         future,
                         overlap_local_owner,
