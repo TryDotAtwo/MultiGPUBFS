@@ -213,6 +213,7 @@ BITMAP_AFFINE_ABI = "bitmap_dense_affine_coordinates_v1"
 DENSE_AFFINE_ENV = "MGBFS_DENSE_AFFINE_COORDINATES"
 BITMAP_AFFINE_LAYOUT_ABI = "bitmap_dense_affine_layout_v1"
 BITMAP_AFFINE_CYCLIC_LAYOUT_ABI = "bitmap_dense_affine_cyclic_layout_v2"
+BITMAP_AFFINE_INTERVAL_LAYOUT_ABI = "bitmap_dense_affine_interval_layout_v3"
 DENSE_AFFINE_LAYOUT_ENV = "MGBFS_DENSE_AFFINE_LAYOUT"
 DENSE_AFFINE_BINARY_ENV = "MGBFS_DENSE_AFFINE_BINARY"
 BITMAP_AFFINE_BINARY_ABI = "bitmap_dense_affine_binary_v1"
@@ -429,6 +430,14 @@ _AFFINE_BASIS_ALTERNATIVES = {
                       if codec.worker_value == "matrix-structural" else ("moves", "bias", "dual", "owner"))
 }
 
+# A distinct control graph for the joint action: compare Q to the
+# *same interval map*, and compare that map to its cyclic control.
+_INTERVAL_OBJECTIVES = {"interval_aggregate": "aggregate", "interval_busiest": "busiest"}
+_AFFINE_INTERVAL_LAYOUTS = {
+    (codec.canonical_candidate, objective): replace(codec, candidate=codec.candidate + "_" + objective)
+    for codec in AFFINE_LAYOUT_COORDINATES for objective in _INTERVAL_OBJECTIVES
+}
+
 
 def coordinate_environment_keys():
     return frozenset({DENSE_AFFINE_PROGRAM_ENV}).union(key for codec in DENSE_COORDINATE_CODECS
@@ -487,14 +496,21 @@ def coordinate_dense_recipes(codec):
         # on both sides. Only the logical partition may change.
         templates += tuple(
             replace(plan, candidate=plan.candidate + "_interval", generation="direct",
-                    coordinate_control=plan.candidate, owner_layout="mixed-rank-interval")
-            for plan in templates if plan.expansion == "push" and plan.generation != "materialized"
-            and plan.frontier_bits == 3 and not plan.color_control)
+                    coordinate_control=plan.candidate, owner_layout="mixed-rank-interval",
+                    control=plan.control + "_interval" if plan.control else None)
+            for plan in templates if plan.expansion == "push" and plan.generation != "materialized")
     if codec == CYCLIC_PHASE_COORDINATES:
         templates += (DenseTraversalRecipe(DENSE_PHASE_INTERVAL_ARM, codec, "direct",
                                            coordinate_control=codec.candidate,
                                            owner_layout="mixed-rank-interval"),)
-    if codec.canonical_candidate is not None:
+    if codec in _AFFINE_INTERVAL_LAYOUTS.values():
+        # A mixed interval is direct Push. Its peer has the same decoder
+        # and frontier, but uses the untransformed coordinates.
+        templates = tuple(replace(
+            recipe, control=None, generation="direct", owner_layout="mixed-rank-interval",
+            coordinate_control=codec.canonical_candidate + recipe.candidate[len(codec.candidate):] + "_interval",
+        ) for recipe in templates if recipe.expansion == "push" and recipe.generation != "materialized")
+    elif codec.canonical_candidate is not None:
         templates = tuple(replace(
             recipe, control=None,
             coordinate_control=codec.canonical_candidate + recipe.candidate[len(codec.candidate):],
@@ -508,7 +524,7 @@ def coordinate_dense_recipes(codec):
 
 DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES,
                            *AFFINE_NATIVE_COORDINATES, *AFFINE_LAYOUT_COORDINATES,
-                           *_AFFINE_BASIS_ALTERNATIVES.values())
+                           *_AFFINE_BASIS_ALTERNATIVES.values(), *_AFFINE_INTERVAL_LAYOUTS.values())
 DENSE_COORDINATE_RECIPES = {
     key: recipe for codec in DENSE_COORDINATE_CODECS for key, recipe in coordinate_dense_recipes(codec).items()
 }
@@ -526,6 +542,10 @@ def _standalone_layout_templates(recipes):
         color = None
         if original.control:
             suffix = original.control[len(original.coordinates.candidate):]
+            if plan.owner_layout == "mixed-rank-interval":
+                # The interval is part of this codec's name, not of its
+                # decoder suffix. Only the canonical peer uses the suffix.
+                suffix = suffix.removesuffix("_interval")
             color = plan.coordinates.candidate + suffix + "_standalone"
         standalone = replace(plan, candidate=plan.candidate + "_standalone", control=color,
                              unrepresentable_control=plan.coordinate_control, coordinate_control=None)
@@ -1694,6 +1714,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         graph, preset, codec, coordinates, certificate, capabilities, env, ranks,
         direct=direct, save_all_states=save_all_states, diagnostics=layout_status,
         deadline=deadline, topology=topology, bridge=bridge,
+        controls={a.recipe.candidate for a in (canonical, *canonical.alternatives)} if canonical else set(),
     )
     if diagnostics is not None:
         diagnostics["layout_proposal"] = layout_status
@@ -1713,6 +1734,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
                                rank_domain=coordinates.domain, native_admission_required=True,
                                candidate_recipes={arm.recipe.candidate: arm.recipe.evidence() for arm in legal})
         return replace(legal[0], alternatives=tuple(legal[1:]))
+    if diagnostics is not None:
+        diagnostics["candidate_recipes"].update(layout_status.get("candidate_recipes", {}))
     return replace(canonical, alternatives=(*canonical.alternatives, layout, *layout.alternatives))
 
 
@@ -1780,9 +1803,26 @@ def _automatic_central_layout(graph, preset, bridge, capabilities, env, ranks,
     )
 
 
+def _affine_interval_available(coordinates, graph, capabilities, env, world, save_all_states):
+    """The native route in arena.rs accepts a direct mixed program for counts.
+
+    Affine origins are rank zero. Preserve the same logical owner assignment
+    for the canonical program and Q. A nonzero origin would need its own map.
+    """
+    return (1 < world <= coordinates.domain and not save_all_states
+            and capabilities.get(BITMAP_AFFINE_INTERVAL_ABI) is True
+            and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is True
+            and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
+            and MIXED_INTERVAL_ENV not in env and coordinates.encode(graph.start) == 0
+            and all(env.get(option) in (None, "0") for option in (
+                "MGBFS_DENSE_XOR_PULL", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
+                "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "MGBFS_SEGMENT_DENSE_OWNER_ADAPT",
+                MIXED_INTERVAL_GENERATION_ENV, DENSE_AFFINE_LAYOUT_ENV)))
+
+
 def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canonical_certificate,
                              capabilities, env, ranks, *, direct, save_all_states, diagnostics,
-                             deadline=None, topology=None, bridge=None):
+                             deadline=None, topology=None, bridge=None, controls=None):
     """Offer independent, proved physical objectives. No conversion to seconds."""
     from .affine_coordinates import AFFINE_RESOURCE_ABI, LEGACY_AFFINE_WORK, _identity
     from .physical_coordinates import legacy_layout_work
@@ -1819,6 +1859,12 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     if (1 < world <= 128 and world < coordinates.domain
             and capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is True):
         objectives.append("owner")
+    if (capabilities.get(BITMAP_AFFINE_INTERVAL_LAYOUT_ABI) is True
+            and _affine_interval_available(coordinates, graph, capabilities, env, world, save_all_states)):
+        objectives.extend(_INTERVAL_OBJECTIVES)
+    # A measurement of the full box depends on Q, the affine action and
+    # the partition. This cache lives for precisely one action and world.
+    interval_counts = {}
     plans, seen, results = [], {}, {}
     for objective in objectives:
         status = results[objective] = {}
@@ -1830,20 +1876,32 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
             plan = _affine_layout_objective(
                 graph, preset, canonical_codec, coordinates, canonical_certificate, capabilities,
                 env, ranks, direct=direct, save_all_states=save_all_states, diagnostics=status,
-                deadline=deadline, topology=topology, objective=objective, bridge=bridge)
+                deadline=deadline, topology=topology, objective=objective, bridge=bridge,
+                interval_counts=interval_counts)
         if plan is not None:
             # The same Q can expose additional operators. Deduplicate only
             # identical transformed coordinates *and* matching control arms.
             transform = tuple(map(tuple, plan.recipe.certificate["layout"]["transform"]))
             for arm in (plan, *plan.alternatives):
+                if (objective in _INTERVAL_OBJECTIVES and controls is not None
+                        and arm.recipe.coordinate_control and arm.recipe.coordinate_control not in controls):
+                    status["candidate_recipes"].pop(arm.recipe.candidate)
+                    status["plans_excluded"][arm.recipe.candidate] = dict(
+                        status="EXCLUDED", reason="CANONICAL_INTERVAL_CONTROL_UNAVAILABLE",
+                        canonical_control=arm.recipe.coordinate_control)
+                    continue
                 key = (transform, arm.recipe.coordinate_control or arm.recipe.unrepresentable_control)
                 if key in seen:
                     status["candidate_recipes"].pop(arm.recipe.candidate)
+                    status.setdefault("equivalent_to", seen[key])
                     continue
                 seen[key] = objective
                 plans.append(replace(arm, alternatives=()))
             if not status["candidate_recipes"]:
-                status.update(status="EXCLUDED", reason="IDENTICAL_TRANSFORMATION", equivalent_to=seen[key])
+                if "equivalent_to" in status:
+                    status.update(status="EXCLUDED", reason="IDENTICAL_TRANSFORMATION")
+                else:
+                    status.update(status="EXCLUDED", reason="CANONICAL_INTERVAL_CONTROL_UNAVAILABLE")
         if status.get("reason") == "AFFINE_COMPILE_DEADLINE":
             break
     first = next((value for value in results.values() if value.get("status") == "CANDIDATE"),
@@ -1862,7 +1920,7 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
 
 def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canonical_certificate,
                              capabilities, env, ranks, *, direct, save_all_states, diagnostics, deadline,
-                             topology, objective, bridge=None):
+                             topology, objective, bridge=None, interval_counts=None):
     from time import monotonic
 
     started = monotonic()
@@ -1870,7 +1928,9 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
         diagnostics.update(status=status, reason=reason, **details)
         return None
 
-    codec = (_AFFINE_BASIS_ALTERNATIVES.get((canonical_codec.candidate, objective)) or
+    interval = objective in _INTERVAL_OBJECTIVES
+    codec = (_AFFINE_INTERVAL_LAYOUTS.get((canonical_codec.candidate, objective)) or
+             _AFFINE_BASIS_ALTERNATIVES.get((canonical_codec.candidate, objective)) or
              next(item for item in AFFINE_LAYOUT_COORDINATES
                   if item.canonical_candidate == canonical_codec.candidate))
     if env.get(DENSE_AFFINE_LAYOUT_ENV) == "0":
@@ -1888,7 +1948,12 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
     owner_program = objective == "owner" and (remaining != 1 or coordinates.prime != 2
                                               or any(matrix != identity for matrix in coordinates.M))
     cyclic_world = None
-    if objective == "owner":
+    if interval:
+        if (capabilities.get(BITMAP_AFFINE_INTERVAL_LAYOUT_ABI) is not True
+                or not _affine_interval_available(coordinates, graph, capabilities, env, world, save_all_states)):
+            return reject("AFFINE_INTERVAL_LAYOUT_UNAVAILABLE")
+        owner_count = 0
+    elif objective == "owner":
         cyclic_world, owner_count = world, 0
     elif remaining != 1 or owner_count > width:
         # No fixed subset of low base-p digits identifies a rank here. A
@@ -1907,12 +1972,18 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
         "ranks": [{key: row.get(key) for key in ("device", "compute_major", "compute_minor", "sm_count")}
                   for row in ranks],
     }
-    if cyclic_world is not None:
+    if interval:
+        hardware_description["owner_mode"] = "interval_rank"
+    elif cyclic_world is not None:
         hardware_description["owner_mode"] = "cyclic_rank"
     hardware_key = sha256(json.dumps(hardware_description, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     hardware = AffineLayoutHardware(owner_axes=tuple(range(owner_count)), hardware_key=hardware_key)
     try:
-        if owner_program:
+        if interval:
+            from .affine_interval_plan import plan_intervals
+            layout, basis_proof = plan_intervals(
+                coordinates, hardware, world, objective=_INTERVAL_OBJECTIVES[objective], deadline=deadline)
+        elif owner_program:
             from .affine_owner_coordinates import compile_owner_layout
             layout = compile_owner_layout(coordinates, hardware, world, deadline=deadline)
         elif delta_program:
@@ -1936,12 +2007,22 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
         # The helper independently proves Q/Qinv and canonical binding and owns
         # the only native request serializer, including its 24KiB UTF8 bound.
         request = layout.native_request(canonical_certificate, cyclic_owner_world=cyclic_world,
+                                        interval_owner_world=world if interval else None,
                                         deadline=deadline, matrix_bridge=bridge)
         certificate = native_layout_certificate(canonical_certificate, layout.coordinates, json.loads(request), world)
         if bridge is not None:
             # Same extra Q descriptor as _structural_layout_certificate at replay.
             certificate["device_metadata_words"] += width * width
-    except AffineBudgetExceeded as error:
+        if interval:
+            from .affine_interval_measure import interval_measure
+            check = _coordinate_analysis_check(deadline, "AFFINE_COMPILE_DEADLINE")
+            counts = interval_counts if interval_counts is not None else {}
+            for q, chart in ((identity, coordinates), (layout.transform, layout.coordinates)):
+                if q not in counts:
+                    counts[q] = interval_measure(chart, world, check=check)
+            basis_proof.update(canonical_measure=counts[identity], proposed_measure=counts[layout.transform],
+                               canonical_bound=layout.baseline_cost.total, proposed_bound=layout.selected_cost.total)
+    except (AffineBudgetExceeded, _CoordinateAnalysisExpired) as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED")
     except ValueError as error:
         return reject(str(error))
@@ -1960,7 +2041,18 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
     )
     if cyclic_world is not None:
         proposal.update(owner_mode="cyclic_rank", owner_world=world, owner_reassignment_possible=True)
-    if owner_program:
+    if interval:
+        # Optimize a certified bound, then count the actual full-box
+        # crossings. Neither quantity is a speed or reachability claim.
+        def cost(measure):
+            return (measure["total"] if basis_proof["objective"] == "aggregate"
+                    else max(measure["by_source"]))
+        proposal.update(model_target="AFFINE_INTERVAL_CROSSINGS", owner_mode="mixed-rank-interval",
+                        owner_world=world, owner_reassignment_possible=True, basis_proof=basis_proof,
+                        scope="FULL_COORDINATE_DOMAIN", labelled_arcs=coordinates.domain * len(coordinates.M),
+                        crossing_count="EXACT", baseline_model_cost=cost(basis_proof["canonical_measure"]),
+                        proposed_model_cost=cost(basis_proof["proposed_measure"]))
+    elif owner_program:
         proposal.update(model_target="AFFINE_CYCLIC_OWNER_CUT", scope="FULL_COORDINATE_DOMAIN",
                         labelled_arcs=coordinates.domain * len(coordinates.M),
                         crossing_count="EXACT" if layout.selected_cost.exact else "UPPER_BOUND",
@@ -2136,6 +2228,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         return None
     world = len(ranks)
     local = world == 1
+    interval_layout = codec in _AFFINE_INTERVAL_LAYOUTS.values()
+    interval_color = capabilities.get(BITMAP_MIXED_INTERVAL_COLOR_ABI) is True
     budgets = _dense_rank_budgets(ranks)
     root_owner = coordinates.encode(graph.start) % world
     owners = list(range(world))
@@ -2173,7 +2267,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     # old tagged program; the binary program is an independent executable arm.
     legacy_allowed = not any(env.get(key) == "1" for key in (
         DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV)) and (
-        direct or not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1")
+        direct or not interval_layout and not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1")
     # A model proposes Q. Repartitioning and locality can change for all
     # generators, independently of the objective that produced that Q.
     raw = [(recipe, recipe.lower(memory))] if legacy_allowed else []
@@ -2205,11 +2299,17 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         canonical = certificate["layout"]["canonical"]
         barriers = {op: affine_program_barrier(op, canonical, program) for op, program in programs.items()}
     for template in templates.values():
-        if template.operator is None or template.owner_layout != "cyclic":
+        if template.operator is None or not interval_layout and template.owner_layout != "cyclic":
             continue
         program = programs.get(template.operator)
         if program is None:
             unavailable[template.candidate] = generation_exclusions[template.operator]
+            continue
+        if interval_layout and not program["mixed_rank_action"]:
+            unavailable[template.candidate] = {"status": "EXCLUDED", "reason": "MIXED_RANK_ACTION_REQUIRED"}
+            continue
+        if interval_layout and not interval_color and (template.color_control or template.frontier_bits == 2):
+            unavailable[template.candidate] = {"status": "EXCLUDED", "reason": "MIXED_INTERVAL_COLOR_ABI_MISSING"}
             continue
         if template.expansion == "xor-pull-auto" and not _binary_coordinate_pull_available(
                 certificate, coordinates.domain, world, capabilities, env, save_all_states):
@@ -2258,7 +2358,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
               if legacy_allowed and direct and any(t.frontier_bits == 2 for t in templates.values()) else {})
     if colors:
         for template in templates.values():
-            if template.operator is None and (template.color_control or template.frontier_bits == 2):
+            if (template.operator is None and (template.color_control or template.frontier_bits == 2)
+                    and (template.owner_layout == "cyclic" or interval_layout and interval_color)):
                 colored = template.lower(colors[DENSE_COLOR_CONTROL].memory)
                 raw.append((replace(template, logical_owners=tuple(owners)), colored))
     else:
@@ -2274,14 +2375,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
             "status": "EXCLUDED", "reason": ("LOCAL_MATERIALIZED_COORDINATES_UNSUPPORTED" if local else
                                                 "EXPLICIT_DIRECT_RANK" if direct else "DUPLICATE_PRIMARY_RECIPE"),
         }
-    if (codec in AFFINE_NATIVE_COORDINATES and not local and not save_all_states
-            and capabilities.get(BITMAP_AFFINE_INTERVAL_ABI) is True
-            and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is True
-            and MIXED_INTERVAL_ENV not in env and coordinates.encode(graph.start) == 0
-            and all(env.get(option) in (None, "0") for option in (
-                "MGBFS_DENSE_XOR_PULL", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",
-                "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "MGBFS_SEGMENT_DENSE_OWNER_ADAPT",
-                MIXED_INTERVAL_GENERATION_ENV, DENSE_AFFINE_LAYOUT_ENV))):
+    if (codec in AFFINE_NATIVE_COORDINATES
+            and _affine_interval_available(coordinates, graph, capabilities, env, world, save_all_states)):
         from .owner_layout_evidence import affine_owner_bounds
 
         # Keep the native proof and prefer no new probe if analysis expires.
@@ -2293,7 +2388,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
             diagnostics["affine_owner_bounds"] = forecast
         # "qualifies" proves a full-coordinate-domain traffic advantage.
         # Failure to prove it does not establish performance dominance.
-        if forecast and coordinates.domain > world:
+        if forecast:
             for control, _ in tuple(raw):
                 key = control.candidate + "_interval"
                 program = control.operator_certificate
@@ -2301,8 +2396,10 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                         or program is not None and program.get("mixed_rank_action") is not True):
                     continue
                 # The affine origin has certified ordinal 0 on both maps.
-                plan = replace(control, candidate=key, owner_layout="mixed-rank-interval",
-                               coordinate_control=control.candidate,
+                if not interval_color and (control.color_control or control.frontier_bits == 2):
+                    unavailable[key] = {"status": "EXCLUDED", "reason": "MIXED_INTERVAL_COLOR_ABI_MISSING"}
+                    continue
+                plan = replace(templates[key], logical_owners=control.logical_owners, operator_certificate=program,
                                proposal=dict(model_target="AFFINE_INTERVAL_CROSSINGS",
                                              bounds=forecast, model_status="SCHEDULING_ONLY",
                                              actual_generation=program["mode"] if program else "MIXED_AFFINE_PUSH"))

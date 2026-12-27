@@ -1082,6 +1082,22 @@ def _layout_control(key, candidates):
     return canonical
 
 
+def _beats_resident_leader(challenger, leader, stamps, evidence):
+    """Compare against the best actual launch even if the parent lost."""
+    from .pilot_value import matched_rate_evidence
+
+    key, best = challenger["candidate"], leader["candidate"]
+    before, after = stamps.get(best), stamps.get(key)
+    rates = matched_rate_evidence(leader["layer_sizes"], before, after)
+    native, previous = challenger.get("native_seconds"), leader.get("native_seconds")
+    ok = bool(rates and rates["improves"] and native and previous
+              and previous - native > _clock_error(previous, native)
+              and before[-1] - before[1] - (after[-1] - after[1]) > _clock_error(before[-1], after[-1]))
+    evidence.setdefault("resident_layout_decisions", {})[key] = dict(
+        incumbent=best, matched_rates=rates, beats_incumbent=ok)
+    return ok
+
+
 def _coordinate_layout_comparison(candidate, control, evidence, stamps):
     """Require actual matched generation and native timing for both layouts."""
     key = candidate["candidate"]
@@ -1090,7 +1106,23 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
     recipe, reference = recipes.get(key, {}), recipes.get(reference_key, {})
     changed, canonical = candidate.get("cyclic_phase_rank", {}), (control or {}).get("cyclic_phase_rank", {})
     certificate = changed.get("certificate", {})
-    if DENSE_COORDINATE_RECIPES[key].owner_layout == "mixed-rank-interval":
+    plan = DENSE_COORDINATE_RECIPES[key]
+    if plan.owner_layout == "mixed-rank-interval" and plan.coordinates.canonical_candidate is not None:
+        # Q may change the generated program and its length. Hold the algorithm,
+        # launch geometry and physical interval map fixed. Each program has its
+        # own independently checked receipt.
+        proof = certificate.get("layout") or {}
+        if (proof.get("schema") != 3 or proof.get("canonical") != canonical.get("certificate")
+                or not changed.get("layout_request_digest") or canonical.get("layout_request_digest")
+                or changed.get("generation") != "compact-mixed" or not changed.get("shape")
+                or any(r.get("layout") != "mixed-rank-interval" for r in changed["shape"])
+                or changed.get("shape") != canonical.get("shape")
+                or recipe.get("route_geometry") != reference.get("route_geometry")
+                or recipe.get("logical_owners") != reference.get("logical_owners")
+                or (changed.get("generation_operator") or {}).get("key")
+                != (canonical.get("generation_operator") or {}).get("key")):
+            return "MATCHED_CANONICAL_CONTROL_UNAVAILABLE"
+    elif plan.owner_layout == "mixed-rank-interval":
         # Moving the start's logical owner may also move a rounded-up row.
         # Check both actual maps before normalizing those differences away.
         other, base = changed.get("shape"), canonical.get("shape")
@@ -1247,7 +1279,7 @@ def _same_dense_launch_shape(measured, live):
 def _fixed_coordinate_planes(report, phase):
     """Only certified direct Push with all resident planes and no per-rank cap."""
     if (not phase or phase.get("generation") not in ("compact-xor", "compact-mixed")
-            or not phase.get("certificate") or phase.get("pull") or phase.get("layout_request_digest")
+            or not phase.get("certificate") or phase.get("pull")
             or report.get("state_archive") is not None):
         return None
     ranks = report.get("segment_memory_by_rank") or ()
@@ -1260,7 +1292,12 @@ def _fixed_coordinate_planes(report, phase):
         return None
     shape = phase.get("shape") or ()
     layout = shape[0].get("layout", "cyclic") if shape else "cyclic"
-    if layout != "cyclic" and (layout != "mixed-rank-interval" or bits != 3
+    if phase.get("layout_request_digest"):
+        proof = phase["certificate"].get("layout") or {}
+        if (layout != "mixed-rank-interval" or proof.get("schema") != 3
+                or proof.get("owner_world") != len(ranks) or proof.get("owner_mode") != "interval_rank"):
+            return None
+    if layout != "cyclic" and (layout != "mixed-rank-interval"
                                or phase["generation"] != "compact-mixed" or len(shape) != len(ranks)):
         return None
     for rank in ranks:
@@ -2355,7 +2392,8 @@ def _weighted_interval_workspace(report):
 def _dense_color_layout(report, domain, candidate):
     recipe = DENSE_COORDINATE_RECIPES.get(candidate)
     bits = recipe.frontier_bits if recipe is not None else (2 if candidate in DENSE_COLOR_CONTROLS else 3)
-    interval = candidate in (DENSE_INTERVAL_COLOR_ARM, DENSE_INTERVAL_COLOR_CONTROL)
+    interval = (candidate in (DENSE_INTERVAL_COLOR_ARM, DENSE_INTERVAL_COLOR_CONTROL)
+                or recipe is not None and recipe.owner_layout == "mixed-rank-interval")
     local = report.get("world") == 1
     if interval:
         shape = _mixed_interval_shape(report, domain, candidate)
@@ -2683,6 +2721,18 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
                     or expected.get("device_metadata_words") !=
                     canonical["device_metadata_words"] + len(canonical.get("basis", ())) ** 2):
                 return None
+        if codec.canonical_candidate is not None:
+            if (not isinstance(proof, dict) or (proof.get("schema") == 3) != interval
+                    or type(proof.get("schema")) is not int or proof["schema"] not in (1, 2, 3)):
+                return None
+            if interval:
+                from .physical_coordinates import verifies_layout_program
+                if (proof.get("owner_mode") != "interval_rank" or proof.get("owner_axes") != []
+                        or proof.get("execution_status") != "NATIVE_INTERVAL_LAYOUT_V3"
+                        or not standalone and not verifies_layout_program(expected, digest, len(ranks), codec.worker_value)):
+                    return None
+        elif isinstance(proof, dict) and proof.get("schema") == 3:
+            return None
         if isinstance(proof, dict) and proof.get("schema") == 2:
             if (proof.get("owner_mode") != "cyclic_rank" or proof.get("owner_axes") != []
                     or type(proof.get("owner_world")) is not int
@@ -3914,9 +3964,24 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         screen_controls = _comparison_controls(candidates, excluded=excluded)
         evidence["screen_plan"] = dict(first_comparison=screen_width, pilot_depth=depth,
                                        depth_basis="CALLER_OR_AVAILABLE_EXPANSIONS")
-    # A committed capacity proof is an executable fallback. One optional
-    # partner can reuse exactly that canonical trial, including its stop.
-    resident_control = None
+    # Reuse a committed prefix for distinct, dependent direct trials.
+    # A separate incumbent survives failure of any subsequent launch.
+    resident_control = resident_best = None
+    resident_rows = {}
+    layout_pool = ()
+
+    def schedule_layout():
+        nonlocal resident_control
+        from .resident_route import next_layout
+
+        choice = next_layout(evidence, layout_pool, resident_rows, resident_best, stamps,
+                             deadline - monotonic(), replay=route_batch is not None)
+        if choice is None:
+            return False
+        partner, resident_control = choice
+        order[index + 1:] = [partner]
+        return True
+
     # Only standalone optional proposals can be deferred. Never strand
     # another candidate's control, a selected group or a capacity recovery.
     basis_leaves = {}
@@ -4798,12 +4863,19 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["comparison_excluded"] = "PILOT_WORKER_STATE_CHANGED"
                     break
                 comparison = _coordinate_layout_comparison(attempt, resident_control, evidence, stamps)
-                evidence["coordinate_layout_comparisons"] = {candidate: comparison}
-                if not isinstance(comparison, dict):
+                evidence.setdefault("coordinate_layout_comparisons", {})[candidate] = comparison
+                if not isinstance(comparison, dict) and comparison != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
                     attempt["comparison_excluded"] = comparison
                     break
-                _bind_selected_pilot(evidence, attempt)
-                return finish(candidate)
+                resident_rows[candidate] = attempt
+                if not isinstance(comparison, dict):
+                    attempt["comparison_excluded"] = comparison
+                elif _beats_resident_leader(attempt, resident_best, stamps, evidence):
+                    resident_best = attempt
+                    _bind_selected_pilot(evidence, attempt)
+                if schedule_layout():
+                    continue
+                return finish(resident_best["candidate"])
             if probing_storage and report.get("status") == "INCOMPLETE":
                 proof = _hash_storage_proof(reference_storage, sizes)
                 footprint_stop = reason == "PROFILE_HASH_FOOTPRINT"
@@ -4828,22 +4900,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                     unmeasured_baseline=dict(candidate=base, reason="HASH_STORAGE_LOWER_BOUND"),
                                     final_round_skipped="HASH_STORAGE_LOWER_BOUND")
                     _bind_selected_pilot(evidence, attempt)
-                    partner = next((key for key in order[index + 1:] if DENSE_LAYOUT_CONTROLS.get(key) == candidate
-                                    and ((recipes.get(key) or {}).get("coordinate_proposal") or {}).get(
-                                        "model_target") == "AFFINE_INTERVAL_CROSSINGS"), None)
-                    if footprint_stop and partner and partner not in reusable:
-                        from .pilot_value import layout_probe_value
-
+                    if footprint_stop:
                         committed = _committed_times(report, sizes)
                         attempt.update(native_seconds=_seconds(report.get("bfs_seconds")), layer_sizes=list(sizes))
-                        value = layout_probe_value(sizes, committed, planes["domain"],
-                                                   attempt["wall_seconds"], deadline - monotonic())
-                        evidence["resident_layout_offer"] = dict(value, candidate=partner, control=candidate)
-                        if value["probe"] and attempt["native_seconds"]:
-                            resident_control = attempt
+                        if committed and attempt["native_seconds"]:
+                            layout_pool = tuple(key for key in order[index + 1:] if key not in reusable)
+                            resident_rows[candidate] = resident_best = attempt
                             stamps[candidate] = committed
-                            order[index + 1:] = [partner]
-                            continue
+                            if schedule_layout():
+                                continue
                     return finish(candidate)
             resident = None
             if (recovery_depth is not None and report.get("status") == "INCOMPLETE"
@@ -5145,7 +5210,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if resident_control is not None:
         # Timeout, refusal or insufficient matched evidence leaves the
         # independently admitted capacity proof and canonical plan intact.
-        return finish(resident_control["candidate"])
+        return finish(resident_best["candidate"])
     for candidate in archive_reductions.intersection(reports):
         attempt = reports[candidate]
         if (base in archive_reductions or not reports.get(base, {}).get("archive_pilot_output_verified")
@@ -5913,7 +5978,7 @@ def _owner_control(key):
     if key == "ranked_dense_owner" or key.startswith(prefix) and key[len(prefix):].isdecimal():
         return "ranked_dense"
     plan = DENSE_COORDINATE_RECIPES.get(key)
-    if plan and plan.owner_layout == "mixed-rank-interval":
+    if plan and plan.owner_layout == "mixed-rank-interval" and not plan.coordinates.canonical_candidate:
         return DENSE_LAYOUT_CONTROLS.get(key)
     return None
 
@@ -6643,7 +6708,8 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
         record.update(reason=decision, promoted=promote, other_selected=(selected if promote else winner))
         secondary = evidence if promote else other
         record["other"] = {k: secondary[k] for k in (
-            "attempts", "coordinate_layout_comparisons", "resident_layout_offer", "status", "seconds"
+            "attempts", "coordinate_layout_comparisons", "resident_layout_offer",
+            "resident_layout_offers", "resident_layout_decisions", "status", "seconds"
         ) if k in secondary}
         if promote:
             # A later non-winning reverse probe on another geometry must
