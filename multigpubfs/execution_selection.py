@@ -5921,6 +5921,10 @@ def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, sec
                                           "external_trial_failure", "admission", "reused_full_pilot"))}
     if winner not in rows:
         return None
+    # A native interval longer than its enclosing wall is not a usable
+    # clock pair. Do not extrapolate a speed from inconsistent observations.
+    if any((_seconds(r.get("native_seconds")) or 0) > r["wall_seconds"] for r in rows.values()):
+        return None
     expanded = sum(sizes[:-1])
     limit = domain if type(domain) is int and domain >= sum(sizes) else None
     proxy = max(r["wall_seconds"] for r in rows.values())
@@ -7456,6 +7460,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             final_round_skipped="NO_ADDITIONAL_COMPARISON"))
     comparison_deadline = deadline
     if (preset == "balanced" and final_depth is None and not save_all_states and not admitted_fallback
+            and reference_prefix.get("stop") != "EXHAUSTED"
             and not product_screen and not reusable and not options.get("retry_direct")
             and not options.get("fixed_trial") and not options.get("first_probe")
             and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"):

@@ -3070,18 +3070,21 @@ def test_same_short_deadline_prices_the_complete_catalogue_at_observed_wall(monk
         return _prefix_report(depth, price / 2 if key == "rival" else price)
 
     winner, result = choose_execution(_binary_graph(None), pool, "balanced", 8., launch)
-    screen, final = result["screening"], result["final_round"]
     assert winner == "rival" and clock[0] <= 8.
+    if price == 1.5:
+        assert result["final_round_skipped"] == "EXTENSION_OUTSIDE_REMAINING_WALL"
+        cost = result["prefix_extension"]
+        assert cost["next_cohort_seconds"] + cost["production_prefix_seconds"] >= 8. - clock[0]
+        assert result["screening_deferred_candidates"]
+        assert len(set(d for _, d in calls)) == 1
+        return
+    screen, final = result["screening"], result["final_round"]
     plan = screen["followup_budget"]
     assert plan["cold_price_seconds"] == pytest.approx(price)
     assert len(final["candidates"]) == min(len(pool), int(plan["remaining_seconds"] // price))
     assert {"anchor", winner} <= set(final["candidates"])
     assert len(calls) <= selection.execution_trial_bound(pool, "balanced", pool)
-    if price == .25:
-        assert set(final["candidates"]) == set(pool)
-    else:
-        assert screen["screening_deferred_candidates"]
-        assert len(final["candidates"]) < len(pool)
+    assert set(final["candidates"]) == set(pool)
 
 
 def test_capped_comparison_accounts_for_censoring_before_the_next_decision():
@@ -3114,7 +3117,8 @@ def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch)
     # and just one fresh alternative at the slowest observed price.
     budget = 9.75 + 3 * 3.5 + 0.25
     _, result = choose_execution(_binary_graph(), candidates, "balanced", budget, launch)
-    comparison = result["screening"]["bayesian_challengers"]
+    assert result["final_round_skipped"] == "EXTENSION_OUTSIDE_REMAINING_WALL"
+    comparison = result["bayesian_challengers"]
     assert comparison["order"] == ["cheap", "expensive"]
     assert comparison["model"] == "paired_rate_v3"
     # Both challengers observed the same pair. Their observation laws
@@ -3124,7 +3128,8 @@ def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch)
         row = comparison["scores"][name]
         assert row["block_ratios"] == pytest.approx([1.5, 1.5])
         assert row["win_probability"] == pytest.approx([4 * exp(-3), exp(-1.5)])
-    assert {k for k, d in calls if d > calls[0][1]} == {"reference", "leader", "cheap"}
+    assert len(set(d for _, d in calls)) == 1
+    assert result["prefix_extension"]["next_cohort_seconds"] > budget - clock[0]
 
 
 def test_no_optional_replay_when_even_full_domain_saving_cannot_cover_it(monkeypatch):
