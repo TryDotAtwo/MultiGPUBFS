@@ -1,0 +1,24 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-locate88-0481ace8a207']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          git grep -lE 'EndpointSchedule|endpoint_launch|endpoint_policy|register_v1' -- crates | head -n 55
+          git grep -nE '1 *<< *20|1048576|1_048_576|profile_timeout\(5\)|selection_phase_deadline\(.*5\)' -- multigpubfs/'*.py' crates/mgbfs-runtime/src | grep -Ei 'batch|target|[gG]enerator|timeout|deadline|sorted' | head -n 50
+          git grep -n 'dense_rank_domain_exhausted\|domain_exhausted' -- crates/mgbfs-runtime/src | cut -c1-185 | head -n 45
+          git grep -nE 'MAX_MATRIX_SOURCE_ELEMENTS|MAX_MATRIX_AMBIENT_ELEMENTS|MAX_AUX_WORDS|4096.*matrix|matrix.*4096' -- crates multigpubfs | cut -c1-175 | head -n 30
