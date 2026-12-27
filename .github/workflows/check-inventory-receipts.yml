@@ -1,0 +1,22 @@
+name: Check resident inventory diagnostics
+on:
+  push:
+    branches: ['validation/bfs-inventory-c5e002b5a9e9']
+
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise startup, receipt identity and process termination on CPU
+        run: |
+          python3 -m pip install -q pytest
+          python3 -m pytest -q --tb=short tests/test_resident_inventory.py tests/test_autotune_plan_session.py tests/test_launch_group_selection.py
