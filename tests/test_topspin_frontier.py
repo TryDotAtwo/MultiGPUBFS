@@ -318,6 +318,78 @@ def test_native_v3_receives_and_returns_each_rank_metric(monkeypatch):
     result = _topspin._native_call(dict(request, library="cuda", devices=list(range(8))))
     assert result["allocated_bytes"] == list(range(10, 18))
     assert result["sampled_used_bytes"] == list(range(20, 28))
+    assert result["layer_committed_seconds"] is None
+    assert result["rank_storage"] is None
+
+
+@pytest.mark.parametrize("separation,bits,certified", [(2, "packed3", False), (1, 3, True)])
+def test_orbit_profile_commits_and_capacity_are_independent_of_reachability(
+        monkeypatch, tmp_path, separation, bits, certified):
+    # The same rank space contains both a proper orbit and the full group.
+    # A cycle and its conjugates of the swap connect all positions only
+    # when their separation is coprime to the cycle length.
+    seed = list(range(6))
+    swap = seed.copy()
+    swap[0], swap[separation] = swap[separation], swap[0]
+    graph = GraphDefinition.permutation([seed[1:] + seed[:1], swap], seed)
+    request = dict(_topspin._rotation_actions(graph, None), pilot_layers=2, orbit_storage_bits=bits)
+    assert request["rotation_full_domain"] is certified
+    devices = tuple(range(7))  # force unequal intervals and partially filled final words
+    rings = request["rank_domain"] // len(seed)
+    ends = [(i + 1) * rings // len(devices) for i in devices]
+    rows = [(b - a) * len(seed) for a, b in zip([0] + ends, ends)]
+    arena = [4 * ((n + 9) // 10) if bits == "packed3" else 12 * ((n + 31) // 32) for n in rows]
+    receipt = {}
+
+    def native(*args):
+        assert (args[0], args[2], args[4], args[8]) == (len(seed), _topspin._ORBIT_MODES[bits], len(devices), 2)
+        assert list(args[20]) == [v for move in request["rotation_moves"] for v in move]
+        assert args[21:26] == (len(request["rotation_moves"]), 0, None, None, 0)
+        assert args[28] == 1
+        result = args[12]._obj
+        result.status, result.layer_count, result.states, result.wall_ns = 3, 2, 3, 30
+        result.terminal_count = result.penultimate_count = _topspin._ABSENT
+        args[7][:], args[26][:] = [1, 2], [4, 20]
+        for r in devices:
+            args[27][r] = _topspin._OrbitRank(ends[r], rows[r], arena[r], 3, 1 if bits == "packed3" else 3)
+            args[17][r] = arena[r] + 40 + 8 * rows[r] + 4096
+        return 0
+
+    def invoke(arguments, _env):
+        receipt.update(_topspin._native_call(arguments))
+        return receipt
+
+    monkeypatch.setattr(_topspin, "_frontier_dependency", lambda *_: ({"cuda_library_sha256": "fixture"}, "cuda"))
+    monkeypatch.setattr(_topspin, "_invoke", invoke)
+    monkeypatch.setattr(_topspin.ct, "CDLL", lambda _: SimpleNamespace(
+        mgbfs_orbit_traverse_profile_v1=native,
+        mgbfs_orbit_packed_modes_v1=lambda: _topspin._ORBIT_MODES["packed3"]))
+    report = _topspin.traverse(graph, tmp_path / "pilot", None, {}, devices, request)
+    assert report["reason"] == "PROFILE_LAYER_LIMIT" and report["layer_limit_at_commit"]
+    assert report["native_stop_reason"] == "LAYER_CAPACITY_LIMIT"
+    assert report["layer_sizes"] == [1, 2]
+    assert report["layer_committed_seconds"] == [4e-9, 20e-9]
+    assert report["bfs_seconds"] == 30e-9
+    assert report["orbit_storage_capacity"] == request["rank_domain"]
+    assert report["orbit_full_domain_certified"] is certified
+    assert report["orbit_reachable_states"] == (request["rank_domain"] if certified else None)
+    proof = report["orbit_full_domain_allocation"]
+    assert proof["owner_ends"] == ends
+    assert proof["state_capacity_by_rank"] == rows
+    assert proof["arena_bytes_by_rank"] == arena
+    assert proof["allocated_bytes_by_rank"] == report["allocated_bytes_by_device"]
+    assert report["orbit_storage_slots_per_word"] == (10 if bits == "packed3" else 32)
+    if not certified:
+        # A sparse queue is not covered by the visited bitmap. A bad clock
+        # or a missing packed word must never enter the pilot comparison.
+        assert _topspin._observed_allocation(dict(request, mode="ring"), receipt, len(devices)) is None
+        monkeypatch.setattr(_topspin, "_invoke", lambda *_: dict(receipt, layer_committed_seconds=[4e-9]))
+        with pytest.raises(RuntimeError, match="ORBIT_INVALID_COMMIT_CLOCK"):
+            _topspin.traverse(graph, tmp_path / "bad", None, {}, devices, request)
+        receipt["rank_storage"][0]["arena_bytes"] -= 4
+        with pytest.raises(RuntimeError, match="ORBIT_STORAGE_LAYOUT_MISMATCH"):
+            _topspin._observed_allocation(request, receipt, len(devices))
+
 
 def test_dense_orbit_preset_orders_storage_candidates():
     request = {"mode": "dense", "rotation_moves": ((1, 2, 0),)}
@@ -396,7 +468,8 @@ def test_live_worker_observes_only_new_commits(monkeypatch, next_seconds, expect
     monkeypatch.setattr(_topspin, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     request = dict(library="fixture", n=3, mode="dense", devices=[0], ring_capacity=1,
                    rotation_moves=[[1, 2, 0]], orbit_kind="dihedral", max_seconds=None,
-                   pilot_layers=128, rank_domain=100, pilot_soft_deadline=38., pilot_dispatch=0.,
+                   pilot_layers=128, rank_domain=100, orbit_reachable_states=100,
+                   pilot_soft_deadline=38., pilot_dispatch=0.,
                    live_budget=dict(start=0., domain=100, screening_cost=0., observe=5.))
     result = _topspin._native_call(request)["live_decision"]
     assert result["return_reserve_seconds"] == 1.

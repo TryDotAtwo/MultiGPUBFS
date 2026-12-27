@@ -92,6 +92,35 @@ MGBFS_TOPSPIN_EXPORT int mgbfs_topspin_traverse_v3(
     void* cancel_context, char* error, size_t error_capacity, uint64_t* allocated_bytes_by_rank,
     uint64_t* sampled_used_bytes_by_rank, uint32_t metric_capacity);
 
+// Observed rank intervals and resident Dense state storage. The intervals
+// count rings, not bytes or reached states. A ring traversal has no fixed
+// Dense frontier certificate, so it returns zero planes and arena bytes.
+typedef struct MgbfsOrbitRankV1 {
+    uint64_t owner_end;
+    uint64_t addressable_states;
+    uint64_t arena_bytes;
+    uint32_t bits_per_state;
+    uint32_t planes;
+} MgbfsOrbitRankV1;
+
+// Optional observation interface to the same traversal as the legacy
+// entrypoints. Omit permutations for TopSpin(n,k). Otherwise supply move
+// rows, with dihedral=1 for a dihedral codec (optionally tokens and stride).
+// The three rank arrays have metric_capacity entries. committed_ns has
+// layer_capacity entries. Its initialized prefix is exactly layer_count,
+// including the root, on the result.wall_ns clock excluding ID extraction.
+// stop_at_commit=1 stops a bounded prefix before another expansion.
+MGBFS_TOPSPIN_EXPORT int mgbfs_orbit_traverse_profile_v1(
+    uint32_t n, uint32_t k, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity_per_device, uint64_t* layer_counts,
+    uint32_t layer_capacity, uint64_t* penultimate_ids, uint64_t* terminal_ids,
+    uint32_t terminal_capacity, MgbfsTopspinResultV1* result, int (*cancel)(void*),
+    void* cancel_context, char* error, size_t error_capacity, uint64_t* allocated_bytes_by_rank,
+    uint64_t* sampled_used_bytes_by_rank, uint32_t metric_capacity,
+    const uint32_t* permutations, uint32_t move_count, uint32_t dihedral,
+    const uint32_t* start_tokens, const uint64_t* owner_ends, uint32_t block_stride,
+    uint64_t* committed_ns, MgbfsOrbitRankV1* rank_storage, uint32_t stop_at_commit);
+
 // Exact Dense traversal for distinct labels in canonical cycle coordinates.
 // Each row has n source positions. An explicit row (1,2,...,n-1,0) is
 // required. Terminal IDs use the factorial rank of the suffix after the
