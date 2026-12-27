@@ -1723,7 +1723,10 @@ cudaError_t product_shape(const DenseProductRankArgs& product, const ProductPart
 
 template<bool Endpoint, bool Mixed, bool Interval, bool Weighted, bool Alternate, bool Split>
 cudaError_t describe_product(const DenseProductRankArgs& product, const ProductPartitionV1* info,
-                             ProductProfilesV1& profiles) {
+                             ProductProfilesV1& profiles, uint32_t mask) {
+    constexpr uint32_t columns = std::extent_v<decltype(ProductProfilesV1::mode), 1>;
+    constexpr uint32_t bit = 1u << (columns * Alternate + Split);
+    if ((Alternate || Split) && mask && !(mask & bit)) return cudaSuccess;
     auto& shape = profiles.mode[Alternate][Split];
     auto status = product_shape<Endpoint, Mixed, Interval, Weighted, Alternate, Split>(product, info, shape);
     if (status == cudaErrorInvalidConfiguration) {
@@ -1740,13 +1743,13 @@ cudaError_t inspect_product(const DenseProductRankArgs& product, const ProductPa
     if (!policy || !policy->inspect) return cudaSuccess;
     auto& profiles = *policy->inspect;
     profiles = {};
-    auto status = describe_product<Endpoint, Mixed, Interval, Weighted, false, false>(product, info, profiles);
+    auto status = describe_product<Endpoint, Mixed, Interval, Weighted, false, false>(product, info, profiles, policy->inspect_mask);
     if (status != cudaSuccess) return status;
-    status = describe_product<Endpoint, Mixed, Interval, Weighted, false, true>(product, info, profiles);
+    status = describe_product<Endpoint, Mixed, Interval, Weighted, false, true>(product, info, profiles, policy->inspect_mask);
     if (status != cudaSuccess || !allow_alternate) return status;
-    status = describe_product<Endpoint, Mixed, Interval, Weighted, true, false>(product, info, profiles);
+    status = describe_product<Endpoint, Mixed, Interval, Weighted, true, false>(product, info, profiles, policy->inspect_mask);
     if (status != cudaSuccess) return status;
-    return describe_product<Endpoint, Mixed, Interval, Weighted, true, true>(product, info, profiles);
+    return describe_product<Endpoint, Mixed, Interval, Weighted, true, true>(product, info, profiles, policy->inspect_mask);
 }
 
 template<bool Mixed, bool Interval, bool Weighted, bool Claim, bool Split>
@@ -2230,7 +2233,8 @@ extern "C" int mgbfs_segmented_product_register_v1(
     const EndpointScheduleV1* schedule, EndpointLaunchV1* receipt,
     const EndpointClaimV1* admissible_claim, uint32_t alternate,
     ProductPartitionV1* partition, ProductRegisterV1* policy) {
-    if (!input || !schedule || !receipt || !partition || !policy || policy->reserved ||
+    constexpr auto modes = sizeof(ProductProfilesV1) / sizeof(EndpointLaunchV1);
+    if (!input || !schedule || !receipt || !partition || !policy || (policy->inspect_mask >> modes) ||
         policy->split > 1 || mixed > 1 || alternate > 1 || (owner_ends && !mixed))
         return int(cudaErrorInvalidValue);
     const auto& args = input->base;

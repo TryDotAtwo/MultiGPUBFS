@@ -65,7 +65,9 @@ struct ProductRegisterV1 {
     uint32_t split;            // requested lifetime
     uint32_t active;           // lifetime that actually ran
     uint32_t workers;          // productive lanes before grid capping
-    uint32_t reserved;
+    // Bit (2*alternate + split) requests a profile. Zero requests all.
+    // The baseline is always included whenever inspect is non-null.
+    uint32_t inspect_mask;
 };
 static_assert(sizeof(ProductRegisterV1) == 24);
 

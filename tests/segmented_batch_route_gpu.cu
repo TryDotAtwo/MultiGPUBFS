@@ -298,6 +298,8 @@ static void product_partition() {
         } else {
             ProductProfilesV1 profiles{};
             ProductRegisterV1 policy{&profiles, uint32_t(split)};
+            // A priced subset must not trigger queries for unrelated kernels.
+            if (!split) policy.inspect_mask = 1u << (2 * requested);
             C(static_cast<cudaError_t>(mgbfs_segmented_product_register_v1(
                 &product, nullptr, 1, scratch, bytes, rows, nullptr, &schedule, &shape,
                 nullptr, requested, &info, &policy)));
@@ -306,7 +308,8 @@ static void product_partition() {
                 (info.active ? std::min(batch, info.tiles * shape.warp) : batch));
             const auto& profile = profiles.mode[info.active][split];
             CHECK(profile.regs == shape.regs && profile.threads == shape.threads);
-            CHECK(profiles.mode[0][0].threads && profiles.mode[0][1].threads);
+            CHECK(profiles.mode[0][0].threads && bool(profiles.mode[0][1].threads) == bool(split));
+            if (!split) CHECK(!profiles.mode[1][1].threads);
             CHECK(bool(profiles.mode[1][split].threads) == bool(info.eligible));
         }
         CHECK(shape.warp && shape.threads && shape.threads % shape.warp == 0 && shape.blocks);
