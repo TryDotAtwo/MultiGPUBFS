@@ -34,7 +34,7 @@ def ranked_plans(monkeypatch, local):
 
     def query(*args):
         cmd = ["native", "graph-info", "graph.json", "2,0", "3", *args]
-        return session.query(cmd, {"MGBFS_GENERIC_HISTORY": "sorted"}, None, {})
+        return session.query(cmd, {"MGBFS_GENERIC_HISTORY": "sorted"}, 1.0, {})
 
     monkeypatch.setattr(session, "_active", pool)
     monkeypatch.setattr(session, "_control_group", control)
@@ -66,3 +66,11 @@ def test_sorted_session_reports_old_runtime_and_refuses_silent_clipping(monkeypa
     with pytest.raises(RuntimeError, match="REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION"):
         query("3", "4")
     assert sent == [["auto", "auto"], ["4", "4"]]
+
+
+def test_sorted_consensus_rejects_changed_rank_width():
+    def local(stage, target):
+        return [{"plan": {"batch": b}} for b in ((5, 3) if stage == "initial" else (3, 2))]
+
+    with pytest.raises(RuntimeError, match="LOCAL_SORTED_BATCH_CONSENSUS"):
+        session.negotiate_sorted_plans(None, local)

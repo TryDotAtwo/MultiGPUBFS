@@ -2286,16 +2286,11 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     admission_env=_phase_environment(native_env,transport,order,history,lanes,generator)
     if path_placement is not None:admission_env.update(path_placement['env'])
     if admission_env.get('MGBFS_GENERIC_HISTORY')=='sorted':
-     # Let each native owner price its own sorted workspace. An explicit
-     # request, including zero, must never be replaced by an automatic width.
-     target='auto' if batch is None else batch
+     from .generic_session import negotiate_sorted_plans
      def local_probe(stage,target):
       cmd=[str(native),'graph-local-plan',str(definition),str(device),str(world),str(count),str(requested) if requested is not None else 'auto',str(target)]
       p=native_query(cmd,env=admission_env,capture_output=True,text=True)
-      if p.returncode and target=='auto' and 'CLI_GRAPH_BATCH' in p.stderr:
-       item={'error':'SORTED_AUTO_BATCH_REQUIRES_MATCHING_NATIVE_RUNTIME'}
-      else:
-       item={'value':json.loads(p.stdout)} if p.returncode==0 else {'error':'EXTERNAL_LOCAL_ADMISSION_FAILED '+p.stderr[-2000:]}
+      item={'value':json.loads(p.stdout)} if p.returncode==0 else {'error':'EXTERNAL_LOCAL_ADMISSION_FAILED '+(p.stderr or p.stdout or '')[-2000:]}
       store.put(label+f'/{stage}/{rank}',item)
       if rank==0:
        parts=[store.get(label+f'/{stage}/{i}') for i in range(world)];errors=[v['error'] for v in parts if 'error' in v]
@@ -2303,14 +2298,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       result=store.get(label+'/'+stage+'-result')
       if 'error' in result:raise RuntimeError(result['error'])
       return result['parts']
-     initial=local_probe('initial',target)
-     widths=[part['plan']['batch'] for part in initial]
-     if batch is not None and any(width!=batch for width in widths):
-      raise RuntimeError('REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION')
-     common=min(widths)
-     parts=local_probe('matched',common)
-     if any(part['plan']['batch']!=common for part in parts):
-      raise RuntimeError('LOCAL_SORTED_BATCH_CONSENSUS')
+     parts=negotiate_sorted_plans(batch,local_probe)
      return _merge_local_sorted_plans(parts,digest,requested)
     if path_targets is not None and label in _PATH_PHASES:
      result=_collective_path_plan(store,label+'/admitted',rank,
@@ -2347,13 +2335,14 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
                                          remaining=path_remaining,rank=rank,world=world,store=store,
                                          generator_count=graph.generator_count,state_elements=graph.state_elements,graph=graph)
       if initial_index is not None:phase_env.update(initial_index['env'])
-     fixed_batch=batch if label in _PATH_PHASES or phase_env.get('MGBFS_GENERIC_HISTORY')=='sorted' else None
+     fixed_batch=batch if label in _PATH_PHASES else None
      config=admit(label,inventory,count,requested,fixed_batch,
                   transport=transport,order=order,history=history,lanes=lanes,generator=generator,path_placement=path_replay or initial_index)
      if path_targets is not None and 'path_capacity_refusal' in config:
       from .path_search import _path_preflight_stop
       return _path_preflight_stop(config['path_capacity_refusal'],world,phase_window)
-     if fixed_batch is None and batch_fraction!=1.0:config=admit(label+'-batch',inventory,count,requested,max(1,int(config['plan']['batch']*batch_fraction)),transport=transport,order=order,history=history,lanes=lanes,generator=generator)
+     pinned_sorted=fixed_batch is not None and phase_env.get('MGBFS_GENERIC_HISTORY')=='sorted'
+     if batch_fraction!=1.0 and not pinned_sorted:config=admit(label+'-batch',inventory,count,requested,max(1,int(config['plan']['batch']*batch_fraction)),transport=transport,order=order,history=history,lanes=lanes,generator=generator)
     if (path_replay is not None or initial_index is not None) and seconds is not None:
      # Admission consumes the same query budget. Agree again before launching
      # any rank; native wire seconds==0 would mean an unlimited traversal.

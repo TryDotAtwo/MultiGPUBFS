@@ -1450,8 +1450,18 @@ impl GenericDistributedMemoryPlan {
         lanes: u32,
     ) -> Result<Self> {
         Self::sorted_for_inventory(
-            graph, device, world, shards, generator_bytes, free, upper, bytes,
-            Some(batch_target), banks, lanes, None,
+            graph,
+            device,
+            world,
+            shards,
+            generator_bytes,
+            free,
+            upper,
+            bytes,
+            Some(batch_target),
+            banks,
+            lanes,
+            None,
         )
     }
 
@@ -1510,19 +1520,30 @@ impl GenericDistributedMemoryPlan {
         let fits = |capacity: u32, width: u32| -> Result<bool> {
             match candidate(capacity, width) {
                 Ok(plan) => Ok(plan.device_bytes <= budget),
-                Err(error) if matches!(
-                    error.as_str(),
-                    "GENERIC_QUEUE_INDEX_RANGE" | "SORTED_POOL_INDEX_RANGE"
-                        | "GEMM_BATCH_EXCEEDS_ADMISSION" | "GENERIC_DISTRIBUTED_BYTES_OVERFLOW"
-                        | "GEMM_WORKSPACE_OVERFLOW" | "SORTED_PLAN_BYTES"
-                ) => Ok(false),
+                Err(error)
+                    if matches!(
+                        error.as_str(),
+                        "GENERIC_QUEUE_INDEX_RANGE"
+                            | "SORTED_POOL_INDEX_RANGE"
+                            | "GEMM_BATCH_EXCEEDS_ADMISSION"
+                            | "GENERIC_DISTRIBUTED_BYTES_OVERFLOW"
+                            | "GEMM_WORKSPACE_OVERFLOW"
+                            | "SORTED_PLAN_BYTES"
+                    ) =>
+                {
+                    Ok(false)
+                }
                 // A CUDA query or ABI failure is not evidence that a smaller
                 // request would work. Preserve the original error.
                 Err(error) => Err(error),
             }
         };
         let (capacity, width) = sorted_admission::choose(
-            ceiling, upper == Some(u64::from(ceiling)), batch, pivot, fits,
+            ceiling,
+            upper == Some(u64::from(ceiling)),
+            batch,
+            pivot,
+            fits,
         )?;
         // Re-price the selected, integer shape. Never interpolate across
         // queue rounding, power-of-two run pools or an opaque CUB workspace.

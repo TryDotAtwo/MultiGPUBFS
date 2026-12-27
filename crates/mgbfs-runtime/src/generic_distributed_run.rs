@@ -895,9 +895,9 @@ fn admit(
                 .or_else(|| crate::generic_memory::state_space_bound(g));
             let mut plans = Vec::new();
             for (&device, item) in devices.iter().zip(&inventory) {
-                let slots = item["sm_count"].as_u64().and_then(|sm| {
-                    sm.checked_mul(item["threads_per_sm"].as_u64()?)
-                });
+                let slots = item["sm_count"]
+                    .as_u64()
+                    .and_then(|sm| sm.checked_mul(item["threads_per_sm"].as_u64()?));
                 plans.push(Plan::sorted_for_inventory(
                     g,
                     device as i32,

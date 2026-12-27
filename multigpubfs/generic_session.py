@@ -549,6 +549,27 @@ def resident_nearest(native,env,device,query,deadline):
   result=dict(result,stop_reason='TIME_LIMIT')
  return result
 
+def negotiate_sorted_plans(requested,probe):
+ """Use the same two native pricing rounds for sessions and remote ranks."""
+ automatic=requested is None or requested=='auto'
+ try:
+  initial=probe('initial','auto' if automatic else str(requested))
+ except RuntimeError as error:
+  if automatic and 'CLI_GRAPH_BATCH' in str(error):
+   raise RuntimeError('SORTED_AUTO_BATCH_REQUIRES_MATCHING_NATIVE_RUNTIME') from error
+  raise
+ widths=[part['plan']['batch'] for part in initial]
+ if not automatic and any(width!=int(requested) for width in widths):
+  raise RuntimeError('REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION')
+ # Every smaller width fits the chosen capacity. Reprice the common width
+ # to recover all additional feasible history on less constrained ranks.
+ common=min(widths)
+ parts=probe('matched',str(common))
+ if len(parts)!=len(initial) or any(part['plan']['batch']!=common for part in parts):
+  raise RuntimeError('LOCAL_SORTED_BATCH_CONSENSUS')
+ return parts
+
+
 def query(command,env,seconds,kwargs):
  if _active is None or len(command)<5 or command[1] not in ('graph-info','graph-plan'):return None
  end=_control_end(seconds)
@@ -564,24 +585,14 @@ def query(command,env,seconds,kwargs):
  ensure_time(end,time.monotonic())
  if env.get('MGBFS_GENERIC_HISTORY')=='sorted':
   capacity=command[5] if len(command)>5 else 'auto'
-  target=str(command[6]) if len(command)>6 else 'auto'
-  # The first negotiation discovers local limits. The second certifies
-  # the common batch on all ranks before the global request consumes it.
-  for _ in range(2):
+  def local_probe(stage,target):
    requests=((w,[command[2],str(device),str(len(devices)),command[4],capacity,target])
              for w,device in zip(_active.workers,devices))
-   try:
-    jobs=_control_group(_active,'graph-local-plan',requests,env,end,'GENERIC_SESSION_LOCAL_PLAN_FAILED')
-   except RuntimeError as error:
-    if target=='auto' and 'CLI_GRAPH_BATCH' in str(error):
-     raise RuntimeError('SORTED_AUTO_BATCH_REQUIRES_MATCHING_NATIVE_RUNTIME') from error
-    raise
-   for i,job in enumerate(jobs):
-    local=job.response['result'];inventory[i]['free_bytes']=local['free_bytes'];inventory[i]['local_sorted_plan']=local['plan']
-   widths=[x['local_sorted_plan']['batch'] for x in inventory]
-   if target!='auto' and any(width!=int(target) for width in widths):
-    raise RuntimeError('REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION')
-   target=str(min(widths))
+   jobs=_control_group(_active,'graph-local-plan',requests,env,end,'GENERIC_SESSION_LOCAL_PLAN_FAILED')
+   return [job.response['result'] for job in jobs]
+  parts=negotiate_sorted_plans(command[6] if len(command)>6 else None,local_probe)
+  for i,local in enumerate(parts):
+   inventory[i]['free_bytes']=local['free_bytes'];inventory[i]['local_sorted_plan']=local['plan']
  with tempfile.TemporaryDirectory(prefix='mgbfs-live-inventory-') as d:
   path=Path(d)/'inventory.json';path.write_text(json.dumps(inventory))
   requests=[(_active.workers[0],[command[2],str(path),*command[4:]])]

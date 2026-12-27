@@ -116,7 +116,9 @@ mod tests {
     #[test]
     fn preserve_the_full_bound_then_reprice_the_common_width() {
         let plan = |upper: u32, budget: u32, batch| {
-            choose(upper, true, batch, Some(1024), |c, b| Ok(c + 2 * b <= budget))
+            choose(upper, true, batch, Some(1024), |c, b| {
+                Ok(c + 2 * b <= budget)
+            })
         };
         // The full capacity fits with a batch far larger than the old edge cap.
         let full = 1 << 24;
