@@ -21,12 +21,9 @@ def _external_profile_choice(pilots, hardware_policy, capacity):
     samples = [p["layer_seconds"][1:depth] for p in pilots]
     if any(type(t) not in (int, float) or not 0 <= t < float("inf") for times in samples for t in times):
         raise RuntimeError("EXTERNAL_PROFILE_INVALID_COMMIT_TIME")
-    scores = [sum(times) for times in samples]
-    comparable = (len(pilots) >= 2 and depth >= 4 and sum(longest[2:depth+1]) >= 32768
-                  and all(0 < score < float("inf") for score in scores))
-    winner = min(range(len(scores)), key=scores.__getitem__) if comparable else 0
-    if scores[winner] >= scores[0] * .95:
-        winner = 0
+    from .hardware_profiles import matched_choice
+    winner, scores, evidence = matched_choice(pilots, range(1, depth))
+    comparable = evidence is not None
     fields = ("generator_backend", "shards", "batch_fraction", "transport",
               "candidate_order", "history_algorithm", "owner_lanes")
     # A GEMM pilot at one shard/batch geometry does not reserve its workspace
@@ -35,7 +32,7 @@ def _external_profile_choice(pilots, hardware_policy, capacity):
                 reserve_generator_backend=pilots[winner]["generator_backend"],
                 status=("MEASURED_EQUAL_PREFIX_EXTERNAL_PROFILE" if comparable else
                         "INSUFFICIENT_PREFIX_CONSERVATIVE_PROFILE"),
-                pilots=pilots, common_depth=depth, scores_seconds=scores,
+                pilots=pilots, common_depth=depth, scores_seconds=scores, rate_comparison=evidence,
                 hardware_policy=hardware_policy, pilot_capacity_per_rank=capacity,
                 scope="bounded hardware-derived collective prefix, no global optimum claim")
 
@@ -43,10 +40,13 @@ def _external_profile_choice(pilots, hardware_policy, capacity):
 def _external_variants(graph,env,allow_gemm=False,hardware_shards=None):
  history=env.get('MGBFS_GENERIC_HISTORY')
  base=[v+(history or 'hash',int(env.get('MGBFS_GENERIC_OWNER_LANES','1')) if history=='sorted' else 0) for v in _transport_variants(graph,env,hardware_shards)]
- if history is None and env.get('MGBFS_GENERIC_SORT') in (None,'none'):
+ if history in (None,'sorted') and env.get('MGBFS_GENERIC_SORT') in (None,'none'):
   packed=graph.action['kind']=='permutation' and graph.state_elements<=24 and all(0<=v<=255 for v in graph.start)
   transport=env.get('MGBFS_GENERIC_TRANSPORT') or ('full' if packed else 'parent')
-  base += [(max(4,lane),1.0,transport,'none','sorted',lane) for lane in (1,2,4,8)]
+  from .hardware_profiles import sorted_lane_contrast
+  base += [(count,1.0,transport,'none','sorted',lane)
+           for count,lane in sorted_lane_contrast(env,hardware_shards or ())]
+  base=list(dict.fromkeys(base))
  from .generation import gemm_supported
  forced=env.get('MGBFS_GENERIC_GENERATOR','cuda')
  if forced not in ('cuda','gemm'):raise ValueError('INVALID_GENERIC_GENERATOR')
@@ -54,6 +54,42 @@ def _external_variants(graph,env,allow_gemm=False,hardware_shards=None):
  base=[v+(forced,) for v in base]
  if allow_gemm and 'MGBFS_GENERIC_GENERATOR' not in env and gemm_supported(graph):base.append(base[0][:-1]+('gemm',))
  return base
+
+def _external_profile_plans(graph,env,inventory,capacity,batch,admit,allow_gemm):
+    """Admit all alternatives with the same user constraints as production."""
+    from .hardware_profiles import startup_policy
+    first = _transport_variants(graph,env)[0][0]
+    baseline = admit('hardware-baseline',inventory,first,capacity,batch=batch)
+    hardware = startup_policy(baseline['inventory'],baseline['plan'])
+    variants, plans = [], []
+    for i, variant in enumerate(_external_variants(graph,env,allow_gemm,hardware['shards'])):
+        count, fraction, transport, order, history, lanes, generator = variant
+        if batch is not None and fraction != 1.0:
+            continue
+        try:
+            plan = admit('profile-'+str(i),inventory,count,capacity,batch=batch,
+                         transport=transport,order=order,history=history,
+                         lanes=lanes,generator=generator)['plan']
+        except RuntimeError as error:
+            if any(code in str(error) for code in (
+                    'REQUESTED_CAPACITY_EXCEEDS_ADMISSION','REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION',
+                    'REQUESTED_BATCH_EXCEEDS_SORTED_ADMISSION','GENERIC_DISTRIBUTED_NO_CAPACITY',
+                    'GENERIC_DISTRIBUTED_HEADROOM')):
+                continue
+            raise
+        if fraction != 1.0 and plan['batch'] == 1:
+            continue
+        if batch is not None and plan['batch'] != batch:
+            raise RuntimeError('EXTERNAL_PROFILE_BATCH_MISMATCH')
+        # A low-capacity alternative must not shrink every sorted pilot
+        # below its requested batch. Preserve the pin in final admission.
+        if batch is not None and plan['capacity'] < batch:
+            continue
+        variants.append(variant)
+        plans.append(plan)
+    common = min((p['capacity'] for p in plans),default=0)
+    return hardware, variants, plans, common
+
 
 def _phase_environment(env,transport=None,order=None,history=None,lanes=None,generator=None):
  result=dict(env)
@@ -2335,7 +2371,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
                                          remaining=path_remaining,rank=rank,world=world,store=store,
                                          generator_count=graph.generator_count,state_elements=graph.state_elements,graph=graph)
       if initial_index is not None:phase_env.update(initial_index['env'])
-     fixed_batch=batch if label in _PATH_PHASES else None
+     fixed_batch=batch if label in _PATH_PHASES or not segmented and depth is not None else None
      config=admit(label,inventory,count,requested,fixed_batch,
                   transport=transport,order=order,history=history,lanes=lanes,generator=generator,path_placement=path_replay or initial_index)
      if path_targets is not None and 'path_capacity_refusal' in config:
@@ -2642,34 +2678,48 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     production=store.get('owner-layout-production')
     if 'error' in production:raise RuntimeError(production['error'])
     admitted_plan=production['value'];owner_selection=production['selection']
-   if not segmented and shards is None and autotune and (max_seconds is None or max_seconds>=10):
+   tune_legacy=not segmented and shards is None and autotune
+   if tune_legacy:
+    from .hardware_profiles import profile_offer,trial_layout
+    def profile_time_left():
+     now=time.monotonic()
+     left=float('inf') if max_seconds is None else max_seconds-(now-started)
+     return min(left,profile_deadline-now) if profile_deadline is not None else left
+    if rank==0:store.put('profile-window',profile_offer([],{},profile_time_left())['probe'])
+    tune_legacy=store.get('profile-window')
+   if tune_legacy:
     inventory=inventories('profile-admission')
-    from .hardware_profiles import startup_policy
-    baseline=admit('hardware-baseline',inventory,1,capacity)
-    hardware_policy=startup_policy(baseline['inventory'],baseline['plan'])
-    variants=[];plans=[]
-    for i,(c,f,transport,order,history,lanes,generator) in enumerate(_external_variants(graph,native_env,all(store.get('profile-admission'+f'/gemm/{i}') for i in range(world)),hardware_policy['shards'])):
-     try:plan=admit('profile-'+str(i),inventory,c,capacity,transport=transport,order=order,history=history,lanes=lanes,generator=generator)['plan']
-     except RuntimeError as error:
-      if any(code in str(error) for code in ('REQUESTED_CAPACITY_EXCEEDS_ADMISSION','REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION','GENERIC_DISTRIBUTED_NO_CAPACITY','GENERIC_DISTRIBUTED_HEADROOM')):continue
-      raise
-     variants.append((c,f,transport,order,history,lanes,generator));plans.append(plan)
-    common=min([p['capacity'] for p in plans]+[hardware_policy['probe_capacity_per_rank']]) if plans else 0
-    if rank==0:store.put('profile-plan',{'capacity':common,'run':common>4096 and len(variants)>1,'variants':variants})
+    allow_gemm=all(store.get('profile-admission'+f'/gemm/{i}') for i in range(world))
+    hardware_policy,variants,plans,common=_external_profile_plans(
+      graph,native_env,inventory,capacity,batch,admit,allow_gemm)
+    if rank==0:store.put('profile-plan',{'capacity':common,'run':common>0 and len(variants)>1,'variants':variants})
     proposal=store.get('profile-plan')
     if proposal['run']:
-     pilots=[]
+     pilots=[];decisions=[]
      for i,(count,fraction,transport,order,history,lanes,generator) in enumerate(proposal['variants']):
-      if rank==0:store.put('profile-go-'+str(i),(60 if max_seconds is None else min(60,max_seconds))-(time.monotonic()-started)>=3)
-      if not store.get('profile-go-'+str(i)):break
-      v=phase('pilot-'+str(i),count,proposal['capacity'],fraction,1,128,transport=transport,order=order,history=history,lanes=lanes,generator=generator);pilots.append({'generator_backend':v['plan'].get('generator_backend','cuda'),'history_algorithm':v['plan']['history_algorithm'],'owner_lanes':v['plan'].get('owner_lanes',0),'candidate_order':order,'transport':transport,'shards':count,'batch_fraction':fraction,'layer_sizes':v['layer_sizes'],'layer_seconds':v['layer_seconds'],'status':v['status']})
+      if rank==0:
+       layout=trial_layout(plans[i],count,max(1,int(plans[i]['batch']*fraction)),transport,order,generator)
+       store.put('profile-go-'+str(i),profile_offer(pilots,layout,profile_time_left()))
+      offer=store.get('profile-go-'+str(i));decisions.append(offer)
+      if not offer['probe']:continue
+      trial_started=time.monotonic()
+      v=phase('pilot-'+str(i),count,proposal['capacity'],fraction,offer['native_seconds'],offer['depth'],
+              transport=transport,order=order,history=history,lanes=lanes,generator=generator)
+      # Rank zero has received the complete group result by phase return.
+      # Its single wall measurement includes collective startup and return.
+      if rank==0:store.put('profile-wall-'+str(i),time.monotonic()-trial_started)
+      wall=store.get('profile-wall-'+str(i))
+      actual=trial_layout(v['plan'],count,v['plan']['batch'],transport,order,v['plan'].get('generator_backend','cuda'))
+      pilots.append(dict(actual,trial_layout=actual,wall_seconds=wall,batch_fraction=fraction,
+                     layer_sizes=v['layer_sizes'],layer_seconds=v['layer_seconds'],status=v['status']))
      profile=_external_profile_choice(pilots,hardware_policy,proposal['capacity'])
+     if profile:profile['trial_decisions']=decisions
    if profile:
     pinned=native_env.get('MGBFS_GENERIC_GENERATOR')
     if pinned is not None and pinned!=profile['generator_backend']:
      raise RuntimeError('NATIVE_GENERIC_GENERATOR_MISMATCH')
     # Native live tuning may toggle GEMM off whenever its context exists.
-    profile['online_size_tuning']=pinned!='gemm'
+    profile['online_size_tuning']=pinned!='gemm' and batch is None
    shards=shards if shards is not None else (profile['shards'] if profile else 1)
    first_phase_started=time.perf_counter()
    remaining=remaining_work(max_seconds,time.monotonic()-started);result=phase('production',shards,capacity,profile['batch_fraction'] if profile else 1.0,remaining,transport=profile['transport'] if profile else native_env.get('MGBFS_GENERIC_TRANSPORT'),order=profile['candidate_order'] if profile else native_env.get('MGBFS_GENERIC_SORT'),history=('sorted' if profile['history_algorithm']=='SORTED_RUNS' else 'hash') if profile else native_env.get('MGBFS_GENERIC_HISTORY'),lanes=profile['owner_lanes'] if profile and profile['history_algorithm']=='SORTED_RUNS' else None,generator=profile.get('reserve_generator_backend',profile.get('generator_backend','cuda')) if profile else native_env.get('MGBFS_GENERIC_GENERATOR'),prepared=admitted_plan,owner_selection=owner_selection)

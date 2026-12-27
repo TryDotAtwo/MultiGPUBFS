@@ -3,16 +3,32 @@ from multigpubfs import GraphDefinition
 from multigpubfs.distributed_launch import _external_variants,_phase_environment,_merge_local_sorted_plans
 class ExternalHistoryPolicy(unittest.TestCase):
  def setUp(self):self.g=GraphDefinition.permutation([[1,2,0]],list(range(3)))
- def test_unforced_adds_four_sorted_lane_geometries(self):
+ def test_unforced_holds_shards_constant_across_native_lane_range(self):
   v=_external_variants(self.g,{})
   self.assertEqual({p[4] for p in v},{'hash','sorted'})
-  self.assertEqual({p[5] for p in v if p[4]=='sorted'},{1,2,4,8})
+  self.assertEqual({p[5] for p in v if p[4]=='sorted'},set(range(1,9)))
+  self.assertEqual(len({p[0] for p in v if p[4]=='sorted'}),1)
+  self.assertEqual({(p[0],p[5]) for p in _external_variants(self.g,{'MGBFS_GENERIC_OWNER_LANES':'3'},hardware_shards=[2,5]) if p[4]=='sorted'},{(5,3)})
   self.assertTrue(all(p[3]=='none' and p[0]>=p[5] for p in v if p[4]=='sorted'))
+ def test_sorted_history_alone_does_not_pin_lanes(self):
+  variants=_external_variants(self.g,{'MGBFS_GENERIC_HISTORY':'sorted'},hardware_shards=[1,11])
+  self.assertEqual({v[5] for v in variants if v[0]==11},set(range(1,9)))
+  self.assertEqual(len(variants),len(set(variants)))
  def test_forced_hash_excludes_sorted(self):self.assertEqual({p[4] for p in _external_variants(self.g,{'MGBFS_GENERIC_HISTORY':'hash'})},{'hash'})
  def test_forced_sorted_respects_lane_and_removes_radix(self):
   v=_external_variants(self.g,{'MGBFS_GENERIC_HISTORY':'sorted','MGBFS_GENERIC_OWNER_LANES':'8'})
   self.assertTrue(all(p[4]=='sorted' and p[5]==8 and p[0]>=8 and p[3]=='none' for p in v))
  def test_forced_radix_excludes_sorted_history_candidates(self):self.assertEqual({p[4] for p in _external_variants(self.g,{'MGBFS_GENERIC_SORT':'radix'})},{'hash'})
+ def test_sorted_batch_is_a_constraint_at_every_admission(self):
+  from multigpubfs.distributed_launch import _external_profile_plans
+  def admit(label,inventory,count,requested,*,batch,**kwargs):
+   self.assertEqual(batch,7)
+   return dict(inventory=inventory,plan=dict(capacity=6 if count==2 else 7,batch=batch))
+  env={'MGBFS_GENERIC_HISTORY':'sorted'}
+  _,variants,plans,common=_external_profile_plans(self.g,env,[],None,7,admit,False)
+  self.assertEqual(common,7)
+  self.assertGreater(len(variants),1)
+  self.assertTrue(all(v[1]==1 and v[0]!=2 for v in variants))
  def test_phase_environment_isolation(self):
   e={'MGBFS_GENERIC_HISTORY':'hash','MGBFS_GENERIC_OWNER_LANES':'1'}
   v=_phase_environment(e,'parent','none','sorted',8)
