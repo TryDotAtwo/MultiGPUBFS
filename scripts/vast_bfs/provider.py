@@ -238,7 +238,8 @@ def choose(api, end, horizon, limit, minimum_driver, *, failed_machines=(), stan
                     or row.get("cpu_arch", "amd64") not in ("x86_64", "amd64")
                     or type(row["id"]) is not int or row["id"] <= 0
                     or type(row["machine_id"]) is not int or row["machine_id"] <= 0
-                    or row["machine_id"] in failed_machines):
+                    or row["machine_id"] in failed_machines
+                    or row["id"] in stand.get("rejected_offers", ())):
                 continue
             quoted = cost(row, horizon)
             if quoted <= limit:

@@ -77,6 +77,13 @@ def prepare(dest):
     # A native cubin can run with CUDA minor compatibility. A deployment
     # experiment may explicitly require a driver covering the whole linked
     # runtime after a symbol lookup failed. Never change selector policy.
+    # One request may exclude exact rejected marketplace listings. No
+    # charge retry, model filter, or relaxation of live admission is implied.
+    rejected = req.get("rejected_offers", [])
+    if not isinstance(rejected, list) or any(type(v) is not int or v <= 0 for v in rejected):
+        raise ValueError("invalid rejected offers")
+    if rejected:
+        stand["rejected_offers"] = rejected
     if "full_runtime_api" in req and type(req["full_runtime_api"]) is not bool:
         raise ValueError("invalid driver contrast")
     if req.get("full_runtime_api"):
