@@ -4193,8 +4193,13 @@ def test_isolated_current_hard_timeout_records_bound_phases_without_scoring(monk
     monkeypatch.setattr(launch, "native_runtime", lambda *args, **kwargs: ("fixture-native", {}))
     monkeypatch.setattr(launch, "_require_memory_backend", lambda *args: {"graph_profile_soft_deadline_v1": True})
     admission = {"graph_digest": graph.digest(), "devices": [0, 1], "plan": {"world": 2}}
-    monkeypatch.setattr(launch, "native_query", lambda *args, **kwargs:
-                        CompletedProcess(args, 0, json.dumps(admission), ""))
+    control = 0.125
+
+    def query(*args, **kwargs):
+        clock[0] += control
+        return CompletedProcess(args, 0, json.dumps(admission), "")
+
+    monkeypatch.setattr(launch, "native_query", query)
 
     class Child:
         returncode = None
@@ -4216,12 +4221,12 @@ def test_isolated_current_hard_timeout_records_bound_phases_without_scoring(monk
             rank = int(env["RANK"])
             child = Child(rank)
             children.append(child)
-            expected = int((end - clock[0] - 0.75) * 1000)
+            expected = int((end - clock[0] - control) * 1000)
             assert env["MGBFS_PROFILE_SOFT_DEADLINE_MS"] == str(expected)
             assert argv[-1] == "0"
             Path(env["MGBFS_JOB_PHASE_PATH"]).write_text(json.dumps(dict(
                 schema=1, pid=child.pid + rank, rank=rank, device=rank, phase="bfs",
-                entered={"bfs": 1000.25}, last_completed_layer=7,
+                entered={"bfs": 1000.25 + control}, last_completed_layer=7,
             )), encoding="utf-8")
             if rank == 1:
                 clock[0] = end
@@ -4238,6 +4243,7 @@ def test_isolated_current_hard_timeout_records_bound_phases_without_scoring(monk
     attempt = evidence["attempts"][0]
     assert attempt["candidate"] == "current" and attempt["reason"] == "PILOT_DEADLINE"
     assert "last_depth" not in attempt
+    assert attempt["pilot_deadline_diagnostics"]["pilot_timing"]["return_seconds"] == control
     assert attempt["pilot_deadline_diagnostics"]["rank_phases"] == [
         {"rank": 0, "phase": "bfs", "last_reported_completed_depth": 7, "bfs_ready_seconds": 0.25},
         {"rank": 1, "phase": None},

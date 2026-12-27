@@ -319,9 +319,11 @@ def _unused_before(occurrences, consumed, position):
                           for indices, count in zip(occurrences, consumed))
 
 
-def _interleaved_suffix_histograms(path, strides, slots, keep_paths, storage):
+def _interleaved_suffix_histograms(path, strides, slots, keep_paths, check=None, *, storage=None):
     """Count inversions internal to the unused suffix for every count vector."""
-    check = storage.check
+    if storage is None:
+        storage = ProofStorage(check)
+        storage.fits(slots * (storage.pointer + getsizeof([]) + storage.pointer))
     progress = ProofProgress(check)
     histograms = [None] * slots
     histograms[-1] = [1]
@@ -379,7 +381,9 @@ def _path_histograms(paths, keep_paths, check=None):
         # before entering the DP, even for a counts-only request.
         storage.refresh()
         storage.fits(slots * (storage.pointer + getsizeof([]) + storage.pointer))
-        histogram, maxima = _interleaved_suffix_histograms(path, strides, slots, keep_paths, storage)
+        histogram, maxima = _interleaved_suffix_histograms(
+            path, strides, slots, keep_paths, check=check, storage=storage,
+        )
         sizes = _convolve_layers(sizes, histogram, check)
         if keep_paths:
             paths[index] = replace(path, maximum=len(histogram) - 1, strides=strides, suffix_maxima=maxima)

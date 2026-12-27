@@ -47,8 +47,6 @@ _COLD_HISTORY_ENV = ('MGBFS_SEGMENT_HISTORY_DIRECTORY', 'MGBFS_SEGMENT_HISTORY_R
                      'MGBFS_SEGMENT_HISTORY_DISK_BYTES')
 _COLD_HISTORY_RANK_BUDGET = '_MGBFS_EXACT_HISTORY_RANK_BUDGET_CAPABLE'
 _PROFILE_SOFT_DEADLINE_ENV = 'MGBFS_PROFILE_SOFT_DEADLINE_MS'
-_PROFILE_RECEIPT_SLACK_SECONDS = .75
-_PROFILE_MIN_TRIAL_SECONDS = .25
 
 def _pin_segmented_owner_weights(admission, weights):
  if (not 2<=len(weights)<=128 or len(weights)!=len(admission['rank_plans'])
@@ -419,22 +417,24 @@ def _raise_native_rank_failure(failed,faults):
   raise RuntimeError(message)
  raise RuntimeError('NATIVE_DISTRIBUTED_RANK_FAILED '+repr(failed))
 
-def _stop_rank_jobs(jobs,grace=10.0,kill_grace=5.0):
+def _stop_rank_jobs(jobs,grace=10.0,kill_grace=5.0,*,deadline=None):
  """Terminate a failed group concurrently under shared teardown deadlines."""
  for job in jobs:
   if job.poll() is None:
    try:job.terminate()
    except ProcessLookupError:pass
- deadline=time.monotonic()+grace
+ # Bounded trials have already had their cooperative window. Do not
+ # grant a fresh grace interval after that lease has expired.
+ term_end=time.monotonic()+grace if deadline is None else time.monotonic()
  for job in jobs:
   if job.poll() is None:
-   try:job.wait(timeout=max(0.0,deadline-time.monotonic()))
+   try:job.wait(timeout=max(0.0,term_end-time.monotonic()))
    except subprocess.TimeoutExpired:pass
  for job in jobs:
   if job.poll() is None:
    try:job.kill()
    except ProcessLookupError:pass
- deadline=time.monotonic()+kill_grace
+ if deadline is None:deadline=time.monotonic()+kill_grace
  for job in jobs:
   if job.poll() is None:
    try:job.wait(timeout=max(0.0,deadline-time.monotonic()))
@@ -574,7 +574,8 @@ def _failed_host_group(jobs,output,devices,selection,stage,expected,until,clock)
 
 
 def _supervise_rank_jobs(jobs,output,started,max_seconds,*,deadline=None,deadline_error=None,
-                         cancel_at=None,phase_files=None,setup_timeout=None,path_admission=False):
+                         cancel_at=None,phase_files=None,setup_timeout=None,path_admission=False,
+                         pilot_window=None,pilot_devices=()):
  """Wait for one local rank group, including resident jobs with a cancel signal."""
  def read_phases():
   return [_job_phase(job,output,rank,None if phase_files is None else phase_files[rank])
@@ -586,10 +587,6 @@ def _supervise_rank_jobs(jobs,output,started,max_seconds,*,deadline=None,deadlin
   if failed:_raise_native_rank_failure(failed,_native_log_faults(jobs,output,log_cursors))
   now=time.monotonic()
   if deadline is not None and now>=deadline:raise deadline_error()
-  if cancel_at is not None and not cancel_requested and now>=cancel_at:
-   for job in jobs:
-    if job.poll() is None:job.request_cancel()
-   cancel_requested=True
   if now>=next_phase_check:
    log_faults=_native_log_faults(jobs,output,log_cursors)
    if log_faults:_raise_native_rank_failure([(rank,1) for rank,_ in log_faults],log_faults)
@@ -608,7 +605,23 @@ def _supervise_rank_jobs(jobs,output,started,max_seconds,*,deadline=None,deadlin
                   for job,phase in zip(jobs,phases) if job.poll() is None)
    if timed_out:raise RuntimeError('DISTRIBUTED_COMPLETION_TIMEOUT: worker state remains in rank logs; no restart')
    next_phase_check=now+.05
-  time.sleep(.002)
+   if pilot_window is not None and not cancel_requested:
+    pilot_window.observe_progress(phases,pilot_devices)
+    cancel_at=min(cancel_at,pilot_window.cancel_at)
+  # Polling cadence affects wakeup cost only. A shorter lease or a
+  # measured collective stop is an earlier wakeup, not an admission veto.
+  now=time.monotonic()
+  if deadline is not None and now>=deadline:raise deadline_error()
+  if cancel_at is not None and not cancel_requested and now>=cancel_at:
+   if pilot_window is not None:pilot_window.sent_at=now
+   for job in jobs:
+    if job.poll() is None:job.request_cancel()
+   cancel_requested=True
+   if all(job.poll() is not None for job in jobs):break
+  delay=.002
+  if deadline is not None:delay=min(delay,deadline-now)
+  if cancel_at is not None and not cancel_requested:delay=min(delay,cancel_at-now)
+  time.sleep(max(0.,delay))
  failed=[(rank,job.returncode) for rank,job in enumerate(jobs) if job.returncode]
  if failed:_raise_native_rank_failure(failed,_native_log_faults(jobs,output,log_cursors))
  phases=read_phases()
@@ -704,7 +717,7 @@ def launch_csr_workers(*,executable,executable_env,commands,devices,output,max_s
          'csr_resident_workers':resident}
 
 
-def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_path_deadline=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_live_batch_retry=False,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False,_profile_hash_row_ceiling=None):
+def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=None,executable=None,shards=None,autotune=True,backend='auto',memory_backend=None,segment_rows=None,memory_preset='balanced',segment_strategy=None,peer_transport='auto',transport='auto',candidate_order='auto',bitmap_owner_page=None,bitmap_pack4=None,bitmap_frontier=None,bitmap_owner_layout:BitmapOwnerLayout|None=None,resident_alphabet8=None,queue_capacity=None,owner_lanes=None,save_all_states=False,_batch=None,_profile_layers=None,_native_env=None,_profile_options=None,_profile_deadline=None,_profile_isolated=False,_path_targets=None,_path_bidirectional=False,_path_window=None,_path_window_d_min=None,_path_max_depth=None,_path_deadline=None,_external_inventory=None,_external_admission=None,_external_profile_deadline=None,_external_recover_preseed=False,_external_attempt_token=None,_registry_recipe=None,_live_batch_retry=False,_resident_owner_pilot=None,_prepare_external_env=False,_prepare_execution_env=False,_owner_layout_plan=None,_segmented_owner_weights=None,_profile_soft_deadline=False,_profile_hash_row_ceiling=None,_profile_observations=None):
  """Launch on all visible GPUs by default, or an explicit device/device list.
 
  Memory is admitted from actual free VRAM. With shards omitted, bounded
@@ -1546,12 +1559,29 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if owner_layout_selection is not None and owner_layout_selection.get('plan_sha256'):
    launch_config['owner_layout_selection']=owner_layout_selection
   soft_profile=(_profile_soft_deadline and _profile_isolated and _profile_deadline is not None
-                and _profile_layers is not None and memory_backend=='segmented24'
-                and memory_preset=='balanced' and _path_targets is None and not save_all_states
+                and _profile_layers is not None and segmented
+                and _path_targets is None and not save_all_states
                 and capabilities.get('graph_profile_soft_deadline_v1') is True)
   def pilot_timeout_error():
    return PilotWallDeadline() if soft_profile else RuntimeError('AUTOTUNE_PILOT_WALL_DEADLINE')
   spawned_unix=[];soft_ms_by_rank=[]
+  window=None
+  if soft_profile or _resident_owner_pilot is not None:
+   from .pilot_timing import PilotWindow,launch_geometry
+   from .generic_session import owner_control_seconds
+   geometry=launch_geometry(admission,_resident_owner_pilot,backend=memory_backend,
+                            preset=memory_preset,strategy=segment_strategy,archive=save_all_states)
+   history=[] if _profile_observations is None else _profile_observations.setdefault(geometry,[])
+   if _resident_owner_pilot is None:
+    # With no matching trial yet, the just completed isolated planning
+    # process supplies an observable control turnaround, not a layer rate.
+    control=admission_seconds if accepted is None else None
+    source='current_native_query'
+   else:
+    control=owner_control_seconds(_resident_owner_pilot.selection)
+    source='current_resident_inventory'
+   window=PilotWindow(_profile_deadline,history,control=control,source=source)
+   window.admit(time.monotonic())
   if _path_targets is not None and _path_deadline is not None:
    # Placement and fresh graph admission share the path query's deadline.
    # Decline before creating a rank directory. Zero on the wire is unlimited.
@@ -1565,6 +1595,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if refusal is not None:raise NativeGraphAdmissionError(refusal,refusal)
   output.mkdir();configuration=output/'launch.json';configuration.write_text(json.dumps(launch_config));bootstrap=Path(temporary)/'nccl-id';jobs=[];logs=[];failure=None;selection=None;started=time.monotonic()
   history_root=None
+  submitting=False
   if _path_targets is not None:
    from contextlib import ExitStack
    from .gpu_memory import sample_local_peak
@@ -1587,29 +1618,31 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if _path_targets is not None:
     path_sample=path_sampling.enter_context(sample_local_peak(devices,native_env))
    for rank in range(len(devices)):
+    if _profile_deadline is not None and time.monotonic()>=_profile_deadline:raise pilot_timeout_error()
     log=(output/f'rank-{rank}.log').open('w');logs.append(log)
     env=_rank_environment(native_env,devices,rank,output/f'rank-{rank}.phase.json')
+    # This variable belongs to one capability-checked count pilot only.
+    env.pop(_PROFILE_SOFT_DEADLINE_ENV,None)
     if history_root is not None:env[_COLD_HISTORY_ENV[0]]=history_root
     from .generic_session import launch as launch_rank
     argv=[str(native),'graph-rank',str(definition),str(configuration),str(rank),str(bootstrap),str(output/f'rank-{rank}'),str(wire(max_seconds))]
     if _profile_isolated:
      if soft_profile:
-      remaining=_profile_deadline-time.monotonic()
-      if remaining<=0:raise PilotWallDeadline()
-      env.pop(_PROFILE_SOFT_DEADLINE_ENV,None)
-      soft_ms=None
-      if remaining>=_PROFILE_RECEIPT_SLACK_SECONDS+_PROFILE_MIN_TRIAL_SECONDS:
-       # The native timer is local to graph-rank entry. Leave time for all
-       # ranks to agree on the stop, publish the checkpoint, and exit.
-       soft_ms=int((remaining-_PROFILE_RECEIPT_SLACK_SECONDS)*1000)
-       env[_PROFILE_SOFT_DEADLINE_ENV]=str(soft_ms)
+      now=time.monotonic()
+      if now>=_profile_deadline:raise PilotWallDeadline()
+      soft_ms=window.native_milliseconds(now)
+      if soft_ms is not None:env[_PROFILE_SOFT_DEADLINE_ENV]=str(soft_ms)
       soft_ms_by_rank.append(soft_ms);spawned_unix.append(time.time())
      jobs.append(subprocess.Popen(argv,env=env,stdout=log,stderr=subprocess.STDOUT))
     else:
+     # Submission can fail after the worker has accepted its command
+     # but before Python obtains the job handle.
+     submitting=True
      jobs.append(launch_rank(argv,env,log,devices,_selection=selection))
    pilot_cancel_sent=_supervise_rank_jobs(jobs,output,started,max_seconds,deadline=_profile_deadline,
                         deadline_error=pilot_timeout_error,
                         cancel_at=None if _resident_owner_pilot is None else _resident_owner_pilot.cancel_at,
+                        **({'pilot_window':window,'pilot_devices':devices} if _resident_owner_pilot is not None else {}),
                         **({'path_admission':True} if path_admission else {}))
    if soft_profile and time.monotonic()>=_profile_deadline:raise PilotWallDeadline()
 
@@ -1617,7 +1650,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    failure=error
    if soft_profile and isinstance(error,PilotWallDeadline):
     error.diagnostics=dict(admission_wall_seconds=admission_seconds,launch_wall_seconds=time.monotonic()-started,
-                           soft_deadline_ms_by_rank=soft_ms_by_rank,
+                           soft_deadline_ms_by_rank=soft_ms_by_rank,pilot_timing=window.evidence(),
                            rank_phases=_pilot_rank_phases(jobs,output,devices,spawned_unix))
    _capture_rank_failure(jobs,output,error,when='before_cleanup')
    if (tmpfs_history and isinstance(error,RuntimeError)
@@ -1637,7 +1670,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                     and (_profile_layers is None or portfolio_pilot) and _path_targets is None))
    path_refusal=(path_admission and isinstance(failure,NativeGraphAdmissionError)
                  and _path_memory_agreement(jobs,output,devices,selection,bootstrap,failure.native_code,_path_deadline))
-   if failure is not None and selection is not None and (jobs or history_root is not None):
+   if failure is not None and selection is not None and (jobs or submitting):
     from .generic_session import invalidate_launch_group
     if _resident_owner_pilot is not None:
      survivors=invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline,
@@ -1655,7 +1688,10 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      try:job.poll() # Flush the last resident response and log to the failed receipt.
      except Exception:pass # Keep the reported failure if its response is unreadable.
    else:
-    survivors=_stop_rank_jobs(jobs,grace=.10,kill_grace=2.0) if _profile_isolated else _stop_rank_jobs(jobs)
+    if _profile_isolated and _profile_deadline is not None:
+     cleanup=(_profile_options or {}).get('startup_deadline')
+     survivors=_stop_rank_jobs(jobs,deadline=_profile_deadline if cleanup is None else cleanup)
+    else:survivors=_stop_rank_jobs(jobs)
    cleanup_error=None
    note=None
    if survivors:
@@ -1747,18 +1783,26 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                   pilot_communicator_reused_by_rank=[hit==1 for hit in hits])
     if pilot_cancel_sent and report.get('reason')=='CANCELLED':
      report['pilot_cancel_at_budget']=True
+   if window is not None:report['pilot_timing']=window.evidence()
    if profile:report['autotune']=profile;report['profile_status']=profile['status']
    (output/'report.json.tmp').write_text(json.dumps(report,indent=2));(output/'report.json.tmp').replace(output/'report.json')
    result=finish(_receipt(output,digest),admission.get('weighted_dense_owner_ends'),admission.get('bitmap_rotation_rank'))
    if archive_exchange_env is not None and getattr(_resident_owner_pilot,'cold_archive_probe_depth',None) is not None:
     from .nccl_preflight import remember_archive_exchange
     remember_archive_exchange(selection,archive_exchange_env,graph,result)
-   return result
   except BaseException:
    from .generic_session import invalidate_launch_group
    if _resident_owner_pilot is not None:invalidate_launch_group(selection,_resident_owner_pilot.cleanup_deadline)
    else:invalidate_launch_group(selection)
    raise
+  if window is not None:
+   finished=time.monotonic()
+   window.record(parts,started,finished,archive=save_all_states)
+   if finished>=_profile_deadline:
+    # All replies were verified. A late receipt is not usable evidence
+    # for this lease, but a healthy acknowledged group remains reusable.
+    raise PilotWallDeadline()
+  return result
 
 
 def _run_specialized_admitted(graph,output,native,env,devices,capacity,max_seconds,backend,batch,profile_layers,profile):
