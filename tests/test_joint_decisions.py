@@ -43,6 +43,9 @@ def test_joint_next_wave_uses_single_known_input_and_prices_the_whole_contrast()
     # reverse the comparison only when there is substantial future work.
     screen["attempts"][0]["matched_commit_blocks"] = [1., .1]
     screen["attempts"][1]["matched_commit_blocks"] = [1.09, .01]
+    # A single jump followed by a plateau cannot fund a long suffix.
+    assert quote({}) is None
+    sizes[:] = [1, 1000, 1000000, 1000000000, 1000000000]
     offer = quote({})
     assert offer["cohort"] == ["a","b"] and offer["depth"] == len(sizes)
     assert offer["net_seconds"] > 0
