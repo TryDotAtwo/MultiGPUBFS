@@ -50,6 +50,7 @@ pub(crate) struct Work {
     // least one exact identity, so empty and singleton queues cannot
     // benefit from a per-tile duplicate filter.
     remote: Vec<(u32, u64)>,
+    pub(crate) active_queues: Vec<u32>,
     queues: u64,
 }
 
@@ -70,7 +71,7 @@ impl Work {
     }
 
     fn same_peers(&self, other: &Self) -> bool {
-        self.remote
+        self.active_queues == other.active_queues && self.remote
             .iter()
             .map(|p| p.0)
             .eq(other.remote.iter().map(|p| p.0))
@@ -254,6 +255,7 @@ struct Comparison {
 struct Scope {
     context: Option<(u64, u32, Incumbent)>,
     peers: Vec<u32>,
+    active_queues: Vec<u32>,
     fixed: bool,
     selected: bool,
     issued: usize,
@@ -269,7 +271,7 @@ struct Scope {
 #[derive(Default)]
 pub(crate) struct AutoSenderPrefilter {
     scope: Scope,
-    source:Option<SourcePhase>,
+    source: Option<SourcePhase>,
     offer: Option<Offer>,
     comparison: Option<Comparison>,
     link_override_ns_per_kib: Option<u64>,
@@ -280,6 +282,7 @@ pub(crate) struct AutoSenderPrefilter {
     observed: u64,
     deferred: u64,
     changed_peers: u64,
+    changed_queues: u64,
     applied_layers: u64,
     filtered_layers: u64,
     filtered_waves: u64,
@@ -301,15 +304,18 @@ impl AutoSenderPrefilter {
         self.source = None;
     }
 
-    pub(crate) fn begin_range(&mut self,source:SourcePhase) {
+    pub(crate) fn begin_range(&mut self, source: SourcePhase) {
         self.reset();
-        self.source=Some(source);
+        self.source = Some(source);
     }
 
     // A queued successor keeps its choice. Discard its observation
     // until a fresh, settled physical control is available.
     pub(crate) fn invalidate_control(&mut self) {
-        self.scope = Scope { fixed:true, ..Scope::default() };
+        self.scope = Scope {
+            fixed: true,
+            ..Scope::default()
+        };
     }
 
     // Called at issuance, including speculative issuance. A later policy
@@ -326,8 +332,8 @@ impl AutoSenderPrefilter {
         }
         let context = (epoch, batch, incumbent);
         if self.scope.context != Some(context) {
-            self.scope=Scope::default();
-            self.source=self.source.filter(|s|s.epoch==epoch && s.batch==batch);
+            self.scope = Scope::default();
+            self.source = self.source.filter(|s| s.epoch == epoch && s.batch == batch);
             self.scope.context = Some(context);
         }
         if self.scope.fixed {
@@ -387,14 +393,16 @@ impl AutoSenderPrefilter {
             self.offer = Offer::initial(&rows, deploy, overhead, s.capture_ns as f64);
             if self.offer.is_some() {
                 s.peers = rows[0].work.remote.iter().map(|entry| entry.0).collect();
+                s.active_queues.clone_from(&rows[0].work.active_queues);
             }
         } else {
             let [a, b, c, d] = rows.as_slice() else {
                 unreachable!()
             };
-            // Both directions have to compare the same physical links.
+            // Filtering can shorten credit windows. It cannot change the
+            // set of active queues or which physical links they use.
             if !rows.iter().all(|r| {
-                r.work
+                r.work.active_queues == s.active_queues && r.work
                     .remote
                     .iter()
                     .map(|entry| entry.0)
@@ -420,7 +428,7 @@ impl AutoSenderPrefilter {
             let gain = s.posterior.advantage();
             s.selected = s.posterior.removed != 0 && gain > 0.0;
             self.comparison = Some(Comparison {
-                source:self.source,
+                source: self.source,
                 epoch,
                 batch,
                 incumbent: s.context.unwrap().2,
@@ -447,7 +455,7 @@ impl AutoSenderPrefilter {
     // representative therefore preserves the set of active peers, even
     // when many rows were filtered. Ignore a different fan-out from here
     // on. Already issued tiles retain their original decisions.
-    pub(crate) fn deployed(&mut self, peers: impl Iterator<Item = u32>) {
+    pub(crate) fn deployed(&mut self, peers: impl Iterator<Item = u32>, queues:impl Iterator<Item=u32>) {
         let s = &mut self.scope;
         if !s.selected {
             return;
@@ -458,11 +466,14 @@ impl AutoSenderPrefilter {
             previous = Some(peer);
             new
         });
-        if !unique.eq(s.peers.iter().copied()) {
+        let links_changed=!unique.eq(s.peers.iter().copied());
+        let queues_changed=!queues.eq(s.active_queues.iter().copied());
+        if links_changed || queues_changed {
             s.selected = false;
             s.fixed = true;
             s.window = Window::default();
-            self.changed_peers += 1;
+            self.changed_peers += u64::from(links_changed);
+            self.changed_queues += u64::from(queues_changed);
         }
     }
 
@@ -534,6 +545,7 @@ impl AutoSenderPrefilter {
             "comparable_trials": self.compared, "unmatched_peer_trials": self.unmatched,
             "unresolved_samples": self.unresolved, "observed_tiles": self.observed,
             "deferred_until_last_tx": self.deferred, "changed_deployment_peers": self.changed_peers,
+            "changed_deployment_queues":self.changed_queues,
             "active_after_last_commit": false, "accepted_batch": null,
             "committed_filtered_layers": self.filtered_layers,
             "committed_filtered_waves": self.filtered_waves,
@@ -602,9 +614,9 @@ mod tests {
         let selected = s.choose(1, 11, 195, route);
         assert!(selected.filtered && !selected.sampled());
         assert!(!lookahead.filtered && !lookahead.sampled());
-        s.deployed([7, 7].into_iter());
+        s.deployed([7, 7].into_iter(),std::iter::empty());
         assert!(s.choose(1, 11, 194, route).filtered);
-        s.deployed([7, 8].into_iter());
+        s.deployed([7, 8].into_iter(),std::iter::empty());
         assert!(!s.choose(1, 11, 193, route).filtered);
         assert_eq!(s.committed_policy_removed_rows, 0);
         s.commit(1, 3, true, 1);
@@ -615,7 +627,10 @@ mod tests {
 
     #[test]
     fn sender_prefilter_does_not_price_missing_peers_or_cheaper_input_as_savings() {
+        let mut same_peer=sample(500,3,1);
+        same_peer.work.active_queues.push(7);
         let a = sample(1000, 3, 0);
+        assert!(a.saving(&same_peer).is_none());
         assert!(a.saving(&sample(200, 2, 4)).is_none());
         let mut b = sample(800, 3, 1);
         b.work.remote[0].1 = 7;

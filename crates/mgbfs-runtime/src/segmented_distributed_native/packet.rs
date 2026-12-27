@@ -3208,6 +3208,7 @@ impl PacketRuntime {
                         .iter()
                         .map(|s| s.queue / shards)
                         .filter(|&peer| peer != rank),
+                    spans.iter().map(|s| s.queue),
                 );
             }
             return;
@@ -3217,6 +3218,7 @@ impl PacketRuntime {
         work.local = local;
         work.removed = u64::from(removed);
         for span in spans {
+            work.active_queues.push(span.queue);
             let peer = span.queue / shards;
             if peer != rank {
                 work.add_queue(peer, span.rows);
@@ -4782,10 +4784,10 @@ impl SegmentedDistributedBfs {
             while let Some(first) = peer.first() {
                 let tile_begin = first.tile_begin;
                 let (used, rows) = packet_window(peer, p.shards, p.queue_capacity, runs);
-                if let Some(ends)=packet_ends.as_mut() {
+                if let Some(ends) = packet_ends.as_mut() {
                     // This is the actual partition into credit windows, including
                     // multi-packet peers. Each active queue is emitted just once.
-                    ends.push(peer[used-1].queue);
+                    ends.push(peer[used - 1].queue);
                 }
                 peer = &peer[used..];
                 let outgoing = Packet {
@@ -5049,7 +5051,7 @@ impl SegmentedDistributedBfs {
         };
         let mut sequence = 0u64;
         let mut route_winners = 0u64;
-        let mut packet_ends=Vec::new();
+        let mut packet_ends = Vec::new();
         'ranges: for (range, received) in imported
             .filter(|_| parent_ready.is_none())
             .into_iter()
@@ -5068,12 +5070,20 @@ impl SegmentedDistributedBfs {
             }
             // A route waiting on its peer must stay cancellable even on TX1/RX1.
             let progress_during_route = ordinary_route_progress || borrowed_ready.is_some();
-            let mut source=SourcePhase {
-                rank:self.rank, world:p.world, shards:p.shards,
-                source_depth:self.depth, depth:self.depth.saturating_add(1),
-                epoch:transport.epoch,batch:*batch,
-                begin:range.begin,end:range.end,shard:range.shard,segment:range.segment,
-                bank:range.bank,borrowed:received.is_some(),
+            let mut source = SourcePhase {
+                rank: self.rank,
+                world: p.world,
+                shards: p.shards,
+                source_depth: self.depth,
+                depth: self.depth.saturating_add(1),
+                epoch: transport.epoch,
+                batch: *batch,
+                begin: range.begin,
+                end: range.end,
+                shard: range.shard,
+                segment: range.segment,
+                bank: range.bank,
+                borrowed: received.is_some(),
             };
             if let Some(dispatch) = &transport.product_launch {
                 dispatch.reset(source, false);
@@ -5223,8 +5233,8 @@ impl SegmentedDistributedBfs {
                     1 if claimed => return Err("SEGMENT_PACKET_DIRECT_UNEXPECTED_RETRY".into()),
                     1 if *batch > 1 => {
                         *batch = (*batch / 2).max(1);
-                        source.batch=*batch;
-                        source.begin=cursor;
+                        source.batch = *batch;
+                        source.begin = cursor;
                         if let Some(dispatch) = &transport.product_launch {
                             dispatch.reset(source, true);
                         }
@@ -5398,7 +5408,11 @@ impl SegmentedDistributedBfs {
                 };
                 let first_sequence = sequence;
                 packet_ends.clear();
-                let trace=!filtered && transport.product_launch.as_ref().is_some_and(|d|d.trace_packets(slot));
+                let trace = !filtered
+                    && transport
+                        .product_launch
+                        .as_ref()
+                        .is_some_and(|d| d.trace_packets(slot));
                 self.deliver_packet_route(
                     transport,
                     &p,
@@ -5428,7 +5442,9 @@ impl SegmentedDistributedBfs {
                         spans,
                         last,
                     ) {
-                        if let Some(auto)=&mut transport.auto_prefilter {auto.invalidate_control();}
+                        if let Some(auto) = &mut transport.auto_prefilter {
+                            auto.invalidate_control();
+                        }
                     }
                 }
                 cursor = next_cursor;

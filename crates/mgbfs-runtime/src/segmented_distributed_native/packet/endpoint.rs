@@ -2,7 +2,9 @@
 //! A range belongs to one layer, producer, program, owner and batch.
 //! No performance evidence crosses a range, retry or sender-filter trial.
 use super::{c_void, DenseProductRankArgs, Instant, Result, RouteTiming, Stream};
-use crate::segmented_strategy::source_timing::{PacketId, Sample, SourcePhase, Stamp, Traffic, Window};
+use crate::segmented_strategy::source_timing::{
+    PacketId, Sample, SourcePhase, Stamp, Traffic, Window,
+};
 use std::cell::RefCell;
 
 #[repr(C)]
@@ -410,7 +412,7 @@ type ClaimLaunch = unsafe extern "C" fn(
 
 #[derive(Default)]
 struct Handling {
-    source:SourcePhase,
+    source: SourcePhase,
     phase: Phase,
     issued: usize,
     span: [u64; SUPPORT],
@@ -442,7 +444,11 @@ impl Handling {
     fn monitoring_cost(&self) -> u64 {
         // Deployment uses a read-only queue/window check. Price the
         // extra check with a measured full capture of those same fields.
-        if self.selected == Mode::default() { self.capture_ns } else { 0 }
+        if self.selected == Mode::default() {
+            self.capture_ns
+        } else {
+            0
+        }
     }
 
     fn target(&self) -> usize {
@@ -680,7 +686,7 @@ impl Delivery {
                 let next = mask | mode.bit();
                 let quotation =
                     fixed.saturating_add(r.submit_ns.saturating_mul(u64::from(next.count_ones())));
-                let (benefit,price) = delivery_offer(r.span, after_inspect, quotation, review);
+                let (benefit, price) = delivery_offer(r.span, after_inspect, quotation, review);
                 if r.submit_ns == 0 || r.span.contains(&0) || benefit <= price {
                     break;
                 }
@@ -809,7 +815,7 @@ impl Delivery {
             };
             let old = r.selected;
             let next = r.challenger;
-            let review=r.monitoring_cost();
+            let review = r.monitoring_cost();
             let promote = available != 0 && b.wins_over(a, review) && c.wins_over(d, review);
             if promote {
                 r.selected = next;
@@ -876,12 +882,15 @@ fn offer(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> (f64, f64) {
     (gain, cost)
 }
 
-fn delivery_offer(pair: [u64; SUPPORT], deploy:u64, charge:u64, review:u64) -> (f64,f64) {
-    let (gain,base)=offer(pair,deploy,charge);
+fn delivery_offer(pair: [u64; SUPPORT], deploy: u64, charge: u64, review: u64) -> (f64, f64) {
+    let (gain, base) = offer(pair, deploy, charge);
     // In the same two-endpoint sensitivity model, only the strict
     // win in both orders deploys the new monitoring work.
     let outcomes = (SUPPORT + 1) as f64;
-    (gain,base + deploy as f64 * review as f64 / (outcomes*outcomes))
+    (
+        gain,
+        base + deploy as f64 * review as f64 / (outcomes * outcomes),
+    )
 }
 
 fn passes(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> bool {
@@ -965,19 +974,25 @@ impl Dispatch {
         self.register.is_some() || self.schedule.is_some() || self.partition.is_some()
     }
 
-    pub(super) fn reset(&self, source:SourcePhase, retry: bool) {
+    pub(super) fn reset(&self, source: SourcePhase, retry: bool) {
         let mut s = self.state.borrow_mut();
         s.pending = [None, None];
-        s.round = Round { phase:Phase::Host, ..Round::default() };
-        s.delivery.round = Handling {source,phase:Phase::Host,inspectable:self.register.is_some(),
+        s.round = Round {
+            phase: Phase::Host,
+            ..Round::default()
+        };
+        s.delivery.round = Handling {
+            source,
+            phase: Phase::Host,
+            inspectable: self.register.is_some(),
             ..Handling::default()
         };
         s.restarts += u64::from(retry);
     }
 
-    pub(super) fn trace_packets(&self,slot:usize) -> bool {
-        let s=self.state.borrow();
-        let r=&s.delivery.round;
+    pub(super) fn trace_packets(&self, slot: usize) -> bool {
+        let s = self.state.borrow();
+        let r = &s.delivery.round;
         r.pending[slot].is_some() || (r.slot[slot] != Mode::default() && r.phase_input.is_some())
     }
 
@@ -1002,23 +1017,48 @@ impl Dispatch {
     }
 
     pub(super) fn delivered(
-        &self, slot:usize, local:u64, winners:u32, packet_ends:&[u32],
-        spans:&[super::RouteSpan], last:Option<PacketId>,
+        &self,
+        slot: usize,
+        local: u64,
+        winners: u32,
+        packet_ends: &[u32],
+        spans: &[super::RouteSpan],
+        last: Option<PacketId>,
     ) -> bool {
-        let mut s=self.state.borrow_mut();
-        let r=&s.delivery.round;
-        let changed=r.pending[slot].is_none() && r.slot[slot] != Mode::default()
-            && r.phase_input.as_ref().is_some_and(|p| !p.matches(packet_ends,spans.iter().map(|span|span.queue)));
-        s.delivery.delivered(slot,local,winners,packet_ends,spans,last,self.partition.is_some());
+        let mut s = self.state.borrow_mut();
+        let r = &s.delivery.round;
+        let changed = r.pending[slot].is_none()
+            && r.slot[slot] != Mode::default()
+            && r.phase_input
+                .as_ref()
+                .is_some_and(|p| !p.matches(packet_ends, spans.iter().map(|span| span.queue)));
+        s.delivery.delivered(
+            slot,
+            local,
+            winners,
+            packet_ends,
+            spans,
+            last,
+            self.partition.is_some(),
+        );
         if changed {
             // A prefetch may already have claimed its local rows. Preserve
             // the issued mode bits until its count-checked delivery while
             // dropping all timing data from the previous traffic pattern.
-            let r=&s.delivery.round;
-            s.delivery.round=Handling {source:r.source,slot:r.slot,claim_pending:r.claim_pending,
-                phase:Phase::Host, inspectable:self.register.is_some(), ..Handling::default()};
-            s.pending=[None,None];
-            s.round=Round{phase:Phase::Host,..Round::default()};
+            let r = &s.delivery.round;
+            s.delivery.round = Handling {
+                source: r.source,
+                slot: r.slot,
+                claim_pending: r.claim_pending,
+                phase: Phase::Host,
+                inspectable: self.register.is_some(),
+                ..Handling::default()
+            };
+            s.pending = [None, None];
+            s.round = Round {
+                phase: Phase::Host,
+                ..Round::default()
+            };
             s.delivery.changed_phase += 1;
         }
         changed
@@ -1089,12 +1129,12 @@ impl Dispatch {
         };
         let eligible = full > 0 && (legal || self.register.is_some());
         if eligible && !calibration {
-            let r=&mut s.delivery.round;
+            let r = &mut s.delivery.round;
             let minimum = SUPPORT + CROSS.len() + usize::from(r.inspectable);
-            if r.phase==Phase::Host && r.issued==0 && full <= minimum as u64 {
+            if r.phase == Phase::Host && r.issued == 0 && full <= minimum as u64 {
                 // There cannot be any deployment after observing support,
                 // a mandatory first profile and both comparison orders.
-                r.phase=Phase::Fixed;
+                r.phase = Phase::Fixed;
             }
             s.delivery.review(full, partition);
         }

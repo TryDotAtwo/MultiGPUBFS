@@ -13,21 +13,21 @@ pub(crate) type PacketId = (u64, u64);
 // Identifies these local observations in SEGMENT_LAYER_STATS and
 // SEGMENT_PACKET_TIMING. Epoch is a packet identifier, not necessarily
 // the graph depth. Never join observations on epoch alone.
-#[derive(Clone,Copy,Default,serde::Serialize)]
+#[derive(Clone, Copy, Default, serde::Serialize)]
 pub(crate) struct SourcePhase {
-    pub(crate) rank:u32,
-    pub(crate) world:u32,
-    pub(crate) shards:u32,
-    pub(crate) source_depth:u64,
-    pub(crate) depth:u64,
-    pub(crate) epoch:u64,
-    pub(crate) batch:u32,
-    pub(crate) begin:u64,
-    pub(crate) end:u64,
-    pub(crate) shard:usize,
-    pub(crate) segment:usize,
-    pub(crate) bank:u32,
-    pub(crate) borrowed:bool,
+    pub(crate) rank: u32,
+    pub(crate) world: u32,
+    pub(crate) shards: u32,
+    pub(crate) source_depth: u64,
+    pub(crate) depth: u64,
+    pub(crate) epoch: u64,
+    pub(crate) batch: u32,
+    pub(crate) begin: u64,
+    pub(crate) end: u64,
+    pub(crate) shard: usize,
+    pub(crate) segment: usize,
+    pub(crate) bank: u32,
+    pub(crate) borrowed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -133,15 +133,18 @@ pub(crate) struct Traffic {
 
 impl Traffic {
     pub(crate) fn capture(packet_ends: &[u32], spans: impl Iterator<Item = (u32, u32)>) -> Self {
-        Self { queues: spans.collect(), packet_ends:packet_ends.to_vec() }
+        Self {
+            queues: spans.collect(),
+            packet_ends: packet_ends.to_vec(),
+        }
     }
 
-    pub(crate) fn matches(&self, packet_ends:&[u32], queues:impl Iterator<Item=u32>) -> bool {
-        self.packet_ends == packet_ends && self.queues.iter().map(|x|x.0).eq(queues)
+    pub(crate) fn matches(&self, packet_ends: &[u32], queues: impl Iterator<Item = u32>) -> bool {
+        self.packet_ends == packet_ends && self.queues.iter().map(|x| x.0).eq(queues)
     }
 
     pub(crate) fn same_phase(&self, other: &Self) -> bool {
-        self.matches(&other.packet_ends, other.queues.iter().map(|x|x.0))
+        self.matches(&other.packet_ends, other.queues.iter().map(|x| x.0))
     }
 
     // Conditional sensitivity under nonnegative fixed and per-queue
@@ -161,7 +164,7 @@ impl Traffic {
 }
 
 impl Sample<Traffic> {
-    pub(crate) fn wins_over(&self, control: &Self, review_ns:u64) -> bool {
+    pub(crate) fn wins_over(&self, control: &Self, review_ns: u64) -> bool {
         let scaled = |ns| control.work.scaled_ns(ns, &self.work);
         self.work.same_phase(&control.work)
             && self.service.saturating_add(review_ns) < scaled(control.service)
@@ -200,15 +203,15 @@ mod tests {
     #[test]
     fn source_timing_rejects_hidden_tx_and_a_cheaper_queue_mix() {
         let control = row(100, 75, 1, [20, 20]);
-        assert!(!row(110, 50, 1, [20, 20]).wins_over(&control,0));
-        assert!(!row(90, 80, 1, [20, 20]).wins_over(&control,0));
-        assert!(!row(60, 50, 1, [30, 10]).wins_over(&control,0));
-        assert!(!row(60, 50, 2, [20, 20]).wins_over(&control,0));
-        assert!(row(60, 50, 1, [20, 20]).wins_over(&control,0));
-        assert!(!row(60, 50, 1, [20, 20]).wins_over(&control,25));
-        let split = Traffic::capture(&[0,2],[(0,1),(1,2),(2,3)].into_iter());
-        assert!(!split.matches(&[1,2],[0,1,2].into_iter()));
-        assert!(split.matches(&[0,2],[0,1,2].into_iter()));
+        assert!(!row(110, 50, 1, [20, 20]).wins_over(&control, 0));
+        assert!(!row(90, 80, 1, [20, 20]).wins_over(&control, 0));
+        assert!(!row(60, 50, 1, [30, 10]).wins_over(&control, 0));
+        assert!(!row(60, 50, 2, [20, 20]).wins_over(&control, 0));
+        assert!(row(60, 50, 1, [20, 20]).wins_over(&control, 0));
+        assert!(!row(60, 50, 1, [20, 20]).wins_over(&control, 25));
+        let split = Traffic::capture(&[0, 2], [(0, 1), (1, 2), (2, 3)].into_iter());
+        assert!(!split.matches(&[1, 2], [0, 1, 2].into_iter()));
+        assert!(split.matches(&[0, 2], [0, 1, 2].into_iter()));
         assert_eq!(
             Sample::support(&control, &row(60, 50, 1, [30, 10])),
             [50, 50]
