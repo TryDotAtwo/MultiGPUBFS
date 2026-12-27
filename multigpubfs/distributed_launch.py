@@ -1767,8 +1767,8 @@ def _owner_cache_rank(native, env, artifacts, node, device, deadline):
             'NCCL_NET_PLUGIN', 'NCCL_TUNER_PLUGIN', 'NCCL_PROFILER_PLUGIN')):
         return None
     try:
-        with profile_budget(min(deadline, time.monotonic() + 0.4)):
-            profile_timeout(0.4)
+        with profile_budget(deadline):
+            profile_timeout(float("inf"))
             if Path('/etc/nccl.conf').exists() or (Path(env.get('HOME') or Path.home()) / '.nccl.conf').exists():
                 return None
             boot = _owner_node_boot_id()
@@ -1778,7 +1778,7 @@ def _owner_cache_rank(native, env, artifacts, node, device, deadline):
             if not hardware or 'topology_device' not in hardware:
                 return None
             runtime = runtime_identity(native, env, profile_nccl=True)
-            profile_timeout(0.4)
+            profile_timeout(float("inf"))
     except (OSError, ProfileBudgetExpired, ValueError):
         return None
     required = ('native_sha256', 'python_runtime_sha256', 'cuda_library_sha256', 'nccl_library_sha256')
@@ -1840,13 +1840,12 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
     from .external_pilots import run_owner_trials
     from .launch import _rank_launch_config, _with_packet_job_token
     from .owner_layout import (finalize_owner_layout, matching_owner_geometry, owner_layout_env,
+                               owner_observation_depth, owner_replay_value, owner_response_deadline,
                                rank_layout_candidates, read_owner_profile, select_measured_owner)
     from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout
     from .segmented_profile import _pilot_evidence
 
-    startup = time.monotonic() + 5
-    if startup_deadline is not None:
-        startup = min(startup, startup_deadline)
+    startup = owner_response_deadline(startup_deadline, env)
     node = os.environ.get('SLURMD_NODENAME') or os.environ.get('GROUP_RANK') or socket.gethostname()
     facts = _owner_cache_rank(native, env, artifacts, node, device, startup)
     topology_key = 'owner-layout-topology/'
@@ -1869,7 +1868,7 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
             return finalize_owner_layout(graph, 'cyclic', neutral, world)
         deadline = time.monotonic() + max(0.0, end - time.perf_counter())
         try:
-            with profile_budget(min(deadline, time.monotonic() + 0.12)):
+            with profile_budget(deadline):
                 cache = _external_owner_cache_path(graph, baseline, cold, topology, env)
                 saved = read_owner_profile(cache, graph=graph, world=world,
                                            multiset_interval=env.get('_MGBFS_BITMAP_MULTISET_INTERVAL_CAPABLE') == '1')
@@ -1880,7 +1879,7 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
             batches, sizes = receipt.get('pilot_admitted_batches'), receipt.get('pilot_layer_sizes')
             if (isinstance(batches, list) and len(batches) == world
                     and all(type(batch) is int and 1 <= batch <= baseline['plan']['batch'] for batch in batches)
-                    and isinstance(sizes, list) and len(sizes) >= 5 and sizes[0] == 1
+                    and isinstance(sizes, list) and len(sizes) >= 3 and sizes[0] == 1
                     and receipt.get('pilot_last_depth') == len(sizes) - 1
                     and all(type(size) is int and size > 0 for size in sizes)):
                 return finalize_owner_layout(graph, layout, dict(receipt, external_trial_requests=[]), world)
@@ -1893,17 +1892,18 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
             return finalize_owner_layout(graph, 'cyclic', receipt, world)
 
         requested_batch = baseline['plan']['batch']
+        depth = receipt['pilot_target_depth'] = owner_observation_depth(graph, receipt)
         arms = []
         try:
             with profile_budget(deadline):
                 for index, layout in enumerate(('cyclic', option)):
-                    profile_timeout(5)
+                    profile_timeout(float("inf"))
                     trial_env = owner_layout_env(env, layout)
                     response = graph_plan(f'owner-cold-{index}', cold, requested_batch, trial_env)
                     plan = response.get('value')
                     if plan is None or plan['plan']['batch'] != requested_batch:
                         break
-                    config = _rank_launch_config(plan, graph.digest(), bitmap=True, depth=36)
+                    config = _rank_launch_config(plan, graph.digest(), bitmap=True, depth=depth)
                     config['owner_layout_selection'] = finalize_owner_layout(graph, layout, evidence, world)
                     arms.append((plan, _with_packet_job_token(config, trial_env)))
         except ProfileBudgetExpired:
@@ -1914,9 +1914,19 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
 
         reports = [[], []]
         batches = []
+        receipt['pilot_attempts'] = []
         for index, (layout, arm) in enumerate(zip(('cyclic', option), arms)):
+            if index:
+                price = owner_replay_value(reports[0], receipt, end - time.perf_counter())
+                if price:
+                    receipt['owner_replay_value'] = price
+                    if not price['probe']:
+                        receipt['status'] = 'OWNER_LAYOUT_REPLAY_DEFERRED'
+                        return finalize_owner_layout(graph, 'cyclic', receipt, world)
             receipt['external_trial_requests'].append(layout)
+            began = time.perf_counter()
             result = probe(arm)
+            receipt['pilot_attempts'].append(dict(layout=layout, wall_seconds=time.perf_counter() - began))
             if result is None:
                 break
             admission, rows = result
@@ -2597,13 +2607,13 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     def owner_trial(label,config,deadline):
      trial_env=_checked_owner_environment(graph,native_env,config.get('owner_layout_selection'),world)
      report=launch_trial(store,label,config,deadline,temporary=temporary,native=native,definition=definition,
-                         env=trial_env,rank=rank,world=world,device=device)
+                         env=trial_env,rank=rank,world=world,device=device,native_seconds=0)
      if report is not None:_check_owner_rank_receipt(config,report,rank)
      return report
 
     owner_deadline=profile_deadline
-    if max_seconds is not None:
-     work_deadline=started+max_seconds-1
+    if max_seconds:
+     work_deadline=started+max_seconds
      owner_deadline=work_deadline if owner_deadline is None else min(work_deadline,owner_deadline)
     owner_baseline=admitted_plan
     owner_selection,owner_profile_cache=_profile_external_owner_layout(

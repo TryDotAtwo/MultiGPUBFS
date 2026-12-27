@@ -93,7 +93,7 @@ def test_mixed_interval_color_templates_obey_the_same_owner_limit(grouped, monke
     monkeypatch.setattr(policy, "_native_xor_orbit", lambda *_: None)
     monkeypatch.setattr(permutation_coordinates.PermutationCoordinates, "compile",
                         lambda _: SimpleNamespace(domain=domain))
-    monkeypatch.setattr(owner_layout_evidence, "mixed_rank_prefers_interval", lambda *_, **__: True)
+    monkeypatch.setattr(owner_layout_evidence, "mixed_interval_available", lambda *_, **__: True)
     arms = policy._dense_mixed_interval_arms(None, product, color_caps(grouped=grouped), {}, 2, False, None)
     assert policy.DENSE_MIXED_INTERVAL_ARM in arms
     colors = {key: arm for key, arm in arms.items() if key in (

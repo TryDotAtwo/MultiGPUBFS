@@ -1971,23 +1971,23 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     unavailable = {}
     if (DENSE_PHASE_INTERVAL_ARM in templates and legacy_allowed and direct and not local
             and not save_all_states and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is True):
-        from .owner_layout_evidence import _balanced_interval_owner, mixed_rank_prefers_interval
+        from .owner_layout_evidence import _balanced_interval_owner, mixed_interval_available
 
-        # Sample transitions in the actual compressed rank space. An ambient
-        # multiset rank can require different owners and a much larger arena.
+        # Use the actual compressed rank space, including dependent cycles.
+        # A sampled cut cannot exclude a distinct physical owner map.
         try:
-            prefer = mixed_rank_prefers_interval(coordinates, graph, world, rank_nodes=rank_nodes, check=check)
+            available = mixed_interval_available(coordinates, graph, world, rank_nodes=rank_nodes, check=check)
         except _CoordinateAnalysisExpired:
-            prefer = False
+            available = False
             unavailable[DENSE_PHASE_INTERVAL_ARM] = {
                 "status": "ANALYSIS_UNVERIFIED", "reason": "PHASE_OWNER_ANALYSIS_DEADLINE",
             }
-        if prefer:
+        if available:
             seed = _balanced_interval_owner(coordinates.encode(graph.start), coordinates.domain, world)
             interval_owners = list(range(world))
             interval_owners[0], interval_owners[seed] = interval_owners[seed], 0
             interval = replace(templates[DENSE_PHASE_INTERVAL_ARM], logical_owners=tuple(interval_owners),
-                               proposal=dict(model_target="MIXED_RANK_OWNER_CUT",
+                               proposal=dict(model_target="MIXED_RANK_OWNER_MAP",
                                              actual_generation="MIXED_PHASE_PUSH"))
             raw.append((interval, interval.lower(memory)))
     programs = {
@@ -2077,7 +2077,9 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
             forecast = None
         if diagnostics is not None:
             diagnostics["affine_owner_bounds"] = forecast
-        if forecast and forecast["qualifies"]:
+        # "qualifies" proves a full-coordinate-domain traffic advantage.
+        # Failure to prove it does not establish performance dominance.
+        if forecast and coordinates.domain > world:
             for control, _ in tuple(raw):
                 key = control.candidate + "_interval"
                 program = control.operator_certificate
@@ -2799,11 +2801,11 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
             or explicit_frontier_environment(env)
             or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")):
         return {}
-    from .owner_layout_evidence import mixed_rank_prefers_interval
+    from .owner_layout_evidence import mixed_interval_available
     from .permutation_coordinates import PermutationCoordinates
 
     coordinates = PermutationCoordinates.compile(graph)
-    if coordinates.domain != product.domain or not mixed_rank_prefers_interval(
+    if coordinates.domain != product.domain or not mixed_interval_available(
         coordinates, graph, world, rank_nodes=rank_nodes,
     ):
         return {}

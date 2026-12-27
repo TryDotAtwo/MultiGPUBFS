@@ -13,10 +13,7 @@ from .memory_admission import BitmapOwnerLayout, bitmap_owner_interval_kind
 from .permutation_coordinates import multiset_domain, position_components
 
 
-_MAX_GENERATORS = 256
 _MAX_CANDIDATES = 65_536
-_MIXED_INTERVAL_EDGE_LIMIT = 4_096
-_MIXED_INTERVAL_MIN_SAMPLED_PARENTS = 32
 _PREFIX_LAYERS = 8
 _DEFAULT_SECONDS = 0.25
 _PROJECTED_CANDIDATE_BYTES = 16
@@ -37,7 +34,7 @@ def _certified_adjacent_swaps(degree, generators):
 
 def has_relative_order_certificate(graph):
     degree = graph.state_elements
-    return (2 <= degree <= 16 and graph.generator_count <= _MAX_GENERATORS
+    return (2 <= degree <= 16
             and graph.action["kind"] == "permutation" and sorted(graph.start) == list(range(degree))
             and _certified_adjacent_swaps(degree, graph.action["generators"]))
 
@@ -175,87 +172,18 @@ def affine_owner_bounds(certificate, world, *, rank_nodes=None, check=None):
                 and (not remote or interval_upper <= node_lower))
 
 
-def mixed_rank_prefers_interval(coordinates, graph: GraphDefinition, world: int, *, rank_nodes=None,
-                                check=None) -> bool:
-    """Qualify interval ownership for a matched pilot over cyclic ownership.
+def mixed_interval_available(coordinates, graph: GraphDefinition, world: int, *, rank_nodes=None,
+                             check=None) -> bool:
+    """Changing the owner map is legal independently of the predicted gain.
 
-    Compare raw cross-rank and cross-node edges on the same uniformly chosen
-    ranks in the allocatable domain. Runtime performance still needs a pilot.
+    For domain <= world, both maps give rank i to logical owner i.
+    Topology affects timing and the physical remap, never codec legality.
+    The caller checks the hardware ABI and admits both sides separately.
     """
-    domain = coordinates.domain
-    generators = graph.generator_count
-    if type(world) is not int or not 2 <= world <= 128 or domain <= world or not generators:
-        return False
-    parent_count = min(domain, _MIXED_INTERVAL_EDGE_LIMIT // generators)
-    if parent_count == domain:
-        parents = range(domain)
-    elif parent_count >= _MIXED_INTERVAL_MIN_SAMPLED_PARENTS:
-        # Floyd sampling keeps draws uniform and distinct, including when
-        # the domain is too large for len(range(domain)) on this host.
-        rng = Random(0x6C76_5D0A_B73B_89B4)
-        selected = set()
-        for upper in range(domain - parent_count, domain):
-            rank = rng.randrange(upper + 1)
-            selected.add(upper if rank in selected else rank)
-        parents = sorted(selected)
-    else:
-        return False
-
-    node_layouts = ()
-    node_traffic = ()
-    if (rank_nodes is not None and len(rank_nodes) == world and None not in rank_nodes
-            and 1 < len(set(rank_nodes)) < world):
-        seed = coordinates.encode(graph.start)
-        cyclic_nodes, interval_nodes = list(rank_nodes), list(rank_nodes)
-        # Both native layouts put the seed's logical owner on physical rank 0.
-        cyclic_seed = seed % world
-        interval_seed = _balanced_interval_owner(seed, domain, world)
-        cyclic_nodes[0], cyclic_nodes[cyclic_seed] = cyclic_nodes[cyclic_seed], cyclic_nodes[0]
-        interval_nodes[0], interval_nodes[interval_seed] = interval_nodes[interval_seed], interval_nodes[0]
-        node_layouts = (cyclic_nodes, interval_nodes)
-        node_traffic = ((Counter(), Counter()), (Counter(), Counter()))
-
-    cyclic_cut = interval_cut = 0
-    for parent in parents:
-        if check is not None:
-            check()
-        cyclic_source = parent % world
-        interval_source = _balanced_interval_owner(parent, domain, world)
-        for generator in range(generators):
-            child = coordinates.step(parent, generator)
-            cyclic_destination = child % world
-            interval_destination = _balanced_interval_owner(child, domain, world)
-            cyclic_cut += cyclic_destination != cyclic_source
-            interval_cut += interval_destination != interval_source
-            if node_layouts:
-                for nodes, (sent, received), source, destination in zip(
-                    node_layouts, node_traffic, (cyclic_source, interval_source),
-                    (cyclic_destination, interval_destination),
-                ):
-                    sender, receiver = nodes[source], nodes[destination]
-                    if sender != receiver:
-                        sent[sender] += 1
-                        received[receiver] += 1
-
-    # Require both a 25% relative improvement and 6.25 percentage points.
-    saving = cyclic_cut - interval_cut
-    edges = parent_count * generators
-    rank_gain = 4 * saving >= cyclic_cut and 16 * saving >= edges
-    if not node_traffic:
-        return rank_gain
-    cyclic_traffic, interval_traffic = node_traffic
-    cyclic_peaks = tuple(max(direction.values(), default=0) for direction in cyclic_traffic)
-    interval_peaks = tuple(max(direction.values(), default=0) for direction in interval_traffic)
-    if any(alternate > baseline for alternate, baseline in zip(interval_peaks, cyclic_peaks)):
-        return False
-    if rank_gain:
-        return True
-    cyclic_node_cut = sum(cyclic_traffic[0].values())
-    node_saving = cyclic_node_cut - sum(interval_traffic[0].values())
-    # Extra rank crossings must fit within the inter-node traffic avoided.
-    return (4 * node_saving >= cyclic_node_cut and 16 * node_saving >= edges
-            and interval_cut - cyclic_cut <= node_saving
-            and max(interval_peaks) < max(cyclic_peaks))
+    if check is not None:
+        check()
+    return (type(world) is int and 2 <= world <= 128 and coordinates.domain > world
+            and graph.generator_count > 0)
 
 
 @dataclass(frozen=True)
@@ -328,33 +256,81 @@ class _Traffic:
         }
 
 
-def _prefix_completions(first_rank, prefix, masks, orbit_at):
-    """Count orbit-compatible permutations in one full-ordinal prefix block."""
-    remaining = len(orbit_at)
-    available = (1 << remaining) - 1
-    masks = list(masks)
-    for coordinate in prefix:
+def _split_prefixes(cut, multiplicities, domain):
+    """Emit the prefixes whose rank intervals contain cut strictly inside.
+
+    Lexicographic children have size W*m_s/r for multiplicity m_s among
+    r remaining positions and W completions. A nonzero residual at rank
+    cut means that cut-1 shares this prefix. Its first rank keys the block
+    uniquely at this depth, even when several owners share a block.
+    """
+    counts = list(multiplicities)
+    remaining = sum(counts)
+    offset = cut
+    while offset:
+        for symbol, count in enumerate(counts):
+            width = domain * count // remaining
+            if offset < width:
+                break
+            offset -= width
+        counts[symbol] -= 1
         remaining -= 1
-        digit, first_rank = divmod(first_rank, _FACTORIALS[remaining])
-        choices = available
-        for _ in range(digit):
-            choices &= choices - 1
-        symbol = choices & -choices
-        orbit = orbit_at[coordinate]
-        if not masks[orbit] & symbol:
-            return 0
-        masks[orbit] ^= symbol
-        available ^= symbol
-    return prod(_FACTORIALS[mask.bit_count()] for mask in masks)
+        domain = width
+        yield symbol, cut - offset, offset > 0
+
+
+def _interval_bounds(layout, first_moved, orbit_at, inventories, upper, nodes, deadline):
+    positions, symbols, domain = layout.components[0]
+    multiplicities = (1,) * len(positions) if isinstance(symbols, int) else symbols
+    rows, tail = divmod(domain, layout.world)
+    # A move fixes the prefix ending just before its first moved coordinate.
+    # Only blocks straddling a cut can contain a crossing. Preserve all label
+    # multiplicities, but count a split block only once per depth.
+    split = {depth: {} for depth in first_moved}
+    for owner in range(1, min(layout.world, domain)):
+        if monotonic() >= deadline:
+            return None
+        cut = owner * rows + min(owner, tail)
+        remote = nodes[layout._physical(owner - 1)] != nodes[layout._physical(owner)]
+        if 0 in split:
+            split[0][0] = (upper, remote or split[0].get(0, (0, False))[1])
+        counts = [list(row) for row in inventories]
+        remaining = list(map(sum, counts))
+        completions = upper
+        for depth, (symbol, first, inside) in enumerate(_split_prefixes(cut, multiplicities, domain), 1):
+            if not inside:
+                break
+            orbit = orbit_at[positions[depth - 1]]
+            # Count only assignments respecting the seed multiset of each
+            # invariant position orbit. A subgroup may reach fewer states.
+            completions = completions * counts[orbit][symbol] // remaining[orbit]
+            if not completions:
+                break
+            counts[orbit][symbol] -= 1
+            remaining[orbit] -= 1
+            if depth in split:
+                previous = split[depth].get(first)
+                split[depth][first] = (completions, remote or bool(previous and previous[1]))
+    rank_cap = node_cap = local = 0
+    for depth, labels in first_moved.items():
+        parents = split[depth].values()
+        rank_cap += labels * sum(size for size, _ in parents)
+        node_cap += labels * sum(size for size, external in parents if external)
+        if not split[depth]:
+            local += labels
+    return {"reachable_states_upper_bound": upper,
+            "provably_rank_local_generators": local,
+            "cross_rank_candidates_upper_bound": rank_cap,
+            "cross_node_candidates_upper_bound": node_cap}
 
 
 def _support_bounds(generators, layouts, orbits, nodes, deadline):
     """Bound crossing inside the coordinate-orbit envelope for each layout."""
     degree = len(generators[0])
     orbit_at = [0] * degree
-    masks = []
+    inventories = []
     for index, (positions, mask, _) in enumerate(orbits):
-        masks.append(mask)
+        inventories.append(tuple((mask >> i) & 1 for i in range(degree)) if isinstance(mask, int) else mask)
         for coordinate in positions:
             orbit_at[coordinate] = index
     support = [sum(1 << i for i, source in enumerate(generator) if i != source)
@@ -396,37 +372,12 @@ def _support_bounds(generators, layouts, orbits, nodes, deadline):
                 bounds[layout.name]["crossing_count_exact"] = True
             continue
         positions = layout.components[0][0]
-        rows, tail = divmod(layout.domain, layout.world)
-        boundaries = [(owner * rows + min(owner, tail), owner) for owner in range(1, layout.world)
-                      if owner * rows + min(owner, tail) < layout.domain]
-        node_boundaries = [cut for cut, owner in boundaries
-                           if nodes[layout._physical(owner - 1)] != nodes[layout._physical(owner)]]
-        cuts = [cut for cut, _ in boundaries]
         first_moved = Counter(next((i for i, coordinate in enumerate(positions) if mask & (1 << coordinate)), degree)
                               for mask in support)
-        local = rank_cap = node_cap = 0
-        for fixed, count in first_moved.items():
-            if monotonic() >= deadline:
-                return bounds
-            block_size = _FACTORIALS[degree - fixed]
-            crossing = {cut // block_size * block_size for cut in cuts if cut % block_size}
-            node_crossing = {cut // block_size * block_size for cut in node_boundaries if cut % block_size}
-            rank_parents = node_parents = 0
-            for first in crossing:
-                if monotonic() >= deadline:
-                    return bounds
-                completions = _prefix_completions(first, positions[:fixed], masks, orbit_at)
-                rank_parents += completions
-                if first in node_crossing:
-                    node_parents += completions
-            rank_cap += count * rank_parents
-            node_cap += count * node_parents
-            if rank_parents == 0:
-                local += count
-        bounds[layout.name] = {"reachable_states_upper_bound": reachable_upper,
-                               "provably_rank_local_generators": local,
-                               "cross_rank_candidates_upper_bound": rank_cap,
-                               "cross_node_candidates_upper_bound": node_cap}
+        summary = _interval_bounds(layout, first_moved, orbit_at, inventories, reachable_upper, nodes, deadline)
+        if summary is None:
+            break
+        bounds[layout.name] = summary
     return bounds
 
 
@@ -473,6 +424,42 @@ def _sample_rank_domains(start, generators, layouts, sample_seed, budget, deadli
     return result, spent
 
 
+def _owner_layouts(graph, world, generators, kind, cyclic_position_orbits, relative_order):
+    """Enumerate the complete Pack4 interval ABI, separately from any diagnostics."""
+    start = tuple(graph.start)
+    degree = len(start)
+    alphabet = len(set(start))
+    ordinal = kind == "ordinal"
+    full = _rank_component(start, tuple(range(degree)), alphabet, ordinal=ordinal)
+    orbits = tuple(_rank_component(start, positions, alphabet, ordinal=ordinal)
+                   for positions in position_components(degree, generators))
+    cyclic_parts = orbits if cyclic_position_orbits else (full,)
+    layouts = [
+        _Layout.build("cyclic", "cyclic", world, cyclic_parts, start),
+        _Layout.build("lex-rank-interval", "lex-rank-interval", world, (full,), start),
+    ]
+    for suffix in range(1, degree + 1):
+        positions = tuple(range(degree - 1, degree - suffix - 1, -1)) + tuple(range(degree - suffix))
+        layouts.append(_Layout.build(f"suffix-{suffix}", {"suffix_length": suffix}, world,
+                                     ((positions, full[1], full[2]),), start))
+    if ordinal and relative_order and world == 2 and _certified_adjacent_swaps(degree, generators):
+        layouts.append(_Layout.build(RELATIVE_ORDER, RELATIVE_ORDER, world, (full,), start))
+
+    return layouts, orbits
+
+
+def owner_catalogue(graph, nodes, *, deadline, cyclic_position_orbits, relative_order, multiset_interval):
+    world = len(nodes)
+    kind = bitmap_owner_interval_kind(graph)
+    if kind is None or kind == "multiset" and not multiset_interval:
+        return (), {}
+    generators = graph.action["generators"]
+    if not generators or monotonic() >= deadline:
+        return (), {}
+    layouts, orbits = _owner_layouts(graph, world, generators, kind, cyclic_position_orbits, relative_order)
+    return layouts, _support_bounds(generators, layouts, orbits, nodes, deadline)
+
+
 def collect_owner_layout_evidence(
     graph: GraphDefinition,
     world: int,
@@ -511,30 +498,12 @@ def collect_owner_layout_evidence(
     kind = bitmap_owner_interval_kind(graph)
     if kind is None or kind == "multiset" and not multiset_interval:
         return {"status": "UNSUPPORTED", "reason": "ORDINAL_PERMUTATION_REQUIRED"}
-    if graph.generator_count > _MAX_GENERATORS:
-        return {"status": "NO_EVIDENCE", "reason": "GENERATOR_LIMIT"}
     start = tuple(graph.start)
     degree = len(start)
-    alphabet = len(set(start))
     ordinal = kind == "ordinal"
-    # Preserve multiplicity while making the projection insensitive to generator enumeration order.
     generators = tuple(sorted(map(tuple, graph.action["generators"])))
     sample_seed = int.from_bytes(sha256(bytes([degree]) + b"".join(map(bytes, generators))).digest(), "big")
-    full = _rank_component(start, tuple(range(degree)), alphabet, ordinal=ordinal)
-    orbits = tuple(_rank_component(start, positions, alphabet, ordinal=ordinal)
-                   for positions in position_components(degree, generators))
-    cyclic_parts = orbits if cyclic_position_orbits else (full,)
-    layouts = [
-        _Layout.build("cyclic", "cyclic", world, cyclic_parts, start),
-        _Layout.build("lex-rank-interval", "lex-rank-interval", world, (full,), start),
-    ]
-    for suffix in range(1, min(4, degree) + 1):
-        positions = tuple(range(degree - 1, degree - suffix - 1, -1)) + tuple(range(degree - suffix))
-        layouts.append(_Layout.build(f"suffix-{suffix}", {"suffix_length": suffix}, world,
-                                     ((positions, full[1], full[2]),), start))
-    if ordinal and relative_order and world == 2 and _certified_adjacent_swaps(degree, generators):
-        layouts.append(_Layout.build(RELATIVE_ORDER, RELATIVE_ORDER, world, (full,), start))
-
+    layouts, orbits = _owner_layouts(graph, world, generators, kind, cyclic_position_orbits, relative_order)
     now = monotonic()
     support_bounds = (_support_bounds(generators, layouts, orbits, range(world) if nodes is None else nodes,
                                       min(deadline, now + min(0.035, (deadline - now) / 8)))
