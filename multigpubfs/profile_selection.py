@@ -13,7 +13,6 @@ from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_WIDE_ABI,
                                coordinate_environment_keys,
                                LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalMemory, bounded_hash_available,
                                mixed_rank_requires_wide_abi)
-from .preset_policy import _PHYSICAL_BASELINE_TOLERANCE
 from .process_control import ProfileBudgetExpired, profile_budget, profile_remaining, profile_response_timeout, query
 from .profile_registry import _MIXED_INTERVAL_LAYOUT
 
@@ -704,7 +703,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     guard = _guarded_profile_peak(baseline[2], profile)
                     comparable = guard is not None and historical_network is not None
                     if (source["evidence_sha256"] != baseline[0]["evidence_sha256"]
-                            and (not comparable or max(guard[1]) > _PHYSICAL_BASELINE_TOLERANCE)):
+                            and not comparable):
                         continue
                     charged = guard[0] if guard is not None else max(profile["peak_vram_bytes_by_rank"])
                     if candidate is baseline or charged < peak:

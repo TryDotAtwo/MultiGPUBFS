@@ -2,7 +2,6 @@
 
 # Peak bytes cannot imply a slowdown budget. Report the observed ratio
 # even when the caller has supplied no constraint on elapsed time.
-_PHYSICAL_BASELINE_TOLERANCE = 64 << 20
 _FULL_REASONS = {"FRONTIER_EXHAUSTED", "GRAPH_EXHAUSTED"}
 
 
@@ -77,10 +76,11 @@ def _compatible_memory(row, reference):
         return False
     baseline = row.get("physical_baseline_bytes_by_rank")
     reference_baseline = reference.get("physical_baseline_bytes_by_rank")
-    if baseline is None or reference_baseline is None:
-        return False
-    return all(abs(current - previous) <= _PHYSICAL_BASELINE_TOLERANCE
-               for current, previous in zip(baseline, reference_baseline))
+    # Comparability is structural. The observed per-device change is
+    # charged in guarded_candidate_peak, not used as a second binary gate.
+    return all(isinstance(values, (tuple, list)) and len(values) == len(peaks)
+               and all(type(value) is int and value >= 0 for value in values)
+               for values in (baseline, reference_baseline))
 
 
 def _capacity_comparison(row, reference, timing):
@@ -246,11 +246,18 @@ def _capacity_completion(control, result):
         return unknown
     drift = [abs(a - b) for a, b in zip(left[1], right[1])]
     sizes, complete = list(control["layer_sizes"]), list(result["layer_sizes"])
-    if max(drift) > _PHYSICAL_BASELINE_TOLERANCE or complete[:len(sizes)] != sizes:
+    if complete[:len(sizes)] != sizes:
         return unknown
     stop = capacity_stop(control)
     if not stop:
         return unknown
+    # For a VRAM stop, a lighter starting load could itself make the
+    # completion possible. Do not infer spare capacity from an idle sample.
+    # A logical series or layer limit is independent of the idle VRAM.
+    if stop in ("SEGMENT_MEMORY_BUDGET", "DESCRIPTOR_MEMORY_BUDGET",
+                "SEGMENT_CUDA_ALLOCATION", "DESCRIPTOR_CUDA_ALLOCATION"):
+        if any(after < before for before, after in zip(left[1], right[1], strict=True)):
+            return unknown
     if stop != "LAYER_CAPACITY_LIMIT":
         for rank, row in enumerate(control["segment_memory_by_rank"]):
             detail = row.get("resource_detail")

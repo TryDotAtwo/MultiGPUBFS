@@ -2693,7 +2693,7 @@ def test_archived_production_must_cover_matched_pilot_prefix(later_layer_failed)
     assert evidence["archive_performance_status"] == ("MATCHED_PREFIX" if later_layer_failed else "UNVERIFIED")
 
 
-@pytest.mark.parametrize("drift", [0, 65 << 20])
+@pytest.mark.parametrize("drift", [0, 65 << 20, 110 << 20])
 def test_maxmemory_retains_measured_balanced_if_no_compatible_lower_peak(drift):
     def launch(candidate, target, depth, phase_end):
         fastest = candidate == "orbit"
@@ -2706,8 +2706,10 @@ def test_maxmemory_retains_measured_balanced_if_no_compatible_lower_peak(drift):
     selected, evidence = choose_execution(
         _binary_graph(), ("generic", "orbit"), "maxmemory", monotonic() + 2, launch
     )
-    assert selected == ("generic" if drift else "orbit")
-    assert evidence["status"] == ("PHYSICAL_PEAK_UNAVAILABLE" if drift else "NO_ADMISSIBLE_MEMORY_GAIN")
+    assert selected == "orbit"
+    assert evidence["status"] == "NO_ADMISSIBLE_MEMORY_GAIN"
+    other = next(row for row in evidence["attempts"] if row["candidate"] == "generic")
+    assert other["guarded_peak_bytes"] == max(1200 << 20, (1100 << 20) + drift)
 
 
 @pytest.mark.parametrize(("compact_peak", "winner", "slowdown_limit", "status"), [
@@ -6717,3 +6719,10 @@ def test_purchase_reverses_with_startup_price_and_rejects_a_censored_arm():
     assert max(x["net_if_free_kernel"] for x in priced["forecasts"]["box"].values()) > 0
     rows["p"]["reason"] = "TIME_LIMIT"
     assert value() is None
+
+
+def test_repeat_timing_cannot_translate_memory_drift_to_seconds():
+    from multigpubfs.execution_selection import _same_trial_context
+    row = dict(physical_baseline_bytes_by_rank=[100, 200])
+    assert _same_trial_context(row, dict(row))
+    assert not _same_trial_context(row, dict(physical_baseline_bytes_by_rank=[100, 201]))

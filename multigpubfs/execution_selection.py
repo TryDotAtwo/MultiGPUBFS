@@ -67,7 +67,7 @@ from .memory_admission import (
 )
 from .preset_policy import (
     _capacity_comparison, _compatible_memory, _covers_declared_ranks, _observed_memory,
-    _FULL_REASONS, _PHYSICAL_BASELINE_TOLERANCE,
+    _FULL_REASONS,
 )
 from .process_control import NativeGraphAdmissionError, PilotWallDeadline, ProfileBudgetExpired, profile_budget
 from .transport_evidence import (
@@ -6256,9 +6256,9 @@ def _same_trial_context(earlier, later):
     if later.get("reused_full_pilot") or any(earlier.get(k) != later.get(k) for k in fields):
         return False
     before, after = (row.get("physical_baseline_bytes_by_rank") for row in (earlier, later))
-    return (before == after or bool(before and after and len(before) == len(after)
-                                    and all(abs(x - y) <= _PHYSICAL_BASELINE_TOLERANCE
-                                            for x, y in zip(before, after))))
+    # A peak comparison can charge bytes of drift. There is no measured
+    # conversion from a changed idle allocation to a timing correction.
+    return before == after
 
 
 def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, options):

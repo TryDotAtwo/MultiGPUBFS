@@ -90,7 +90,7 @@ def test_public_completion_keeps_search_limit_separate_from_vram(series_limit):
     (1, ("layer_sizes",), [1, 6, 30, 6]),
     (1, ("graph_digest",), "other-start"),
     (1, ("runtime_identity", "cuda_library_sha256"), "other-library"),
-    (1, ("production_gpu_memory", "baseline_bytes_by_rank"), [300 << 20, 400 << 20]),
+    (1, ("production_gpu_memory", "baseline_bytes_by_rank"), [300 << 20, (300 << 20) - 1]),
     (1, ("production_gpu_memory", "pci_bus_ids_by_rank"), ["b", "a"]),
     (1, ("production_gpu_memory", "peak_bytes_by_rank"), [750 << 20]),
     (1, ("execution_selection", "requested_result_contract"), "STATE_ARCHIVE"),
@@ -121,3 +121,12 @@ def test_pilot_replan_exposes_stop_without_charging_it_as_a_second_production_ru
     assert compare_preset_runs(old, new)["status"] == "CONFIRMED_CAPACITY_COMPLETION"
     recovery["pilot_stop"]["selected"] = "other"
     assert compare_preset_runs(old, new)["status"] != "CONFIRMED_CAPACITY_COMPLETION"
+
+
+def test_completion_under_higher_background_pressure_preserves_the_stop():
+    old, new = _production("balanced"), _production("maxmemory")
+    new["production_gpu_memory"]["baseline_bytes_by_rank"] = [300 << 20, 400 << 20]
+    result = compare_preset_runs(old, new)
+    assert result["status"] == "CONFIRMED_CAPACITY_COMPLETION"
+    assert result["baseline_drift_bytes_by_rank"] == [0, 100 << 20]
+    assert result["physical_peak_gain_status"] == "UNVERIFIED"
