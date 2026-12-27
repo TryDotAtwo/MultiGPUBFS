@@ -1927,15 +1927,17 @@ def test_sparse_pull_admits_a_domain_that_cannot_gather_full_frontiers():
 
 
 def test_binary_matrix_sparse_pull_uses_native_pivot_peers_for_workspace():
+    from math import comb
+
     from multigpubfs.permutation_coordinates import XorOrbit
     from multigpubfs.workload_geometry import CyclicTranslationLayers, XorRelationLayers
 
     dimensions, world = 29, 8
     width = dimensions + 1
     identity = [int(row == column) for row in range(width) for column in range(width)]
-    # The seven lower-axis relations share one support, but generate too
-    # many choices for the analytic engine. They stay local in native
-    # descending pivot coordinates, where the three highest axes own peers.
+    # The lower-axis relations share one support. Even when an analytic
+    # proof exists, the native candidate must quote its own descending
+    # pivot coordinates, where the three highest axes own peers.
     masks = [1 << axis for axis in range(dimensions)] + [3 | (1 << axis) for axis in range(2, 9)]
 
     def graph_with(extra=()):
@@ -1955,7 +1957,17 @@ def test_binary_matrix_sparse_pull_uses_native_pivot_peers_for_workspace():
     graph = graph_with()
     orbit = XorOrbit.compile_binary_matrix(graph)
     assert not orbit.has_analytic_distance
-    assert XorRelationLayers.compile(orbit, lambda: None) is None
+    layers = XorRelationLayers.compile(orbit, lambda: None)
+    # Flipping any related axis lets us complement both low bits for
+    # free. Thus the low pair contributes 2+2t for every nonempty
+    # related subset and (1+t)^2 for the empty one. Unrelated axes
+    # each contribute 1+t, giving the following exact coefficients.
+    related = len(masks) - dimensions
+    independent = dimensions - related - 2
+    expected = tuple(2 * comb(dimensions - 1, d)
+                     + (comb(independent + 1, d - 1) if d else 0)
+                     - comb(independent + 1, d) for d in range(dimensions))
+    assert layers.layer_sizes() == expected
     assert CyclicTranslationLayers.compile(graph) is None
 
     def portfolio(definition, features, env):

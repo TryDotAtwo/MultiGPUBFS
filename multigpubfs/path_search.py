@@ -1179,7 +1179,7 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None, sess
 
     from .structural_storage import timed_check
 
-    check = timed_check(check, deadline)
+    check = timed_check(check, deadline, query_clock=perf_counter)
     try:
         check()
         paths = transposition_path_components(graph, check=check)
