@@ -50,3 +50,28 @@ extern "C" int mgbfs_segmented_product_partition_v1(
     void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream,
     const EndpointScheduleV1* schedule, EndpointLaunchV1* receipt, uint32_t requested,
     ProductPartitionV1* info);
+
+// Cartesian product of the two producer layouts (cached parent or
+// independently scheduled labels) and two delivery modes. Interior
+// buckets offer stable radix or counting. Exterior buckets offer normal
+// emission or a checked private claim. A zero entry is unavailable.
+struct ProductProfilesV1 {
+    EndpointLaunchV1 mode[2][2]; // [alternate delivery][split labels]
+};
+static_assert(sizeof(ProductProfilesV1) == 4 * sizeof(EndpointLaunchV1));
+
+struct ProductRegisterV1 {
+    ProductProfilesV1* inspect; // optional output on a productive control
+    uint32_t split;            // requested lifetime
+    uint32_t active;           // lifetime that actually ran
+    uint32_t workers;          // productive lanes before grid capping
+    uint32_t reserved;
+};
+static_assert(sizeof(ProductRegisterV1) == 24);
+
+extern "C" int mgbfs_segmented_product_register_v1(
+    const DenseProductRankArgs* input, const uint64_t* owner_ends, uint32_t mixed,
+    void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream,
+    const EndpointScheduleV1* schedule, EndpointLaunchV1* receipt,
+    const EndpointClaimV1* admissible_claim, uint32_t alternate,
+    ProductPartitionV1* partition, ProductRegisterV1* policy);

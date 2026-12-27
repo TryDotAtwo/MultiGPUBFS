@@ -1,0 +1,45 @@
+name: Check sender decisions 893c register producers
+on:
+  push:
+    branches: ['validation/bfs-register-893c19d0dfcf']
+    paths:
+      - 'cuda/**'
+      - 'tests/segmented_batch_route_gpu.cu'
+      - '.github/workflows/check-bfs-register-893c.yml'
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned compiler and headers only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import ast, hashlib, urllib.request, subprocess
+          pins = ast.parse(Path('kaggle/library-owner/kernel.py').read_text())
+          components = next(ast.literal_eval(n.value) for n in pins.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'CUDA_COMPONENTS' for t in n.targets))
+          root = Path('/tmp/register-tools')
+          root.mkdir()
+          for name, version, digest in components:
+              if name not in ('cuda_nvcc', 'cuda_cccl', 'cuda_cudart'):
+                  continue
+              archive = root/f'{name}-linux-x86_64-{version}-archive.tar.xz'
+              url = f'https://developer.download.nvidia.com/compute/cuda/redist/{name}/linux-x86_64/{archive.name}'
+              urllib.request.urlretrieve(url, archive)
+              if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+                  raise ValueError(name)
+              subprocess.run(['tar','xf',archive,'--strip-components=1','-C',root],check=True)
+          PY
+      - name: Compile the actual producer and its caller for a supported packaging target
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH=/tmp/register-tools/bin:$PATH
+          nvcc -std=c++17 --expt-relaxed-constexpr -arch=sm_86 -O3 -lineinfo -Xptxas=-v -Icuda -c cuda/segmented_batch_route.cu -o /tmp/bfs-producer.o 2> /tmp/producer.log || { head -n 90 /tmp/producer.log; exit 1; }
+          awk '/Compiling entry function/{show=($0 ~ /dense_(endpoint|prepare)_product_ranks/)} show{print}' /tmp/producer.log
+          nvcc -std=c++17 -arch=sm_86 -Icuda -c tests/segmented_batch_route_gpu.cu -o /tmp/bfs-test.o
+          nm --defined-only /tmp/bfs-producer.o | grep mgbfs_segmented_product_register_v1
