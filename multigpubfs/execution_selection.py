@@ -5897,6 +5897,64 @@ def _recover_screening_capacity(winner, screening, final):
     return recovery
 
 
+def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, seconds):
+    """Price the whole cold cohort and leave room to resume productive work.
+
+    Through d commits we expanded W parents. A further commit expands
+    the known frontier. Subsequent widths are bounded by labelled degree
+    and, when certified, remaining rank space. Under unchanged nonnegative
+    setup, per-commit and per-parent prices, the largest term ratio covers
+    any mixture. Only the work envelope is mathematical. No wall forecast
+    is a feasibility certificate, especially for an unobserved control.
+    """
+    sizes = screen.get("matched_layer_sizes")
+    if (not sizes or len(sizes) < 2 or degree <= 0 or not finalists
+            or any(type(n) is not int or n <= 0 for n in sizes)):
+        return None
+    d = len(sizes) - 1
+    if d >= cap:
+        return None
+    rows = {r["candidate"]: r for r in screen["attempts"]
+            if r.get("scope") == "MATCHED_PREFIX" and r.get("layer_sizes") == sizes
+            and r.get("reason") == "PROFILE_LAYER_LIMIT" and _seconds(r.get("wall_seconds"))
+            and not any(r.get(k) for k in ("capacity_stop", "comparison_excluded",
+                                          "external_trial_failure", "admission", "reused_full_pilot"))}
+    if winner not in rows:
+        return None
+    expanded = sum(sizes[:-1])
+    limit = domain if type(domain) is int and domain >= sum(sizes) else None
+    proxy = max(r["wall_seconds"] for r in rows.values())
+
+    def price(key, extra, work):
+        row = rows.get(key)
+        if row is None:
+            wall = native = proxy
+        else:
+            wall = row["wall_seconds"]
+            native = row.get("native_seconds")
+            if not _seconds(native) or native > wall:
+                native = wall
+        return wall + native * max(extra / d, work / expanded)
+
+    reserve = price(winner, 1, sizes[-1])
+    decision = dict(model="CONDITIONAL_LINEAR_PREFIX", production_prefix_seconds=reserve,
+                    remaining_seconds=seconds, depth=d, proxy_arms=[k for k in finalists if k not in rows])
+    wave, work = sizes[-1], 0
+    for extra in range(1, cap - d + 1):
+        work += wave
+        cost = sum(price(k, extra, work) for k in finalists)
+        if cost + reserve >= seconds:
+            decision["next_cohort_seconds"] = cost
+            break
+        decision.update(depth=d + extra, cohort_seconds=cost, extra_parents_ceiling=work)
+        wave *= degree
+        if limit is not None:
+            wave = min(wave, limit - expanded - work)
+            if not wave:
+                break
+    return decision
+
+
 def _certified_final_depth(sizes, depth, finalists, attempts, seconds):
     """Estimate a common layer cap, including launch time, from completed pilots."""
     measured = {row["candidate"]: row for row in attempts if row.get("scope") == "MATCHED_PREFIX"
@@ -7396,8 +7454,23 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         return _keep_dormant_mixed_pull(preset, winner, dict(
             screening, candidates=list(candidates), seconds=monotonic() - started,
             final_round_skipped="NO_ADDITIONAL_COMPARISON"))
+    comparison_deadline = deadline
+    if (preset == "balanced" and final_depth is None and not save_all_states and not admitted_fallback
+            and not product_screen and not reusable and not options.get("retry_direct")
+            and not options.get("fixed_trial") and not options.get("first_probe")
+            and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"):
+        extension = _priced_prefix_extension(screening, winner, finalists, graph.generator_count,
+                                             domain_floor, cap, deadline - monotonic())
+        if extension:
+            screening["prefix_extension"] = extension
+            final_depth = extension["depth"]
+            if final_depth <= len(screening["matched_layer_sizes"]) - 1:
+                return _keep_dormant_mixed_pull(preset, winner, dict(
+                    screening, candidates=list(candidates), seconds=monotonic() - started,
+                    final_round_skipped="EXTENSION_OUTSIDE_REMAINING_WALL"))
+            comparison_deadline -= extension["production_prefix_seconds"]
     selected, final = _compare_execution(
-        graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
+        graph, finalists, preset, comparison_deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),
     )
     if final.get("final_round_skipped") == "RETAINED_EXACT_COUNTS":
