@@ -16,7 +16,7 @@ from .matrix_coordinates import _inverse
 from .physical_coordinates import AffineLayoutPlan, AffineOwnerCost, certify_affine_basis
 
 
-def _space_components(source, budget):
+def _space_components(source, budget, incidence=None):
     """Finest direct sum on which each nonzero label occupies one summand.
 
     A vector chosen from a label image must be in its summand in any such
@@ -71,6 +71,8 @@ def _space_components(source, budget):
                 supports[v] = tuple(i for i, x in enumerate(_matvec(dual, v, p, budget)) if x)
             indices.update(supports[v])
         if indices:
+            if incidence is not None:
+                incidence[frozenset(dual[i] for i in indices)] += 1
             anchor = min(indices)
             first.append(anchor)
             for i in indices:
@@ -143,6 +145,33 @@ def optimal_blocks(groups, costs, budget):
     return tuple(row for j in order for row in next(queues[j])[1]), loss, states
 
 
+def _support_order(components, incidence, costs, budget):
+    """Peel high digits by the number of newly exposed labelled operations.
+
+    A row belongs to a label support iff it does not annihilate the
+    displacement space. Its most significant such row determines the
+    smallest aligned bin holding every transition of that label. A label
+    already exposed on a higher digit incurs no further split-bin cost.
+    This minimizes each immediate exposure, not the global ordering cost.
+    """
+    rows = {row for group, _ in components for row in group}
+    active = dict(incidence)
+    high, counts = [], []
+    while rows:
+        budget.charge(len(rows) + sum(map(len, active)))
+        exposure = Counter()
+        for support, multiplicity in active.items():
+            for row in support:
+                exposure[row] += multiplicity
+        chosen = min(rows, key=lambda row: (exposure[row], row))
+        high.append(chosen)
+        counts.append(exposure[chosen])
+        rows.remove(chosen)
+        active = {support: weight for support, weight in active.items() if chosen not in support}
+    counts.reverse()
+    return tuple(reversed(high)), counts, sum(c*w for c, w in zip(costs[1:], counts, strict=True))
+
+
 def _bound(coordinates, costs, budget):
     n = len(coordinates.M[0])
     total = local = 0
@@ -156,14 +185,36 @@ def _bound(coordinates, costs, budget):
 
 
 def plan_intervals(source, hardware, world, *, objective="aggregate", maximum_work=None,
-                   deadline=None, check=None):
+                   deadline=None, check=None, _space_cache=None):
     n = len(source.basis)
     if hardware.owner_axes or not 0 < n < 64 or not 1 < source.domain < 1 << 64:
         raise ValueError("AFFINE_LAYOUT_NATIVE_DOMAIN")
     budget = _Budget(maximum_work, deadline, check)
+    peel = objective == "support"
+    if peel:
+        objective = "aggregate"
     costs = split_costs(source.domain, source.prime, n, world, objective=objective)
     _, words, lanes, tiles = hardware.axes(n)
-    components = _space_components(source, budget)
+    # The caller scopes this cache to one admission. Never reuse a
+    # decomposition across actions or bypass an explicit work limit.
+    cache = _space_cache if maximum_work is None and _space_cache is not None else {}
+    if cache.get("source") is not source:
+        incidence = Counter()
+        components = _space_components(source, budget, incidence)
+        cache.update(source=source, components=components, incidence=incidence)
+    components = cache["components"]
+    if peel:
+        q, counts, bound = _support_order(components, cache["incidence"], costs, budget)
+        changed = certify_affine_basis(source, q, _budget=budget)
+        actual = _bound(changed, costs, budget)
+        if actual.total != bound:
+            raise ValueError("AFFINE_INTERVAL_SUPPORT_CERTIFICATE")
+        plan = AffineLayoutPlan(changed, q, changed.inverse_transform, (), words, lanes, tiles,
+                                _bound(source, costs, budget), actual, 1,
+                                "GREEDY_HIGH_DIGIT_SUPPORT", hardware.hardware_key)
+        return plan, dict(objective=objective, labels_by_highest_digit=counts,
+                          support_bound=bound, split_costs=costs,
+                          scope="SPLIT_BIN_BOUND_FOR_LABEL_SUPPORTS")
     q, optimum, states = optimal_blocks(components, costs, budget)
     changed = certify_affine_basis(source, q, _budget=budget)
     actual = _bound(changed, costs, budget)
