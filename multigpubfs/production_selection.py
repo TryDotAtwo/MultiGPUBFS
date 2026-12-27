@@ -307,8 +307,13 @@ class LocalPilotResult:
         from copy import deepcopy
         from .execution_selection import confirms_execution
 
-        winner = self._winner(selection, publishing=False)
-        return winner is not None and confirms_execution(deepcopy(selection), winner[2])
+        proof = deepcopy(selection)
+        if proof.get("status") == "COMPLETION_FALLBACK_UNVERIFIED":
+            winner = self._completed_unrated(proof, publishing=False)
+            proof["production_result_source"] = "COMPLETED_UNRATED_LOCAL_PILOT"
+        else:
+            winner = self._winner(proof, publishing=False)
+        return winner is not None and confirms_execution(proof, winner[2])
 
     def _winner(self, selection, *, publishing=True):
         from hashlib import sha256
@@ -373,7 +378,7 @@ class LocalPilotResult:
             raise NativeSelectionError(selection, "COMPLETED_PILOT_COUNTS_INVALID")
         return key, held, report
 
-    def _completed_unrated(self, selection):
+    def _completed_unrated(self, selection, *, publishing=True):
         """Reuse a single completed local trial even if its controls timed out."""
         from hashlib import sha256
         from .execution_selection import _FULL_REASONS
@@ -405,8 +410,11 @@ class LocalPilotResult:
                 or trial.get("rank_geometry") != selection.get("completed_candidate_geometry")
                 or not report.get("bfs_seconds") or report["bfs_seconds"] != trial.get("native_seconds")):
             return None
-        if (digest != report.get("graph_digest") or (held / "states.json").is_symlink()
-                or sha256((held / "states.json").read_bytes()).hexdigest() != report.get("states_sha256")):
+        path = held / "states.json"
+        if not publishing and (not path.is_file() or not report.get("states_sha256")):
+            return None
+        if (digest != report.get("graph_digest") or path.is_symlink()
+                or publishing and sha256(path.read_bytes()).hexdigest() != report.get("states_sha256")):
             raise NativeSelectionError(selection, "COMPLETED_PILOT_COUNTS_INVALID")
         return key, held, report
 
@@ -442,6 +450,8 @@ class LocalPilotResult:
         elif selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED":
             winner = self._completed_unrated(selection)
             if winner is None:
+                if selection.get("final_round_skipped") == "RETAINED_EXACT_COUNTS":
+                    raise NativeSelectionError(selection, "COMPLETED_PILOT_OUTPUT_MISSING")
                 return None
             retained_base = True
         elif measured or retained_base:
@@ -479,7 +489,8 @@ class LocalPilotResult:
             # establishing timing, launch savings or a reusable profile.
             proof["production_result_source"] = "COMPLETED_LOCAL_PILOT"
         if key != selection["selected"] or not confirms_execution(proof, report):
-            if selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED":
+            if (selection.get("status") == "COMPLETION_FALLBACK_UNVERIFIED"
+                    and selection.get("final_round_skipped") != "RETAINED_EXACT_COUNTS"):
                 return None  # Run the selected plan when its pilot cannot attest execution.
             raise NativeSelectionError(selection, "COMPLETED_PILOT_CONTRACT_MISMATCH")
         if self.output.exists():

@@ -30,13 +30,7 @@ def _dependent_columns():
 @pytest.mark.parametrize("world", [3, 5], ids=["low-digit", "opposite-residues"])
 def test_structural_odd_field_owner_and_operator_controls(world):
     graph = _dependent_columns()
-    features = dict.fromkeys((
-        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "bitmap_dense_product_rank_v1",
-        "permutation_bitmap_position_orbits_v1", "segmented_packet_transport_v1",
-        "bitmap_dense_mixed_rank_v1", policy.BITMAP_MIXED_WIDE_ABI, policy.BITMAP_AFFINE_ABI,
-        policy.MATRIX_STRUCTURAL_COORDINATES.capability, policy.BITMAP_AFFINE_SPARSE_ABI,
-        policy.BITMAP_AFFINE_LAYOUT_ABI, policy.BITMAP_AFFINE_CYCLIC_LAYOUT_ABI, FLAG_V2,
-    ), True)
+    features = _features()
     bridge = compile_matrix_structural_bridge(graph, features)
     source = bridge.coordinates
     assert source.domain == 3**5
@@ -90,3 +84,71 @@ def test_structural_odd_field_owner_and_operator_controls(world):
                 assert proposal["crossing_count"] == "UPPER_BOUND"
                 assert before <= expected[0] and after <= expected[1]
             print(f"world={world} physical={before},{after} {proposal['crossing_count']}={expected}")
+
+
+def _features():
+    return dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "bitmap_dense_product_rank_v1",
+        "permutation_bitmap_position_orbits_v1", "segmented_packet_transport_v1",
+        "bitmap_dense_mixed_rank_v1", policy.BITMAP_MIXED_WIDE_ABI, policy.BITMAP_AFFINE_ABI,
+        policy.MATRIX_STRUCTURAL_COORDINATES.capability, policy.BITMAP_AFFINE_SPARSE_ABI,
+        policy.BITMAP_AFFINE_LAYOUT_ABI, policy.BITMAP_AFFINE_CYCLIC_LAYOUT_ABI, FLAG_V2,
+    ), True)
+
+
+def test_odd_structural_program_can_deliver_counts_without_a_speed_comparison(tmp_path):
+    from contextlib import ExitStack
+    from copy import deepcopy
+    from hashlib import sha256
+    from time import monotonic
+    from multigpubfs.execution_selection import _coordinate_recipe_evidence, choose_execution
+    from multigpubfs.production_selection import LocalPilotResult
+
+    graph = _dependent_columns()
+    features = {**_features(), policy.LOCAL_DIRECT_RANK_ABI: True}
+    ordinary = policy.automatic_affine_coordinates(
+        graph, "balanced", features, {}, {}, lambda: [dict(free_bytes=1 << 20)],
+        adapter="matrix-structural", compact_allowed=True, diagnostics={})
+    plans = {entry.recipe.candidate: entry for entry in (ordinary, *ordinary.alternatives)}
+    plan = next(entry for entry in plans.values() if entry.recipe.request
+                and entry.recipe.operator == policy.AFFINE_SPARSE_GENERATION
+                and entry.recipe.frontier_bits == 3 and not entry.recipe.color_control)
+    key, recipe = plan.recipe.candidate, plan.recipe.evidence()
+    domain, cert = plan.rank_domain, plan.recipe.certificate
+    rank = dict(bitmap_coordinate_codec=recipe["coordinate_codec"], bitmap_affine_coordinates=cert,
+                bitmap_affine_sparse_generation=recipe["generation_operator"]["certificate"],
+                bitmap_domain=domain, bitmap_owner_page=0, bitmap_logical_owner=0, bitmap_owner_rows=domain,
+                bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24*((domain + 63)//64),
+                product_route_generators=graph.generator_count, dense_local_direct_rank=True,
+                dense_local_direct_action="mixed", bitmap_frontier="dense",
+                resident_codec="dense-ranked-v1", remote_records_sent=0)
+    sizes = [len(layer) for layer in graph.exact_layers(domain)]
+    report = dict(world=1, segment_memory_by_rank=[rank], graph_digest=graph.digest(),
+                  status="COMPLETE", reason="FRONTIER_EXHAUSTED", layer_sizes=sizes,
+                  states_sha256=sha256(b"[]").hexdigest(), bfs_seconds=0.2)
+    assert _coordinate_recipe_evidence(report, domain, recipe, candidate=key)
+    wrong = deepcopy(report)
+    wrong["segment_memory_by_rank"][0]["bitmap_affine_sparse_generation"]["mode"] = "different"
+    assert _coordinate_recipe_evidence(wrong, domain, recipe, candidate=key) is None
+    with ExitStack() as stack:
+        result = LocalPilotResult(stack, tmp_path / "out")
+
+        def launch(name, target, depth, end):
+            from multigpubfs.process_control import ProfileBudgetExpired
+            if name != key:
+                raise ProfileBudgetExpired("not measured")
+            target.mkdir()
+            (target / "states.json").write_bytes(b"[]")
+            result.capture(name, target, report, layout_graph=graph)
+            return report
+
+        control = plan.recipe.coordinate_control
+        chosen, decision = choose_execution(
+            graph, (control, key), "balanced", monotonic()+60, launch,
+            dense_domains={control: domain, key: domain},
+            dense_recipes={k: plans[k].recipe.evidence() for k in (control, key)},
+            capture_counts=result.confirm_direct_counts, retained_counts=result.can_publish_counts)
+        assert chosen == key and decision["speed_status"] == "UNVERIFIED"
+        assert not result.can_publish_counts(dict(decision, reused=True))
+        assert result.publish(decision) is report
+        assert decision["production_result_source"] == "COMPLETED_UNRATED_LOCAL_PILOT"

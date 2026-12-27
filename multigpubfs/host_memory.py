@@ -86,6 +86,25 @@ HISTORY_TMPFS_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_BYTES"
 HISTORY_TMPFS_CGROUP_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_CGROUP"
 HISTORY_TMPFS_GROUPS_ENV = "MGBFS_SEGMENT_HISTORY_TMPFS_GROUPS"
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
+_SHMEM_POLICY = Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+
+# Match TmpfsHistory::certify. The cgroup guard checks these against live
+# headroom at startup. They are part of the existing native storage contract.
+_TMPFS_RESERVE_FACTOR = 4
+_TMPFS_METADATA_BYTES = 1 << 20
+
+
+def _tmpfs_page_reserve(options):
+    """One partial page per u64 merge level and two live compaction files."""
+    try:
+        policy = _SHMEM_POLICY.read_text().split()
+    except FileNotFoundError:
+        policy = ()
+    if ({"[force]", "[-2]"}.intersection(policy)
+            or any(opt.startswith("huge=") and opt not in {"huge=never", "huge=0"} for opt in options)):
+        return None
+    page = os.sysconf("SC_PAGE_SIZE")
+    return page * (64 + 2) if page > 0 else None
 
 
 def parse_archive_disk_budget(value):
@@ -184,9 +203,8 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
             # Count base-page file storage only when swapping is disabled
             # globally or for the cgroup that allocates these fresh pages.
             swaps = (proc / "swaps").read_text().splitlines()
-            if (not swaps or not swaps[0].startswith("Filename")
-                    or any(option.startswith("huge=") and option not in {"huge=never", "huge=0"}
-                           for option in mount[3])):
+            page_reserve = _tmpfs_page_reserve(mount[3])
+            if not swaps or not swaps[0].startswith("Filename") or page_reserve is None:
                 return None
             try:
                 grouped_identity = _zero_swap_cgroup(proc)
@@ -209,6 +227,7 @@ def cold_history_inventory(scratch, proc=Path("/proc"), *, medium="disk"):
                 namespace = membership = ""
             group = sha256(f"{namespace}:{membership}".encode()).hexdigest() if namespace and membership else None
             result.update(tmpfs_bytes=space, tmpfs_device=device, tmpfs_group=group,
+                          tmpfs_page_reserve_bytes=page_reserve,
                           tmpfs_cgroup_identity=cgroup_identity)
             if grouped_identity is not None:
                 result["tmpfs_grouped_cgroup_identity"] = grouped_identity
@@ -302,14 +321,45 @@ def tmpfs_history_budgets(rank_observations, *, external=False):
     count = len(rows)
     # The quarter of available host/cgroup memory includes both userspace
     # scratch and tmpfs data pages. Leave additional room for file metadata.
-    per_rank = min(row["ram_bytes"] for row in rows) // (4 * count)
+    per_rank = min(row["ram_bytes"] for row in rows) // (_TMPFS_RESERVE_FACTOR * count)
     scratch = min(64 << 20, per_rank // 4)
     volume_share = min(row["tmpfs_bytes"] for row in rows) // (2 * count)
-    files = min(volume_share, per_rank - scratch - (1 << 20)) // (1 << 20) * (1 << 20)
-    if scratch < 1 << 20 or files < 2 << 20:
+    files = min(volume_share, per_rank - scratch - _TMPFS_METADATA_BYTES) // (1 << 20) * (1 << 20)
+    # Older peers omit the reserve and still enforce it at native startup.
+    reserves = [row.get("tmpfs_page_reserve_bytes", 0) for row in rows]
+    if (scratch < 1 << 20 or files < 2 << 20
+            or any(type(reserve) is not int or not 0 <= reserve < files for reserve in reserves)):
         return ()
     return tuple(ColdHistoryBudget(row["directory"], scratch, 0, tmpfs_bytes=files, tmpfs_cgroup_identity=identity)
                  for row in rows)
+
+
+def local_tmpfs_refusal(env, world):
+    """Recheck the exact local request without changing its quota or storage identity."""
+    ram = parse_archive_disk_budget(env.get("MGBFS_SEGMENT_HISTORY_RAM_BYTES"))
+    quota = parse_archive_disk_budget(env.get(HISTORY_TMPFS_ENV))
+    if ram is None or quota is None:
+        raise ValueError("EXACT_HISTORY_LIMIT_REQUIRED")
+    if "MGBFS_SEGMENT_HISTORY_DISK_BYTES" in env:
+        raise ValueError("EXACT_HISTORY_MEDIUM_CONFLICT")
+    path = Path(env["MGBFS_SEGMENT_HISTORY_DIRECTORY"])
+    if not path.is_dir():
+        return "EXACT_HISTORY_TMPFS_DIRECTORY"
+    live = cold_history_inventory(path, medium="tmpfs")
+    if live is None:
+        return "EXACT_HISTORY_TMPFS_UNVERIFIED"
+    expected = env.get(HISTORY_TMPFS_CGROUP_ENV)
+    if expected is not None:
+        # A cgroup guard remains binding when global swap has since been disabled.
+        if expected != live.get("tmpfs_grouped_cgroup_identity"):
+            return "EXACT_HISTORY_TMPFS_CGROUP"
+        if (ram + quota + _TMPFS_METADATA_BYTES) * _TMPFS_RESERVE_FACTOR * world > live["ram_bytes"]:
+            return "EXACT_HISTORY_TMPFS_LIMIT"
+    elif live["tmpfs_cgroup_identity"] is not None:
+        return "EXACT_HISTORY_TMPFS_SWAP"
+    if quota <= live["tmpfs_page_reserve_bytes"] or quota * world > live["tmpfs_bytes"]:
+        return "EXACT_HISTORY_TMPFS_LIMIT"
+    return None
 
 
 def split_archive_history_budget(graph, parent, world):
