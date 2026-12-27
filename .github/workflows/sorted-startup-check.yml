@@ -1,0 +1,17 @@
+name: Sorted startup check
+on:
+  push:
+    branches: ['validation/bfs-sorted-admission-0481ace8a207-check']
+permissions:
+  contents: read
+jobs:
+  sorted:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: |
+          git grep -nE 'automatic_sorted_for_graph|graph-local-plan|_merge_local_sorted_plans|batch_target|1 ?<< ?20' -- 'crates/mgbfs-*/src/*.rs' 'multigpubfs/*.py' 'tests/*sorted*.py' 'tests/*session*.py' | grep -v -E '(cuda|memory_admission.py|test_session_api|sorted_owner_bench|MAX_.*BYTES)' | head -160
+          git grep -nE 'graph-local-plan|_merge_local_sorted_plans|sorted.*admission' -- 'tests/*.py' | head -80
+          git grep -l 'sorted_owner' -- 'cuda/*.cu'
