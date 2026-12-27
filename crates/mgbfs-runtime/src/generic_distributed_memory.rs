@@ -567,61 +567,7 @@ impl GenericDistributedMemoryPlan {
         upper_bound: Option<u64>,
         state_bytes: u32,
     ) -> Result<Self> {
-        let reserve = crate::generic_memory::admission_reserve_bytes()?;
-        let budget = free_bytes
-            .checked_sub(reserve)
-            .ok_or("GENERIC_DISTRIBUTED_HEADROOM")?;
-        let ceiling = upper_bound
-            .unwrap_or(u64::from(MAX_ARENA_CAPACITY))
-            .min(u64::from(MAX_ARENA_CAPACITY)) as u32;
-        if ceiling == 0 {
-            return Err("GENERIC_DISTRIBUTED_EMPTY_BOUND".into());
-        }
-        // Reserve at most a quarter for predictable transport, then admit the
-        // largest history arena with the actual bounded queues included.
-        let ceiling_batch = ceiling
-            .min((1 << 20) / generators.max(1))
-            .min(if crate::generic_gemm::requested()? {
-                (1 << 20) / if state_bytes == 1 { 1 } else { elements.max(1) }
-            } else {
-                u32::MAX
-            })
-            .max(1);
-        let minimum = Self::with_storage(
-            elements,
-            world,
-            shards,
-            1,
-            1,
-            generators,
-            generator_bytes,
-            state_bytes,
-        )?;
-        if minimum.device_bytes > budget {
-            return Err("GENERIC_DISTRIBUTED_NO_CAPACITY".into());
-        }
-        let queue_budget = (budget / 4).max(minimum.transport_bytes());
-        let mut lo = 1;
-        let mut hi = ceiling_batch;
-        while lo < hi {
-            let mid = lo + (hi - lo + 1) / 2;
-            let p = Self::with_storage(
-                elements,
-                world,
-                shards,
-                mid,
-                mid,
-                generators,
-                generator_bytes,
-                state_bytes,
-            )?;
-            if p.transport_bytes() <= queue_budget {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        Self::automatic_storage_fixed_batch(
+        Self::automatic_storage_with_history_memory(
             elements,
             world,
             shards,
@@ -630,7 +576,8 @@ impl GenericDistributedMemoryPlan {
             free_bytes,
             upper_bound,
             state_bytes,
-            lo,
+            1,
+            HistoryMemory::one_history(0),
         )
     }
     pub fn automatic_storage_fixed_batch(
@@ -644,73 +591,18 @@ impl GenericDistributedMemoryPlan {
         state_bytes: u32,
         batch_target: u32,
     ) -> Result<Self> {
-        if batch_target == 0 {
-            return Err("GENERIC_BATCH_TARGET".into());
-        }
-        let reserve = crate::generic_memory::admission_reserve_bytes()?;
-        let budget = free_bytes
-            .checked_sub(reserve)
-            .ok_or("GENERIC_DISTRIBUTED_HEADROOM")?;
-        let ceiling = upper_bound
-            .unwrap_or(u64::from(MAX_ARENA_CAPACITY))
-            .min(u64::from(MAX_ARENA_CAPACITY)) as u32;
-        if ceiling == 0 {
-            return Err("GENERIC_DISTRIBUTED_EMPTY_BOUND".into());
-        }
-        if Self::with_storage(
+        Self::automatic_storage_fixed_batch_with_history_memory(
             elements,
             world,
             shards,
-            1,
-            1,
             generators,
             generator_bytes,
+            free_bytes,
+            upper_bound,
             state_bytes,
-        )?
-        .device_bytes
-            > budget
-        {
-            return Err("GENERIC_DISTRIBUTED_NO_CAPACITY".into());
-        }
-        let mut low = 1;
-        let mut high = ceiling;
-        while low < high {
-            let mid = low + (high - low + 1) / 2;
-            let p = Self::with_storage(
-                elements,
-                world,
-                shards,
-                mid,
-                mid.min(batch_target)
-                    .min(if crate::generic_gemm::requested()? {
-                        (1 << 20) / if state_bytes == 1 { 1 } else { elements.max(1) }
-                    } else {
-                        u32::MAX
-                    }),
-                generators,
-                generator_bytes,
-                state_bytes,
-            )?;
-            if p.device_bytes <= budget {
-                low = mid;
-            } else {
-                high = mid - 1;
-            }
-        }
-        Self::with_storage(
-            elements,
-            world,
-            shards,
-            low,
-            low.min(batch_target)
-                .min(if crate::generic_gemm::requested()? {
-                    (1 << 20) / if state_bytes == 1 { 1 } else { elements.max(1) }
-                } else {
-                    u32::MAX
-                }),
-            generators,
-            generator_bytes,
-            state_bytes,
+            batch_target,
+            1,
+            HistoryMemory::one_history(0),
         )
     }
     fn with_requested_compact_pipeline(self) -> Result<Self> {
@@ -1135,83 +1027,23 @@ impl GenericDistributedMemoryPlan {
         history_layers: u32,
         memory: HistoryMemory,
     ) -> Result<Self> {
-        let reserve = crate::generic_memory::admission_reserve_bytes()?;
-        let budget = free_bytes
-            .checked_sub(reserve)
-            .ok_or("GENERIC_DISTRIBUTED_HEADROOM")?;
-        let ceiling = upper_bound
-            .unwrap_or(u64::from(MAX_ARENA_CAPACITY))
-            .min(u64::from(if history_layers == 3 {
-                MAX_ROLLING_CAPACITY
-            } else {
-                MAX_ARENA_CAPACITY
-            })) as u32;
-        if ceiling == 0 {
-            return Err("GENERIC_DISTRIBUTED_EMPTY_BOUND".into());
-        }
-        // Reserve at most a quarter for predictable transport, then admit the
-        // largest history arena with the actual bounded queues included.
-        let ceiling_batch = ceiling
-            .min((1 << 20) / generators.max(1))
-            .min(if crate::generic_gemm::requested()? {
-                (1 << 20) / if state_bytes == 1 { 1 } else { elements.max(1) }
-            } else {
-                u32::MAX
-            })
-            .max(1);
-        let minimum = Self::with_storage_history(
-            elements,
+        let (mut plans, _, _) = path_queue::admit(
             world,
-            shards,
-            1,
-            1,
-            generators,
-            generator_bytes,
-            state_bytes,
-            history_layers,
-        )?;
-        if memory.required_bytes(&minimum)? > budget {
-            return Err("GENERIC_DISTRIBUTED_NO_CAPACITY".into());
-        }
-        // Keep the prior per-direction queue budget; reclaim the removed copy
-        // for visited and frontier storage instead of increasing the batch.
-        let queue_budget =
-            (budget / if memory.shared_path_queues { 8 } else { 4 }).max(minimum.transport_bytes());
-        let mut lo = 1;
-        let mut hi =
-            minimum.path_batch_ceiling(ceiling_batch, generators, |key| std::env::var(key).ok())?;
-        while lo < hi {
-            let mid = lo + (hi - lo + 1) / 2;
-            let p = Self::with_storage_history(
-                elements,
-                world,
-                shards,
-                mid,
-                mid,
-                generators,
-                generator_bytes,
-                state_bytes,
-                history_layers,
-            )?;
-            if p.transport_bytes() <= queue_budget {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        Self::automatic_storage_fixed_batch_with_history_memory(
             elements,
-            world,
             shards,
             generators,
             generator_bytes,
-            free_bytes,
+            &[free_bytes],
             upper_bound,
             state_bytes,
-            lo,
             history_layers,
             memory,
-        )
+            None,
+            None,
+            false,
+            false,
+        )?;
+        Ok(plans.pop().expect("one memory observation"))
     }
     pub fn automatic_storage_fixed_batch_history(
         elements: u32,
@@ -1310,48 +1142,60 @@ impl GenericDistributedMemoryPlan {
         {
             return Err("GENERIC_DISTRIBUTED_NO_CAPACITY".into());
         }
-        let mut low = 1;
-        let mut high = ceiling;
-        while low < high {
-            let mid = low + (high - low + 1) / 2;
-            let p = Self::with_storage_history(
+        // The GEMM ABI explicitly rejects batch * m > 2^20 in
+        // mgbfs_generic_gemm_create. Here a byte permutation has m = 1.
+        // With only the element count, keep the safe upper bound m <= elements.
+        let target = if crate::generic_gemm::requested()? {
+            batch_target.min((1 << 20) / if state_bytes == 1 { 1 } else { elements })
+        } else {
+            batch_target
+        };
+        let build = |rows: u32| {
+            Self::with_storage_history(
                 elements,
                 world,
                 shards,
-                mid,
-                mid.min(batch_target)
-                    .min(if crate::generic_gemm::requested()? {
-                        (1 << 20) / if state_bytes == 1 { 1 } else { elements.max(1) }
-                    } else {
-                        u32::MAX
-                    }),
+                rows,
+                rows.min(target),
                 generators,
                 generator_bytes,
                 state_bytes,
                 history_layers,
-            )?;
-            if memory.required_bytes(&p)? <= budget {
+            )
+        };
+        let mut low = 1;
+        let mut high = ceiling;
+        while low < high {
+            let mid = low + (high - low + 1) / 2;
+            // The validated one-parent plan is always feasible. A large
+            // midpoint can overflow queue indices even when a smaller
+            // solution fits. Only monotone size failures can lower high.
+            let fits = match build(mid).and_then(|plan| memory.required_bytes(&plan)) {
+                Ok(bytes) => bytes <= budget,
+                Err(err)
+                    if matches!(
+                        err.as_str(),
+                        "GENERIC_QUEUE_INDEX_RANGE"
+                            | "GENERIC_DISTRIBUTED_BYTES_OVERFLOW"
+                            | "GENERIC_HISTORY_ADMISSION_BYTES"
+                            | "GENERIC_ROLLING_BYTES"
+                            | "NATIVE_PATH_DUAL_ARENA_BYTES"
+                            | "GEMM_WORKSPACE_OVERFLOW"
+                            | "SEGMENT_PACKET_RING_TRANSPORT_BYTES"
+                            | "GENERIC_LOOKAHEAD_TRANSPORT_BYTES"
+                    ) =>
+                {
+                    false
+                }
+                Err(err) => return Err(err),
+            };
+            if fits {
                 low = mid;
             } else {
                 high = mid - 1;
             }
         }
-        Self::with_storage_history(
-            elements,
-            world,
-            shards,
-            low,
-            low.min(batch_target)
-                .min(if crate::generic_gemm::requested()? {
-                    (1 << 20) / if state_bytes == 1 { 1 } else { elements.max(1) }
-                } else {
-                    u32::MAX
-                }),
-            generators,
-            generator_bytes,
-            state_bytes,
-            history_layers,
-        )
+        build(low)
     }
     pub fn with_sorted_admission(
         mut self,
@@ -1449,9 +1293,37 @@ impl GenericDistributedMemoryPlan {
         banks: u32,
         lanes: u32,
     ) -> Result<Self> {
-        if batch_target == 0 {
-            return Err("SORTED_BATCH_TARGET".into());
-        }
+        Self::sorted_for_inventory(
+            graph,
+            device,
+            world,
+            shards,
+            generator_bytes,
+            free,
+            upper,
+            bytes,
+            Some(batch_target),
+            banks,
+            lanes,
+            None,
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn sorted_for_inventory(
+        graph: &mgbfs_core::graph_definition::GraphDefinitionV2,
+        device: i32,
+        world: u32,
+        shards: u32,
+        generator_bytes: u64,
+        free: u64,
+        upper: Option<u64>,
+        bytes: u32,
+        batch: Option<u32>,
+        banks: u32,
+        lanes: u32,
+        thread_slots: Option<u64>,
+    ) -> Result<Self> {
         let budget = free
             .checked_sub(crate::generic_memory::admission_reserve_bytes()?)
             .ok_or("SORTED_ADMISSION_HEADROOM")?;
@@ -1462,35 +1334,76 @@ impl GenericDistributedMemoryPlan {
             } else {
                 MAX_ARENA_CAPACITY
             })) as u32;
-        if ceiling == 0 {
-            return Err("SORTED_EMPTY_BOUND".into());
-        }
-        let candidate = |cap: u32| -> Result<Self> {
-            Self::with_storage_history(
+        let generators = graph.generator_count() as u32;
+        let candidate = |capacity: u32, width: u32| -> Result<Self> {
+            let base = Self::with_storage_history(
                 graph.start.len() as u32,
                 world,
                 shards,
-                cap,
-                cap.min(batch_target),
-                graph.generator_count() as u32,
+                capacity,
+                width,
+                generators,
                 generator_bytes,
                 bytes,
                 banks,
-            )?
-            .with_sorted_for_graph(graph, device, lanes)
+            )?;
+            // generic_sorted_native.cu checks the entire shard address
+            // space, even when a compact packet shares capacity.
+            if u64::from(world) * u64::from(shards) * u64::from(base.queue_capacity)
+                >= i32::MAX as u64
+            {
+                return Err("GENERIC_QUEUE_INDEX_RANGE".into());
+            }
+            base.with_sorted_for_graph(graph, device, lanes)
         };
-        if candidate(1)?.device_bytes > budget {
+        // One nominal generation wave is an ordering hint, never a limit.
+        // Actual occupancy and skew need a running kernel to be observed.
+        let pivot = thread_slots
+            .filter(|&n| n > 0 && generators > 0)
+            .and_then(|n| u32::try_from(n.div_ceil(u64::from(generators))).ok());
+        let fits = |capacity: u32, width: u32| -> Result<bool> {
+            // OwnerShape asks for the carry graph before validating its
+            // shared pool. For a power-of-two page the carry span is twice
+            // max(page, next_power_of_two(capacity)). Reject a provably
+            // oversized span before CUDA would return InvalidValue from
+            // generic_sorted_disjoint_carry_shape, obscuring smaller fits.
+            if 2 * u64::from(capacity).next_power_of_two() > i32::MAX as u64 {
+                return Ok(false);
+            }
+            match candidate(capacity, width) {
+                Ok(plan) => Ok(plan.device_bytes <= budget),
+                Err(error)
+                    if matches!(
+                        error.as_str(),
+                        "GENERIC_QUEUE_INDEX_RANGE"
+                            | "SORTED_POOL_INDEX_RANGE"
+                            | "GEMM_BATCH_EXCEEDS_ADMISSION"
+                            | "GENERIC_DISTRIBUTED_BYTES_OVERFLOW"
+                            | "GEMM_WORKSPACE_OVERFLOW"
+                            | "SORTED_PLAN_BYTES"
+                    ) =>
+                {
+                    Ok(false)
+                }
+                // A CUDA query or ABI failure is not evidence that a smaller
+                // request would work. Preserve the original error.
+                Err(error) => Err(error),
+            }
+        };
+        let (capacity, width) = sorted_admission::choose(
+            ceiling,
+            upper == Some(u64::from(ceiling)),
+            batch,
+            pivot,
+            fits,
+        )?;
+        // Re-price the selected, integer shape. Never interpolate across
+        // queue rounding, power-of-two run pools or an opaque CUB workspace.
+        let plan = candidate(capacity, width)?;
+        if plan.device_bytes > budget {
             return Err("SORTED_ADMISSION_NO_CAPACITY".into());
         }
-        let (mut low, mut high) = (1, ceiling);
-        while low < high {
-            let mid = low + (high - low + 1) / 2;
-            match candidate(mid) {
-                Ok(p) if p.device_bytes <= budget => low = mid,
-                _ => high = mid - 1,
-            }
-        }
-        candidate(low)
+        Ok(plan)
     }
     pub(crate) fn with_generator_count(&self, generators: u32) -> Result<Self> {
         let mut expected = Self::with_storage_history_layout(
@@ -1565,49 +1478,16 @@ pub fn heterogeneous_plans(
     upper: Option<u64>,
     state_bytes: u32,
 ) -> Result<(Vec<GenericDistributedMemoryPlan>, Vec<u64>)> {
-    if free.is_empty() || free.len() > 128 {
-        return Err("GENERIC_HETEROGENEOUS_WORLD".into());
-    }
-    let world = free.len() as u32;
-    let mut admitted = Vec::new();
-    for &bytes in free {
-        admitted.push(GenericDistributedMemoryPlan::automatic_storage(
-            elements,
-            world,
-            shards,
-            generators,
-            generator_bytes,
-            bytes,
-            upper,
-            state_bytes,
-        )?);
-    }
-    let batch = admitted.iter().map(|p| p.batch).min().unwrap();
-    let mut plans = Vec::new();
-    for &bytes in free {
-        plans.push(GenericDistributedMemoryPlan::automatic_storage_fixed_batch(
-            elements,
-            world,
-            shards,
-            generators,
-            generator_bytes,
-            bytes,
-            upper,
-            state_bytes,
-            batch,
-        )?);
-    }
-    let total: u64 = plans.iter().map(|p| u64::from(p.capacity)).sum();
-    let mut cuts = vec![0];
-    let mut cumulative = 0u64;
-    for p in &plans {
-        cumulative += u64::from(p.capacity);
-        cuts.push(
-            ((u128::from(cumulative) * (1u128 << 32) + u128::from(total) - 1) / u128::from(total))
-                as u64,
-        );
-    }
-    Ok((plans, cuts))
+    heterogeneous_plans_history(
+        elements,
+        shards,
+        generators,
+        generator_bytes,
+        free,
+        upper,
+        state_bytes,
+        1,
+    )
 }
 
 pub fn heterogeneous_plans_history(
@@ -1666,57 +1546,24 @@ pub(crate) fn heterogeneous_plans_with_history_memory(
     state_bytes: u32,
     history_layers: u32,
     memory: HistoryMemory,
-    dense_batch: Option<u32>,
+    batch: Option<u32>,
 ) -> Result<(Vec<GenericDistributedMemoryPlan>, Vec<u64>)> {
-    if free.is_empty() || free.len() > 128 {
-        return Err("GENERIC_HETEROGENEOUS_WORLD".into());
-    }
-    let world = free.len() as u32;
-    let mut admitted = Vec::new();
-    for &bytes in free {
-        admitted.push(
-            GenericDistributedMemoryPlan::automatic_storage_with_history_memory(
-                elements,
-                world,
-                shards,
-                generators,
-                generator_bytes,
-                bytes,
-                upper,
-                state_bytes,
-                history_layers,
-                memory,
-            )?,
-        );
-    }
-    // A fixed dense frontier uses its own resident planes. The provisional
-    // HASH arena is an output of admission, not a user capacity request.
-    // For a larger tile, pay for all queues first and re-solve that arena
-    // for every rank. Compute owner cuts from these final capacities.
-    let automatic = admitted.iter().map(|p| p.batch).min().unwrap();
-    let batch = dense_batch.map_or(automatic, |wanted| automatic.max(wanted));
-    let mut plans = Vec::new();
-    for &bytes in free {
-        plans.push(
-            GenericDistributedMemoryPlan::automatic_storage_fixed_batch_with_history_memory(
-                elements,
-                world,
-                shards,
-                generators,
-                generator_bytes,
-                bytes,
-                upper,
-                state_bytes,
-                batch,
-                history_layers,
-                memory,
-            )?,
-        );
-    }
-    if batch > automatic && plans.iter().any(|p| p.batch != batch) {
-        return Err("REQUESTED_BATCH_EXCEEDS_ADMISSION".into());
-    }
-    let cuts = owner_cuts_for_plans(&plans);
+    let (plans, cuts, _) = path_queue::admit(
+        free.len() as u32,
+        elements,
+        shards,
+        generators,
+        generator_bytes,
+        free,
+        upper,
+        state_bytes,
+        history_layers,
+        memory,
+        None,
+        batch,
+        false,
+        false,
+    )?;
     Ok((plans, cuts))
 }
 
@@ -1734,7 +1581,9 @@ fn owner_cuts_for_plans(plans: &[GenericDistributedMemoryPlan]) -> Vec<u64> {
     cuts
 }
 
-#[cfg(any(all(feature = "cuda", target_os = "linux"), test))]
+#[cfg(any(feature = "cuda", test))]
+mod sorted_admission;
+
 pub(crate) mod path_queue;
 
 #[cfg(test)]
