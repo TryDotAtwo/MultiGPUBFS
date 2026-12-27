@@ -23,7 +23,26 @@ mod structural;
 pub(crate) use packed::PackedAffine;
 // Ambient physical width is independent of the compressed scalar rank width.
 const MAX_WIDTH: usize = 256;
+// CUDA bounds each final absolute offset in permutation_bitmap.cuh and
+// bitmap_affine_parent.cuh. The limit counts u64 words, including the header.
 const MAX_PROGRAM: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProgramMode {
+    Auto,
+    Delta,
+}
+
+impl ProgramMode {
+    // Length is the historical compatibility rule only. An explicit trial
+    // must produce the measured format or report that it cannot be lowered.
+    fn legacy_tagged(self, plan: &AffineRank, delta_words: usize) -> Option<Vec<u64>> {
+        match self {
+            Self::Auto => plan.transition_program().filter(|v| v.len() <= delta_words),
+            Self::Delta => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 enum Physical {
@@ -298,6 +317,23 @@ fn insert(
 }
 
 impl AffineRank {
+    pub(crate) fn program_mode(
+        value: Option<&std::ffi::OsStr>,
+        binary: bool,
+        sparse: bool,
+    ) -> Result<ProgramMode, &'static str> {
+        if binary && sparse {
+            return Err("BITMAP_AFFINE_GENERATION_OPTIONS_CONFLICT");
+        }
+        match value {
+            None => Ok(ProgramMode::Auto),
+            Some(v) if v == "auto" => Ok(ProgramMode::Auto),
+            Some(v) if v == "delta" && (binary || sparse) => Ok(ProgramMode::Delta),
+            Some(v) if v == "delta" => Err("BITMAP_AFFINE_DELTA_REQUIRES_GENERATOR"),
+            _ => Err("BITMAP_AFFINE_PROGRAM_OPTION"),
+        }
+    }
+
     pub(crate) fn requested() -> Result<Option<&'static str>, &'static str> {
         match std::env::var("MGBFS_DENSE_AFFINE_COORDINATES").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => Ok(None),
@@ -1599,6 +1635,14 @@ mod tests {
         assert!(!compiled.mixed);
         assert_eq!(compiled.words, vec![1, 2, 4, 1, 0]);
         assert_eq!(compiled.describe(&plan)["mode"], "xor-masks-v1");
+        let forced = plan.compile_binary(ProgramMode::Delta).unwrap();
+        assert!(forced.mixed);
+        assert_eq!(forced.describe(&plan)["mode"], "binary-delta-rows-v1");
+        for code in 0..plan.size() {
+            for label in 0..graph.generator_names.len() {
+                assert_eq!(binary_step(&forced, label, code), code ^ compiled.words[label]);
+            }
+        }
         let q = vec![vec![1, 0, 0], vec![0, 1, 1], vec![0, 0, 1]];
         let changed = plan
             .clone()
@@ -1641,6 +1685,101 @@ mod tests {
             "tagged-affine-v1"
         );
     }
+    #[test]
+    fn delta_program_request_obeys_decoder_and_program_limits() {
+        use std::ffi::OsStr;
+
+        let delta = Some(OsStr::new("delta"));
+        let auto = Some(OsStr::new("auto"));
+        for value in [None, auto] {
+            assert_eq!(
+                AffineRank::program_mode(value, false, false),
+                Ok(ProgramMode::Auto)
+            );
+        }
+        assert_eq!(
+            AffineRank::program_mode(delta, false, false),
+            Err("BITMAP_AFFINE_DELTA_REQUIRES_GENERATOR")
+        );
+        assert_eq!(
+            AffineRank::program_mode(delta, true, true),
+            Err("BITMAP_AFFINE_GENERATION_OPTIONS_CONFLICT")
+        );
+        assert_eq!(
+            AffineRank::program_mode(Some(OsStr::new("unknown")), true, false),
+            Err("BITMAP_AFFINE_PROGRAM_OPTION")
+        );
+
+        // Each label adds an offset and two counts (or bias and count).
+        // Reset adds a single changed row in GF(2), or one bias, row and
+        // coefficient for prime delta. Identity labels add nothing else.
+        for binary in [true, false] {
+            let mode = AffineRank::program_mode(delta, binary, !binary).unwrap();
+            assert_eq!(mode, ProgramMode::Delta);
+            let (prime, resets, words) = if binary {
+                (2, 2, 4 + 2 * 2)
+            } else {
+                (3, 1, 5 + 2 * 3)
+            };
+            let labels = (MAX_PROGRAM - words) / 3;
+            let graph = make_graph(
+                vec![1],
+                GraphAction::Matrix {
+                    rows: 1,
+                    cols: 1,
+                    generators: (0..labels)
+                        .map(|i| MatrixGeneratorV2 {
+                            matrix: vec![i64::from(i >= resets)],
+                            modulo: prime,
+                        })
+                        .collect(),
+                },
+            );
+            graph.validate().unwrap();
+            let mut plan = AffineRank::compile(&graph, "matrix").unwrap();
+            let check = |receipt: serde_json::Value, step: &dyn Fn(usize, u64) -> u64| {
+                assert_eq!(receipt["program_words"], MAX_PROGRAM);
+                assert_eq!(receipt["original_generators"], labels);
+                for code in 0..plan.size() {
+                    let state = plan.unrank(code).unwrap();
+                    // Check both distinct actions and the final offset.
+                    for label in [0, resets, labels - 1] {
+                        let child = graph.successor(&state, label).unwrap();
+                        assert_eq!(plan.unrank(step(label, code)).unwrap(), child);
+                    }
+                }
+            };
+            if binary {
+                let p = plan.compile_binary(mode).unwrap();
+                assert_eq!(p.describe(&plan)["mode"], "binary-delta-rows-v1");
+                check(p.describe(&plan), &|label, code| binary_step(&p, label, code));
+            } else {
+                let p = plan.compile_sparse(mode).unwrap();
+                assert_eq!(p.describe(&plan)["mode"], "prime-delta-rows-v1");
+                check(p.describe(&plan), &|label, code| sparse::step(&p, label, code));
+            }
+
+            // One additional identity would exceed the decoder's bound.
+            // The smaller historical program still fits, but cannot replace
+            // an explicitly requested representation.
+            plan.move_linear.push(vec![vec![1]]);
+            plan.move_deltas.push(vec![0]);
+            if binary {
+                assert_eq!(plan.binary_program().unwrap().words[0], PROGRAM_TAG);
+                assert_eq!(
+                    plan.compile_binary(mode).err(),
+                    Some("BITMAP_AFFINE_BINARY_PROGRAM_LIMIT")
+                );
+            } else {
+                assert_eq!(plan.sparse_program().unwrap().words[0], PROGRAM_TAG);
+                assert_eq!(
+                    plan.compile_sparse(mode).err(),
+                    Some("BITMAP_AFFINE_SPARSE_PROGRAM_LIMIT")
+                );
+            }
+        }
+    }
+
     fn independent_phase_fixture(p: usize, blocks: usize, periodic: bool) -> GraphDefinitionV2 {
         let n = p * if periodic { 2 } else { 1 };
         let mut start = Vec::new();

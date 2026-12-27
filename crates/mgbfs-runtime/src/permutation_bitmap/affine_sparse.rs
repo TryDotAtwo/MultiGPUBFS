@@ -1,5 +1,5 @@
 //! Bounded exact sparse GF(p) steps, independent of the physical rank codec.
-use super::{AffineRank, MAX_PROGRAM};
+use super::{AffineRank, ProgramMode, MAX_PROGRAM};
 
 pub(super) const TAG: u64 = u64::MAX - 2;
 
@@ -33,7 +33,12 @@ impl AffineRank {
         }
     }
 
-    pub(crate) fn sparse_program(&self) -> Result<SparseProgram, &'static str> {
+    #[cfg(test)]
+    pub(super) fn sparse_program(&self) -> Result<SparseProgram, &'static str> {
+        self.compile_sparse(ProgramMode::Auto)
+    }
+
+    pub(crate) fn compile_sparse(&self, mode: ProgramMode) -> Result<SparseProgram, &'static str> {
         if matches!(
             self.physical,
             super::Physical::Residue | super::Physical::ResidueSpan | super::Physical::Quadratic(_)
@@ -105,18 +110,14 @@ impl AffineRank {
             nonzero_coefficients.push(coefficients);
             moves.push((biases, rows));
         }
-        // A flag certifies the compiler, not a particular executed encoding.
-        // Preserve the smaller historical tagged program, including exact ties.
-        if let Some(full) = self.transition_program() {
-            if full.len() <= words {
-                return Ok(SparseProgram {
-                    words: full,
-                    changed_rows,
-                    nonzero_biases,
-                    nonzero_coefficients,
-                    mode: "tagged-affine-v1",
-                });
-            }
+        if let Some(full) = mode.legacy_tagged(self, words) {
+            return Ok(SparseProgram {
+                words: full,
+                changed_rows,
+                nonzero_biases,
+                nonzero_coefficients,
+                mode: "tagged-affine-v1",
+            });
         }
         if words > MAX_PROGRAM {
             return Err("BITMAP_AFFINE_SPARSE_PROGRAM_LIMIT");

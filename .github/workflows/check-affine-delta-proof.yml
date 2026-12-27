@@ -1,0 +1,23 @@
+name: Check affine program lowering
+on:
+  push:
+    branches: ['validation/bfs-affine-program-4dc8f456e45e']
+
+permissions:
+  contents: read
+jobs:
+  lowering:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify original actions, reported modes, CPU decoding and program limits
+        run: |
+          cargo test --locked -p mgbfs-runtime --lib -- \
+            delta_program_request_obeys_decoder_and_program_limits \
+            binary_translations_use_original_masks_and_layout_without_losing_labels \
+            prime_sparse_rows_match_original_actions_layers_labels_and_layout
+      - name: Type-check the CUDA runtime and key-info path without linking or running device code
+        run: MGBFS_CUDA_LIB_DIR="$PWD/cuda" cargo check --locked -p mgbfs-cli --features cuda
