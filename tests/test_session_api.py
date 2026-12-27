@@ -2771,6 +2771,11 @@ def test_public_phase_catalog_passes_and_executes_the_concrete_materialized_reci
                     and recipe.route_geometry == "requested"
                     and recipe.owner_layout == "cyclic"  # This inventory has no mixed-interval ABI.
                     and (recipe.operator is None or features.get(recipe.operator.capability) is True)
+                    # A legacy decoder can choose delta internally, but
+                    # cannot promise a particular lowering on request.
+                    and (recipe.operator not in (memory_admission.AFFINE_BINARY_DELTA_GENERATION,
+                                                memory_admission.AFFINE_SPARSE_DELTA_GENERATION)
+                         or features.get(memory_admission.BITMAP_AFFINE_DELTA_ABI) is True)
                     and (grouped or recipe.expansion == "push")}
         assert set(recipes) == expected
         assert recipes[selected]["generation"] == ("direct" if binary or sparse or colors_archive else "materialized")
