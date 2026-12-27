@@ -89,10 +89,10 @@ def classify(data):
   return 'RUNTIME_DRIVER_COMPATIBILITY_FAILED','Driver API sees GPUs, but CUDA runtime reports insufficient-driver error 35. A lower minor API version alone does not prove incompatibility.'
  if runtime_count.get('code') not in (None,0):return 'RUNTIME_DEVICE_QUERY_FAILED','CUDA runtime device query failed: '+runtime_count.get('description',str(runtime_count.get('code')))
  if r.get('visible_devices')!=count:return 'DRIVER_RUNTIME_DEVICE_COUNT_MISMATCH','Driver and runtime report different visible GPU counts.'
- return 'DRIVER_RUNTIME_READY','Driver and runtime both initialize and agree on the visible GPU count. Native kernels/NCCL are checked separately.'
+ return 'DRIVER_RUNTIME_READY','Driver and runtime agree on the visible GPU count. Device contexts, kernels and NCCL are untested.'
 
 def probe(output=None):
- data={'schema':1,'scope':'read-only driver/runtime evidence, not a kernel or NCCL test','environment':{k:os.environ[k] for k in ('CUDA_VISIBLE_DEVICES','CUDA_DEVICE_ORDER','LD_LIBRARY_PATH','LD_PRELOAD') if k in os.environ},'scheduler_variables_present':[k for k in ('SLURM_JOB_ID','SLURM_JOB_GPUS','PBS_JOBID','LSB_JOBID') if k in os.environ]}
+ data={'schema':1,'device_context_status':'UNTESTED','scope':'read-only driver/runtime enumeration','environment':{k:os.environ[k] for k in ('CUDA_VISIBLE_DEVICES','CUDA_DEVICE_ORDER','LD_LIBRARY_PATH','LD_PRELOAD') if k in os.environ},'scheduler_variables_present':[k for k in ('SLURM_JOB_ID','SLURM_JOB_GPUS','PBS_JOBID','LSB_JOBID') if k in os.environ]}
  def save():
   if output is not None:
    temporary=Path(output).with_suffix('.tmp')
