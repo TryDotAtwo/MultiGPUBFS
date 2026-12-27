@@ -1,21 +1,18 @@
 {
   "mode": "portability",
-  "parent": "7750562cd533708f39cee413b7059ecbcff3efaf",
-  "expires": 1798371767,
-  "source": "23b1bb64b8cd77229bae34420f1b6196eb291316",
+  "parent": "034112e298c5a91103f2ef0a92a95d02a40f1be0",
+  "expires": 1798382701,
+  "source": "bbbe6ad37a237e30c956d0701b291e0658e84fb2",
   "tag": "native-runtime-universal-20261227-r52098307262",
-  "wheel": "multigpubfs-0.2.0.dev89-py3-none-any.whl",
-  "wheel_sha256": "d7a584ba124eeb2c2c525a2ebe6c043ae5162dcb3940eb33987ed5a553dc351f",
-  "gpus": 1,
+  "wheel": "multigpubfs-0.2.0.dev90-py3-none-any.whl",
+  "wheel_sha256": "a42b4c460307cf1c7b311718058e3c504bb6cbcfce3bdfaf3e252a74ddad83c2",
+  "gpus": 5,
   "cases": [
-    "perm"
+    "wide"
   ],
-  "seconds": 1500,
-  "allocation_usd": "1",
-  "available_usd": "6.48",
-  "lease_seconds": 2880,
-  "full_runtime_api": true,
-  "rejected_offers": [
-    67917717
-  ]
+  "seconds": 2400,
+  "allocation_usd": "2.5",
+  "available_usd": "5.48",
+  "lease_seconds": 3780,
+  "full_runtime_api": true
 }
