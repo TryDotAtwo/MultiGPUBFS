@@ -1373,15 +1373,21 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
         limits = dict(maximum_dimension=256, maximum_work=2_000_000, deadline=deadline)
         bridge = None
         if adapter == "matrix-structural":
-            from .matrix_native_bridge import compile_matrix_structural_bridge
+            from .matrix_native_bridge import FLAG_V2, compile_matrix_structural_bridge
+            plain = (cache or {}).get("matrix")
             bridge = compile_matrix_structural_bridge(
-                graph, capabilities, deadline=deadline, require_dense_domain=False)
+                graph, capabilities, deadline=deadline, require_dense_domain=False,
+                maximum_work=None if capabilities.get(FLAG_V2) is True else limits["maximum_work"],
+                _canonical=plain[0] if isinstance(plain, tuple) else None)
             if bridge is not None:
                 if bridge.graph_digest != graph.digest():
                     raise ValueError("MATRIX_STRUCTURAL_GRAPH_BINDING")
                 bridge.native_environment(env)
             coordinates = None if bridge is None else bridge.coordinates
         elif adapter == "matrix":
+            from .matrix_native_bridge import FLAG_V2
+            if capabilities.get(FLAG_V2) is True:
+                limits["maximum_work"] = None
             coordinates = compile_matrix_coordinates(graph, precompress=False, **limits)
         elif adapter == "matrix-quadratic":
             from .matrix_residue import compile_quadratic_projection

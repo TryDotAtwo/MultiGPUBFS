@@ -469,7 +469,14 @@ impl AffineCoordinates {
         if width == 0 || graph.generator_names.is_empty() {
             return Err("BITMAP_AFFINE_DIMENSION_LIMIT");
         }
-        let mut budget = Budget(MAX_WORK);
+        // v2 matrix codecs close finite subspaces by dimension. The
+        // caller owns the query deadline. Keep checked machine arithmetic
+        // and actual shape/program/descriptor bounds, never truncate a flag.
+        let mut budget = Budget(if matches!(adapter, "matrix" | "matrix-structural") {
+            usize::MAX
+        } else {
+            MAX_WORK
+        });
         if adapter == "matrix-structural" {
             return structural::compile(graph, &mut budget);
         }

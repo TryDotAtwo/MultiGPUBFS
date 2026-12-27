@@ -1,0 +1,53 @@
+name: Matrix seed flag cross-compiler check
+on:
+  push:
+    branches: ['validation/bfs-matrix-7aa6e9e0e26c']
+    paths: ['.github/workflows/matrix-seed-validation.yml']
+permissions:
+  contents: read
+jobs:
+  bridge:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check structural ABI and advertised role
+        run: |
+          git grep -lE 'maximum_basis_work|MATRIX_STRUCTURAL|matrix_structural_bridge|NO_COMMON_UNITRIANGULAR_FLAG' -- 'tests/*.py' | sed 's/^/CONSUMER /'
+          rustfmt --edition 2021 --config skip_children=true crates/mgbfs-runtime/src/permutation_bitmap/matrix_structural.rs crates/mgbfs-runtime/src/permutation_bitmap/affine.rs crates/mgbfs-runtime/src/permutation_bitmap/affine_packed.rs crates/mgbfs-cli/src/main.rs
+          git diff -- crates/mgbfs-runtime/src/permutation_bitmap/matrix_structural.rs crates/mgbfs-runtime/src/permutation_bitmap/affine.rs crates/mgbfs-runtime/src/permutation_bitmap/affine_packed.rs crates/mgbfs-cli/src/main.rs
+      - name: Check all labelled edges and compile the installed catalogue proposal
+        run: |
+          python3 -m pip install -q numpy
+          python3 -u - <<'PY'
+          import json, runpy, os
+          test = runpy.run_path("tests/test_matrix_seed_flag.py")
+          graph, bridge = test["check_seed_flag"]()
+          plan, cache, status = test["seed_catalogue"](graph,v2=False)
+          print("LEGACY",plan is not None,status.get("reason"),status.get("detail"))
+          print("CERTIFIED",bridge.coordinates.matrix_structure.basis_search,len(bridge.coordinates.origin),bridge.coordinates.domain,len(bridge.device_metadata))
+          with open(os.environ['RUNNER_TEMP']+'/proof.json','w') as f:
+              json.dump(dict(graph=graph.to_dict(),certificate=bridge.certificate(),words=bridge.device_metadata),f)
+          PY
+      - name: Compare native output, original BFS and the Python descriptor
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path("crates/mgbfs-runtime/src/permutation_bitmap/affine.rs")
+          anchor = '    fn check_host_bridge_fixture('
+          extra = '''
+              #[test]
+              fn structural_matrix_seed_flag_cross_compiler() {
+                  let data: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("RUNNER_TEMP"),"/proof.json"))).unwrap();
+                  let graph: GraphDefinitionV2 = serde_json::from_value(data["graph"].clone()).unwrap();
+                  let plan = compare_original(&graph, "matrix-structural", 9);
+                  assert_eq!(plan.describe(),data["certificate"]);
+                  assert_eq!(serde_json::json!(plan.device_layout().1),data["words"]);
+              }
+          '''
+          assert anchor in src.read_text()
+          src.write_text(src.read_text().replace(anchor,extra+anchor))
+          PY
+          cargo test --locked -p mgbfs-runtime --lib structural_matrix_seed_flag_cross_compiler
