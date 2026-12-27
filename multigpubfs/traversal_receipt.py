@@ -750,8 +750,16 @@ def write_terminal_evidence(directory, text):
 
 
 def archive_commit_timestamps(reports, layer_count):
-    """Build an aligned timestamp series only from complete rank observations."""
-    series = [report.get("archive_layer_committed_seconds") for report in reports]
+    return _rank_elapsed_envelope(reports, layer_count, "archive_layer_committed_seconds")
+
+
+def _rank_elapsed_envelope(reports, layer_count, field):
+    """Maximum cumulative elapsed time, with each rank using its own origin.
+
+    This is not a synchronized host timestamp. The slowest rank may change
+    between commits. Summing per-layer maxima would double count stalls.
+    """
+    series = [report.get(field) for report in reports]
     if not series or any(not isinstance(row, list) or len(row) != layer_count for row in series):
         return None
     from math import isfinite
@@ -804,6 +812,12 @@ def merge_rank_traversal(reports, snapshots, config, *, error_prefix, segmented,
         setup_seconds=max(part["setup_seconds"] for part in reports),
         states_sha256=hashlib.sha256(json.dumps(states).encode()).hexdigest(),
     )
+    # Never pass rank zero's private clock to the joint selector. Incomplete
+    # timing disables pace inference but does not invalidate exact counts.
+    result.pop("layer_committed_seconds", None)
+    elapsed = _rank_elapsed_envelope(reports, len(first["layer_sizes"]), "layer_committed_seconds")
+    if elapsed and all(r["layer_committed_seconds"][-1] <= r["bfs_seconds"] for r in reports):
+        result["layer_committed_seconds"] = elapsed
     archive_times = archive_commit_timestamps(reports, len(first["layer_sizes"]))
     if archive_times is None:
         result.pop("archive_layer_committed_seconds", None)
