@@ -1,7 +1,7 @@
 """Resident generic ranks. CPU handles only job boundaries, never BFS states."""
 import contextlib,json,os,subprocess,tempfile,time
 from pathlib import Path
-from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired
+from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget, profile_timeout, startup_timeout
 from .pilot_timing import ControlTimes, ensure_time
 _active=None
 _NEAREST_CANCEL_GRACE_SECONDS=5
@@ -310,6 +310,42 @@ def resident_inventory(workers, env, seconds, *, failure="GENERIC_SESSION_INVENT
     return [job.response["result"] for job in jobs]
 
 
+def _control_end(seconds):
+ # Stamp before resolving workers or reading the inventory. profile_timeout
+ # can shorten the transport's RPC deadline, never extend its caller's.
+ return time.monotonic()+profile_timeout(seconds)
+
+
+def _control_group(pool, command, requests, env, end, error):
+ """Submit a single collective control phase and use one shared deadline.
+
+ A completed capacity rejection is reusable only after all peers reply.
+ An unfinished group can still access the caller's temporary files. Retire
+ that generation before returning a timeout to the selector.
+ """
+ jobs=[]
+ started=time.monotonic()
+ try:
+  for worker,args in requests:
+   if time.monotonic()>=end:
+    if not jobs:raise ProfileBudgetExpired('AUTOTUNE_STARTUP_DEADLINE')
+    raise subprocess.TimeoutExpired('generic resident job',end-started)
+   jobs.append(worker.submit(command,args,env))
+  refusal=None
+  for job in jobs:
+   if job.wait(max(0.,end-time.monotonic())):
+    if command=='release-memory':raise RuntimeError(error)
+    if not _expected_plan_rejection(job):raise RuntimeError(error+' '+repr(job.response))
+    if refusal is None:refusal=job.response
+ except subprocess.TimeoutExpired:
+  _invalidate_generation(pool,pool.generation,tuple(pool.workers),deadline=end)
+  raise
+ if refusal is not None:
+  raise NativeGraphAdmissionError(error+' '+repr(refusal),refusal['error'])
+ ensure_time(end,time.monotonic())
+ return jobs
+
+
 class Pool:
  def __init__(self,kind='generic',owner=None):
   self.kind=kind;self.owner=owner;self.active_kind='generic';self.special=None
@@ -318,17 +354,19 @@ class Pool:
   self.nearest=None;self.nearest_identity=None;self.nearest_active=False
   self.control_times=ControlTimes()
  def release_traversal_memory(self):
-  jobs=[worker.submit('release-memory',[],{}) for worker in self.workers]
-  for job in jobs:
-   if job.wait(30):raise RuntimeError('RESIDENT_MEMORY_HANDOFF_FAILED')
+  if not self.workers:return
+  _control_group(self,'release-memory',((w,[]) for w in self.workers),{},
+                 _control_end(startup_timeout()),'RESIDENT_MEMORY_HANDOFF_FAILED')
  def release_nearest_memory(self):
   if not self.nearest_active:return
   if self.nearest.process.poll() is not None:
    self.close_nearest()
    return
   try:
+   end=_control_end(startup_timeout())
    job=self.nearest.submit('release-memory',[],{})
-   if job.wait(30):raise RuntimeError('RESIDENT_PATH_MEMORY_HANDOFF_FAILED '+repr(job.response))
+   if job.wait(max(0.,end-time.monotonic())):
+    raise RuntimeError('RESIDENT_PATH_MEMORY_HANDOFF_FAILED '+repr(job.response))
   except BaseException:
    self.close_nearest()
    raise
@@ -394,12 +432,20 @@ class Pool:
     self.identity=key
    except BaseException:self.close_workers();raise
  def inventory(self,native,devices,env,seconds):
-  self.select(native,devices,env)
+  end=_control_end(seconds)
+  with profile_budget(end):
+   self.select(native,devices,env)
   # Do not charge process creation to an already resident RPC.
   warmed=all(getattr(w,'sequence',0)>0 for w in self.workers)
   started=time.monotonic()
-  rows=resident_inventory(self.workers,env,seconds)
-  if warmed:self.control_times.observe('inventory',time.monotonic()-started)
+  try:
+   rows=resident_inventory(self.workers,env,ensure_time(end,started),deadline=end)
+  except subprocess.TimeoutExpired:
+   _invalidate_generation(self,self.generation,tuple(self.workers),deadline=end)
+   raise
+  finished=time.monotonic()
+  if warmed:self.control_times.observe('inventory',finished-started)
+  ensure_time(end,finished)
   return rows
  def close_workers(self):
   self.control_times=ControlTimes()
@@ -505,40 +551,33 @@ def resident_nearest(native,env,device,query,deadline):
 
 def query(command,env,seconds,kwargs):
  if _active is None or len(command)<5 or command[1] not in ('graph-info','graph-plan'):return None
+ end=_control_end(seconds)
  selected=command[3]
  if command[1]=='graph-plan':selected=','.join(str(x['device']) for x in json.loads(Path(selected).read_text()))
  if selected=='auto':
   key=(str(command[0]),env.get('CUDA_VISIBLE_DEVICES'),env.get('CUDA_DEVICE_ORDER'))
   if key not in _active.visible_counts:
-   raw=subprocess.check_output([command[0],'graph-count'],env=env,text=True,timeout=seconds);_active.visible_counts[key]=int(raw.strip())
+   raw=subprocess.check_output([command[0],'graph-count'],env=env,text=True,timeout=ensure_time(end,time.monotonic()));_active.visible_counts[key]=int(raw.strip())
   devices=list(range(_active.visible_counts[key]))
  else:devices=[int(v) for v in selected.split(',')]
- started=time.monotonic();inventory=_active.inventory(command[0],devices,env,seconds)
+ inventory=_active.inventory(command[0],devices,env,ensure_time(end,time.monotonic()))
+ ensure_time(end,time.monotonic())
  if env.get('MGBFS_GENERIC_HISTORY')=='sorted':
   definition=json.loads(Path(command[2]).read_text());generators=len(definition['action']['generators']);capacity=command[5] if len(command)>5 else 'auto';target=command[6] if len(command)>6 else str(max(1,(1<<20)//generators))
   if capacity!='auto':target=str(min(int(target),int(capacity)))
-  for round in range(2):
-   jobs=[w.submit('graph-local-plan',[command[2],str(device),str(len(devices)),command[4],capacity,target],env) for w,device in zip(_active.workers,devices)]
-   plan_rejections=[]
+  # The first negotiation discovers local limits. The second certifies
+  # the common batch on all ranks before the global request consumes it.
+  for _ in range(2):
+   requests=((w,[command[2],str(device),str(len(devices)),command[4],capacity,target])
+             for w,device in zip(_active.workers,devices))
+   jobs=_control_group(_active,'graph-local-plan',requests,env,end,'GENERIC_SESSION_LOCAL_PLAN_FAILED')
    for i,job in enumerate(jobs):
-    if job.wait(max(.001,seconds-(time.monotonic()-started))):
-     if not _expected_plan_rejection(job):raise RuntimeError('GENERIC_SESSION_LOCAL_PLAN_FAILED '+repr(job.response))
-     plan_rejections.append(job.response)
-    else:
-     local=job.response['result'];inventory[i]['free_bytes']=local['free_bytes'];inventory[i]['local_sorted_plan']=local['plan']
-   # A recognized validation refusal does not poison live ranks. Finish every
-   # submitted plan under the existing deadline before its caller continues.
-   if plan_rejections:
-    refusal=plan_rejections[0]
-    raise NativeGraphAdmissionError('GENERIC_SESSION_LOCAL_PLAN_FAILED '+repr(refusal),refusal['error'])
+    local=job.response['result'];inventory[i]['free_bytes']=local['free_bytes'];inventory[i]['local_sorted_plan']=local['plan']
    target=str(min(x['local_sorted_plan']['batch'] for x in inventory))
  with tempfile.TemporaryDirectory(prefix='mgbfs-live-inventory-') as d:
   path=Path(d)/'inventory.json';path.write_text(json.dumps(inventory))
-  job=_active.workers[0].submit('graph-plan',[command[2],str(path),*command[4:]],env)
-  if job.wait(max(.001,seconds-(time.monotonic()-started))):
-   detail='GENERIC_SESSION_PLAN_FAILED '+repr(job.response)
-   if _expected_plan_rejection(job):raise NativeGraphAdmissionError(detail,job.response['error'])
-   raise RuntimeError(detail)
+  requests=[(_active.workers[0],[command[2],str(path),*command[4:]])]
+  job,=_control_group(_active,'graph-plan',requests,env,end,'GENERIC_SESSION_PLAN_FAILED')
   return subprocess.CompletedProcess(command,0,json.dumps(job.response['result']), '')
 
 def launch_group_selection(native,devices,env):

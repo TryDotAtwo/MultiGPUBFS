@@ -1188,16 +1188,33 @@ class BfsSession:
                 return finish(report, policy)
             if os.environ.get("WORLD_SIZE", "1") != "1":
                 raise RuntimeError("BFS_SESSION_EXTERNAL_RANKS_REQUIRE_CLUSTER_RUNNER")
+            from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout
+
+            def startup_control(operation, *args):
+                # Selection and production have distinct public clocks. Discovery
+                # may spend its remaining lease but cannot restart it at each RPC.
+                if selection_deadline is None or manual:
+                    return operation(*args)
+                try:
+                    with profile_budget(selection_deadline):
+                        if not selection_budget_expired(selection_deadline):
+                            result = operation(*args)
+                            if not selection_budget_expired(selection_deadline):
+                                return result
+                except ProfileBudgetExpired as error:
+                    raise TimeoutError("STARTUP_BUDGET_EXHAUSTED") from error
+                raise TimeoutError("STARTUP_BUDGET_EXHAUSTED")
+
             self._release_path_memory()
-            self._pool.release_nearest_memory()
+            startup_control(self._pool.release_nearest_memory)
             if handoff:
-                self._pool.release_traversal_memory()
+                startup_control(self._pool.release_traversal_memory)
             native, env = self._native_runtime()
             if _PATH_SEGMENTED_NEAREST in env or _PATH_SEGMENTED_WINDOW in env:
                 env = dict(env)
                 env.pop(_PATH_SEGMENTED_NEAREST, None)
                 env.pop(_PATH_SEGMENTED_WINDOW, None)
-            devices = self._native_devices(native, env)
+            devices = startup_control(self._native_devices, native, env)
             from .profile_selection import (load_activated_catalog, local_profile_hardware,
                                             registry_recovery_selection, registry_run_receipt, registry_source,
                                             select_registry_recipe)
@@ -1219,7 +1236,7 @@ class BfsSession:
             if registry is not None:
                 capabilities = _require_memory_backend(native, env, "segmented24")
                 # The worker inventory is required for native memory admission.
-                inventory = self._live_inventory(native, devices, env)
+                inventory = startup_control(self._live_inventory, native, devices, env)
                 deadline = selection_phase_deadline(selection_deadline, 5 if discovery_budget is None else discovery_budget)
 
                 def hardware():
@@ -1435,11 +1452,15 @@ class BfsSession:
                     autotune, self._local_packet_address, packet_slots=options.pop("packet_slots", None),
                 )
                 def submit():
+                    # A failed isolated trial must retire before another arm
+                    # starts. An unlimited request still has the portfolio's
+                    # finite response deadline, distinct from this trial slot.
+                    profile_options = dict(tuning, startup_deadline=phase_limit) if probing else tuning
                     return run_graph(
                         graph, target, devices=devices, executable=native, backend="generic",
                         autotune=autotune, max_seconds=None if probing else work_seconds,
                         memory_backend=memory.backend, segment_strategy=memory.strategy, memory_preset=chosen,
-                        _native_env=launch_env, _profile_options=tuning, _registry_recipe=recipe, **kwargs, **options,
+                        _native_env=launch_env, _profile_options=profile_options, _registry_recipe=recipe, **kwargs, **options,
                     )
 
                 def execute():
@@ -1492,7 +1513,7 @@ class BfsSession:
                 def load_inventory():
                     nonlocal inventory
                     if inventory is None:
-                        inventory = self._live_inventory(native, devices, env)
+                        inventory = startup_control(self._live_inventory, native, devices, env)
                     return inventory
 
                 baseline, capabilities = self._memory_policy(
@@ -2149,7 +2170,7 @@ class BfsSession:
                                         execution_cache_decision.update(status="MISS", reason="ARCHIVE_DISK_RESERVE_REFUSED")
                                         return None
                                 if saved is not None:
-                                    live = self._live_inventory(native, devices, env)
+                                    live = startup_control(self._live_inventory, native, devices, env)
                                     inventory = live
                                     pressure_change = cache_pressure_policy(
                                         saved.get("_execution_cache_pressure"), execution_pressure(live), preset,
@@ -2221,10 +2242,10 @@ class BfsSession:
                             execution_cache_pressure = execution_pressure(live)
                             resident_inventory = live
                             if saved is None and not handoff:
-                                self._pool.release_memory()
+                                startup_control(self._pool.release_memory)
                                 if any(row.get("cached_reusable_bytes") or row.get("pool_reusable_bytes")
                                        for row in live):
-                                    resident_inventory = self._live_inventory(native, devices, env)
+                                    resident_inventory = startup_control(self._live_inventory, native, devices, env)
                                     probe_inventory = _cold_profile_inventory(resident_inventory)
                             # Isolated hash trials need a fresh communicator. Keep
                             # live profile hits and resident comparisons ahead of
@@ -2431,10 +2452,20 @@ class BfsSession:
                     retry_pressure = {}
 
                     def readmit(key, arm, quota, retained):
-                        self._pool.release_memory()
-                        live = self._live_inventory(native, devices, env)
-                        budget = 30 if production_end is None else min(30, production_end - time.perf_counter())
-                        if budget <= 0:
+                        # Translate the remaining production clock once. The release,
+                        # inventory and new admission all spend the same remainder.
+                        end = (None if production_end is None else
+                               time.monotonic() + (production_end - time.perf_counter()))
+                        try:
+                            with profile_budget(end):
+                                if selection_budget_expired(end):
+                                    return False, "WORK_DEADLINE"
+                                self._pool.release_memory()
+                                live = self._live_inventory(native, devices, env)
+                                # An unanswered planning RPC uses the configured
+                                # transport timeout even when work is unlimited.
+                                admission_end = time.monotonic() + profile_timeout(startup_timeout(env))
+                        except ProfileBudgetExpired:
                             return False, "WORK_DEADLINE"
 
                         def prepare_retry():
@@ -2448,7 +2479,7 @@ class BfsSession:
                             return prepared
 
                         accepted, refused = preflight_execution_candidates(
-                            graph, native, {key: prepare_retry}, live, time.monotonic() + budget,
+                            graph, native, {key: prepare_retry}, live, admission_end,
                             **recovery_geometry_options(key, arm, retained, graph),
                         )
                         if accepted.get(key) is True:
