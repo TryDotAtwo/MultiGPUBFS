@@ -120,8 +120,9 @@ __global__ void dense_prepare_adjacent_ranks(DenseAdjacentRankArgs args, uint32_
     } else if (balanced) {
         interval = mgbfs_interval_owner_begin(args.owner, args.world, args.domain);
     }
-    for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
-         parent += blockDim.x * gridDim.x) {
+    for (uint64_t cursor = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; cursor < args.parents;
+         cursor += uint64_t(blockDim.x) * gridDim.x) {
+        const uint32_t parent = uint32_t(cursor);
         const uint64_t local = args.parent_locals[parent];
         const bool valid_parent = valid_owner && local < args.owner_rows;
         const uint64_t interleaved = valid_parent

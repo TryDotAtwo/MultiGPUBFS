@@ -7,7 +7,9 @@ These are CPU coordinate certificates, not CUDA kernels or placement plans.
 from collections import deque
 from dataclasses import dataclass
 
-from .affine_coordinates import AffineCoordinates, _Budget, _identity, _matrix_field, _vector
+from .affine_coordinates import (
+    LEGACY_AFFINE_WORK, AffineCoordinates, _Budget, _check_map_storage, _identity, _matrix_field, _vector,
+)
 
 
 MAX_MATRIX_SOURCE_ELEMENTS = 4096
@@ -15,7 +17,7 @@ MAX_MATRIX_AMBIENT_ELEMENTS = 256
 MAX_AUX_WORDS = 65_536
 # Only to reproduce the historical v1 wire descriptor exactly.
 _V1_FLAG_WORK = 100_000
-_V1_PREPARATION_WORK = 2_000_000
+_V1_PREPARATION_WORK = LEGACY_AFFINE_WORK
 
 
 def _transpose(matrix):
@@ -407,6 +409,7 @@ def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=None, _na
         physical = _product(physical_left, coefficients, prime, direct)
         return tuple(value for row in physical for value in row)
 
+    _check_map_storage(len(variable), len(transformed), host_budget)
     matrices, translations = [], []
     for matrix in transformed:
         budget.charge(len(variable) ** 2 + len(variable) * rows)

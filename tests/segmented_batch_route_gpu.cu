@@ -284,7 +284,7 @@ static void product_partition() {
     DenseProductRankArgs product{{ids, map, domain, begin(owner+1)-begin(owner), parents,
         digits, world, owner, shards, rows, mgbfs_bitmap_mixed_rank_interval, counts, error, output},
         action, labels};
-    auto run = [&](uint32_t requested, uint32_t capacity, uint32_t batch) {
+    auto run = [&](uint32_t requested, uint32_t capacity, uint32_t batch, int split = -1) {
         C(cudaMemset(output, 0xff, rows * sizeof(GenericRouteRecord)));
         C(cudaMemset(error, 0, sizeof(uint32_t)));
         product.base.parents = batch;
@@ -292,8 +292,26 @@ static void product_partition() {
         EndpointScheduleV1 schedule{};
         EndpointLaunchV1 shape{};
         ProductPartitionV1 info{};
-        C(static_cast<cudaError_t>(mgbfs_segmented_product_partition_v1(
-            &product, nullptr, 1, scratch, bytes, rows, nullptr, &schedule, &shape, requested, &info)));
+        if (split < 0) {
+            C(static_cast<cudaError_t>(mgbfs_segmented_product_partition_v1(
+                &product, nullptr, 1, scratch, bytes, rows, nullptr, &schedule, &shape, requested, &info)));
+        } else {
+            ProductProfilesV1 profiles{};
+            ProductRegisterV1 policy{&profiles, uint32_t(split)};
+            // A priced subset must not trigger queries for unrelated kernels.
+            if (!split) policy.inspect_mask = 1u << (2 * requested);
+            C(static_cast<cudaError_t>(mgbfs_segmented_product_register_v1(
+                &product, nullptr, 1, scratch, bytes, rows, nullptr, &schedule, &shape,
+                nullptr, requested, &info, &policy)));
+            CHECK(policy.active == uint32_t(split));
+            CHECK(policy.workers == (split ? labels : 1) *
+                (info.active ? std::min(batch, info.tiles * shape.warp) : batch));
+            const auto& profile = profiles.mode[info.active][split];
+            CHECK(profile.regs == shape.regs && profile.threads == shape.threads);
+            CHECK(profiles.mode[0][0].threads && bool(profiles.mode[0][1].threads) == bool(split));
+            if (!split) CHECK(!profiles.mode[1][1].threads);
+            CHECK(bool(profiles.mode[1][split].threads) == bool(info.eligible));
+        }
         CHECK(shape.warp && shape.threads && shape.threads % shape.warp == 0 && shape.blocks);
         CHECK(info.active == uint32_t(requested && batch == parents));
         if (info.active) {
@@ -329,6 +347,39 @@ static void product_partition() {
     run(1, 1, parents);
     run(1, rows, parents);
     run(1, rows, buckets - 1);  // No room for even one count cell per bucket and label.
+    run(0, rows, parents, 1); // A warp straddles label boundaries.
+    run(1, rows, parents, 1); // Disjoint (label, tile) counting stripes.
+    run(1, 1, parents, 1);
+    run(1, rows, buckets - 1, 1);
+    run(1, rows, parents, 0);
+    // A single exterior queue has an exact ordinal contract.
+    product.base.owner_map = nullptr;
+    product.base.owner = 0;
+    product.base.owner_rows = domain;
+    product.base.world = product.base.shards = 1;
+    product.base.parents = parents;
+    product.base.queue_capacity = rows;
+    EndpointScheduleV1 schedule{};
+    EndpointLaunchV1 shape{};
+    ProductPartitionV1 info{};
+    ProductRegisterV1 split{nullptr, 1};
+    C(cudaMemset(error, 0, sizeof(uint32_t)));
+    C(static_cast<cudaError_t>(mgbfs_segmented_product_register_v1(
+        &product, nullptr, 1, scratch, bytes, rows, nullptr, &schedule, &shape, nullptr, 0, &info, &split)));
+    CHECK(split.active && split.workers == rows);
+    std::vector<GenericRouteRecord> emitted(rows);
+    C(cudaMemcpy(emitted.data(), output, rows*sizeof(GenericRouteRecord), cudaMemcpyDeviceToHost));
+    for (uint32_t label = 0; label < labels; ++label) {
+        for (uint32_t i = 0; i < parents; ++i) {
+            const uint64_t x = indices[i];
+            const uint64_t id = label ? x % high + ((x / high + x % p + 1) % p) * high : x;
+            CHECK(emitted[label * parents + i].hash == id);
+        }
+    }
+    uint32_t status, count;
+    C(cudaMemcpy(&status, error, sizeof(status), cudaMemcpyDeviceToHost));
+    C(cudaMemcpy(&count, counts, sizeof(count), cudaMemcpyDeviceToHost));
+    CHECK(!status && count == rows);
     C(cudaFree(scratch)); C(cudaFree(output)); C(cudaFree(error)); C(cudaFree(counts));
     C(cudaFree(map)); C(cudaFree(action)); C(cudaFree(ids));
 }

@@ -257,27 +257,33 @@ def _check_memory_backend_receipt(report,backend):
  if expected is not None and report.get('backend')!=expected:
   raise RuntimeError('NATIVE_MEMORY_BACKEND_RECEIPT_MISMATCH: expected '+expected+', got '+str(report.get('backend')))
 
-def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilities):
+def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilities, *, deadline=None):
  # Matrix AffineRank is a physical coordinate codec, independent of whether
  # generation materializes a state or sends a direct destination rank.
  from .matrix_native_bridge import _certificate, compile_matrix_structural_bridge
- from .affine_coordinates import compile_matrix_coordinates
+ from .affine_coordinates import AffineBudgetExceeded, compile_matrix_coordinates
+ def check_time():
+  if deadline is not None and time.monotonic() >= deadline:
+   raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
+ check_time()
  def encoded(value):
   return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False)
  if adapter=='matrix-structural':
-  bridge=compile_matrix_structural_bridge(graph,capabilities)
+  bridge=compile_matrix_structural_bridge(graph,capabilities,deadline=deadline)
   if bridge is None:raise RuntimeError('BITMAP_AFFINE_MATRIX_CERTIFICATE_UNAVAILABLE')
   expected=bridge.certificate()
   codec='matrix-structural-affine-v1'
  elif adapter in ('matrix-residue','matrix-residue-span','matrix-quadratic'):
   from .matrix_residue import compile_matrix_residue,compile_quadratic_projection
-  coordinates=(compile_quadratic_projection(graph) if adapter=='matrix-quadratic'
-               else compile_matrix_residue(graph,span=adapter=='matrix-residue-span'))
+  coordinates=(compile_quadratic_projection(graph,deadline=deadline,
+               unit_steps=capabilities.get("bitmap_quadratic_unit_steps_v1") is True)
+               if adapter=='matrix-quadratic'
+               else compile_matrix_residue(graph,span=adapter=='matrix-residue-span',deadline=deadline))
   if coordinates is None:raise RuntimeError('BITMAP_MATRIX_RESIDUE_CERTIFICATE_UNAVAILABLE')
   expected=coordinates.certificate()
   codec=adapter+'-v1'
  else:
-  coordinates=compile_matrix_coordinates(graph,precompress=False)
+  coordinates=compile_matrix_coordinates(graph,precompress=False,deadline=deadline)
   if coordinates is None:raise RuntimeError('BITMAP_AFFINE_MATRIX_CERTIFICATE_UNAVAILABLE')
   expected=json.loads(encoded(_certificate(coordinates)))
   codec='affine-coordinates-v1'
@@ -290,10 +296,12 @@ def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilitie
    world=len(ranks) if isinstance(ranks,list) else 0
    if adapter=='matrix-structural':
     from .memory_admission import _structural_layout_certificate
-    _,expected=_structural_layout_certificate(bridge,value,world)
+    _,expected=_structural_layout_certificate(bridge,value,world,deadline=deadline)
    else:
-    changed=certify_affine_basis(coordinates,value['transform'],maximum_work=8_000_000)
+    changed=certify_affine_basis(coordinates,value['transform'],deadline=deadline)
     expected=native_layout_certificate(expected,changed,value,world)
+  except AffineBudgetExceeded:
+   raise
   except ValueError as error:
    raise RuntimeError('BITMAP_AFFINE_LAYOUT_CANONICAL_BINDING') from error
   codec='affine-layout-v1'
@@ -303,6 +311,7 @@ def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilitie
      or encoded(rank.get('bitmap_affine_coordinates'))!=certificate
      or rank.get('bitmap_domain')!=expected['domain'] for rank in ranks)):
   raise RuntimeError('BITMAP_AFFINE_MATRIX_RECEIPT_MISMATCH')
+ check_time()
 
 def _receipt(output,digest):
  report=json.loads((output/'report.json').read_text(encoding='utf-8'))
@@ -1178,7 +1187,13 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    check_execution(report,packed_affine_digest,archive=save_all_states)
   ranks=report.get('segment_memory_by_rank')
   if affine_matrix_adapter is not None:
-   _check_affine_matrix_receipt(graph,ranks,affine_matrix_adapter,native_env,capabilities)
+   from .affine_coordinates import AffineBudgetExceeded
+   deadline=_external_profile_deadline if external else _profile_deadline
+   try:
+    _check_affine_matrix_receipt(graph,ranks,affine_matrix_adapter,native_env,capabilities,deadline=deadline)
+   except AffineBudgetExceeded as error:
+    if str(error)=='AFFINE_COMPILE_DEADLINE':raise PilotWallDeadline() from error
+    raise
   matrix_codec='binary-matrix-wide-affine-v1' if binary_matrix_wide else 'binary-matrix-affine-v1'
   if binary_matrix_dense and (not isinstance(ranks,list) or not ranks or any(
    not isinstance(rank,dict) or rank.get('bitmap_coordinate_codec')!=matrix_codec

@@ -12,6 +12,12 @@ from time import monotonic
 from typing import Callable
 
 
+# Old workers counted abstract operations during admission. This number
+# is for compatibility only. Proofs for current workers use caller limits.
+AFFINE_RESOURCE_ABI = "bitmap_affine_resource_bounds_v1"
+LEGACY_AFFINE_WORK = 2_000_000
+
+
 class AffineBudgetExceeded(ValueError):
     """Compilation stopped without publishing an incomplete coordinate span."""
 
@@ -32,6 +38,29 @@ class _Budget:
         if work > self.remaining:
             raise AffineBudgetExceeded("AFFINE_COMPILE_WORK_LIMIT")
         self.remaining -= work
+
+
+def _check_map_storage(width, count, budget):
+    """Screen the next dense tuple allocation against live host headroom.
+
+    Each retained row has one pointer per coefficient even if all its
+    integers are shared. Do not infer tuple representation on other VMs,
+    predict a full RSS, or turn absent inventory into a refusal.
+    """
+    from struct import calcsize
+    from sys import implementation
+    from .host_memory import inventory
+
+    budget.charge(0)
+    if implementation.name != "cpython" or not width or not count:
+        return
+    required = width * width * count * calcsize("P")
+    available = inventory()["available_bytes"]
+    budget.charge(0)
+    if available is not None and required > available:
+        error = AffineBudgetExceeded("AFFINE_MAP_STORAGE_UNAVAILABLE")
+        error.required_bytes, error.available_bytes = required, available
+        raise error
 
 
 def _prime(prime, budget):
@@ -119,7 +148,7 @@ class AffineCoordinates:
 
     @classmethod
     def compile(cls, prime, linear_maps, translations, origin, *, labels=None,
-                encode=tuple, decode=tuple, maximum_dimension=256, maximum_work=2_000_000,
+                encode=tuple, decode=tuple, maximum_dimension=256, maximum_work=None,
                 deadline=None, check=None, _budget=None, adapter_kind="certified-affine",
                 local_phase_tables=(), local_verification=None, matrix_structure=None, physical_components=()):
         """Compile a supplied certified model or raise without returning a span.
@@ -141,8 +170,10 @@ class AffineCoordinates:
                 or not isinstance(translations, (tuple, list)) or len(translations) != len(linear_maps)):
             raise ValueError("AFFINE_GENERATOR_SHAPE")
         budget.charge(len(linear_maps) * width * width)
+        _check_map_storage(width, len(linear_maps), budget)
         matrices = []
         for matrix in linear_maps:
+            budget.charge(0)
             if (not isinstance(matrix, (tuple, list)) or len(matrix) != width
                     or any(not isinstance(row, (tuple, list)) or len(row) != width
                            or any(type(value) is not int for value in row) for row in matrix)):
@@ -226,6 +257,7 @@ class AffineCoordinates:
         for column, pivot in enumerate(pivots):
             if tuple(vector[pivot] for vector in basis) != identity[column]:
                 raise ValueError("AFFINE_LEFT_INVERSE_PROOF")
+        _check_map_storage(len(basis), len(matrices), budget)
         reduced_maps, reduced_deltas = [], []
         for matrix, displacement in zip(operators, displacements):
             images = tuple(_matvec(matrix, vector, prime, budget) for vector in basis)
@@ -389,8 +421,10 @@ def compile_matrix_coordinates(graph, *, precompress=True, **limits):
     prime, action, start = validated
     rows, columns = action["rows"], action["cols"]
     budget.charge(len(start) ** 2 * len(action["generators"]))
+    _check_map_storage(len(start), len(action["generators"]), budget)
     matrices = []
     for move in action["generators"]:
+        budget.charge(0)
         coefficients = move["matrix"]
         matrices.append(tuple(tuple(coefficients[(target // columns) * rows + source // columns] % prime
                                     if target % columns == source % columns else 0
@@ -409,7 +443,7 @@ def compile_permutation_coordinates(graph, *, prime=None, **limits):
     action, start = graph.action, tuple(graph.start)
     if action["kind"] != "permutation":
         return None
-    budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
+    budget = _Budget(limits.get("maximum_work"), limits.get("deadline"), limits.get("check"))
     alphabet = tuple(sorted(set(start)))
     if prime is None:
         prime = max(2, len(alphabet))
@@ -441,8 +475,12 @@ def compile_permutation_coordinates(graph, *, prime=None, **limits):
             raise ValueError("UNUSED_AFFINE_HULL_SLOT")
         return tuple(alphabet[value] for value in values)
 
-    matrices = [tuple(tuple(int(move[target] == source) for source in range(width))
-                      for target in range(width)) for move in action["generators"]]
+    _check_map_storage(width, len(action["generators"]), budget)
+    matrices = []
+    for move in action["generators"]:
+        budget.charge(0)
+        matrices.append(tuple(tuple(int(move[target] == source) for source in range(width))
+                              for target in range(width)))
     return AffineCoordinates.compile(prime, matrices, [(0,) * width] * len(matrices), encode(start),
                                      labels=graph.generator_names, encode=encode, decode=decode, _budget=budget,
                                      adapter_kind="permutation-symbols", **limits)
@@ -491,7 +529,7 @@ def compile_cyclic_phase_coordinates(graph, *, implicit_order=True, **limits):
     action, start = graph.action, tuple(graph.start)
     if action["kind"] != "permutation":
         return None
-    budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
+    budget = _Budget(limits.get("maximum_work"), limits.get("deadline"), limits.get("check"))
     if len(start) > limits.get("maximum_dimension", 256):
         raise ValueError("AFFINE_DIMENSION_LIMIT")
     moves = action["generators"]
@@ -568,9 +606,12 @@ def compile_cyclic_phase_coordinates(graph, *, implicit_order=True, **limits):
                 state[position] = value
         return tuple(state)
 
-    matrices = [tuple(tuple((table[1] - table[0]) % prime if row == column else 0
-                            for column in range(width)) for row, table in enumerate(generator_tables))
-                for generator_tables in tables]
+    _check_map_storage(width, len(tables), budget)
+    matrices = []
+    for generator_tables in tables:
+        budget.charge(0)
+        matrices.append(tuple(tuple((table[1] - table[0]) % prime if row == column else 0
+                                    for column in range(width)) for row, table in enumerate(generator_tables)))
     translations = [tuple(table[0] for table in generator_tables) for generator_tables in tables]
     return AffineCoordinates.compile(prime, matrices, translations, (0,) * width,
                                      labels=graph.generator_names, encode=encode, decode=decode, _budget=budget,

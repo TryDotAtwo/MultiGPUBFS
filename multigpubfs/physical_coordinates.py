@@ -500,14 +500,12 @@ def native_layout_certificate(canonical, changed, request, world):
     )
 
 
-def _native_layout_work(source):
-    """Match AffineRank::with_layout, including its identity shortcut."""
+def legacy_layout_work(source):
+    """Exact pre-resource-ABI AffineRank::with_layout cost, including its identity shortcut."""
     width = len(source.basis)
     identity = _identity(width)
     active = sum(move != identity for move in source.M)
-    work = width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
-    if work > 2_000_000:
-        raise AffineBudgetExceeded("BITMAP_AFFINE_LAYOUT_WORK_LIMIT")
+    return width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
 
 
 def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadline=None, check=None,
@@ -532,7 +530,6 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
     active = sum(move != identity for move in source.M)
     if (not active and (prime == 2 or strategy == "dual")) or len(local) < 2:
         raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
-    _native_layout_work(source)
     budget = _Budget(maximum_work, deadline, check)
 
     def cost(coordinates):

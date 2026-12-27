@@ -5,7 +5,12 @@ from time import monotonic, perf_counter
 from .affine_coordinates import (AffineBudgetExceeded, compile_matrix_coordinates,
                                  compile_permutation_coordinates)
 from .central_extension import compile_central_extension
-from .central_layers import central_layers, central_supports
+from .central_layers import central_layers, central_sample
+
+
+# states.json schema 2. The writer and terminal validation in api.py and
+# traversal_receipt.py require current[:1000] and the previous layer if smaller.
+_TERMINAL_SAMPLE_LIMIT = 1000
 
 
 @dataclass(frozen=True)
@@ -25,28 +30,29 @@ class CentralTraversal:
 
     def iter_layer_states(self, depth):
         for support, alternate in self.samples[depth]:
-            yield self.coordinates.decode(self.plan.rank_for(support, alternate))
+            # The analytical writer consumes digit vectors. It has no dense
+            # u64 address or archive-offset requirement.
+            packed = self.plan.rank_for(support, alternate)
+            yield self.coordinates.decode_digits(tuple((packed >> i) & 1 for i in range(self.plan.dimension)))
 
 
 def compile_central_traversal(graph, check, selection_deadline, query_deadline):
     # Never expose a partial polynomial or start publishing before both
     # requested terminal sets have a bounded enumeration.
     check()
-    remaining = 2.0
+    end = query_deadline
     if selection_deadline is not None:
-        remaining = min(remaining, selection_deadline - monotonic())
-    if query_deadline is not None:
-        remaining = min(remaining, query_deadline - perf_counter())
-    end = perf_counter() + remaining
-    if graph.action["kind"] == "permutation":
+        selection_end = perf_counter() + (selection_deadline - monotonic())
+        end = selection_end if end is None else min(end, selection_end)
+    if graph.action_kind == "permutation":
         if len(set(graph.start)) > 2:
             return None
         compiler = compile_permutation_coordinates
     else:
         compiler = compile_matrix_coordinates
     try:
-        coords = compiler(graph, check=check, maximum_work=8_000_000,
-                          deadline=monotonic() + (end - perf_counter()))
+        coords = compiler(graph, check=check,
+                          deadline=None if end is None else monotonic() + (end - perf_counter()))
     except AffineBudgetExceeded:
         return None
     if coords is None or coords.prime != 2:
@@ -55,15 +61,16 @@ def compile_central_traversal(graph, check, selection_deadline, query_deadline):
     if plan is None or plan.conflicts is None:
         return None
     counts = central_layers(plan.conflicts, deadline=end)
-    if not counts or sum(counts) >= 1 << 64:
+    if not counts:
         return None
     samples = {}
     for depth in (len(counts)-1, len(counts)-2):
-        if depth <= 0 or (depth == len(counts)-2 and counts[depth] >= 1000):
+        if depth <= 0 or (depth == len(counts)-2 and counts[depth] >= _TERMINAL_SAMPLE_LIMIT):
             continue
-        values = central_supports(plan.conflicts, depth, deadline=end)
-        if values is None or len(values) != counts[depth]:
+        requested = min(counts[depth], _TERMINAL_SAMPLE_LIMIT)
+        values = central_sample(plan.conflicts, depth, requested, deadline=end)
+        if values is None:
             return None
-        samples[depth] = values[:1000]
+        samples[depth] = values
     check()
     return CentralTraversal(coords, plan, counts, samples)

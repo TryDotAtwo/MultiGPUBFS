@@ -1392,7 +1392,8 @@ def test_execution_selection_compares_only_matched_prefixes():
     assert evidence["scope"] == "MATCHED_PREFIX"
     assert evidence["matched_depth"] == evidence["pilot_depth"]
     assert evidence["cpu_prefix"]["layer_sizes"][:4] == [1, 1, 2, 4]
-    assert evidence["cpu_prefix"]["checked_edges"] <= 12_000
+    prefix = evidence["cpu_prefix"]
+    assert prefix["checked_edges"] == _binary_graph().generator_count * sum(prefix["layer_sizes"][:-1])
     assert [candidate for candidate, _ in calls] == ["generic", "orbit", "unmatched", "fourth"]
     assert len({target for _, target in calls}) == 4
     assert confirms_execution(evidence, _prefix_report(evidence["matched_depth"] + 1, 5.0))
@@ -2538,9 +2539,14 @@ def test_exhausted_startup_enumeration_skips_timing_only_for_the_original_work(m
     graph = GraphDefinition.permutation([[1, 2, 3, 4, 5, 6, 0], [1, 0, 2, 3, 4, 5, 6]], list(range(7)))
     # Avoid binding eligibility to the CI host's wall clock.
     monkeypatch.setattr(execution_selection, "monotonic", lambda: 0.0)
+    # The independent oracle has already paid for closure. Reuse that
+    # evidence regardless of how much a fresh startup prefix would cost.
+    from math import factorial
+    known = [len(layer) for layer in graph.exact_layers(factorial(7))]
+    receipt = dict(stop="EXHAUSTED", layer_sizes=known, checked_edges=graph.generator_count * sum(known))
     selected, proof = choose_execution(graph, ("current", "other"), "balanced", 110,
                                        lambda *_: pytest.fail("unnecessary pilot"),
-                                       direct_enumerated=True, save_all_states=True)
+                                       reference_prefix=receipt, direct_enumerated=True, save_all_states=True)
     assert selected == "current" and proof["enumerated_reference"] and not proof["attempts"]
     sizes = proof["cpu_prefix"]["layer_sizes"]
     assert sum(sizes) == 5040 and proof["cpu_prefix"]["checked_edges"] == 10080
@@ -2564,8 +2570,6 @@ def test_balanced_stops_after_a_verified_small_native_completion(monkeypatch, st
     graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], states), ([2, 1, 0, 1], states)], [0, 1])
     sizes = _layers(states.bit_length() - 1)
     sizes.append(states - sum(sizes))
-    # Keep the CPU check strictly shorter than the native traversal.
-    monkeypatch.setattr(execution_selection, "_CPU_EDGE_LIMIT", 2_048)
     clock = [monotonic()]
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
     geometry = dict(world=2, shards=1, batch=512, queue_capacity=4096, capacity=states, state_bytes=8)
@@ -3216,35 +3220,48 @@ def test_screening_ranks_finalists_using_aligned_commit_times():
     assert selected == "runner_up"
 
 
-@pytest.mark.parametrize("final_commit,expected", [(16, "middle"), (34, "outer")])
-def test_timed_out_finalists_cannot_replace_a_deeper_matched_screen(monkeypatch, final_commit, expected):
+@pytest.mark.parametrize("deeper,expected", [(False, "middle"), (True, "outer")])
+def test_timed_out_finalists_cannot_replace_a_deeper_matched_screen(monkeypatch, deeper, expected):
     from multigpubfs import execution_selection
 
     candidates = ("baseline", "middle", "outer", "other")
     default_rates = {"baseline": 0.08, "middle": 0.10, "outer": 0.10, "other": 0.14}
+    # Construct a reversal on either side of the actual observation.
+    # Neither the change in rate nor a final deadline defines the
+    # selector's cold-start depth.
+    target = execution_selection._PILOT_DEPTH
+    screening = None
     clock = [0.0]
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
 
     def launch(candidate, _target, depth, cutoff):
+        nonlocal screening
         clock[0] += 4.0
         assert clock[0] < cutoff
-        committed = depth if depth < 39 else final_commit
+        if screening is None:
+            assert depth < target
+            screening = depth
+        early = screening // 2
+        late = (screening + target) // 2
+        committed = depth if depth < target else (late if deeper else early)
         stamps = [0.0]
         for source in range(committed):
-            winner = "middle" if 16 <= source < 32 else "outer"
+            winner = "middle" if early <= source < screening else "outer"
             rate = 0.02 if candidate == winner else default_rates[candidate]
             stamps.append(stamps[-1] + rate)
         report = _prefix_report(committed, stamps[-1])
         report["layer_committed_seconds"] = stamps
-        if depth == 39:
+        if depth == target:
             report["reason"] = "TIME_LIMIT"
         return report
 
     selected, evidence = choose_execution(
-        _binary_graph(None), candidates, "balanced", 60.0, launch, pilot_depth=39,
+        _binary_graph(None), candidates, "balanced", 60.0, launch, pilot_depth=target,
     )
     screen, final = evidence["screening"], evidence["final_round"]
-    assert 16 < screen["matched_depth"] < 34
+    final_commit = (screening + target) // 2 if deeper else screening // 2
+    assert screen["matched_depth"] == screening
+    assert (final_commit > screening if deeper else final_commit < screening)
     assert (screen["status"], screen["selected"]) == ("MEASURED", "middle")
     assert (final["status"], final["selected"], final["matched_depth"]) == ("MEASURED", "outer", final_commit)
     assert selected == expected
@@ -6466,3 +6483,22 @@ def test_optional_basis_uses_committed_progress_and_paid_startup():
     control["reason"] = "PROFILE_LAYER_LIMIT"
     proposal["owner_reassignment_possible"] = True
     assert offer() is None
+
+
+def test_unknown_work_exposure_follows_reachable_work_and_receipt_cap():
+    from multigpubfs.execution_selection import _uncertain_work_depth, _PAIRED_OBSERVATIONS
+
+    # A chain has exactly one new state per unexhausted layer. With no
+    # rank ceiling, the two multiplicative cost ratios meet at sqrt(lo*hi).
+    lo = _PAIRED_OBSERVATIONS
+    assert _uncertain_work_depth([1]*lo, 1, lo*9) == lo*3
+    assert _uncertain_work_depth([1], 2, lo-1) == lo-1
+    # The same prefix permits radically different scheduling exposure.
+    sizes = [1, 2, 4, 8, 16]
+    ceiling = sum(sizes)
+    shallow = _uncertain_work_depth(sizes, 2, 64, ceiling)
+    open_domain = _uncertain_work_depth(sizes, 2, 64)
+    assert lo <= shallow < open_domain <= 64
+    # A restriction on the first probe is independent of the work to solve.
+    for allowed in (lo, open_domain - 1, open_domain, 64):
+        assert _uncertain_work_depth(sizes, 2, allowed, horizon=64) == min(allowed, open_domain)

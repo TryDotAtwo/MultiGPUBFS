@@ -1361,6 +1361,26 @@ def _affine_transition_words(coordinates, limit=8192):
     return words if words <= limit else None
 
 
+def _legacy_compile_limit(adapter, capabilities):
+    """Identify the worker generation. A matrix flag does not upgrade Q or other adapters."""
+    from .affine_coordinates import AFFINE_RESOURCE_ABI, LEGACY_AFFINE_WORK
+    from .matrix_native_bridge import FLAG_V2
+
+    if capabilities.get(AFFINE_RESOURCE_ABI) is True:
+        return None
+    if adapter in ("matrix", "matrix-structural") and capabilities.get(FLAG_V2) is True:
+        return None
+    return LEGACY_AFFINE_WORK
+
+
+def _affine_resource_refusal(error, adapter, capabilities):
+    if str(error) == "AFFINE_MAP_STORAGE_UNAVAILABLE":
+        return dict(map_reference_bytes=error.required_bytes, available_host_bytes=error.available_bytes)
+    if str(error) == "AFFINE_COMPILE_WORK_LIMIT":
+        return dict(legacy_host_work_limit=_legacy_compile_limit(adapter, capabilities))
+    return {}
+
+
 def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache=None):
     """One bounded proof per adapter/request, shared by Dense and packed HASH."""
     if cache is not None and adapter in cache:
@@ -1372,14 +1392,15 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
         compile_cyclic_phase_coordinates, compile_matrix_coordinates, compile_permutation_coordinates,
     )
     try:
-        limits = dict(maximum_dimension=256, maximum_work=2_000_000, deadline=deadline)
+        work = _legacy_compile_limit(adapter, capabilities)
+        limits = dict(maximum_dimension=256, maximum_work=work, deadline=deadline)
         bridge = None
         if adapter == "matrix-structural":
-            from .matrix_native_bridge import FLAG_V2, compile_matrix_structural_bridge
+            from .matrix_native_bridge import compile_matrix_structural_bridge
             plain = (cache or {}).get("matrix")
             bridge = compile_matrix_structural_bridge(
                 graph, capabilities, deadline=deadline, require_dense_domain=False,
-                maximum_work=None if capabilities.get(FLAG_V2) is True else limits["maximum_work"],
+                maximum_work=work,
                 _canonical=plain[0] if isinstance(plain, tuple) else None)
             if bridge is not None:
                 if bridge.graph_digest != graph.digest():
@@ -1387,19 +1408,18 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
                 bridge.native_environment(env)
             coordinates = None if bridge is None else bridge.coordinates
         elif adapter == "matrix":
-            from .matrix_native_bridge import FLAG_V2
-            if capabilities.get(FLAG_V2) is True:
-                limits["maximum_work"] = None
             coordinates = compile_matrix_coordinates(graph, precompress=False, **limits)
         elif adapter == "matrix-quadratic":
             from .matrix_residue import compile_quadratic_projection
 
             coordinates = compile_quadratic_projection(
-                graph, deadline=deadline, unit_steps=capabilities.get("bitmap_quadratic_unit_steps_v1") is True)
+                graph, deadline=deadline, maximum_work=work,
+                unit_steps=capabilities.get("bitmap_quadratic_unit_steps_v1") is True)
         elif adapter in ("matrix-residue", "matrix-residue-span"):
             from .matrix_residue import compile_matrix_residue
 
-            coordinates = compile_matrix_residue(graph, deadline=deadline, span=adapter == "matrix-residue-span")
+            coordinates = compile_matrix_residue(
+                graph, deadline=deadline, maximum_work=work, span=adapter == "matrix-residue-span")
         elif adapter == "cyclic":
             coordinates = compile_cyclic_phase_coordinates(
                 graph, implicit_order=capabilities.get("bitmap_affine_implicit_prime_order_v1") is True, **limits)
@@ -1449,7 +1469,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         coordinates, bridge = _compile_affine_semantics(
             graph, adapter, capabilities, env, deadline, semantic_cache)
     except AffineBudgetExceeded as error:
-        return reject(str(error), status="ANALYSIS_UNVERIFIED")
+        return reject(str(error), status="ANALYSIS_UNVERIFIED",
+                      **_affine_resource_refusal(error, adapter, capabilities))
     except ValueError as error:
         if not structural:
             raise
@@ -1633,7 +1654,21 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
                              capabilities, env, ranks, *, direct, save_all_states, diagnostics,
                              deadline=None, topology=None, bridge=None):
     """Offer independent, proved physical objectives. No conversion to seconds."""
-    from .affine_coordinates import _identity
+    from .affine_coordinates import AFFINE_RESOURCE_ABI, LEGACY_AFFINE_WORK, _identity
+    from .physical_coordinates import legacy_layout_work
+
+    # All Q share this exact cost on the old ABI: two inverses, B Q^-1,
+    # conjugations for nonidentity M and one matvec per original label.
+    # No bound on Q can invalidate the independently admitted canonical arm.
+    if (capabilities.get(AFFINE_RESOURCE_ABI) is not True
+            and capabilities.get(BITMAP_AFFINE_LAYOUT_ABI) is True
+            and env.get(DENSE_AFFINE_LAYOUT_ENV) != "0"):
+        work = legacy_layout_work(coordinates)
+        if work > LEGACY_AFFINE_WORK:
+            diagnostics.update(status="EXCLUDED", reason="BITMAP_AFFINE_LAYOUT_WORK_LIMIT",
+                               legacy_native_work_limit=LEGACY_AFFINE_WORK, required_work=work,
+                               missing_capability=AFFINE_RESOURCE_ABI)
+            return None
 
     width = len(coordinates.basis)
     identity = _identity(width)
@@ -1911,7 +1946,8 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         if adapter == "matrix-residue":
             # Packed keys need no scalar rank. Ignore cached dense u64 refusals.
             from .matrix_residue import compile_matrix_residue
-            coordinates = compile_matrix_residue(graph, deadline=deadline, packed=True)
+            coordinates = compile_matrix_residue(
+                graph, deadline=deadline, packed=True, maximum_work=_legacy_compile_limit(adapter, capabilities))
             bridge = None
         else:
             coordinates, bridge = _compile_affine_semantics(graph, adapter, capabilities, env, deadline, semantic_cache)
@@ -1919,7 +1955,8 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
             return reject("NO_NATIVE_AFFINE_HULL_CERTIFICATE")
         proof = certificate(graph, coordinates, bridge=bridge)
     except AffineBudgetExceeded as error:
-        return reject(str(error), status="ANALYSIS_UNVERIFIED")
+        return reject(str(error), status="ANALYSIS_UNVERIFIED",
+                      **_affine_resource_refusal(error, adapter, capabilities))
     except ValueError as error:
         return reject("AFFINE_PACKED_CERTIFICATE_REFUSED", detail=str(error))
     if proof["key_bytes"] > 24:

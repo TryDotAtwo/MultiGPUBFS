@@ -7,14 +7,14 @@ from time import time as unix_now
 
 from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired
 from .segmented_network import AgreementRelay
-from .segmented_profile import select_batch_pilot
+from .segmented_profile import batch_observation_depth, select_batch_pilot
 
 
 _PREFIX = "segmented-profile"
-_CLEANUP_SECONDS = 0.75
+# Existing process and control watchdogs bound only cleanup and ACK delivery.
+# They never buy extra computation or reduce a selector's phase lease.
 _EXECUTION_CONTROL_DRAIN_SECONDS = 2.5
 _CHILD_KILL_GRACE_SECONDS = 2.0
-_MIN_TRIAL_SECONDS = 0.25
 _PEER_WATCHDOG_GRACE_SECONDS = 1.5
 _SOFT_DEADLINE_ENV = "MGBFS_PROFILE_SOFT_DEADLINE_MS"
 PILOT_ADMISSION_REFUSAL = "_execution_admission_refusal"
@@ -73,7 +73,7 @@ class ResidentTrials:
                 or report.get("status") not in ("COMPLETE", "INCOMPLETE")):
             return
         remaining = cutoff - time.perf_counter()
-        if remaining < 0.05:
+        if remaining <= 0:
             return
         try:
             # Query the same worker after the rank response. Its free_bytes
@@ -172,7 +172,7 @@ def quota_archive_receipt(report):
 
 
 def launch_trial(store, label, config, deadline, *, temporary, native, definition, env, rank, world, device,
-                 native_seconds=1, soft_deadline=False, preserve_admission_refusal=False, resident_launch=None,
+                 native_seconds=0, soft_deadline=False, preserve_admission_refusal=False, resident_launch=None,
                  counts_host_memory=None):
     from .host_memory import private_tmpfs_history, release_private_tmpfs_history
     from .launch import _job_phase, _receipt
@@ -194,8 +194,6 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
             return stopped("TRIAL_CANCELLED")
     except TimeoutError:
         return stopped("CONTROL_TIMEOUT")
-    if native_seconds is None:
-        native_seconds = max(1, int(deadline - time.perf_counter() - 2))
     folder = temporary / label.rsplit("/", 1)[-1]
     folder.mkdir()
     configuration = folder / "launch.json"
@@ -219,10 +217,6 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
         remaining = deadline - time.perf_counter()
         if remaining <= 0:
             return stopped("LAUNCH_BUDGET_EXHAUSTED")
-        if soft_deadline and remaining >= _CLEANUP_SECONDS + _MIN_TRIAL_SECONDS:
-            # Reserve time within the hard lease for startup, collective retirement,
-            # receipt validation and the rank's reaped ACK.
-            child_env[_SOFT_DEADLINE_ENV] = str(int((remaining - _CLEANUP_SECONDS) * 1000))
         proc = None
         history_root = None
         delivered = False
@@ -232,8 +226,17 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
                 child_env, history_root = private_tmpfs_history(child_env)
                 spawned = unix_now()
                 observation["spawn_seconds"] = time.perf_counter() - started
-                if time.perf_counter() >= deadline:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
                     return stopped("LAUNCH_BUDGET_EXHAUSTED")
+                if soft_deadline:
+                    # The native ABI accepts positive integer milliseconds.
+                    # Price the return path with the observed local setup and
+                    # control round trip. The parent still owns the hard end.
+                    millis = int((remaining - observation["spawn_seconds"]) * 1000)
+                    if millis <= 0:
+                        return stopped("LAUNCH_BUDGET_EXHAUSTED")
+                    child_env[_SOFT_DEADLINE_ENV] = str(millis)
                 if resident_launch is None:
                     proc = subprocess.Popen(command, env=child_env, stdout=log, stderr=subprocess.STDOUT)
                 else:
@@ -302,7 +305,7 @@ def launch_trial(store, label, config, deadline, *, temporary, native, definitio
             if proc is not None and proc.poll() is None:
                 proc.terminate()
                 try:
-                    proc.wait(timeout=0.1)
+                    proc.wait(timeout=max(0., min(_CHILD_KILL_GRACE_SECONDS, deadline - time.perf_counter())))
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     try:
@@ -322,7 +325,9 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
     selection_key = f"{prefix}/selection"
     if startup_deadline is None:
         from .process_control import startup_timeout
-        startup_deadline = time.monotonic() + max_trials * startup_timeout()
+        # Without a caller deadline the configured RPC timeout is the
+        # watchdog for the collective, not a budget per potential batch.
+        startup_deadline = time.monotonic() + startup_timeout()
     remaining = max(0.0, startup_deadline - time.monotonic())
     if rank != 0:
         watchdog = (time.perf_counter() + remaining + _PEER_WATCHDOG_GRACE_SECONDS
@@ -358,17 +363,18 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
         nonlocal index
         started = time.perf_counter()
         available_end = end if phase_deadline is None else min(end, phase_deadline)
-        planning_end = min(end - _CLEANUP_SECONDS, available_end) - _MIN_TRIAL_SECONDS
+        planning_end = available_end
         trace = {}
         if selector_deadlines:
             trace = {"candidate": variant[0], "requested_depth": variant[1],
                      "budget_seconds": max(0.0, available_end - started)}
             observations.append(trace)
+        probe.trace = trace
 
         def failed(reason, error=None):
+            trace.update(reason=reason, elapsed_seconds=time.perf_counter() - started)
             if not selector_deadlines:
                 return None
-            trace.update(reason=reason, elapsed_seconds=time.perf_counter() - started)
             if error is None:
                 error = (ProfileBudgetExpired(reason) if reason == "NATIVE_DEADLINE"
                          else ExternalTrialUnavailable(reason))
@@ -401,6 +407,8 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
         # Each peer sampled its local clock before making its Ready visible.
         # The same interval from that earlier sample expires no later than ours.
         lease_reference = time.perf_counter()
+        if lease_reference >= planning_end:
+            return failed("RANK_NOT_READY")
         try:
             candidate = admit_cold(variant, planning_end)
             planner = getattr(resident, "planner", None)
@@ -422,16 +430,13 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
             return failed("ADMISSION_UNAVAILABLE")
         admission, config = candidate
         now = time.perf_counter()
-        # Leave time for another candidate, rank acknowledgements and readmission.
-        if selector_deadlines:
-            seconds = min(available_end, end - _CLEANUP_SECONDS) - now
-        else:
-            seconds = (end - now - _CLEANUP_SECONDS) / (max_trials - index)
-        if seconds < _MIN_TRIAL_SECONDS:
+        # The requesting policy owns the phase end. Future probes are
+        # optional and their number conveys no information about their cost.
+        trial_end = available_end
+        if now >= trial_end:
             return failed("LAUNCH_BUDGET_EXHAUSTED")
-        trace.update(launch_index=index, lease_seconds=seconds)
+        trace.update(launch_index=index, lease_seconds=trial_end - now)
         index += 1
-        trial_end = now + seconds
         # Native execution still stops at trial_end. The distributed control
         # drain lets a delayed ACK prove that every child has exited before
         # the normal ranks reuse their GPUs and packet endpoint.
@@ -442,6 +447,8 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
 
         def collect(cutoff, key=reaped):
             while True:
+                if time.perf_counter() >= cutoff:
+                    raise TimeoutError
                 values = store.try_get(key, ranks=world, deadline=cutoff)
                 if values is not None:
                     return values
@@ -459,7 +466,12 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
                 store.put(launch_key, request, deadline=cleanup_end)
                 local = {_UNAVAILABLE: "LAUNCH_CONTROL_TIMEOUT"} if selector_deadlines else None
             else:
-                local = launch(label, config, trial_end)
+                # The launch write can return after committing at the
+                # cutoff. A peer might have started and must still ACK.
+                if time.perf_counter() >= trial_end:
+                    local = {_UNAVAILABLE: "LAUNCH_BUDGET_EXHAUSTED"} if selector_deadlines else None
+                else:
+                    local = launch(label, config, trial_end)
             store.put(reaped + "0", local, deadline=cleanup_end)
             reports = None
             if (local is not None and (not selector_deadlines or _UNAVAILABLE not in local)
@@ -513,29 +525,59 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
     if selector_deadlines:
         result["evidence"]["external_trials"] = observations
     # This mandatory decision releases ranks that are waiting for production.
-    store.put(selection_key, result, deadline=time.perf_counter() + _CLEANUP_SECONDS)
+    control_end = end + _EXECUTION_CONTROL_DRAIN_SECONDS + _PEER_WATCHDOG_GRACE_SECONDS
+    store.put(selection_key, result, deadline=min(control_end, time.perf_counter() + _EXECUTION_CONTROL_DRAIN_SECONDS))
     return result
 
 
 def run_batch_trials(store, rank, world, baseline, startup_deadline, admit_cold, admit_resident, launch,
-                     *, reuse=None):
-    """Choose a batch at rank zero, after all ranks have reaped each trial process."""
+                     *, reuse=None, work_prefix=None):
+    """Compare batch widths on a fixed, graph-derived depth at rank zero."""
+    depth = None
+
+    def admit(requested, end):
+        candidate = admit_cold(requested, end)
+        if candidate is None:
+            return None
+        plan, config = candidate
+        return plan, dict(config, profile_max_layers=depth)
+
     def choose(end, probe):
+        nonlocal depth
         cached = reuse(end) if reuse is not None and time.perf_counter() < end else None
         if cached is not None:
             selected, profile = cached
             return {"admission": selected, "profile": profile}
-        selected, profile = select_batch_pilot(baseline, probe)
+        start = time.perf_counter()
+        prefix = work_prefix(end) if work_prefix and start < end else {}
+        depth = batch_observation_depth(prefix)
+
+        def measure(batch, cutoff):
+            result = probe(batch, cutoff)
+            if result is not None:
+                return (*result, probe.trace["admission_seconds"])
+
+        selected, profile = select_batch_pilot(baseline, measure, deadline=end, prefix=prefix, clock=time.perf_counter)
+        if selected is None and "launch_index" not in probe.trace and probe.trace.get("reason") in {
+                "LAUNCH_BUDGET_EXHAUSTED", "CONTROL_TIMEOUT", "RANK_NOT_READY"}:
+            # No launch was published, so there is no child to reap. The
+            # selection key releases peers waiting on the unpublished label.
+            selected = baseline
+            profile.update(status="EXTERNAL_PROFILE_CANCELLED_BEFORE_LAUNCH",
+                           selected_batch=baseline["plan"]["batch"], cancellation=probe.trace["reason"])
         if selected is not None and selected is not baseline:
             winner = selected["plan"]["batch"]
-            selected = admit_resident(winner, end - 0.125)
+            selected = admit_resident(winner, end) if time.perf_counter() < end else None
             if selected is None:
                 profile = dict(profile, status="EXTERNAL_PROFILE_RESIDENT_READMISSION_UNAVAILABLE",
                                measured_batch=winner, selected_batch=None, measured=False)
+        profile.update(requested_depth=depth, selection_wall_seconds=time.perf_counter() - start)
         return {"admission": selected, "profile": profile}
 
-    result = _run_collective_trials(store, rank, world, startup_deadline, admit_cold, launch, choose,
-                                    prefix=_PREFIX, max_trials=3)
+    # At most one request per distinct positive source capacity. This bounds
+    # the peer protocol even when early readmission shrinks an actual batch.
+    result = _run_collective_trials(store, rank, world, startup_deadline, admit, launch, choose,
+                                    prefix=_PREFIX, max_trials=baseline["plan"]["batch"])
     if result["admission"] is None:
         profile = result["profile"]
         error = RuntimeError(profile["status"])

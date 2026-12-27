@@ -108,11 +108,6 @@ class CentralLayout:
                 or c.get("domain_kind") != "invariant-affine-hull" or c.get("domain") != 1 << n
                 or "layout" in c or len(c.get("basis", ())) != n):
             raise ValueError("CENTRAL_LAYOUT_CANONICAL_BINDING")
-        ident = tuple(1 << i for i in range(n))
-        active = sum(rows != ident for rows in self.linear_rows)
-        work = n * n * (2 * n * (1 + active) + len(c["origin"]) + len(self.biases))
-        if work > 2_000_000:
-            raise ValueError("BITMAP_AFFINE_LAYOUT_WORK_LIMIT")
         # Reconstruct the canonical actions from the lowered masks to bind
         # all original labels, including duplicate moves and fixed points.
         restored = tuple(tuple(_bits(_combine(_combine(row, matrix), self.transform), n)

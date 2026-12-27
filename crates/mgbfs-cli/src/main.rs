@@ -421,6 +421,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_compact_csr_remote_only_auto_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_compact_csr_remote_only_auto_abi_ready())),
         // CPU descriptor reconstruction, independent of the CUDA storage ABI.
         ("bitmap_matrix_structure_flag_v2", Value::from(true)),
+        ("bitmap_affine_resource_bounds_v1", Value::from(true)),
         ("bitmap_dense_matrix_structural_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_matrix_structural_abi_ready())),
         ("bitmap_dense_matrix_residue_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_matrix_residue_abi_ready())),
         ("bitmap_dense_matrix_residue_span_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_matrix_residue_span_abi_ready())),

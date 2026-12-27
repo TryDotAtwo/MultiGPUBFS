@@ -104,7 +104,7 @@ class CentralExtension:
 
 def _compile(coords, budget):
     width = len(coords.basis)
-    if not width or width > 256 or coords.domain != 1 << width:
+    if not width or coords.domain != 1 << width:
         return None
     # Each pivot stores a residual plus its expression in the original
     # independent columns. Earlier pivot rows never change.
@@ -190,6 +190,8 @@ def compile_central_extension(coords, *, deadline=None):
         return None
     end = None if deadline is None else monotonic() + (deadline - perf_counter())
     try:
-        return _compile(coords, _Budget(4_000_000, end, None))
+        # Both passes run over the supplied affine matrices. Each pivot
+        # increases rank. No additional operation quota defines the group.
+        return _compile(coords, _Budget(None, end, None))
     except AffineBudgetExceeded:
         return None

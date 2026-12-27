@@ -23,7 +23,6 @@ mod structural;
 pub(crate) use packed::PackedAffine;
 // Ambient physical width is independent of the compressed scalar rank width.
 const MAX_WIDTH: usize = 256;
-const MAX_WORK: usize = 2_000_000;
 const MAX_PROGRAM: usize = 8192;
 
 #[derive(Clone, Debug)]
@@ -73,17 +72,34 @@ impl std::ops::DerefMut for AffineRank {
     }
 }
 
-// Scalar validation/algebra work, or bounded u64 operations for GF(2).
-// The cap and fail-closed behavior are shared by both exact backends.
-struct Budget(usize);
+// The admission caller owns its wall deadline. Closure can enqueue at
+// most one independent vector per ambient dimension. The two layout
+// products per nonidentity label have a fixed rank and do not search.
+// An explicitly supplied work limit still refuses a partial certificate.
+#[derive(Default)]
+struct Budget(Option<usize>);
 impl Budget {
     fn charge(&mut self, work: usize) -> Result<(), &'static str> {
-        self.0 = self
-            .0
-            .checked_sub(work)
-            .ok_or("BITMAP_AFFINE_COMPILE_WORK_LIMIT")?;
+        if let Some(remaining) = &mut self.0 {
+            *remaining = remaining
+                .checked_sub(work)
+                .ok_or("BITMAP_AFFINE_COMPILE_WORK_LIMIT")?;
+        }
         Ok(())
     }
+}
+
+// Even the scalar contents of the simultaneously resident maps must fit
+// the address space. Actual device storage remains a live admission test.
+fn map_entries(width: usize, labels: usize) -> Result<usize, &'static str> {
+    let entries = width
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(labels))
+        .ok_or("BITMAP_AFFINE_DIMENSION_LIMIT")?;
+    entries
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or("BITMAP_AFFINE_DIMENSION_LIMIT")?;
+    Ok(entries)
 }
 // Same first noncommuting pair as the Python compiler. The resulting
 // permutation orders positions only. It never becomes a graph generator.
@@ -355,7 +371,7 @@ impl AffineCoordinates {
         {
             return Err("BITMAP_MATRIX_RESIDUE_CANONICAL_COMPOSITE");
         }
-        let mut budget = Budget(MAX_WORK);
+        let mut budget = Budget::default();
         budget.charge(
             (width * rows)
                 .checked_mul(generators.len())
@@ -469,14 +485,7 @@ impl AffineCoordinates {
         if width == 0 || graph.generator_names.is_empty() {
             return Err("BITMAP_AFFINE_DIMENSION_LIMIT");
         }
-        // v2 matrix codecs close finite subspaces by dimension. The
-        // caller owns the query deadline. Keep checked machine arithmetic
-        // and actual shape/program/descriptor bounds, never truncate a flag.
-        let mut budget = Budget(if matches!(adapter, "matrix" | "matrix-structural") {
-            usize::MAX
-        } else {
-            MAX_WORK
-        });
+        let mut budget = Budget::default();
         if adapter == "matrix-structural" {
             return structural::compile(graph, &mut budget);
         }
@@ -506,7 +515,7 @@ impl AffineCoordinates {
                 if rows.checked_mul(cols) != Some(width) {
                     return Err("BITMAP_AFFINE_GENERATOR_SHAPE");
                 }
-                budget.charge(width * width * generators.len())?;
+                budget.charge(map_entries(width, generators.len())?)?;
                 let mut maps = Vec::new();
                 for g in generators {
                     if g.matrix.len() != rows * rows
@@ -549,7 +558,7 @@ impl AffineCoordinates {
                 while !is_prime(p) {
                     p += 1;
                 }
-                budget.charge(width * width * generators.len())?;
+                budget.charge(map_entries(width, generators.len())?)?;
                 let maps = generators
                     .iter()
                     .map(|g| {
@@ -633,6 +642,7 @@ impl AffineCoordinates {
                 }
                 let p = p.ok_or("BITMAP_AFFINE_VARIABLE_COMPONENT_REQUIRED")?;
                 let m = components.len();
+                budget.charge(map_entries(m, generators.len())?)?;
                 let maps = tables
                     .iter()
                     .map(|tables| {
@@ -983,12 +993,7 @@ impl AffineRank {
             .map(|&pivot| (x[pivot] + self.prime - self.origin[pivot]) % self.prime)
             .collect();
         let digits = if let Some(layout) = &self.layout {
-            matvec(
-                &layout.transform,
-                &digits,
-                self.prime,
-                &mut Budget(MAX_WORK),
-            )?
+            matvec(&layout.transform, &digits, self.prime, &mut Budget::default())?
         } else {
             digits
         };
@@ -1136,7 +1141,7 @@ mod tests {
     fn binary_closure_budget_refuses_instead_of_returning_an_initial_span() {
         // Setup admits the first displacement, but the next closure action
         // exhausts the same work guard. No partial coordinate plan escapes.
-        let mut budget = Budget(15);
+        let mut budget = Budget(Some(15));
         let result = AffineCoordinates::lower(
             2,
             vec![0, 0],
@@ -2506,7 +2511,7 @@ mod tests {
         let zero_plan = compare_original(&zero, "matrix-structural", 1);
         assert!(zero_plan.origin.is_empty());
         assert_eq!(zero_plan.size(), 1);
-        assert!(structural::compile(&lower, &mut Budget(1)).is_err());
+        assert!(structural::compile(&lower, &mut Budget(Some(1))).is_err());
 
         // A nontrivial reduced rank gives actual total descriptor savings,
         // rather than inferring them solely from the smaller ambient width.
@@ -2624,7 +2629,7 @@ mod tests {
             },
         );
         assert!(AffineRank::compile(&composite, "cyclic").is_err());
-        let mut budget = Budget(1);
+        let mut budget = Budget(Some(1));
         assert!(budget.charge(2).is_err());
     }
 }

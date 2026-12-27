@@ -273,14 +273,14 @@ def _free_span(q, origin, names, moves, biases, n, m, variable_count, budget):
     return MatrixResidueSpan(q, origin, tuple(names), tuple(pivots), tuple(basis), maps, offsets, q**r)
 
 
-def compile_matrix_residue(graph, *, deadline=None, check=None, span=False, packed=False):
+def compile_matrix_residue(graph, *, deadline=None, check=None, span=False, packed=False, maximum_work=None):
     """Return a checked native-sized coordinate plan or None for unsupported inputs.
 
     Work or deadline exhaustion raises AffineBudgetExceeded before publishing
     any partial closure. The original label order includes duplicates and
     generators fixing the start.
     """
-    budget = _Budget(2_000_000, deadline, check)
+    budget = _Budget(maximum_work, deadline, check)
     budget.charge()
     if not isinstance(graph, GraphDefinition) or not 1 <= graph.state_elements <= 64:
         return None
@@ -383,9 +383,9 @@ class QuadraticProjection(MatrixResidueCoordinates):
                      for o, a, b in zip(self.origin, self.basis[0], self.curvature))
 
 
-def compile_quadratic_projection(graph, *, deadline=None, check=None, unit_steps=True):
+def compile_quadratic_projection(graph, *, deadline=None, check=None, unit_steps=True, maximum_work=None):
     """Probe for a digit, then certify closure for every residue and original label."""
-    budget = _Budget(2_000_000, deadline, check)
+    budget = _Budget(maximum_work, deadline, check)
     budget.charge()
     if (not isinstance(graph, GraphDefinition) or graph.action_kind != "matrix"
             or not 2 <= graph.state_elements <= 64 or 4 + 2*graph.generator_count > 8192):

@@ -36,6 +36,10 @@ impl FullTileRouteSamples {
         self.cursors.iter().position(|&selected| selected == cursor)
     }
 
+    pub(super) fn remaining(&self, cursor: u64) -> u64 {
+        self.cursors.iter().filter(|&&at| at >= cursor).count() as u64
+    }
+
     pub(super) fn record(&mut self, index: usize, elapsed_ns: Option<u64>) {
         self.elapsed_ns[index] = elapsed_ns.unwrap_or(0);
     }
