@@ -1,0 +1,51 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-result-five90']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 - <<'PY'
+          import hashlib,tarfile,io,urllib.request,json
+          by_graph={}
+          for key,(url,digest) in {"five":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/cca7ea9ae20ffad044a4e04bb84e4313a0dfef20/runs/portability-52121206492/observation.tar.gz","9c2516ad820efa2e151bbaa69fc55075c60d24339a7990ad227b4c56a46fe3a6"]}.items():
+              data=urllib.request.urlopen(url,timeout=75).read()
+              assert hashlib.sha256(data).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  rows=json.load(tf.extractfile('comparison.json'))
+              for name,r in rows.items():
+                  if not isinstance(r,dict):continue
+                  print('VERIFY',name,str(r.get('verification'))[:520])
+                  info={k:r.get(k) for k in ('package','gpus','status','stage','reason','failure','backend','selected','completed_depth','vertices','total_s','api_s','pilot_s','bfs_seconds','sent_bytes','devices')}
+                  print('RESULT',key,name,json.dumps(info))
+                  print('PEAK',key,str(r.get('peak'))[:320],str(r.get('sampled_used_bytes_by_device'))[:130])
+                  e=r.get('execution_selection') or {}
+                  print('CHOICE',key,e.get('status'),e.get('scope'),e.get('timing_basis'),len(e.get('attempts',[])),e.get('final_round_skipped'))
+                  for a in e.get('attempts',[]):
+                      print('ARM',key,a.get('candidate'),a.get('last_depth'),a.get('wall_seconds'),a.get('native_seconds'),a.get('reason'),a.get('comparison_excluded'))
+                  if r.get('status') not in ('COMPLETE','INCOMPLETE'):
+                      print('DIAG',key,str(r.get('diagnostic'))[:400])
+                      continue
+                  graph=r['graph']
+                  sizes=r['layer_sizes']
+                  terminal=(r.get('verification') or {}).get('terminal_set_sha256')
+                  print('LAYERS',key,graph[:12],len(sizes),hashlib.sha256(json.dumps(sizes).encode()).hexdigest()[:16],terminal)
+                  for other,counts,tail in by_graph.get(graph,[]):
+                      n=min(len(counts),len(sizes))
+                      assert n and sizes[:n]==counts[:n]
+                      if len(counts)==len(sizes) and terminal and tail:assert terminal==tail
+                      print('MATCH',key,other,n,bool(len(counts)==len(sizes) and terminal and tail))
+                  by_graph.setdefault(graph,[]).append((key,sizes,terminal))
+          PY
