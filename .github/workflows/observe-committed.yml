@@ -1,0 +1,38 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-startup-costs90']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 - <<'PY'
+          import hashlib,tarfile,io,urllib.request,json
+          by_graph={}
+          for key,(url,digest) in {"52099903185":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/e22f354a63e9f33cb0548fa7ee7d40b77b847e83/runs/portability-52099903185/observation.tar.gz","3f29a4ad5c6025266bbf4dee08d622dab2168a2fd60fa1d6fda98ba5b8b5f536"]}.items():
+              data=urllib.request.urlopen(url,timeout=75).read()
+              assert hashlib.sha256(data).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  rows=json.load(tf.extractfile('comparison.json'))
+              for name,r in rows.items():
+                  if name not in ('perm','wide'):continue
+                  info={k:r.get(k) for k in ('package','gpus','status','stage','reason','failure','backend','selected','completed_depth','vertices','total_s','api_s','pilot_s','bfs_seconds','sent_bytes','devices')}
+                  print('RESULT',key,name,json.dumps(info))
+                  print('PEAK',key,str(r.get('peak'))[:320],str(r.get('sampled_used_bytes_by_device'))[:130])
+                  e=r.get('execution_selection') or {}
+                  print("PHASE",{k:v for k,v in r.items() if k.endswith(('_s','_seconds'))})
+                  print("PHASE", {k:str(v)[:380] for k,v in e.items() if 'timing' in k or k in ('screen_plan','early_completion','screening_stop')})
+                  for a in e['attempts']:
+                      print("PHASE", a['candidate'],{k:str(v)[:180] for k,v in a.items() if any(x in k for x in ('time','seconds','resident','launch','reuse','communicator','setup','startup','budget'))})
+          PY
