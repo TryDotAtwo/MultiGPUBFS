@@ -2453,6 +2453,122 @@ mod tests {
     }
 
     #[test]
+    fn interval_rank_layout_routes_transformed_labelled_actions() {
+        use super::super::BitmapPartition;
+        use crate::segmented_strategy::{balanced_interval_ordinal, balanced_interval_owner_id};
+
+        // Noncommuting generators, an identity and a duplicate. The shear
+        // transfers a low digit into the high digit across unequal intervals.
+        for (prime, adapter) in [(2, "matrix"), (3, "matrix-structural")] {
+            let identity = vec![1, 0, 0, 0, 1, 0, 0, 0, 1];
+            let mut a = identity.clone();
+            let mut b = identity.clone();
+            a[1] = 1;
+            b[5] = 1;
+            let graph = make_graph(
+                identity.clone(),
+                GraphAction::Matrix {
+                    rows: 3,
+                    cols: 3,
+                    generators: [a.clone(), identity, b, a]
+                        .into_iter()
+                        .map(|matrix| MatrixGeneratorV2 {
+                            matrix,
+                            modulo: prime,
+                        })
+                        .collect(),
+                },
+            );
+            let plan = AffineRank::compile(&graph, adapter).unwrap();
+            let world = prime + 1;
+            let total = plan.size();
+            assert_eq!(total, u64::from(prime).pow(3));
+            let q = vec![vec![1, 0, 0], vec![0, 1, 0], vec![1, 0, 1]];
+            let inverse = vec![vec![1, 0, 0], vec![0, 1, 0], vec![prime - 1, 0, 1]];
+            let mut request: serde_json::Value =
+                serde_json::from_str(&layout_request(&plan, &q, &inverse, &[])).unwrap();
+            request["schema"] = 3.into();
+            request["owner_mode"] = "interval_rank".into();
+            request["owner_world"] = world.into();
+            let changed = plan
+                .clone()
+                .with_route_layout(&request.to_string(), world, true)
+                .unwrap();
+            assert_eq!(changed.codec_name(), "affine-layout-v1");
+            let proof = &changed.describe()["layout"];
+            assert_eq!(proof["execution_status"], "NATIVE_INTERVAL_LAYOUT_V3");
+            for key in ["schema", "owner_axes", "owner_mode", "owner_world"] {
+                assert_eq!(proof[key], request[key]);
+            }
+
+            let partition = BitmapPartition::new(total, world).unwrap();
+            let route = |rank| {
+                let packet = balanced_interval_owner_id(rank, world, total).unwrap();
+                let (owner, local) = partition.locate(packet).unwrap();
+                assert!(local < partition.owner_len(owner).unwrap());
+                let ordinal = balanced_interval_ordinal(owner, local, world, total).unwrap();
+                assert_eq!(ordinal, rank);
+                (owner, ordinal)
+            };
+            let full = changed.transition_program().unwrap();
+            let sparse = changed.compile_sparse(ProgramMode::Delta).unwrap();
+            let binary = (prime == 2).then(|| changed.compile_binary(ProgramMode::Delta).unwrap());
+            let mut moved_owner = false;
+            for code in 0..total {
+                let state = plan.unrank(code).unwrap();
+                let rank = changed.rank(&state).unwrap();
+                let (owner, source) = route(rank);
+                moved_owner |= owner != route(code).0;
+                assert_eq!(rank_flat(&changed, &state).unwrap(), source);
+                assert_eq!(decode_flat(&changed, source).unwrap(), state);
+                for label in 0..graph.generator_names.len() {
+                    let target = step(&full, label, source);
+                    assert_eq!(sparse::step(&sparse, label, source), target);
+                    if let Some(binary) = &binary {
+                        assert!(binary.mixed);
+                        assert_eq!(binary_step(binary, label, source), target);
+                    }
+                    let child = graph.successor(&state, label).unwrap();
+                    assert_eq!(changed.unrank(route(target).1).unwrap(), child);
+                }
+            }
+            assert!(moved_owner);
+        }
+    }
+
+    #[test]
+    fn interval_rank_layout_requires_matching_route_and_world() {
+        let plan = AffineRank::compile(&phase_fixture(5, true), "cyclic").unwrap();
+        let q = vec![vec![0, 1], vec![1, 0]];
+        let mut request: serde_json::Value =
+            serde_json::from_str(&layout_request(&plan, &q, &q, &[])).unwrap();
+        let apply = |v: &serde_json::Value, world, interval| {
+            plan.clone()
+                .with_route_layout(&v.to_string(), world, interval)
+        };
+        assert!(apply(&request, 1, true).is_err());
+        request["schema"] = 2.into();
+        request["owner_world"] = 3.into();
+        request["owner_mode"] = "cyclic_rank".into();
+        assert!(apply(&request, 3, true).is_err());
+        request["schema"] = 3.into();
+        assert!(apply(&request, 3, true).is_err());
+        request["owner_mode"] = "interval_rank".into();
+        assert!(apply(&request, 3, true).is_ok());
+        assert!(apply(&request, 3, false).is_err());
+        assert!(apply(&request, 2, true).is_err());
+        for (key, value) in [
+            ("owner_axes", serde_json::json!([0])),
+            ("canonical_digest", "foreign".into()),
+            ("inverse_transform", serde_json::json!([[1, 0], [0, 1]])),
+        ] {
+            let mut invalid = request.clone();
+            invalid[key] = value;
+            assert!(apply(&invalid, 3, true).is_err());
+        }
+    }
+
+    #[test]
     fn cyclic_rank_layout_binds_world_and_separates_owner_protocols() {
         let plan = AffineRank::compile(&phase_fixture(5, true), "cyclic").unwrap();
         let q = vec![vec![0, 1], vec![1, 0]];
