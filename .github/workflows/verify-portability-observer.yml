@@ -1,0 +1,36 @@
+name: Check public graph conversion and independent prefix
+on:
+  push:
+    branches: ['validation/bfs-consumer-7aa6e9e0e26c']
+    paths: ['.github/workflows/verify-portability-observer.yml', 'benchmarks/portability/observe.py']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise installed CPU graph definitions and both independent oracles
+        run: |
+          python3 -m pip install -q --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu' 'cayleypy==0.2.0'
+          python3 -m pip install -q --no-deps .
+          cd benchmarks/portability
+          python3 - <<'PY'
+          from observe import PROBLEMS, cayley_graph, public, verify
+          for name, build in PROBLEMS.items():
+              graph, facts = build()
+              case = cayley_graph(graph)
+              frontier = seen = {tuple(graph.start)}
+              rows = {0: list(frontier)}
+              for d in range(1,5):
+                  frontier = {tuple(graph.successor(list(s), label)) for s in frontier for label in range(graph.generator_count)} - seen
+                  seen |= frontier
+                  rows[d] = list(frontier)
+              print(name, graph.digest(), public(verify(name, facts, list(map(len, rows.values())), False, rows)))
+          PY
