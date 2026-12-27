@@ -722,8 +722,9 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    if pilot_limit is not None and index>=pilot_limit:break
    now=time.monotonic()
    remaining=max_seconds-(now-started) if budget_deadline is None else budget_deadline-now
-   if segmented and remaining<(limit+1 if pilot_wall_seconds is None else 2):break
-   if not segmented and remaining<=0:break
+   if capacity_preset and remaining<(limit+1 if pilot_wall_seconds is None else 2):break
+   if not capacity_preset and remaining<=0:break
+   if segmented and not capacity_preset and any(p["status"]=="COMPLETE" for p in pilots):break
    candidate_base=balanced_env if bounded_capacity and not skip_balanced_anchor and runtime_preset=='balanced' else env
    candidate_env=dict(candidate_base,MGBFS_GENERIC_TRANSPORT=transport,MGBFS_GENERIC_SORT=order)
    if lane is not None:candidate_env['MGBFS_SEGMENT_OWNER_LANES']=str(lane)
@@ -736,7 +737,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    if budget_deadline is not None:
     remaining_arms=min(len(scheduled),pilot_limit or len(scheduled))-index
     pilot_deadline=budget_deadline
-    if (pilot_wall_seconds or 0)>5:
+    if capacity_preset and (pilot_wall_seconds or 0)>5:
      pilot_deadline=now+(budget_deadline-now)/remaining_arms
     arm_seconds=pilot_deadline-now
     candidate_env['MGBFS_NATIVE_QUERY_SECONDS']=str(min(arm_seconds,float(env.get('MGBFS_NATIVE_QUERY_SECONDS','60'))))
@@ -755,11 +756,14 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    # candidate_env. Passing the legacy probe capacity here would invent an
    # extra global atomic limit in uncapped production and skew the timings.
    pilot_deadline_option={} if pilot_deadline is None else {'_profile_deadline':pilot_deadline}
-   if segmented:
+   if capacity_preset:
     depth_limit=36
     bfs_limit=limit if pilot_deadline is None else max(1,math.ceil(pilot_deadline-time.monotonic())-1)
    else:
     layout=trial_layout(admission['plan'],shards,batch,transport,order,forced_generator)
+    if segmented:
+     layout.update(owner_lanes=lane,exact_exchange=exchange=='1',
+                   queue_capacity=admission['plan'].get('queue_capacity'))
     offer=profile_offer(pilots,layout,remaining-(time.monotonic()-now))
     trial_decisions.append(dict(offer,candidate=label))
     if not offer['probe']:continue
@@ -776,7 +780,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
      completed_layers=len(report['layer_sizes']),layer_sizes=report['layer_sizes'],layer_seconds=report['layer_seconds']))
     continue
    pilot={'candidate':label,'executed_backend':report.get('backend'),'rank_worker_pids':report.get('rank_worker_pids',[]),'backend':'generic','history_algorithm':admission['plan'].get('history_algorithm','HASH'),'owner_lanes':admission['plan'].get('owner_lanes',0),'candidate_order':order,'transport':transport,'shards':shards,'batch_fraction':fraction,'batch':batch,'state_bytes':report.get('state_bytes',report.get('plan',{}).get('state_bytes')),'layer_sizes':report['layer_sizes'],'layer_seconds':report['layer_seconds'],'status':report['status'],'reason':report['reason']}
-   if not segmented:
+   if not capacity_preset:
     pilot.update(generator_backend=forced_generator,trial_layout=layout,wall_seconds=time.monotonic()-now)
    if bounded_capacity:
     pilot['bfs_seconds']=report.get('bfs_seconds')
@@ -960,9 +964,6 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   if len(pilots)<2:
    if candidate_failures:no_measured_profile()
    return {'shard_geometry':shard_geometry,'status':'INSUFFICIENT_PREFIX_CONSERVATIVE_PROFILE','shards':baseline_shards,'batch_fraction':1.0,'transport':default_transport,'candidate_order':default_order,'measured':False,'pilots':all_pilots,'excluded_prefix_candidates':excluded_prefix_candidates,'comparable_candidates':len(pilots),'trial_decisions':trial_decisions,'common_depth':min(len(p['layer_seconds']) for p in all_pilots),'seconds':time.monotonic()-started,'_admission_inventory':baseline.get('inventory',[])}
-  if segmented and not capacity_preset:
-   pilots,shallow=_segmented_deep_prefix_candidates(pilots)
-   excluded_prefix_candidates.extend(shallow)
   # In max_capacity, a slow short prefix must not discard a candidate with
   # higher estimated capacity before applying the capacity-first selection.
   # Keep usable INCOMPLETE samples. Only the common completed substantial
@@ -975,7 +976,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   if any(p['layer_sizes'][:depth+1]!=sizes for p in pilots):raise RuntimeError('AUTOTUNE_PREFIX_CORRECTNESS_MISMATCH')
   if bounded_selection is None:
    scores=[sum(p['layer_seconds'][1:depth]) for p in pilots]
-   if segmented:
+   if capacity_preset:
     winner=_pick_segmented_profile(pilots,scores,env.get('MGBFS_MEMORY_PRESET','balanced'))
    else:
     winner,scores,rate_evidence=matched_choice(pilots,range(1,depth))
@@ -986,7 +987,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   chosen=pilots[winner]
   chosen_generator=chosen.get('generator_backend',forced_generator)
   result={'generator_backend':chosen_generator,'backend':chosen['backend'],'status':'MEASURED_EQUAL_PREFIX_GPU_PROFILE','shards':chosen['shards'],'batch_fraction':chosen['batch_fraction'],'transport':chosen['transport'],'candidate_order':chosen['candidate_order'],'measured':True,'common_depth':depth,'common_layer_sizes':sizes,'scores_seconds':scores,'pilots':pilots,'identity':identity,'cache_hit':False,'seconds':time.monotonic()-started,'hardware_policy':hardware_policy,'pilot_capacity_per_rank':common_capacity,'scope':'hardware-derived prefix among admitted shard/batch and full-child/parent-origin and unsorted/radix-index transport profiles and exact bounded matrix CUDA/GEMM generators and eligible SHARD_AB hash/sorted-history owners; no claim of global optimum or large-rank acceptance'}
-  if not segmented:result.update(rate_comparison=rate_evidence,trial_decisions=trial_decisions)
+  if not capacity_preset:result.update(rate_comparison=rate_evidence,trial_decisions=trial_decisions)
   if segmented:result.update(memory_preset=env.get('MGBFS_MEMORY_PRESET','balanced'),capacity_metric_scope='minimum per-rank planned full-segment rows bounded by the hard cap, then proportional residual estimate; not a physical capacity guarantee; allocation, shard skew and fragmentation can differ',shard_geometry=shard_geometry,resource_rejections=resource_rejections,segment_owner_lanes=chosen['segment_owner_lanes'],segment_exact_exchange=chosen['segment_exact_exchange'],winner_index=winner,scope=('permutation_bitmap' if bitmap else 'segmented24')+' GPU prefix timing among admitted shard, owner-lane, queue, batch and exchange choices; no claim of a global optimum or large-rank acceptance')
   if capacity_preset:result['segment_queue_cap']=chosen['segment_queue_cap']
   if bounded_selection is not None:
