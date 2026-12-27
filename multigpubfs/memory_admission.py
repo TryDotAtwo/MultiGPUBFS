@@ -218,6 +218,10 @@ DENSE_AFFINE_BINARY_ENV = "MGBFS_DENSE_AFFINE_BINARY"
 BITMAP_AFFINE_BINARY_ABI = "bitmap_dense_affine_binary_v1"
 DENSE_AFFINE_SPARSE_ENV = "MGBFS_DENSE_AFFINE_SPARSE"
 BITMAP_AFFINE_SPARSE_ABI = "bitmap_dense_affine_sparse_v1"
+DENSE_AFFINE_PROGRAM_ENV = "MGBFS_DENSE_AFFINE_PROGRAM"
+BITMAP_AFFINE_DELTA_ABI = "bitmap_dense_affine_delta_v1"
+# Both CUDA decoders bound the final absolute offset, header included.
+AFFINE_PROGRAM_WORDS = 8192
 AFFINE_LAYOUT_REQUEST_BYTES = 24 << 10
 
 
@@ -240,6 +244,20 @@ AFFINE_SPARSE_GENERATION = DenseGenerationOperator(
     "affine-sparse-v1", BITMAP_AFFINE_SPARSE_ABI, DENSE_AFFINE_SPARSE_ENV,
     "affine_sparse", "bitmap_affine_sparse_generation", candidate_suffix="sparse",
 )
+# Keep the old operator IDs and wire contracts for older workers. The new
+# operators require the very same device decoders plus a Rust lowering ABI.
+AFFINE_BINARY_DELTA_GENERATION = replace(
+    AFFINE_BINARY_GENERATION, key="affine-binary-delta-v1", candidate_suffix="binary_delta",
+    supports_xor_pull=False,
+)
+AFFINE_SPARSE_DELTA_GENERATION = replace(
+    AFFINE_SPARSE_GENERATION, key="affine-sparse-delta-v1", candidate_suffix="sparse_delta",
+)
+_AFFINE_DELTA_DECODERS = {
+    AFFINE_BINARY_DELTA_GENERATION: AFFINE_BINARY_GENERATION,
+    AFFINE_SPARSE_DELTA_GENERATION: AFFINE_SPARSE_GENERATION,
+}
+_AFFINE_GENERATORS = (AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION, *_AFFINE_DELTA_DECODERS)
 
 
 @dataclass(frozen=True)
@@ -329,6 +347,7 @@ class DenseTraversalRecipe:
                           direct_rank="1" if self.generation == "direct" else "0")
         if self.operator is not None:
             workers = replace(workers, **{self.operator.worker_field: "1"},
+                              affine_program="delta" if self.operator in _AFFINE_DELTA_DECODERS else None,
                               xor_pull="auto" if self.expansion == "xor-pull-auto" else "0",
                               xor_pull_grouped="1" if self.grouped_pull else "0")
         if self.coordinates.request_worker_field is not None:
@@ -358,14 +377,14 @@ AFFINE_COORDINATES = tuple(
     DenseCoordinateCodec(
         f"ranked_dense_affine_{adapter}", BITMAP_AFFINE_ABI, DENSE_AFFINE_ENV, "affine_coordinates",
         "affine-coordinates-v1", "CERTIFIED_INVARIANT_AFFINE_HULL", "bitmap_affine_coordinates", adapter,
-        generation_operators=(AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION),
+        generation_operators=_AFFINE_GENERATORS,
     ) for adapter in ("matrix", "cyclic", "permutation")
 )
 MATRIX_STRUCTURAL_COORDINATES = DenseCoordinateCodec(
     "ranked_dense_matrix_structural", "bitmap_dense_matrix_structural_v1", DENSE_AFFINE_ENV,
     "affine_coordinates", "matrix-structural-affine-v1", "CERTIFIED_MATRIX_STRUCTURAL_PHYSICAL_CODEC",
     "bitmap_affine_coordinates", "matrix-structural",
-    generation_operators=(AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION),
+    generation_operators=_AFFINE_GENERATORS,
 )
 MATRIX_RESIDUE_COORDINATES = DenseCoordinateCodec(
     "ranked_dense_matrix_residue", "bitmap_dense_matrix_residue_v1", DENSE_AFFINE_ENV,
@@ -389,7 +408,7 @@ AFFINE_LAYOUT_COORDINATES = tuple(
         f"{codec.candidate}_layout", BITMAP_AFFINE_LAYOUT_ABI, codec.environment, codec.worker_field,
         "affine-layout-v1", "CERTIFIED_AFFINE_LAYOUT_PROPOSAL", codec.certificate_field, codec.worker_value,
         DENSE_AFFINE_LAYOUT_ENV, "affine_layout", codec.candidate,
-        generation_operators=(AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION),
+        generation_operators=_AFFINE_GENERATORS,
     ) for codec in (*AFFINE_COORDINATES, MATRIX_STRUCTURAL_COORDINATES)
 )
 
@@ -401,13 +420,13 @@ _AFFINE_BASIS_ALTERNATIVES = {
     (codec.canonical_candidate, objective): replace(codec, candidate=codec.candidate + "_" + objective)
     for codec in AFFINE_LAYOUT_COORDINATES
     # The original structural layout identifier belongs to the central extension.
-    for objective in (("image", "sources", "moves", "dual", "owner")
-                      if codec.worker_value == "matrix-structural" else ("moves", "dual", "owner"))
+    for objective in (("image", "sources", "moves", "bias", "dual", "owner")
+                      if codec.worker_value == "matrix-structural" else ("moves", "bias", "dual", "owner"))
 }
 
 
 def coordinate_environment_keys():
-    return frozenset(key for codec in DENSE_COORDINATE_CODECS
+    return frozenset({DENSE_AFFINE_PROGRAM_ENV}).union(key for codec in DENSE_COORDINATE_CODECS
                      for key in (codec.environment, codec.request_environment,
                                  *(operator.environment for operator in codec.generation_operators)) if key is not None)
 
@@ -770,7 +789,8 @@ def explicit_frontier_environment(env):
                           "MGBFS_DENSE_XOR_PULL_GROUPED")
                for key in env if key not in infrastructure) or any(
                    env.get(key) not in (None, "0")
-                   for key in (DENSE_AFFINE_LAYOUT_ENV, DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV))
+                   for key in (DENSE_AFFINE_LAYOUT_ENV, DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV)) or (
+                       env.get(DENSE_AFFINE_PROGRAM_ENV) not in (None, "auto"))
 
 
 def _explicit_dense_coordinate_action(env):
@@ -1201,8 +1221,8 @@ def automatic_prime_phase(graph, preset, capabilities, env, options, load_invent
     )
 
 
-def affine_binary_program(certificate, limit=8192):
-    """Predict the exact native generation receipt, including tagged fallback."""
+def _affine_binary_description(certificate, *, force_delta):
+    """Exact wire size before testing the decoder's physical limit."""
     if (not isinstance(certificate, dict) or type(certificate.get("prime")) is not int
             or certificate["prime"] != 2):
         return None
@@ -1226,22 +1246,20 @@ def affine_binary_program(certificate, limit=8192):
         changed.append(sum(any(value != int(i == j) for j, value in enumerate(row))
                            for i, row in enumerate(matrix)))
     count = len(maps)
-    if not any(changed):
+    if not force_delta and not any(changed):
         mode, words, mixed = "xor-masks-v1", count, False
     else:
         sparse, tagged = 4 + 3 * count + 2 * sum(changed), 4 + count * (width + width * width)
-        mode, words, mixed = (("tagged-affine-v1", tagged, True) if tagged <= sparse else
+        mode, words, mixed = (("tagged-affine-v1", tagged, True) if not force_delta and tagged <= sparse else
                               ("binary-delta-rows-v1", sparse, True))
-    if words > limit:
-        return None
     return dict(schema=1, mode=mode, prime=2, rank_bits=width, original_generators=count,
                 program_words=words, program_bytes=8 * words, changed_rows=changed, mixed_rank_action=mixed,
                 labels="original-order-including-zero-and-duplicates",
                 source_semantics="all-rows-read-original-rank", measured_speed_status="UNVERIFIED")
 
 
-def affine_sparse_program(certificate, limit=8192):
-    """Size the exact prime-field delta program, retaining the cheaper tagged form."""
+def _affine_sparse_description(certificate, *, force_delta):
+    """Count sparse biases and coefficients in every field, including GF(2)."""
     if not isinstance(certificate, dict):
         return None
     prime = certificate.get("prime")
@@ -1272,10 +1290,8 @@ def affine_sparse_program(certificate, limit=8192):
     sparse = 5 + count + sum(2 + 2 * (bias + rows + terms)
                              for bias, rows, terms in zip(biases, changed, coefficients))
     tagged = 4 + count * (width + width * width)
-    mode, words = (("tagged-affine-v1", tagged) if tagged <= sparse else
+    mode, words = (("tagged-affine-v1", tagged) if not force_delta and tagged <= sparse else
                    ("prime-delta-rows-v1", sparse))
-    if words > limit:
-        return None
     return dict(schema=1, mode=mode, prime=prime, rank_digits=width, original_generators=count,
                 program_words=words, program_bytes=8 * words, changed_rows=changed,
                 nonzero_biases=biases, nonzero_coefficients=coefficients, mixed_rank_action=True,
@@ -1283,13 +1299,34 @@ def affine_sparse_program(certificate, limit=8192):
                 source_semantics="all-rows-read-original-rank", measured_speed_status="UNVERIFIED")
 
 
-def coordinate_generation_program(operator, certificate):
-    """Resolve an executable operator by its registered identity, never graph name."""
-    if operator == AFFINE_BINARY_GENERATION:
-        return affine_binary_program(certificate)
-    if operator == AFFINE_SPARSE_GENERATION:
-        return affine_sparse_program(certificate)
+def _bounded_affine_program(description, limit):
+    if description is None or description["program_words"] > min(limit, AFFINE_PROGRAM_WORDS):
+        return None
+    return description
+
+
+def affine_binary_program(certificate, limit=AFFINE_PROGRAM_WORDS, *, require_delta=False):
+    """Predict the actual legacy or explicitly required GF(2) encoding."""
+    return _bounded_affine_program(_affine_binary_description(certificate, force_delta=require_delta), limit)
+
+
+def affine_sparse_program(certificate, limit=AFFINE_PROGRAM_WORDS, *, require_delta=False):
+    """Predict the actual legacy or explicitly required GF(p) encoding."""
+    return _bounded_affine_program(_affine_sparse_description(certificate, force_delta=require_delta), limit)
+
+
+def _coordinate_generation_description(operator, certificate):
+    decoder = _AFFINE_DELTA_DECODERS.get(operator, operator)
+    if decoder == AFFINE_BINARY_GENERATION:
+        return _affine_binary_description(certificate, force_delta=operator != decoder)
+    if decoder == AFFINE_SPARSE_GENERATION:
+        return _affine_sparse_description(certificate, force_delta=operator != decoder)
     return None
+
+
+def coordinate_generation_program(operator, certificate):
+    """Replay the requested operator, including the native bounds and fallback policy."""
+    return _bounded_affine_program(_coordinate_generation_description(operator, certificate), AFFINE_PROGRAM_WORDS)
 
 
 
@@ -1308,29 +1345,48 @@ def affine_binary_pull_groups(certificate, world):
     # load_xor appends the full compiled program after the original G masks.
     return groups, len(masks), 8 * (2 * len(masks) + 1 + 4 * groups)
 
-def _binary_generation_available(certificate, capabilities, env):
-    return (env.get(DENSE_AFFINE_BINARY_ENV) != "0"
-            and env.get(DENSE_AFFINE_SPARSE_ENV) != "1"
+def _affine_decoder_available(operator, capabilities, env):
+    other = DENSE_AFFINE_SPARSE_ENV if operator.environment == DENSE_AFFINE_BINARY_ENV else DENSE_AFFINE_BINARY_ENV
+    return (env.get(operator.environment) != "0" and env.get(other) != "1"
             and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
             and all(capabilities.get(cap) is True for cap in (
-                AFFINE_BINARY_GENERATION.capability, "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
-                BITMAP_MIXED_WIDE_ABI))
-            and affine_binary_program(certificate) is not None)
+                operator.capability, "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
+                BITMAP_MIXED_WIDE_ABI)))
 
 
-def _sparse_generation_available(certificate, capabilities, env):
-    # GF(2) already has a cheaper bit-mask compiler. Retain explicit sparse
-    # requests there without adding redundant automatic binary-field pilots.
-    return (isinstance(certificate, dict)
-            and type(certificate.get("prime")) is int
-            and (certificate["prime"] > 2 or env.get(DENSE_AFFINE_SPARSE_ENV) == "1")
-            and env.get(DENSE_AFFINE_SPARSE_ENV) != "0"
-            and env.get(DENSE_AFFINE_BINARY_ENV) != "1"
-            and env.get("MGBFS_DENSE_PRODUCT_RANK", "auto") in ("auto", "1")
-            and all(capabilities.get(cap) is True for cap in (
-                AFFINE_SPARSE_GENERATION.capability, "bitmap_dense_product_rank_v1",
-                "bitmap_dense_mixed_rank_v1", BITMAP_MIXED_WIDE_ABI))
-            and affine_sparse_program(certificate) is not None)
+def _affine_generation_catalog(codec, certificate, capabilities, env):
+    """Keep each distinct wire program once with a stable identity across Q.
+
+    Old decoders choose the shorter encoding. For new workers use the explicit
+    delta key on both sides of a basis change, even if one side would also
+    choose delta by default. A tagged fallback executes the direct control.
+    """
+    programs, excluded = {}, {}
+    explicit = capabilities.get(BITMAP_AFFINE_DELTA_ABI) is True
+    for op in codec.generation_operators:
+        force = op in _AFFINE_DELTA_DECODERS
+        if not _affine_decoder_available(op, capabilities, env):
+            reason = "BINARY_GENERATION_UNAVAILABLE" if op.environment == DENSE_AFFINE_BINARY_ENV else (
+                "SPARSE_GENERATION_UNAVAILABLE")
+        elif force and not explicit:
+            reason = "BITMAP_AFFINE_DELTA_NATIVE_ABI_MISSING"
+        else:
+            proposal = _coordinate_generation_description(op, certificate)
+            if proposal is None:
+                reason = "AFFINE_GENERATION_SHAPE_UNSUPPORTED"
+            elif proposal["program_words"] > AFFINE_PROGRAM_WORDS:
+                excluded[op] = dict(status="EXCLUDED", reason="AFFINE_GENERATION_PROGRAM_LIMIT",
+                                    program_words=proposal["program_words"], maximum_words=AFFINE_PROGRAM_WORDS)
+                continue
+            elif proposal["mode"] == "tagged-affine-v1":
+                reason = "DUPLICATE_TAGGED_GENERATION"
+            elif not force and explicit and proposal["mode"] != "xor-masks-v1":
+                reason = "DUPLICATE_EXPLICIT_DELTA_GENERATION"
+            else:
+                programs[op] = proposal
+                continue
+        excluded[op] = dict(status="EXCLUDED", reason=reason)
+    return programs, excluded
 
 
 def _binary_coordinate_pull_available(certificate, domain, world, capabilities, env, archive):
@@ -1354,7 +1410,7 @@ def _binary_coordinate_pull_available(certificate, domain, world, capabilities, 
     return slice_bytes * slices <= MAX_DENSE_PULL_WORKSPACE_BYTES
 
 
-def _affine_transition_words(coordinates, limit=8192):
+def _affine_transition_words(coordinates, limit=AFFINE_PROGRAM_WORDS):
     """The native tagged Mz+c program retains every original label without lookup tables."""
     rank = len(coordinates.basis)
     words = 4 + len(coordinates.move_linear) * (rank + rank * rank)
@@ -1500,8 +1556,7 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         "domain": coordinates.domain, "adapter": coordinates.adapter_kind,
         "domain_kind": "invariant-affine-hull", "full_reachable_orbit_certified": coordinates.full_orbit,
     }
-    binary_available = _binary_generation_available(certificate, capabilities, env)
-    sparse_available = _sparse_generation_available(certificate, capabilities, env)
+
     # The affine native physical codec is i64 even for small nonnegative input.
     direct = (
         capabilities.get("bitmap_dense_product_rank_v1") is True
@@ -1511,11 +1566,8 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         and (bridge.transition_program_bytes is not None if bridge is not None else
              _affine_transition_words(coordinates) is not None)
     )
-    if local and (not (direct or binary_available or sparse_available)
-                  or capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True):
+    if local and capabilities.get(LOCAL_DIRECT_RANK_ABI) is not True:
         return reject("AFFINE_LOCAL_DIRECT_UNAVAILABLE")
-    if env.get("MGBFS_DENSE_PRODUCT_RANK") == "1" and not (direct or binary_available or sparse_available):
-        return reject("EXPLICIT_AFFINE_DIRECT_UNAVAILABLE")
     if residue:
         if not direct or any(env.get(key) == "1" for key in (DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV)):
             return reject("MODULAR_BOX_DIRECT_ABI_REQUIRED")
@@ -1596,7 +1648,7 @@ def _structural_layout_certificate(bridge, value, world, *, deadline=None):
 
 
 def _automatic_central_layout(graph, preset, bridge, capabilities, env, ranks,
-                              save_all_states, diagnostics, deadline):
+                              save_all_states, diagnostics, deadline, *, direct):
     def reject(reason, status="EXCLUDED"):
         diagnostics.update(status=status, reason=reason)
         return None
@@ -1609,9 +1661,8 @@ def _automatic_central_layout(graph, preset, bridge, capabilities, env, ranks,
         return reject("EXPLICIT_AFFINE_LAYOUT")
     if world > 1 and capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is not True:
         return reject("BITMAP_AFFINE_LAYOUT_CYCLIC_NATIVE_ABI_MISSING")
-    if (capabilities.get(BITMAP_AFFINE_LAYOUT_ABI) is not True
-            or not _binary_generation_available(bridge.certificate(), capabilities, env)):
-        return reject("CENTRAL_LAYOUT_BINARY_ABI_UNAVAILABLE")
+    if capabilities.get(BITMAP_AFFINE_LAYOUT_ABI) is not True:
+        return reject("AFFINE_LAYOUT_NATIVE_ABI_UNAVAILABLE")
     from time import perf_counter
     from .affine_coordinates import AffineBudgetExceeded
     from .central_extension import compile_central_extension
@@ -1642,7 +1693,7 @@ def _automatic_central_layout(graph, preset, bridge, capabilities, env, ranks,
                     quotient_groups=len(layout.groups), measured_speed_status="UNVERIFIED",
                     requires_matched_canonical_pilot=True)
     return _coordinate_dense_catalog(
-        graph, preset, codec, changed, capabilities, env, ranks, direct=True,
+        graph, preset, codec, changed, capabilities, env, ranks, direct=direct,
         save_all_states=save_all_states, diagnostics=diagnostics, certificate=certificate,
         request=request, proposal=proposal,
         metadata_bytes=bridge.metadata_floor_bytes + 4 * width * width,
@@ -1681,6 +1732,10 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     else:
         # Odd-field translations have explicit sparse bias entries.
         objectives.append("image")
+    if coordinates.prime == 2 and _affine_decoder_available(AFFINE_SPARSE_GENERATION, capabilities, env):
+        # Prime sparse encodes every nonzero bias, also for GF(2). A mask
+        # uses one word regardless of the support of the same vector.
+        objectives.append("bias")
     world = len(ranks)
     if (1 < world <= 128 and world < coordinates.domain
             and capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is True):
@@ -1690,7 +1745,8 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
         status = results[objective] = {}
         if objective == "central":
             plan = _automatic_central_layout(
-                graph, preset, bridge, capabilities, env, ranks, save_all_states, status, deadline)
+                graph, preset, bridge, capabilities, env, ranks, save_all_states, status, deadline,
+                direct=direct)
         else:
             plan = _affine_layout_objective(
                 graph, preset, canonical_codec, coordinates, canonical_certificate, capabilities,
@@ -1749,7 +1805,7 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
         remaining //= coordinates.prime
     width = len(coordinates.basis)
     identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
-    delta_program = objective in ("image", "dual")
+    delta_program = objective in ("image", "bias", "dual")
     owner_program = objective == "owner" and (remaining != 1 or coordinates.prime != 2
                                               or any(matrix != identity for matrix in coordinates.M))
     cyclic_world = None
@@ -1781,12 +1837,14 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
             from .affine_owner_coordinates import compile_owner_layout
             layout = compile_owner_layout(coordinates, hardware, world, deadline=deadline)
         elif delta_program:
-            if _binary_generation_available(canonical_certificate, capabilities, env):
-                program = affine_binary_program
-            elif _sparse_generation_available(canonical_certificate, capabilities, env):
-                program = affine_sparse_program
-            else:
-                return reject("AFFINE_LAYOUT_DELTA_CONTROL_UNAVAILABLE")
+            # A Q is an algebraic proposal, independent of which code fits.
+            # Record the descriptor length as an unbounded cost model.
+            # Enforce each physical limit only after constructing Q.
+            def program(proof):
+                if proof["prime"] == 2 and objective != "bias":
+                    return _affine_binary_description(proof, force_delta=True)
+                return _affine_sparse_description(proof, force_delta=True)
+
             layout = compile_delta_layout(coordinates, hardware, program=program,
                                           deadline=deadline, strategy=objective)
         else:
@@ -2037,10 +2095,8 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     legacy_allowed = not any(env.get(key) == "1" for key in (
         DENSE_AFFINE_BINARY_ENV, DENSE_AFFINE_SPARSE_ENV)) and (
         direct or not local and env.get("MGBFS_DENSE_PRODUCT_RANK") != "1")
-    # A smaller delta program has no predicted benefit for a materialized
-    # or fixed-length tagged generator. Only pilot its matched operator.
-    if proposal and proposal.get("model_target") in ("AFFINE_DELTA_PROGRAM_WORDS", "CENTRAL_BINARY_LOCAL_PHASES"):
-        legacy_allowed = False
+    # A model proposes Q. Repartitioning and locality can change for all
+    # generators, independently of the objective that produced that Q.
     raw = [(recipe, recipe.lower(memory))] if legacy_allowed else []
     unavailable = {}
     if (DENSE_PHASE_INTERVAL_ARM in templates and legacy_allowed and direct and not local
@@ -2064,21 +2120,13 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                                proposal=dict(model_target="MIXED_RANK_OWNER_MAP",
                                              actual_generation="MIXED_PHASE_PUSH"))
             raw.append((interval, interval.lower(memory)))
-    programs = {
-        AFFINE_BINARY_GENERATION: (affine_binary_program(certificate)
-                                  if _binary_generation_available(certificate, capabilities, env) else None),
-        AFFINE_SPARSE_GENERATION: (affine_sparse_program(certificate)
-                                  if _sparse_generation_available(certificate, capabilities, env) else None),
-    }
+    programs, generation_exclusions = _affine_generation_catalog(codec, certificate, capabilities, env)
     for template in templates.values():
         if template.operator is None or template.owner_layout != "cyclic":
             continue
         program = programs.get(template.operator)
         if program is None:
-            unavailable[template.candidate] = {
-                "status": "EXCLUDED", "reason": ("BINARY_GENERATION_UNAVAILABLE"
-                    if template.operator == AFFINE_BINARY_GENERATION else "SPARSE_GENERATION_UNAVAILABLE"),
-            }
+            unavailable[template.candidate] = generation_exclusions[template.operator]
             continue
         if template.expansion == "xor-pull-auto" and not _binary_coordinate_pull_available(
                 certificate, coordinates.domain, world, capabilities, env, save_all_states):
@@ -2182,8 +2230,13 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         # The binary program can fit when the full tagged program cannot. Its
         # own resident bytes still precede the color-index choice; optional
         # Remaining context/scratch are charged by mandatory live admission.
-        fixed_bytes = metadata_bytes + (0 if plan.operator_certificate is None else
-                                        plan.operator_certificate["program_bytes"])
+        fixed_bytes = metadata_bytes
+        if plan.operator_certificate is not None:
+            fixed_bytes += plan.operator_certificate["program_bytes"]
+        elif plan.coordinates.generation_operators and plan.generation == "direct":
+            # Canonical and transformed unflagged affine direct plans run the
+            # full tagged table. Materialized execution carries no such table.
+            fixed_bytes += 8 * _affine_transition_words(coordinates)
         archive_bytes = ([(item or {}).get("scratch_bytes", 0)
                           for item in dense_archive_layout(graph.state_elements, owner_rows)]
                          if save_all_states else [0] * world)
@@ -3176,6 +3229,7 @@ _WORKER_ENVIRONMENT_FIELDS = (
     (DENSE_AFFINE_LAYOUT_ENV, "affine_layout"),
     (DENSE_AFFINE_BINARY_ENV, "affine_binary"),
     (DENSE_AFFINE_SPARSE_ENV, "affine_sparse"),
+    (DENSE_AFFINE_PROGRAM_ENV, "affine_program"),
     (PACKED_AFFINE_ENV, "affine_packed"),
     (PACKED_AFFINE_EXPECTED_ENV, "affine_packed_expected"),
     ("MGBFS_DENSE_XOR_PULL", "xor_pull"),
@@ -3238,6 +3292,7 @@ class WorkerPlan:
     affine_layout: str | None = None
     affine_binary: Literal["1"] | None = None
     affine_sparse: Literal["1"] | None = None
+    affine_program: Literal["delta"] | None = None
     affine_packed: Literal["matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue"] | None = None
     affine_packed_expected: str | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
@@ -4027,10 +4082,8 @@ def choose_traversal_fallback(arms, admitted, candidates, rotations, *, default,
     return fallback, safe
 
 
-def resolve_traversal_memory(graph, preset, capabilities, env, options, load_inventory, *,
-                             default_backend="segmented24"):
-    """Select storage and pass the same representation options to native admission."""
-    options = dict(options)
+def check_affine_generation_request(env, capabilities):
+    """Refuse unsupported explicit requests before an older worker can ignore them."""
     binary = env.get(DENSE_AFFINE_BINARY_ENV)
     if binary not in (None, "0", "1"):
         raise ValueError("BITMAP_AFFINE_BINARY_OPTION")
@@ -4043,6 +4096,25 @@ def resolve_traversal_memory(graph, preset, capabilities, env, options, load_inv
         raise ValueError("BITMAP_AFFINE_GENERATION_CONFLICT")
     if sparse == "1" and capabilities.get(BITMAP_AFFINE_SPARSE_ABI) is not True:
         raise RuntimeError("BITMAP_AFFINE_SPARSE_NATIVE_ABI_MISSING")
+    mode = env.get(DENSE_AFFINE_PROGRAM_ENV, "auto")
+    if mode not in ("auto", "delta"):
+        raise ValueError("BITMAP_AFFINE_PROGRAM_OPTION")
+    if mode == "delta":
+        if binary != "1" and sparse != "1":
+            raise ValueError("BITMAP_AFFINE_DELTA_REQUIRES_GENERATOR")
+        if capabilities.get(BITMAP_AFFINE_DELTA_ABI) is not True:
+            raise RuntimeError("BITMAP_AFFINE_DELTA_NATIVE_ABI_MISSING")
+        if (env.get("MGBFS_DENSE_PRODUCT_RANK") == "0"
+                or env.get("MGBFS_DENSE_XOR_PULL") not in (None, "0")
+                or env.get("MGBFS_DENSE_XOR_PULL_GROUPED") == "1"):
+            raise ValueError("BITMAP_AFFINE_DELTA_REQUIRES_DIRECT_PUSH")
+
+
+def resolve_traversal_memory(graph, preset, capabilities, env, options, load_inventory, *,
+                             default_backend="segmented24"):
+    """Select storage and pass the same representation options to native admission."""
+    options = dict(options)
+    check_affine_generation_request(env, capabilities)
     layout_request = env.get(DENSE_AFFINE_LAYOUT_ENV)
     if layout_request not in (None, "0") and (
             not isinstance(layout_request, str) or len(layout_request.encode("utf-8")) > AFFINE_LAYOUT_REQUEST_BYTES):

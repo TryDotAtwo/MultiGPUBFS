@@ -1187,10 +1187,14 @@ def test_affine_layout_catalog_binds_exact_request_control_and_live_memory(monke
     assert diagnostics["layout_proposal"]["reason"] == "AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED"
     assert catalog(env={policy.DENSE_AFFINE_LAYOUT_ENV: "{}"}) is None
     assert diagnostics["reason"] == "EXPLICIT_CONFIGURATION"
-    # The canonical three planes fit24B; Q additionally owns4*r*r=36B.
+    # Q owns 4*r*r additional bytes. A materialized transition has no
+    # resident direct program, whereas the tagged control owns 4 + G*(r+r²) words.
     assert catalog(free=24) is not None
     assert diagnostics["layout_proposal"]["status"] == "EXCLUDED"
-    assert diagnostics["layout_proposal"]["plans_excluded"][codec.candidate]["minimum_storage_bytes_by_rank"] == [60, 60]
+    refused = diagnostics["layout_proposal"]["plans_excluded"]
+    assert refused[codec.candidate + "_materialized"]["minimum_storage_bytes_by_rank"] == [60, 60]
+    tagged = 8 * (4 + len(moves) * (3 + 3 ** 2))
+    assert refused[codec.candidate]["minimum_storage_bytes_by_rank"] == [60 + tagged] * 2
     monkeypatch.setattr(policy, "AFFINE_LAYOUT_REQUEST_BYTES", 1)
     assert catalog() is not None
     assert diagnostics["layout_proposal"]["reason"] == "AFFINE_LAYOUT_NATIVE_REQUEST_LIMIT"
@@ -1237,9 +1241,12 @@ def test_structural_matrix_catalog_uses_native_bridge_not_full_ambient_coordinat
     assert catalog(env={policy.DENSE_AFFINE_ENV: "matrix"}) is None
     assert catalog(env={policy.DENSE_AFFINE_LAYOUT_ENV: "{}"}) is None
     assert catalog(free=bridge.metadata_floor_bytes + 23) is None
-    assert diagnostics["plans_excluded"][codec.candidate]["minimum_storage_bytes_by_rank"] == [
+    refused = diagnostics["plans_excluded"]
+    assert refused[codec.candidate + "_materialized"]["minimum_storage_bytes_by_rank"] == [
         bridge.metadata_floor_bytes + 24] * 2
-    assert catalog(free=bridge.metadata_floor_bytes + 24) is not None
+    assert refused[codec.candidate]["minimum_storage_bytes_by_rank"] == [
+        bridge.metadata_floor_bytes + bridge.transition_program_bytes + 24] * 2
+    assert catalog(free=bridge.metadata_floor_bytes + 24).recipe.generation == "materialized"
 
     def work_limit(*_args, **_options):
         raise affine_coordinates.AffineBudgetExceeded("AFFINE_COMPILE_WORK_LIMIT")

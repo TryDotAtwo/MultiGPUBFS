@@ -2546,6 +2546,10 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
     """Verify the requested coordinates, generation and physical frontier independently."""
     # Layout codecs share the same native receipt name. Bind known candidates
     # to their own adapter and operator rather than the first matching name.
+    if candidate is None:
+        candidate = recipe.get("coordinate_plan")
+    if candidate is not None and not isinstance(candidate, str):
+        return None
     template = DENSE_COORDINATE_RECIPES.get(candidate)
     codec = template.coordinates if template else next((item for item in DENSE_COORDINATE_CODECS
                   if item.receipt_codec == recipe.get("coordinate_codec")), None)
@@ -2564,13 +2568,28 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
             return None
     operator = recipe.get("generation_operator")
     interval = recipe.get("owner_layout", "cyclic") == "mixed-rank-interval"
+    if template and (recipe.get("coordinate_plan", candidate) != candidate
+                     or template.frontier_bits != recipe["frontier_bits"]
+                     or template.route_geometry != recipe.get("route_geometry", "requested")
+                     or template.expansion != recipe.get("expansion_policy", "push")
+                     or template.grouped_pull != recipe.get("xor_pull_grouped", False)
+                     or template.generation is not None and template.generation != recipe.get("generation")
+                     or (operator is None) != (template.operator is None)):
+        return None
     if (recipe.get("owner_layout", "cyclic") != (template.owner_layout if template else "cyclic")
             or interval and (recipe.get("coordinate_plan") != candidate
                              or recipe.get("coordinate_control") != template.coordinate_control
-                             or codec != template.coordinates or recipe.get("generation") != "direct"
-                             or not recipe.get("logical_owners") or report.get("world") == 1
-                             or (operator is None) != (template.operator is None)
-                             or recipe["frontier_bits"] != 3 or recipe.get("expansion_policy", "push") != "push")):
+                             or not recipe.get("logical_owners") or report.get("world") == 1)):
+        return None
+    ranks = report.get("segment_memory_by_rank")
+    if not isinstance(ranks, list) or not all(isinstance(rank, dict) for rank in ranks):
+        return None
+    # Both decoders emit mixed actions. A second receipt or a receipt on an
+    # unflagged control is not evidence of the requested native program.
+    fields = {item.receipt_field for item in codec.generation_operators}
+    if isinstance(operator, dict):
+        fields = {field for field in fields if field != operator.get("receipt_field")}
+    if any(rank.get(field) is not None for rank in ranks for field in fields):
         return None
     action, pull = "mixed-radix", recipe.get("expansion_policy", "push") == "xor-pull-auto"
     grouped = recipe.get("xor_pull_grouped", False)
@@ -2578,14 +2597,12 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
             or grouped and not pull):
         return None
     if operator is not None:
-        ranks = report.get("segment_memory_by_rank")
-        if not isinstance(ranks, list) or not all(isinstance(rank, dict) for rank in ranks):
-            return None
         definition = next((item for item in codec.generation_operators
                            if isinstance(operator, dict) and item.key == operator.get("key")), None)
         expected_program = coordinate_generation_program(definition, recipe.get("coordinate_certificate"))
-        if (definition is None or interval and definition != template.operator
+        if (definition is None or template and definition != template.operator
                 or recipe.get("generation") != "direct" or not isinstance(operator, dict)
+                or set(operator) != {"key", "receipt_field", "certificate"}
                 or operator.get("receipt_field") != definition.receipt_field
                 or expected_program is None):
             return None
@@ -2606,8 +2623,9 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
     if phase is None:
         return None
     if operator is not None:
-        if any(rank.get("product_route_generators") != expected_program["original_generators"]
-               for rank in report["segment_memory_by_rank"]):
+        if any(type(rank.get("product_route_generators")) is not int
+               or rank["product_route_generators"] != expected_program["original_generators"]
+               for rank in ranks):
             return None
         phase["generation_operator"] = operator
     if pull:
@@ -2637,12 +2655,7 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
             # all-rank program equality verified above.
             if (not isinstance(proof, dict) or expected.get("adapter") != codec.worker_value
                     or template is None or recipe.get("coordinate_plan") != candidate
-                    or template.expansion != recipe.get("expansion_policy", "push")
-                    or template.frontier_bits != recipe["frontier_bits"]
-                    or template.grouped_pull != grouped
-                    or recipe.get("generation") not in ("direct", "materialized")
-                    or template.generation is not None and recipe.get("generation") != template.generation
-                    or (None if operator is None else definition) != template.operator):
+                    or recipe.get("generation") not in ("direct", "materialized")):
                 return None
             canonical = proof.get("canonical")
             if (not isinstance(canonical, dict) or canonical.get("adapter") != "matrix-structural"

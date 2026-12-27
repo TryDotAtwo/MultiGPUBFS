@@ -1,0 +1,35 @@
+name: Check affine program selection
+on:
+  push:
+    branches: ['validation/bfs-affine-selector-6401c2522802']
+
+permissions:
+  contents: read
+jobs:
+  selector:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise exact program selection and receipt binding on CPU
+        run: |
+          python3 -m pip install -q pytest
+          python3 -m pytest -q --tb=short tests/test_affine_delta_layout.py \
+              tests/test_affine_sparse_selection.py \
+              tests/test_execution_selection.py::test_affine_layout_production_binds_all_rank_certificate_request_and_generation \
+              tests/test_execution_selection.py::test_coordinate_sparse_recipe_binds_executed_program_on_every_rank \
+              tests/test_execution_selection.py::test_coordinate_binary_recipe_binds_actual_generation_on_every_rank \
+              tests/test_execution_selection.py::test_delta_request_is_bound_to_key_and_every_rank_even_for_tagged_legacy \
+              tests/test_frontier_selection.py::test_explicit_affine_binary_request_never_silently_uses_old_runtime \
+              tests/test_frontier_selection.py::test_affine_catalog_binds_full_physical_matrix_hull_and_keeps_materialized \
+              tests/test_frontier_selection.py::test_affine_layout_catalog_binds_exact_request_control_and_live_memory \
+              tests/test_frontier_selection.py::test_structural_matrix_catalog_uses_native_bridge_not_full_ambient_coordinates \
+              tests/test_frontier_selection.py::test_affine_catalog_discovers_cyclic_and_symbol_adapters_without_graph_names \
+              tests/test_frontier_selection.py::test_affine_binary_generation_compiler_preserves_labels_and_native_mode_bounds \
+              tests/test_frontier_selection.py::test_affine_binary_catalog_keeps_independent_program_and_two_bit_fit \
+              tests/test_frontier_selection.py::test_affine_grouped_pull_catalog_charges_exact_program_and_rejects_scalar_fallback
