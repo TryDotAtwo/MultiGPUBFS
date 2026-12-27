@@ -471,13 +471,12 @@ impl SegmentedDistributedBfs {
             let affine_adapter = AffineRank::requested()?;
             let affine_layout = AffineRank::requested_layout()?;
             // Use one snapshot for the layout proof and the actual wire protocol.
-            let mixed_rank_interval = match action_option("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL")
-                .as_deref()
-            {
-                Err(std::env::VarError::NotPresent) | Ok("0") => false,
-                Ok("1") => true,
-                _ => return Err("BITMAP_MIXED_INTERVAL_OPTION_INVALID".into()),
-            };
+            let mixed_rank_interval =
+                match action_option("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL").as_deref() {
+                    Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                    Ok("1") => true,
+                    _ => return Err("BITMAP_MIXED_INTERVAL_OPTION_INVALID".into()),
+                };
             let affine_binary = AffineRank::binary_requested()?;
             let affine_sparse = AffineRank::sparse_requested()?;
             let residue_span = affine_adapter == Some("matrix-residue-span");
@@ -1025,9 +1024,7 @@ impl SegmentedDistributedBfs {
                         Err(std::env::VarError::NotPresent) | Ok("0")
                     )
                 {
-                    return Err(
-                        "BITMAP_MIXED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into()
-                    );
+                    return Err("BITMAP_MIXED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into());
                 }
             }
             if interval_generation_v2 && !mixed_rank_interval {
