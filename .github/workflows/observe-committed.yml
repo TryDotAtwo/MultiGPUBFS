@@ -1,0 +1,48 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-match3dev88-8155cc42e335']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          PYTHONPATH=".:tests" python3 - <<'PY'
+          import hashlib,tarfile,io,urllib.request,json
+          results={}
+          for label,(url,digest) in {"p85c":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/8d977a9d643e3f7335b276bff6ea7fccb6941e28/runs/portability-52049455173/observation.tar.gz","0014b7d249ecd1e062bb5fbc0a073e005090c9b73cfc95e23315a1cc0dfbcf51"],"p88r3":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/9e154664fc5dc0bb3a992ee8ae0f06c18fc6371b/runs/portability-52081531736/observation.tar.gz","424d13935a1327b74298c1634d91174a94b766f48606b3c46097c0aff800282a"]}.items():
+              data=urllib.request.urlopen(url,timeout=75).read()
+              assert hashlib.sha256(data).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  rows=json.load(tf.extractfile("comparison.json"))
+                  print("FILES", label,tf.getnames()[:15])
+              for name,row in rows.items():
+                  if name not in ("flag","flag6") or row.get("status")!="COMPLETE":continue
+                  v=row["verification"]
+                  print("PROOF",label,name,row["graph"],v,row.get("states_sha256"))
+                  print("LAYERS",label,name,row["layer_sizes"],row["api_s"],row.get("bfs_seconds"))
+                  if name in results:
+                      other=results[name]
+                      print("MATCH",label,name,{k:row.get(k)==other.get(k) for k in ("graph","layer_sizes","states_sha256","vertices")},v["terminal_set_sha256"]==other["verification"]["terminal_set_sha256"])
+                  else:results[name]=row
+                  print("EXCHANGE",label,[(r.get("device_name"),r.get("admitted_batch"),r["remote_records_sent"],r.get("remote_submitted_nccl_bytes"),r.get("remote_nccl_send_calls"),r.get("dense_rank_domain_exhausted")) for r in row["segment_memory_by_rank"]])
+                  if label.startswith("p88"):
+                      print("FIELDS",label,list(row))
+                      e=row["execution_selection"]
+                      print("CHOICE",label,list(e))
+                      for k,v in e.items():
+                          if isinstance(v,list) and len(v)>0 and isinstance(v[0],dict):
+                              print("RECORDS",label,k,len(v),list(v[0])[:55])
+                          if isinstance(v,dict):print("DETAILS",label,k,list(v)[:32])
+          PY
