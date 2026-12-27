@@ -483,6 +483,10 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
                                     MatrixBlockProductLayers, MatrixTranslationProductLayers,
                                     StarTranspositionLayers, TranspositionPathLayers, XorRelationLayers)
 
+    from .structural_storage import timed_check
+
+    check = timed_check(check, deadline, selection_deadline=selection_deadline)
+
     def plans():
         if graph.action_kind == "permutation":
             orbit = graph.xor_orbit(check=check)

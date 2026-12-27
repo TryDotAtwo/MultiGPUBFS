@@ -5,24 +5,49 @@ from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from itertools import chain, combinations, permutations, product, zip_longest
-from math import comb, factorial, gcd, isqrt, lcm, prod
+from math import comb, factorial, gcd, inf, isqrt, lcm, prod
+from sys import getsizeof, maxsize
+from types import GeneratorType
+
+from .structural_storage import LocalTable, ProofProgress, ProofStorage, ProofUnavailable, optional_proof
 
 from .graph_definition import wrap_i64
 from .permutation_coordinates import StarTranspositionPaths, XorOrbit
 
 
-_PATH_COEFFICIENT_WORK = 250_000
-_INTERLEAVED_COEFFICIENT_CELLS = 64_000
-_INDEPENDENT_MAX_WIDTH = 256
-_INDEPENDENT_SCAN_WORK = 250_000
-_INDEPENDENT_EXPANSION_WORK = 250_000
-_INDEPENDENT_LOCAL_STATES = 8_192
-_INDEPENDENT_LOCAL_ELEMENTS = 256_000
-_INDEPENDENT_COEFFICIENT_WORK = 250_000
-_BINARY_NEAREST_WORK = 16_000_000
-_XOR_RELATION_OPTIONS = 64
-_XOR_RELATION_COMPILE_WORK = 250_000
-_XOR_RELATION_HISTOGRAM_WORK = 250_000
+# Retain explicit client limits without imposing an internal work quota.
+# GraphDefinition stores the flattened width as an unsigned 32-bit value.
+_INDEPENDENT_MAX_WIDTH = (1 << 32) - 1
+_INDEPENDENT_SCAN_WORK = inf
+_INDEPENDENT_LOCAL_STATES = maxsize
+_INDEPENDENT_COEFFICIENT_WORK = inf
+
+
+def _local_limits(check):
+    storage = ProofStorage(check)
+    # Every materialized state and every tuple coordinate needs a slot.
+    # Actual rows, parents, sets and dictionaries are charged as they grow.
+    slots = maxsize // storage.pointer
+    if storage.remaining is not None:
+        slots = min(slots, storage.remaining // storage.pointer)
+    return min(_INDEPENDENT_LOCAL_STATES, slots), slots, _INDEPENDENT_COEFFICIENT_WORK
+
+
+def _coefficient_rows(limit, cost):
+    return limit // cost if limit != inf else inf
+
+
+def _rows(initial):
+    """Run nested row generators without consuming Python recursion depth."""
+    stack = [initial]
+    while stack:
+        item = next(stack[-1], None)
+        if item is None:
+            stack.pop()
+        elif isinstance(item, GeneratorType):
+            stack.append(item)
+        else:
+            yield item
 
 
 def _unit_interval_product(widths):
@@ -42,7 +67,7 @@ def _unit_interval_product(widths):
 
 def coxeter_frontier_bound(graph):
  a=graph.action;n=graph.state_elements
- if a['kind']!='permutation' or not 2<=n<=32 or len(set(graph.start))!=n:return None
+ if a['kind']!='permutation' or n<2 or len(set(graph.start))!=n:return None
  expected=set()
  for i in range(n-1):
   g=list(range(n));g[i],g[i+1]=g[i+1],g[i];expected.add(tuple(g))
@@ -71,6 +96,7 @@ def independent_swap_frontier_bound(graph):
 
 def _path_layer_polynomial(path_counts, check=None):
     sizes = [1]
+    progress = ProofProgress(check)
     for counts in path_counts:
         if check is not None:
             check()
@@ -83,7 +109,7 @@ def _path_layer_polynomial(path_counts, check=None):
                 numerator_shift = previous + i
                 out = [0] * (len(sizes) + previous)
                 for depth in range(len(out)):
-                    if check is not None and depth % 256 == 0:
+                    if check is not None:
                         check()
                     if depth < len(sizes):
                         out[depth] = sizes[depth]
@@ -92,17 +118,40 @@ def _path_layer_polynomial(path_counts, check=None):
                     if depth >= i:
                         out[depth] += out[depth - i]
                 sizes = out
+                rest = count - i
+                progress.advance(len(out), rest*len(out) + previous*rest*(rest+1)//2)
             previous += count
     return sizes
 
 
 def _convolve_layers(left, right, check=None):
-    sizes = [0] * (len(left) + len(right) - 1)
+    # For a constant coefficient vector a sliding window gives the same
+    # product in output-linear work. Includes a directed cycle histogram.
+    if len(left) > len(right):
+        left, right = right, left
+    width = len(left) + len(right) - 1
+    progress = ProofProgress(check)
+    if len(left) == 1 and left[0] == 1:
+        return list(right)
+    if not left or not right:
+        return []
+    if all(x == right[0] for x in right):
+        left, right = right, left
+    sizes = [0] * width
+    if all(x == left[0] for x in left):
+        total = 0
+        for depth in range(width):
+            if depth < len(right):
+                total += right[depth]
+            if depth >= len(left):
+                total -= right[depth-len(left)]
+            sizes[depth] = total * left[0]
+            progress.advance(1, width-depth-1)
+        return sizes
     for prefix, ways in enumerate(left):
-        if check is not None:
-            check()
         for depth, count in enumerate(right, prefix):
             sizes[depth] += ways * count
+        progress.advance(len(right), (len(left)-prefix-1)*len(right))
     return sizes
 
 
@@ -272,6 +321,9 @@ def _unused_before(occurrences, consumed, position):
 
 def _interleaved_suffix_histograms(path, strides, slots, keep_paths, check=None):
     """Count inversions internal to the unused suffix for every count vector."""
+    storage = ProofStorage(check)
+    storage.fits(slots * (storage.pointer + getsizeof([]) + storage.pointer))
+    progress = ProofProgress(check)
     histograms = [None] * slots
     histograms[-1] = [1]
     for key in range(slots - 2, -1, -1):
@@ -292,7 +344,9 @@ def _interleaved_suffix_histograms(path, strides, slots, keep_paths, check=None)
                 histogram.extend([0] * (width - len(histogram)))
             for index, ways in enumerate(tail, shift):
                 histogram[index] += ways
+        storage.retain(getsizeof(histogram) + storage.pointer)
         histograms[key] = histogram
+        progress.advance(1, key)
     result = histograms[0]
     maxima = tuple(len(histogram) - 1 for histogram in histograms) if keep_paths else ()
     return result, maxima
@@ -304,8 +358,7 @@ def _path_histograms(paths, keep_paths, check=None):
     contiguous = [path for path in paths if not path.occurrences]
     degree = sum(path.maximum for path in contiguous)
     counts = [sorted(path.counts, reverse=True) for path in contiguous]
-    work = (degree + 1) * sum(sum(row[1:]) for row in counts)
-    cells = 0
+    storage = ProofStorage(check)
     interleaved = {}
     for index, path in enumerate(paths):
         if check is not None:
@@ -316,17 +369,9 @@ def _path_histograms(paths, keep_paths, check=None):
         for count in path.counts:
             strides.append(slots)
             slots *= count + 1
-        width = path.maximum + 1
-        cells += slots * width
-        work += slots * len(path.counts) * (width + sum(count.bit_length() for count in path.counts))
-        work += (degree + 1) * width
         degree += path.maximum
-        if cells > _INTERLEAVED_COEFFICIENT_CELLS or work > _PATH_COEFFICIENT_WORK:
-            return None, ()
         interleaved[index] = tuple(strides), slots
-    if work > _PATH_COEFFICIENT_WORK:
-        return None, ()
-
+    storage.fits((degree+1)*storage.pointer)
     sizes = _path_layer_polynomial(counts, check=check)
     for index, (strides, slots) in interleaved.items():
         path = paths[index]
@@ -399,7 +444,11 @@ def _transposition_geometry(graph, *, keep_paths=False, check=None):
         _append_path_factors(paths, ordered, occurrences)
 
     diameter = min(diameter, domain - 1)
-    layers, plans = _path_histograms(paths, keep_paths, check=check) if exact_paths else (None, ())
+    try:
+        layers, plans = _path_histograms(paths, keep_paths, check=check) if exact_paths else (None, ())
+    except (ProofUnavailable, MemoryError):
+        # The domain and diameter bound require no exact histogram.
+        layers, plans = None, ()
     if layers is not None:
         if sum(layers) != domain:
             raise RuntimeError("TRANSPOSITION_LAYER_DOMAIN_MISMATCH")
@@ -441,13 +490,10 @@ class TranspositionPathLayers:
     domain: int
 
     @classmethod
+    @optional_proof
     def compile(cls, graph, *, check=None):
         if check is not None:
             check()
-        # Bound recursive enumeration depth independently of the number
-        # and size of coefficients in the layer histogram.
-        if graph.state_elements > 256:
-            return None
         planned = _transposition_geometry(graph, keep_paths=True, check=check)
         if planned is None:
             return None
@@ -479,10 +525,10 @@ class TranspositionPathLayers:
                 positions = tuple(position for position in self.paths[parent].positions
                                   if region_at[position] == region)
             if path.suffix_maxima:
-                yield from interleaved(path, path_index, positions, [0] * len(path.symbols), 0, 0, remaining)
+                yield interleaved(path, path_index, positions, [0] * len(path.symbols), 0, 0, remaining)
             else:
                 output = region_at if path.region_symbols else state
-                yield from contiguous(path, path_index, positions, output, list(path.counts), 0, remaining, path.maximum)
+                yield contiguous(path, path_index, positions, output, list(path.counts), 0, remaining, path.maximum)
 
         def contiguous(path, path_index, positions, output, counts, index, remaining, capacity):
             size = len(positions)
@@ -492,7 +538,7 @@ class TranspositionPathLayers:
                         symbol = path.region_symbols[region_at[position]]
                         if symbol is not None:
                             state[position] = symbol
-                yield from visit(path_index + 1, remaining)
+                yield visit(path_index + 1, remaining)
                 return
             lower = 0
             later = suffix_maxima[path_index + 1]
@@ -502,7 +548,7 @@ class TranspositionPathLayers:
                     if lower <= remaining <= lower + following + later:
                         counts[symbol] -= 1
                         output[positions[index]] = path.symbols[symbol]
-                        yield from contiguous(
+                        yield contiguous(
                             path, path_index, positions, output, counts, index + 1, remaining - lower, following,
                         )
                         counts[symbol] += 1
@@ -510,7 +556,7 @@ class TranspositionPathLayers:
 
         def interleaved(path, path_index, positions, consumed, key, index, remaining):
             if index == len(positions):
-                yield from visit(path_index + 1, remaining)
+                yield visit(path_index + 1, remaining)
                 return
             later = suffix_maxima[path_index + 1]
             for symbol, count in enumerate(consumed):
@@ -524,12 +570,12 @@ class TranspositionPathLayers:
                 if 0 <= remaining - shift <= path.suffix_maxima[child] + later:
                     state[positions[index]] = path.symbols[symbol]
                     consumed[symbol] += 1
-                    yield from interleaved(
+                    yield interleaved(
                         path, path_index, positions, consumed, child, index + 1, remaining - shift,
                     )
                     consumed[symbol] -= 1
 
-        yield from visit(0, depth)
+        yield from _rows(visit(0, depth))
 
 
 def _star_outer_cycle_cost(length):
@@ -537,29 +583,33 @@ def _star_outer_cycle_cost(length):
 
 
 def _star_layer_coefficients(maximum_leaves, check):
-    outer = [(1,)]
-    with_pivot = [(1,)]
+    # Outer cycles of length one cost zero, those of length j>=2 cost j+1.
+    # Their exponential generating function A(z) satisfies
+    # (1-tz) A'(z) = (1 + (t**3-t)z) A(z). A marked pivot adds a
+    # sequence of leaves at unit cost, hence B(z) = A(z)/(1-tz).
+    # Both arrays now take linear work per row, quadratic in total.
+    storage = ProofStorage(check)
+    storage.fits(maximum_leaves * (maximum_leaves+1) * storage.pointer)
+    progress = ProofProgress(check)
+    total = maximum_leaves * (maximum_leaves+1) // 2
+    outer, with_pivot = [(1,)], [(1,)]
     for leaves in range(1, maximum_leaves + 1):
         check()
-        # Order the other positions in the cycle of the least unused leaf.
-        # A size-j cycle leaves an independent permutation on leaves-j leaves.
+        m = leaves - 1
         counts = [0] * (leaves + leaves // 2 + 1)
-        orders = 1
-        for length in range(1, leaves + 1):
-            shift = _star_outer_cycle_cost(length)
-            for depth, count in enumerate(outer[leaves - length], shift):
-                counts[depth] += orders * count
-            orders *= leaves - length
+        for degree, ways in enumerate(outer[m]):
+            counts[degree] += ways
+            counts[degree+1] += m*ways
+        if m:
+            for degree, ways in enumerate(outer[m-1]):
+                counts[degree+1] -= m*ways
+                counts[degree+3] += m*ways
         outer.append(tuple(counts))
-
-        counts = [0] * len(counts)
-        orders = 1
-        for used in range(leaves + 1):
-            # The pivot's cycle costs one move per leaf in it.
-            for depth, count in enumerate(outer[leaves - used], used):
-                counts[depth] += orders * count
-            orders *= leaves - used
+        for degree, ways in enumerate(with_pivot[m]):
+            counts[degree+1] += leaves*ways
         with_pivot.append(tuple(counts))
+        storage.retain(getsizeof(outer[-1]) + getsizeof(with_pivot[-1]))
+        progress.advance(leaves, total-leaves*(leaves+1)//2)
     return tuple(outer), tuple(with_pivot)
 
 
@@ -581,10 +631,8 @@ class StarTranspositionLayers:
     backend = "analytic_star_transpositions"
 
     @classmethod
+    @optional_proof
     def compile(cls, graph, *, check=None):
-        # Bound the cubic coefficient loop and recursive state enumeration.
-        if graph.state_elements > 128:
-            return None
         check = check if check is not None else lambda: None
         paths = StarTranspositionPaths.compile(graph, check)
         if paths is None:
@@ -618,7 +666,7 @@ class StarTranspositionLayers:
             if distance == 0:
                 for position in unused:
                     state[position] = self.start[position]
-                yield from visit(index + 1, later)
+                yield visit(index + 1, later)
                 return
             first, *others = unused
             leaves = len(unused)
@@ -630,7 +678,7 @@ class StarTranspositionLayers:
                     write_cycle(first, tail)
                     used = set(tail)
                     after = tuple(position for position in others if position not in used)
-                    yield from write_outer(after, child_distance, index, later)
+                    yield write_outer(after, child_distance, index, later)
 
         def visit(index, remaining):
             if index == len(self.stars):
@@ -649,9 +697,9 @@ class StarTranspositionLayers:
                         write_cycle(pivot, tail)
                         used_positions = set(tail)
                         unused = tuple(position for position in positions if position not in used_positions)
-                        yield from write_outer(unused, distance - used, index, later)
+                        yield write_outer(unused, distance - used, index, later)
 
-        yield from visit(0, depth)
+        yield from _rows(visit(0, depth))
 
 
 @dataclass(frozen=True)
@@ -1024,6 +1072,7 @@ class _BinaryTreeTranspositionLayers(_BinaryTreeTranspositionFactor):
         prefixes = [None] * len(tree.positions)
         postorder = [child for child, _, _ in tree.edges]
         postorder.append(0)
+        storage = ProofStorage(check)
         for node in postorder:
             if check is not None:
                 check()
@@ -1036,14 +1085,20 @@ class _BinaryTreeTranspositionLayers(_BinaryTreeTranspositionFactor):
                     return None, budget
                 budget -= terms
                 following = Counter()
+                progress = ProofProgress(check)
+                pending = terms
                 for (prior_count, prior_cost), prior_ways in previous.items():
                     for i, ((count, cost), ways) in enumerate(child_totals.items()):
-                        if check is not None and i % 256 == 0:
+                        if check is not None:
                             check()
                         total = prior_count + count
                         if total <= ones:
                             edge_cost = abs(count - tree.initial_counts[child])
                             following[total, prior_cost + cost + edge_cost] += prior_ways * ways
+                    pending -= len(child_totals)
+                    progress.advance(len(child_totals), pending)
+                    storage.fits(getsizeof(following))
+                storage.retain(getsizeof(following) + len(following)*storage.tuple_bytes(2))
                 tables.append(following)
             prefixes[node] = tuple(tables)
         root = {cost: ways for (count, cost), ways in prefixes[0][-1].items() if count == ones}
@@ -1060,10 +1115,14 @@ class _BinaryTreeTranspositionLayers(_BinaryTreeTranspositionFactor):
             return
         state = list(self.seed)
 
-        def visit(node, child_count, ones, cost):
+        def visit(tasks):
+            if not tasks:
+                yield tuple(state)
+                return
+            (node, child_count, ones, cost), rest_tasks = tasks
             if child_count == 0:
                 state[node] = self.symbols[ones]
-                yield None
+                yield visit(rest_tasks)
                 return
             child = self.children[node][child_count - 1]
             previous = self.prefixes[node][child_count - 1]
@@ -1071,11 +1130,11 @@ class _BinaryTreeTranspositionLayers(_BinaryTreeTranspositionFactor):
                 rest = ones - count, cost - internal - abs(count - self.initial_counts[child])
                 if rest not in previous:
                     continue
-                for _ in visit(child, len(self.children[child]), count, internal):
-                    yield from visit(node, child_count - 1, *rest)
+                tail = (node, child_count - 1, *rest), rest_tasks
+                yield visit(((child, len(self.children[child]), count, internal), tail))
 
-        for _ in visit(0, len(self.children[0]), self.initial_counts[0], depth):
-            yield tuple(state)
+        root = 0, len(self.children[0]), self.initial_counts[0], depth
+        yield from _rows(visit((root, ())))
 
 
 def _minimum_transport_assignment(costs, check):
@@ -1261,6 +1320,8 @@ class _BinaryBipartiteLayers(_BinaryBipartiteFactor):
         if work > budget:
             return None, budget
         choices = tuple(tuple(comb(size, k) for k in range(size + 1)) for size in (a, b, c, d))
+        storage = ProofStorage(check)
+        progress = ProofProgress(check)
         strata = [[] for _ in range(len(factor.seed) + 1)]
         sizes = [0] * len(strata)
         for lost_left in range(a + 1):
@@ -1272,8 +1333,10 @@ class _BinaryBipartiteLayers(_BinaryBipartiteFactor):
                     gained_right = balance + lost_right
                     depth = max(lost_left + gained_left, lost_right + gained_right)
                     counts = (lost_left, gained_left, lost_right, gained_right)
+                    storage.retain(getsizeof(counts) + storage.pointer)
                     strata[depth].append(counts)
                     sizes[depth] += prod(weights[count] for weights, count in zip(choices, counts))
+                progress.advance(1, (a-lost_left)*(b+1) + b-gained_left)
         stop = max(i for i, size in enumerate(sizes) if size) + 1
         plan = cls(factor.positions, factor.seed, factor.symbols, factor.sides, factor.representatives,
                    factor.labels, tuple(map(tuple, populations)), tuple(map(tuple, strata[:stop])), tuple(sizes[:stop]))
@@ -1313,27 +1376,23 @@ class _BinaryTransportFactor:
     labels: dict
 
     @classmethod
-    def compile(cls, positions, seed, moves, check, *, target_count, graph_width, work):
+    def compile(cls, positions, seed, moves, check):
         counts = Counter(seed)
         if len(counts) != 2:
-            return None, work
+            return None
         width = len(positions)
         minority = min(counts.values())
         labels = _transposition_labels(moves, check)
         if labels is None:
-            return None, work
+            return None
         neighbors = [[] for _ in positions]
         for left, right in labels:
             neighbors[left].append(right)
             neighbors[right].append(left)
-        # Cumulative quote for all distances, one winning recomputation, a
-        # full scan of the positive-flow arcs per move and whole-state replay.
-        edge_count = len(labels)
-        matching_work = width + minority * (width + 2 * edge_count) + (2 * minority + 4) * minority ** 2
-        walk_bound = minority * (width - 1)
-        quote = (target_count + 1) * matching_work + walk_bound * (graph_width + edge_count)
-        if quote > work:
-            return None, work
+        # Target tables are consumed one at a time. The winning matching
+        # also holds predecessor rows to reconstruct the actual word.
+        storage = ProofStorage(check)
+        storage.fits(minority * (width + minority) * storage.pointer)
         seen = {0}
         order = [0]
         for vertex in order:
@@ -1342,9 +1401,9 @@ class _BinaryTransportFactor:
                     seen.add(neighbor)
                     order.append(neighbor)
         if len(seen) != width:
-            return None, work
+            return None
         symbols = tuple(sorted(counts, key=lambda value: (-counts[value], value)))
-        return cls(positions, seed, symbols, tuple(map(tuple, neighbors)), labels), work - quote
+        return cls(positions, seed, symbols, tuple(map(tuple, neighbors)), labels)
 
     def start_distances(self, check):
         return _BinaryTransportDistances(self, check)
@@ -1453,8 +1512,7 @@ class _BinaryTranspositionWindowFactor:
         # tuple keys used by the shared product writer.
         states = self.domain * (self.table_limit + 1)
         elements = states * len(self.seed)
-        work = self.domain * self.table_limit * (len(self.swap_masks) + len(self.seed) + 1)
-        return states, elements, work
+        return states, elements
 
     def _distances(self, target, check):
         check()
@@ -1686,10 +1744,12 @@ class _CompleteTranspositionFactor:
         if distinct == 3 and distinct != width:
             return _TernaryCompleteTranspositionFactor.from_labels(positions, seed, labels)
         sizes = [1]
+        progress = ProofProgress(check)
         for previous_width in range(1, width):
             sizes.append(0)
             for depth in range(previous_width, 0, -1):
                 sizes[depth] += previous_width * sizes[depth - 1]
+            progress.advance(previous_width, comb(width, 2)-comb(previous_width+1, 2))
         return cls(positions, seed, tuple(sizes), labels)
 
     def layer_sizes(self):
@@ -1705,19 +1765,19 @@ class _CompleteTranspositionFactor:
                 return
             if remaining < width - position:
                 # A new singleton cycle preserves distance.
-                yield from insert(position + 1, remaining)
+                yield insert(position + 1, remaining)
             if remaining:
                 # Inserting into one existing cycle increases distance by one.
                 for predecessor in range(position):
                     following = relative[predecessor]
                     relative[predecessor] = position
                     relative[position] = following
-                    yield from insert(position + 1, remaining - 1)
+                    yield insert(position + 1, remaining - 1)
                     relative[predecessor] = following
                 relative[position] = position
 
         if 0 <= depth < width:
-            yield from insert(1, depth)
+            yield from _rows(insert(1, depth))
 
     def start_distances(self, check):
         return self.target_distances(self.seed, check)[0]
@@ -1742,7 +1802,6 @@ class _CompleteTranspositionFactor:
 @dataclass
 class _CyclicCompileBudget:
     states: int
-    expansions: int
     coefficients: int
 
 
@@ -1831,6 +1890,12 @@ class _EnumeratedTranslationFactor:
     def compile(cls, positions, seed, modulus, moves, state_limit, check):
         if state_limit < 1:
             return None
+        # Repeating one shift already reaches its exact additive order.
+        minimum = max(modulus // gcd(modulus, *shift) for shift, _ in moves)
+        if minimum > state_limit:
+            return None
+        table = LocalTable(check, total=minimum)
+        table.storage.fits(minimum*table.storage.tuple_bytes(len(seed)))
         distances, parents, layers = {seed: 0}, {}, [(seed,)]
         period = 0
         while True:
@@ -1846,9 +1911,11 @@ class _EnumeratedTranslationFactor:
                             return None
                         distances[child] = depth
                         parents[child] = state, label
+                        table.add(child, parents[child])
                         following.append(child)
                     elif period != 1:
                         period = gcd(period, depth - distances[child])
+            table.advance(distances, len(layers[-1]))
             if not following:
                 return cls(positions, seed, modulus, tuple(layers), distances, parents, period)
             layers.append(tuple(following))
@@ -1941,6 +2008,7 @@ class _EnumeratedMatrixBlock:
     def compile(cls, positions, seed, modulus, moves, limit, check):
         if limit < 1:
             return None
+        table = LocalTable(check)
         parents, incoming = {}, {}
         layers, distances = [(seed,)], {seed: 0}
         while True:
@@ -1954,8 +2022,16 @@ class _EnumeratedMatrixBlock:
                             return None
                         distances[child] = len(layers)
                         parents[child] = state, label
+                        table.add(child, parents[child])
                         following.append(child)
-                    incoming.setdefault(child, set()).add(state)
+                    if child not in incoming:
+                        incoming[child] = set()
+                        table.add(incoming[child])
+                    sources = incoming[child]
+                    size = getsizeof(sources)
+                    sources.add(state)
+                    table.storage.retain(getsizeof(sources)-size)
+            table.advance(distances, len(layers[-1]))
             if not following:
                 return cls(positions, seed, tuple(layers), distances, parents, incoming)
             layers.append(tuple(following))
@@ -2104,7 +2180,7 @@ class _ModularBoxTranslationFactor:
     axes: tuple
 
     @classmethod
-    def compile(cls, positions, seed, modulus, strides, moves, layer_limit, state_limit, work_limit, check):
+    def compile(cls, positions, seed, modulus, strides, moves, layer_limit, state_limit, check):
         periods = tuple(modulus // stride for stride in strides)
         labels, steps = {}, [{0} for _ in positions]
         for shift, label in moves:
@@ -2119,14 +2195,13 @@ class _ModularBoxTranslationFactor:
         identity = (0,) * len(positions)
         if identity in labels or len(labels) + 1 != prod(map(len, steps)):
             return None
-        axes, local_states, expansions = (), 0, 0
+        axes, local_states = (), 0
         if all(values == {0, 1} for values in steps):
             # Forward unit cycles admit a formula without even local tables.
             layer_count = max(periods)
         else:
             local_states = sum(periods)
-            expansions = sum(period * (len(values) - 1) for period, values in zip(periods, steps))
-            if local_states > state_limit or expansions > work_limit:
+            if local_states > state_limit:
                 return None
             # The gcd stride leaves steps that generate their entire cycle.
             axes = tuple(_CyclicFactor.compile(period, {step: step for step in sorted(values - {0})}, check)
@@ -2137,6 +2212,9 @@ class _ModularBoxTranslationFactor:
 
         # Projecting any word onto one axis gives a lower bound. Its local
         # shortest words can be advanced together, with zeros after each ends.
+        storage = ProofStorage(check)
+        storage.fits(storage.tuple_bytes(layer_count))
+        progress = ProofProgress(check)
         sizes, previous = [], 0
         local_ball_sizes = [0] * len(axes)
         for depth in range(layer_count):
@@ -2151,7 +2229,8 @@ class _ModularBoxTranslationFactor:
                 ball = prod(min(period, depth + 1) for period in periods)
             sizes.append(ball - previous)
             previous = ball
-        return cls(positions, seed, modulus, strides, periods, labels, tuple(sizes), axes), local_states, expansions, 0
+            progress.advance(1, layer_count-depth-1)
+        return cls(positions, seed, modulus, strides, periods, labels, tuple(sizes), axes), local_states, 0
 
     def layer_sizes(self):
         return self.sizes
@@ -2179,13 +2258,13 @@ class _ModularBoxTranslationFactor:
             local_depth = depth - (axis < first_maximum)
             for phase in self._layer_phases(axis, local_depth, exact=axis == first_maximum):
                 state[axis] = (self.seed[axis] + phase * self.strides[axis]) % self.modulus
-                yield from visit(axis + 1, first_maximum)
+                yield visit(axis + 1, first_maximum)
 
         # Split the shell into boxes by the first axis attaining depth.
         phase_layer_counts = tuple(len(axis.layers) for axis in self.axes) if self.axes else self.periods
         for axis, layer_count in enumerate(phase_layer_counts):
             if depth < layer_count:
-                yield from visit(0, axis)
+                yield from _rows(visit(0, axis))
 
     def phase_distance(self, phases):
         if not self.axes:
@@ -2271,7 +2350,7 @@ class _SynchronizedTranslationFactor:
     sizes: tuple
 
     @classmethod
-    def compile(cls, positions, seed, modulus, strides, moves, state_limit, work_limit,
+    def compile(cls, positions, seed, modulus, strides, moves, state_limit,
                 coefficient_limit, layer_cost, check):
         width = len(positions)
         periods = tuple(modulus // stride for stride in strides)
@@ -2300,12 +2379,15 @@ class _SynchronizedTranslationFactor:
         # only on the phase counts among coordinates of each period.
         by_period = Counter(periods)
         phase_count = sum(by_period)
-        expansions = common_period * len(shared)
         phase_options = common_period // gcd(common_period, *shared)
         histogram_count = prod(comb(count + period - 1, count) for period, count in by_period.items())
         coefficient_work = histogram_count * phase_count * (1 + phase_options)
-        if expansions > work_limit or coefficient_work > coefficient_limit:
+        if coefficient_work > coefficient_limit:
             return None
+        # One tuple of phase counts per histogram and one distance vector
+        # per attainable shift. Their lengths follow from the period groups.
+        storage = ProofStorage(check)
+        storage.fits((histogram_count+phase_options)*storage.tuple_bytes(phase_count))
         cycle = _CyclicFactor.compile(common_period, shared, check)
         options = tuple(
             (shift, cost, tuple((phase - shift) % period for period in by_period for phase in range(period)))
@@ -2314,13 +2396,15 @@ class _SynchronizedTranslationFactor:
 
         histograms, sizes = {}, Counter()
         per_period = (_phase_histograms(count, period, check) for period, count in by_period.items())
-        for local_histograms in product(*per_period):
+        progress = ProofProgress(check)
+        for i, local_histograms in enumerate(product(*per_period), 1):
             if check is not None:
                 check()
             counts = tuple(count for local_counts, _ in local_histograms for count in local_counts)
             depth, _ = _best_synchronized_shift(counts, options)
             histograms.setdefault(depth, []).append(counts)
             sizes[depth] += prod(multiplicity for _, multiplicity in local_histograms)
+            progress.advance(1, histogram_count-i)
         layer_count = max(sizes) + 1
         if coefficient_work + layer_count * layer_cost > coefficient_limit:
             return None
@@ -2333,7 +2417,7 @@ class _SynchronizedTranslationFactor:
             offset += period
         factor = cls(positions, seed, modulus, strides, tuple(phase_ranges[period] for period in periods),
                      phase_count, tuple(labels[i] for i in range(width)), cycle, options, histograms, sizes)
-        return factor, common_period, expansions, coefficient_work
+        return factor, common_period, coefficient_work
 
     def layer_sizes(self):
         return self.sizes
@@ -2351,11 +2435,11 @@ class _SynchronizedTranslationFactor:
                     counts[index] -= 1
                     phase = index - phase_range.start
                     state[axis] = (self.seed[axis] + self.strides[axis] * phase) % self.modulus
-                    yield from visit(axis + 1, counts)
+                    yield visit(axis + 1, counts)
                     counts[index] += 1
 
         for counts in self.histograms[depth]:
-            yield from visit(0, list(counts))
+            yield from _rows(visit(0, list(counts)))
 
     def best_shift(self, phases):
         counts = [0] * self.phase_count
@@ -2496,9 +2580,9 @@ class _IndependentProductLayers(_IndependentProductPaths):
                 for local_state in factor.iter_layer_states(local_depth):
                     for position, value in zip(factor.positions, local_state):
                         state[position] = value
-                    yield from visit(index + 1, remaining - local_depth)
+                    yield visit(index + 1, remaining - local_depth)
 
-        yield from visit(0, depth)
+        yield from _rows(visit(0, depth))
 
 
 @dataclass(frozen=True)
@@ -2506,10 +2590,12 @@ class IndependentPermutationLayers(_IndependentProductLayers):
     """Cartesian sums of enumerated and certified local distance layers."""
 
     @classmethod
+    @optional_proof
     def compile(cls, graph, *, check=None, complete_transpositions_only=False):
         return cls._compile(graph, check, complete_transpositions_only, paths_only=False)
 
     @classmethod
+    @optional_proof
     def compile_paths(cls, graph, *, check=None, nearest_targets=None, window_targets=None):
         """A known target-count bound admits bounded binary distance algorithms."""
         return cls._compile(
@@ -2519,11 +2605,7 @@ class IndependentPermutationLayers(_IndependentProductLayers):
     @classmethod
     def _compile(cls, graph, check, complete_transpositions_only, *, paths_only, nearest_targets=None,
                  window_targets=None):
-        from .permutation_coordinates import multiset_domain
-
         width = graph.state_elements
-        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
-            return None
         action = graph.action
         if action["kind"] != "permutation":
             return None
@@ -2532,17 +2614,9 @@ class IndependentPermutationLayers(_IndependentProductLayers):
         if projected is None:
             return None
 
-        remaining_states = _INDEPENDENT_LOCAL_STATES
-        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
-        remaining_work = _INDEPENDENT_EXPANSION_WORK
-        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
-        # Every target is checked against fixed coordinates and projected onto
-        # the disjoint component positions before transport distances are used.
-        transport_work = _BINARY_NEAREST_WORK - (nearest_targets or 0) * width
+        remaining_states, remaining_elements, remaining_coefficients = _local_limits(check)
         window_edges = (_binary_window_edges(projected, start, check)
-                        if paths_only and window_targets and window_targets * width <= remaining_work else {})
-        if window_edges:
-            remaining_work -= window_targets * width
+                        if paths_only and window_targets else {})
         components = []
         moves_by_label = [None] * graph.generator_count
         sizes = [1]
@@ -2553,9 +2627,8 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                 continue
             moves = tuple((move, labels[0]) for move, labels in labels_by_move.items())
             width = len(positions)
-            expansion_work = width * len(moves)
             # Each discovered state must be expanded to prove exhaustion.
-            state_limit = min(remaining_states, remaining_elements // width, remaining_work // expansion_work)
+            state_limit = min(remaining_states, remaining_elements // width)
             seed = tuple(start[position] for position in positions)
             factor = _CompleteTranspositionFactor.compile(positions, seed, moves, check)
             if isinstance(factor, _TernaryCompleteTranspositionFactor) and not paths_only:
@@ -2573,36 +2646,33 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                             factor, remaining_coefficients, check,
                         )
                 if factor is None and paths_only and nearest_targets:
-                    factor, transport_work = _BinaryTransportFactor.compile(
-                        positions, seed, moves, check, target_count=nearest_targets,
-                        graph_width=len(start), work=transport_work,
-                    )
+                    factor = _BinaryTransportFactor.compile(positions, seed, moves, check)
                 if factor is None and positions in window_edges:
                     factor = _BinaryTranspositionWindowFactor.from_edges(
                         positions, seed, window_edges[positions], window_targets,
                     )
-                    states, elements, work = factor.table_cost()
-                    if states > remaining_states or elements > remaining_elements or work > remaining_work:
+                    states, elements = factor.table_cost()
+                    if states > remaining_states or elements > remaining_elements:
                         return cls.compile_paths(graph, check=check)
                     remaining_states -= states
                     remaining_elements -= elements
-                    remaining_work -= work
             # For a lone component require a structural certificate. A bounded
             # local BFS on an arbitrary connected graph is still only a probe.
             if factor is None and (complete_transpositions_only or len(projected) == 1):
                 return None
             if factor is None:
-                exceeds_enumeration = multiset_domain(Counter(seed).values()) > state_limit
-                if exceeds_enumeration and not coupled:
+                # Try proved distances regardless of whether a local table
+                # might fit. A tiny orbit can still hide a cheap formula.
+                if not coupled:
                     factor = _AnalyticPermutationFactor.compile(positions, seed, moves, check)
-                if factor is None and (coupled or exceeds_enumeration):
-                    budget = _CyclicCompileBudget(remaining_states, remaining_work, remaining_coefficients)
+                if factor is None:
+                    budget = _CyclicCompileBudget(remaining_states, remaining_coefficients)
                     candidate = _CyclicPermutationFactor.compile(positions, seed, moves, budget, check)
                     if candidate is not None:
                         elements = sum(len(axes) * len(rotations) for axes, rotations in candidate.layers.cycles)
                         if elements <= remaining_elements:
                             factor = candidate
-                            remaining_states, remaining_work = budget.states, budget.expansions
+                            remaining_states = budget.states
                             remaining_elements -= elements
                             remaining_coefficients = budget.coefficients
             if factor is None:
@@ -2612,7 +2682,6 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                 local_states = sum(map(len, layers))
                 remaining_states -= local_states
                 remaining_elements -= width * local_states
-                remaining_work -= expansion_work * local_states
                 factor = _EnumeratedPermutationFactor(positions, seed, layers, moves)
             # These factors certify distances without providing a layer table.
             if not (paths_only and isinstance(factor, (
@@ -2695,6 +2764,7 @@ def _independent_permutation_components(start, generators, check):
 def _local_permutation_layers(start, moves, state_limit, check):
     if state_limit < 1:
         return None
+    table = LocalTable(check)
     seen = {start}
     layers = [(start,)]
     while True:
@@ -2708,16 +2778,60 @@ def _local_permutation_layers(start, moves, state_limit, check):
                     continue
                 if len(seen) == state_limit:
                     return None
+                table.add(child)
                 seen.add(child)
                 following.append(child)
+        table.advance(seen, len(layers[-1]))
         if not following:
             return tuple(layers)
         layers.append(tuple(following))
 
 
+def _xor_parts(orbit, check):
+    """Partition redundant flips before deciding which quotient to build."""
+    unit_labels, redundant = {}, {}
+    for label, mask in enumerate(orbit.masks):
+        check()
+        if mask:
+            labels = redundant if mask & (mask - 1) else unit_labels
+            labels.setdefault(mask, label)
+    if len(unit_labels) != len(orbit.basis) or not redundant:
+        return None
+
+    moves = tuple(redundant.items())
+    def bits(mask):
+        while mask:
+            bit = mask & -mask
+            yield bit.bit_length() - 1
+            mask ^= bit
+
+    blocks = []
+    independent = orbit.domain - 1
+    for axes, ids in _move_support_groups(len(orbit.basis), (tuple(bits(m)) for m in redundant), check):
+        if ids:
+            support = sum(1 << i for i in axes)
+            independent ^= support
+            blocks.append((support, tuple(moves[i] for i in ids)))
+    return unit_labels, independent, tuple(blocks)
+
+
+def _delta_order(moves, check):
+    """The number of reachable XOR deltas is exactly 2**rank."""
+    pivots = {}
+    for mask, _ in moves:
+        check()
+        while mask:
+            pivot = mask.bit_length()
+            if pivot not in pivots:
+                pivots[pivot] = mask
+                break
+            mask ^= pivots[pivot]
+    return 1 << len(pivots)
+
+
 @dataclass(frozen=True)
 class XorGeneratorRelations:
-    """Exact XOR distances with a bounded number of redundant move choices."""
+    """Exact XOR distances in the span of the redundant moves."""
 
     backend = "analytic_xor_relations"
     orbit: XorOrbit
@@ -2726,62 +2840,30 @@ class XorGeneratorRelations:
     blocks: tuple
 
     @classmethod
+    @optional_proof
     def compile(cls, orbit, check):
-        unit_labels, redundant = {}, {}
-        for label, mask in enumerate(orbit.masks):
-            check()
-            if mask:
-                labels = redundant if mask & (mask - 1) else unit_labels
-                labels.setdefault(mask, label)
-        if len(unit_labels) != len(orbit.basis) or not redundant:
+        parts = _xor_parts(orbit, check)
+        if parts is None:
             return None
-
-        # Redundant moves in disjoint supports can be optimized separately.
-        supports = []
-        work_left = _XOR_RELATION_COMPILE_WORK
-        for mask in redundant:
-            check()
-            work_left -= len(supports)
-            if work_left < 0:
-                return None
-            merged = mask
-            independent = []
-            for support in supports:
-                if support & mask:
-                    merged |= support
-                else:
-                    independent.append(support)
-            supports = [*independent, merged]
-
+        unit_labels, independent, pieces = parts
         blocks = []
-        for support in supports:
-            check()
-            work_left -= len(redundant)
-            if work_left < 0:
-                return None
-            moves = tuple((mask, label) for mask, label in redundant.items() if mask & support)
-            # Distinct nonzero moves already give this many distinct deltas.
-            if len(moves) >= _XOR_RELATION_OPTIONS:
-                return None
-            # Only the resulting XOR delta affects which unit moves remain.
-            # A bounded BFS keeps the shortest redundant word for each delta,
-            # even when exponentially many redundant subsets have that delta.
-            minimum = {0: ()}
-            pending = [0]
+        for support, moves in pieces:
+            order = _delta_order(moves, check)
+            table = LocalTable(check, total=order)
+            # At least one (delta, word) pair for every element of the span.
+            table.storage.fits(order * table.storage.tuple_bytes(2))
+            minimum, pending = {0: ()}, [0]
             for delta in pending:
-                check()
-                work_left -= len(moves)
-                if work_left < 0:
-                    return None
                 for mask, label in moves:
                     child = delta ^ mask
                     if child not in minimum:
-                        if len(minimum) == _XOR_RELATION_OPTIONS:
-                            return None
-                        minimum[child] = (*minimum[delta], label)
+                        word = (*minimum[delta], label)
+                        table.add(child, word)
+                        minimum[child] = word
                         pending.append(child)
+                table.advance(minimum, 1)
             blocks.append((support, tuple(minimum.items())))
-        return cls(orbit, unit_labels, (orbit.domain - 1) ^ sum(supports), tuple(blocks))
+        return cls(orbit, unit_labels, independent, tuple(blocks))
 
     @property
     def masks(self):
@@ -2819,38 +2901,60 @@ class _XorWeightLayers:
     counts: tuple
 
     @classmethod
-    def compile(cls, support, choices, work_left, check):
-        # Bit positions flipped by the same options can be permuted freely.
-        # A profile records their weights, with no need to visit their subsets.
+    def compile(cls, support, moves, check):
+        # The stabilizer of zero permutes axes with the same incidence
+        # freely. A unit move changes one weight by one; a redundant move
+        # complements the corresponding groups. Every quotient edge lifts
+        # from every representative, so quotient distances are exact.
         groups = {}
         while support:
+            check()
             bit = support & -support
-            signature = tuple(bool(bit & delta) for delta, _ in choices)
+            signature = tuple(bool(bit & delta) for delta, _ in moves)
             groups.setdefault(signature, []).append(bit)
             support ^= bit
-        signatures = tuple(groups)
         axes = tuple(map(tuple, groups.values()))
         widths = tuple(map(len, axes))
-        profile_count = prod(width + 1 for width in widths)
-        work = profile_count * len(choices) * len(widths)
-        if work > work_left:
+        if moves and all(w == 1 for w in widths):
+            # There is no weight quotient on this support. Leave the raw
+            # factor to the independent product / general traversal.
             return None
-        binomials = tuple(tuple(comb(width, weight) for weight in range(width + 1)) for width in widths)
-        coefficients = tuple(
-            (len(labels), tuple(signature[index] for signature in signatures))
-            for index, (_, labels) in enumerate(choices)
-        )
-        profiles = [[] for _ in range(sum(widths) + 1)]
-        counts = [0] * len(profiles)
-        for weights in product(*(range(width + 1) for width in widths)):
-            check()
-            depth = min(changes + sum(width - weight if flip else weight
-                                      for width, weight, flip in zip(widths, weights, flips))
-                        for changes, flips in coefficients)
-            profiles[depth].append(weights)
-            counts[depth] += prod(row[weight] for row, weight in zip(binomials, weights))
-        end = max(i for i, count in enumerate(counts) if count) + 1
-        return cls(axes, tuple(map(tuple, profiles[:end])), tuple(counts[:end])), work
+        total = prod(w+1 for w in widths)
+        table = LocalTable(check, total=total)
+        table.storage.fits(total*table.storage.tuple_bytes(len(widths)))
+        binomials = tuple(tuple(comb(w, k) for k in range(w+1)) for w in widths)
+        flips = tuple(tuple(i for i, value in enumerate(signature) if value) for signature in zip(*groups))
+
+        def neighbors(row):
+            for i, (value, width) in enumerate(zip(row, widths)):
+                if value:
+                    yield row[:i] + (value-1,) + row[i+1:]
+                if value < width:
+                    yield row[:i] + (value+1,) + row[i+1:]
+            for group in flips:
+                child = list(row)
+                for i in group:
+                    child[i] = widths[i] - child[i]
+                yield tuple(child)
+
+        zero = (0,)*len(axes)
+        seen, frontier = {zero}, (zero,)
+        profiles, counts = [], []
+        while frontier:
+            profiles.append(frontier)
+            following, count = [], 0
+            for row in frontier:
+                check()
+                count += prod(b[k] for b, k in zip(binomials, row))
+                for child in neighbors(row):
+                    if child not in seen:
+                        table.add(child)
+                        seen.add(child)
+                        following.append(child)
+                table.advance(seen, 1)
+            counts.append(count)
+            frontier = tuple(following)
+        return cls(axes, tuple(profiles), tuple(counts))
 
     def iter_ranks(self, depth):
         def expand(index, weights, rank):
@@ -2858,10 +2962,10 @@ class _XorWeightLayers:
                 yield rank
                 return
             for subset in combinations(self.axes[index], weights[index]):
-                yield from expand(index + 1, weights, rank | sum(subset))
+                yield expand(index + 1, weights, rank | sum(subset))
 
         for weights in self.profiles[depth]:
-            yield from expand(0, weights, 0)
+            yield from _rows(expand(0, weights, 0))
 
 
 @dataclass(frozen=True)
@@ -2874,24 +2978,20 @@ class XorRelationLayers:
     sizes: tuple
 
     @classmethod
+    @optional_proof
     def compile(cls, orbit, check):
-        if len(orbit.basis) > _INDEPENDENT_MAX_WIDTH:
+        parts = _xor_parts(orbit, check)
+        if parts is None:
             return None
-        relations = XorGeneratorRelations.compile(orbit, check)
-        if relations is None:
-            return None
-        blocks = relations.blocks
-        if relations.independent_axes:
-            blocks = (*blocks, (relations.independent_axes, ((0, ()),)))
-        work_left = _XOR_RELATION_HISTOGRAM_WORK
+        _, independent, blocks = parts
+        if independent:
+            blocks = (*blocks, (independent, ()))
         factors, sizes = [], [1]
-        for support, choices in blocks:
-            factor = _XorWeightLayers.compile(support, choices, work_left, check)
-            if factor is None:
+        for support, moves in blocks:
+            local = _XorWeightLayers.compile(support, moves, check)
+            if local is None:
                 return None
-            local, work = factor
             factors.append(local)
-            work_left -= work
             sizes = _convolve_layers(sizes, local.counts, check)
         return cls(orbit, tuple(factors), tuple(sizes))
 
@@ -2917,9 +3017,9 @@ class XorRelationLayers:
             lower = max(0, remaining - suffix[index + 1])
             for local in range(lower, min(len(factor.counts), remaining + 1)):
                 for item in factor.iter_ranks(local):
-                    yield from visit(index + 1, remaining - local, rank | item)
+                    yield visit(index + 1, remaining - local, rank | item)
 
-        yield from visit(0, depth, 0)
+        yield from _rows(visit(0, depth, 0))
 
 
 @dataclass(frozen=True)
@@ -2931,7 +3031,13 @@ class _CyclicFactor:
 
     @classmethod
     def compile(cls, modulus, steps, check):
-        distances = [0] + [-1] * (modulus - 1)
+        storage = ProofStorage(check)
+        reachable = modulus // gcd(modulus, *steps)
+        # Two dense index arrays plus one parent pair per reachable nonroot.
+        storage.fits(2*modulus*storage.pointer + (reachable-1)*storage.tuple_bytes(2))
+        progress = ProofProgress(check)
+        distances = [-1] * modulus
+        distances[0] = 0
         parents = [None] * modulus
         layers = [[0]]
         period = 0
@@ -2948,6 +3054,8 @@ class _CyclicFactor:
                         following.append(child)
                     elif period != 1:
                         period = gcd(period, distances[phase] + 1 - distances[child])
+            reachable -= len(layers[-1])
+            progress.advance(len(layers[-1]), reachable)
             if not following:
                 return cls(tuple(map(tuple, layers)), tuple(distances), tuple(parents), period)
             layers.append(following)
@@ -2993,10 +3101,9 @@ class CyclicTranslationLayers:
     moves_by_label: tuple
 
     @classmethod
+    @optional_proof
     def compile(cls, graph, *, check=None, _budget=None):
         width = graph.state_elements
-        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
-            return None
         action = graph.action
         start = tuple(graph.start)
         matrix = action["kind"] == "matrix"
@@ -3022,9 +3129,10 @@ class CyclicTranslationLayers:
 
         coordinates, factors, sizes = [], [], [1]
         moves_by_label = [None] * graph.generator_count
-        budget = _budget if _budget is not None else _CyclicCompileBudget(
-            _INDEPENDENT_LOCAL_STATES, _INDEPENDENT_EXPANSION_WORK, _INDEPENDENT_COEFFICIENT_WORK
-        )
+        if _budget is None:
+            states, _, coefficients = _local_limits(check)
+            _budget = _CyclicCompileBudget(states, coefficients)
+        budget = _budget
         domain = 1
         supports = ([axis for axis, shift in enumerate(vector) if shift] for vector in vectors)
         for indices, labels in _move_support_groups(len(cycles), supports, check):
@@ -3043,8 +3151,7 @@ class CyclicTranslationLayers:
             if lines is None:
                 return None
             budget.states -= radix * len(lines)
-            budget.expansions -= radix * sum(map(len, lines.values()))
-            if budget.states < 0 or budget.expansions < 0:
+            if budget.states < 0:
                 return None
             bases = []
             for component, lift in moduli:
@@ -3142,9 +3249,9 @@ class CyclicTranslationLayers:
             lower = max(0, remaining - suffix[index + 1])
             for local in range(lower, min(remaining + 1, len(layers))):
                 for digit in layers[local]:
-                    yield from visit(index + 1, remaining - local, rank * radix + digit)
+                    yield visit(index + 1, remaining - local, rank * radix + digit)
 
-        yield from visit(0, depth, 0)
+        yield from _rows(visit(0, depth, 0))
 
     def nearest(self, targets, check):
         best = min(self.path_targets(targets, check), key=lambda item: item[:2], default=None)
@@ -3226,10 +3333,9 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
     modulus: int
 
     @classmethod
+    @optional_proof
     def compile(cls, graph, *, check=None):
         width = graph.state_elements
-        if width > _INDEPENDENT_MAX_WIDTH or width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
-            return None
         action = graph.action
         if action["kind"] != "matrix" or action["generators"][0]["modulo"] <= 2:
             return None
@@ -3246,10 +3352,7 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
 
         components, sizes = [], [1]
         moves_by_label = [None] * graph.generator_count
-        remaining_states = _INDEPENDENT_LOCAL_STATES
-        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
-        remaining_work = _INDEPENDENT_EXPANSION_WORK
-        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
+        remaining_states, remaining_elements, remaining_coefficients = _local_limits(check)
         for indices, labels in groups:
             if check is not None:
                 check()
@@ -3265,33 +3368,30 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
             moves = tuple(first_label.items())
             certified_factor = _ModularBoxTranslationFactor.compile(
                 positions, seed, modulus, strides, moves,
-                remaining_coefficients // (local_width + len(sizes)),
-                min(remaining_states, remaining_elements), remaining_work, check,
+                _coefficient_rows(remaining_coefficients, local_width + len(sizes)),
+                min(remaining_states, remaining_elements), check,
             )
             if certified_factor is None:
                 certified_factor = _SynchronizedTranslationFactor.compile(
                     positions, seed, modulus, strides, moves,
-                    min(remaining_states, remaining_elements), remaining_work,
+                    min(remaining_states, remaining_elements),
                     remaining_coefficients, local_width + len(sizes), check,
                 )
             if certified_factor is not None:
-                factor, local_states, expansions, coefficient_work = certified_factor
+                factor, local_states, coefficient_work = certified_factor
                 remaining_coefficients -= local_width * len(factor.layer_sizes()) + coefficient_work
                 remaining_states -= local_states
                 remaining_elements -= local_states
-                remaining_work -= expansions
             else:
                 if len(groups) == 1:
                     return None
-                expansion_work = local_width * len(first_label)
-                state_limit = min(remaining_states, remaining_elements // local_width, remaining_work // expansion_work)
+                state_limit = min(remaining_states, remaining_elements // local_width)
                 factor = _EnumeratedTranslationFactor.compile(positions, seed, modulus, moves, state_limit, check)
                 if factor is None:
                     return None
                 states = len(factor.distances)
                 remaining_states -= states
                 remaining_elements -= states * local_width
-                remaining_work -= states * expansion_work
             counts = factor.layer_sizes()
             remaining_coefficients -= len(sizes) * len(counts)
             if remaining_coefficients < 0:
@@ -3315,10 +3415,9 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
     modulus: int
 
     @classmethod
+    @optional_proof
     def compile(cls, graph, *, check=None, traversal=False):
         width = graph.state_elements
-        if width > _INDEPENDENT_MAX_WIDTH or width * width * graph.generator_count > _INDEPENDENT_SCAN_WORK:
-            return None
         action = graph.action
         if action["kind"] != "matrix":
             return None
@@ -3370,25 +3469,35 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
         groups = [(block, labels) for block, labels in _move_support_groups(rows, supports, check) if labels]
         if not groups:
             return None
-        plan = cls._compile_blocks(start, rows, cols, modulus, fixed, updates, groups, check)
-        if plan is None:
-            # An oversized physical block can hide a finer Cartesian product
-            # even when other blocks are already independent.
-            from .affine_product import compile_affine_product
+        from .affine_product import compile_affine_product
 
+        # A block spanning several coordinates and labels could split after
+        # a basis change. Check formula-only decompositions before growing
+        # any unrestricted local BFS. One coordinate or one label cannot
+        # split into two independent active summands.
+        can_split = any(len(block)*cols > 1 and len(labels) > 1 for block, labels in groups)
+        if can_split:
+            plan = cls._compile_blocks(start, rows, cols, modulus, fixed, updates, groups, check,
+                                       formulas_only=True)
+            if plan is not None:
+                return plan
             check()
+            plan = compile_affine_product(graph, check, traversal=traversal)
+            if plan is not None or len(groups) == 1:
+                # A single unsplit block has no independent local fallback.
+                return plan
+        plan = cls._compile_blocks(start, rows, cols, modulus, fixed, updates, groups, check)
+        if plan is None and not can_split:
             return compile_affine_product(graph, check, traversal=traversal)
         return plan
 
     @classmethod
-    def _compile_blocks(cls, start, rows, cols, modulus, fixed, updates, groups, check):
+    @optional_proof
+    def _compile_blocks(cls, start, rows, cols, modulus, fixed, updates, groups, check, *, formulas_only=False):
         independent = len(groups) > 1
         components, sizes = [], [1]
         moves_by_label = [None] * len(updates)
-        remaining_states = _INDEPENDENT_LOCAL_STATES
-        remaining_elements = _INDEPENDENT_LOCAL_ELEMENTS
-        remaining_work = _INDEPENDENT_EXPANSION_WORK
-        remaining_coefficients = _INDEPENDENT_COEFFICIENT_WORK
+        remaining_states, remaining_elements, remaining_coefficients = _local_limits(check)
         for block, labels in groups:
             check()
             local_rows = {row: index for index, row in enumerate(block)}
@@ -3401,26 +3510,20 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
                 move = _project_matrix_block(updates[label], local_rows, fixed, start, cols)
                 moves.setdefault(move, label)
                 moves_by_label[label] = len(components), move
-            expansion_work = sum(len(terms) + 1 for move in moves for _, _, terms in move)
-            limit = min(remaining_states, remaining_elements // local_width, remaining_work // expansion_work)
+            limit = min(remaining_states, remaining_elements // local_width)
             translation = _matrix_block_box_shifts(moves, local_width, modulus, check) if independent else None
             certified = None
             if translation is not None:
                 strides, shifts, identities = translation
-                # The box's exact domain includes every combination once the
-                # move catalogue is proved. Preserve the existing table
-                # budget for factors that already fit it.
-                if prod(modulus // stride for stride in strides) > limit:
-                    certified = _ModularBoxTranslationFactor.compile(
-                        positions, seed, modulus, strides, shifts,
-                        remaining_coefficients // (local_width + len(sizes)),
-                        min(remaining_states, remaining_elements), remaining_work, check,
-                    )
+                certified = _ModularBoxTranslationFactor.compile(
+                    positions, seed, modulus, strides, shifts,
+                    _coefficient_rows(remaining_coefficients, local_width + len(sizes)),
+                    min(remaining_states, remaining_elements), check,
+                )
             if certified is not None:
-                factor, states, expansions, coefficient_work = certified
+                factor, states, coefficient_work = certified
                 remaining_states -= states
                 remaining_elements -= states
-                remaining_work -= expansions
                 remaining_coefficients -= local_width * len(factor.layer_sizes()) + coefficient_work
                 for label in labels:
                     if moves_by_label[label][1] in identities:
@@ -3428,11 +3531,11 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             else:
                 synchronous = cls._compile_synchronous(
                     rows, cols, start, modulus, fixed, updates, labels,
-                    (remaining_states, remaining_elements, remaining_work, remaining_coefficients), check,
+                    (remaining_states, remaining_elements, remaining_coefficients), check,
                 )
                 if synchronous is not None:
                     factor, remaining = synchronous
-                    remaining_states, remaining_elements, remaining_work, remaining_coefficients = remaining
+                    remaining_states, remaining_elements, remaining_coefficients = remaining
                     if factor.positions != positions:
                         # Window updates index the flattened order of the synchronous factors.
                         flat_rows = {position // cols: i for i, position in enumerate(factor.positions[::cols])}
@@ -3441,7 +3544,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
                             move = _project_matrix_block(updates[label], flat_rows, fixed, start, cols)
                             moves_by_label[label] = len(components), move
                 else:
-                    if not independent:
+                    if not independent or formulas_only:
                         return None
                     factor = _EnumeratedMatrixBlock.compile(positions, seed, modulus, moves, limit, check)
                     if factor is None:
@@ -3449,7 +3552,6 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
                     states = len(factor.distances)
                     remaining_states -= states
                     remaining_elements -= states * local_width
-                    remaining_work -= states * expansion_work
             counts = factor.layer_sizes()
             remaining_coefficients -= len(sizes) * len(counts)
             if remaining_coefficients < 0:
@@ -3495,20 +3597,18 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             return None
 
         factors, boundaries = [], [0]
-        remaining_states, remaining_elements, remaining_work, remaining_coefficients = budget
+        remaining_states, remaining_elements, remaining_coefficients = budget
         for block, local_moves in zip(blocks, moves):
             check()
             positions = tuple(row * cols + col for row in block for col in range(cols))
             seed = tuple(start[position] for position in positions)
-            expansion_work = sum(len(terms) + 1 for move in local_moves for _, _, terms in move)
-            limit = min(remaining_states, remaining_elements // len(seed), remaining_work // expansion_work)
+            limit = min(remaining_states, remaining_elements // len(seed))
             factor = _EnumeratedMatrixBlock.compile(positions, seed, modulus, local_moves, limit, check)
             if factor is None:
                 return None
             states = len(factor.distances)
             remaining_states -= states
             remaining_elements -= states * len(seed)
-            remaining_work -= states * expansion_work
             factors.append(factor)
             boundaries.append(boundaries[-1] + len(seed))
 
@@ -3533,7 +3633,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
             tuple(chain.from_iterable(factor.seed for factor in factors)),
             tuple(factors), tuple(boundaries), joint_labels, tuple(sizes),
         )
-        return component, (remaining_states, remaining_elements, remaining_work, remaining_coefficients)
+        return component, (remaining_states, remaining_elements, remaining_coefficients)
 
     def window_step(self, state, move):
         return _apply_matrix_block(state, move, self.modulus)
@@ -3583,7 +3683,7 @@ def _prime_power_projections(modulus):
 
 
 def _single_cyclic_direction(partial, width, modulus, moduli, check):
-    if not partial or len(partial) * width * len(moduli) > _INDEPENDENT_EXPANSION_WORK:
+    if not partial:
         return None
     direction = [0] * width
     scalars = [0] * len(partial)
@@ -3644,8 +3744,6 @@ def _cyclic_directions(vectors, width, modulus, moduli, check):
 
     if not lines:
         return _single_cyclic_direction(partial, width, modulus, moduli, check)
-    if len(partial) * len(lines) * width > _INDEPENDENT_EXPANSION_WORK:
-        return None
     for label, vector in partial:
         if check is not None:
             check()
@@ -3763,8 +3861,6 @@ def _matrix_translation_phases(start, action, check):
 
     generators = action["generators"]
     rows, cols = action["rows"], action["cols"]
-    if rows * len(start) * len(generators) > _INDEPENDENT_SCAN_WORK:
-        return None
     modulus = generators[0]["modulo"]
     if not modulus or any(g["modulo"] != modulus for g in generators) or any(
         not 0 <= value < modulus for value in start
@@ -3773,6 +3869,9 @@ def _matrix_translation_phases(start, action, check):
     wrap_preserves_residue = (modulus & (modulus - 1)) == 0
     dependents = [set() for _ in range(rows)]
     variable = set()
+    storage = ProofStorage(check)
+    storage.fits(len(generators)*len(start)*storage.pointer)
+    progress = ProofProgress(check)
     shifts = []
     for generator in generators:
         coefficients = generator["matrix"]
@@ -3796,6 +3895,7 @@ def _matrix_translation_phases(start, action, check):
                 variable.add(row)
             vector.extend(delta)
         shifts.append(vector)
+        progress.advance(1, len(generators)-len(shifts))
 
     # Rows outside this closure have no inputs from variable rows and each
     # generator fixes their seed. They therefore stay fixed throughout the orbit.
@@ -3828,9 +3928,14 @@ def _matrix_translation_phases(start, action, check):
 
 
 def _matrix_fixes_shift_span(generators, shifts, rows, cols, modulus, check):
-    distinct = tuple(dict.fromkeys(tuple(shift) for shift in shifts if any(shift)))
-    if rows * rows * cols * len(generators) * len(distinct) > _INDEPENDENT_SCAN_WORK:
-        return False
+    from .radix_certificate import Span
+
+    # Check a generating module, keeping torsion instead of discarding
+    # every vector with a nonunit leading coefficient.
+    span = Span(modulus, ProofStorage(check))
+    for shift in shifts:
+        span.insert(tuple(shift))
+    distinct = span.generators
     # If A_g fixes every seed delta, it fixes their entire modular span.
     # On start + delta, A_g then adds its own seed delta, even when its
     # action away from that coset is singular.
