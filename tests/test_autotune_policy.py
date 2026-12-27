@@ -13,7 +13,10 @@ class ProfilePolicy(unittest.TestCase):
    i=self.calls;self.calls+=1
    return {'layer_sizes':[1,20000,20000,20000,1],'layer_seconds':[.04,times[i],times[i],times[i]],'status':'INCOMPLETE','reason':'PROFILE_LAYER_LIMIT'}
   unavailable=subprocess.CompletedProcess([],1,'unavailable','')
-  with patch('multigpubfs.autotune._admit',side_effect=self.admission),patch('multigpubfs.autotune._system_info',return_value=unavailable),patch('multigpubfs.launch.run_graph',side_effect=pilot):return choose_profile(self.g,None,None,60,str(self.native),{'MGBFS_GENERIC_HISTORY':'hash'})
+  # This fixture supplies a prescribed sequence of native timings without
+  # waiting for them. Exercise ranking and routing of purchased trials.
+  # test_hardware_profiles covers purchasing with actual wall evidence.
+  with patch('multigpubfs.autotune.profile_offer',return_value=dict(probe=True,depth=4,native_seconds=4)),patch('multigpubfs.autotune._admit',side_effect=self.admission),patch('multigpubfs.autotune._system_info',return_value=unavailable),patch('multigpubfs.launch.run_graph',side_effect=pilot):return choose_profile(self.g,None,None,60,str(self.native),{'MGBFS_GENERIC_HISTORY':'hash'})
  def test_reproducible_improvement_has_no_percentage_gate(self):self.assertEqual(self.run_case([1,.98,1.1,1,1.1])['shards'],2)
  def test_substantial_gain_selects_batch(self):
   p=self.run_case([1,.9,.8,.7,1.1]);self.assertEqual((p['shards'],p['batch_fraction']),(1,.5))
