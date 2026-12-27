@@ -30,7 +30,7 @@ def test_expired_startup_budget_does_not_start_optional_admission(monkeypatch):
 def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
             capacity_loss=False, bitmap=False, slow_baseline=False, use_cache=False, free_bytes=100000, very_short=False, include_inventory=True, invalid_queue_receipt=False, cached_bytes=0, pool_bytes=0, total_bytes=200000, reserve_bytes=1000,
             bounded=False, budget_seconds=None, preserve_implicit_bitmap_banks=False, timeout_first=False, trace=None,
-            pilot_limit=3, slowdown_limit=4.0, physical_memory=None, speed_by_call=None, balanced=False):
+            pilot_limit=3, slowdown_limit=4.0, physical_memory=None, speed_by_call=None, balanced=False, exchange=False):
     native = tmp_path / 'native'
     native.write_bytes(b'native test executable')
     graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
@@ -39,6 +39,8 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
     backend = 'permutation_bitmap' if bitmap else 'segmented24'
     if bitmap:
         env['MGBFS_EXPERIMENTAL_BITMAP'] = '1'
+    if exchange:
+        env['_MGBFS_SEGMENT_EXCHANGE_CAPABLE'] = '1'
     if explicit_lane is not None:
         env['MGBFS_SEGMENT_OWNER_LANES'] = str(explicit_lane)
     if explicit_queue is not None:
@@ -52,7 +54,7 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
 
     def admit(graph, devices, capacity, shards, native, env, directory, **kwargs):
         return {'devices': [0, 1], 'inventory': inventory, 'plan': {
-            'capacity': 100000, 'batch': 131072, 'queue_capacity': 16384,
+            'capacity': 100000, 'batch': 1 if exchange else 131072, 'queue_capacity': 16384,
             'history_algorithm': 'HASH', 'history_layers': 3, 'owner_lanes': 0}}
 
     def pilot(graph, target, **kw):
@@ -69,7 +71,7 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
         speed = 0.1 if (lane, queue) == (4, 16384) else 1.0
         if speed_by_call is not None:
             speed = speed_by_call(len(calls))
-        receipts = [{'owner_lanes': lane, 'exact_exchange': False,
+        receipts = [{'owner_lanes': lane, 'exact_exchange': actual.get('MGBFS_SEGMENT_EXACT_EXCHANGE') == '1',
                      'actual_queue_capacity': queue, 'storage_budget_bytes': budget,
                      'bytes_per_segment': 1000, 'rows_per_bank': 100,
                      'capacity_limit_per_rank': None, 'capacity_limit_is_hard': False,
@@ -499,3 +501,25 @@ def test_balanced_stops_when_no_suffix_remains(tmp_path, bitmap):
     assert len(calls) == 1
     assert result['trial_decisions'][0]['reason'] == 'COLD_REFERENCE'
     assert not result['measured']
+
+
+def test_segment_proposals_preserve_integer_crossovers_and_pins():
+    geometry = dict(admitted_shards=8, minimum_shard_segment_budget=23,
+                    estimated_peak_bank_rows_per_rank=49, target_rows_per_shard=10)
+    plan = dict(batch=100, queue_capacity=19)
+    def proposals(fixed=None, forced=None):
+        return set(autotune._segment_proposals(
+            geometry, plan, [{'sm_count': 7}, {'sm_count': 13}], fixed, forced))
+    choices = proposals()
+    assert (5, 1., 5) in choices
+    assert (13, .19, 7) in choices
+    assert (7, .14, 7) in choices
+    assert {(s, l) for s, _, l in proposals(11, 3)} == {(11, 3)}
+
+
+def test_single_geometry_keeps_exchange_choice(tmp_path):
+    result, calls, _ = measure(tmp_path, balanced=True, explicit_lane=1, exchange=True)
+    # A single batch and pinned shard/lane geometry still permit both transports.
+    # Completion of the first probe, not the number of geometries, stops the next.
+    assert len(calls) == 1
+    assert result['trial_decisions'][0]['layout']['exact_exchange'] is False
