@@ -19,6 +19,10 @@ else:
     from segmented_benchmark_gpu import BenchmarkGpus, MIB, NVML_SCOPE, _nvidia_smi
 
 
+# Historical acceptance report labels VERIFIED_WITHIN_10X_HALF_PEAK and
+# PREFIX_ALREADY_ABOVE_10X. This script scores archived pairs only. These
+# report thresholds have no role in runtime plan selection or admission.
+REPORT_HALF_PEAK_LIMIT = 10
 S13_WINDOW = (34, 44)
 BUILD_KEYS = ("native_sha256", "cuda_library_sha256", "python_runtime_sha256")
 UNVERIFIED = "UNVERIFIED"
@@ -169,8 +173,6 @@ def _guarded_peaks(runs):
 
 
 def _half_peak(runs):
-    from multigpubfs.preset_policy import maxmemory_slowdown_limit
-
     devices = runs[0]["before"]["devices"]
     if len({gpu["uuid"] for gpu in devices}) != len(devices):
         return False
@@ -187,7 +189,7 @@ def _half_peak(runs):
         if any(p <= b for p, b in zip(row["peak_bytes_by_rank"], row["baseline_bytes_by_rank"])):
             return False
     peak, guarded, _ = _guarded_peaks(runs)
-    return maxmemory_slowdown_limit(peak, guarded) == 10
+    return 2 * guarded <= peak
 
 
 def compare_pair(reference, candidate, n, tolerance_bytes, *, labels=("balanced", "maxmemory")):
@@ -219,7 +221,7 @@ def compare_pair(reference, candidate, n, tolerance_bytes, *, labels=("balanced"
 
     full = _ratio(*(run.get("bfs_seconds") for run in runs), full_reason, limit=limit)
     if limit is not None and full["status"] == EXCLUDED and _half_peak(runs):
-        full["status"] = HALF_WITHIN if full["slowdown"] <= 10 else HALF_EXCLUDED
+        full["status"] = HALF_WITHIN if full["slowdown"] <= REPORT_HALF_PEAK_LIMIT else HALF_EXCLUDED
     # A prefix cannot certify the full-run peak tier. Only the absolute
     # ceiling rules out both tiers without assuming anything about later VRAM.
     if (limit is not None and reason is None and full["status"] == UNVERIFIED
@@ -229,11 +231,9 @@ def compare_pair(reference, candidate, n, tolerance_bytes, *, labels=("balanced"
             and reference["layer_sizes"][:len(candidate["layer_sizes"])] == candidate["layer_sizes"]
             and len(candidate["layer_sizes"]) < len(reference["layer_sizes"])
             and all(_time(run.get("bfs_seconds")) for run in runs)):
-        from multigpubfs.preset_policy import HALF_PEAK_MAXMEMORY_SLOWDOWN
-
         lower_bound = candidate["bfs_seconds"] / reference["bfs_seconds"]
         full["slowdown_lower_bound"] = lower_bound
-        if lower_bound > HALF_PEAK_MAXMEMORY_SLOWDOWN:
+        if lower_bound > REPORT_HALF_PEAK_LIMIT:
             full["exclusion"] = {
                 "status": PREFIX_EXCLUDED,
                 "slowdown_lower_bound": lower_bound,
