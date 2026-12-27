@@ -1,0 +1,21 @@
+name: BFS allocation status
+on:
+  push:
+    branches: [codex/prime-orders-delivery]
+    paths: [.github/bfs-ledger.json]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.actor == github.repository_owner
+    environment: bfs-remote
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check project leases and posted charges only
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
+        run: python3 benchmarks/portability/billing.py
