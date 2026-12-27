@@ -507,6 +507,7 @@ def measure(args):
                         "orbit_crossing_generators", "rotation_shifts", "rotation_direct_steps",
                         "analytic_count_seconds", "rank_domain", "register_selection", "rank_codec", "generator_layout", "observation_horizon",
                         "rotation_off_ring_generators", "live_decision", "product_launch", "partition") if k in report})
+                record(path, observation, checkpoint)
                 require(result.graph_definition.digest() == definition.digest(), "EXECUTED_GRAPH_MISMATCH")
                 # A proved answer can avoid device execution entirely. Audit
                 # its graph and counts, but keep it out of device comparisons.
@@ -536,6 +537,8 @@ def measure(args):
                         require(len(allocated) == args.devices and all(
                             type(n) is int and n > 0 for n in allocated), "MISSING_DEVICE_ALLOCATION")
                         observation["allocation_evidence"] = "allocated_bytes_by_device"
+                observation.update(stage="close_session")
+                record(path, observation, checkpoint)
         observation.update(status=report["status"], stage="finished")
         code = 0
     except Exception as exc:
