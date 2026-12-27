@@ -3985,12 +3985,19 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             elif k in DENSE_LAYOUT_CONTROLS:
                 basis_leaves[k] = _layout_control(k, candidates)
     factors_by_arm = {}
-    if (screen_width and recipes and preset == "balanced" and not save_all_states
+    rotations = getattr(launch, "rotation_choices", {})
+    if (screen_width and (recipes or rotations) and preset == "balanced" and not save_all_states
             and not admitted_fallback and not first_probe and not pressure_screen
             and not product_screen and not route_batch and not fixed_trial and not pull_cohort):
         from .experiment_design import experiment_values, factors
         factors_by_arm = {k: factors(dict(r, color_control=DENSE_COORDINATE_RECIPES[k].color_control))
                           for k, r in recipes.items()}
+        from .experiment_design import rotation_factors, rotation_geometry
+        priced_domains = dict(dense_domains)
+        for k, request in rotations.items():
+            if k in candidates and (features := rotation_factors(request)):
+                factors_by_arm[k] = features
+                priced_domains[k] = request["rank_domain"]
         order = list(order)
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
@@ -4020,7 +4027,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 offer = available / stop["slots"]
                         if offer > 0:
                             values = experiment_values(order[index:], screen_controls, factors_by_arm,
-                                                       reports, stamps, dense_domains, offer, protected=protected)
+                                                       reports, stamps, priced_domains, offer, protected=protected)
                             if values:
                                 worthwhile = [k for k, value in values.items() if value["probe"]]
                                 decision = dict(after=len(reports), offers=values)
@@ -4805,6 +4812,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if report.get("status") == "INCOMPLETE" and (capped or reason in _TIME_REASONS):
                 # A committed prefix can prove coverage even without comparable timing.
                 attempt["checkpoint_layer_sizes"] = list(sizes)
+            if candidate in factors_by_arm and candidate in rotations:
+                actual_layout = rotation_geometry(report, rotations[candidate])
+                if actual_layout:
+                    attempt["local_geometry"] = actual_layout
+                else:
+                    factors_by_arm.pop(candidate)
             geometry = _rank_geometry(report)
             if geometry is not None:
                 attempt["rank_geometry"] = geometry
