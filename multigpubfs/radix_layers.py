@@ -2,10 +2,13 @@
 
 from bisect import bisect_right
 from dataclasses import dataclass, replace
+from heapq import merge
 from itertools import combinations, islice, product
+from sys import getsizeof
 from math import comb, gcd
 
 from .graph_definition import I64_MAX
+from .structural_storage import ProofStorage, ProofStorageExceeded
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,7 @@ class RadixLayers:
     digit_labels: tuple
     resets: tuple = ()  # (original label, destination digit)
     idle: tuple = ()
+    digit_decoder: object | None = None
     backend = "analytic_matrix_radix"
 
     def path_targets(self, targets, check):
@@ -93,6 +97,13 @@ class RadixLayers:
         return distance, index, target, next(self.words(value, distance, check))
 
     def decode(self, value, order=0):
+        if self.digit_decoder is not None:
+            if not order:
+                return self.digit_decoder.decode(value)
+            # Exact forward difference of the direct digit decoder.
+            rows = [self.digit_decoder.decode(value + i) for i in range(order + 1)]
+            return tuple(sum((-1)**(order-i) * comb(order, i) * v for i, v in enumerate(col)) % self.modulus
+                         for col in zip(*rows))
         weights = [comb(value, k) % self.modulus for k in range(len(self.differences)-order)]
         return tuple(sum(w*x for w, x in zip(weights, column)) % self.modulus
                      for column in zip(*self.differences[order:]))
@@ -119,8 +130,14 @@ class RadixLayers:
         yield from self._blocks(*self.interval(depth))
 
     def _blocks(self, lo, hi):
+        if self.digit_decoder is not None:
+            import struct
+            pack = struct.Struct("<" + "q"*len(self.differences[0])).pack
+            for value in range(lo, hi):
+                yield pack(*self.decode(value))
+            return
         # Reconstruct consecutive rows by integrating forward differences.
-        # Reduce between scans. At most 32768 terms below 2**31 fit in i64.
+        # Reduce between scans. Each term is at most modulus-1.
         try:
             import numpy as np
         except ImportError:
@@ -130,7 +147,8 @@ class RadixLayers:
                 yield pack(*self.decode(value))
             return
         width = len(self.differences[0])
-        batch = min(32768, (1 << 18)//width)
+        from .traversal_receipt import _CHUNK_BYTES
+        batch = max(1, min(I64_MAX//(self.modulus-1), _CHUNK_BYTES//(8*width)))
         for start in range(lo, hi, batch):
             rows = np.empty((min(batch, hi-start), width), dtype="<i8")
             rows[:] = self.differences[-1]
@@ -155,23 +173,27 @@ def _projections(origin, images, q, check):
     seen = set()
     for image in images:
         check()
-        divisor, terms = q, []
-        for i, (x, y) in enumerate(zip(origin, image)):
-            step = (y - x) % q
-            smaller = gcd(divisor, step)
-            if smaller == divisor:
-                continue
-            scale = pow(step // smaller, -1, divisor // smaller)
-            factor = (smaller - scale * step) // divisor
-            terms = [(j, a * factor % q) for j, a in terms]
-            terms.append((i, scale))
-            divisor = smaller
-            if divisor == 1:
-                break
-        key = tuple((i, a) for i, a in terms if a)
+        key = _bezout(tuple((y - x) % q for x, y in zip(origin, image)), q)
         if len(key) > 1 and key not in seen:
             seen.add(key)
             yield key
+
+
+def _bezout(step, q):
+    """Dual coefficients pairing with step to gcd(q, *step) modulo q."""
+    divisor, terms = q, []
+    for i, x in enumerate(step):
+        smaller = gcd(divisor, x)
+        if smaller == divisor:
+            continue
+        scale = pow(x // smaller, -1, divisor // smaller)
+        factor = (smaller - scale * x) // divisor
+        terms = [(j, a * factor % q) for j, a in terms]
+        terms.append((i, scale))
+        divisor = smaller
+        if divisor == 1:
+            break
+    return tuple((i, a) for i, a in terms if a)
 
 
 @dataclass(frozen=True)
@@ -181,7 +203,8 @@ class ScaledDigitLayers:
     modulus: int
     origins: tuple
     step: tuple
-    pivot: int
+    projection: tuple
+    period: int
     intervals: tuple
     shifts: tuple  # One entry per original action. None means identity.
     backend = "analytic_matrix_scaled_digits"
@@ -210,7 +233,8 @@ class ScaledDigitLayers:
             for state in self.iter_layer_states(depth):
                 yield pack(*state)
             return
-        batch = min(32768, (1 << 18)//len(self.step))
+        from .traversal_receipt import _CHUNK_BYTES
+        batch = max(1, _CHUNK_BYTES//(8*len(self.step)))
         for start, end in self.intervals[depth]:
             for lo in range(start, end, batch):
                 z = np.arange(lo, min(end, lo+batch), dtype="<i8")[:, None]
@@ -219,16 +243,19 @@ class ScaledDigitLayers:
 
     def contains(self, depth, z):
         layer = self.intervals[depth]
-        i = bisect_right(layer, (z, self.modulus)) - 1
+        i = bisect_right(layer, (z, self.period)) - 1
         return i >= 0 and z < layer[i][1]
 
     def path_targets(self, targets, check):
-        p = self.pivot
-        inv = pow(self.step[p], -1, self.modulus)
+        divisor = self.modulus // self.period
         for index, target in targets:
             for depth, origin in enumerate(self.origins):
                 check()
-                z = (target[p]-origin[p])*inv % self.modulus
+                offset = (_project(self.projection, target, self.modulus)
+                          - _project(self.projection, origin, self.modulus)) % self.modulus
+                if offset % divisor:
+                    continue
+                z = offset // divisor
                 if self.contains(depth, z) and self.decode(depth, z) == tuple(target):
                     yield depth, index, target, (depth, z)
                     break
@@ -254,7 +281,7 @@ class ScaledDigitLayers:
             if d and (remaining == d or None in self.shifts[0]):
                 for label, shift in enumerate(self.shifts[d-1]):
                     if shift is not None:
-                        parent = (index-shift) % self.modulus
+                        parent = (index-shift) % self.period
                         if self.contains(d-1, parent):
                             yield label, d-1, parent
 
@@ -277,25 +304,59 @@ class ScaledDigitLayers:
                 yield tuple(word)
 
 
-def _shift_union(layer, shifts, q, check):
-    pieces = []
-    for shift in set(shifts):
-        check()
-        if shift is None:
-            continue
-        for lo, hi in layer:
-            start = (lo+shift) % q
-            end = start + hi-lo
-            pieces.append((start, min(q, end)))
-            if end > q:
-                pieces.append((0, end-q))
+def _shift_union(layer, shifts, period, storage):
+    """Merge sorted cyclic shifts without storing their Cartesian product."""
+    def pieces(shift):
+        cut = period - shift
+        # Wrapped tail first, then the prefix. Split one crossing interval.
+        split = bisect_right(layer, (cut, period))
+        for j in range(max(0, split-1), len(layer)):
+            storage.check()
+            lo, hi = layer[j]
+            if hi > cut:
+                yield max(0, lo-cut), hi-cut
+        for j in range(split):
+            storage.check()
+            lo, hi = layer[j]
+            if lo < cut:
+                yield lo+shift, min(hi, cut)+shift
+
+    offsets = set(shifts) - {None}
+    storage.fits(len(offsets)*getsizeof(pieces(0)))
     merged = []
-    for lo, hi in sorted(pieces):
+    for lo, hi in merge(*(pieces(shift) for shift in offsets)):
         if merged and merged[-1][1] >= lo:
             merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
         else:
+            storage.retain(storage.pointer + storage.tuple_bytes(2))
             merged.append((lo, hi))
     return tuple(merged)
+
+
+def _line_step(active, q, check):
+    """Construct an element of the subgroup exponent by CRT.
+
+    For each prime power keep the old step unless the new difference
+    has strictly larger order there. If the subgroup is cyclic the
+    result generates it, even when no individual difference does.
+    """
+    step = (0,) * len(active[0])
+    order = 1
+    for image in active[1:]:
+        check()
+        delta = tuple((y-x) % q for x, y in zip(active[0], image))
+        new = q // gcd(q, *delta)
+        part = new // gcd(new, order)
+        if part == 1:
+            continue
+        order *= part
+        while (factor := gcd(part, order // part)) > 1:
+            part *= factor
+        keep = part * pow(part, -1, order // part)
+        step = tuple((keep*x + (1-keep)*y) % q for x, y in zip(step, delta))
+        if order == q:
+            break
+    return step, order
 
 
 def _scaled_digits(graph, q, origin, groups, check):
@@ -303,67 +364,100 @@ def _scaled_digits(graph, q, origin, groups, check):
     active = [image for image in groups if image != origin]
     if len(active) < 2:
         return None
-    # A unit coordinate of a seed difference makes the index unique.
-    for zero, one in combinations(active, 2):
-        check()
-        step = tuple((y-x) % q for x, y in zip(zero, one))
-        pivot = next((i for i, h in enumerate(step) if gcd(h, q) == 1), None)
-        if pivot is not None:
-            break
-    else:
-        return None
-    inv = pow(step[pivot], -1, q)
+    step, period = _line_step(active, q, check)
+    projection = _bezout(step, q)
+    divisor = q // period
 
     def index_on_line(base, point):
-        z = (point[pivot]-base[pivot])*inv % q
+        offset = (_project(projection, point, q) - _project(projection, base, q)) % q
+        if offset % divisor:
+            return None
+        z = offset // divisor
         if all((x + z*h) % q == y for x, h, y in zip(base, step, point)):
             return z
         return None
 
+    def line_key(point):
+        shift = _project(projection, point, q) // divisor
+        return tuple((x-shift*h) % q for x, h in zip(point, step))
+
     labels = range(graph.generator_count)
     for g in labels:
         check()
-        if graph.successor(list(step), g) != list(step):
+        if tuple(graph.successor(list(step), g)) != step:
             return None
     idle = set(groups.get(origin, ()))
     origins, intervals, shifts = [origin], [((0, 1),)], []
-    work = 0
-    for _ in range(65):
+    lines = {line_key(origin)}
+    storage = ProofStorage(check)
+    # The bases follow one fixed generator M. A terminal line needs
+    # M**t (M-I) X = 0, column by column. Kernels on (Z/q)^n at least
+    # double with each strict inclusion and stop forever at equality.
+    n = graph._data["action"]["rows"]
+    for _ in range((q**n).bit_length()):
         check()
         parent = origins[-1]
-        images = [tuple(graph.successor(list(parent), g)) for g in labels]
-        if any(images[g] != parent for g in idle):
-            return None
-        if all(image == parent for image in images):
-            return ScaledDigitLayers(q, tuple(origins), step, pivot, tuple(intervals), tuple(shifts))
-        base = images[groups[active[0]][0]]
-        if any(index_on_line(old, base) is not None for old in origins):
-            return None
-        offsets = [None] * len(images)
+        base = tuple(graph.successor(list(parent), groups[active[0]][0]))
+        offsets = [None] * len(labels)
+        terminal = True
         for g in labels:
-            if g not in idle:
-                offsets[g] = index_on_line(base, images[g])
+            check()
+            image = tuple(graph.successor(list(parent), g))
+            if g in idle:
+                if image != parent:
+                    return None
+            else:
+                terminal &= image == parent
+                offsets[g] = index_on_line(base, image)
                 if offsets[g] is None:
                     return None
-        work += len(intervals[-1]) * len(set(offsets))
-        if work > 32768:
+        if terminal:
+            return ScaledDigitLayers(q, tuple(origins), step, projection, period,
+                                     tuple(intervals), tuple(shifts))
+        key = line_key(base)
+        if key in lines:
             return None
-        intervals.append(_shift_union(intervals[-1], offsets, q, check))
+        storage.retain(getsizeof(key) + getsizeof(base) + storage.tuple_bytes(len(labels)))
+        lines.add(key)
+        intervals.append(_shift_union(intervals[-1], offsets, period, storage))
         origins.append(base)
         shifts.append(tuple(offsets))
     return None
 
 
 @dataclass(frozen=True)
+class _TranslationPhases:
+    origin: tuple
+    delta: tuple
+    modulus: int
+
+    def __len__(self):
+        return self.modulus // gcd(self.modulus, *self.delta)
+
+    def __getitem__(self, phase):
+        if not 0 <= phase < len(self):
+            raise IndexError(phase)
+        return tuple((x + phase*d) % self.modulus for x, d in zip(self.origin, self.delta))
+
+    def index_of(self, target):
+        q = self.modulus
+        projection = _bezout(self.delta, q)
+        offset = (_project(projection, target, q) - _project(projection, self.origin, q)) % q
+        phase = offset // (q // len(self))
+        return phase if self[phase] == target else None
+
+
+@dataclass(frozen=True)
 class PhasedRadixLayers:
     base: RadixLayers
     positions: tuple
-    phases: tuple
+    phases: tuple | _TranslationPhases
     cycle_start: int = 0
     shear: tuple = ()
     active_labels: tuple = ()
     paused_labels: tuple = ()
     reset_labels: tuple = ()
+    sizes: tuple | None = None
     backend = "analytic_matrix_phased_radix"
 
     @property
@@ -372,8 +466,11 @@ class PhasedRadixLayers:
 
     @property
     def domain(self):
-        # Transient phases occur once and can contain fewer than D states.
-        return sum(self.layer_sizes())
+        # Each transient phase occurs once, each cycle phase eventually
+        # contains the entire base. No phase table is needed for this sum.
+        b = len(self.base.labels)
+        early = min(self.cycle_start, len(self.base.layer_sizes()) - 1)
+        return (b**early-1)//(b-1) + (len(self.phases)-early)*self.base.domain
 
     def phase_at(self, depth):
         if depth < self.cycle_start:
@@ -381,27 +478,45 @@ class PhasedRadixLayers:
         return self.phases[self.cycle_start + (depth-self.cycle_start) % self.period]
 
     def interval(self, depth):
-        # All phases are new until the first repeat. Subsequent visits
-        # exclude exactly the representatives available one period ago.
+        # Saturate before exponentiation, including for very long clocks.
         b = len(self.base.labels)
-        lo = 0 if depth < len(self.phases) else b**(depth-self.period)
-        return lo, min(self.base.domain, b**depth)
+        bound = len(self.base.layer_sizes()) - 1
+        def end(d):
+            return self.base.domain if d >= bound else b**d
 
-    def layer_sizes(self):
-        # Every cyclic phase needs one visit at or beyond saturation.
+        lo = 0 if depth < len(self.phases) else end(depth-self.period)
+        return lo, end(depth)
+
+    def _sizes(self, check):
         saturation = len(self.base.layer_sizes()) - 1
         stop = max(self.cycle_start, saturation) + self.period
-        return tuple(hi-lo for lo, hi in map(self.interval, range(stop)))
+        storage = ProofStorage(check)
+        storage.fits(storage.tuple_bytes(stop))
+        def counts():
+            # Reuse the saturated count, including throughout a long cycle.
+            for depth in range(stop):
+                check()
+                if saturation <= depth < len(self.phases):
+                    yield self.base.domain
+                else:
+                    lo, hi = self.interval(depth)
+                    yield hi - lo
+        return tuple(counts())
+
+    def layer_sizes(self):
+        return self.sizes if self.sizes is not None else self._sizes(lambda: None)
+
+    def lift(self, row, depth):
+        state = list(row)
+        for i, x in zip(self.positions, self.phase_at(depth)):
+            state[i] = x
+        for dst, terms in self.shear:
+            state[dst] = (state[dst]+sum(t*state[i] for i,t in terms)) % self.base.modulus
+        return tuple(state)
 
     def iter_layer_states(self, depth):
-        phase = self.phase_at(depth)
         for value in range(*self.interval(depth)):
-            state = list(self.base.decode(value))
-            for i, x in zip(self.positions, phase):
-                state[i] = x
-            for dst, terms in self.shear:
-                state[dst] = (state[dst]+sum(t*state[i] for i,t in terms)) % self.base.modulus
-            yield tuple(state)
+            yield self.lift(self.base.decode(value), depth)
 
     def archive_blocks(self, depth):
         try:
@@ -423,7 +538,14 @@ class PhasedRadixLayers:
             yield rows.tobytes()
 
     def path_targets(self, targets, check):
-        indices = {state: i for i, state in enumerate(self.phases)}
+        if isinstance(self.phases, _TranslationPhases):
+            index_of = self.phases.index_of
+        else:
+            indices = {}
+            for i, state in enumerate(self.phases):
+                check()
+                indices[state] = i
+            index_of = indices.get
         for index, target in targets:
             check()
             projected = list(target)
@@ -431,7 +553,7 @@ class PhasedRadixLayers:
                 continue
             for dst, terms in reversed(self.shear):
                 projected[dst] = (projected[dst]-sum(t*projected[i] for i, t in terms)) % self.base.modulus
-            phase = indices.get(tuple(projected[i] for i in self.positions))
+            phase = index_of(tuple(projected[i] for i in self.positions))
             if phase is None:
                 continue
             for i in self.positions:
@@ -492,11 +614,15 @@ class PhasedRadixLayers:
     nearest = RadixLayers.nearest
 
 
-def _modular_solution(equations, width, q, check):
+def _modular_solution(equations, width, q, check, *, return_kernel=False, storage=None):
     """Intersect x + span(columns) with one modular equation at a time."""
+    if storage is None:
+        storage = ProofStorage(check)
+    storage.fits(width*width*storage.pointer)
     x = [0] * width
     columns = [[int(i == j) for i in range(width)] for j in range(width)]
-    for coeff, rhs in equations:
+    rows = equations if callable(equations) else lambda: iter(equations)
+    for coeff, rhs in rows():
         check()
         terms = [(i, a % q) for i, a in enumerate(coeff) if a % q]
         residual = (rhs - sum(a*x[i] for i, a in terms)) % q
@@ -542,11 +668,11 @@ def _modular_solution(equations, width, q, check):
             columns[pivot] = kernel
         else:
             columns.pop(pivot)
-    for coeff, rhs in equations:
+    for coeff, rhs in rows():
         check()
         if (sum(a*b for a, b in zip(coeff, x)) - rhs) % q:
             return None
-    return x
+    return (x, columns) if return_kernel else x
 
 
 def _mixed_phase_product(graph, check, q, n, moves, origin):
@@ -566,14 +692,14 @@ def _mixed_phase_product(graph, check, q, n, moves, origin):
         # For X'=A X and z'=a z+r X require t(A-aI)=r on
         # variable columns. On fixed columns only the differences
         # between labels must vanish, allowing a common clock offset.
-        equations = []
-        for m in matrices:
-            for j in variables:
-                equations.append(([m[i*n+j] - a*(i == j) for i in variables], m[z*n+j]))
-            if m is not matrices[0]:
-                for j in sorted(fixed):
-                    equations.append(([m[i*n+j]-matrices[0][i*n+j] for i in variables],
-                                      m[z*n+j]-matrices[0][z*n+j]))
+        def equations():
+            for m in matrices:
+                for j in variables:
+                    yield [m[i*n+j] - a*(i == j) for i in variables], m[z*n+j]
+                if m is not matrices[0]:
+                    for j in sorted(fixed):
+                        yield ([m[i*n+j]-matrices[0][i*n+j] for i in variables],
+                               m[z*n+j]-matrices[0][z*n+j])
         solution = _modular_solution(equations, len(variables), q, check)
         if not solution or not any(solution):
             continue
@@ -605,6 +731,70 @@ def _mixed_phase_product(graph, check, q, n, moves, origin):
             return replace(plan, shear=tuple(shear))
 
 
+def _common_direction_rows(matrices, active, n, q, check):
+    """Observations that must vanish along any common eigenline.
+
+    If D=M_i-M_0 and M_0 v=a v, then D M_0**k v=0 for all k. Close
+    these row generators under M_0. A dependent row has dependent
+    descendants, including over a composite modulus.
+    """
+    from .radix_certificate import Span
+
+    storage = ProofStorage(check)
+    span = Span(q, storage)
+    rows = []
+    first = matrices[0]
+    for m in matrices[1:]:
+        for i in active:
+            check()
+            row = tuple((m[i*n+j]-first[i*n+j]) % q for j in active)
+            while span.insert(row):
+                storage.retain(getsizeof(row))
+                rows.append(row)
+                row = tuple(sum(x*first[i*n+j] for x, i in zip(row, active)) % q for j in active)
+    return rows
+
+
+def _clock_scalars(rows, matrices, active, z, n, q, check):
+    """Derive the permitted scalar coset on the chart v[z]=1.
+
+    If the coset is a singleton this determines the scalar completely.
+    Otherwise try scalar images of the affine generators, coordinate
+    factors and the annihilator, fixed and sign actions. Inconclusive
+    proposals do not disprove a clock on another chart.
+    """
+    pivot = active.index(z)
+    other = [i for i in active if i != z]
+
+    def equations():
+        for row in rows:
+            yield row[:pivot] + row[pivot+1:], -row[pivot]
+
+    result = _modular_solution(equations, len(other), q, check, return_kernel=True)
+    if result is None:
+        return
+    x, columns = result
+    first = matrices[0]
+
+    def functional(v):
+        return sum(first[z*n+j]*t for j, t in zip(other, v)) % q
+
+    a = (first[z*n+z] + functional(x)) % q
+    yield a
+    directions = [functional(col) for col in columns]
+    stride = gcd(q, *directions)
+    if stride == q:
+        return
+    seen = {a}
+    proposals = [a+d for d in directions] + [0, 1, -1]
+    proposals.extend(first[i*n+i] for i in active)
+    for value in proposals:
+        value %= q
+        if value not in seen and (value-a) % stride == 0:
+            seen.add(value)
+            yield value
+
+
 def _project_clock(graph, check, q, n, moves, origin):
     """Expose a hidden clock direction shared by every generator.
 
@@ -618,26 +808,25 @@ def _project_clock(graph, check, q, n, moves, origin):
     fixed = {i for i in range(n) if all(
         all((m[i*n+j] - int(i == j)) % q == 0 for j in range(n)) for m in matrices)}
     active = [i for i in range(n) if i not in fixed]
-    # Bound elimination work independently of the number of possible scalars.
-    work = len(moves) * n * len(active)**2
-    if len(active) < 2 or work > 500_000:
+    if len(active) < 2:
         return None
+    rows = _common_direction_rows(matrices, active, n, q, check)
+
     def centered(x):
         x %= q
         return x if 2*x <= q else x-q
 
-    remaining = 2_000_000
-    for a in dict.fromkeys([q-1, 1, 0] + [matrices[0][i*n+i] % q for i in active]):
-        for z in active:
+    for z in active:
+        check()
+        if all(all(m[i*n+z] % q == 0 for i in active if i != z) for m in matrices):
+            continue
+        other = [i for i in active if i != z]
+        for a in _clock_scalars(rows, matrices, active, z, n, q, check):
             check()
-            remaining -= work
-            if remaining < 0:
-                return None
-            if all(all(m[i*n+z] % q == 0 for i in active if i != z) for m in matrices):
-                continue
-            other = [i for i in active if i != z]
-            equations = [([m[i*n+j]-a*(i == j) for j in other], a*(i == z)-m[i*n+z])
-                         for m in matrices for i in active]
+            def equations():
+                for m in matrices:
+                    for i in active:
+                        yield [m[i*n+j]-a*(i == j) for j in other], a*(i == z)-m[i*n+z]
             solution = _modular_solution(equations, len(other), q, check)
             if not solution or not any(solution):
                 continue
@@ -693,22 +882,31 @@ def _phase_product(graph, check, q, n, moves, origin):
         return None
     indices = tuple(i*cols+j for i in sorted(common) for j in range(cols))
     state = list(origin)
-    cycle = []
-    seen = {}
-    for _ in range(256):
+    # Successive differences on this closed subsystem are M**k delta.
+    # Cayley-Hamilton makes the first |common| differences sufficient
+    # to identify every row which will ever change, over any Z/q.
+    changing = set()
+    delta = None
+    for _ in range(len(common)):
         check()
-        phase = tuple(state[i] for i in indices)
-        seen[phase] = len(cycle)
-        cycle.append(phase)
-        state = graph.successor(state, 0)
-        cycle_start = seen.get(tuple(state[i] for i in indices))
-        if cycle_start is not None:
+        after = graph.successor(state, 0)
+        step = tuple((after[i]-state[i]) % q for i in indices)
+        changing.update(i // cols for i, d in zip(indices, step) if d)
+        if delta is None:
+            delta = step
+        elif step == delta:
+            # Future differences now repeat. Check translation explicitly below.
             break
-    else:
+        if not any(step):
+            break
+        state = after
+    if not changing:
         return None
-    if len(cycle) < 2:
-        return None
-    changing = {i // cols for i, values in zip(indices, zip(*cycle)) if len(set(values)) > 1}
+    basis = sorted(common)
+    translates = all(sum(first[i*n+j]*delta[t*cols+k] for t, j in enumerate(basis)) % q
+                     == delta[r*cols+k] for r, i in enumerate(basis) for k in range(cols))
+    storage = ProofStorage(check)
+    storage.fits(len(moves) * n*n * storage.pointer)
     # Keep constant rows, including homogeneous offsets. The remaining
     # subsystem must never read a changing row, even after the first step.
     reduced = []
@@ -726,31 +924,52 @@ def _phase_product(graph, check, q, n, moves, origin):
     base = compile_radix_layers(graph.matrix(n, cols, reduced, seed), check, _phases=False)
     if not isinstance(base, RadixLayers):
         return None
-    phases = tuple(tuple(x for i, x in zip(indices, row) if i // cols in changing) for row in cycle)
-    plan = PhasedRadixLayers(base, positions, phases, cycle_start)
-    return plan if plan.domain <= I64_MAX else None
+    if translates:
+        offsets = tuple(d for i, d in zip(indices, delta) if i // cols in changing)
+        phases = _TranslationPhases(tuple(origin[i] for i in positions), offsets, q)
+        return PhasedRadixLayers(base, positions, phases)
 
-
-def session_radix_layers(graph, check, session):
-    """Reuse one exact decoder, never a result, target list or resource decision."""
-    if session is None or graph.action_kind != "matrix":
-        return compile_radix_layers(graph, check)
-    check()
-    cached = session._radix_certificate
-    if cached is not None:
-        # Compare the complete ordered action and seed. Names are not used
-        # by the decoder, which returns indices in the original label order.
-        action = graph._data["action"]
-        if cached[0] == action and cached[1] == graph.start:
-            check()
-            return cached[2]
-    plan = compile_radix_layers(graph, check)
-    if plan is not None:
-        # GraphDefinition.action and start give independent copies. Only
-        # immutable, fully certified plans enter this session-local slot.
-        entry = graph.action, graph.start, plan
+    # Only materialize an explicit clock once the whole base is certified.
+    # First repetition is exact because all omitted common rows are constant.
+    storage.refresh()
+    state, cycle, seen = list(origin), [], {}
+    while True:
         check()
-        session._radix_certificate = entry
+        phase = tuple(state[i] for i in positions)
+        if phase in seen:
+            cycle_start = seen[phase]
+            break
+        index = len(cycle)
+        storage.retain(getsizeof(phase) + getsizeof(index) + storage.pointer)
+        previous_size = getsizeof(seen)
+        seen[phase] = index
+        cycle.append(phase)
+        if getsizeof(seen) != previous_size:
+            storage.refresh()
+        state = graph.successor(state, 0)
+    return PhasedRadixLayers(base, positions, tuple(cycle), cycle_start)
+
+
+def session_radix_layers(graph, check, session, *, traversal=False):
+    """Cache the decoder only. Recheck full result allocation per traversal."""
+    if graph.action_kind != "matrix":
+        return None
+    check()
+    cached = None if session is None else session._radix_certificate
+    if cached is not None and cached[0] == graph._data["action"] and cached[1] == graph.start:
+        plan = cached[2]
+    else:
+        plan = compile_radix_layers(graph, check)
+        if session is not None and plan is not None:
+            # Independent snapshots preserve even label multiplicity/order.
+            check()
+            session._radix_certificate = graph.action, graph.start, plan
+    check()
+    if traversal and isinstance(plan, PhasedRadixLayers):
+        try:
+            return replace(plan, sizes=plan._sizes(check))
+        except (MemoryError, ProofStorageExceeded, OverflowError):
+            return None
     return plan
 
 
@@ -774,9 +993,24 @@ def _paused_clock(graph, check, moves, origin, paused, unproved):
         # vanishes at its first degree+1 points, or all points if shorter.
         # Consecutive differences need no division in the residue ring.
         terms = len(plan.base.differences)
-        for depth in range(len(plan.layer_sizes())):
+        # Each recurrent phase eventually sees the whole base. An additive
+        # phase is affine in depth, so phases 0 and 1 span the whole clock.
+        phases = (range(2) if isinstance(plan.phases, _TranslationPhases)
+                  else range(len(plan.phases)))
+        for depth in phases:
             check()
-            for state in islice(plan.iter_layer_states(depth), terms):
+            # For a digit transducer use a spanning set of its augmented
+            # base orbit. A fixed phase acts affinely on this whole span.
+            if depth < plan.cycle_start:
+                # A transient phase may only carry a prefix of the base.
+                witnesses = (islice(plan.iter_layer_states(depth), terms)
+                             if plan.base.digit_decoder is None else
+                             (plan.lift(x, depth) for x in plan.base.digit_decoder.witnesses))
+            else:
+                rows = ((plan.base.decode(i) for i in range(terms))
+                        if plan.base.digit_decoder is None else plan.base.digit_decoder.witnesses)
+                witnesses = (plan.lift(x, depth) for x in rows)
+            for state in witnesses:
                 for label in unproved:
                     check()
                     image = tuple(graph.successor(list(state), label))
@@ -794,15 +1028,23 @@ def _paused_clock(graph, check, moves, origin, paused, unproved):
                    reset_labels=tuple(i for i in paused if i in resets))
 
 
+def _attempt(proof, *args):
+    try:
+        return proof(*args)
+    except (MemoryError, ProofStorageExceeded):
+        return None
+
+
 def compile_radix_layers(graph, check, *, _phases=True):
-    """Prove a periodic Newton decoder and all labelled transitions."""
+    """Try an exact periodic decoder without publishing partial evidence."""
+    return _attempt(_compile_radix, graph, check, _phases)
+
+
+def _compile_radix(graph, check, _phases):
     if graph.action_kind != "matrix":
         return None
     action = graph._data["action"]
     moves, n = action["generators"], action["rows"]
-    width = graph.state_elements
-    if width > 64 or len(moves)*n*width > 32768:
-        return None
     if not moves:
         return None
     q = moves[0]["modulo"]
@@ -817,23 +1059,27 @@ def compile_radix_layers(graph, check, *, _phases=True):
             return None
     # Equal seed images only propose aliases. Certify every original label
     # on the entire decoded orbit before reducing the branching factor.
+    storage = ProofStorage(check)
     groups = {}
     for label in range(len(moves)):
         check()
         image = tuple(graph.successor(list(origin), label))
+        if image not in groups:
+            storage.retain(getsizeof(image) + getsizeof([]))
+        storage.retain(storage.pointer)
         groups.setdefault(image, []).append(label)
-        if len(groups) > 32:
-            return None
     images = tuple(groups)
     representatives = tuple(ids[0] for ids in groups.values())
     b = len(images)
-    scaled = _scaled_digits(graph, q, origin, groups, check)
+    scaled = _attempt(_scaled_digits, graph, q, origin, groups, check)
     if scaled is not None:
         return scaled
     if _phases and origin not in groups and b >= 2:
-        return (_phase_product(graph, check, q, n, moves, origin)
-                or _mixed_phase_product(graph, check, q, n, moves, origin)
-                or _project_clock(graph, check, q, n, moves, origin))
+        for proof in (_phase_product, _mixed_phase_product, _project_clock):
+            plan = _attempt(proof, graph, check, q, n, moves, origin)
+            if plan is not None:
+                return plan
+        return None
     unproved = ()
     if _phases and b >= 3 and origin in groups:
         paused = tuple(groups[origin])
@@ -841,15 +1087,11 @@ def compile_radix_layers(graph, check, *, _phases=True):
             (x - int(i // n == i % n)) % q
             for i, x in enumerate(moves[label]["matrix"])))
         if not unproved or b > q:
-            plan = _paused_clock(graph, check, moves, origin, paused, unproved)
+            plan = _attempt(_paused_clock, graph, check, moves, origin, paused, unproved)
             if plan is not None:
                 return plan
     if b < 2 or b > q or origin not in groups:
         return None
-    # Changing projection cannot change the decoder for a fixed digit order.
-    # Cache only the last order to keep the host workspace bounded.
-    last_labels = None
-    tried = set()
     for projection in _projections(origin, images, q, check):
         base = _project(projection, origin, q)
         offsets = {(_project(projection, x, q)-base) % q: label
@@ -862,7 +1104,7 @@ def compile_radix_layers(graph, check, *, _phases=True):
             if period < b:
                 continue
             labels = tuple(offsets.get(step*j % q) for j in range(b))
-            if None in labels or (labels, period) in tried:
+            if None in labels:
                 continue
             # A probe at rank one separates a constant or an identity
             # from an append. Certify the proposed split on the decoder
@@ -885,55 +1127,79 @@ def compile_radix_layers(graph, check, *, _phases=True):
             if not all(aliases):
                 continue
             labels = tuple(ids[0] for ids in aliases)
-            if (labels, period) in tried:
-                continue
-            # Interpolation proposes a decoder only. Prove the identities
-            # below for the entire sequence before trusting a single count.
-            if labels != last_labels:
-                samples = [origin]
-                for j in range(1, 9):
-                    parent, digit = divmod(j, b)
-                    samples.append(tuple(graph.successor(list(samples[parent]), labels[digit])))
-                diff = []
-                while samples:
-                    diff.append(samples[0])
-                    samples = [tuple((y-x) % q for x, y in zip(left, right))
-                               for left, right in zip(samples, samples[1:])]
-                while len(diff) > 1 and not any(diff[-1]):
-                    diff.pop()
-                last_labels = labels
-            if (len(diff) < 2 or _project(projection, diff[1], q) != step
-                    or any(_project(projection, v, q) for v in diff[2:])):
-                continue
-            # Only now is the candidate injective. The remaining identities
-            # depend solely on digit order and period. Use the shared deadline.
-            tried.add((labels, period))
-            orbit = RadixLayers(q, period, labels, tuple(diff), projection,
+            first = tuple((x-y) % q for x, y in zip(one, origin))
+            orbit = RadixLayers(q, period, labels, (origin, first), projection,
                                 tuple(aliases), tuple(resets), tuple(idle))
-            # Both sides are integer-valued polynomials of degree <= d.
-            # Equality mod q at d+1 consecutive integers implies equality
-            # everywhere by forward differences, even over composite rings.
-            for z in range(len(diff)):
-                check()
-                state = orbit.decode(z)
-                if orbit.decode(z+period) != state:
-                    break
-                if any(tuple(graph.successor(list(state), label)) != state for label in idle):
-                    break
-                if any(tuple(graph.successor(list(state), label)) != orbit.decode(digit)
-                       for label, digit in resets):
-                    break
-                expected = [orbit.decode(b*z+digit) for digit in range(b)]
-                if any(tuple(graph.successor(list(state), label)) != expected[digit]
-                       for digit, ids in enumerate(orbit.digit_labels) for label in ids):
-                    break
-            else:
-                # The projection is injective modulo period. Nonnegative word
-                # values below b**depth, padded by leading zeros, exhaust
-                # the ball. Least representatives give the shortest words.
-                return orbit
+            proved = _attempt(_certify_decoder, graph, orbit, check)
+            if proved is not None:
+                return proved
     # Try the cheaper ordinary decoder first when the seed stabilizer
     # might be a leading zero digit or a reset instead of an idle action.
     if unproved:
         return _paused_clock(graph, check, moves, origin, paused, unproved)
     return None
+
+
+def _certify_decoder(graph, proposal, check):
+    """Prefer a compact Newton proof while its differences add directions.
+
+    Dependence ends this proposal only. The finite carry proof below also
+    covers nonlinear digit sequences outside the polynomial chart.
+    """
+    from .radix_certificate import Span, prove_period
+
+    q, labels = proposal.modulus, proposal.labels
+    b = len(labels)
+    origin = proposal.differences[0]
+    base = _project(proposal.projection, origin, q)
+    step = _project(proposal.projection, proposal.differences[1], q)
+    storage = ProofStorage(check)
+    span = Span(q, storage)
+    samples, diff, last = [origin], [origin], [origin]
+    while True:
+        check()
+        parent, digit = divmod(len(samples), b)
+        row = tuple(graph.successor(list(samples[parent]), labels[digit]))
+        if (_project(proposal.projection, row, q) - base - len(samples)*step) % q:
+            return None
+        storage.retain(storage.tuple_bytes(len(row)))
+        samples.append(row)
+        for i, old in enumerate(last):
+            last[i], row = row, tuple((x-y) % q for x, y in zip(row, old))
+        last.append(row)
+        if not any(row):
+            break
+        diff.append(row)
+        if not span.insert(row):
+            break
+    orbit = replace(proposal, differences=tuple(diff))
+    if _prove_polynomial(graph, orbit, check):
+        return orbit
+    decoder = prove_period(graph, proposal, check)
+    return replace(proposal, digit_decoder=decoder) if decoder is not None else None
+
+
+def _prove_polynomial(graph, orbit, check):
+    # Degree d identities follow from d+1 consecutive values by finite
+    # differences. This argument requires no division in the residue ring.
+    b = len(orbit.labels)
+    for z in range(len(orbit.differences)):
+        check()
+        state = orbit.decode(z)
+        if orbit.decode(z+orbit.domain) != state:
+            return False
+        for label in orbit.idle:
+            check()
+            if tuple(graph.successor(list(state), label)) != state:
+                return False
+        for label, digit in orbit.resets:
+            check()
+            if tuple(graph.successor(list(state), label)) != orbit.decode(digit):
+                return False
+        for digit, ids in enumerate(orbit.digit_labels):
+            target = orbit.decode(b*z+digit)
+            for label in ids:
+                check()
+                if tuple(graph.successor(list(state), label)) != target:
+                    return False
+    return True

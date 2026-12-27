@@ -1,4 +1,4 @@
-name: Central exact layers and large terminal decoder
+name: Verify structural decoders and shared words
 on:
   push:
     branches: ['validation/bfs-struct-f6151b49e2a7']
@@ -13,8 +13,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check central support enumeration and non-scalar terminal samples
+      - name: Validate modular carry proofs, clock recovery and shared distances
         run: |
-          git grep -lE '(^|[^0-9])([248]_000_000|[248]000000)([^0-9]|$)' -- 'multigpubfs/*.py' 'crates/mgbfs-runtime/src/permutation_bitmap/*.rs' || true
+          git grep -lE 'compile_(radix|coupled)_layers|RadixLayers|coupled_permutation|_project_clock|session_radix_layers|analytic_matrix_(phased_radix|scaled_digits|radix)' -- 'tests/*.py' || true
           python3 -m pip install -q pytest numpy
-          python3 -m pytest -q -s --tb=short tests/test_central_layers.py tests/test_central_traversal.py
+          python3 -m pytest -q -s --tb=short tests/test_central_prime.py tests/test_structural_decoders.py

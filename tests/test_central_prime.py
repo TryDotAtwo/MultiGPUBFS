@@ -49,3 +49,20 @@ def test_nested_shear_and_expired_certificate_decline():
     assert len(coords.basis) == 3
     assert compile_prime_central_extension(coords) is None
     assert compile_prime_central_extension(coords, deadline=0) is None
+
+
+def test_dependent_projection_supplies_the_entire_commutator_span():
+    # The quotient basis commutes. Only the last label (zero projection)
+    # witnesses the central directions, after a long repeated prefix.
+    unit = tuple(tuple(int(i == j) for j in range(4)) for i in range(4))
+    shear = (*unit[:2], (1, 0, 1, 0), (0, 1, 0, 1))
+    shifts = [unit[0], unit[1]] * 512
+    coords = AffineCoordinates.compile(3, [unit] * len(shifts) + [shear],
+                                       [*shifts, (0,) * 4], (0,) * 4)
+    plan = compile_prime_central_extension(coords)
+    assert plan.labels == coords.labels
+    assert plan.commutator_rank == plan.center_dimension == 2
+    assert plan.full_orbit and plan.projections[-1] == (0, 0)
+    for rank in range(coords.domain):
+        for label in (0, 1, len(shifts)):
+            assert plan.child_rank(rank, label) == coords.step(rank, label)
