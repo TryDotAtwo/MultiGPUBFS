@@ -86,6 +86,11 @@ class FailureSupervisorTests(unittest.TestCase):
    with self.subTest(isolated=isolated,survives=survives), tempfile.TemporaryDirectory() as d, ExitStack() as mocks:
     root=Path(d)/'tmpfs';root.mkdir();sibling=root/'other-job';sibling.mkdir()
     clock=[0.0];directories=[]
+    # The ordinary temporary directory models a private tmpfs mount. Supply
+    # its inventory separately so the real quota recheck precedes submission.
+    mocks.enter_context(patch('multigpubfs.host_memory.cold_history_inventory',
+        return_value=dict(tmpfs_cgroup_identity=None,tmpfs_page_reserve_bytes=0,
+                          tmpfs_bytes=4096*len(admission['devices']))))
     base_env={directory_key:str(root),quota_key:'4096','MGBFS_SEGMENT_HISTORY_RAM_BYTES':'2048'}
 
     class Child:

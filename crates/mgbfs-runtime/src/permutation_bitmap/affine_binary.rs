@@ -1,5 +1,5 @@
 //! Exact GF(2) generator lowering, independent of the physical coordinate codec.
-use super::{AffineRank, MAX_PROGRAM};
+use super::{AffineRank, ProgramMode, MAX_PROGRAM};
 
 pub(super) const TAG: u64 = u64::MAX - 1;
 
@@ -29,7 +29,12 @@ impl AffineRank {
             _ => Err("BITMAP_AFFINE_BINARY_OPTION"),
         }
     }
-    pub(crate) fn binary_program(&self) -> Result<BinaryProgram, &'static str> {
+    #[cfg(test)]
+    pub(super) fn binary_program(&self) -> Result<BinaryProgram, &'static str> {
+        self.compile_binary(ProgramMode::Auto)
+    }
+
+    pub(crate) fn compile_binary(&self, mode: ProgramMode) -> Result<BinaryProgram, &'static str> {
         if self.prime != 2 {
             return Err("BITMAP_AFFINE_BINARY_REQUIRES_PRIME_TWO");
         }
@@ -66,7 +71,7 @@ impl AffineRank {
         if moves.is_empty() {
             return Err("BITMAP_AFFINE_BINARY_PROGRAM_SHAPE");
         }
-        if changed_rows.iter().all(|&n| n == 0) {
+        if mode == ProgramMode::Auto && changed_rows.iter().all(|&n| n == 0) {
             let words: Vec<_> = moves.iter().map(|(bias, _)| *bias).collect();
             if words.len() > MAX_PROGRAM {
                 return Err("BITMAP_AFFINE_BINARY_PROGRAM_LIMIT");
@@ -92,17 +97,13 @@ impl AffineRank {
                     .ok_or("BITMAP_AFFINE_BINARY_PROGRAM_LIMIT")
             },
         )?;
-        // Dense maps may be cheaper as the historical exact program. Do not
-        // claim sparse execution merely because the option was requested.
-        if let Some(full) = self.transition_program() {
-            if full.len() <= count {
-                return Ok(BinaryProgram {
-                    words: full,
-                    mixed: true,
-                    changed_rows,
-                    mode: "tagged-affine-v1",
-                });
-            }
+        if let Some(full) = mode.legacy_tagged(self, count) {
+            return Ok(BinaryProgram {
+                words: full,
+                mixed: true,
+                changed_rows,
+                mode: "tagged-affine-v1",
+            });
         }
         if count > MAX_PROGRAM {
             return Err("BITMAP_AFFINE_BINARY_PROGRAM_LIMIT");

@@ -309,6 +309,8 @@ fn execute() -> Result<(), (i32, String)> {
 }
 
 fn key_info() -> serde_json::Value {
+    let affine_binary = mgbfs_runtime::segmented_strategy::bitmap_dense_affine_binary_abi_ready();
+    let affine_sparse = mgbfs_runtime::segmented_strategy::bitmap_dense_affine_sparse_abi_ready();
     let weighted_rotation_degree = if segmented_abi_ready() {
         mgbfs_runtime::segmented_strategy::bitmap_dense_weighted_rotation_max_degree()
     } else {
@@ -414,8 +416,10 @@ fn key_info() -> serde_json::Value {
         // V2 changes Rust's ownership proof. Device rank/codec ABI stays V1.
         ("bitmap_dense_affine_cyclic_layout_v2", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_layout_abi_ready())),
         ("bitmap_affine_implicit_prime_order_v1", Value::from(true)),
-        ("bitmap_dense_affine_binary_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_binary_abi_ready())),
-        ("bitmap_dense_affine_sparse_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_sparse_abi_ready())),
+        ("bitmap_dense_affine_binary_v1", Value::from(affine_binary)),
+        ("bitmap_dense_affine_sparse_v1", Value::from(affine_sparse)),
+        // Request semantics are implemented in Rust. Also require the requested decoder above.
+        ("bitmap_dense_affine_delta_v1", Value::from(affine_binary || affine_sparse)),
         ("segmented_compact_csr_split_local_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_compact_csr_split_local_abi_ready())),
         ("segmented_compact_csr_remote_only_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_compact_csr_remote_only_abi_ready())),
         ("segmented_compact_csr_remote_only_auto_v1", Value::from(mgbfs_runtime::segmented_strategy::segmented_compact_csr_remote_only_auto_abi_ready())),

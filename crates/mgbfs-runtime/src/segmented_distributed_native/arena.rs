@@ -510,9 +510,11 @@ impl SegmentedDistributedBfs {
                     return Err("BITMAP_MATRIX_RESIDUE_REQUIRES_DIRECT_PUSH".into());
                 }
             }
-            if affine_sparse && affine_binary {
-                return Err("BITMAP_AFFINE_GENERATION_OPTIONS_CONFLICT".into());
-            }
+            let affine_program = AffineRank::program_mode(
+                std::env::var_os("MGBFS_DENSE_AFFINE_PROGRAM").as_deref(),
+                affine_binary,
+                affine_sparse,
+            )?;
             if affine_sparse && affine_adapter.is_none() {
                 return Err("BITMAP_AFFINE_SPARSE_REQUIRES_AFFINE_CODEC".into());
             }
@@ -664,7 +666,7 @@ impl SegmentedDistributedBfs {
                     affine_bitmap
                         .as_ref()
                         .ok_or("BITMAP_AFFINE_BINARY_REQUIRES_AFFINE_CODEC")?
-                        .binary_program()?,
+                        .compile_binary(affine_program)?,
                 )
             } else {
                 None
@@ -686,7 +688,7 @@ impl SegmentedDistributedBfs {
                     affine_bitmap
                         .as_ref()
                         .ok_or("BITMAP_AFFINE_SPARSE_REQUIRES_AFFINE_CODEC")?
-                        .sparse_program()?,
+                        .compile_sparse(affine_program)?,
                 )
             } else {
                 None
