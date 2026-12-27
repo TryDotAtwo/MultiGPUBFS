@@ -5,7 +5,15 @@
     "mgbfs-52044083165-3236be901c87",
     "mgbfs-52044109752-42a5058fd9c4",
     "mgbfs-52045170755-c5e002b5a9e9",
-    "mgbfs-52045993502-cb13b8c7c73d"
+    "mgbfs-52045993502-cb13b8c7c73d",
+    "mgbfs-52048340125-b5fcc5b587c6",
+    "mgbfs-52048382708-4a5ea0ee7adc",
+    "mgbfs-52049455173-87a1a82b21ff",
+    "mgbfs-52049461385-72ef919a4b50"
   ],
-  "revision": "4dc8f456e45ed74eb05e2f3481330619e9183f8a"
+  "revision": "e5bd4cdba845b15eba455527d4f8d7469a63988c",
+  "contrast": {
+    "workers": 5,
+    "lease_seconds": 2880
+  }
 }
