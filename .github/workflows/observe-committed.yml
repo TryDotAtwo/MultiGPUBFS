@@ -1,0 +1,21 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/stop-owner-52146385253']
+permissions:
+  contents: read
+  actions: write
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Stop the paused run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git grep -E 'environment:|secrets\..*VAST' -- .github/workflows | head -30
+          gh run cancel 52146385253
