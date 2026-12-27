@@ -36,8 +36,75 @@ def record_transport(report, stamps):
             if type(n) is not int or n < 0:
                 return None
             payload[key] = n
+        for key in ("remote_records_sent", "remote_candidate_payload_bytes", "remote_submitted_nccl_bytes"):
+            value = rank.get(key)
+            if type(value) is int and value >= 0:
+                payload[key] = value
         records.append(payload)
     return dict(ranks=records, stamps=list(stamps))
+
+
+def _logical_exposure(proposal):
+    """A scheduling tie-break, never a timing or reachability estimate.
+
+    With arbitrary nonnegative prices on total and busiest-source records,
+    the ratio of linear costs is at most the worse of the two ratios.
+    The extreme prices attain it. This concerns the full coordinate box.
+    """
+    from fractions import Fraction
+
+    proof = proposal.get("basis_proof") or {}
+    before = proof.get("canonical_measure") or {}
+    after = proof.get("proposed_measure") or {}
+    if not all(x.get("scope") == "FULL_COORDINATE_DOMAIN" and x.get("exact") is True
+               and x.get("by_source") and x.get("total") == sum(x["by_source"]) for x in (before, after)):
+        return None
+    if not before["total"]:
+        return None
+    return max(Fraction(after["total"], before["total"]),
+               Fraction(max(after["by_source"]), max(before["by_source"])))
+
+
+def next_layout(evidence, candidates, observed, leader, stamps, budget, *, replay=False):
+    """Reprice every ready branch of the actual layout dependency graph.
+
+    A measured direct prefix is both a storage fallback and an observation.
+    Losing to a parent does not invalidate the prefix as a control. A timed
+    cohort replay has already paid for its entire dependency chain.
+    """
+    from .memory_admission import DENSE_LAYOUT_CONTROLS
+
+    recipes = evidence["dense_plan_recipes"]
+    best = leader["candidate"]
+    domain = leader["fixed_domain"]["domain"]
+    options = []
+    for key in candidates:
+        parent = DENSE_LAYOUT_CONTROLS.get(key)
+        control = observed.get(parent)
+        proposal = (recipes.get(key) or {}).get("coordinate_proposal") or {}
+        if (not control or key in observed or not control.get("native_seconds")
+                or proposal.get("model_target") != "AFFINE_INTERVAL_CROSSINGS"):
+            continue
+        if replay:
+            return key, control
+        price = layout_probe_value(control["layer_sizes"], stamps.get(parent), domain,
+                                   control["wall_seconds"], budget, incumbent_stamps=stamps.get(best))
+        charge = dict(price, candidate=key, control=parent, incumbent=best)
+        exposure = _logical_exposure(proposal)
+        if exposure is not None:
+            charge["full_box_worst_relative_load"] = [exposure.numerator, exposure.denominator]
+        evidence.setdefault("resident_layout_offer", charge)
+        evidence.setdefault("resident_layout_offers", []).append(charge)
+        if price["probe"]:
+            margin = min(m["net_seconds"]["growth"] for m in price["posteriors"].values())
+            options.append((margin, exposure, key, control, charge))
+    if not options:
+        return None
+    margin = max(x[0] for x in options)
+    tied = [x for x in options if x[0] == margin]
+    chosen = min(tied, key=lambda x: x[1]) if all(x[1] is not None for x in tied) else tied[0]
+    chosen[4]["purchased"] = True
+    return chosen[2], chosen[3]
 
 
 def _proposal(attempt, inventory, layers, domain):

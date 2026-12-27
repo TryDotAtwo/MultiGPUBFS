@@ -7,7 +7,7 @@ from .host_memory import (HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_T
                           STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, cold_history_inventory,
                           local_tmpfs_refusal, parse_archive_disk_budget)
 from .memory_admission import (
- BITMAP_AFFINE_ABI, BITMAP_AFFINE_INTERVAL_ABI, BITMAP_AFFINE_LAYOUT_ABI, BITMAP_AFFINE_CYCLIC_LAYOUT_ABI,
+ BITMAP_AFFINE_ABI, BITMAP_AFFINE_INTERVAL_ABI, BITMAP_AFFINE_INTERVAL_LAYOUT_ABI, BITMAP_AFFINE_LAYOUT_ABI, BITMAP_AFFINE_CYCLIC_LAYOUT_ABI,
  DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV, DENSE_AFFINE_PROGRAM_ENV, check_affine_generation_request,
  BITMAP_BINARY_MATRIX_ABI, BITMAP_BINARY_MATRIX_WIDE_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
@@ -312,6 +312,8 @@ def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilitie
   if adapter not in ('matrix','matrix-structural'):raise RuntimeError('BITMAP_AFFINE_LAYOUT_REQUIRES_CANONICAL_MATRIX')
   from .physical_coordinates import certify_affine_basis, native_layout_certificate
   value=json.loads(request)
+  if not isinstance(value,dict) or (value.get('schema')==3)!=(environment.get(MIXED_INTERVAL_ENV)=='1'):
+   raise RuntimeError('BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY')
   try:
    world=len(ranks) if isinstance(ranks,list) else 0
    if adapter=='matrix-structural':
@@ -1078,7 +1080,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   if mixed_interval and native_env.get(DENSE_AFFINE_ENV,'0')!='0':
    if capabilities.get(BITMAP_AFFINE_INTERVAL_ABI) is not True:
     raise RuntimeError('BITMAP_AFFINE_INTERVAL_NATIVE_ABI_MISSING')
-   if save_all_states or _path_targets is not None or native_env.get(DENSE_AFFINE_LAYOUT_ENV,'0')!='0':
+   if save_all_states or _path_targets is not None:
     raise ValueError('BITMAP_AFFINE_INTERVAL_REQUIRES_DIRECT_COUNTS')
   if interval_generation_v2 and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI) is not True:
    raise RuntimeError('BITMAP_MIXED_INTERVAL_GENERATION_V2_NATIVE_ABI_MISSING')
@@ -1134,8 +1136,16 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     raise RuntimeError('BITMAP_AFFINE_LAYOUT_NATIVE_ABI_MISSING')
    layout_value=json.loads(layout_request)
    if not isinstance(layout_value,dict):raise ValueError('BITMAP_AFFINE_LAYOUT_BINDING')
-   if layout_value.get('schema')==2:
-    if capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is not True:
+   layout_version=layout_value.get('schema')
+   if type(layout_version) is not int or layout_version not in (1,2,3) or (layout_version==3)!=mixed_interval:
+    raise ValueError('BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY')
+   if layout_version in (2,3):
+    if layout_version==3:
+     if capabilities.get(BITMAP_AFFINE_INTERVAL_LAYOUT_ABI) is not True:
+      raise RuntimeError('BITMAP_AFFINE_LAYOUT_INTERVAL_NATIVE_ABI_MISSING')
+     if layout_value.get('owner_mode')!='interval_rank' or layout_value.get('owner_axes')!=[]:
+      raise ValueError('BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY')
+    elif capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is not True:
      raise RuntimeError('BITMAP_AFFINE_LAYOUT_CYCLIC_NATIVE_ABI_MISSING')
     expected_world=int(os.environ['WORLD_SIZE']) if external else len(devices) if devices is not None else None
     if expected_world is not None and layout_value.get('owner_world')!=expected_world:

@@ -579,7 +579,7 @@ def ownership_probe_value(observations, domain, budget):
                 reason="POSITIVE_OWNER_TRIAL_VALUE" if probe else "NO_ROBUST_OWNER_TRIAL_VALUE")
 
 
-def layout_probe_value(sizes, stamps, domain, wall, budget):
+def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=None):
     """Price one cold replay after a certified resident prefix.
 
     A layout probe keeps the arithmetic and route fixed. A program
@@ -601,7 +601,16 @@ def layout_probe_value(sizes, stamps, domain, wall, budget):
     work = data["expanded"]
     elapsed = stamps[-1] - stamps[0]
     overhead = wall - elapsed  # include admission, launch, synchronization and return
+    # After moving ownership, a new basis uses the measured interval as
+    # its cost reference. Savings must also beat the current winner, even
+    # when that interval lost. Charge the same wall cost either way.
     incumbent = elapsed / work
+    if incumbent_stamps is not None:
+        if (len(incumbent_stamps) != len(stamps)
+                or not all(type(v) in (float, int) and isfinite(v) for v in incumbent_stamps)
+                or any(a > b for a, b in zip(incumbent_stamps, incumbent_stamps[1:]))):
+            return dict(probe=False, reason="INCUMBENT_PACE_UNAVAILABLE")
+        incumbent = min(incumbent, (incumbent_stamps[-1] - incumbent_stamps[0]) / work)
     limit = (budget - overhead) / work
     cutoff = min(limit, incumbent)
     if cutoff <= 0:

@@ -43,7 +43,7 @@ def test_crossing_inequalities_include_wrap_skew_dependent_rows_and_label_multip
         assert forecast["labelled_arcs"] == domain * len(maps)
 
 
-def _catalog(preset, *, interval=True):
+def _catalog(preset, *, interval=True, joint=False):
     d, q = 4, 53
     unit = [int(i == j) for i in range(d) for j in range(d)]
     moves = []
@@ -61,6 +61,9 @@ def _catalog(preset, *, interval=True):
     ), True)
     if interval:
         features[memory.BITMAP_AFFINE_INTERVAL_ABI] = True
+    if joint:
+        features[memory.BITMAP_AFFINE_INTERVAL_LAYOUT_ABI] = True
+        features[memory.BITMAP_AFFINE_LAYOUT_ABI] = True
     diagnostics = {}
     arm = memory.automatic_affine_coordinates(
         graph, preset, features, {}, {}, lambda: [dict(free_bytes=12 << 30)] * 2,

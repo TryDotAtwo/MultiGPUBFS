@@ -1,0 +1,33 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-couple88-e38820b2e9a9']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          python3 -m pytest -q --tb=short tests/test_affine_owner_interval.py tests/test_execution_selection.py -k 'test_bound_reuses or test_resident_coordinate_planes or test_phase_interval_matches_only or test_maxmemory_checks_two_bit'
+          PYTHONPATH=".:tests" python3 - <<'PY'
+          from test_affine_owner_interval import _catalog
+          from test_interval_layout_admission import _catalog as real
+          from benchmarks.portability.observe import PROBLEMS
+          for name, obj in [('test', _catalog("balanced", joint=True)), *[(k, real(PROBLEMS[k]()[0], w)) for k,w in [('flag',2),('flag6',3)]]]:
+              print("FAMILIES",name,len(obj))
+              for key,a in obj.items():
+                  r=a.recipe.evidence()
+                  pr=r.get("coordinate_proposal") or {}
+                  if pr.get("model_target")=="AFFINE_INTERVAL_CROSSINGS":
+                      print("APPLY",name,key,r.get("coordinate_control"),pr.get("proposed_model_cost"))
+          PY
