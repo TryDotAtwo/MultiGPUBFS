@@ -1,0 +1,34 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-audit86prod-4a5ea0ee7adc']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          python3 -m pip install numpy
+          python3 - <<'PY'
+          import json, tarfile, io, urllib.request, hashlib
+          from benchmarks.portability.reference_product import audit
+          from benchmarks.portability.observe import product_problem, verify
+          data=urllib.request.urlopen("https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/8715b82d4032aff396ad316678db29ce7b0afe2c/runs/portability-52048340125/observation.tar.gz",timeout=90).read()
+          assert hashlib.sha256(data).hexdigest()=="8f7228cad6adfdce49a587b9cf222118694e382645471c8e38834a8510d22e26"
+          with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+              row=json.load(tf.extractfile("comparison.json"))["product"]
+          definition, widths=product_problem()
+          assert definition.digest() == row["graph"] and row["native_status"]=="COMPLETE" and row["devices"] == []
+          print("ORBIT",verify("product", widths, row["layer_sizes"], True, {}),flush=True)
+          print("AUDITED",audit(widths, row["layer_sizes"]))
+          PY
