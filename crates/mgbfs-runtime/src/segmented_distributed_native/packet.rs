@@ -13,10 +13,8 @@ use crate::segmented_packet_transport::{
     PACKET_DEADLINE, PACKET_LINEAGE_DISK_FULL, PACKET_LINEAGE_IO, PACKET_LINEAGE_LIMIT,
     REMOTE_FAILURE, SHARD_DESCRIPTOR_BYTES,
 };
-use crate::segmented_strategy::{
-    generation_rate_sample, SenderPrefilterBatch, MIN_GENERATION_TIMED_PARENTS,
-    SENDER_PREFILTER_MIN_REMOTE_ROWS,
-};
+use crate::segmented_strategy::sender_prefilter::{AutoSenderPrefilter, Choice as FilterChoice, Work as FilterWork};
+use crate::segmented_strategy::{generation_rate_sample, MIN_GENERATION_TIMED_PARENTS};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{
     cudaEventCreateWithFlags, cudaEventDestroy, cudaEventRecord, cudaStreamWaitEvent,
@@ -2266,388 +2264,6 @@ impl RouteTiming {
     }
 }
 
-const PREFILTER_MIN_TILE_ROWS: u64 = 4096;
-const PREFILTER_UNMEASURED_LINK_NS_PER_KIB: u64 = 4;
-const PREFILTER_MAX_LINK_SAMPLES: usize = 12;
-
-#[derive(Clone, Copy)]
-struct PrefilterWireSample {
-    peer: u32,
-    bytes: u64,
-    ns: u64,
-}
-
-fn prefilter_link_cost(samples: &[PrefilterWireSample], peer: u32) -> Option<u64> {
-    let bucket = |bytes: u64| bytes.ilog2();
-    let mut best = None;
-    for small in samples.iter().filter(|sample| sample.peer == peer) {
-        let small_bucket = bucket(small.bytes);
-        let small_samples = samples
-            .iter()
-            .filter(|sample| sample.peer == peer && bucket(sample.bytes) == small_bucket);
-        if small_samples.clone().count() < 2 {
-            continue;
-        }
-        let min_small = small_samples.clone().map(|sample| sample.bytes).min()?;
-        let max_small = small_samples.clone().map(|sample| sample.bytes).max()?;
-        let slow_small = small_samples.map(|sample| sample.ns).max()?;
-        for large in samples
-            .iter()
-            .filter(|sample| sample.peer == peer && sample.bytes >= max_small.saturating_mul(2))
-        {
-            let large_bucket = bucket(large.bytes);
-            let large_samples = samples
-                .iter()
-                .filter(|sample| sample.peer == peer && bucket(sample.bytes) == large_bucket);
-            if large_samples.clone().count() < 2
-                || large_samples
-                    .clone()
-                    .any(|sample| sample.bytes / 2 < max_small)
-            {
-                continue;
-            }
-            let max_large = large_samples.clone().map(|sample| sample.bytes).max()?;
-            let fast_large = large_samples.map(|sample| sample.ns).min()?;
-            // A conservative slope across two packet sizes removes the fixed
-            // transfer startup. Offset jitter and limit its effect on policy.
-            let slope = fast_large
-                .saturating_sub(slow_small.saturating_add(2_000))
-                .saturating_mul(1024)
-                / (max_large - min_small);
-            best = Some(best.map_or(slope, |old: u64| old.min(slope)));
-        }
-    }
-    best.filter(|&cost| cost > PREFILTER_UNMEASURED_LINK_NS_PER_KIB)
-        .map(|cost| cost.min(128))
-}
-
-#[cfg(test)]
-#[test]
-fn prefilter_link_cost_requires_repeated_same_peer_size_evidence() {
-    let small = PrefilterWireSample {
-        peer: 3,
-        bytes: 16 * 1024,
-        ns: 8_000,
-    };
-    let large = PrefilterWireSample {
-        peer: 3,
-        bytes: 64 * 1024,
-        ns: 15_800,
-    };
-    let mut samples = [
-        small,
-        PrefilterWireSample { ns: 9_000, ..small },
-        large,
-        PrefilterWireSample {
-            ns: 17_000,
-            ..large
-        },
-        PrefilterWireSample { peer: 4, ..small },
-        PrefilterWireSample { peer: 4, ..large },
-    ];
-    assert_eq!(prefilter_link_cost(&samples, 3), Some(100));
-    assert_eq!(prefilter_link_cost(&samples, 4), None);
-    assert_eq!(prefilter_link_cost(&samples[..3], 3), None);
-    samples[1].ns = 18_000;
-    assert_eq!(prefilter_link_cost(&samples, 3), None);
-}
-
-struct PrefilterLinkSampler {
-    timing: RouteTiming,
-    pending: Option<(Packet, u64)>,
-    samples: Vec<PrefilterWireSample>,
-    attempts: usize,
-}
-
-impl PrefilterLinkSampler {
-    fn begin(&mut self, packet: Packet, bytes: u64, stream: *mut c_void) {
-        if bytes < 8 * 1024 || self.attempts >= PREFILTER_MAX_LINK_SAMPLES || self.pending.is_some()
-        {
-            return;
-        }
-        let same_size = self
-            .samples
-            .iter()
-            .filter(|sample| {
-                sample.peer == packet.destination && sample.bytes.ilog2() == bytes.ilog2()
-            })
-            .count();
-        if same_size >= 2 {
-            return;
-        }
-        self.attempts += 1;
-        if unsafe { cudaEventRecord(self.timing.begin.ptr, stream) } == 0 {
-            self.pending = Some((packet, bytes));
-        }
-    }
-
-    fn end(&mut self, packet: Packet, stream: *mut c_void) {
-        if self.pending.is_some_and(|(sampled, _)| sampled == packet)
-            && unsafe { cudaEventRecord(self.timing.end.ptr, stream) } != 0
-        {
-            self.pending = None;
-        }
-    }
-
-    fn complete(&mut self, packet: Packet) {
-        let Some((_, bytes)) = self.pending.filter(|(sampled, _)| *sampled == packet) else {
-            return;
-        };
-        self.pending = None;
-        if let Ok(ns) = self.timing.elapsed_ns() {
-            if ns != 0 {
-                self.samples.push(PrefilterWireSample {
-                    peer: packet.destination,
-                    bytes,
-                    ns,
-                });
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RankPrefilterTrial {
-    range: usize,
-    begin: u64,
-    batch: u32,
-}
-
-impl RankPrefilterTrial {
-    fn leg(self, range: usize, cursor: u64, batch: u32) -> Option<usize> {
-        if self.range != range || self.batch != batch {
-            return None;
-        }
-        match cursor.checked_sub(self.begin)? {
-            0 => Some(0),
-            offset if offset == u64::from(batch) => Some(1),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, serde::Serialize)]
-struct RankPrefilterSample {
-    route_ns: u64,
-    raw_remote_rows: u64,
-    removed_rows: u64,
-    single_peer: Option<u32>,
-}
-
-#[derive(serde::Serialize)]
-struct RankPrefilterDecision {
-    epoch: u64,
-    batch: u32,
-    unfiltered: RankPrefilterSample,
-    filtered: RankPrefilterSample,
-    avoided_payload_bytes: u64,
-    estimated_saved_wire_ns: u64,
-    link_ns_per_kib: u64,
-    link_cost_source: &'static str,
-    accepted: bool,
-}
-
-struct AutoSenderPrefilter {
-    timing: [RouteTiming; 2],
-    batch_policy: SenderPrefilterBatch,
-    previous_remote_rows: u64,
-    next_trial: u64,
-    trials: u32,
-    comparable_trials: u32,
-    unmatched_peer_trials: u32,
-    highest_attempted_scale: u32,
-    committed_filtered_layers: u64,
-    committed_filtered_waves: u64,
-    committed_policy_layers: u64,
-    committed_policy_removed_rows: u64,
-    first_committed_policy_removal_depth: Option<u64>,
-    policy_switches: u64,
-    first_committed_policy_depth: Option<u64>,
-    last_decision: Option<RankPrefilterDecision>,
-    link_override_ns_per_kib: Option<u64>,
-    link_sampler: Option<PrefilterLinkSampler>,
-}
-
-impl AutoSenderPrefilter {
-    fn new(device: i32, link_override_ns_per_kib: Option<u64>) -> Result<Self> {
-        let link_sampler = if link_override_ns_per_kib.is_none() {
-            RouteTiming::new(device)
-                .ok()
-                .map(|timing| PrefilterLinkSampler {
-                    timing,
-                    pending: None,
-                    samples: Vec::with_capacity(PREFILTER_MAX_LINK_SAMPLES),
-                    attempts: 0,
-                })
-        } else {
-            None
-        };
-        Ok(Self {
-            timing: [RouteTiming::new(device)?, RouteTiming::new(device)?],
-            batch_policy: SenderPrefilterBatch::default(),
-            previous_remote_rows: 0,
-            next_trial: 0,
-            trials: 0,
-            comparable_trials: 0,
-            unmatched_peer_trials: 0,
-            highest_attempted_scale: 0,
-            committed_filtered_layers: 0,
-            committed_filtered_waves: 0,
-            committed_policy_layers: 0,
-            committed_policy_removed_rows: 0,
-            first_committed_policy_removal_depth: None,
-            policy_switches: 0,
-            first_committed_policy_depth: None,
-            last_decision: None,
-            link_override_ns_per_kib,
-            link_sampler,
-        })
-    }
-
-    fn trial(
-        &self,
-        epoch: u64,
-        work: &[Range],
-        batch: u32,
-        degree: u32,
-    ) -> Option<RankPrefilterTrial> {
-        let rows = u64::from(batch) * u64::from(degree);
-        if epoch < self.next_trial
-            || rows < PREFILTER_MIN_TILE_ROWS
-            || !self.batch_policy.can_probe(
-                batch,
-                self.trials,
-                self.highest_attempted_scale,
-                self.previous_remote_rows,
-            )
-        {
-            return None;
-        }
-        let (range, tile) = work
-            .iter()
-            .enumerate()
-            .find(|(_, range)| range.end - range.begin >= 2 * u64::from(batch))?;
-        Some(RankPrefilterTrial {
-            range,
-            begin: tile.begin,
-            batch,
-        })
-    }
-
-    fn commit(
-        &mut self,
-        source_depth: u64,
-        layer: RankPrefilterLayerStats,
-        wire_row_bytes: u64,
-        require_same_peer: bool,
-    ) {
-        let trial_remote_rows =
-            std::mem::replace(&mut self.previous_remote_rows, layer.raw_remote_rows);
-        self.committed_filtered_layers += u64::from(layer.filtered_waves != 0);
-        self.committed_filtered_waves = self
-            .committed_filtered_waves
-            .saturating_add(layer.filtered_waves);
-        if layer.policy_filter_used {
-            self.committed_policy_layers += 1;
-            self.committed_policy_removed_rows = self
-                .committed_policy_removed_rows
-                .saturating_add(layer.policy_removed_rows);
-            if layer.policy_removed_rows != 0 {
-                self.first_committed_policy_removal_depth
-                    .get_or_insert(source_depth);
-            }
-            self.first_committed_policy_depth
-                .get_or_insert(source_depth);
-        }
-        let was_accepted = self.batch_policy.accepted;
-        // A later layer can have little duplication even when a previous pair won.
-        if layer.filtered_remote_rows >= SENDER_PREFILTER_MIN_REMOTE_ROWS
-            && layer.filtered_removed.saturating_mul(8) < layer.filtered_remote_rows
-        {
-            self.batch_policy.accepted = None;
-        }
-        if let Some(batch) = layer.trial_batch {
-            self.decide(
-                source_depth,
-                batch,
-                layer,
-                trial_remote_rows,
-                wire_row_bytes,
-                require_same_peer,
-            );
-        }
-        self.policy_switches += u64::from(was_accepted != self.batch_policy.accepted);
-    }
-
-    fn decide(
-        &mut self,
-        source_depth: u64,
-        batch: u32,
-        layer: RankPrefilterLayerStats,
-        trial_remote_rows: u64,
-        wire_row_bytes: u64,
-        require_same_peer: bool,
-    ) {
-        self.trials += 1;
-        self.batch_policy.record_attempt(batch);
-        // Charge the preceding committed scale which admitted the trial,
-        // even if the two tiles provided no comparable timing.
-        self.highest_attempted_scale = self.highest_attempted_scale.max(trial_remote_rows.ilog2());
-        self.next_trial = source_depth.saturating_add(if self.batch_policy.applies(batch) {
-            4
-        } else {
-            8
-        });
-        let [Some(unfiltered), Some(filtered)] = layer.samples else {
-            return;
-        };
-        if !crate::segmented_strategy::sender_prefilter_comparable_volume(
-            unfiltered.raw_remote_rows,
-            filtered.raw_remote_rows,
-            SENDER_PREFILTER_MIN_REMOTE_ROWS,
-        ) {
-            return;
-        }
-        let same_peer = unfiltered
-            .single_peer
-            .filter(|peer| Some(*peer) == filtered.single_peer);
-        if require_same_peer && same_peer.is_none() {
-            // A single-link estimate cannot price an unmatched fan-out.
-            self.unmatched_peer_trials += 1;
-            return;
-        }
-        self.comparable_trials += 1;
-        let avoided_payload_bytes = filtered.removed_rows.saturating_mul(wire_row_bytes);
-        let measured = same_peer
-            .and_then(|peer| prefilter_link_cost(&self.link_sampler.as_ref()?.samples, peer));
-        let (link_ns_per_kib, link_cost_source) = match (self.link_override_ns_per_kib, measured) {
-            (Some(cost), _) => (cost, "override"),
-            (None, Some(cost)) => (cost, "same_peer_tx"),
-            (None, None) => (PREFILTER_UNMEASURED_LINK_NS_PER_KIB, "conservative_default"),
-        };
-        let estimated_saved_wire_ns = avoided_payload_bytes.saturating_mul(link_ns_per_kib) / 1024;
-        // Adjacent tiles share size, but can differ in distribution and GPU contention.
-        // Demand a material duplicate ratio, plus CUDA time with a margin on the wire estimate.
-        let accepted = filtered.removed_rows.saturating_mul(8) >= filtered.raw_remote_rows
-            && filtered.route_ns.saturating_add(2_000)
-                <= unfiltered
-                    .route_ns
-                    .saturating_add(estimated_saved_wire_ns / 2);
-        self.batch_policy.accepted = accepted.then_some(batch);
-        self.last_decision = Some(RankPrefilterDecision {
-            epoch: source_depth,
-            batch,
-            unfiltered,
-            filtered,
-            avoided_payload_bytes,
-            estimated_saved_wire_ns,
-            link_ns_per_kib,
-            link_cost_source,
-            accepted,
-        });
-    }
-}
-
 impl Drop for PacketEvent {
     fn drop(&mut self) {
         unsafe {
@@ -3067,8 +2683,7 @@ impl PacketRuntime {
                         .filter(|filter| filter.adaptive)
                         .map(|_| None)
                 })
-                .map(|link_override| AutoSenderPrefilter::new(device, link_override))
-                .transpose()?,
+                .map(AutoSenderPrefilter::new),
             route_metadata: None,
             route_prefetch: None,
             producer_rows: 0,
@@ -3290,40 +2905,9 @@ impl PacketRuntime {
 
     pub(super) fn diagnostics(&self, producer_queue_bytes: usize) -> serde_json::Value {
         let rank_prefilter_auto = self.auto_prefilter.as_ref()
-            .filter(|_| self.config.rank_prefilter_enabled()).map(|auto| serde_json::json!({
-            "trial_attempts": auto.trials,
-            "highest_trial_remote_rows_log2": (auto.trials > 0).then_some(auto.highest_attempted_scale),
-            "active_after_last_commit": auto.batch_policy.accepted.is_some(),
-            "accepted_batch": auto.batch_policy.accepted,
-            "committed_filtered_waves": auto.committed_filtered_waves,
-            "link_ns_per_kib": auto.last_decision.as_ref().map(|decision| decision.link_ns_per_kib)
-                .or(auto.link_override_ns_per_kib).unwrap_or(PREFILTER_UNMEASURED_LINK_NS_PER_KIB),
-            "link_override_ns_per_kib": auto.link_override_ns_per_kib,
-            "link_sample_attempts": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.attempts),
-            "link_samples": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.samples.len()),
-            "first_committed_policy_depth": auto.first_committed_policy_depth,
-            "committed_policy_removed_rows": auto.committed_policy_removed_rows,
-            "first_committed_policy_removal_depth": auto.first_committed_policy_removal_depth,
-            "last_comparable_trial": auto.last_decision.as_ref(),
-        }));
+            .filter(|_| self.config.rank_prefilter_enabled()).map(AutoSenderPrefilter::diagnostics);
         let wide_sender_filter_auto = self.auto_prefilter.as_ref()
-            .filter(|_| self.config.wide_sender_filter_enabled()).map(|auto| serde_json::json!({
-            "trials": auto.trials,
-            "comparable_trials": auto.comparable_trials,
-            "unmatched_peer_trials": auto.unmatched_peer_trials,
-            "active_after_last_commit": auto.batch_policy.accepted.is_some(),
-            "accepted_batch": auto.batch_policy.accepted,
-            "committed_filtered_layers": auto.committed_filtered_layers,
-            "committed_filtered_waves": auto.committed_filtered_waves,
-            "committed_policy_layers": auto.committed_policy_layers,
-            "committed_policy_removed_rows": auto.committed_policy_removed_rows,
-            "first_committed_policy_removal_depth": auto.first_committed_policy_removal_depth,
-            "policy_switches": auto.policy_switches,
-            "first_committed_policy_depth": auto.first_committed_policy_depth,
-            "link_sample_attempts": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.attempts),
-            "link_samples": auto.link_sampler.as_ref().map_or(0, |sampler| sampler.samples.len()),
-            "last_decision": auto.last_decision.as_ref(),
-        }));
+            .filter(|_| self.config.wide_sender_filter_enabled()).map(AutoSenderPrefilter::diagnostics);
         let transport = serde_json::json!({
             "protocol": if self.receive.is_some() { "nccl_compact_credit_v2" } else { "nccl_compact_credit_v1" },
             "packet_scope": "peer",
@@ -3540,47 +3124,75 @@ impl PacketRuntime {
             .ok_or_else(|| "SEGMENT_PACKET_CLIENT".into())
     }
 
-    fn rank_prefilter_timing(&self, leg: Option<usize>) -> Option<&RouteTiming> {
-        Some(&self.auto_prefilter.as_ref()?.timing[leg?])
-    }
-
-    fn start_rank_link_sample(&mut self, packet: Packet, bytes: u64) {
-        let Some(stream) = &self.stream else {
-            return;
-        };
-        if let Some(sampler) = self
-            .auto_prefilter
-            .as_mut()
-            .and_then(|auto| auto.link_sampler.as_mut())
-        {
-            sampler.begin(packet, bytes, stream.ptr);
-        }
-    }
-
-    fn end_rank_link_sample(&mut self, packet: Packet) {
-        let Some(stream) = &self.stream else {
-            return;
-        };
-        if let Some(sampler) = self
-            .auto_prefilter
-            .as_mut()
-            .and_then(|auto| auto.link_sampler.as_mut())
-        {
-            sampler.end(packet, stream.ptr);
-        }
-    }
-
     fn finish_rank_link_sample(&mut self, packet: Packet) {
         if let Some(diagnostics) = &self.wire_timing {
             diagnostics.collect(true);
         }
-        if let Some(sampler) = self
-            .auto_prefilter
-            .as_mut()
-            .and_then(|auto| auto.link_sampler.as_mut())
-        {
-            sampler.complete(packet);
+        if let Some(auto) = &mut self.auto_prefilter {
+            auto.retired((packet.depth, packet.sequence));
         }
+    }
+
+    // Keep owner calibration on the unfiltered route. A filtered trial
+    // compares the actual incumbent (including counting or direct claims)
+    // against the separately compiled filtered producer. The filtered ABI
+    // currently owns its geometry and has no counting or fused-claim form.
+    fn choose_sender_filter(
+        &mut self,
+        fixed: bool,
+        cursor: u64,
+        end: u64,
+        batch: u32,
+        calibration: bool,
+        samples: Option<&FullTileRouteSamples>,
+    ) -> FilterChoice {
+        let Some(auto) = &mut self.auto_prefilter else {
+            return FilterChoice::fixed(fixed);
+        };
+        if calibration || samples.is_some_and(|s| s.index(cursor).is_some()) {
+            return FilterChoice::default();
+        }
+        let incumbent = match &self.product_launch {
+            Some(dispatch) => match dispatch.incumbent() {
+                Some(current) => current,
+                None => return FilterChoice::default(),
+            },
+            None => ("compact", None),
+        };
+        let reserved = samples.map_or(0, |s| s.remaining(cursor));
+        let full = (end - cursor) / u64::from(batch);
+        auto.choose(self.epoch, batch, full.saturating_sub(reserved), incumbent)
+    }
+
+    fn observe_sender_filter(
+        &mut self, choice: FilterChoice, spans: &[RouteSpan], rank: u32, shards: u32,
+        local: u64, removed: u32, sequence: u64,
+    ) {
+        if !choice.sampled() {
+            return;
+        }
+        let Some(auto) = &mut self.auto_prefilter else { return; };
+        let started = Instant::now();
+        let mut work = FilterWork::default();
+        work.local = local;
+        work.removed = u64::from(removed);
+        let mut remote = false;
+        for span in spans {
+            let peer = span.queue / shards;
+            if peer != rank {
+                work.add_queue(peer, span.rows);
+                remote = true;
+            }
+        }
+        // The carousel offers and retires in FIFO order. The back is this
+        // tile's final packet if still outstanding. With synchronous TX the
+        // final packet has already retired when delivery returns.
+        let last = self.carousel.as_ref()
+            .and_then(|tx| tx.queue.back())
+            .map(|slot| slot.packet)
+            .filter(|p| remote && p.depth == self.epoch && p.sequence.checked_add(1) == Some(sequence))
+            .map(|p| (p.depth, p.sequence));
+        auto.delivered(choice, work, last, started);
     }
 
     pub(super) fn commit_rank_prefilter(
@@ -3599,9 +3211,8 @@ impl PacketRuntime {
             );
         }
         if let Some(auto) = &mut self.auto_prefilter {
-            let wide = self.config.wide_sender_filter_enabled();
-            let bytes = (self.wire_record_bytes + self.wire_payload_bytes) as u64;
-            auto.commit(source_depth, layer, bytes, wide);
+            auto.commit(source_depth, layer.filtered_waves, layer.policy_filter_used,
+                layer.policy_removed_rows);
         }
         // Checkpoint j follows expansion of source j-1. Retain the selector's
         // bounded 64-layer horizon, even for an unlimited production run.
@@ -3662,14 +3273,9 @@ pub(super) struct RankPrefilterLayerStats {
     csr_local_chunks: u64,
     csr_split_windows: u64,
     csr_local_edges: u64,
-    raw_remote_rows: u64,
     filtered_waves: u64,
-    filtered_remote_rows: u64,
-    filtered_removed: u64,
     policy_filter_used: bool,
     policy_removed_rows: u64,
-    trial_batch: Option<u32>,
-    samples: [Option<RankPrefilterSample>; 2],
 }
 
 fn packet_prefix_stop(code: u32) -> bool {
@@ -5363,20 +4969,10 @@ impl SegmentedDistributedBfs {
         let wide_sender_filter = transport.config.wide_sender_filter_enabled();
         let fixed_filter =
             (transport.config.rank_prefilter_enabled() || wide_sender_filter) && !auto;
-        let batch_policy = transport
-            .auto_prefilter
-            .as_ref()
-            .map(|auto| auto.batch_policy);
-        let trial = transport
-            .auto_prefilter
-            .as_ref()
-            .filter(|_| incoming.is_none())
-            .and_then(|auto| auto.trial(self.depth, work, *batch, route_bound));
         let dense_owner_sampling =
             self.dense_owner_adaptation_enabled && generation.is_none() && incoming.is_none();
-        // Trial legs use different route algorithms. They are unsuitable for
-        // estimating a single underlying Dense generation rate.
-        let mut rate_sample_valid = !dense_owner_sampling || trial.is_none();
+        // Owner calibration slots remain on the unfiltered incumbent.
+        let mut rate_sample_valid = true;
         let mut full_samples = match work {
             [range] if dense_owner_sampling && rate_sample_valid => {
                 FullTileRouteSamples::new(range.begin, range.end, *batch)
@@ -5396,21 +4992,6 @@ impl SegmentedDistributedBfs {
         } else {
             None
         };
-        stats.rank_prefilter.trial_batch = trial.map(|trial| trial.batch);
-        let choose_prefilter = |range_index, cursor, batch, parents: u64| {
-            if !auto {
-                return (fixed_filter, None);
-            }
-            let leg = trial.and_then(|trial| trial.leg(range_index, cursor, batch));
-            let filtered = match leg {
-                Some(leg) => leg == 1,
-                None => {
-                    batch_policy.is_some_and(|policy| policy.applies(batch))
-                        && parents * u64::from(route_bound) >= PREFILTER_MIN_TILE_ROWS
-                }
-            };
-            (filtered, leg)
-        };
         let imported = if let Some(incoming) = incoming.as_ref() {
             let buffer = borrowed.ok_or("SEGMENT_PACKET_BORROWED_PARENT_STAGING")?;
             Some((
@@ -5425,12 +5006,11 @@ impl SegmentedDistributedBfs {
         };
         let mut sequence = 0u64;
         let mut route_winners = 0u64;
-        'ranges: for (range_index, (range, received)) in imported
+        'ranges: for (range, received) in imported
             .filter(|_| parent_ready.is_none())
             .into_iter()
             .chain(work.iter().map(|range| (range, None)))
             .chain(imported.filter(|_| parent_ready.is_some()))
-            .enumerate()
         {
             let borrowed_ready = parent_ready.filter(|_| received.is_some());
             if let Some(ready) = borrowed_ready {
@@ -5445,10 +5025,13 @@ impl SegmentedDistributedBfs {
             // A route waiting on its peer must stay cancellable even on TX1/RX1.
             let progress_during_route = ordinary_route_progress || borrowed_ready.is_some();
             if let Some(dispatch) = &transport.product_launch {
-                dispatch.reset(trial.is_none(), false);
+                dispatch.reset(true, false);
+            }
+            if let Some(auto) = &mut transport.auto_prefilter {
+                auto.reset();
             }
             let mut cursor = range.begin;
-            let mut prefetched = None;
+            let mut prefetched: Option<(usize, FilterChoice)> = None;
             while cursor < range.end {
                 // Only a source that has not sealed can stop a layer. Once the hub
                 // commits, every rank must complete its boundary collective.
@@ -5482,7 +5065,6 @@ impl SegmentedDistributedBfs {
                 };
                 let parents = (range.end - cursor).min(u64::from(*batch));
                 let next_cursor = cursor + parents;
-                let next_parents = (range.end - next_cursor).min(u64::from(*batch));
                 let sample = full_samples
                     .as_ref()
                     .and_then(|samples| samples.index(cursor));
@@ -5490,42 +5072,31 @@ impl SegmentedDistributedBfs {
                     .as_ref()
                     .and_then(|samples| samples.index(next_cursor))
                     .and(timing.as_ref());
-                let (filtered, probe_leg) = choose_prefilter(range_index, cursor, *batch, parents);
-                let (next_filtered, next_probe_leg) =
-                    choose_prefilter(range_index, next_cursor, *batch, next_parents);
-                let slot = match previous_prefetch {
-                    Some(slot) => slot,
+                let (slot, choice) = match previous_prefetch {
+                    Some(prefetch) => prefetch,
                     None => {
-                        let route_timing = transport
-                            .rank_prefilter_timing(probe_leg)
-                            .or(timer)
-                            .or(sample.and(timing.as_ref()));
+                        let choice = transport.choose_sender_filter(
+                            fixed_filter, cursor, range.end, *batch, timer.is_some(), full_samples.as_ref());
                         self.start_packet_route_from(
-                            transport,
-                            0,
-                            *range,
-                            cursor,
-                            *batch,
-                            received,
-                            route_timing,
-                            filtered,
-                            future,
+                            transport, 0, *range, cursor, *batch, received,
+                            timer.or(sample.and(timing.as_ref())), choice.filtered, future,
                         )?;
-                        0
+                        (0, choice)
                     }
                 };
+                let filtered = choice.filtered;
                 if previous_prefetch.is_none() || !eager_route {
                     self.copy_route_metadata(transport, slot, metadata[slot], metadata_words)?;
                 }
                 let next_slot = 1 - slot;
                 let issue_next = next_cursor < range.end && !self.packet_resource;
+                let mut next_choice = FilterChoice::default();
                 if eager_route && issue_next {
                     // Both tiles read the immutable current frontier. Queue the alternate
                     // copy before the host consumes this tile. Its event covers only
                     // this tile's metadata.
-                    let next_timing = transport
-                        .rank_prefilter_timing(next_probe_leg)
-                        .or(next_sample_timing);
+                    next_choice = transport.choose_sender_filter(
+                        fixed_filter, next_cursor, range.end, *batch, false, full_samples.as_ref());
                     self.start_packet_route_from(
                         transport,
                         next_slot,
@@ -5533,8 +5104,8 @@ impl SegmentedDistributedBfs {
                         next_cursor,
                         *batch,
                         received,
-                        next_timing,
-                        next_filtered,
+                        next_sample_timing,
+                        next_choice.filtered,
                         future,
                     )?;
                     self.copy_route_metadata(
@@ -5580,7 +5151,10 @@ impl SegmentedDistributedBfs {
                     1 if claimed => return Err("SEGMENT_PACKET_DIRECT_UNEXPECTED_RETRY".into()),
                     1 if *batch > 1 => {
                         if let Some(dispatch) = &transport.product_launch {
-                            dispatch.reset(trial.is_none(), true);
+                            dispatch.reset(true, true);
+                        }
+                        if let Some(auto) = &mut transport.auto_prefilter {
+                            auto.reset();
                         }
                         *batch = (*batch / 2).max(1);
                         self.queue_batch_ceiling = self.queue_batch_ceiling.min(*batch);
@@ -5600,10 +5174,7 @@ impl SegmentedDistributedBfs {
                     status => return Err(format!("SEGMENTED_ROUTE_{status}").into()),
                 }
                 if let Some(timing) = timer {
-                    let elapsed = transport
-                        .rank_prefilter_timing(probe_leg)
-                        .unwrap_or(timing)
-                        .elapsed_ns()?;
+                    let elapsed = timing.elapsed_ns()?;
                     stats.generation_rate = generation_rate_sample(elapsed, parents);
                     stats.route_sample_parents = parents;
                 }
@@ -5658,9 +5229,8 @@ impl SegmentedDistributedBfs {
                 }
                 if transport.route_lookahead && issue_next {
                     if !eager_route {
-                        let next_timing = transport
-                            .rank_prefilter_timing(next_probe_leg)
-                            .or(next_sample_timing);
+                        next_choice = transport.choose_sender_filter(
+                            fixed_filter, next_cursor, range.end, *batch, false, full_samples.as_ref());
                         self.start_packet_route_from(
                             transport,
                             next_slot,
@@ -5668,12 +5238,12 @@ impl SegmentedDistributedBfs {
                             next_cursor,
                             *batch,
                             received,
-                            next_timing,
-                            next_filtered,
+                            next_sample_timing,
+                            next_choice.filtered,
                             future,
                         )?;
                     }
-                    prefetched = Some(next_slot);
+                    prefetched = Some((next_slot, next_choice));
                     self.prefetched_chunks += 1;
                 }
                 stats.max_bucket = stats.max_bucket.max(max_bucket);
@@ -5710,53 +5280,11 @@ impl SegmentedDistributedBfs {
                     sample.local = sample.local.saturating_add(local);
                     sample.remote = sample.remote.saturating_add(u64::from(produced) - local);
                 }
-                if auto {
-                    let begin = spans
-                        .get(local_start)
-                        .map_or(produced, |span| span.tile_begin);
-                    let end = spans
-                        .get(local_end)
-                        .map_or(produced, |span| span.tile_begin);
-                    let raw_remote_rows = u64::from(produced - (end - begin)) + u64::from(removed);
-                    stats.rank_prefilter.raw_remote_rows += raw_remote_rows;
-                    if filtered {
-                        stats.rank_prefilter.filtered_waves += 1;
-                        stats.rank_prefilter.filtered_remote_rows += raw_remote_rows;
-                        stats.rank_prefilter.filtered_removed += u64::from(removed);
-                        if probe_leg.is_none() {
-                            stats.rank_prefilter.policy_filter_used = true;
-                            stats.rank_prefilter.policy_removed_rows += u64::from(removed);
-                        }
-                    }
-                    if let Some((leg, timing)) =
-                        probe_leg.zip(transport.rank_prefilter_timing(probe_leg))
-                    {
-                        if let Ok(route_ns) = timing.elapsed_ns() {
-                            if route_ns != 0 {
-                                let first = if local_start != 0 {
-                                    spans.first()
-                                } else {
-                                    spans.get(local_end)
-                                };
-                                let last = if local_end < spans.len() {
-                                    spans.last()
-                                } else {
-                                    local_start
-                                        .checked_sub(1)
-                                        .and_then(|index| spans.get(index))
-                                };
-                                let single_peer = first.zip(last).and_then(|(first, last)| {
-                                    let peer = first.queue / p.shards;
-                                    (peer == last.queue / p.shards).then_some(peer)
-                                });
-                                stats.rank_prefilter.samples[leg] = Some(RankPrefilterSample {
-                                    route_ns,
-                                    raw_remote_rows,
-                                    removed_rows: u64::from(removed),
-                                    single_peer,
-                                });
-                            }
-                        }
+                if auto && filtered {
+                    stats.rank_prefilter.filtered_waves += 1;
+                    if !choice.sampled() {
+                        stats.rank_prefilter.policy_filter_used = true;
+                        stats.rank_prefilter.policy_removed_rows += u64::from(removed);
                     }
                 }
                 let local_rows = spans[local_start..local_end]
@@ -5797,6 +5325,8 @@ impl SegmentedDistributedBfs {
                     &mut stats,
                     stop,
                 )?;
+                transport.observe_sender_filter(
+                    choice, spans, rank, p.shards, local_rows, removed, sequence);
                 if let Some(dispatch) = transport.product_launch.as_ref().filter(|_| !filtered) {
                     let remaining = (range.end - next_cursor) / u64::from(*batch);
                     dispatch.delivered(
