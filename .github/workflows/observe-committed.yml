@@ -1,0 +1,21 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-cap-queue-69504855']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          python3 -m pytest -q tests/test_sorted_startup.py tests/test_hardware_profiles.py tests/test_autotune_policy.py tests/test_external_history_policy.py tests/test_size_profiles.py tests/test_segmented_capacity_policy.py
