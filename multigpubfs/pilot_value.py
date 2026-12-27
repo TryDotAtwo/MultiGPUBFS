@@ -222,6 +222,35 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
                 model="certified_suffix_ratio_v1", calibration="UNVERIFIED")
 
 
+def _remaining_work_samples(sizes, ceiling):
+    """Replay observed frontier paths, normalized to today's pending wave.
+
+    Use the same half-prefix transition span as the timing model. Under
+    exchangeable window origins the Bayesian bootstrap predictive mean
+    assigns each observed path equal mass. Overlap is not independent
+    evidence: make no confidence claim and also price a recent-only reset.
+    No unseen continuation beyond the window is credited. Clip each path
+    before pricing, not the mean after pricing.
+    """
+    span = (len(sizes) - 1) // 2
+    total = sum(sizes[:span + 1])
+    paths = {}
+    for i in range(len(sizes) - span):
+        if i:
+            total += sizes[i + span] - sizes[i - 1]
+        if sizes[i] <= 0:
+            continue
+        paths[f"path_{i}"] = min(ceiling, sizes[-1] * total / sizes[i])
+    return paths
+
+
+def _work_decision(row, paths):
+    values = [row["net_seconds"][k] for k in paths]
+    row["work_models"] = dict(exchangeable=fsum(values)/len(values), recent=values[-1])
+    row["decision_seconds"] = min(row["work_models"].values())
+    return row["decision_seconds"]
+
+
 def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
     """Value a single committed block when only its input frontier is known.
 
@@ -254,6 +283,7 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
                 or not row.get("native_seconds") or not row.get("wall_seconds")
                 or not sum(blocks) <= row["native_seconds"] <= row["wall_seconds"] < slot):
             return None
+    paths = _remaining_work_samples(sizes, horizon)
     anchor, rival = rows[leader], rows[challenger]
     if timing not in ("native_seconds", "commit_seconds"):
         return None
@@ -281,7 +311,7 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
         cutoff = min(cap, 1 + delta / w)
         _, switch, moment = _ratio_integrals(n, scale, cutoff)
         net = {}
-        for case, work in (("collapse", wave), ("growth", horizon)):
+        for case, work in dict(collapse=wave, growth=horizon, **paths).items():
             tail = w * (work / wave)
             gain = switch * (overhead_delta + tail * (1 - scale/n)) - tail * moment/n
             net[case] = gain - charge
@@ -289,9 +319,9 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
             return None
         scenarios[model] = dict(net_seconds=net, expected_charge_seconds=charge,
                                 switch_probability=switch)
-    return dict(model="ONE_COMMITTED_WAVE", calibration="CONDITIONAL_GROWTH",
+    return dict(model="ONE_COMMITTED_WAVE", calibration="CONDITIONAL_WINDOW_REPLAY", work_samples=paths,
                 depth=depth+1, timing_basis=timing, projected_remaining_inputs=horizon, scenarios=scenarios,
-                net_seconds=min(s["net_seconds"]["growth"] for s in scenarios.values()))
+                net_seconds=min(_work_decision(s, paths) for s in scenarios.values()))
 
 
 def _challenger_value(count, total, work, replay, incumbent, cap):
@@ -658,6 +688,8 @@ def ownership_probe_value(observations, domain, budget):
     later = sum(sizes[-1-half:-1])
     horizons = dict(frontier=sizes[-1], growth=min(domain - expanded,
                     max(sizes[-1], later * later / earlier)), full_box=domain - expanded)
+    paths = _remaining_work_samples(sizes, horizons["growth"])
+    horizons.update(paths)
     # Use the largest observed setup/return overhead. Actual complete
     # launch costs include native admission and returning the committed data.
     overhead = max(setup for _, _, _, setup in data)
@@ -702,7 +734,7 @@ def ownership_probe_value(observations, domain, budget):
             improve[case] = probability
         details[name] = dict(observed_blocks=k, scale=scale, expected_trial_seconds=cost,
                              net_seconds=net, probability_of_better_completed_trial=improve)
-    probe = all(row["net_seconds"]["growth"] > 0 for row in details.values())
+    probe = min(_work_decision(row, paths) for row in details.values()) > 0
     return dict(result, probe=probe, posteriors=details,
                 reason="POSITIVE_OWNER_TRIAL_VALUE" if probe else "NO_ROBUST_OWNER_TRIAL_VALUE")
 
@@ -755,6 +787,8 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
     latest = sum(sizes[-1-half:-1])
     scenarios = dict(frontier=sizes[-1], growth=min(domain - work,
                      max(sizes[-1], latest * latest / previous)), full_box=domain - work)
+    paths = _remaining_work_samples(sizes, scenarios["growth"])
+    scenarios.update(paths)
     posteriors = {}
     for name, count, scale in (("pooled", 2, first + last), ("reset", 1, last)):
         # As for ranked challengers, a positive exponential duration with
@@ -785,7 +819,7 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
         posteriors[name] = dict(expected_trial_seconds=cost,
             break_even_states=cost / unit if unit > 0 else None,
             net_seconds={key: n * unit - cost for key, n in scenarios.items()})
-    probe = all(row["net_seconds"]["growth"] > 0 for row in posteriors.values())
+    probe = min(_work_decision(row, paths) for row in posteriors.values()) > 0
     return dict(probe=probe, reason="PERSISTENT_LAYOUT_EFFECT" if probe else "NO_ROBUST_REPLAY_VALUE",
                 model="exchangeable_layout_pace_v1", observed=data, remaining_states=scenarios,
                 posteriors=posteriors, hard_seconds=budget, conditional_pace_floor=pace_floor)
