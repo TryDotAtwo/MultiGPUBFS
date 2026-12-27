@@ -1,0 +1,50 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-collection101']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          PYTHONPATH=scripts/vast_bfs python3 - <<'PY'
+          import sys, io, json, hashlib, pathlib, os, tempfile, time
+          from unittest.mock import patch
+          import guest, transport
+          with tempfile.TemporaryDirectory() as tmp:
+              os.chdir(tmp)
+              with patch.object(sys, 'argv',['guest','digest','1','gpu','90','100']), patch.object(sys,'stdin',io.StringIO('url')), patch.object(guest,'fetch'), patch.object(guest,'unpack'), patch.object(time,'time',return_value=89), patch.object(guest.subprocess,'run') as run:
+                  guest.main()
+                  assert run.call_args.args[0][-1]=='90'
+                  assert run.call_args.kwargs['timeout']==11
+              stage=pathlib.Path('.')
+              (stage/'payload.tgz').write_bytes(b'x')
+              (stage/'binding.json').write_text(json.dumps(dict(payload_sha256=hashlib.sha256(b'x').hexdigest())))
+              host=transport.Remote.__new__(transport.Remote)
+              clock=[89]
+              def exchange(cmd,end,**kw):
+                  if cmd[2]==transport.START:
+                      assert cmd[-2:]==['90','100']
+                      compile(cmd[2],'start','exec')
+                      return b'STARTED'
+                  if cmd[2]==transport.COLLECT:
+                      assert end==280
+                      return b'archive'
+                  if end==280: return b'FINISHED'
+                  if clock[0]>=100: raise TimeoutError
+                  return b'RUNNING'
+              host.exchange=exchange
+              with patch.object(time,'time',side_effect=lambda:clock[0]), patch.object(time,'sleep',side_effect=lambda t:clock.append(t) or clock.__setitem__(0,clock[0]+t)), patch.object(transport,'write_evidence',return_value=dict(phase='finished')) as save:
+                  host.execute(stage,stage/'binding.json','job','fixture',280,100,'gpu',download=lambda end:'url')
+                  save.assert_called_once()
+          PY

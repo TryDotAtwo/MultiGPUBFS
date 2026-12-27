@@ -16,7 +16,7 @@ PYTHON = "python3"
 START = r"""
 import json,os,pathlib,subprocess,sys
 root=pathlib.Path(sys.argv[1])
-instance,kill_at,digest,size,mode,end=sys.argv[2:]
+instance,kill_at,digest,size,mode,end,collect_at=sys.argv[2:]
 if instance!="fixture":
     owner,deadline,pid=pathlib.Path("/tmp/mgbfs-timer").read_text().split()
     if (owner,deadline)!=(instance,kill_at):raise RuntimeError("timer not armed")
@@ -32,7 +32,7 @@ except FileExistsError:
         sys.exit(0)
     raise RuntimeError("job root belongs to another request")
 with (root/"guest.log").open("wb") as log:
-    p=subprocess.Popen([sys.executable,"-u","-c",request["guest"],digest,size,mode,end],cwd=root,
+    p=subprocess.Popen([sys.executable,"-u","-c",request["guest"],digest,size,mode,end,collect_at],cwd=root,
                        stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
     p.stdin.write((request["url"]+"\n").encode("ascii"))
     p.stdin.close()
@@ -224,7 +224,7 @@ class Remote:
         data = json.dumps({"guest": Path(__file__).with_name("guest.py").read_text(),
                            "url": download(provision_end)}).encode()
         request = [PYTHON, "-c", START, root, str(instance), str(kill_at), binding["payload_sha256"],
-                   str(len(src)), mode, str(int(end)-10)]
+                   str(len(src)), mode, str(int(end)-10), str(int(end))]
         outcome = self.exchange(request, provision_end, data=data)
         if outcome.strip() not in (b"STARTED",b"RESUMED"):
             raise RuntimeError("unrecognized worker start")
@@ -242,9 +242,18 @@ class Remote:
                     break
                 remaining = seconds(provision_end if state == b"FETCHING" else end)
                 time.sleep(min(15 if mode=="gpu" else 1,remaining))
+        except TimeoutError:
+            # The last poll can straddle the collection deadline. Never
+            # suppress provisioning failures or early transport timeouts.
+            if last != b"RUNNING" or time.time() < end:
+                raise
         finally:
             raw = self.exchange([PYTHON, "-c", COLLECT, root], kill_at, max_bytes=MAX_RESULT)
             status = write_evidence(raw, output, mode, binding)
             print("RETRIEVED", mode, status["phase"], output.stat().st_size, flush=True)
+        if last != b"FINISHED":
+            # Preserve the archive before checking the final exit code.
+            if self.exchange([PYTHON, "-c", CHECK, root], kill_at).strip() != b"FINISHED":
+                raise RuntimeError("worker did not exit before collection")
         if status["phase"] != "finished":
             raise RuntimeError("incomplete workload")
