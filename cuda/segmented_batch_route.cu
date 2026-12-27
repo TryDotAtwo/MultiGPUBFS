@@ -691,8 +691,9 @@ __device__ __forceinline__ void dense_prepare_rank_routes(
     const uint64_t end = owner_ends[args.owner];
     const bool valid_owner = end > begin && end <= args.domain &&
         end - begin == args.owner_rows && owner_ends[args.world - 1] == args.domain;
-    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < args.parents;
-         row += blockDim.x * gridDim.x) {
+    for (uint64_t cursor = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; cursor < args.parents;
+         cursor += uint64_t(blockDim.x) * gridDim.x) {
+        const uint32_t row = uint32_t(cursor);
         const uint64_t rank = route_destination(input, row);
         uint32_t owner = args.world;
         if (valid_owner && rank < args.domain) {
@@ -854,8 +855,9 @@ __global__ void dense_stage_local_preexpanded_ranks(
         return;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) args.counts[0] = args.parents;
-    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < args.parents;
-         row += blockDim.x * gridDim.x) {
+    for (uint64_t cursor = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; cursor < args.parents;
+         cursor += uint64_t(blockDim.x) * gridDim.x) {
+        const uint32_t row = uint32_t(cursor);
         const uint64_t id = args.parent_locals[row];
         if (id >= args.domain) {
             atomicOr(args.error, 8u);
@@ -1000,17 +1002,130 @@ __global__ void csr_filtered_bin_scatter(DenseAdjacentRankArgs args, const uint8
     args.output[index] = GenericRouteRecord{args.parent_locals[row], 0, 0, 0, 0, 0};
 }
 
+// Whole warps are required by the ballot and prefix protocol. The two
+// candidates expose opposite CTA granularities at maximum useful occupancy.
+// Equal residency is a resource fact, not an assumption of equal throughput.
+struct EndpointResources {
+    int device = -1;
+    uint32_t sm = 0, warp = 0, max_grid = 0, max_threads = 0;
+    uint32_t regs = 0, shared_bytes = 0, local_bytes = 0;
+    std::unique_ptr<uint32_t[]> active;
+};
+
+template<class Kernel>
+cudaError_t kernel_resources(int device, EndpointResources& table, Kernel kernel) {
+    if (table.device == device) return cudaSuccess;
+    cudaDeviceProp gpu{};
+    auto status = cudaGetDeviceProperties(&gpu, device);
+    if (status != cudaSuccess) return status;
+    cudaFuncAttributes fn{};
+    status = cudaFuncGetAttributes(&fn, kernel);
+    if (status != cudaSuccess) return status;
+    // __ballot_sync's uint32_t mask and the kernel lane extraction agree.
+    if (gpu.warpSize != std::numeric_limits<uint32_t>::digits ||
+        gpu.multiProcessorCount <= 0 || gpu.maxGridSize[0] <= 0)
+        return cudaErrorInvalidConfiguration;
+    table.device = -1;
+    table.sm = gpu.multiProcessorCount;
+    table.warp = gpu.warpSize;
+    table.max_grid = gpu.maxGridSize[0];
+    table.max_threads = std::min(fn.maxThreadsPerBlock,
+        std::min(gpu.maxThreadsPerBlock, gpu.maxThreadsDim[0]));
+    table.regs = fn.numRegs;
+    table.shared_bytes = uint32_t(fn.sharedSizeBytes);
+    table.local_bytes = uint32_t(fn.localSizeBytes);
+    const uint32_t widths = table.max_threads / table.warp;
+    table.active.reset(new (std::nothrow) uint32_t[widths]);
+    if (!table.active) return cudaErrorMemoryAllocation;
+    for (uint32_t i = 0; i < widths; ++i) {
+        int active = 0;
+        status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active,
+            kernel, (i + 1) * table.warp, 0);
+        if (status != cudaSuccess) return status;
+        table.active[i] = uint32_t(active);
+    }
+    table.device = device;
+    return cudaSuccess;
+}
+
+// Each call site owns its table for one concrete compiled function.
+template<class Kernel>
+cudaError_t route_shape(Kernel kernel, EndpointResources& table,
+                        uint32_t work, EndpointLaunchV1& result,
+                        bool wide = false, const EndpointScheduleV1* schedule = nullptr) {
+    int device;
+    auto status = cudaGetDevice(&device);
+    if (status != cudaSuccess) return status;
+    status = kernel_resources(device, table, kernel);
+    if (status != cudaSuccess) return status;
+    result = {table.sm, table.warp, table.max_grid, table.max_threads,
+              table.regs, table.shared_bytes, table.local_bytes};
+    uint64_t best_lanes = 0;
+    uint32_t best_sms = 0;
+    for (uint32_t t = table.warp; t <= table.max_threads; t += table.warp) {
+        const uint32_t active = table.active[t / table.warp - 1];
+        if (!active) continue;
+        const uint32_t blocks = std::min(1 + (work - 1) / t, table.max_grid);
+        const uint32_t sms = std::min(blocks, table.sm);
+        const uint64_t lanes = std::min<uint64_t>(work,
+            std::min<uint64_t>(blocks, uint64_t(table.sm) * active) * t);
+        if (lanes < best_lanes || (lanes == best_lanes && sms < best_sms)) continue;
+        if (lanes > best_lanes || sms > best_sms) {
+            best_lanes = lanes;
+            best_sms = sms;
+            result.compact = t;
+            result.compact_active = active;
+        }
+        result.wide = t;
+        result.wide_active = active;
+    }
+    if (!result.compact) return cudaErrorInvalidConfiguration;
+    result.threads = wide ? result.wide : result.compact;
+    if (schedule) {
+        const uint32_t requested = schedule->threads;
+        if (requested) {
+            if (requested > table.max_threads || requested % table.warp != 0 ||
+                !table.active[requested / table.warp - 1])
+                return cudaErrorInvalidConfiguration;
+            result.threads = requested;
+        }
+        if (schedule->active) {
+            const uint32_t count = table.max_threads / table.warp;
+            if (schedule->capacity < count) return cudaErrorInvalidValue;
+            std::copy_n(table.active.get(), count, schedule->active);
+        }
+    }
+    result.blocks = std::min(1 + (work - 1) / result.threads, table.max_grid);
+    return cudaSuccess;
+}
+
+// One cache per concrete launch expression, including each degree and
+// multiset specialization. These grid-stride preparers have no block-wide
+// scan contract. Their geometry comes from that kernel on this device.
+template<class Kernel, class Launch>
+cudaError_t launch_preparer(Kernel kernel, uint32_t parents, Launch launch) {
+    static thread_local EndpointResources table;
+    EndpointLaunchV1 shape{};
+    auto status = route_shape(kernel, table, parents, shape);
+    if (status != cudaSuccess) return status;
+    launch(shape);
+    return cudaGetLastError();
+}
+
 template<uint32_t Degree, bool Relative, bool Weighted = false>
-void launch_adjacent_prepare(DenseAdjacentRankArgs args, uint32_t blocks, cudaStream_t stream,
+cudaError_t launch_adjacent_prepare(DenseAdjacentRankArgs args, cudaStream_t stream,
                              uint32_t* keys, uint32_t* origins, uint64_t* identities,
                              const uint64_t* owner_ends = nullptr) {
     if (args.degree == Degree) {
-        dense_prepare_adjacent_ranks<Degree, Relative, Weighted><<<blocks, 256, 0, stream>>>(
-            args, keys, origins, identities, owner_ends);
+        return launch_preparer(dense_prepare_adjacent_ranks<Degree, Relative, Weighted>, args.parents, [&](const EndpointLaunchV1& shape) {
+            dense_prepare_adjacent_ranks<Degree, Relative, Weighted><<<shape.blocks, shape.threads, 0, stream>>>(
+                args, keys, origins, identities, owner_ends);
+        });
     } else if constexpr (Degree < 16) {
-        launch_adjacent_prepare<Degree + 1, Relative, Weighted>(
-            args, blocks, stream, keys, origins, identities, owner_ends);
+        return launch_adjacent_prepare<Degree + 1, Relative, Weighted>(
+            args, stream, keys, origins, identities, owner_ends);
     }
+    return cudaErrorInvalidValue;
 }
 
 }  // namespace
@@ -1022,7 +1137,11 @@ namespace {
 // interior buckets this fills the compact concatenation without a sort.
 // With one bucket the original ordinal is already its output position.
 // The radix of the graph does not enter this argument.
-template<bool Mixed, bool Interval, bool Weighted, bool Claim>
+// Cached: one lane keeps the decoded parent live across all labels.
+// Split: one output per lane. Label and parent come directly from the
+// original ordinal. No cached digit or generator-loop state survives to
+// the next output. Adjacent lanes may straddle a generator boundary.
+template<bool Mixed, bool Interval, bool Weighted, bool Claim, bool Split>
 __global__ void dense_endpoint_product_ranks(DenseProductRankArgs product, const uint64_t* ends,
                                              EndpointClaimV1 claim) {
     const auto args = product.base;
@@ -1043,20 +1162,24 @@ __global__ void dense_endpoint_product_ranks(DenseProductRankArgs product, const
     } else if constexpr (Interval) {
         if (args.world > 1) begin = mgbfs_interval_owner_begin(args.owner, 2, args.domain);
     }
+    const uint32_t jobs = Split ? rows : args.parents;
     for (uint64_t base = uint64_t(blockIdx.x) * blockDim.x + (threadIdx.x & ~31u);
-         base < args.parents; base += uint64_t(blockDim.x) * gridDim.x) {
-        const uint32_t parent = uint32_t(base) + lane;
-        const unsigned active = __ballot_sync(0xffffffffu, parent < args.parents);
-        if (parent >= args.parents) continue;
+         base < jobs; base += uint64_t(blockDim.x) * gridDim.x) {
+        const uint32_t index = uint32_t(base) + lane;
+        const unsigned active = __ballot_sync(0xffffffffu, index < jobs);
+        if (index >= jobs) continue;
+        const uint32_t parent = Split ? index % args.parents : index;
         const uint64_t local = args.parent_locals[parent];
         const bool valid = valid_owner && local < args.owner_rows;
         const uint64_t rank = valid ? begin + local * (Interval || Weighted ? 1 : args.world) : 0;
         BitmapAffineParent source{};
-        if constexpr (Mixed) source = bitmap_affine_parent(product.program, rank);
-        for (uint32_t gen = 0; gen < product.generators; ++gen) {
+        if constexpr (Mixed && !Split) source = bitmap_affine_parent(product.program, rank);
+        for (uint32_t j = 0; j < (Split ? 1u : product.generators); ++j) {
+            const uint32_t gen = Split ? index / args.parents : j;
             uint64_t id;
-            if constexpr (Mixed) id = bitmap_mixed_rank_move(product.program, gen, rank, source);
-            else id = rank ^ product.program[gen];
+            if constexpr (!Mixed) id = rank ^ product.program[gen];
+            else if constexpr (Split) id = bitmap_mixed_rank_move(product.program, gen, rank);
+            else id = bitmap_mixed_rank_move(product.program, gen, rank, source);
             const bool in_domain = id < args.domain;
             uint32_t target;
             if constexpr (Weighted) {
@@ -1142,7 +1265,7 @@ __global__ void dense_endpoint_product_ranks(DenseProductRankArgs product, const
 // (bucket, generator, run) it is the only writer, so the preceding count
 // plus the matching lower lanes is an exact, stable row number. All rows
 // of a generator read the same immutable parents as the radix control.
-template<bool MixedRadix, bool Interval, bool Weighted, bool Partition>
+template<bool MixedRadix, bool Interval, bool Weighted, bool Partition, bool Split>
 __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32_t* keys,
                                            uint32_t* origins, uint64_t* identities,
                                            const uint64_t* owner_ends, uint32_t* histogram,
@@ -1162,27 +1285,37 @@ __global__ void dense_prepare_product_ranks(DenseProductRankArgs product, uint32
     const uint32_t lane = threadIdx.x % warpSize;
     const uint64_t thread = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = uint64_t(gridDim.x) * blockDim.x / warpSize;
-    for (uint64_t tile = thread / warpSize; tile < tiles; tile += stride) {
+    // A counting warp owns a complete (label,tile) histogram stripe.
+    // Sorting requires only the ordinal and can instead pack label tails
+    // into the same warp. Padding of counting stripes is handled by the
+    // warp-stride loop, so the launch need only budget productive lanes.
+    constexpr bool Flat = Split && !Partition;
+    const uint32_t extent = Flat ? args.parents * product.generators : args.parents;
+    const uint32_t jobs = Flat ? 1 + (extent - 1) / warpSize
+        : (Split ? tiles * product.generators : tiles);
+    for (uint64_t job = thread / warpSize; job < jobs; job += stride) {
+        const uint32_t tile = Split && Partition ? uint32_t(job) % tiles : uint32_t(job);
         for (uint32_t chunk = 0; chunk < groups; ++chunk) {
-            const uint64_t first = (tile * groups + chunk) * warpSize;
-            if (first >= args.parents) break;
-            const uint32_t parent = uint32_t(first) + lane;
+            const uint64_t first = (uint64_t(tile) * groups + chunk) * warpSize;
+            if (first >= extent) break;
+            const uint32_t row = uint32_t(first) + lane;
             unsigned active = 0;
-            if constexpr (Partition) active = __ballot_sync(0xffffffffu, parent < args.parents);
-            if (parent < args.parents) {
+            if constexpr (Partition) active = __ballot_sync(0xffffffffu, row < extent);
+            if (row < extent) {
+                const uint32_t parent = Flat ? row % args.parents : row;
                 const uint64_t local = args.parent_locals[parent];
                 const bool valid_parent = valid_owner && local < args.owner_rows;
                 const uint64_t rank = valid_parent ? owner_begin + local * owner_stride : 0;
                 BitmapAffineParent source{};
-                if constexpr (MixedRadix) source = bitmap_affine_parent(product.program, rank);
-                for (uint32_t gen = 0; gen < product.generators; ++gen) {
+                if constexpr (MixedRadix && !Split) source = bitmap_affine_parent(product.program, rank);
+                for (uint32_t j = 0; j < (Split ? 1u : product.generators); ++j) {
+                    const uint32_t gen = Flat ? row / args.parents
+                        : (Split ? uint32_t(job) / tiles : j);
                     const uint32_t index = gen * args.parents + parent;
-                    uint64_t id = rank;
-                    if constexpr (MixedRadix) {
-                        id = bitmap_mixed_rank_move(product.program, gen, rank, source);
-                    } else {
-                        id ^= product.program[gen];
-                    }
+                    uint64_t id;
+                    if constexpr (!MixedRadix) id = rank ^ product.program[gen];
+                    else if constexpr (Split) id = bitmap_mixed_rank_move(product.program, gen, rank);
+                    else id = bitmap_mixed_rank_move(product.program, gen, rank, source);
                     const bool valid_rank = id < args.domain;
                     if constexpr (Interval) {
                         if (valid_rank) id = mgbfs_interval_owner_id(id, args.world, args.domain);
@@ -1303,8 +1436,9 @@ __global__ void dense_prepare_weighted_ordinal_ranks(
     const uint64_t end = owner_ends[args.owner];
     const bool valid_owner = end > begin && end <= args.domain && end - begin == args.owner_rows &&
         owner_ends[args.world - 1] == args.domain;
-    for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
-         parent += blockDim.x * gridDim.x) {
+    for (uint64_t cursor = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; cursor < args.parents;
+         cursor += uint64_t(blockDim.x) * gridDim.x) {
+        const uint32_t parent = uint32_t(cursor);
         const uint64_t local = args.parent_locals[parent];
         const bool valid_parent = valid_owner && local < args.owner_rows;
         // Decode each parent once. Apply each permutation through its source
@@ -1330,16 +1464,19 @@ __global__ void dense_prepare_weighted_ordinal_ranks(
 }
 
 template<uint32_t Degree = 2>
-void launch_ordinal_prepare(DenseAdjacentRankArgs args, const uint32_t* permutations, uint32_t generators,
-                            const uint64_t* owner_ends, uint32_t blocks, cudaStream_t stream,
+cudaError_t launch_ordinal_prepare(DenseAdjacentRankArgs args, const uint32_t* permutations, uint32_t generators,
+                            const uint64_t* owner_ends, cudaStream_t stream,
                             uint32_t* keys, uint32_t* origins, uint64_t* identities) {
     if (args.degree == Degree) {
-        dense_prepare_weighted_ordinal_ranks<Degree><<<blocks, 256, 0, stream>>>(
-            args, permutations, generators, owner_ends, keys, origins, identities);
+        return launch_preparer(dense_prepare_weighted_ordinal_ranks<Degree>, args.parents, [&](const EndpointLaunchV1& shape) {
+            dense_prepare_weighted_ordinal_ranks<Degree><<<shape.blocks, shape.threads, 0, stream>>>(
+                args, permutations, generators, owner_ends, keys, origins, identities);
+        });
     } else if constexpr (Degree < 16) {
-        launch_ordinal_prepare<Degree + 1>(
-            args, permutations, generators, owner_ends, blocks, stream, keys, origins, identities);
+        return launch_ordinal_prepare<Degree + 1>(
+            args, permutations, generators, owner_ends, stream, keys, origins, identities);
     }
+    return cudaErrorInvalidValue;
 }
 
 // The anchored permutation stores one four-bit token per position in a u64.
@@ -1464,8 +1601,9 @@ __device__ __forceinline__ void prepare_weighted_rotation_ranks(
     const bool valid_owner = end > begin && end <= args.domain && end - begin == args.owner_rows &&
         begin % Degree == 0 && end % Degree == 0 && owner_ends[args.world - 1] == args.domain &&
         (!Multiset || tail_counts != 0);
-    for (uint32_t parent = blockIdx.x * blockDim.x + threadIdx.x; parent < args.parents;
-         parent += blockDim.x * gridDim.x) {
+    for (uint64_t cursor = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; cursor < args.parents;
+         cursor += uint64_t(blockDim.x) * gridDim.x) {
+        const uint32_t parent = uint32_t(cursor);
         const uint64_t local = args.parent_locals[parent];
         const bool valid_parent = valid_owner && local < args.owner_rows;
         const uint64_t id = valid_parent ? begin + local : 0;
@@ -1532,138 +1670,107 @@ __global__ void dense_prepare_weighted_rotation_multiset_ranks(
 }
 
 template<uint32_t Degree = 3, bool Multiset = false>
-void launch_rotation_prepare(DenseAdjacentRankArgs args, const uint32_t* program, uint32_t generators,
-                             bool even, const uint64_t* owner_ends, uint32_t blocks, cudaStream_t stream,
+cudaError_t launch_rotation_prepare(DenseAdjacentRankArgs args, const uint32_t* program, uint32_t generators,
+                             bool even, const uint64_t* owner_ends, cudaStream_t stream,
                              uint32_t* keys, uint32_t* origins, uint64_t* identities,
                              const uint32_t* tail_counts = nullptr, uint32_t tail_symbols = 0) {
     if (args.degree == Degree) {
         if constexpr (Multiset) {
-            dense_prepare_weighted_rotation_multiset_ranks<Degree><<<blocks, 256, 0, stream>>>(
-                args, program, generators, tail_counts, tail_symbols, owner_ends, keys, origins, identities);
+            return launch_preparer(dense_prepare_weighted_rotation_multiset_ranks<Degree>, args.parents, [&](const EndpointLaunchV1& shape) {
+                dense_prepare_weighted_rotation_multiset_ranks<Degree><<<shape.blocks, shape.threads, 0, stream>>>(
+                    args, program, generators, tail_counts, tail_symbols, owner_ends, keys, origins, identities);
+            });
         } else {
-            dense_prepare_weighted_rotation_ranks<Degree><<<blocks, 256, 0, stream>>>(
-                args, program, generators, even, owner_ends, keys, origins, identities);
+            return launch_preparer(dense_prepare_weighted_rotation_ranks<Degree>, args.parents, [&](const EndpointLaunchV1& shape) {
+                dense_prepare_weighted_rotation_ranks<Degree><<<shape.blocks, shape.threads, 0, stream>>>(
+                    args, program, generators, even, owner_ends, keys, origins, identities);
+            });
         }
     } else if constexpr (Degree < kRotationRankMaxDegree) {
-        launch_rotation_prepare<Degree + 1, Multiset>(
-            args, program, generators, even, owner_ends, blocks, stream, keys, origins, identities,
+        return launch_rotation_prepare<Degree + 1, Multiset>(
+            args, program, generators, even, owner_ends, stream, keys, origins, identities,
             tail_counts, tail_symbols);
     }
+    return cudaErrorInvalidValue;
 }
 
-// Whole warps are required by the ballot and prefix protocol. The two
-// candidates expose opposite CTA granularities at maximum useful occupancy.
-// Equal residency is a resource fact, not an assumption of equal throughput.
-struct EndpointResources {
-    int device = -1;
-    uint32_t sm = 0, warp = 0, max_grid = 0, max_threads = 0;
-    uint32_t regs = 0, shared_bytes = 0, local_bytes = 0;
-    std::unique_ptr<uint32_t[]> active;
-};
-
-template<class Kernel>
-cudaError_t kernel_resources(int device, EndpointResources& table, Kernel kernel) {
-    if (table.device == device) return cudaSuccess;
-    cudaDeviceProp gpu{};
-    auto status = cudaGetDeviceProperties(&gpu, device);
-    if (status != cudaSuccess) return status;
-    cudaFuncAttributes fn{};
-    status = cudaFuncGetAttributes(&fn, kernel);
-    if (status != cudaSuccess) return status;
-    // __ballot_sync's uint32_t mask and the kernel lane extraction agree.
-    if (gpu.warpSize != std::numeric_limits<uint32_t>::digits ||
-        gpu.multiProcessorCount <= 0 || gpu.maxGridSize[0] <= 0)
-        return cudaErrorInvalidConfiguration;
-    table.device = -1;
-    table.sm = gpu.multiProcessorCount;
-    table.warp = gpu.warpSize;
-    table.max_grid = gpu.maxGridSize[0];
-    table.max_threads = std::min(fn.maxThreadsPerBlock,
-        std::min(gpu.maxThreadsPerBlock, gpu.maxThreadsDim[0]));
-    table.regs = fn.numRegs;
-    table.shared_bytes = uint32_t(fn.sharedSizeBytes);
-    table.local_bytes = uint32_t(fn.localSizeBytes);
-    const uint32_t widths = table.max_threads / table.warp;
-    table.active.reset(new (std::nothrow) uint32_t[widths]);
-    if (!table.active) return cudaErrorMemoryAllocation;
-    for (uint32_t i = 0; i < widths; ++i) {
-        int active = 0;
-        status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active,
-            kernel, (i + 1) * table.warp, 0);
-        if (status != cudaSuccess) return status;
-        table.active[i] = uint32_t(active);
-    }
-    table.device = device;
-    return cudaSuccess;
+// Productive lanes are counted independently of padding and the grid cap.
+// For counting, one warp can traverse several consecutive parent warps.
+// Multiplying by G cannot overflow: the caller proved parents*G < INT_MAX.
+template<bool Endpoint, bool Alternate, bool Split>
+uint32_t product_workers(const DenseProductRankArgs& product, const ProductPartitionV1* info) {
+    uint32_t workers = product.base.parents;
+    if constexpr (!Endpoint && Alternate)
+        workers = std::min(workers, info->tiles * std::numeric_limits<uint32_t>::digits);
+    return Split ? workers * product.generators : workers;
 }
 
-// Each call site owns its table for one concrete compiled function.
-template<class Kernel>
-cudaError_t route_shape(Kernel kernel, EndpointResources& table,
-                        uint32_t work, EndpointLaunchV1& result,
-                        bool wide = false, const EndpointScheduleV1* schedule = nullptr) {
-    int device;
-    auto status = cudaGetDevice(&device);
-    if (status != cudaSuccess) return status;
-    status = kernel_resources(device, table, kernel);
-    if (status != cudaSuccess) return status;
-    result = {table.sm, table.warp, table.max_grid, table.max_threads,
-              table.regs, table.shared_bytes, table.local_bytes};
-    uint64_t best_lanes = 0;
-    uint32_t best_sms = 0;
-    for (uint32_t t = table.warp; t <= table.max_threads; t += table.warp) {
-        const uint32_t active = table.active[t / table.warp - 1];
-        if (!active) continue;
-        const uint32_t blocks = std::min(1 + (work - 1) / t, table.max_grid);
-        const uint32_t sms = std::min(blocks, table.sm);
-        const uint64_t lanes = std::min<uint64_t>(work,
-            std::min<uint64_t>(blocks, uint64_t(table.sm) * active) * t);
-        if (lanes < best_lanes || (lanes == best_lanes && sms < best_sms)) continue;
-        if (lanes > best_lanes || sms > best_sms) {
-            best_lanes = lanes;
-            best_sms = sms;
-            result.compact = t;
-            result.compact_active = active;
-        }
-        result.wide = t;
-        result.wide_active = active;
-    }
-    if (!result.compact) return cudaErrorInvalidConfiguration;
-    result.threads = wide ? result.wide : result.compact;
-    if (schedule) {
-        const uint32_t requested = schedule->threads;
-        if (requested) {
-            if (requested > table.max_threads || requested % table.warp != 0 ||
-                !table.active[requested / table.warp - 1])
-                return cudaErrorInvalidConfiguration;
-            result.threads = requested;
-        }
-        if (schedule->active) {
-            const uint32_t count = table.max_threads / table.warp;
-            if (schedule->capacity < count) return cudaErrorInvalidValue;
-            std::copy_n(table.active.get(), count, schedule->active);
-        }
-    }
-    result.blocks = std::min(1 + (work - 1) / result.threads, table.max_grid);
-    return cudaSuccess;
+template<bool Endpoint, bool Mixed, bool Interval, bool Weighted, bool Alternate, bool Split>
+cudaError_t product_shape(const DenseProductRankArgs& product, const ProductPartitionV1* info,
+                          EndpointLaunchV1& shape, bool wide = false,
+                          const EndpointScheduleV1* schedule = nullptr) {
+    // The function specialization binds a cache to exactly one compiled
+    // kernel. A register count or residency never crosses a specialization.
+    static thread_local EndpointResources table;
+    const uint32_t work = product_workers<Endpoint, Alternate, Split>(product, info);
+    if constexpr (Endpoint)
+        return route_shape(dense_endpoint_product_ranks<Mixed, Interval, Weighted, Alternate, Split>,
+                           table, work, shape, wide, schedule);
+    else
+        return route_shape(dense_prepare_product_ranks<Mixed, Interval, Weighted, Alternate, Split>,
+                           table, work, shape, wide, schedule);
 }
 
-template<bool Mixed, bool Interval, bool Weighted, bool Claim>
+template<bool Endpoint, bool Mixed, bool Interval, bool Weighted, bool Alternate, bool Split>
+cudaError_t describe_product(const DenseProductRankArgs& product, const ProductPartitionV1* info,
+                             ProductProfilesV1& profiles, uint32_t mask) {
+    constexpr uint32_t columns = std::extent_v<decltype(ProductProfilesV1::mode), 1>;
+    constexpr uint32_t bit = 1u << (columns * Alternate + Split);
+    if ((Alternate || Split) && mask && !(mask & bit)) return cudaSuccess;
+    auto& shape = profiles.mode[Alternate][Split];
+    auto status = product_shape<Endpoint, Mixed, Interval, Weighted, Alternate, Split>(product, info, shape);
+    if (status == cudaErrorInvalidConfiguration) {
+        // No legal resident width on this concrete device.
+        shape = {};
+        return cudaSuccess;
+    }
+    return status;
+}
+
+template<bool Endpoint, bool Mixed, bool Interval, bool Weighted>
+cudaError_t inspect_product(const DenseProductRankArgs& product, const ProductPartitionV1* info,
+                            ProductRegisterV1* policy, bool allow_alternate) {
+    if (!policy || !policy->inspect) return cudaSuccess;
+    auto& profiles = *policy->inspect;
+    profiles = {};
+    auto status = describe_product<Endpoint, Mixed, Interval, Weighted, false, false>(product, info, profiles, policy->inspect_mask);
+    if (status != cudaSuccess) return status;
+    status = describe_product<Endpoint, Mixed, Interval, Weighted, false, true>(product, info, profiles, policy->inspect_mask);
+    if (status != cudaSuccess || !allow_alternate) return status;
+    status = describe_product<Endpoint, Mixed, Interval, Weighted, true, false>(product, info, profiles, policy->inspect_mask);
+    if (status != cudaSuccess) return status;
+    return describe_product<Endpoint, Mixed, Interval, Weighted, true, true>(product, info, profiles, policy->inspect_mask);
+}
+
+template<bool Mixed, bool Interval, bool Weighted, bool Claim, bool Split>
 int launch_endpoint(const DenseProductRankArgs& product, const uint64_t* ends,
                     cudaStream_t stream, bool wide, EndpointLaunchV1* receipt,
-                    EndpointClaimV1 claim, const EndpointScheduleV1* schedule) {
-    static thread_local EndpointResources table;
+                    EndpointClaimV1 claim, const EndpointScheduleV1* schedule,
+                    ProductRegisterV1* policy) {
     EndpointLaunchV1 result{};
-    auto status = route_shape(dense_endpoint_product_ranks<Mixed, Interval, Weighted, Claim>,
-                              table, product.base.parents, result, wide, schedule);
+    auto status = product_shape<true, Mixed, Interval, Weighted, Claim, Split>(
+        product, nullptr, result, wide, schedule);
     if (status != cudaSuccess) return int(status);
-    dense_endpoint_product_ranks<Mixed, Interval, Weighted, Claim>
+    dense_endpoint_product_ranks<Mixed, Interval, Weighted, Claim, Split>
         <<<result.blocks, result.threads, 0, stream>>>(product, ends, claim);
     status = cudaGetLastError();
     if (status == cudaSuccess && receipt) *receipt = result;
+    if (status == cudaSuccess && policy) {
+        policy->workers = product_workers<true, Claim, Split>(product, nullptr);
+        policy->active = Split;
+    }
     return int(status);
 }
-
 
 // Volta and newer implement the peer ballot directly. On other targets
 // equal-key lanes are the intersection of the ballots of the key bits.
@@ -1698,28 +1805,46 @@ cudaError_t product_partition_layout(const DenseProductRankArgs& product, uint32
     return cudaSuccess;
 }
 
-template<bool Mixed, bool Interval, bool Weighted, bool Partition>
-cudaError_t prepare_product(const DenseProductRankArgs& product, const uint64_t* ends,
+template<bool Mixed, bool Interval, bool Weighted, bool Partition, bool Split>
+cudaError_t launch_product_prepare(const DenseProductRankArgs& product, const uint64_t* ends,
                             uint32_t* keys, uint32_t* origins, uint64_t* identities,
                             uint32_t* histogram, cudaStream_t stream,
                             const EndpointScheduleV1* schedule, EndpointLaunchV1* receipt,
-                            const ProductPartitionV1* info) {
-    static thread_local EndpointResources table;
+                            const ProductPartitionV1* info, ProductRegisterV1* policy) {
     EndpointLaunchV1 shape{};
     const uint32_t parents = product.base.parents;
     const uint32_t warps = 1 + (parents - 1) / kRankMaskWidth;
     const uint32_t tiles = Partition ? info->tiles : warps;
     const uint32_t groups = 1 + (warps - 1) / tiles;
-    const uint32_t work = std::min(parents, tiles * kRankMaskWidth);
-    auto status = route_shape(dense_prepare_product_ranks<Mixed, Interval, Weighted, Partition>,
-                              table, work, shape, false, schedule);
+    auto status = product_shape<false, Mixed, Interval, Weighted, Partition, Split>(
+        product, info, shape, false, schedule);
     if (status != cudaSuccess) return status;
-    dense_prepare_product_ranks<Mixed, Interval, Weighted, Partition>
+    dense_prepare_product_ranks<Mixed, Interval, Weighted, Partition, Split>
         <<<shape.blocks, shape.threads, 0, stream>>>(
             product, keys, origins, identities, ends, histogram, tiles, groups);
     status = cudaGetLastError();
     if (status == cudaSuccess && receipt) *receipt = shape;
+    if (status == cudaSuccess && policy) {
+        policy->workers = product_workers<false, Partition, Split>(product, info);
+        policy->active = Split;
+    }
     return status;
+}
+
+template<bool Mixed, bool Interval, bool Weighted, bool Partition>
+cudaError_t prepare_product(const DenseProductRankArgs& product, const uint64_t* ends,
+                            uint32_t* keys, uint32_t* origins, uint64_t* identities,
+                            uint32_t* histogram, cudaStream_t stream,
+                            const EndpointScheduleV1* schedule, EndpointLaunchV1* receipt,
+                            const ProductPartitionV1* info, ProductRegisterV1* policy) {
+    const auto status = inspect_product<false, Mixed, Interval, Weighted>(
+        product, info, policy, info && info->eligible);
+    if (status != cudaSuccess) return status;
+    if (policy && policy->split)
+        return launch_product_prepare<Mixed, Interval, Weighted, Partition, true>(
+            product, ends, keys, origins, identities, histogram, stream, schedule, receipt, info, policy);
+    return launch_product_prepare<Mixed, Interval, Weighted, Partition, false>(
+        product, ends, keys, origins, identities, histogram, stream, schedule, receipt, info, policy);
 }
 
 template<bool Partition>
@@ -1727,18 +1852,18 @@ cudaError_t prepare_product_dispatch(const DenseProductRankArgs& product, bool m
                                      const uint64_t* ends, uint32_t* keys, uint32_t* origins,
                                      uint64_t* identities, uint32_t* histogram, cudaStream_t stream,
                                      const EndpointScheduleV1* schedule, EndpointLaunchV1* receipt,
-                                     const ProductPartitionV1* info) {
+                                     const ProductPartitionV1* info, ProductRegisterV1* policy) {
     if (ends)
         return prepare_product<true, false, true, Partition>(product, ends, keys, origins, identities,
-            histogram, stream, schedule, receipt, info);
+            histogram, stream, schedule, receipt, info, policy);
     if (!mixed)
         return prepare_product<false, false, false, Partition>(product, nullptr, keys, origins, identities,
-            histogram, stream, schedule, receipt, info);
+            histogram, stream, schedule, receipt, info, policy);
     if (product.base.rank_layout == mgbfs_bitmap_mixed_rank_interval)
         return prepare_product<true, true, false, Partition>(product, nullptr, keys, origins, identities,
-            histogram, stream, schedule, receipt, info);
+            histogram, stream, schedule, receipt, info, policy);
     return prepare_product<true, false, false, Partition>(product, nullptr, keys, origins, identities,
-        histogram, stream, schedule, receipt, info);
+        histogram, stream, schedule, receipt, info, policy);
 }
 
 cudaError_t finish_product_partition(DenseAdjacentRankArgs args, uint32_t rows, uint32_t buckets,
@@ -1789,10 +1914,23 @@ cudaError_t finish_sorted_ranks(DenseAdjacentRankArgs args, const uint32_t* keys
 template<bool Mixed, bool Interval, bool Weighted = false>
 int endpoint_dispatch(const DenseProductRankArgs& product, const uint64_t* ends,
                       cudaStream_t stream, bool wide, EndpointLaunchV1* receipt,
-                      const EndpointClaimV1* claim, const EndpointScheduleV1* schedule) {
+                      const EndpointClaimV1* claim, const EndpointScheduleV1* schedule,
+                      ProductRegisterV1* policy, bool claimable) {
+    const auto status = inspect_product<true, Mixed, Interval, Weighted>(
+        product, nullptr, policy, claimable);
+    if (status != cudaSuccess) return int(status);
+    if (policy && policy->split) {
+        if (claim)
+            return launch_endpoint<Mixed, Interval, Weighted, true, true>(
+                product, ends, stream, wide, receipt, *claim, schedule, policy);
+        return launch_endpoint<Mixed, Interval, Weighted, false, true>(
+            product, ends, stream, wide, receipt, {}, schedule, policy);
+    }
     if (claim)
-        return launch_endpoint<Mixed, Interval, Weighted, true>(product, ends, stream, wide, receipt, *claim, schedule);
-    return launch_endpoint<Mixed, Interval, Weighted, false>(product, ends, stream, wide, receipt, {}, schedule);
+        return launch_endpoint<Mixed, Interval, Weighted, true, false>(
+            product, ends, stream, wide, receipt, *claim, schedule, policy);
+    return launch_endpoint<Mixed, Interval, Weighted, false, false>(
+        product, ends, stream, wide, receipt, {}, schedule, policy);
 }
 
 template<bool Weighted = false, class Prepare>
@@ -1805,7 +1943,8 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
                             bool wide = false, EndpointLaunchV1* receipt = nullptr,
                             const EndpointClaimV1* claim = nullptr,
                             const EndpointScheduleV1* schedule = nullptr,
-                            ProductPartitionV1* partition = nullptr, bool requested = false) {
+                            ProductPartitionV1* partition = nullptr, bool requested = false,
+                            ProductRegisterV1* policy = nullptr, bool claimable = false) {
     if (!generators || !args.world || args.world > 128 ||
         args.owner >= args.world || !args.shards || args.shards > 4096 || !args.queue_capacity ||
         !args.counts || !args.error)
@@ -1841,13 +1980,13 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
     if (product && !filtered && buckets <= 2) {
         if constexpr (Weighted) {
             if (!product_ends) return int(cudaErrorInvalidValue);
-            return endpoint_dispatch<true, false, true>(*product, product_ends, stream, wide, receipt, claim, schedule);
+            return endpoint_dispatch<true, false, true>(*product, product_ends, stream, wide, receipt, claim, schedule, policy, claimable);
         }
         if (!mixed_product)
-            return endpoint_dispatch<false, false>(*product, nullptr, stream, wide, receipt, claim, schedule);
+            return endpoint_dispatch<false, false>(*product, nullptr, stream, wide, receipt, claim, schedule, policy, claimable);
         if (args.rank_layout == mgbfs_bitmap_mixed_rank_interval)
-            return endpoint_dispatch<true, true>(*product, nullptr, stream, wide, receipt, claim, schedule);
-        return endpoint_dispatch<true, false>(*product, nullptr, stream, wide, receipt, claim, schedule);
+            return endpoint_dispatch<true, true>(*product, nullptr, stream, wide, receipt, claim, schedule, policy, claimable);
+        return endpoint_dispatch<true, false>(*product, nullptr, stream, wide, receipt, claim, schedule, policy, claimable);
     }
     auto* base = static_cast<char*>(scratch);
     auto* keys = reinterpret_cast<uint32_t*>(base + workspace.keys_in);
@@ -1869,7 +2008,7 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
                 status = cudaMemsetAsync(sorted_keys, 0, size_t(partition->cells) * sizeof(uint32_t), stream);
                 if (status != cudaSuccess) return int(status);
                 status = prepare_product_dispatch<true>(*product, mixed_product, product_ends,
-                    keys, origins, identities, sorted_keys, stream, schedule, receipt, partition);
+                    keys, origins, identities, sorted_keys, stream, schedule, receipt, partition, policy);
                 if (status != cudaSuccess) return int(status);
                 return int(finish_product_partition(args, uint32_t(children), buckets, *partition,
                     sorted_keys, sorted_origins, keys, origins, identities,
@@ -1877,13 +2016,11 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
             }
         }
         status = prepare_product_dispatch<false>(*product, mixed_product, product_ends, keys,
-            origins, identities, nullptr, stream, schedule, receipt, partition);
+            origins, identities, nullptr, stream, schedule, receipt, partition, policy);
         if (status != cudaSuccess) return int(status);
     } else {
-        // Non-product preparers retain their original, independently
-        // compiled block contracts (including CSR and ordinal decoders).
-        prepare(std::min((args.parents + 255) / 256, 65535u), stream, keys, origins, identities);
-        if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
+        status = prepare(stream, keys, origins, identities);
+        if (status != cudaSuccess) return int(status);
     }
     status = cudaMemsetAsync(first, 0, 2 * buckets * sizeof(uint32_t), stream);
     if (status != cudaSuccess) return int(status);
@@ -1928,9 +2065,9 @@ int route_dense_adjacent(
         return int(cudaErrorInvalidValue);
     }
     return launch_dense_rank_route(*input, input->degree - 1, scratch, scratch_bytes,
-        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+        max_output_rows, stream, [&](cudaStream_t route_stream,
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
-            launch_adjacent_prepare<2, Relative>(*input, blocks, route_stream, keys, origins, ids);
+            return launch_adjacent_prepare<2, Relative>(*input, route_stream, keys, origins, ids);
         }, prefilter);
 }
 
@@ -1940,7 +2077,8 @@ int route_dense_product(
     uint32_t max_output_rows, void* stream, DenseRoutePrefilter prefilter = {},
     bool wide = false, EndpointLaunchV1* receipt = nullptr,
     const EndpointClaimV1* claim = nullptr, const EndpointScheduleV1* schedule = nullptr,
-    ProductPartitionV1* partition = nullptr, bool requested = false) {
+    ProductPartitionV1* partition = nullptr, bool requested = false,
+                            ProductRegisterV1* policy = nullptr, bool claimable = false) {
     if (!input || !input->program || !input->base.domain ||
         (!Mixed && (input->base.domain & (input->base.domain - 1))))
         return int(cudaErrorInvalidValue);
@@ -1948,7 +2086,7 @@ int route_dense_product(
     if (input->base.rank_layout && (!Mixed || !interval)) return int(cudaErrorInvalidValue);
     return launch_dense_rank_route(input->base, input->generators, scratch, scratch_bytes,
         max_output_rows, stream, nullptr, prefilter, input, Mixed, nullptr, wide, receipt, claim,
-        schedule, partition, requested);
+        schedule, partition, requested, policy, claimable);
 }
 
 }  // namespace
@@ -1981,11 +2119,12 @@ static int route_weighted_product(
     const DenseProductRankArgs* input, const uint64_t* owner_ends, void* scratch,
     size_t scratch_bytes, uint32_t max_output_rows, void* stream, bool wide, EndpointLaunchV1* receipt,
     const EndpointClaimV1* claim = nullptr, const EndpointScheduleV1* schedule = nullptr,
-    ProductPartitionV1* partition = nullptr, bool requested = false) {
+    ProductPartitionV1* partition = nullptr, bool requested = false,
+                            ProductRegisterV1* policy = nullptr, bool claimable = false) {
     if (!input || !input->program || !owner_ends) return int(cudaErrorInvalidValue);
     return launch_dense_rank_route<true>(input->base, input->generators, scratch, scratch_bytes,
         max_output_rows, stream, nullptr, {}, input, true, owner_ends, wide, receipt, claim,
-        schedule, partition, requested);
+        schedule, partition, requested, policy, claimable);
 }
 
 extern "C" int mgbfs_segmented_compact_mixed_weighted_rank_v1(
@@ -2085,6 +2224,44 @@ extern "C" int mgbfs_segmented_product_partition_v1(
                                       stream, {}, false, receipt, nullptr, schedule, info, requested != 0);
 }
 
+// Optional V1 extension. The admissible claim descriptor is an offer:
+// pass it through only on the selected endpoint-claim route. No alternate
+// reads or writes memory while its kernel resources are being inspected.
+extern "C" int mgbfs_segmented_product_register_v1(
+    const DenseProductRankArgs* input, const uint64_t* owner_ends, uint32_t mixed,
+    void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream,
+    const EndpointScheduleV1* schedule, EndpointLaunchV1* receipt,
+    const EndpointClaimV1* admissible_claim, uint32_t alternate,
+    ProductPartitionV1* partition, ProductRegisterV1* policy) {
+    constexpr auto modes = sizeof(ProductProfilesV1) / sizeof(EndpointLaunchV1);
+    if (!input || !schedule || !receipt || !partition || !policy || (policy->inspect_mask >> modes) ||
+        policy->split > 1 || mixed > 1 || alternate > 1 || (owner_ends && !mixed))
+        return int(cudaErrorInvalidValue);
+    const auto& args = input->base;
+    const bool interior = uint64_t(args.world) * args.shards > 2;
+    if (admissible_claim && (interior || !admissible_claim->visited || !admissible_claim->frontier ||
+        !admissible_claim->accepted || !mgbfs_dense_banks(admissible_claim->banks) ||
+        admissible_claim->rank >= args.world || args.shards != 1 ||
+        uint64_t(args.parents) * input->generators > args.queue_capacity))
+        return int(cudaErrorInvalidValue);
+    if (!interior && alternate && !admissible_claim) return int(cudaErrorInvalidValue);
+    *receipt = {};
+    *partition = {};
+    policy->active = 0;
+    policy->workers = 0;
+    const auto* claim = alternate ? admissible_claim : nullptr;
+    auto* bins = interior ? partition : nullptr;
+    const bool claimable = admissible_claim != nullptr;
+    if (owner_ends)
+        return route_weighted_product(input, owner_ends, scratch, scratch_bytes, max_output_rows,
+            stream, false, receipt, claim, schedule, bins, alternate != 0, policy, claimable);
+    if (mixed)
+        return route_dense_product<true>(input, scratch, scratch_bytes, max_output_rows,
+            stream, {}, false, receipt, claim, schedule, bins, alternate != 0, policy, claimable);
+    return route_dense_product<false>(input, scratch, scratch_bytes, max_output_rows,
+        stream, {}, false, receipt, claim, schedule, bins, alternate != 0, policy, claimable);
+}
+
 // For this entrypoint only, parent_locals holds pre-expanded global u64
 // destination ranks and parents is their row count. Degree is reserved as
 // zero. Owner geometry uses the agreed weighted intervals; outgoing rows
@@ -2094,10 +2271,12 @@ extern "C" int mgbfs_segmented_compact_preexpanded_weighted_rank_v1(
     size_t scratch_bytes, uint32_t max_output_rows, void* stream) {
     if (!input || !owner_ends || input->degree) return int(cudaErrorInvalidValue);
     return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
-        stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
+        stream, [&](cudaStream_t route_stream, uint32_t* keys,
                     uint32_t* origins, uint64_t* ids) {
-            dense_prepare_preexpanded_ranks<false><<<blocks, 256, 0, route_stream>>>(
-                *input, owner_ends, keys, origins, ids, nullptr, 0);
+            return launch_preparer(dense_prepare_preexpanded_ranks<false>, input->parents, [&](const EndpointLaunchV1& shape) {
+                dense_prepare_preexpanded_ranks<false><<<shape.blocks, shape.threads, 0, route_stream>>>(
+                    *input, owner_ends, keys, origins, ids, nullptr, 0);
+            });
         });
 }
 
@@ -2112,10 +2291,12 @@ extern "C" int mgbfs_segmented_compact_csr_fused_fill_v1(
         input->parent_locals != view->parents || view->edge_begin > UINT64_MAX - input->parents)
         return int(cudaErrorInvalidValue);
     return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
-        stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
+        stream, [&](cudaStream_t route_stream, uint32_t* keys,
                     uint32_t* origins, uint64_t* ids) {
-            csr_prepare_rank_routes<<<blocks, 256, 0, route_stream>>>(
-                *input, *view, owner_ends, keys, origins, ids);
+            return launch_preparer(csr_prepare_rank_routes, input->parents, [&](const EndpointLaunchV1& shape) {
+                csr_prepare_rank_routes<<<shape.blocks, shape.threads, 0, route_stream>>>(
+                    *input, *view, owner_ends, keys, origins, ids);
+            });
         });
 }
 
@@ -2158,28 +2339,36 @@ static int launch_csr_split_local(
         const auto route_stream = static_cast<cudaStream_t>(stream);
         auto status = cudaMemsetAsync(args.counts, 0, args.world * sizeof(uint32_t), route_stream);
         if (status != cudaSuccess) return int(status);
-        const uint32_t blocks = (args.parents + 255) / 256;
         if (args.world == 2) {
-            csr_prepare_split_rank_routes<CsrSplit::SinglePeer, DegreeBound><<<blocks, 256, 0, route_stream>>>(
-                args, *view, owner_ends, visited, frontier, banks, accepted,
-                nullptr, nullptr, nullptr, nullptr);
-        } else {
-            auto* remote = static_cast<CsrRemoteRow*>(scratch);
-            csr_prepare_split_rank_routes<CsrSplit::MultiplePeers><<<blocks, 256, 0, route_stream>>>(
-                args, *view, owner_ends, visited, frontier, banks, accepted,
-                nullptr, nullptr, nullptr, remote);
-            status = cudaGetLastError();
-            if (status != cudaSuccess) return int(status);
-            csr_scatter_remote_only<<<1, kCsrPeerLimit, 0, route_stream>>>(args, remote);
+            return int(launch_preparer(csr_prepare_split_rank_routes<CsrSplit::SinglePeer, DegreeBound>,
+                args.parents, [&](const EndpointLaunchV1& shape) {
+                    csr_prepare_split_rank_routes<CsrSplit::SinglePeer, DegreeBound>
+                        <<<shape.blocks, shape.threads, 0, route_stream>>>(
+                            args, *view, owner_ends, visited, frontier, banks, accepted,
+                            nullptr, nullptr, nullptr, nullptr);
+                }));
         }
+        auto* remote = static_cast<CsrRemoteRow*>(scratch);
+        status = launch_preparer(csr_prepare_split_rank_routes<CsrSplit::MultiplePeers>,
+            args.parents, [&](const EndpointLaunchV1& shape) {
+                csr_prepare_split_rank_routes<CsrSplit::MultiplePeers>
+                    <<<shape.blocks, shape.threads, 0, route_stream>>>(
+                        args, *view, owner_ends, visited, frontier, banks, accepted,
+                        nullptr, nullptr, nullptr, remote);
+            });
+        if (status != cudaSuccess) return int(status);
+        // This consumer is a CUB block scan over the fixed peer directory.
+        csr_scatter_remote_only<<<1, kCsrPeerLimit, 0, route_stream>>>(args, remote);
         return int(cudaGetLastError());
     }
     // Retain the original radix contract for explicit mixed and older CLIs.
     return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
-        stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
+        stream, [&](cudaStream_t route_stream, uint32_t* keys,
                     uint32_t* origins, uint64_t* ids) {
-            csr_prepare_split_rank_routes<CsrSplit::Radix><<<blocks, 256, 0, route_stream>>>(
-                *input, *view, owner_ends, visited, frontier, banks, accepted, keys, origins, ids, nullptr);
+            return launch_preparer(csr_prepare_split_rank_routes<CsrSplit::Radix>, input->parents, [&](const EndpointLaunchV1& shape) {
+                csr_prepare_split_rank_routes<CsrSplit::Radix><<<shape.blocks, shape.threads, 0, route_stream>>>(
+                    *input, *view, owner_ends, visited, frontier, banks, accepted, keys, origins, ids, nullptr);
+            });
         }, {0, nullptr, true});
 }
 
@@ -2252,10 +2441,12 @@ extern "C" int mgbfs_segmented_compact_csr_layer_prefilter_v1(
         cache_slots < 4 || (cache_slots & (cache_slots - 1)))
         return int(cudaErrorInvalidValue);
     return launch_dense_rank_route<true>(*input, 1, scratch, scratch_bytes, max_output_rows,
-        stream, [&](uint32_t blocks, cudaStream_t route_stream, uint32_t* keys,
+        stream, [&](cudaStream_t route_stream, uint32_t* keys,
                     uint32_t* origins, uint64_t* ids) {
-            dense_prepare_preexpanded_ranks<true><<<blocks, 256, 0, route_stream>>>(
-                *input, owner_ends, keys, origins, ids, cache, cache_slots - 1);
+            return launch_preparer(dense_prepare_preexpanded_ranks<true>, input->parents, [&](const EndpointLaunchV1& shape) {
+                dense_prepare_preexpanded_ranks<true><<<shape.blocks, shape.threads, 0, route_stream>>>(
+                    *input, owner_ends, keys, origins, ids, cache, cache_slots - 1);
+            });
         }, {0, nullptr, true});
 }
 
@@ -2306,10 +2497,11 @@ extern "C" int mgbfs_segmented_compact_preexpanded_local_rank_v1(
         args.parents >= 0x80000000u || !args.parent_locals || !args.counts || !args.error ||
         !args.output)
         return int(cudaErrorInvalidValue);
-    const uint32_t blocks = std::min((args.parents + 255u) / 256u, 65535u);
-    dense_stage_local_preexpanded_ranks<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        args, owner_ends);
-    return int(cudaGetLastError());
+    return int(launch_preparer(dense_stage_local_preexpanded_ranks, args.parents,
+        [&](const EndpointLaunchV1& shape) {
+            dense_stage_local_preexpanded_ranks<<<shape.blocks, shape.threads, 0, static_cast<cudaStream_t>(stream)>>>(
+                args, owner_ends);
+        }));
 }
 
 extern "C" int mgbfs_segmented_compact_adjacent_weighted_rank_v1(
@@ -2319,10 +2511,10 @@ extern "C" int mgbfs_segmented_compact_adjacent_weighted_rank_v1(
         input->domain != mgbfs_bitmap_order_domain(input->degree))
         return int(cudaErrorInvalidValue);
     return launch_dense_rank_route<true>(*input, input->degree - 1, scratch, scratch_bytes,
-        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+        max_output_rows, stream, [&](cudaStream_t route_stream,
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
-            launch_adjacent_prepare<2, false, true>(
-                *input, blocks, route_stream, keys, origins, ids, owner_ends);
+            return launch_adjacent_prepare<2, false, true>(
+                *input, route_stream, keys, origins, ids, owner_ends);
         });
 }
 
@@ -2334,10 +2526,10 @@ extern "C" int mgbfs_segmented_compact_ordinal_weighted_rank_v1(
         input->domain != mgbfs_bitmap_order_domain(input->degree))
         return int(cudaErrorInvalidValue);
     return launch_dense_rank_route<true>(*input, generators, scratch, scratch_bytes,
-        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+        max_output_rows, stream, [&](cudaStream_t route_stream,
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
-            launch_ordinal_prepare(
-                *input, permutations, generators, owner_ends, blocks, route_stream, keys, origins, ids);
+            return launch_ordinal_prepare(
+                *input, permutations, generators, owner_ends, route_stream, keys, origins, ids);
         });
 }
 
@@ -2350,11 +2542,10 @@ extern "C" int mgbfs_segmented_compact_rotation_weighted_rank_v1(
         input->domain != (mgbfs_bitmap_order_domain(input->degree) >> even_domain))
         return int(cudaErrorInvalidValue);
     return launch_dense_rank_route<true>(*input, generators, scratch, scratch_bytes,
-        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+        max_output_rows, stream, [&](cudaStream_t route_stream,
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
-            launch_rotation_prepare(
-                *input, program, generators, even_domain != 0, owner_ends, blocks,
-                route_stream, keys, origins, ids);
+            return launch_rotation_prepare(
+                *input, program, generators, even_domain != 0, owner_ends, route_stream, keys, origins, ids);
         });
 }
 
@@ -2372,10 +2563,10 @@ extern "C" int mgbfs_segmented_compact_rotation_multiset_rank_route_v1(
         input->domain > mgbfs_bitmap_order_domain(input->degree) / 2)
         return int(cudaErrorInvalidValue);
     return launch_dense_rank_route<true>(*input, generators, scratch, scratch_bytes,
-        max_output_rows, stream, [&](uint32_t blocks, cudaStream_t route_stream,
+        max_output_rows, stream, [&](cudaStream_t route_stream,
                                     uint32_t* keys, uint32_t* origins, uint64_t* ids) {
-            launch_rotation_prepare<3, true>(
-                *input, program, generators, false, owner_ends, blocks, route_stream, keys, origins, ids,
+            return launch_rotation_prepare<3, true>(
+                *input, program, generators, false, owner_ends, route_stream, keys, origins, ids,
                 tail_counts, tail_symbols);
         });
 }
@@ -2433,8 +2624,8 @@ namespace {
 template<class Wire, bool Decode>
 __global__ void dense_rank_packet(uint32_t rows, uint32_t world, uint32_t owner,
                                   uint64_t owner_rows, GenericRouteRecord* records, Wire* wire) {
-    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
-         row += blockDim.x * gridDim.x) {
+    for (uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
+         row += uint64_t(blockDim.x) * gridDim.x) {
         if constexpr (Decode) {
             const uint64_t local = wire[row];
             const uint64_t id = local < owner_rows ? local * world + owner : UINT64_MAX;
@@ -2448,8 +2639,8 @@ __global__ void dense_rank_packet(uint32_t rows, uint32_t world, uint32_t owner,
 template<bool Decode>
 __global__ void dense_global_rank_packet(uint32_t rows, uint64_t domain,
                                          GenericRouteRecord* records, uint64_t* wire) {
-    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
-         row += blockDim.x * gridDim.x) {
+    for (uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
+         row += uint64_t(blockDim.x) * gridDim.x) {
         if constexpr (Decode) {
             const uint64_t rank = wire[row];
             records[row] = {rank < domain ? rank : UINT64_MAX, 0, 0, 0, 0, 0};
@@ -2457,6 +2648,25 @@ __global__ void dense_global_rank_packet(uint32_t rows, uint64_t domain,
             wire[row] = records[row].hash;
         }
     }
+}
+
+template<class Wire, bool Decode>
+cudaError_t launch_local_codec(uint32_t rows, uint32_t world, uint32_t owner,
+                               uint64_t owner_rows, GenericRouteRecord* records,
+                               void* payload, cudaStream_t stream) {
+    return launch_preparer(dense_rank_packet<Wire, Decode>, rows, [&](const EndpointLaunchV1& shape) {
+        dense_rank_packet<Wire, Decode><<<shape.blocks, shape.threads, 0, stream>>>(
+            rows, world, owner, owner_rows, records, static_cast<Wire*>(payload));
+    });
+}
+
+template<bool Decode>
+cudaError_t launch_global_codec(uint32_t rows, uint64_t domain, GenericRouteRecord* records,
+                                void* payload, cudaStream_t stream) {
+    return launch_preparer(dense_global_rank_packet<Decode>, rows, [&](const EndpointLaunchV1& shape) {
+        dense_global_rank_packet<Decode><<<shape.blocks, shape.threads, 0, stream>>>(
+            rows, domain, records, static_cast<uint64_t*>(payload));
+    });
 }
 
 }  // namespace
@@ -2471,17 +2681,10 @@ extern "C" int mgbfs_segmented_dense_rank_packet_v1(
     if (!rows) return 0;
     const uint64_t owner_rows = owner < domain ? 1 + (domain - 1 - owner) / world : 0;
     const auto stream = static_cast<cudaStream_t>(opaque_stream);
-    const auto blocks = std::min((rows + 255) / 256, 65535u);
-    if (id_bytes == 4) {
-        auto* wire = static_cast<uint32_t*>(payload);
-        if (decode) dense_rank_packet<uint32_t, true><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
-        else dense_rank_packet<uint32_t, false><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
-    } else {
-        auto* wire = static_cast<uint64_t*>(payload);
-        if (decode) dense_rank_packet<uint64_t, true><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
-        else dense_rank_packet<uint64_t, false><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
-    }
-    return int(cudaGetLastError());
+    const auto launch = id_bytes == 4
+        ? (decode ? launch_local_codec<uint32_t, true> : launch_local_codec<uint32_t, false>)
+        : (decode ? launch_local_codec<uint64_t, true> : launch_local_codec<uint64_t, false>);
+    return int(launch(rows, world, owner, owner_rows, records, payload, stream));
 }
 
 extern "C" int mgbfs_segmented_dense_global_rank_packet_v1(
@@ -2492,11 +2695,8 @@ extern "C" int mgbfs_segmented_dense_global_rank_packet_v1(
         return int(cudaErrorInvalidValue);
     if (!rows) return 0;
     const auto stream = static_cast<cudaStream_t>(opaque_stream);
-    const auto blocks = std::min((rows + 255) / 256, 65535u);
-    auto* wire = static_cast<uint64_t*>(payload);
-    if (decode) dense_global_rank_packet<true><<<blocks, 256, 0, stream>>>(rows, domain, records, wire);
-    else dense_global_rank_packet<false><<<blocks, 256, 0, stream>>>(rows, domain, records, wire);
-    return int(cudaGetLastError());
+    const auto launch = decode ? launch_global_codec<true> : launch_global_codec<false>;
+    return int(launch(rows, domain, records, payload, stream));
 }
 
 namespace {
