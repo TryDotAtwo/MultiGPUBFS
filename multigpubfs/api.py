@@ -518,7 +518,7 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
             yield compile_central_traversal(graph, check, selection_deadline, deadline), None
         if graph.action_kind == "matrix":
             check()
-            yield session_radix_layers(graph, check, session), None
+            yield session_radix_layers(graph, check, session, traversal=True), None
             check()
             yield MatrixBlockProductLayers.compile(graph, check=check, traversal=True), None
         from .affine_product import compile_affine_phase_product

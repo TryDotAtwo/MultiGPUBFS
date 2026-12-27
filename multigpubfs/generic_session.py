@@ -4,6 +4,7 @@ from pathlib import Path
 from .process_control import NativeGraphAdmissionError
 _active=None
 _NEAREST_CANCEL_GRACE_SECONDS=5
+_JOB_POLL_SECONDS=.001  # Existing resident file-IPC polling cadence.
 
 def _expected_plan_rejection(job):
  if job is None or getattr(job,'command',None) not in ('graph-plan','graph-local-plan'):return False
@@ -46,12 +47,26 @@ class Job:
  def __init__(self,worker,sequence):self.worker=worker;self.sequence=sequence;self.pid=worker.process.pid;self.returncode=None;self.response=None;self.command=None;self.receipt_log=None;self.log_offset=0;self.logged=False
  def poll(self):
   path=self.worker.root/f'response-{self.sequence:08}.json'
-  response=read_json(path) if self.returncode is None else None
-  if response is not None:
-   self.response=response
-   if self.response.get('schema')!=1 or self.response.get('sequence')!=self.sequence:raise RuntimeError('GENERIC_SESSION_RESPONSE_IDENTITY')
-   self.returncode=self.response.get('result',{}).get('exit_code',0) if self.response.get('ok') is True else 1
-  if self.returncode is None and self.worker.process.poll() is not None:self.returncode=self.worker.process.returncode or 1
+  if self.returncode is None:
+   response=read_json(path)
+   if response is None:
+    exited=self.worker.process.poll()
+    if exited is not None:
+     # The worker atomically renames its response before exiting on a fault.
+     # A first read may precede that rename. Exit is the final write barrier.
+     response=read_json(path)
+     if response is None:self.returncode=exited or 1
+   if response is not None:
+    if (not isinstance(response,dict) or type(response.get('schema')) is not int or response['schema']!=1
+        or type(response.get('sequence')) is not int or response['sequence']!=self.sequence):
+     raise RuntimeError('GENERIC_SESSION_RESPONSE_IDENTITY')
+    self.response=response
+    if response.get('ok') is True:
+     result=response.get('result')
+     if not isinstance(result,dict) or type(result.get('exit_code',0)) is not int:
+      raise RuntimeError('GENERIC_SESSION_RESPONSE_INVALID')
+     self.returncode=result.get('exit_code',0)
+    else:self.returncode=1
   if self.returncode is not None and self.receipt_log is not None and not self.logged:
    with (self.worker.root/'worker.log').open() as stream:
     stream.seek(self.log_offset);self.receipt_log.write(stream.read())
@@ -62,7 +77,7 @@ class Job:
   start=time.monotonic()
   while self.poll() is None:
    if timeout is not None and time.monotonic()-start>timeout:raise subprocess.TimeoutExpired('generic resident job',timeout)
-   time.sleep(.001)
+   time.sleep(_JOB_POLL_SECONDS)
   return self.returncode
  def phase(self):
   path=self.worker.root/f'phase-{self.sequence:08}.json'
@@ -84,6 +99,11 @@ class Worker:
   if self.job is not None and self.job.poll() is None:raise RuntimeError('GENERIC_SESSION_CONCURRENT_JOB')
   if self.process.poll() is not None or _job_failed(self.job):raise RuntimeError('GENERIC_SESSION_FAILED_NO_RESTART')
   job=Job(self,self.sequence);job.command=command
+  if command=='inventory' and self.sequence:
+   # Sequence zero owns startup, including failures before job publication.
+   # Later inventories must not attribute an old held-worker log to this job.
+   try:job.log_offset=(self.root/'worker.log').stat().st_size
+   except FileNotFoundError:pass
   path=self.root/f'job-{self.sequence:08}.json';tmp=path.with_suffix('.tmp')
   env=dict(env,MGBFS_JOB_PHASE_PATH=str(self.root/f'phase-{self.sequence:08}.json'),MGBFS_JOB_SEQUENCE=str(self.sequence),MGBFS_JOB_CANCEL_PATH=str(self.root/f'cancel-{self.sequence:08}'))
   tmp.write_text(json.dumps(dict(schema=1,sequence=self.sequence,command=command,args=args,env={k:v for k,v in env.items() if k.startswith(('MGBFS_','NCCL_'))})));os.replace(tmp,path)
@@ -97,6 +117,190 @@ class Worker:
    try:self.process.wait(timeout=10)
    except subprocess.TimeoutExpired:self.process.kill();self.process.wait(timeout=5)
   self.log.close()
+
+# Native field names from generic_session.rs, generic_pool.rs and native_fault.rs.
+# Evidence is a public projection. Never retain a free-form log line, native
+# message, filename or environment in the exception payload.
+_POOL_ACTIVATION_CALLS = {
+    "cudaSetDevice", "cudaDeviceGetDefaultMemPool", "cudaMemGetInfo", "cudaMemPoolSetAttribute",
+}
+_INVENTORY_CALLS = _POOL_ACTIVATION_CALLS | {
+    "mgbfs_generic_hardware_info", "generic_pool_sticky_error",
+    "cudaStreamSynchronize", "cudaMemPoolGetAttribute",
+}
+_INVENTORY_PHASES = {
+    "preparing", "control-thread-start", "control-thread-ready", "inventory-cudaSetDevice",
+    "inventory-cudaMemGetInfo", "inventory-hardware-info", "inventory-pool-accounting", "failed", "done",
+}
+_INVENTORY_CODES = {
+    "GENERIC_VRAM_RESERVE_BYTES", "GENERIC_VRAM_WARM_FLOOR_BYTES",
+    "GENERIC_SESSION_ENV", "GENERIC_SESSION_SEQUENCE", "GENERIC_SESSION_PATH_COMMAND",
+    "CUDA_LOADING_EXEC", "CUDA_LOADING_QUERY", "CUDA_LOADING_POLICY",
+}
+
+
+def _inventory_message(value):
+    """Decode only the terminal grammar, also used for a negative response."""
+    if not isinstance(value, str):
+        return {}
+    head, _, rest = value.partition(" ")
+    name = head.removesuffix(":")
+    if name in _INVENTORY_CODES:
+        return {"native_code": name}
+    import re
+    match = re.fullmatch(r"GENERIC_CUDA_(-?[0-9]+)", head)
+    if not match:
+        return {}
+    try:
+        code = int(match.group(1))
+    except ValueError:
+        return {}
+    if not -(1 << 31) <= code < (1 << 31) or not code:
+        return {}
+    detail = {"code": code, "native_code": f"GENERIC_CUDA_{code}"}
+    call = rest.partition(" ")[0].removeprefix("call=")
+    if call in _INVENTORY_CALLS:
+        detail["call"] = call
+    return detail
+
+
+def _inventory_fault(event, worker, sequence):
+    if not isinstance(event, dict):
+        return {}
+    code, call, phase = (event.get(key) for key in ("code", "call", "phase"))
+    if (type(code) is not int or not -(1 << 31) <= code < (1 << 31) or not code
+            or not isinstance(call, str) or call not in _INVENTORY_CALLS):
+        return {}
+    # Activation happens before native_fault::reset binds a rank and ordinal.
+    # In that one case identity comes from the per-worker directory.
+    if (sequence == 0 and call in _POOL_ACTIVATION_CALLS and phase == "preparing"
+            and event.get("rank") is None and event.get("device") is None
+            and str(event.get("source", "")).endswith("/generic_pool.rs")):
+        phase = "pool-activation"
+    elif event.get("rank") != worker.rank or event.get("device") != worker.device:
+        return {}
+    detail = {"code": code, "native_code": f"GENERIC_CUDA_{code}", "call": call}
+    if isinstance(phase, str) and (phase in _INVENTORY_PHASES or phase == "pool-activation"):
+        detail["phase"] = phase
+    return detail
+
+
+def _inventory_log(worker, sequence, offset):
+    """Read the failed job's bytes only, before temporary files are retired."""
+    fallback = {}
+    try:
+        with (worker.root / "worker.log").open("rb") as stream:
+            end = os.fstat(stream.fileno()).st_size
+            stream.seek(offset)
+            while stream.tell() < end:
+                line = stream.readline(end - stream.tell())
+                if not line:
+                    break
+                _, marker, payload = line.partition(b"MGBFS_NATIVE_ERROR ")
+                if not marker and (b": error while loading shared libraries: " in line
+                                   or b": symbol lookup error: " in line):
+                    fallback = dict(native_code="NATIVE_DYNAMIC_LINK_FAILURE", source="dynamic_loader")
+                try:
+                    event = json.loads(payload if marker else line)
+                except (ValueError, RecursionError):
+                    continue
+                if marker:
+                    detail = _inventory_fault(event, worker, sequence)
+                    if detail:
+                        return dict(detail, source="worker_log")
+                elif isinstance(event, dict) and event.get("status") == "ERROR":
+                    detail = _inventory_message(event.get("error"))
+                    if detail:
+                        fallback = dict(detail, source="terminal_log")
+    except OSError:
+        pass
+    return fallback
+
+
+def _inventory_failure(worker, job, reason):
+    sequence = job.sequence if job is not None else worker.sequence
+    exit_code = worker.process.poll()
+    row = dict(rank=worker.rank, device=worker.device, sequence=sequence,
+               reason=reason, exit_code=exit_code, source="process")
+    if exit_code is not None and exit_code < 0:
+        row["signal"] = -exit_code
+    if job is not None:
+        if isinstance(job.response, dict) and job.response.get("ok") is False:
+            row.update(_inventory_message(job.response.get("error")), source="response")
+        try:
+            phase = job.phase()
+        except (OSError, RuntimeError, ValueError, AttributeError, RecursionError):
+            phase = None
+        if (phase and phase.get("rank") == worker.rank and phase.get("device") == worker.device):
+            name = phase.get("phase")
+            if isinstance(name, str) and name in _INVENTORY_PHASES:
+                row["phase"] = name
+            detail = _inventory_fault(phase.get("native_error"), worker, sequence)
+            if detail:
+                row.update(detail, source="phase")
+                return row
+    if job is not None or sequence == 0:
+        row.update(_inventory_log(worker, sequence, job.log_offset if job is not None else 0))
+    return row
+
+
+def _inventory_error(failure, rows):
+    error = RuntimeError(f"{failure}: {json.dumps(rows, sort_keys=True)}")
+    error.inventory_failures = rows
+    return error
+
+
+def resident_inventory(workers, env, seconds, *, failure="GENERIC_SESSION_INVENTORY_FAILED"):
+    """One submission per worker. A stalled rank must not mask a failed peer."""
+    deadline = time.monotonic() + seconds
+    jobs = []
+    for worker in workers:
+        try:
+            jobs.append(worker.submit("inventory", [], env))
+        except RuntimeError as error:
+            if str(error) != "GENERIC_SESSION_FAILED_NO_RESTART" or worker.process.poll() is None:
+                raise
+            raise _inventory_error(failure, [_inventory_failure(worker, None, "EXIT_BEFORE_SUBMIT")]) from None
+
+    pending = list(jobs)
+    while pending:
+        waiting, failures = [], []
+        for job in pending:
+            reason = None
+            try:
+                status = job.poll()
+            except (ValueError, OSError, RecursionError):
+                reason = "UNREADABLE_RESPONSE"
+            except RuntimeError as error:
+                if str(error) not in ("GENERIC_SESSION_RESPONSE_IDENTITY", "GENERIC_SESSION_RESPONSE_INVALID"):
+                    raise
+                reason = str(error)
+            else:
+                if status is None:
+                    waiting.append(job)
+                elif status:
+                    reason = "EXIT_WITHOUT_RESPONSE" if job.response is None else "NEGATIVE_RESPONSE"
+                elif (type(job.response["result"].get("device")) is not int
+                      or job.response["result"]["device"] != job.worker.device):
+                    reason = "INVENTORY_DEVICE_MISMATCH"
+                elif job.worker.process.poll() is not None:
+                    reason = "EXIT_AFTER_RESPONSE"
+            if reason:
+                failures.append(_inventory_failure(job.worker, job, reason))
+        if failures:
+            raise _inventory_error(failure, failures)
+        if waiting:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # Preserve TimeoutExpired for API and resident retirement
+                # handlers. The original cause carries the structured data.
+                error = subprocess.TimeoutExpired("generic resident job", seconds)
+                error.inventory_failures = [_inventory_failure(job.worker, job, "TIMEOUT") for job in waiting]
+                raise error
+            time.sleep(min(_JOB_POLL_SECONDS, remaining))
+        pending = waiting
+    return [job.response["result"] for job in jobs]
+
 
 class Pool:
  def __init__(self,kind='generic',owner=None):
@@ -181,10 +385,8 @@ class Pool:
     self.identity=key
    except BaseException:self.close_workers();raise
  def inventory(self,native,devices,env,seconds):
-  self.select(native,devices,env);jobs=[w.submit('inventory',[],env) for w in self.workers];deadline=time.monotonic()+seconds
-  for job in jobs:
-   if job.wait(max(.001,deadline-time.monotonic())):raise RuntimeError('GENERIC_SESSION_INVENTORY_FAILED '+repr(job.response))
-  return [job.response['result'] for job in jobs]
+  self.select(native,devices,env)
+  return resident_inventory(self.workers,env,seconds)
  def close_workers(self):
   for worker in self.workers:(worker.root/'shutdown').touch()
   for worker in self.workers:worker.close()
@@ -367,17 +569,19 @@ def read_owner_pilot_inventory(selection, env, deadline, *, release_storage=Fals
   from .process_control import ProfileBudgetExpired
   raise ProfileBudgetExpired('AUTOTUNE_STARTUP_DEADLINE')
  try:
-  commands=('release-memory','inventory') if release_storage else ('inventory',)
-  for command in commands:
-   jobs=[worker.submit(command,[],env) for worker in workers]
+  if release_storage:
+   jobs=[worker.submit('release-memory',[],env) for worker in workers]
    for job in jobs:
     if job.wait(max(0.,deadline-.15-time.monotonic())):
-     raise RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED '+repr(job.response))
+     raise RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED')
+  return resident_inventory(workers,env,max(0.,deadline-.15-time.monotonic()),
+                            failure='OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED')
  except BaseException as error:
   survivors=invalidate_launch_group(selection,deadline)
   if not isinstance(error,Exception):raise
-  raise RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_UNHEALTHY pids='+repr(survivors)) from error
- return [job.response['result'] for job in jobs]
+  failure=RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_UNHEALTHY pids='+repr(survivors))
+  if hasattr(error,'inventory_failures'):failure.inventory_failures=error.inventory_failures
+  raise failure from error
 
 def launch(command,env,log,devices,*,_selection=None):
  if _active is None:

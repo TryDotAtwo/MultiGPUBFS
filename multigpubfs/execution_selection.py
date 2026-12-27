@@ -3544,7 +3544,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
-                     pressure_screen=None, retained_screen=None, screen_width=None,
+                     pressure_screen=None, retained_screen=None, screen_width=None, ready_counts=None,
                      capacity_screen=False, reference_storage=None,
                      hash_stop_supported=False, capacity_direct=None, route_batch=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
@@ -4880,6 +4880,28 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["comparison_excluded"] = "PULL_NOT_EXERCISED"
                 continue
             reports[candidate] = attempt
+            # A one-shot counts request has zero remaining traversal loss
+            # once a publishable exact answer exists. It need not prove a
+            # speed ordering. Preserve separate control requirements for
+            # adapting, archiving, caching or rating a recipe.
+            if (ready_counts is not None and complete and not held_contract
+                    and not attempt.get("comparison_excluded") and not previous
+                    and "external_trial" not in report and report.get("state_archive") is None
+                    and _seconds(attempt.get("native_seconds"))
+                    and admission_only_execution_eligible(candidate)):
+                pending = list(order[index + 1:])
+                proposed = dict(evidence, scope="FULL_BFS", requested_result_contract="LAYER_COUNTS",
+                                status="COMPLETION_FALLBACK_UNVERIFIED", speed_status="UNVERIFIED",
+                                completed_candidate=candidate, completed_candidate_geometry=geometry,
+                                completed_candidate_layer_sizes=list(sizes), matched_layer_sizes=list(sizes),
+                                matched_depth=len(sizes)-1, matched_states=sum(sizes),
+                                final_round_skipped="RETAINED_EXACT_COUNTS",
+                                screening_deferred_candidates=pending,
+                                pilot_value=dict(reason="ZERO_REMAINING_TRAVERSAL", selected=candidate,
+                                                 remaining_bfs_seconds=0., avoided_round=pending))
+                chosen, ready = finish(candidate, proposed)
+                if chosen == candidate and ready_counts(ready):
+                    return chosen, ready
             if (retained_screen is not None and complete and index + 1 < len(order)
                     and base in reports and len(reports) >= 2 and not leading
                     and not pressure_screen and not product_screen and not pull_cohort
@@ -6521,6 +6543,12 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                    pilot_directory=pilot_directory, save_all_states=save_all_states, capture_archive=capture_archive,
                    capture_counts=capture_counts, direct_enumerated=direct_enumerated, reference_prefix=reference_prefix)
     started = monotonic()
+    # Only the caller owning the immutable output may close the decision.
+    # A benchmark callback with measurements alone is not a result holder.
+    if (preset == "balanced" and not save_all_states and not admitted_fallback
+            and capture_counts is not None and retained_counts is not None
+            and pilot_depth is None):
+        options["ready_counts"] = retained_counts
     # An explicit capacity comparison must retain the other measured
     # arms even if the first launch happens to exhaust the graph.
     if preset == "maxmemory" and not save_all_states and pilot_depth is not None and len(candidates) > 1:
@@ -7137,6 +7165,14 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         graph, finalists, preset, deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),
     )
+    if final.get("final_round_skipped") == "RETAINED_EXACT_COUNTS":
+        for trial in screening["attempts"]:
+            prior = trial.get("layer_sizes") or trial.get("checkpoint_layer_sizes")
+            if prior:
+                _check_prefix(tuple(final["matched_layer_sizes"]), True, tuple(prior), trial.get("scope") == "FULL_BFS")
+        return selected, dict(final, candidates=list(candidates), screening=screening, final_round=final,
+                              attempts=[*screening["attempts"], *final["attempts"]],
+                              seconds=monotonic() - started)
     if final.get("final_round_skipped") in (_EXTERNAL_RECOVERY, _EXTERNAL_ARCHIVE_RECOVERY, "COMPLETE_FIXED_DOMAIN"):
         return selected, dict(final, candidates=list(candidates), screening=screening, final_round=final,
                               attempts=[*screening["attempts"], *final["attempts"]],
