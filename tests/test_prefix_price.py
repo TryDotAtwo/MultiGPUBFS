@@ -78,3 +78,29 @@ def test_information_ceiling_prices_only_discarded_comparisons():
     assert price(1000)["depth"] > 4
     attempts[1].pop("matched_commit_blocks")
     assert price(sum(sizes))["depth"] > 4
+
+
+def test_shared_rank_bound_prices_a_hash_incumbent(monkeypatch, tmp_path):
+    from time import monotonic
+    from multigpubfs import GraphDefinition, execution_selection as selector
+
+    graph = GraphDefinition.matrix(2, 1, [([2, 0, 0, 1], 128), ([2, 1, 0, 1], 128)], [0, 1])
+    clock = [monotonic()]
+    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
+    # A synthetic timing stream with one cheap incumbent and expensive restart.
+    def launch(key, path, depth, deadline, **kw):
+        clock[0] += 10
+        duration = 1. if key == "current" else 2.
+        return dict(status="INCOMPLETE", reason="PROFILE_LAYER_LIMIT",
+                    layer_sizes=[1]+[2**i for i in range(depth)], bfs_seconds=duration,
+                    layer_committed_seconds=[duration*i/depth for i in range(depth+1)])
+
+    domains = {"ranked_dense": 128}
+    _, result = selector.choose_execution(
+        graph, ["current", "other", "ranked_dense"], "balanced", clock[0]+500, launch,
+        pilot_directory=tmp_path, reference_prefix=dict(layer_sizes=[1, 1, 2, 4], stop="WORK_LIMIT"),
+        dense_domains=domains)
+    screen = result.get("screening", result)
+    bound = screen["followup_budget"]["opportunity"]
+    assert bound["anchor"] == "current" and bound["domain"] == 128
+    assert "current" not in domains

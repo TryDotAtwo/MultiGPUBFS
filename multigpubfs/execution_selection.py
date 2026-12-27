@@ -7275,7 +7275,11 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"):
         from .pilot_value import rank_challengers
 
-        opportunity = _replay_opportunity(screening["attempts"], dense_domains, winner=winner,
+        # Every admitted injective rank codec bounds the same reachable
+        # states, even when the timing leader stores them in a hash table.
+        # Keep this local to pricing. Never claim a fixed allocation for it.
+        pricing_domains = {winner: domain_floor} if domain_floor is not None else {}
+        opportunity = _replay_opportunity(screening["attempts"], pricing_domains, winner=winner,
                                            matched=screening.get("matched_layer_sizes"))
         if opportunity is not None and not fixed_orbits:
             # With no completed result, each finalist owes a fresh wall.
@@ -7295,7 +7299,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         slot = available / slots if slots else 0.
         scores = rank_challengers(screening["attempts"], winner, optional,
                                   screening.get("matched_layer_sizes"), slot,
-                                  domain=(dense_domains or {}).get(winner))
+                                  domain=domain_floor)
         if scores:
             # Keep the measured order if either the phase model or frontier
             # growth changes the preference. Both trials can hit the same cap.
