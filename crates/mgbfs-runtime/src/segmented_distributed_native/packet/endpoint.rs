@@ -545,6 +545,27 @@ impl Dispatch {
         }
     }
 
+    // During an active comparison there is no single unfiltered control
+    // to price against the distinct filtered radix ABI. An untouched host
+    // phase is possible when this range cannot make a private owner claim.
+    pub(super) fn incumbent(&self) -> Option<(&'static str, Option<u32>)> {
+        let s = self.state.borrow();
+        let d = &s.delivery.round;
+        if s.round.phase != Phase::Fixed
+            || s.round.verify_selection
+            || !(d.phase == Phase::Fixed || (d.phase == Phase::Host && d.issued == 0))
+        {
+            return None;
+        }
+        let route = match (self.partition.is_some(), d.selected) {
+            (true, false) => "radix",
+            (true, true) => "counting",
+            (false, false) => "endpoint",
+            (false, true) => "endpoint_claim",
+        };
+        Some((route, Some(s.round.widths.incumbent)))
+    }
+
     pub(super) fn claimed(&self, slot: usize) -> bool {
         self.partition.is_none() && self.state.borrow().delivery.round.slot[slot]
     }
@@ -737,7 +758,9 @@ impl Dispatch {
             return Err("SEGMENT_PACKET_ENDPOINT_WIDTH_MISMATCH".into());
         }
         let supplied = self.scheduled().then_some(schedule);
-        s.round.widths.accept(geometry, full_sample, work, supplied)?;
+        s.round
+            .widths
+            .accept(geometry, full_sample, work, supplied)?;
         *s.calls.entry(geometry.threads).or_default() += 1;
         s.last = geometry;
         if applied {
