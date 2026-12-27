@@ -3368,15 +3368,21 @@ def test_adjacent_path_histogram_factors_local_interleaving_at_large_domain():
 
 
 def test_interleaved_path_work_budget_declines_before_allocating_histograms(monkeypatch):
-    from math import factorial
+    from collections import Counter
+    from math import factorial, prod
 
-    from multigpubfs import workload_geometry
+    from multigpubfs import structural_storage, workload_geometry
 
-    def unexpected(*args):
+    def unexpected(*args, **kwargs):
         pytest.fail("unbounded interleaved path DP allocation")
 
     monkeypatch.setattr(workload_geometry, "_interleaved_suffix_histograms", unexpected)
     start = [*range(15), 0]
+    # Every count vector has a suffix histogram. Leave space for the
+    # index alone, but none of the lists to which those entries point.
+    slots = prod(count + 1 for count in Counter(start).values())
+    available = slots * structural_storage.ProofStorage.pointer
+    monkeypatch.setattr(structural_storage, "inventory", lambda: {"available_bytes": available})
     generators = []
     for left in range(len(start) - 1):
         move = list(range(len(start)))

@@ -319,10 +319,9 @@ def _unused_before(occurrences, consumed, position):
                           for indices, count in zip(occurrences, consumed))
 
 
-def _interleaved_suffix_histograms(path, strides, slots, keep_paths, check=None):
+def _interleaved_suffix_histograms(path, strides, slots, keep_paths, storage):
     """Count inversions internal to the unused suffix for every count vector."""
-    storage = ProofStorage(check)
-    storage.fits(slots * (storage.pointer + getsizeof([]) + storage.pointer))
+    check = storage.check
     progress = ProofProgress(check)
     histograms = [None] * slots
     histograms[-1] = [1]
@@ -375,7 +374,12 @@ def _path_histograms(paths, keep_paths, check=None):
     sizes = _path_layer_polynomial(counts, check=check)
     for index, (strides, slots) in interleaved.items():
         path = paths[index]
-        histogram, maxima = _interleaved_suffix_histograms(path, strides, slots, keep_paths, check=check)
+        # Every count vector retains a nonempty list until the root is
+        # complete. Check the table, headers and one coefficient per row
+        # before entering the DP, even for a counts-only request.
+        storage.refresh()
+        storage.fits(slots * (storage.pointer + getsizeof([]) + storage.pointer))
+        histogram, maxima = _interleaved_suffix_histograms(path, strides, slots, keep_paths, storage)
         sizes = _convolve_layers(sizes, histogram, check)
         if keep_paths:
             paths[index] = replace(path, maximum=len(histogram) - 1, strides=strides, suffix_maxima=maxima)
@@ -2762,9 +2766,13 @@ class IndependentPermutationLayers(_IndependentProductLayers):
             return None
         if any(isinstance(factor, _ProjectedCounts) for factor in components):
             return _ComposedPermutationLayers(start, tuple(components), tuple(sizes), sum(sizes))
-        if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
-            # The standalone mixed-factor recognizer delegates this class
-            # to CyclicTranslationLayers. Session dispatch admits either.
+        # For disjoint position orbits the local phases already are
+        # independent coordinates in product order. A joint phase chart
+        # adds information only when a label couples several orbits.
+        if (any(coupled for _, _, coupled in projected)
+                and all(isinstance(factor, _CyclicPermutationFactor) for factor in components)):
+            # The standalone recognizer delegates coupled rotations to
+            # CyclicTranslationLayers. Session dispatch admits either.
             if not (paths_only or traversal):
                 return None
             # Prefer the joint direct rank when it can be proved. Its failure

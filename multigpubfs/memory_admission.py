@@ -302,6 +302,9 @@ class DenseTraversalRecipe:
     pull_grouping: tuple[int, int, int] | None = None
     route_geometry: Literal["requested", "balanced"] = "requested"
     owner_layout: Literal["cyclic", "mixed-rank-interval"] = "cyclic"
+    # A distinct direct implementation, only when the same native program
+    # cannot be installed on the canonical basis. Never a missing timing.
+    unrepresentable_control: str | None = None
 
     def evidence(self):
         evidence = {
@@ -336,6 +339,8 @@ class DenseTraversalRecipe:
                 if self.expansion == "xor-pull-auto":
                     actual = "XOR_GROUPED_PULL_AUTO" if self.grouped_pull else "XOR_PULL_AUTO"
             proposal = None if self.proposal is None else dict(self.proposal, actual_generation=actual)
+            if self.unrepresentable_control is not None and proposal is not None:
+                proposal["unavailable_control"] = self.unrepresentable_control
             evidence.update(coordinate_plan=self.candidate,
                             coordinate_request_digest=(sha256(self.request.encode("utf-8")).hexdigest()
                                                        if self.request is not None else None),
@@ -443,6 +448,8 @@ def _normal_geometry_recipe(recipe):
         control=None if recipe.control is None else recipe.control + suffix,
         execution_control=None if recipe.execution_control is None else recipe.execution_control + suffix,
         coordinate_control=None if recipe.coordinate_control is None else recipe.coordinate_control + suffix,
+        unrepresentable_control=(None if recipe.unrepresentable_control is None
+                                 else recipe.unrepresentable_control + suffix),
     )
 
 
@@ -505,6 +512,30 @@ DENSE_COORDINATE_CODECS = (CYCLIC_PHASE_COORDINATES, PRIME_PHASE_COORDINATES,
 DENSE_COORDINATE_RECIPES = {
     key: recipe for codec in DENSE_COORDINATE_CODECS for key, recipe in coordinate_dense_recipes(codec).items()
 }
+
+
+def _standalone_layout_templates(recipes):
+    """Register identities separately so the matched comparison graph stays strict."""
+    for plan in recipes.values():
+        if (not plan.coordinates.canonical_candidate or plan.operator is None
+                or plan.expansion != "push" or plan.route_geometry != "requested"):
+            continue
+        original = recipes[plan.coordinate_control]
+        # A two-bit frontier still needs its own three-bit control on this
+        # same Q, subject to the existing per-rank capacity refusal rules.
+        color = None
+        if original.control:
+            suffix = original.control[len(original.coordinates.candidate):]
+            color = plan.coordinates.candidate + suffix + "_standalone"
+        standalone = replace(plan, candidate=plan.candidate + "_standalone", control=color,
+                             unrepresentable_control=plan.coordinate_control, coordinate_control=None)
+        yield standalone
+        yield _normal_geometry_recipe(standalone)
+
+
+DENSE_COORDINATE_RECIPES.update({
+    plan.candidate: plan for plan in _standalone_layout_templates(DENSE_COORDINATE_RECIPES)
+})
 DENSE_COORDINATE_PULL_CONTROLS = {
     key: recipe.execution_control for key, recipe in DENSE_COORDINATE_RECIPES.items()
     if recipe.execution_control is not None
@@ -1399,6 +1430,30 @@ def _affine_generation_catalog(codec, certificate, capabilities, env):
     return programs, excluded
 
 
+def affine_program_barrier(operator, canonical, installed):
+    """Prove that this decoder cannot emit an equivalent program before Q.
+
+    A deadline, an unmeasured control or an inventory estimate proves nothing
+    here. Recompute the actual native choice including its auto tie break.
+    """
+    if not installed or installed.get("mode") not in ("binary-delta-rows-v1", "prime-delta-rows-v1"):
+        return None
+    before = _coordinate_generation_description(operator, canonical)
+    if before is None:
+        return None
+    if before["program_words"] > AFFINE_PROGRAM_WORDS:
+        reason = "AFFINE_GENERATION_PROGRAM_LIMIT"
+    elif operator not in _AFFINE_DELTA_DECODERS and before["mode"] == "tagged-affine-v1":
+        # Older auto decoders can only emit tagged for this original action.
+        # Workers with explicit mode support use the separate delta key.
+        reason = "AFFINE_AUTO_DECODER_MODE_MISMATCH"
+    else:
+        return None
+    return dict(reason=reason, operator=operator.key, canonical_mode=before["mode"],
+                canonical_words=before["program_words"], maximum_words=AFFINE_PROGRAM_WORDS,
+                installed_mode=installed["mode"], installed_words=installed["program_words"])
+
+
 def _binary_coordinate_pull_available(certificate, domain, world, capabilities, env, archive):
     if (archive or "MGBFS_DENSE_XOR_PULL" in env
             or affine_binary_program(certificate).get("mode") != "xor-masks-v1"):
@@ -1628,8 +1683,12 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
         rank_nodes=topology[1] if topology else None,
         check=_coordinate_analysis_check(deadline, "AFFINE_OWNER_ANALYSIS_DEADLINE"),
     )
-    if canonical is None:
-        return canonical
+    # An oversized canonical transition table says nothing about the number
+    # of nonzeros after conjugation. Never skip a legal decoder because all
+    # canonical programs failed, e.g. a local launch without materialization.
+    if canonical is None and not any(_affine_decoder_available(op, capabilities, env)
+                                     for op in (AFFINE_BINARY_GENERATION, AFFINE_SPARSE_GENERATION)):
+        return None
     layout_status = {}
     layout = _automatic_affine_layout(
         graph, preset, codec, coordinates, certificate, capabilities, env, ranks,
@@ -1643,6 +1702,17 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
             diagnostics["plans_excluded"][f"{codec.candidate}_layout"] = layout_status
     if layout is None:
         return canonical
+    if canonical is None:
+        # Only independently proved plans can replace a missing canonical
+        # catalog. A failed measurement or admission cannot create one.
+        legal = [arm for arm in (layout, *layout.alternatives) if arm.recipe.unrepresentable_control]
+        if not legal:
+            return None
+        if diagnostics is not None:
+            diagnostics.update(status="CANDIDATE", reason="AFFINE_LAYOUT_PROGRAM_FEASIBLE",
+                               rank_domain=coordinates.domain, native_admission_required=True,
+                               candidate_recipes={arm.recipe.candidate: arm.recipe.evidence() for arm in legal})
+        return replace(legal[0], alternatives=tuple(legal[1:]))
     return replace(canonical, alternatives=(*canonical.alternatives, layout, *layout.alternatives))
 
 
@@ -1766,7 +1836,7 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
             # identical transformed coordinates *and* matching control arms.
             transform = tuple(map(tuple, plan.recipe.certificate["layout"]["transform"]))
             for arm in (plan, *plan.alternatives):
-                key = (transform, arm.recipe.coordinate_control)
+                key = (transform, arm.recipe.coordinate_control or arm.recipe.unrepresentable_control)
                 if key in seen:
                     status["candidate_recipes"].pop(arm.recipe.candidate)
                     continue
@@ -2130,6 +2200,10 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                                              actual_generation="MIXED_PHASE_PUSH"))
             raw.append((interval, interval.lower(memory)))
     programs, generation_exclusions = _affine_generation_catalog(codec, certificate, capabilities, env)
+    barriers = {}
+    if codec.canonical_candidate is not None:
+        canonical = certificate["layout"]["canonical"]
+        barriers = {op: affine_program_barrier(op, canonical, program) for op, program in programs.items()}
     for template in templates.values():
         if template.operator is None or template.owner_layout != "cyclic":
             continue
@@ -2149,6 +2223,15 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
                     or min(owner_rows) < 2048 or grouping is None):
                 unavailable[template.candidate] = {"status": "EXCLUDED", "reason": "BINARY_GROUPED_PULL_UNAVAILABLE"}
                 continue
+        if (barrier := barriers.get(template.operator)) is not None and template.expansion == "push":
+            standalone = DENSE_COORDINATE_RECIPES[template.candidate + "_standalone"]
+            unavailable[template.candidate] = dict(status="EXCLUDED", reason=barrier["reason"],
+                                                   canonical_control=template.coordinate_control,
+                                                   standalone_candidate=standalone.candidate)
+            template = replace(standalone, certificate=certificate, request=request, compilation=compilation,
+                               proposal=dict(proposal, canonical_program_barrier=barrier,
+                                             requires_matched_canonical_pilot=False,
+                                             measured_speed_status="UNVERIFIED"))
         plan = replace(template, logical_owners=tuple(owners), operator_certificate=program,
                        pull_grouping=grouping)
         candidate = plan.lower(memory)
@@ -2229,8 +2312,12 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         # the small-capacity route queue. Reuse its certified semantic program
         # and let live native admission compare both complete working sets.
         raw += [(_normal_geometry_recipe(plan), candidate) for plan, candidate in raw]
-        unavailable.update((key + "_normal_geometry", dict(reason))
-                           for key, reason in tuple(unavailable.items()))
+        for key, reason in tuple(unavailable.items()):
+            normal = dict(reason)
+            if "standalone_candidate" in normal:
+                normal["standalone_candidate"] += "_normal_geometry"
+                normal["canonical_control"] += "_normal_geometry"
+            unavailable[key + "_normal_geometry"] = normal
     plans, refused = [], unavailable
     for plan, candidate in raw:
         # A different logical seed can place the extra rounded word on a

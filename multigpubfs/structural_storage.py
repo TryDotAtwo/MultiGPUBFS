@@ -2,7 +2,8 @@
 
 from functools import wraps
 from struct import calcsize
-from time import get_clock_info, monotonic, perf_counter
+import time
+from time import get_clock_info, perf_counter
 from sys import getsizeof, maxsize
 
 from .host_memory import inventory
@@ -61,8 +62,10 @@ def optional_proof(compiler):
     return guarded
 
 
-def timed_check(check, deadline, *, selection_deadline=None):
-    """Expose the actual remaining seconds to a recognizer, keeping hard stops."""
+def timed_check(check, deadline, *, selection_deadline=None, query_clock=None):
+    """Read each deadline on the same clock that issued it."""
+    if query_clock is None:
+        query_clock = time.perf_counter
     if deadline is None and selection_deadline is None:
         return check
 
@@ -72,11 +75,12 @@ def timed_check(check, deadline, *, selection_deadline=None):
     def remaining():
         values = []
         if deadline is not None:
-            values.append(deadline - perf_counter())
+            values.append(deadline - query_clock())
         if selection_deadline is not None:
-            values.append(selection_deadline - monotonic())
+            values.append(selection_deadline - time.monotonic())
         return min(values)
 
+    checked.progress_clock = query_clock
     checked.remaining_seconds = remaining
     return checked
 
@@ -98,7 +102,8 @@ class ProofProgress:
         self.check = check
         self.remaining = getattr(check, "remaining_seconds", None)
         if self.remaining is not None:
-            self.start = perf_counter()
+            self.clock = getattr(check, "progress_clock", perf_counter)
+            self.start = self.clock()
             self.completed = 0
             self.best = None
 
@@ -108,7 +113,7 @@ class ProofProgress:
         if not pending or self.remaining is None:
             return
         self.completed += completed
-        now = perf_counter()
+        now = self.clock()
         elapsed = now - self.start
         if self.completed and elapsed > self.resolution:
             rate = (elapsed - self.resolution) / self.completed

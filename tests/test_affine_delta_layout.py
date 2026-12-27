@@ -325,3 +325,132 @@ def test_forced_program_limit_is_physical_and_never_turns_into_tagged(binary):
     assert rejected[op] == dict(status="EXCLUDED", reason="AFFINE_GENERATION_PROGRAM_LIMIT",
                                 program_words=policy.AFFINE_PROGRAM_WORDS + 3,
                                 maximum_words=policy.AFFINE_PROGRAM_WORDS)
+
+
+def _local_receipt(arm, layers):
+    plan = arm.recipe
+    rank = dict(bitmap_domain=arm.rank_domain, bitmap_coordinate_codec=plan.coordinates.receipt_codec,
+                bitmap_affine_coordinates=plan.certificate, product_route_generators=len(plan.certificate["move_linear"]),
+                dense_local_direct_rank=True, dense_local_direct_action="mixed", remote_records_sent=0,
+                bitmap_frontier="dense", resident_codec="dense-ranked-v1", bitmap_owner_rows=arm.rank_domain,
+                bitmap_owner_page=0, bitmap_logical_owner=0, bitmap_storage_bits_per_state=3,
+                bitmap_storage_bytes=24 * ((arm.rank_domain + 63) // 64))
+    rank[plan.operator.receipt_field] = plan.operator_certificate
+    return dict(world=1, segment_memory_by_rank=[rank], status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                layer_sizes=layers)
+
+
+def test_program_limit_can_be_crossed_before_any_canonical_kernel_is_available():
+    from multigpubfs import execution_selection as selection
+
+    graph = _actions(2, 21, extra_labels=True)
+    # The prime-sparse decoder is the only available direct implementation;
+    # a local launch cannot materialize. A second rank permits materialization
+    # but still cannot make an oversized canonical program executable.
+    caps = {policy.BITMAP_AFFINE_BINARY_ABI: False, policy.BITMAP_AFFINE_DELTA_ABI: True}
+    for world in (1, 2):
+        arms = _catalog(graph, world, features=caps)
+        direct = [arm for arm in arms.values() if arm.recipe.generation == "direct"]
+        assert direct
+        assert any(arm.recipe.generation == "materialized" for arm in arms.values()) == (world > 1)
+        arm = direct[0]
+        plan = arm.recipe
+        assert plan.operator == policy.AFFINE_SPARSE_DELTA_GENERATION
+        assert plan.coordinate_control is None and plan.unrepresentable_control not in arms
+        assert selection.admission_only_execution_eligible(plan.candidate)
+        assert plan.candidate not in selection._comparison_controls(tuple(arms))
+        certificate = plan.certificate
+        before = certificate["layout"]["canonical"]
+        assert policy.affine_sparse_program(before, require_delta=True) is None
+        assert policy.affine_tagged_program_bytes(before) > policy.AFFINE_PROGRAM_WORDS * 8
+        barrier = plan.evidence()["coordinate_proposal"]["canonical_program_barrier"]
+        assert barrier["reason"] == "AFFINE_GENERATION_PROGRAM_LIMIT"
+        assert barrier["canonical_words"] > policy.AFFINE_PROGRAM_WORDS >= barrier["installed_words"]
+        assert plan.operator_certificate["original_generators"] == graph.generator_count
+        if world == 1:
+            rank = _local_receipt(arm, [])["segment_memory_by_rank"][0]
+            phase = selection._coordinate_recipe_evidence(
+                dict(world=1, segment_memory_by_rank=[rank]), arm.rank_domain, plan.evidence(), candidate=plan.candidate)
+            assert phase["generation"] == "local-mixed"
+
+
+def test_old_auto_mode_barrier_preserves_exact_result_without_a_layout_speed_claim():
+    from copy import deepcopy
+    from time import monotonic
+    from multigpubfs import execution_selection as selection
+
+    # M = I + J over GF(2) has rank-one displacement but every coefficient
+    # changes. A full set of independent translations gives a nontrivial
+    # reference BFS. A single image axis suffices to encode all changed rows.
+    width = 8
+    moves = []
+    for digit in range(width):
+        rows = [[int(i != j) for j in range(width)] + [int(i == digit)] for i in range(width)]
+        rows.append([0] * width + [1])
+        moves.append(([v for row in rows for v in row], 2))
+    graph = GraphDefinition.matrix(width + 1, 1, moves, [0] * width + [1])
+    arms = _catalog(graph, 1)
+    arm = next(arm for arm in arms.values() if arm.recipe.unrepresentable_control
+               and arm.recipe.operator == policy.AFFINE_SPARSE_GENERATION)
+    key = arm.recipe.candidate
+    recipe = arm.recipe.evidence()
+    barrier = recipe["coordinate_proposal"]["canonical_program_barrier"]
+    assert barrier["reason"] == "AFFINE_AUTO_DECODER_MODE_MISMATCH"
+    assert barrier["canonical_mode"] == "tagged-affine-v1" and barrier["installed_mode"] == "prime-delta-rows-v1"
+    assert arm.recipe.unrepresentable_control not in arms
+    layers = list(map(len, graph.exact_layers(arm.rank_domain)))
+    report = _local_receipt(arm, layers)
+    check = selection._coordinate_recipe_evidence
+    phase = check(report, arm.rank_domain, recipe, candidate=key)
+    assert phase is not None
+
+    # The actual selector consumes the standalone kernel with no invented
+    # canonical timing. The test harness supplies exact counts and a receipt.
+    def launch(candidate, _target, _depth, _deadline):
+        if candidate == key:
+            return dict(report, bfs_seconds=1.)
+        return dict(report, segment_memory_by_rank=[{}], bfs_seconds=2.)
+
+    winner, decision = selection.choose_execution(
+        graph, ("ranked_dense", key), "balanced", monotonic() + 3, launch,
+        dense_domains={key: arm.rank_domain}, dense_recipes={key: recipe},
+    )
+    assert winner == key, (decision["status"], [(r["candidate"], r.get("reason")) for r in decision["attempts"]])
+    assert key not in decision.get("coordinate_layout_comparisons", {})
+    assert selection.confirms_execution(decision, report)
+    assert decision["production_layout_feasibility"] == barrier
+    assert decision["production_direct_rank_confirmed"] and decision["speed_status"] == "UNVERIFIED"
+    missing = deepcopy(report)
+    del missing["segment_memory_by_rank"][0][arm.recipe.operator.receipt_field]
+    with pytest.raises(RuntimeError, match="AFFINE_STANDALONE_EXECUTION_MISMATCH"):
+        selection.confirms_execution(decision, missing)
+    assert not selection.confirms_execution(dict(decision, coordinate_layout_comparisons={key: {}}), report)
+    # Even jointly changing the recorded recipe and every rank's receipt
+    # must fail. Swap two distinct biases of the same support size.
+    altered = deepcopy(recipe)
+    proof = altered["coordinate_certificate"]
+    biases = proof["move_deltas"]
+    i, j = next((i, j) for i in range(width) for j in range(i)
+                if biases[i] != biases[j] and sum(biases[i]) == sum(biases[j]))
+    biases[i], biases[j] = biases[j], biases[i]
+    wrong = deepcopy(report)
+    wrong["segment_memory_by_rank"][0]["bitmap_affine_coordinates"] = proof
+    assert arm.recipe.operator_certificate == policy.affine_sparse_program(proof)
+    assert check(wrong, arm.rank_domain, altered, candidate=key) is None
+    assert check(report, arm.rank_domain, dict(recipe, coordinate_request_digest="0" * 64), candidate=key) is None
+    altered = deepcopy(recipe)
+    altered["coordinate_proposal"]["canonical_program_barrier"]["canonical_words"] += 1
+    assert check(report, arm.rank_domain, altered, candidate=key) is None
+
+    # A new ABI can force the same sparse mode on both sides. Merely
+    # omitting its canonical measurement must not create a standalone plan.
+    modern = _catalog(graph, 1, features={policy.BITMAP_AFFINE_DELTA_ABI: True})
+    matched = next(a for a in modern.values() if a.recipe.coordinate_control
+                   and a.recipe.operator == policy.AFFINE_SPARSE_DELTA_GENERATION)
+    assert matched.recipe.coordinate_control in modern
+    assert not selection.admission_only_execution_eligible(matched.recipe.candidate)
+    assert not any(a.recipe.unrepresentable_control for a in modern.values())
+    forged = matched.recipe.evidence()
+    alias = matched.recipe.candidate + "_standalone"
+    forged.update(coordinate_control=None, coordinate_plan=alias, coordinate_proposal=recipe["coordinate_proposal"])
+    assert check(_local_receipt(matched, layers), matched.rank_domain, forged, candidate=alias) is None
