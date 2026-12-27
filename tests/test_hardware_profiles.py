@@ -41,7 +41,10 @@ class HardwareProfiles(unittest.TestCase):
   self.assertGreater(decision['value']['overhead_seconds'],9000)
   independent=profile_offer([costly],dict(next_map,transport='parent'),float('inf'))
   self.assertNotIn('value',independent)
-  self.assertEqual(independent['reason'],'COLD_INDEPENDENT_CONTRAST')
+  self.assertFalse(independent['probe'])
+  self.assertEqual(independent['reason'],'NO_NET_INDEPENDENT_VALUE')
+  self.assertTrue(changed['probe'])
+  self.assertFalse(profile_offer([pilot],dict(next_map,transport='parent'),3)['probe'])
   self.assertFalse(profile_offer([dict(pilot,status='COMPLETE')],next_map,60)['probe'])
  def test_commit_evidence_uses_inputs_and_phase_reset(self):
   from multigpubfs.hardware_profiles import matched_choice
