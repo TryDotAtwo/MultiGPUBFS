@@ -1,4 +1,4 @@
-//! Per-rank endpoint launch decisions on useful, count-checked tiles.
+//! Per-rank product route decisions on useful, count-checked tiles.
 //! A range belongs to one layer, producer, program, owner and batch.
 //! No performance evidence crosses a range, retry or sender-filter trial.
 use super::{c_void, DenseProductRankArgs, Instant, Result, RouteTiming, Stream};
@@ -68,6 +68,76 @@ type ScheduleLaunch = unsafe extern "C" fn(
     *mut Geometry,
     *const c_void,
 ) -> i32;
+
+// Optional ABI. Older libraries continue through their original radix
+// route. One invocation owns all passes up to the ordered output queue.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PartitionInfo {
+    scan_bytes: u64,
+    available_bytes: u64,
+    tiles: u32,
+    cells: u32,
+    eligible: u32,
+    active: u32,
+}
+const _: [(); 32] = [(); std::mem::size_of::<PartitionInfo>()];
+
+type PartitionLaunch = unsafe extern "C" fn(
+    *const DenseProductRankArgs,
+    *const u64,
+    u32,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+    *const Schedule,
+    *mut Geometry,
+    u32,
+    *mut PartitionInfo,
+) -> i32;
+
+#[derive(Default)]
+struct PartitionStats {
+    last_full: PartitionInfo,
+    radix: Geometry,
+    counting: Geometry,
+    radix_calls: u64,
+    counting_calls: u64,
+    no_workspace: u64,
+}
+
+impl PartitionStats {
+    fn record(&mut self, info: PartitionInfo, shape: Geometry, full: bool) {
+        if full {
+            self.last_full = info;
+        }
+        if info.eligible == 0 {
+            self.no_workspace += 1;
+        }
+        if info.active != 0 {
+            self.counting = shape;
+            self.counting_calls += 1;
+        } else {
+            self.radix = shape;
+            self.radix_calls += 1;
+        }
+    }
+
+    fn report(&self, trial: &Delivery) -> serde_json::Value {
+        serde_json::json!({
+            "scope": "product_queues_with_interior_buckets",
+            "radix_launches": self.radix_calls, "radix_last": self.radix.record(),
+            "counting_launches": self.counting_calls, "counting_last": self.counting.record(),
+            "workspace_fallbacks": self.no_workspace,
+            "last_full_tiles_per_label": self.last_full.tiles, "cells": self.last_full.cells,
+            "required_bytes": self.last_full.scan_bytes,
+            "available_bytes": self.last_full.available_bytes,
+            "crossovers": trial.comparisons, "promotions": trial.promotions,
+            "last_offer": trial.offer, "last_comparison": trial.decision,
+        })
+    }
+}
 
 #[derive(Default)]
 struct Widths {
@@ -185,6 +255,8 @@ struct Pending {
     start: Instant,
     host_cost: u64,
     geometry: Geometry,
+    work: u32,
+    partitioned: bool,
 }
 
 #[derive(Default)]
@@ -192,7 +264,8 @@ struct State {
     round: Round,
     timers: [Option<RouteTiming>; 2],
     pending: [Option<Pending>; 2],
-    direct: Direct,
+    delivery: Delivery,
+    partition: PartitionStats,
     calls: std::collections::BTreeMap<u32, u64>,
     observed: u64,
     comparisons: u64,
@@ -234,13 +307,14 @@ struct Handling {
     cross: [u64; CROSS.len()],
     clocks: u64,
     local_control: u64,
-    fused: bool,
+    selected: bool,
+    unavailable: bool,
     slot: [bool; 2],
     pending: [Option<(Instant, usize)>; 2],
 }
 
 #[derive(Default)]
-struct Direct {
+struct Delivery {
     round: Handling,
     tiles: u64,
     local: u64,
@@ -249,11 +323,13 @@ struct Direct {
     promotions: u64,
     decision: Option<serde_json::Value>,
     join_ns: u64,
+    offer: Option<serde_json::Value>,
 }
 
-impl Direct {
-    // Compare complete work up to delivery. A route-only event would
-    // incorrectly treat the extra work done by the fused kernel as loss.
+impl Delivery {
+    // Issue through delivery includes histogram clear, generation, scan
+    // or radix, capacity validation, scatter and the packet consumer.
+    // A route-only event could also penalize work done by a fused claim.
     fn start(&mut self, slot: usize, eligible: bool, calibration: bool) -> (bool, bool) {
         let r = &mut self.round;
         r.slot[slot] = false;
@@ -274,12 +350,20 @@ impl Direct {
             r.issued += 1;
             r.clocks = r.clocks.max(elapsed(stamp));
         } else {
-            r.slot[slot] = r.fused;
+            r.slot[slot] = r.selected;
         }
         (r.slot[slot], calibration || blocked)
     }
 
-    fn delivered(&mut self, slot: usize, local: u64, winners: u32, available: u64, eager: bool) {
+    fn delivered(
+        &mut self,
+        slot: usize,
+        local: u64,
+        winners: u32,
+        available: u64,
+        eager: bool,
+        partition: bool,
+    ) {
         let r = &mut self.round;
         if r.slot[slot] {
             self.tiles += 1;
@@ -296,9 +380,12 @@ impl Direct {
             r.local_control += local;
             r.clocks = r.clocks.max(elapsed(end));
             if i + 1 == SUPPORT {
-                // One marginal count publication per layer. Until observed,
-                // budget a complete measured tile as its cost scenario.
-                let join = if self.join_ns == 0 {
+                // A counting scatter has no separate count publication.
+                // For a fused claim, budget a measured tile until the first
+                // marginal publication has been observed on this rank.
+                let join = if partition {
+                    0
+                } else if self.join_ns == 0 {
                     r.span[0].max(r.span[1])
                 } else {
                     self.join_ns
@@ -306,26 +393,40 @@ impl Direct {
                 let n = CROSS.len() as u64;
                 let deploy = available.saturating_sub(n + u64::from(eager));
                 let clocks = r.clocks.saturating_mul(n).saturating_mul(2);
-                r.phase =
-                    if r.local_control > 0 && passes(r.span, deploy, clocks.saturating_add(join)) {
-                        Phase::Cross
-                    } else {
-                        Phase::Fixed
-                    };
+                let cost = clocks.saturating_add(join);
+                let approved = (partition || r.local_control > 0) && passes(r.span, deploy, cost);
+                if partition {
+                    let (gain, charge) = offer(r.span, deploy, cost);
+                    self.offer = Some(serde_json::json!({
+                        "model": "empirical_timing_endpoints",
+                        "control_ns": r.span, "deployable_full_tiles": deploy,
+                        "expected_gain_ns": gain, "expected_charge_ns": charge,
+                        "approved": approved,
+                    }));
+                }
+                r.phase = if approved { Phase::Cross } else { Phase::Fixed };
                 r.issued = 0;
             }
         } else if r.phase == Phase::Cross {
             r.cross[i] = ns;
             if i + 1 == CROSS.len() {
-                r.fused = available != 0 && choose_challenger(r.cross);
+                r.selected = available != 0 && choose_challenger(r.cross);
                 r.phase = Phase::Fixed;
                 self.comparisons += 1;
-                self.promotions += u64::from(r.fused);
-                self.decision = Some(serde_json::json!({
-                    "scope": "issue_through_delivery_with_pipeline",
-                    "control_ns": r.span, "abba_ns": r.cross, "selected_direct": r.fused,
-                    "remaining_unissued_full_tiles": available,
-                }));
+                self.promotions += u64::from(r.selected);
+                self.decision = Some(if partition {
+                    serde_json::json!({
+                        "scope": "issue_through_delivery_with_pipeline",
+                        "control_ns": r.span, "abba_ns": r.cross, "selected_counting": r.selected,
+                        "remaining_unissued_full_tiles": available,
+                    })
+                } else {
+                    serde_json::json!({
+                        "scope": "issue_through_delivery_with_pipeline",
+                        "control_ns": r.span, "abba_ns": r.cross, "selected_direct": r.selected,
+                        "remaining_unissued_full_tiles": available,
+                    })
+                });
             }
         }
     }
@@ -335,6 +436,7 @@ pub(super) struct Dispatch {
     launch: Launch,
     schedule: Option<ScheduleLaunch>,
     claim: Option<ClaimLaunch>,
+    partition: Option<PartitionLaunch>,
     state: RefCell<State>,
 }
 
@@ -383,7 +485,7 @@ impl Geometry {
 }
 
 impl Dispatch {
-    pub(super) fn resolve() -> Option<Self> {
+    pub(super) fn resolve(interior: bool) -> Option<Self> {
         let symbol = unsafe {
             libc::dlsym(
                 libc::RTLD_DEFAULT,
@@ -402,30 +504,49 @@ impl Dispatch {
                 b"mgbfs_segmented_endpoint_schedule_v1\0".as_ptr().cast(),
             )
         };
+        let partition = if interior {
+            let symbol = unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    b"mgbfs_segmented_product_partition_v1\0".as_ptr().cast(),
+                )
+            };
+            if symbol.is_null() {
+                return None;
+            }
+            Some(unsafe { std::mem::transmute::<*mut c_void, PartitionLaunch>(symbol) })
+        } else {
+            None
+        };
         (!symbol.is_null()).then(|| Self {
+            partition,
             schedule: (!schedule.is_null())
                 .then(|| unsafe { std::mem::transmute::<*mut c_void, ScheduleLaunch>(schedule) }),
-            claim: (!claim.is_null())
+            claim: (!interior && !claim.is_null())
                 .then(|| unsafe { std::mem::transmute::<*mut c_void, ClaimLaunch>(claim) }),
             launch: unsafe { std::mem::transmute::<*mut c_void, Launch>(symbol) },
             state: RefCell::default(),
         })
     }
 
+    fn scheduled(&self) -> bool {
+        self.schedule.is_some() || self.partition.is_some()
+    }
+
     pub(super) fn reset(&self, enabled: bool, retry: bool) {
         let mut s = self.state.borrow_mut();
         s.pending = [None, None];
         s.round = Round::default();
-        s.direct.round = Handling::default();
+        s.delivery.round = Handling::default();
         s.restarts += u64::from(retry);
         if enabled {
             s.round.phase = Phase::Host;
-            s.direct.round.phase = Phase::Host;
+            s.delivery.round.phase = Phase::Host;
         }
     }
 
     pub(super) fn claimed(&self, slot: usize) -> bool {
-        self.state.borrow().direct.round.slot[slot]
+        self.partition.is_none() && self.state.borrow().delivery.round.slot[slot]
     }
 
     pub(super) fn delivered(
@@ -436,30 +557,39 @@ impl Dispatch {
         available: u64,
         eager: bool,
     ) {
-        self.state
-            .borrow_mut()
-            .direct
-            .delivered(slot, local, winners, available, eager);
+        self.state.borrow_mut().delivery.delivered(
+            slot,
+            local,
+            winners,
+            available,
+            eager,
+            self.partition.is_some(),
+        );
     }
 
     pub(super) fn note_publication(&self, started: Instant) {
-        self.state.borrow_mut().direct.join_ns = elapsed(started);
+        self.state.borrow_mut().delivery.join_ns = elapsed(started);
     }
 
     pub(super) fn report(&self) -> serde_json::Value {
         let s = self.state.borrow();
-        serde_json::json!({
-            "launches_by_threads": s.calls, "full_profile": self.schedule.is_some(),
+        let mut report = serde_json::json!({
+            "launches_by_threads": s.calls, "full_profile": self.scheduled(),
             "gpu_observations": s.observed, "crossovers": s.comparisons,
             "promotions": s.promotions, "retries": s.restarts,
             "last_launch": s.last.record(), "last_comparison": s.decision,
             "direct": {
-                "available": self.claim.is_some(), "tiles": s.direct.tiles,
-                "local_rows": s.direct.local, "winners": s.direct.winners,
-                "crossovers": s.direct.comparisons, "promotions": s.direct.promotions,
-                "last_comparison": s.direct.decision, "last_join_ns": s.direct.join_ns,
+                "available": self.claim.is_some(), "tiles": s.delivery.tiles,
+                "local_rows": s.delivery.local, "winners": s.delivery.winners,
+                "crossovers": s.delivery.comparisons, "promotions": s.delivery.promotions,
+                "last_comparison": s.delivery.decision, "last_join_ns": s.delivery.join_ns,
             },
-        })
+        });
+        if self.partition.is_some() {
+            report["direct"] = serde_json::json!({"available": false});
+            report["partition"] = s.partition.report(&s.delivery);
+        }
+        report
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -479,8 +609,14 @@ impl Dispatch {
         claim: Option<Claim>,
     ) -> Result<()> {
         let mut s = self.state.borrow_mut();
-        let eligible = full > 0 && self.claim.is_some() && claim.is_some();
-        let (fuse, calibration) = s.direct.start(slot, eligible, calibration);
+        let partition = self.partition.is_some();
+        let legal = if partition {
+            !s.delivery.round.unavailable
+        } else {
+            self.claim.is_some() && claim.is_some()
+        };
+        let eligible = full > 0 && legal;
+        let (alternate, calibration) = s.delivery.start(slot, eligible, calibration);
         let r = &s.round;
         let n = match r.phase {
             Phase::Host | Phase::Control => SUPPORT,
@@ -494,10 +630,7 @@ impl Dispatch {
         let timed = probing && r.phase != Phase::Host;
         let stamp = probing.then(Instant::now);
         let full_sample = full > 0 && !calibration;
-        let schedule = s
-            .round
-            .widths
-            .prepare(self.schedule.is_some(), full_sample, cross);
+        let schedule = s.round.widths.prepare(self.scheduled(), full_sample, cross);
         let wide = schedule.threads != 0 && schedule.threads != s.last.compact;
 
         if timed {
@@ -509,8 +642,28 @@ impl Dispatch {
         let mut host_cost = stamp.map_or(0, elapsed);
         let mut geometry = Geometry::default();
         let started = probing.then(Instant::now);
-        let status = if let Some(schedule_fn) = self.schedule {
-            let claim_ptr: *const c_void = if fuse {
+        // A change of partitioning or of local claiming starts with its own
+        // resource-derived width. Width comparisons start only after that
+        // decision, so no timing crosses algorithm or allocation boundaries.
+        let mut info = PartitionInfo::default();
+        let status = if let Some(partition_fn) = self.partition {
+            unsafe {
+                partition_fn(
+                    product,
+                    ends,
+                    mixed.into(),
+                    scratch,
+                    bytes,
+                    rows,
+                    stream.ptr,
+                    &schedule,
+                    &mut geometry,
+                    alternate.into(),
+                    &mut info,
+                )
+            }
+        } else if let Some(schedule_fn) = self.schedule {
+            let claim_ptr: *const c_void = if alternate {
                 (claim.as_ref().unwrap() as *const Claim).cast()
             } else {
                 std::ptr::null()
@@ -529,7 +682,7 @@ impl Dispatch {
                     claim_ptr,
                 )
             }
-        } else if fuse {
+        } else if alternate {
             unsafe {
                 (self.claim.unwrap())(
                     product,
@@ -562,15 +715,29 @@ impl Dispatch {
         if status != 0 {
             return Err(format!("SEGMENT_PACKET_ENDPOINT_LAUNCH_{status}"));
         }
+        let mut work = product.base.parents;
+        if partition {
+            if info.active != u32::from(alternate) {
+                return Err("SEGMENT_PACKET_PARTITION_CHANGED".into());
+            }
+            if full > 0 && info.eligible == 0 {
+                // The CUDA fallback ran the exact control. Its timing
+                // cannot qualify a variant that does not fit this geometry.
+                s.delivery.round = Handling {
+                    unavailable: true,
+                    ..Handling::default()
+                };
+            }
+            if info.active != 0 {
+                work = work.min(info.tiles.saturating_mul(geometry.warp));
+            }
+            s.partition.record(info, geometry, full > 0);
+        }
         if schedule.threads != 0 && schedule.threads != geometry.threads {
             return Err("SEGMENT_PACKET_ENDPOINT_WIDTH_MISMATCH".into());
         }
-        s.round.widths.accept(
-            geometry,
-            full_sample,
-            product.base.parents,
-            self.schedule.map(|_| schedule),
-        )?;
+        let supplied = self.scheduled().then_some(schedule);
+        s.round.widths.accept(geometry, full_sample, work, supplied)?;
         *s.calls.entry(geometry.threads).or_default() += 1;
         s.last = geometry;
         if applied {
@@ -595,6 +762,8 @@ impl Dispatch {
                 start,
                 host_cost,
                 geometry,
+                work,
+                partitioned: info.active != 0,
             });
         }
         Ok(())
@@ -613,7 +782,7 @@ impl Dispatch {
         let Some(p) = s.pending[slot].take() else {
             return Ok(());
         };
-        if p.geometry.compact == p.geometry.wide && self.schedule.is_none() {
+        if p.geometry.compact == p.geometry.wide && !self.scheduled() {
             s.round.phase = Phase::Fixed;
             s.pending = [None, None];
             return Ok(());
@@ -666,7 +835,8 @@ impl Dispatch {
                     "incumbent": old, "challenger": other,
                     "tried_in_range": r.widths.tested, "blocks_per_sm_by_warps": r.widths.active,
                     "chosen_threads": selected,
-                    "chosen_blocks": (1 + (parents - 1) / selected).min(p.geometry.max_grid),
+                    "chosen_blocks": (1 + (p.work - 1) / selected).min(p.geometry.max_grid),
+                    "counting_partition": p.partitioned,
                 });
                 r.widths.incumbent = selected;
                 r.verify_selection = true;

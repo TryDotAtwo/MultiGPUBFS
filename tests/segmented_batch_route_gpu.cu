@@ -2,6 +2,7 @@
 // exact metadata, queue counts, tails, mapped owners, and bounded overflow.
 #include "generic_route.h"
 #include "permutation_bitmap.cuh"
+#include "product_partition.cuh"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
@@ -230,7 +231,116 @@ static void boundary_wide_sender_filter_collision() {
  C(cudaFree(records)); C(cudaFree(device_edges)); C(cudaFree(device_permutations)); C(cudaFree(device_parents));
 }
 
+// One physical device is sufficient to validate the producer. The
+// logical bins deliberately span more than one warp. A tail and duplicate
+// labels must preserve exactly the same order as stable sort by queue.
+static void product_partition() {
+    constexpr uint32_t p = 11, digits = 5, labels = 3, world = 3, owner = 1;
+    constexpr uint32_t shards = 11, buckets = world * shards, parents = 32769;
+    constexpr uint64_t high = p * p * p * p, domain = p * high;
+    constexpr uint32_t rows = parents * labels;
+    std::vector<uint64_t> indices(parents), program{UINT64_MAX, p, digits, labels};
+    std::vector<uint32_t> mapping{2, 0, 1};
+    for (uint32_t i = 0; i < parents; ++i) indices[i] = parents - i - 1;
+    for (uint32_t g = 0; g < labels; ++g) {
+        for (uint32_t i = 0; i < digits; ++i)
+            program.push_back(g && i == digits - 1);
+        for (uint32_t i = 0; i < digits; ++i)
+            for (uint32_t j = 0; j < digits; ++j)
+                program.push_back(i == j || (g && i == digits - 1 && j == 0));
+    }
+    auto begin = [](uint32_t rank) {
+        return rank * (domain / world) + std::min<uint64_t>(rank, domain % world);
+    };
+    std::vector<std::vector<uint64_t>> oracle(buckets);
+    for (uint32_t g = 0; g < labels; ++g) {
+        for (uint64_t parent : indices) {
+            uint64_t x = begin(owner) + parent;
+            // Identity, then the same affine shear and offset twice.
+            if (g) x = x % high + ((x / high + x % p + 1) % p) * high;
+            uint32_t dest = 0;
+            while (dest + 1 < world && begin(dest + 1) <= x) ++dest;
+            const uint64_t id = (x - begin(dest)) * world + dest;
+            uint64_t h = id;
+            h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+            const uint32_t low = uint32_t(h ^ (h >> 31));
+            const uint32_t shard = uint32_t((uint64_t(low) * shards) >> 32);
+            oracle[mapping[dest] * shards + shard].push_back(id);
+        }
+    }
+    auto* ids = alloc<uint64_t>(parents);
+    auto* action = alloc<uint64_t>(program.size());
+    auto* map = alloc<uint32_t>(world);
+    auto* counts = alloc<uint32_t>(buckets);
+    auto* error = alloc<uint32_t>(1);
+    auto* output = alloc<GenericRouteRecord>(rows);
+    upload(ids, indices);
+    upload(action, program);
+    upload(map, mapping);
+    size_t bytes = 0;
+    C(static_cast<cudaError_t>(mgbfs_segmented_batch_route_scratch_bytes(rows, buckets, &bytes)));
+    auto* scratch = alloc<uint8_t>(bytes);
+    DenseProductRankArgs product{{ids, map, domain, begin(owner+1)-begin(owner), parents,
+        digits, world, owner, shards, rows, mgbfs_bitmap_mixed_rank_interval, counts, error, output},
+        action, labels};
+    auto run = [&](uint32_t requested, uint32_t capacity, uint32_t batch) {
+        C(cudaMemset(output, 0xff, rows * sizeof(GenericRouteRecord)));
+        C(cudaMemset(error, 0, sizeof(uint32_t)));
+        product.base.parents = batch;
+        product.base.queue_capacity = capacity;
+        EndpointScheduleV1 schedule{};
+        EndpointLaunchV1 shape{};
+        ProductPartitionV1 info{};
+        C(static_cast<cudaError_t>(mgbfs_segmented_product_partition_v1(
+            &product, nullptr, 1, scratch, bytes, rows, nullptr, &schedule, &shape, requested, &info)));
+        CHECK(shape.warp && shape.threads && shape.threads % shape.warp == 0 && shape.blocks);
+        CHECK(info.active == uint32_t(requested && batch == parents));
+        if (info.active) {
+            CHECK(info.eligible && info.cells <= rows && info.scan_bytes <= info.available_bytes);
+            CHECK(uint64_t(info.tiles) * shape.warp < parents);
+        }
+        uint32_t status;
+        C(cudaMemcpy(&status, error, sizeof(status), cudaMemcpyDeviceToHost));
+        CHECK(status == uint32_t(capacity == 1));
+        std::vector<GenericRouteRecord> result(rows);
+        C(cudaMemcpy(result.data(), output, rows * sizeof(GenericRouteRecord), cudaMemcpyDeviceToHost));
+        if (capacity == 1) {
+            for (const auto& record : result) CHECK(record.hash == UINT64_MAX);
+            return;
+        }
+        std::vector<uint32_t> sizes(buckets);
+        C(cudaMemcpy(sizes.data(), counts, buckets * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        uint32_t pos = 0;
+        for (uint32_t i = 0; i < buckets; ++i) {
+            if (batch == parents) {
+                CHECK(sizes[i] == oracle[i].size());
+                for (uint64_t id : oracle[i]) {
+                    const GenericRouteRecord expected{id, 0, 0, 0, 0, 0};
+                    CHECK(std::memcmp(&expected, &result[pos++], sizeof(expected)) == 0);
+                }
+            } else {
+                pos += sizes[i];
+            }
+        }
+        CHECK(pos == batch * labels);
+    };
+    run(0, rows, parents);
+    run(1, 1, parents);
+    run(1, rows, parents);
+    run(1, rows, buckets - 1);  // No room for even one count cell per bucket and label.
+    C(cudaFree(scratch)); C(cudaFree(output)); C(cudaFree(error)); C(cudaFree(counts));
+    C(cudaFree(map)); C(cudaFree(action)); C(cudaFree(ids));
+}
+
 int main(int argc, char** argv){int devices=0;const auto discovered=cudaGetDeviceCount(&devices);
+ if(argc==2&&std::strcmp(argv[1],"--product-partition-only")==0){
+  if(discovered==cudaErrorNoDevice)return 77;
+  C(discovered);
+  if(!devices)return 77;
+  product_partition();
+  puts("PRODUCT_PARTITION_PASS");return 0;
+ }
  if(argc==2&&std::strcmp(argv[1],"--wide-collision-only")==0){
   if(discovered==cudaErrorNoDevice)return 77;
   C(discovered);
