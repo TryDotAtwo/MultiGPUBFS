@@ -13,7 +13,7 @@ from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_WIDE_ABI,
                                coordinate_environment_keys,
                                LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalMemory, bounded_hash_available,
                                mixed_rank_requires_wide_abi)
-from .preset_policy import _PHYSICAL_BASELINE_TOLERANCE, maxmemory_slowdown_limit
+from .preset_policy import _PHYSICAL_BASELINE_TOLERANCE
 from .process_control import ProfileBudgetExpired, profile_budget, profile_remaining, profile_response_timeout, query
 from .profile_registry import _MIXED_INTERVAL_LAYOUT
 
@@ -463,7 +463,7 @@ def registry_run_receipt(status, expected, report, *, graph=None, output=None):
     ))
     if (matches and network_matches and report.get("status") == "COMPLETE"
             and status.get("capacity_comparison", {}).get("guarded_selected_peak_vram_bytes") is not None):
-        receipt["capacity_slowdown_status"] = "MEASURED_FULL_BFS_HISTORICAL_BOUND"
+        receipt["capacity_slowdown_status"] = "MEASURED_FULL_BFS_HISTORICAL_RATIO"
     return receipt
 
 
@@ -707,14 +707,12 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                             and (not comparable or max(guard[1]) > _PHYSICAL_BASELINE_TOLERANCE)):
                         continue
                     charged = guard[0] if guard is not None else max(profile["peak_vram_bytes_by_rank"])
-                    limit = maxmemory_slowdown_limit(peak, charged if comparable else None)
-                    if ((candidate is baseline or charged < peak)
-                            and profile["bfs_seconds"] <= fastest * limit):
-                        memory_candidates.append((charged, profile["bfs_seconds"], candidate, guard, limit))
+                    if candidate is baseline or charged < peak:
+                        memory_candidates.append((charged, profile["bfs_seconds"], candidate, guard))
                 memory_candidates.sort(key=lambda row: row[:2])
                 status = {"status": "NO_COMPATIBLE_PROFILE"}
                 baseline_recipe = recipe
-                for _, _, item, guard, limit in memory_candidates:
+                for _, _, item, guard in memory_candidates:
                     if item is baseline:
                         recipe = baseline_recipe
                         break
@@ -753,7 +751,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     "selected_peak_vram_bytes": selected_peak,
                     "guarded_selected_peak_vram_bytes": guard[0] if guard is not None else None,
                     "baseline_drift_bytes_by_rank": guard[1] if guard is not None else None,
-                    "slowdown_limit": limit,
+                    "slowdown_limit": None,
                 }
                 status["historical_network_by_rank"] = historical_network
             profile_remaining()

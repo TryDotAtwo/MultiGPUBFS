@@ -2064,17 +2064,14 @@ def test_compact_carousel_requires_matched_one_slot_control(control_has_shape, g
     peak = 700 if pinned else 900
     selected, comparison = select_capacity(peak)
     expected_reference = COMPACT_CAROUSEL_ARM if pinned else "current"
-    assert selected == ("capacity_default" if pinned else expected_reference)
+    assert selected == "capacity_default"
     assert comparison["balanced_reference"] == expected_reference
     assert comparison["balanced_reference_scope"] == "MATCHED_PILOT_COHORT"
     assert comparison["public_balanced_slowdown_status"] == "UNVERIFIED"
     candidate = next(row for row in comparison["attempts"] if row["candidate"] == "capacity_default")
     assert candidate["slowdown_vs_balanced"] == (6.0 if pinned else 2.0)
-    assert candidate["slowdown_limit"] == (10 if pinned else 4)
-    if not pinned:
-        assert candidate["shared_balanced_recipe_refusal"] == {
-            "candidate": COMPACT_CAROUSEL_ARM, "slowdown": 6.0, "limit": 4.0,
-        }
+    assert candidate["slowdown_limit"] is None
+    assert "shared_balanced_recipe_refusal" not in candidate
 
 
 def test_compact_hash_pilots_share_one_batch_and_owner_weights(monkeypatch, tmp_path):
@@ -2441,7 +2438,7 @@ def test_execution_selection_rejects_wrong_layers_beyond_cpu_prefix():
                                     "physical_devices_by_rank", "physical_baseline_bytes_by_rank",
                                     "physical_work_identity", "work-contract", "work-boundary", "unfinished-work",
                                     "truncated-ranks"])
-def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halved(missing):
+def test_maxmemory_requires_physical_peaks_and_reports_time_independently(missing):
     settings = {
         "generic": (1.0, [1200, 1100]),
         "partial_saving": (5.0, [700, 650]),
@@ -2469,7 +2466,7 @@ def test_maxmemory_requires_physical_peaks_and_applies_ten_times_only_when_halve
     if missing is None:
         assert selected == "half_peak"
         assert evidence["status"] == "MEASURED"
-        assert [row["slowdown_limit"] for row in evidence["attempts"]] == [4, 4, 10]
+        assert [row["slowdown_limit"] for row in evidence["attempts"]] == [None, None, None]
     else:
         assert selected == "generic"
         if missing == "unfinished-work":
@@ -2709,8 +2706,8 @@ def test_maxmemory_retains_measured_balanced_if_no_compatible_lower_peak(drift):
 
 
 @pytest.mark.parametrize(("compact_peak", "winner", "slowdown_limit", "status"), [
-    (1600, "current", 4, "MEASURED"),
-    (700, "compact", 10, "MEASURED"),
+    (1600, "current", None, "MEASURED"),
+    (700, "compact", None, "MEASURED"),
 ])
 def test_maxmemory_uses_balanced_prefix_winner_for_slowdown(compact_peak, winner, slowdown_limit, status):
     measurements = {"current": (10.0, 1400), "marginally_faster": (9.5, 3000), "compact": (60.0, compact_peak)}
@@ -2760,7 +2757,8 @@ def test_maxmemory_uses_heavy_balanced_winner_but_compares_whole_prefix_peaks_an
 
     balanced, baseline = choose("balanced")
     selected, evidence = choose("maxmemory")
-    assert balanced == selected == evidence["balanced_reference"] == "ranked"
+    assert balanced == evidence["balanced_reference"] == "ranked"
+    assert selected == "compact"
     assert baseline["heavy_window_checkpoints"] == [depth - 2, depth]
     assert evidence["scope"] == baseline["scope"] == "MATCHED_PREFIX"
     assert evidence["balanced_reference_work"] == {
@@ -2768,10 +2766,10 @@ def test_maxmemory_uses_heavy_balanced_winner_but_compares_whole_prefix_peaks_an
         "expansion_checkpoints": baseline["heavy_window_checkpoints"],
     }
     assert evidence["timing_basis"] == "commit_seconds"
-    assert evidence["status"] == "NO_ADMISSIBLE_MEMORY_GAIN"
+    assert evidence["status"] == "MEASURED"
     compact = next(row for row in evidence["attempts"] if row["candidate"] == "compact")
     assert compact["slowdown_vs_balanced"] == pytest.approx(60.0 / 11.0)
-    assert compact["slowdown_limit"] == 4.0
+    assert compact["slowdown_limit"] is None
 
 
 @pytest.mark.parametrize("stamped, depth_gap", [(False, 0), (True, 0), (True, 2)])
@@ -4386,7 +4384,7 @@ def test_wide_maxmemory_keeps_matched_references_and_gives_a_deferred_arm_a_slot
     assert clock[0] <= budget and evidence["status"] == "MEASURED"
     assert evidence["balanced_reference"] == fastest
     assert evidence["scope"] == ("FULL_BFS" if full else "MATCHED_PREFIX")
-    assert selected == (challenger if challenger_peak == 450 else memory)
+    assert selected == challenger
     observed = [key for key, _ in calls]
     if budget == 25.0:
         assert observed == list(candidates[:4])
@@ -4402,10 +4400,10 @@ def test_wide_maxmemory_keeps_matched_references_and_gives_a_deferred_arm_a_slot
         {baseline, fastest, memory} if full else set()
     )
     challenger_report = next(row for row in final["attempts"] if row["candidate"] == challenger)
-    assert challenger_report["slowdown_limit"] == (10 if challenger_peak == 450 else 4)
+    assert challenger_report["slowdown_limit"] is None
 
 
-@pytest.mark.parametrize("peak,win,compare_tmpfs", [(450, True, False), (451, False, False), (450, True, True)])
+@pytest.mark.parametrize("peak,win,compare_tmpfs", [(450, True, False), (451, True, False), (450, True, True)])
 def test_maxmemory_uses_spare_final_slots_for_distinct_cold_placements(monkeypatch, peak, win, compare_tmpfs):
     from multigpubfs import execution_selection
     from multigpubfs.memory_admission import COLD_HISTORY_ARM, COLD_HISTORY_REDUCED_ARMS, TMPFS_HISTORY_ARM
@@ -4470,7 +4468,7 @@ def test_maxmemory_uses_spare_final_slots_for_distinct_cold_placements(monkeypat
     assert evidence["scope"] == "FULL_BFS" and evidence["balanced_reference"] == fastest
     attempt = next(row for row in evidence["final_round"]["attempts"] if row["candidate"] == folded)
     assert attempt["generator_counts"] == [12, 4] and all(row["rows"] for row in attempt["cold_history_by_rank"])
-    assert attempt["slowdown_limit"] == (10 if win else 4)
+    assert attempt["slowdown_limit"] is None
     assert selected == (ram if compare_tmpfs else folded if win else memory)
 
 
@@ -4791,7 +4789,7 @@ def test_maxmemory_checks_two_bit_storage_against_the_same_rank_plan(issue, inte
         assert evidence["dense_mixed_interval_color_comparison"] == "MATCHED_CONTROL_UNAVAILABLE"
         return
     if refused_control:
-        accepted = compact_seconds <= slowdown_limit
+        accepted = compact_peak < 1024
         assert selected == (compact if accepted else "base")
         assert evidence["status"] == ("MEASURED" if accepted else "NO_ADMISSIBLE_MEMORY_GAIN")
         assert evidence["balanced_reference"] == "base"
