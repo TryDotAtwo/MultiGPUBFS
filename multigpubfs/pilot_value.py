@@ -117,7 +117,7 @@ def _replay_cost_basis(times, split, depth, work):
     return slope, max(0., total - slope * work[depth]) / depth
 
 
-def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds):
+def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds, *, only=None):
     """Value a *decision* on a known layer curve, charging every fresh control.
 
     The unknown Y is the challenger/leader duration ratio for the new
@@ -169,7 +169,7 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
         if more <= 0:
             continue
         for challenger in finalists:
-            if leader == challenger:
+            if leader == challenger or (only is not None and challenger != only):
                 continue
             values = {}
             for name, count, start in scenarios:
