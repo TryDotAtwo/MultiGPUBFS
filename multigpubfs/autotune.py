@@ -860,22 +860,47 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
   # Unsupported definitions/topologies remain on the general exact backend.
   if specialized_eligible:
    from .specialized import admit_specialized,run_specialized
-   if max_seconds-(time.monotonic()-started)>=15:
+   def specialist_time():
+    now=time.monotonic()
+    left=max_seconds-(now-started)
+    return left if budget_deadline is None else min(left,budget_deadline-now)
+
+   def specialist_offer(mode,peer):
+    layout=dict(specialized_mode=mode,specialized_transport=peer)
+    return profile_offer(pilots,layout,specialist_time())
+
+   # Price the first feasible contrast before paying for peer discovery.
+   first=specialist_offer('HASH','HOST_SIZED_NCCL')
+   trial_decisions.append(dict(first,candidate='specialized-discovery'))
+   if first['probe']:
     from .transport import select_peer_transport
-    transport_decision=select_peer_transport(native,env,selected,Path(temporary)/'peer-capability',request=env.get('MGBFS_PEER_TRANSPORT','auto'),seconds=max_seconds-(time.monotonic()-started))
+    discovery=time.monotonic()
+    transport_decision=select_peer_transport(native,env,selected,Path(temporary)/'peer-capability',request=env.get('MGBFS_PEER_TRANSPORT','auto'),seconds=specialist_time())
     peer_options=['HOST_SIZED_NCCL']
     if transport_decision['selected']=='NCCL_LSA':peer_options.append('NCCL_LSA')
     for mode,backend,peer in [(mode,backend,peer) for peer in peer_options for mode,backend in [('HASH','shard_ab_hash'),('SORT_MERGE','shard_ab_sort_merge')]]:
-     remaining=max_seconds-(time.monotonic()-started)
-     if remaining<15:break
+     label=backend+'-'+peer
+     offer=specialist_offer(mode,peer)
+     trial_decisions.append(dict(offer,candidate=label))
+     if not offer['probe']:continue
+     layout=offer['layout']
      candidate_env=dict(env,MGBFS_SPECIALIZED_TRANSPORT=peer)
      if peer=='NCCL_LSA':candidate_env['NCCL_CUMEM_ENABLE']='1'
-     label=backend+'-'+peer
-     plan=admit_specialized(graph,native,candidate_env,selected,Path(temporary)/('admit-'+label),capacity=capacity,mode=mode,seconds=min(60,remaining))
-     remaining=max_seconds-(time.monotonic()-started)
-     if remaining<2:break
-     report=run_specialized(graph,Path(temporary)/label,native=native,env=candidate_env,devices=selected,capacity=plan['capacity'],batch=plan['batch'],max_seconds=max(2,int(min(15,remaining))),mode=mode,profile_layers=36)
-     pilots.append({'backend':backend,'candidate_order':'none' if mode=='HASH' else 'radix','transport':'specialized_key_first_host','shards':1,'batch_fraction':1.0,'batch':plan['batch'],'specialized_capacity':plan['capacity'],'specialized_mode':mode,'specialized_transport':peer,'transport_selection':transport_decision,'state_bytes':1,'layer_sizes':report['layer_sizes'],'layer_seconds':report['layer_seconds'],'status':report['status'],'reason':report['reason'],'specialized_admission':plan})
+     trial_start=discovery if discovery is not None else time.monotonic()
+     discovery=None
+     try:
+      with profile_budget(time.monotonic()+specialist_time()):
+       plan=admit_specialized(graph,native,candidate_env,selected,Path(temporary)/('admit-'+label),capacity=capacity,mode=mode,seconds=specialist_time())
+       # The elapsed admission is sunk. Recheck the remaining window.
+       offer=specialist_offer(mode,peer)
+       if not offer['probe']:
+        trial_decisions.append(dict(offer,candidate=label,stage='after_admission'))
+        break
+       report=run_specialized(graph,Path(temporary)/label,native=native,env=candidate_env,devices=selected,capacity=plan['capacity'],batch=plan['batch'],max_seconds=offer['native_seconds'],mode=mode,profile_layers=offer['depth'])
+     except ProfileBudgetExpired:
+      timed_out_trials.append(label)
+      break
+     pilots.append({'trial_layout':layout,'wall_seconds':time.monotonic()-trial_start,'backend':backend,'candidate_order':'none' if mode=='HASH' else 'radix','transport':'specialized_key_first_host','shards':1,'batch_fraction':1.0,'batch':plan['batch'],'specialized_capacity':plan['capacity'],'specialized_mode':mode,'specialized_transport':peer,'transport_selection':transport_decision,'state_bytes':1,'layer_sizes':report['layer_sizes'],'layer_seconds':report['layer_seconds'],'status':report['status'],'reason':report['reason'],'specialized_admission':plan})
   # Resource-stopped and too-short probes must not disappear before the
   # completed prefixes have been checked against every other candidate.
   full_layer_digests={}
