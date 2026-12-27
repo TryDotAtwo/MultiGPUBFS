@@ -1,0 +1,16 @@
+name: Sorted owners check
+on:
+  push:
+    branches: ['validation/bfs-sorted-lanes-8f842b169633-check']
+permissions:
+  contents: read
+jobs:
+  sorted:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: |
+          git grep -nE 'OWNER_LANES|owner_lanes|SortedOwner|SORTED_OWNER_GEOMETRY|SORTED_PLAN_ADMISSION|owner_streams|OWNER_STREAMS' -- 'crates/*.rs' 'multigpubfs/*.py' 'cuda/*' 'tests/*.py' 'docs/*.md' | cut -c1-260
+          git grep -nE 'max.*lane|lanes.*8|lane.*[<>].*8' -- 'crates/mgbfs-runtime/src/generic*' 'cuda/generic_sorted*' | cut -c1-260
