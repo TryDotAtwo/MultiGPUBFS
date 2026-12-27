@@ -12,7 +12,7 @@ on:
         description: CUDA library for a fresh build
         type: choice
         options: [sm86, sm70, universal]
-        default: sm86
+        default: universal
       reuse_release:
         description: Optional immutable portable native release (Python-only repack)
         required: false
@@ -34,7 +34,7 @@ jobs:
     # The full set of cubins plus PTX can take over 100 minutes, including
     # more than an hour for the sorted and segmented hash translation units.
     # Keep the shorter bound for single-SM and Python-only packaging.
-    timeout-minutes: ${{ inputs.target_arch == 'universal' && !inputs.reuse_package_run && !inputs.reuse_release && 165 || 100 }}
+    timeout-minutes: ${{ (inputs.target_arch || 'universal') == 'universal' && !inputs.reuse_package_run && !inputs.reuse_release && 165 || 100 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -48,7 +48,7 @@ jobs:
           REUSE_RELEASE: ${{ inputs.reuse_release }}
           REUSE_RUN: ${{ inputs.reuse_package_run }}
           REBUILD_CLI: ${{ inputs.rebuild_cli && 'true' || 'false' }}
-          NATIVE_TARGET: ${{ inputs.target_arch || 'sm86' }}
+          NATIVE_TARGET: ${{ inputs.target_arch || 'universal' }}
         run: |
           if [[ -n "$REUSE_RELEASE" && -n "$REUSE_RUN" ]]; then
             echo "Choose one packaging input."
@@ -61,7 +61,7 @@ jobs:
           automatic=false
           if [[ "$EVENT_NAME" == push ]]; then
             # Manual run inputs do not expose their target through the runs API.
-            # Previous packaging-candidate pushes use the SM86 production default.
+            # Skip older push workflows with a single-device default. Verify actual cubins and PTX again during repack.
             candidates="$RUNNER_TEMP/mgbfs-package-candidates.json"
             gh api "repos/$GITHUB_REPOSITORY/actions/workflows/package-native.yml/runs?status=success&per_page=20" \
               > "$candidates"
@@ -77,6 +77,9 @@ jobs:
             while IFS=$'\t' read -r candidate source; do
               if ! git cat-file -e "$source^{commit}" 2>/dev/null; then
                 git -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin "$source"
+              fi
+              if ! git show "$source:.github/workflows/package-native.yml" | grep -F "inputs.target_arch || 'universal'" >/dev/null; then
+                continue
               fi
               if python3 scripts/reuse_portable_native.py --check-auto-source "$source"; then
                 :

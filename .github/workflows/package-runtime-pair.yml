@@ -27,7 +27,7 @@ on:
         description: Required production CUDA inventory of the pinned wheel
         type: choice
         options: [sm86, sm70, universal]
-        default: sm86
+        default: universal
       publish_candidate:
         description: Publish the checked components directly from GitHub as a new prerelease
         type: boolean
@@ -63,7 +63,7 @@ jobs:
           NATIVE_SOURCE: ${{ inputs.native_source }}
           CUDA_SOURCE: ${{ inputs.cuda_source }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-          TARGET: ${{ inputs.target || 'sm86' }}
+          TARGET: ${{ inputs.target || 'universal' }}
         run: |
           python3 scripts/package_runtime_pair.py \
             --package-run "$PACKAGE_RUN" --artifact-id "$ARTIFACT_ID" \
@@ -92,7 +92,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PACKAGE_SOURCE: ${{ inputs.package_source }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-          TARGET: ${{ inputs.target || 'sm86' }}
+          TARGET: ${{ inputs.target || 'universal' }}
         run: |
           [[ "$TARGET" =~ ^(sm86|sm70|universal)$ ]]
           # Keep previous immutable components available on same-day rebuilds.
