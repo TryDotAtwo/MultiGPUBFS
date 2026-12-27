@@ -429,10 +429,11 @@ def test_auto_capacity_tier_requires_compatible_observed_peak(issue):
     elif issue == 'scope':
         candidate['physical_peak_scope'] = 'allocator bytes'
     _, _, winner, _, evidence = autotune._bounded_segmented_profile([anchor, candidate], 'auto')
-    assert winner == (0 if issue else 1)
+    compatible = issue in (None, 'pressure')
+    assert winner == int(compatible)
     assert evidence['candidate_limits']['capacity'] is None
-    assert evidence['candidate_physical_peak_status']['capacity'] == ('UNVERIFIED' if issue else 'MEASURED_COMPATIBLE')
-    if issue is None:
+    assert evidence['candidate_physical_peak_status']['capacity'] == ('MEASURED_COMPATIBLE' if compatible else 'UNVERIFIED')
+    if compatible:
         assert evidence['observed_ratio'] == 4.1
         assert evidence['limit'] is None and evidence['status'] == 'MEASURED_FULL_BFS_BOUND'
         # A caller's explicit numeric policy is not widened by observed savings.
