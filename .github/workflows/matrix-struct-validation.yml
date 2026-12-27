@@ -1,4 +1,4 @@
-name: Affine resource bounds cross-compiler check
+name: Central exact layers and large terminal decoder
 on:
   push:
     branches: ['validation/bfs-struct-f6151b49e2a7']
@@ -8,59 +8,13 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-22.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check new and legacy admission plus independent replay
+      - name: Check central support enumeration and non-scalar terminal samples
         run: |
-          git grep -nE '2_000_000|8_000_000|MAX_WORK' -- 'multigpubfs/*affine*.py' 'multigpubfs/*matrix*.py' 'multigpubfs/launch.py' 'multigpubfs/memory_admission.py' 'multigpubfs/*coordinates.py' 'multigpubfs/central*.py' 'crates/mgbfs-runtime/src/permutation_bitmap/*affine*.rs' 'crates/mgbfs-runtime/src/permutation_bitmap/*matrix*.rs' || true
+          git grep -lE '(^|[^0-9])([248]_000_000|[248]000000)([^0-9]|$)' -- 'multigpubfs/*.py' 'crates/mgbfs-runtime/src/permutation_bitmap/*.rs' || true
           python3 -m pip install -q pytest numpy
-          python3 -m pytest -q --tb=short \
-            tests/test_affine_resource_bounds.py::test_actual_memory_or_request_expiry_refuses_before_publishing \
-            tests/test_matrix_residue.py::test_budget_exception_never_returns_a_partial_box \
-            tests/test_matrix_residue.py::test_authorize_only_direct_resident_archive_with_matching_native_capability \
-            tests/test_central_layout.py::test_structural_binary_central_arm_lowers_and_binds_installed_receipt
-          python3 -u - <<'PY'
-          import json, runpy, os
-          test = runpy.run_path("tests/test_affine_resource_bounds.py")
-          proof = test["large_layout_proof"]()
-          with open(os.environ["RUNNER_TEMP"]+"/proof.json", "w") as f:
-              json.dump(proof, f)
-          PY
-      - name: Consume the Python launch request with the actual Rust rank and program
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          src = Path("crates/mgbfs-runtime/src/permutation_bitmap/affine.rs")
-          anchor = '    fn check_host_bridge_fixture('
-          extra = '''
-              #[test]
-              fn resource_bounds_descriptor() {
-                  let data: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("RUNNER_TEMP"),"/proof.json"))).unwrap();
-                  let graph: GraphDefinitionV2 = serde_json::from_value(data["graph"].clone()).unwrap();
-                  let plan = AffineRank::compile(&graph,"matrix").unwrap()
-                      .with_layout(data["request"].as_str().unwrap(),2).unwrap();
-                  let binary = plan.binary_program().unwrap();
-                  assert!(plan.describe() == data["certificate"]);
-                  assert!(binary.describe(&plan) == data["program"]);
-                  let mut arcs = 0;
-                  for rank in std::iter::once(0u64).chain((0..plan.basis.len()).map(|i| 1u64 << i)) {
-                      let state = plan.unrank(rank).unwrap();
-                      assert_eq!(plan.rank(&state).unwrap(),rank);
-                      for label in 0..graph.generator_names.len() {
-                          let expected = graph.successor(&state,label).unwrap();
-                          let child = binary_step(&binary,label,rank);
-                          assert_eq!(plan.unrank(child).unwrap(),expected);
-                          arcs += 1;
-                      }
-                  }
-                  println!("AFFINE_BASIS_ARCS {arcs} program_words {}",binary.words.len());
-              }
-          '''
-          assert anchor in src.read_text()
-          src.write_text(src.read_text().replace(anchor,extra+anchor))
-          PY
-          cargo test --locked -p mgbfs-runtime --lib resource_bounds_descriptor -- --nocapture
-          cargo run --locked -q -p mgbfs-cli -- key-info | python3 -c 'import sys,json; f=json.load(sys.stdin); assert f["bitmap_affine_resource_bounds_v1"] is True; print("AFFINE_RESOURCE_ABI", f["bitmap_affine_resource_bounds_v1"])'
+          python3 -m pytest -q -s --tb=short tests/test_central_layers.py tests/test_central_traversal.py

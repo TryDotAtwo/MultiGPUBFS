@@ -4,16 +4,13 @@ The caller certifies the independent parity axes and the central extension.
 The graph alone describes which generator pairs toggle the central bit.
 """
 
-from itertools import combinations
+from itertools import combinations, islice
 from math import comb
+from struct import calcsize
+from sys import getsizeof, maxsize
 from time import perf_counter
 
-
-_MAX_AXES = 256
-_MAX_CELLS = 250_000
-_MAX_SUBPROBLEMS = 32_768
-_MAX_WORK = 2_000_000
-_MAX_MASKS = 250_000
+from .host_memory import inventory
 
 
 class _Limit(Exception):
@@ -34,7 +31,7 @@ def _check(deadline):
 
 def _validate(conflicts, deadline):
     _check(deadline)
-    if not isinstance(conflicts, tuple) or len(conflicts) > _MAX_AXES:
+    if not isinstance(conflicts, tuple):
         raise _Limit
     m = len(conflicts)
     for i, row in enumerate(conflicts):
@@ -53,17 +50,17 @@ def _validate(conflicts, deadline):
 
 def _independence(conflicts, full, deadline):
     memo = {0: (1,)}
-    work = cells = 0
+    # The independent-set recurrence strictly deletes vertices. Memoization
+    # changes the run time only. Skip cache entries if they would spend the
+    # observed host/cgroup headroom, without changing the recurrence.
+    available = inventory()["available_bytes"]
+    stored = 0
 
     def solve(mask):
-        nonlocal work, cells
+        nonlocal stored
         _check(deadline)
         if mask in memo:
             return memo[mask]
-        size = mask.bit_count()
-        work += size
-        if work > _MAX_WORK:
-            raise _Limit
         # Isolates contribute (1+x)^t. Among remaining vertices branch
         # on a maximum-degree vertex to shorten the inclusion branch.
         degree = count = pivot = 0
@@ -100,18 +97,17 @@ def _independence(conflicts, full, deadline):
                 left = solve(component)
                 right = solve(mask ^ component)
         if left is not None:
-            work += len(left) * len(right)
-            if work > _MAX_WORK:
-                raise _Limit
             out = [0] * (len(left) + len(right) - 1)
             for i, a in enumerate(left):
+                _check(deadline)
                 for j, b in enumerate(right):
                     out[i + j] += a * b
-        cells += len(out)
-        if cells > _MAX_CELLS or len(memo) >= _MAX_SUBPROBLEMS:
-            raise _Limit
-        memo[mask] = tuple(out)
-        return memo[mask]
+        result = tuple(out)
+        entry = getsizeof(mask) + getsizeof(result) + sum(map(getsizeof, result))
+        if available is None or stored + getsizeof(memo) + entry <= available:
+            memo[mask] = result
+            stored += entry
+        return result
 
     try:
         return solve(full)
@@ -125,10 +121,13 @@ def central_layers(conflicts, *, deadline=None):
         full, isolated = _validate(conflicts, deadline)
         m = len(conflicts)
         if full == isolated:
-            return tuple(comb(m, h) for h in range(m + 1))
+            result = tuple(comb(m, h) for h in range(m + 1))
+            _check(deadline)
+            return result
         independent = _independence(conflicts, full, deadline)
         layers = [0] * (m + 5)
         for h in range(m + 1):
+            _check(deadline)
             free = independent[h] if h < len(independent) else 0
             alone = comb(isolated.bit_count(), h)
             layers[h] += 2 * comb(m, h) - free
@@ -138,65 +137,84 @@ def central_layers(conflicts, *, deadline=None):
             layers.pop()
         _check(deadline)
         return tuple(layers)
-    except _Limit:
+    except (_Limit, MemoryError, RecursionError):
         return None
 
 
-def central_supports(conflicts, depth, *, deadline=None):
-    """Return exact (support, alternate) pairs for one depth, never a partial layer.
+def _supports(conflicts, depth, full, isolated, deadline):
+    """Partition words by support and whether their central lift is toggled."""
+    m = len(conflicts)
+    if depth < 0 or depth > m + 4:
+        return
+    incident = full ^ isolated
+    for selected in combinations(_bits(full), depth):
+        _check(deadline)
+        mask = sum(selected)
+        yield mask, 0
+        if any(conflicts[bit.bit_length() - 1] & mask for bit in selected):
+            yield mask, 1
+    if incident and depth >= 4:
+        for selected in combinations(_bits(isolated), depth - 4):
+            _check(deadline)
+            yield sum(selected), 1
 
-    At most 250,000 candidate supports and 2,000,000 search steps, or None.
-    Alternate is relative to the canonical ordered product of selected axes.
-    """
+    def independent(available, need, mask):
+        _check(deadline)
+        if not (available | mask) & incident:
+            return
+        if not need:
+            if mask & incident:
+                yield mask, 1
+            return
+        while available.bit_count() >= need:
+            bit = available & -available
+            available ^= bit
+            yield from independent(available & ~conflicts[bit.bit_length() - 1], need - 1, mask | bit)
+
+    if incident and 2 < depth <= m + 2:
+        yield from independent(full, depth - 2, 0)
+
+
+def _materialize(conflicts, depth, deadline, sample):
     try:
         full, isolated = _validate(conflicts, deadline)
         if type(depth) is not int:
             return None
-        m = len(conflicts)
-        if depth < 0 or depth > m + 4:
+        if depth < 0 or depth > len(conflicts) + 4:
             return ()
-        out = []
-        incident = full ^ isolated
-        same = comb(m, depth)
-        extra = comb(isolated.bit_count(), depth - 4) if incident and depth >= 4 else 0
-        if same + extra > _MAX_MASKS:
+        # Every weight-depth support contributes at least one result.
+        # An isolated support costs four additional steps to flip the lift.
+        mandatory = comb(len(conflicts), depth)
+        if full != isolated and depth >= 4:
+            mandatory += comb(isolated.bit_count(), depth - 4)
+        available = inventory()["available_bytes"]
+        # Each emitted pair is distinct. This excludes even the integer
+        # payload, transient list and allocator overhead from the floor.
+        capacity = maxsize if available is None else available // (getsizeof((0, 0)) + calcsize("P"))
+        if (mandatory if sample is None else sample) > capacity:
             return None
-        remaining = _MAX_MASKS - same - extra
-        work = 0
-        for selected in combinations(_bits(full), depth):
-            _check(deadline)
-            mask = sum(selected)
-            out.append((mask, 0))
-            if incident and any(conflicts[bit.bit_length() - 1] & mask for bit in selected):
-                out.append((mask, 1))
-        if extra:
-            for selected in combinations(_bits(isolated), depth - 4):
-                _check(deadline)
-                out.append((sum(selected), 1))
-
-        def independent(available, need, mask):
-            nonlocal remaining, work
-            work += 1
-            if work > _MAX_WORK:
-                raise _Limit
-            _check(deadline)
-            if not (available | mask) & incident:
-                return
-            if not need:
-                if mask & incident:
-                    if not remaining:
-                        raise _Limit
-                    remaining -= 1
-                    out.append((mask, 1))
-                return
-            while available.bit_count() >= need:
-                bit = available & -available
-                available ^= bit
-                independent(available & ~conflicts[bit.bit_length() - 1], need - 1, mask | bit)
-
-        if incident and 2 < depth <= m + 2:
-            independent(full, depth - 2, 0)
+        pairs = _supports(conflicts, depth, full, isolated, deadline)
+        if sample is not None:
+            pairs = islice(pairs, sample)
+        out = []
+        for item in pairs:
+            if len(out) >= capacity:
+                return None
+            out.append(item)
         _check(deadline)
         return tuple(out)
-    except _Limit:
+    except (_Limit, MemoryError, RecursionError):
         return None
+
+
+def central_supports(conflicts, depth, *, deadline=None):
+    """Return every (support, alternate) pair for this depth or None."""
+    return _materialize(conflicts, depth, deadline, None)
+
+
+def central_sample(conflicts, depth, count, *, deadline=None):
+    """Return a requested prefix of a separately counted layer, never a short prefix."""
+    if type(count) is not int or count < 0:
+        return None
+    values = _materialize(conflicts, depth, deadline, count)
+    return values if values is not None and len(values) == count else None
