@@ -1,0 +1,95 @@
+name: Publish installed selector preview
+on:
+  push:
+    branches: ['validation/bfs-thin-dd6bd01b49c3']
+    paths: ['.github/workflows/selector-wheel.yml']
+permissions:
+  contents: read
+env:
+  TAG: native-runtime-bb92e1cb28ab
+  SOURCE: dd6bd01b49c380e8fad8fad9dc247d38a2e77ee1
+  WHEEL: multigpubfs-0.2.0.dev88-py3-none-any.whl
+  TARGETS: "86 universal"
+jobs:
+  wheel:
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Build the actual thin wheel at the selected revision
+        id: build
+        run: |
+          python3 -m pip wheel --no-deps --no-cache-dir -w dist .
+          python3 - <<'PY'
+          import os, json, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile(Path("dist") / os.environ["WHEEL"]) as z:
+              index = z.read("multigpubfs/native_assets.json")
+              assert index == Path("multigpubfs/native_assets.json").read_bytes()
+              assert json.loads(index)["id"] == os.environ["TAG"]
+              assert not any("/_native/bin/" in n for n in z.namelist())
+              assert "multigpubfs/experiment_design.py" in z.namelist()
+          PY
+          cd dist
+          sha256sum "$WHEEL" > SHA256SUMS
+          echo "digest=$(cut -d' ' -f1 SHA256SUMS)" >> "$GITHUB_OUTPUT"
+          echo WHEEL_DIGEST "$(cut -d' ' -f1 SHA256SUMS)"
+      - name: Publish the wheel with its digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --prerelease --latest=false \
+            --title "Installed MultiGPUBFS selector preview 0.2.0.dev88" \
+            --notes "Source $SOURCE. Updated native components for $TARGETS. Other targets retain their previously pinned pair. GPU traversal acceptance is separate. See SHA256SUMS." \
+            "dist/$WHEEL" dist/SHA256SUMS
+  readback:
+    needs: wheel
+    runs-on: ubuntu-22.04
+    env:
+      DIGEST: ${{ needs.wheel.outputs.digest }}
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Install from the public URL without a checkout and load the selected ABI
+        run: |
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          python3 -m pip install --no-deps --no-cache-dir "multigpubfs @ https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$WHEEL#sha256=$DIGEST"
+          python3 - <<'PY'
+          import os,json,subprocess,time,sys
+          from pathlib import Path
+          from multigpubfs import open_session
+          from multigpubfs.experiment_design import experiment_values
+          from multigpubfs.native_assets import AssetManager,index_path
+          index = json.loads(index_path().read_text())
+          assert index["id"] == os.environ["TAG"]
+          manager = AssetManager(index, Path(os.environ["RUNNER_TEMP"]) / "cache")
+          targets = os.environ["TARGETS"].split()
+          result = manager.prefetch(targets)
+          hashes=set()
+          for component in dict.fromkeys(index["production"][t] for t in targets):
+              root = manager._assemble(manager._bundle(component), component, time.monotonic()+manager.timeout)
+              env = dict(os.environ, LD_LIBRARY_PATH=str(root / "lib"))
+              caps=json.loads(subprocess.check_output([str(root / "bin/mgbfs"),"key-info"],env=env))
+              required = ("bitmap_affine_resource_bounds_v1", "bitmap_matrix_structure_flag_v2", "segmented_dense_weighted_rotation_shift_basis_v2",
+                          "bitmap_dense_product_rank_v1", "segmented_packet_transport_v1",
+                          "bitmap_dense_affine_delta_v1", "bitmap_dense_affine_interval_layout_v3")
+              missing = [k for k in required if not caps.get(k)]
+              assert not missing, (component, missing, sorted(k for k in caps if "matrix" in k or "rotation" in k or "product" in k))
+              exports = subprocess.check_output(["nm", "-D", "--defined-only", str(root/"lib/libmgbfs_cuda.so")], text=True)
+              assert "mgbfs_segmented_product_partition_v1" in exports.split()
+              assert "mgbfs_segmented_product_register_v1" in exports.split()
+              assert "mgbfs_orbit_traverse_profile_v1" in exports.split()
+              hashes.add(index["components"][component]["build"]["cuda_kernel_source_sha256"])
+              print("READBACK_OK", component, result["status"], *required)
+          assert len(hashes)==1
+          PY
