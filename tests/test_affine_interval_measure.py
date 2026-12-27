@@ -159,3 +159,43 @@ def test_equal_value_layouts_do_not_introduce_avoidable_network_load(monkeypatch
     selected, _ = resident_route.next_layout(evidence, proposals, {"base": base}, base, {}, 10.)
     assert selected == "within"
     assert evidence["resident_layout_offers"][0]["network_load_unbounded"]
+
+
+def test_external_schedule_orders_optional_interval_probes_without_moving_controls(tmp_path):
+    from time import monotonic
+    from multigpubfs import GraphDefinition
+    from multigpubfs._topspin import FrontierUnavailable
+    from multigpubfs.execution_selection import _compare_execution
+    from multigpubfs.memory_admission import DENSE_LAYOUT_CONTROLS
+
+    cross = "ranked_dense_affine_matrix_layout_interval_aggregate"
+    near = "ranked_dense_affine_matrix_layout_interval_support"
+    control = DENSE_LAYOUT_CONTROLS[cross]
+    assert DENSE_LAYOUT_CONTROLS[near] == control
+    graph = GraphDefinition.matrix(2, 1, [([1, 0, 0, 1], 2)], [0, 1])
+
+    def measure(delta):
+        action = _action(2, 2, [(((1, 0), (0, 1)), delta)])
+        return interval_measure(action, 4, rank_nodes=(0, 0, 1, 1))
+
+    first = measure((1, 0))
+    recipes = {}
+    for key, after in ((cross, measure((0, 1))), (near, first)):
+        recipes[key] = dict(coordinate_proposal=dict(model_target="AFFINE_INTERVAL_CROSSINGS",
+                             basis_proof=dict(canonical_measure=first, proposed_measure=after)))
+    calls = []
+
+    def launch(key, *_a, **_kw):
+        calls.append(key)
+        if key == "current":
+            return dict(status="INCOMPLETE", reason="PROFILE_LAYER_LIMIT", layer_sizes=[1, 1],
+                        bfs_seconds=.001)
+        raise FrontierUnavailable("no native rank in scheduling fixture")
+
+    schedule = dict(evidence_key="external_launch_schedule", candidates=["current", control])
+    _, evidence = _compare_execution(
+        graph, ["current", control, cross, near], "balanced", monotonic()+30, launch,
+        pull_cohort=schedule, dense_recipes=recipes, pilot_directory=tmp_path, pilot_depth=1,
+        reference_prefix=dict(layer_sizes=[1], stop="WORK_LIMIT"))
+    assert calls == ["current", control, near, cross]
+    assert evidence["interval_probe_order"][0][1]["network_load_unbounded"]
