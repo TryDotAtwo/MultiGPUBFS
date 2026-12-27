@@ -277,6 +277,13 @@ def failure_evidence(exc):
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
         fault = dict(type=type(exc).__name__, codes=names(exc), frames=[])
+        failures = getattr(exc, "inventory_failures", ())
+        if isinstance(failures, (list, tuple)) and failures:
+            fault["inventory"] = [
+                {k: failure[k] for k in ("rank", "device", "sequence", "reason", "exit_code",
+                                          "signal", "phase", "call", "code", "native_code", "source")
+                 if type(failure.get(k)) in (int, str)}
+                for failure in failures if isinstance(failure, dict)]
         for frame, line in traceback.walk_tb(exc.__traceback__):
             module = frame.f_globals.get("__name__", "")
             if module.split(".")[0] not in ("multigpubfs", "cayleypy", "__main__"):
@@ -285,7 +292,8 @@ def failure_evidence(exc):
             if not module.startswith("multigpubfs"):
                 continue
             local = frame.f_locals
-            for key in ("candidate", "selected", "reason", "phase", "status", "rank", "depth"):
+            for key in ("candidate", "selected", "reason", "phase", "status", "rank", "depth",
+                        "matched_depth", "trial_depth", "screen_depth", "requested_depth", "world"):
                 if type(local.get(key)) in (str, int):
                     fault[key] = local[key]
             for key in ("evidence", "execution_selection", "screening"):
@@ -299,11 +307,15 @@ def failure_evidence(exc):
             if isinstance(local.get("jobs"), (list, tuple)):
                 for rank, job in enumerate(local["jobs"]):
                     response = getattr(job, "response", None)
-                    if not isinstance(response, dict):
+                    rc = getattr(job, "returncode", None)
+                    if not isinstance(response, dict) and type(rc) is not int:
                         continue
                     row = ranks.setdefault(rank, {})
-                    row["exit"] = getattr(job, "returncode", None)
-                    row["codes"] = names(response.get("error", ""))
+                    row.update(exit=rc, response_received=isinstance(response, dict))
+                    if type(rc) is int and rc < 0:
+                        row["signal"] = -rc
+                    if isinstance(response, dict):
+                        row["codes"] = names(response.get("error", ""))
             for key in ("phases", "faults", "log_faults"):
                 items = local.get(key)
                 if not isinstance(items, (list, tuple)):
@@ -383,6 +395,7 @@ def measure(args):
                         "allocated_bytes_by_device", "sampled_used_bytes_by_device", "frontier_peak_bytes",
                         "orbit_storage_layout", "orbit_storage_bits_per_state", "orbit_local_generators",
                         "orbit_crossing_generators", "rotation_shifts", "rotation_direct_steps",
+                        "register_selection", "rank_codec", "generator_layout", "observation_horizon",
                         "rotation_off_ring_generators", "live_decision", "product_launch", "partition") if k in report})
                 require(result.graph_definition.digest() == definition.digest(), "EXECUTED_GRAPH_MISMATCH")
                 require(devices == list(range(args.devices)), "REQUESTED_DEVICES_UNCONFIRMED")
