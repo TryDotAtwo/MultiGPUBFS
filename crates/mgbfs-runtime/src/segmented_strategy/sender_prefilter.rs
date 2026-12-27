@@ -71,10 +71,12 @@ impl Work {
     }
 
     fn same_peers(&self, other: &Self) -> bool {
-        self.active_queues == other.active_queues && self.remote
-            .iter()
-            .map(|p| p.0)
-            .eq(other.remote.iter().map(|p| p.0))
+        self.active_queues == other.active_queues
+            && self
+                .remote
+                .iter()
+                .map(|p| p.0)
+                .eq(other.remote.iter().map(|p| p.0))
     }
 
     // For a common nonnegative setup and nonnegative marginal local and
@@ -146,13 +148,14 @@ impl Offer {
         {
             return None;
         }
-        let span = a
-            .service
-            .abs_diff(b.service)
-            .min(a.elapsed.abs_diff(b.elapsed)) as f64;
+        // The same observation must improve both latency and service.
+        // Opposite orderings do not justify buying a crossover.
+        let ab = a.saving(b)?;
+        let ba = b.saving(a)?;
+        let span = ab.max(ba).max(0.0);
         let outcomes = (CONTROL + 1) as f64;
         let value = (span / CONTROL as f64 - review).max(0.0) / (outcomes * outcomes);
-        let risk = span / CONTROL as f64;
+        let risk = (-ab.min(ba)).max(0.0) / CONTROL as f64;
         Some(Self::new(
             "empirical_control_endpoints",
             tiles,
@@ -402,11 +405,12 @@ impl AutoSenderPrefilter {
             // Filtering can shorten credit windows. It cannot change the
             // set of active queues or which physical links they use.
             if !rows.iter().all(|r| {
-                r.work.active_queues == s.active_queues && r.work
-                    .remote
-                    .iter()
-                    .map(|entry| entry.0)
-                    .eq(s.peers.iter().copied())
+                r.work.active_queues == s.active_queues
+                    && r.work
+                        .remote
+                        .iter()
+                        .map(|entry| entry.0)
+                        .eq(s.peers.iter().copied())
             }) {
                 self.unmatched += 1;
                 s.selected = false;
@@ -455,7 +459,11 @@ impl AutoSenderPrefilter {
     // representative therefore preserves the set of active peers, even
     // when many rows were filtered. Ignore a different fan-out from here
     // on. Already issued tiles retain their original decisions.
-    pub(crate) fn deployed(&mut self, peers: impl Iterator<Item = u32>, queues:impl Iterator<Item=u32>) {
+    pub(crate) fn deployed(
+        &mut self,
+        peers: impl Iterator<Item = u32>,
+        queues: impl Iterator<Item = u32>,
+    ) {
         let s = &mut self.scope;
         if !s.selected {
             return;
@@ -466,8 +474,8 @@ impl AutoSenderPrefilter {
             previous = Some(peer);
             new
         });
-        let links_changed=!unique.eq(s.peers.iter().copied());
-        let queues_changed=!queues.eq(s.active_queues.iter().copied());
+        let links_changed = !unique.eq(s.peers.iter().copied());
+        let queues_changed = !queues.eq(s.active_queues.iter().copied());
         if links_changed || queues_changed {
             s.selected = false;
             s.fixed = true;
@@ -614,9 +622,9 @@ mod tests {
         let selected = s.choose(1, 11, 195, route);
         assert!(selected.filtered && !selected.sampled());
         assert!(!lookahead.filtered && !lookahead.sampled());
-        s.deployed([7, 7].into_iter(),std::iter::empty());
+        s.deployed([7, 7].into_iter(), std::iter::empty());
         assert!(s.choose(1, 11, 194, route).filtered);
-        s.deployed([7, 8].into_iter(),std::iter::empty());
+        s.deployed([7, 8].into_iter(), std::iter::empty());
         assert!(!s.choose(1, 11, 193, route).filtered);
         assert_eq!(s.committed_policy_removed_rows, 0);
         s.commit(1, 3, true, 1);
@@ -627,7 +635,10 @@ mod tests {
 
     #[test]
     fn sender_prefilter_does_not_price_missing_peers_or_cheaper_input_as_savings() {
-        let mut same_peer=sample(500,3,1);
+        let mut opposed=sample(1000,3,0);
+        opposed.service=100;
+        assert!(!Offer::initial(&[opposed,sample(500,3,0)],u64::MAX,0.0,0.0).unwrap().approved);
+        let mut same_peer = sample(500, 3, 1);
         same_peer.work.active_queues.push(7);
         let a = sample(1000, 3, 0);
         assert!(a.saving(&same_peer).is_none());

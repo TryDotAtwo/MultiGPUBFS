@@ -416,6 +416,7 @@ struct Handling {
     phase: Phase,
     issued: usize,
     span: [u64; SUPPORT],
+    downside_ns: u64,
     clocks: u64,
     capture_ns: u64,
     retire_ns: u64,
@@ -686,17 +687,17 @@ impl Delivery {
                 let next = mask | mode.bit();
                 let quotation =
                     fixed.saturating_add(r.submit_ns.saturating_mul(u64::from(next.count_ones())));
-                let (benefit, price) = delivery_offer(r.span, after_inspect, quotation, review);
+                let (benefit, price) = delivery_offer(r.span, r.downside_ns, after_inspect, quotation, review);
                 if r.submit_ns == 0 || r.span.contains(&0) || benefit <= price {
                     break;
                 }
                 mask = next;
                 cost = quotation;
             }
-            let (gain, charge) = delivery_offer(r.span, after_inspect, cost, review);
+            let (gain, charge) = delivery_offer(r.span, r.downside_ns, after_inspect, cost, review);
             self.registers.setup_offer = Some(serde_json::json!({
                 "scope":"profile_then_compare", "control_ns":r.span,
-                "source":r.source, "deployment_review_ns":review,
+                "source":r.source, "deployment_review_ns":review,"downside_ns":r.downside_ns,
                 "completion_lag_tiles":lag, "observation_ns":per_observation,
                 "max_submission_per_kernel_ns":r.submit_ns,
                 "unseen_kernels":unseen.len(), "requested_mask":mask,
@@ -714,11 +715,11 @@ impl Delivery {
             return;
         };
         let cost = clocks.saturating_add(extra);
-        let (gain, charge) = delivery_offer(r.span, deploy, cost, review);
+        let (gain, charge) = delivery_offer(r.span, r.downside_ns, deploy, cost, review);
         let approved = !r.span.contains(&0) && gain > charge;
         self.offer = Some(serde_json::json!({
             "model": "empirical_service_endpoints", "control_ns": r.span,
-            "source":r.source, "deployment_review_ns":review,
+            "source":r.source, "deployment_review_ns":review,"downside_ns":r.downside_ns,
             "completion_lag_tiles":lag,"observation_ns":per_observation,
             "publication_scenario_ns":join,
             "incumbent": r.selected.name(interior), "challenger": candidate.name(interior),
@@ -807,7 +808,7 @@ impl Delivery {
             }
         }
         if r.phase == Phase::Host {
-            r.span = Sample::support(&samples[0], &samples[1]);
+            (r.span,r.downside_ns) = Sample::support(&samples[0], &samples[1]);
             r.phase_input = samples.into_iter().next().map(|s| s.work);
         } else if r.phase == Phase::Cross {
             let [a, b, c, d] = samples.as_slice() else {
@@ -822,7 +823,7 @@ impl Delivery {
             }
             let evidence = serde_json::json!({
                 "scope":"same_range_source_delivery_and_last_local_tx",
-                "source": r.source, "deployment_review_ns":review,
+                "source": r.source, "deployment_review_ns":review,"downside_ns":r.downside_ns,
                 "control_ns":r.span, "abba_ns":[a.elapsed,b.elapsed,c.elapsed,d.elapsed],
                 "service_ns":[a.service,b.service,c.service,d.service],
                 "completion_lag_tiles":r.window.lag,
@@ -842,7 +843,7 @@ impl Delivery {
                 self.registers.promotions += u64::from(promote);
                 self.registers.last_decision = Some(evidence);
             }
-            r.span = if promote {
+            (r.span,r.downside_ns) = if promote {
                 Sample::support(b, c)
             } else {
                 Sample::support(a, d)
@@ -882,14 +883,18 @@ fn offer(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> (f64, f64) {
     (gain, cost)
 }
 
-fn delivery_offer(pair: [u64; SUPPORT], deploy: u64, charge: u64, review: u64) -> (f64, f64) {
+fn delivery_offer(pair: [u64; SUPPORT], downside:u64,deploy: u64, charge: u64, review: u64) -> (f64, f64) {
     let (gain, base) = offer(pair, deploy, charge);
+    // Each B trial has a one-in-four adverse mixed outcome under
+    // this empirical model. Replace the symmetric gap by the measured
+    // downside when the two metrics or row counts differ.
+    let extra=downside.saturating_sub(pair[0].abs_diff(pair[1])) as f64 / SUPPORT as f64;
     // In the same two-endpoint sensitivity model, only the strict
     // win in both orders deploys the new monitoring work.
     let outcomes = (SUPPORT + 1) as f64;
     (
         gain,
-        base + deploy as f64 * review as f64 / (outcomes * outcomes),
+        base + extra + deploy as f64 * review as f64 / (outcomes * outcomes),
     )
 }
 

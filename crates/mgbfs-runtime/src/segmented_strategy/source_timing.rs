@@ -171,16 +171,19 @@ impl Sample<Traffic> {
             && self.elapsed.saturating_add(review_ns) < scaled(control.elapsed)
     }
 
-    // For acquisition credit only the spread still visible after
-    // allowing the slower sample to carry a more expensive queue mix.
-    pub(crate) fn support(a: &Self, b: &Self) -> [u64; 2] {
-        let (fast, slow) = if a.service < b.service {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let adjusted = slow.work.scaled_ns(slow.service, &fast.work);
-        [fast.service, adjusted.max(fast.service)]
+    // Require a common ordering for the two metrics before buying a
+    // comparison. Otherwise no outcome on this empirical support can
+    // pass the actual decision. Opposite-order loss can exceed the
+    // smaller joint gain, especially with a different queue mix.
+    pub(crate) fn support(a: &Self, b: &Self) -> ([u64; 2],u64) {
+        let (fast, slow) = if a.service < b.service { (a,b) } else { (b,a) };
+        let adjusted = |ns| slow.work.scaled_ns(ns,&fast.work);
+        let reverse = |ns| fast.work.scaled_ns(ns,&slow.work);
+        let gain = adjusted(slow.service).saturating_sub(fast.service)
+            .min(adjusted(slow.elapsed).saturating_sub(fast.elapsed));
+        let loss = slow.service.saturating_sub(reverse(fast.service))
+            .max(slow.elapsed.saturating_sub(reverse(fast.elapsed)));
+        ([fast.service,fast.service.saturating_add(gain)],loss)
     }
 }
 
@@ -209,11 +212,13 @@ mod tests {
         assert!(!row(60, 50, 2, [20, 20]).wins_over(&control, 0));
         assert!(row(60, 50, 1, [20, 20]).wins_over(&control, 0));
         assert!(!row(60, 50, 1, [20, 20]).wins_over(&control, 25));
+        assert_eq!(Sample::support(&control,&row(110,50,1,[20,20])).0,[50,50]);
+        assert_eq!(Sample::support(&control,&row(60,50,1,[20,20])),([50,75],40));
         let split = Traffic::capture(&[0, 2], [(0, 1), (1, 2), (2, 3)].into_iter());
         assert!(!split.matches(&[1, 2], [0, 1, 2].into_iter()));
         assert!(split.matches(&[0, 2], [0, 1, 2].into_iter()));
         assert_eq!(
-            Sample::support(&control, &row(60, 50, 1, [30, 10])),
+            Sample::support(&control, &row(60, 50, 1, [30, 10])).0,
             [50, 50]
         );
     }
