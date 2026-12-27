@@ -1,0 +1,54 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-sizeTrial89-1e1ad8b2a030']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          PYTHONPATH=".:tests" python3 - <<'PY'
+          import hashlib,tarfile,io,urllib.request,json
+          results={}
+          for label,(url,digest) in {"p84c":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/b388cd10ae0ab19469c41e6fd26c20d49893d950/runs/portability-52044083165/observation.tar.gz","583dd5c126d72eccf7c4b1e1a36ca4a664da1efc27047da8d9456e5ca291c67a"],"p88r2":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/aedea4061e4251f313d429b133aac1c76a682889/runs/portability-52082871453/observation.tar.gz","4c0a44fc8bed874b9d511a07ddfcac44e7e9c907ec91fe4bfdf81fc427b7d9c4"],"p88r3":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/9e154664fc5dc0bb3a992ee8ae0f06c18fc6371b/runs/portability-52081531736/observation.tar.gz","424d13935a1327b74298c1634d91174a94b766f48606b3c46097c0aff800282a"]}.items():
+              data=urllib.request.urlopen(url,timeout=75).read()
+              assert hashlib.sha256(data).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  rows=json.load(tf.extractfile("comparison.json"))
+                  print("FILES", label,tf.getnames()[:15])
+              for name,row in rows.items():
+                  if row.get("status")!="COMPLETE":continue
+                  e=row["execution_selection"]
+                  cohorts=[("production",e["attempts"])]
+                  for experiment in e.get("resident_experiments",()):
+                      o=experiment.get("other",{}).get("attempts")
+                      if o:cohorts.append((experiment.get("offer",{}).get("kind"),o))
+                  for kind,trials in cohorts:
+                      for t in trials:
+                          a=t.get("committed_route")
+                          if not a:continue
+                          print("PAIRDATA",json.dumps(dict(label=label,name=name,kind=kind,c=t["candidate"],b=t["admitted_batches"],q=[i["queue_batch_ceiling"] for i in a["ranks"]],w=t["wall_seconds"],native=t["native_seconds"],stamps=a["stamps"],layers=t["layer_sizes"],endpoints=[r.get("remote_records_sent") for r in a["ranks"]])))
+                  for exp in e.get("resident_experiments",()):
+                      print("EXP", label, exp["offer"]["kind"], exp.get("promoted"), exp["reason"])
+                  print("LAST",label,name,e.get("selected_fixed_domain"),row["selected"])
+                  with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                      hw=json.load(tf.extractfile("hardware.json"))
+                  print("GPU_KIND",label,[(g["name"],g["memory.total"]) for g in hw["gpus"]])
+                  if name=="flag":
+                      v=row["verification"]
+                      if name in results:
+                          other=results[name]
+                          print("MATCH",label,name,{k:row.get(k)==other.get(k) for k in ("graph","layer_sizes","states_sha256","vertices")},v["terminal_set_sha256"]==other["verification"]["terminal_set_sha256"])
+                      else:results[name]=row
+          PY
