@@ -120,7 +120,7 @@ def emit_component(output, name, member, payload, mode, build, release_tag):
 
 
 def assemble_pair(artifact_dir, output, base_index_path, binding, *, package_source,
-                  native_source, cuda_source, release_tag, target=86):
+                  native_source, cuda_source, release_tag, target="universal"):
     for source in (package_source, native_source, cuda_source):
         require(SOURCE.fullmatch(source), "RUNTIME_PAIR_SOURCE_COMMIT")
     require(re.fullmatch(r"[a-z0-9_-]+", release_tag), "RUNTIME_PAIR_RELEASE_TAG")
@@ -276,7 +276,7 @@ def main():
     parser.add_argument("--native-source", required=True)
     parser.add_argument("--cuda-source", required=True)
     parser.add_argument("--release-tag", required=True)
-    parser.add_argument("--target", default="sm86", choices=["universal", *(f"sm{sm}" for sm in NATIVE_ARCHITECTURES)])
+    parser.add_argument("--target", default="universal", choices=["universal", *(f"sm{sm}" for sm in NATIVE_ARCHITECTURES)])
     parser.add_argument("--base-index", type=Path, default=ROOT / "multigpubfs/native_assets.json")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

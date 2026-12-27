@@ -130,13 +130,15 @@ def check_auto_source(git, source, target):
 
 def check_auto_manifest(git, manifest, target, auto_target):
     runtimes = manifest.get("bundled_runtime")
-    if (auto_target != "sm86" or manifest.get("architectures") != [86]
-            or manifest.get("ptx_architectures") != []
-            or manifest.get("production_build") != "validation-sm86"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from multigpubfs.architecture_support import NATIVE_ARCHITECTURES, PTX_ARCHITECTURES
+    if (auto_target != "universal" or manifest.get("architectures") != NATIVE_ARCHITECTURES
+            or manifest.get("ptx_architectures") != PTX_ARCHITECTURES
+            or manifest.get("production_build") != "shared-sm120"
             or manifest.get("cuda_runtime_linkage") != "Shared"
             or manifest.get("platform") != "linux_x86_64"
             or not isinstance(runtimes, list) or not runtimes):
-        raise ValueError("Auto reuse requires a production shared SM86 wheel without PTX")
+        raise ValueError("Auto reuse requires the full shared native and PTX architecture inventory")
     for field in ("native_binary_source_commit", "cuda_library_source_commit"):
         source = manifest.get(field, manifest.get("source_commit"))
         if not isinstance(source, str) or not re.fullmatch("[0-9a-f]{40}", source):
@@ -336,7 +338,7 @@ def main():
     parser.add_argument("--source", required=True, help="Git commit used to build the Actions wheel.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rebuild-cli", action="store_true", help="Rebuild Rust against the unchanged bundled CUDA library.")
-    parser.add_argument("--auto-target", choices=("sm86",), help="Require exact production build inputs for push-only auto reuse.")
+    parser.add_argument("--auto-target", choices=("universal",), help="Require exact production build inputs for push-only auto reuse.")
     args = parser.parse_args()
     repack_artifact(args.artifact_dir, args.source, args.output,
                     rebuild_cli=args.rebuild_cli, auto_target=args.auto_target)
