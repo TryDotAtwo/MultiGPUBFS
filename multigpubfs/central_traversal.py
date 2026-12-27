@@ -49,11 +49,19 @@ def compile_central_traversal(graph, check, selection_deadline, query_deadline):
             return None
         compiler = compile_permutation_coordinates
     else:
+        # This proof is binary. Avoid compiling an odd-field chart merely
+        # to discard it, especially before a host-only product decoder.
+        if any(g["modulo"] != 2 for g in graph._data["action"]["generators"]):
+            return None
         compiler = compile_matrix_coordinates
     try:
         coords = compiler(graph, check=check,
                           deadline=None if end is None else monotonic() + (end - perf_counter()))
     except AffineBudgetExceeded:
+        return None
+    except ValueError as exc:
+        if str(exc) != "AFFINE_DIMENSION_LIMIT":
+            raise
         return None
     if coords is None or coords.prime != 2:
         return None

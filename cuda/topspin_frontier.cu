@@ -64,6 +64,8 @@ struct Request {
     const uint64_t* owner_ends = nullptr;
     OwnerIntervals owner_intervals{};
     uint64_t* committed_ns = nullptr;
+    MgbfsOrbitRankV1* rank_storage = nullptr;
+    bool stop_at_commit = false;
     Word active_tile_width = 0;
     Word field_bits = 1;
 
@@ -172,15 +174,32 @@ struct Rank {
         if constexpr (TwoBit) field_bits = request.field_bits;
         bitmap_words = tiles_for(local_states, word_bits / field_bits);
         TOPSPIN_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        const auto before_visited = allocated;
         allocate(visited, bitmap_words);
+        const auto visited_bytes = allocated - before_visited;
         allocate(counters, 1);
         TOPSPIN_CUDA(cudaMallocHost(&host, sizeof(*host)));
+        const auto before_frontier = allocated;
         if constexpr (Sparse) {
             capacity = request.ring_capacity ? std::min(request.ring_capacity, end - begin) : end - begin;
             allocate(masks, end - begin);
             for (auto& queue : queues) allocate(queue, capacity);
         } else if constexpr (!TwoBit) {
             for (auto& bitmap : bitmaps) allocate(bitmap, bitmap_words);
+        }
+        if (request.rank_storage) {
+            // These exact allocations are reused through every layer.
+            // Communication, counters and terminal scratch are included
+            // only in allocated_by_rank. An arena never proves reachability.
+            auto& report = request.rank_storage[rank];
+            report = {};
+            report.owner_end = end;
+            report.addressable_states = local_states;
+            if constexpr (!Sparse) {
+                report.arena_bytes = visited_bytes + (allocated - before_frontier);
+                report.planes = TwoBit ? 1u : 1u + Word(bitmaps.size());
+                report.bits_per_state = TwoBit ? field_bits : report.planes;
+            }
         }
         if (request.device_count > 1) {
             send_capacity = std::min<uint64_t>(uint64_t(local_states) * request.edges_per_state(),
@@ -663,20 +682,21 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
             result.status = MGBFS_TOPSPIN_LAYER_CAPACITY;
             break;
         }
-        const Word depth = result.layer_count++;
+        const Word depth = result.layer_count;
         layers[depth] = states;
         if (request.committed_ns) request.committed_ns[depth] = elapsed(start) - extraction_ns;
         result.states += states;
+        // The cancellation callback can read only a complete prefix.
+        result.layer_count = depth + 1;
 
         if (result.states == domain) {
             finish(states, depth);
             break;
         }
-        if constexpr (layout == Layout::dihedral) {
-            if (result.layer_count == layer_capacity) {
-                result.status = MGBFS_TOPSPIN_LAYER_CAPACITY;
-                break;
-            }
+        if ((layout == Layout::dihedral || request.stop_at_commit) &&
+            result.layer_count == layer_capacity) {
+            result.status = MGBFS_TOPSPIN_LAYER_CAPACITY;
+            break;
         }
         if (cancelled()) {
             result.status = MGBFS_TOPSPIN_CANCELLED;
@@ -920,6 +940,7 @@ void run(Request request, uint64_t* layers, Word layer_capacity, MgbfsTopspinRes
         Request warm = request;
         warm.cancel = nullptr;
         warm.committed_ns = nullptr;
+        warm.stop_at_commit = false;
         warm.terminal_capacity = 0;
         const auto start = Clock::now();
         for (Word iteration = 0; iteration < request.warmups; ++iteration) {
@@ -1292,7 +1313,8 @@ static int traverse_native(
     uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity, bool modern,
     const uint32_t* permutations = nullptr, uint32_t move_count = 0, bool dihedral = false,
     const uint32_t* multiset_start = nullptr, const uint64_t* owner_ends = nullptr,
-    uint64_t* committed_ns = nullptr, uint32_t block_stride = 0) {
+    uint64_t* committed_ns = nullptr, uint32_t block_stride = 0,
+    MgbfsOrbitRankV1* rank_storage = nullptr, bool stop_at_commit = false) {
     using namespace mgbfs::topspin;
     if (error && error_capacity) error[0] = '\0';
     try {
@@ -1329,6 +1351,8 @@ static int traverse_native(
                         allocated_by_rank, sampled_by_rank};
         request.owner_ends = owner_ends;
         request.committed_ns = committed_ns;
+        request.rank_storage = rank_storage;
+        request.stop_at_commit = stop_at_commit;
         request.field_bits = two_bit ? 2 : field_bits;
         if (permutations) {
             RotationMoves rotation;
@@ -1406,6 +1430,32 @@ extern "C" int mgbfs_topspin_traverse_v3(
     return traverse_native(n, k, mode, devices, device_count, warmups, ring_capacity, layers,
         layer_capacity, penultimate_ids, terminal_ids, terminal_capacity, result, cancel, context,
         error, error_capacity, allocated_by_rank, sampled_by_rank, metric_capacity, true);
+}
+
+extern "C" int mgbfs_orbit_traverse_profile_v1(
+    uint32_t n, uint32_t k, uint32_t mode, const uint32_t* devices, uint32_t device_count,
+    uint32_t warmups, uint32_t ring_capacity, uint64_t* layers, uint32_t layer_capacity,
+    uint64_t* penultimate_ids, uint64_t* terminal_ids, uint32_t terminal_capacity,
+    MgbfsTopspinResultV1* result, int (*cancel)(void*), void* context, char* error, size_t error_capacity,
+    uint64_t* allocated_by_rank, uint64_t* sampled_by_rank, uint32_t metric_capacity,
+    const uint32_t* permutations, uint32_t move_count, uint32_t dihedral,
+    const uint32_t* start_tokens, const uint64_t* owner_ends, uint32_t block_stride,
+    uint64_t* committed_ns, MgbfsOrbitRankV1* rank_storage, uint32_t stop_at_commit) {
+    if (!committed_ns || !rank_storage || dihedral > 1 || stop_at_commit > 1 ||
+        (permutations ? (!move_count || (mode != MGBFS_TOPSPIN_DENSE && packed_field_bits(mode) == 1))
+                      : (move_count || dihedral)) ||
+        (!dihedral && (start_tokens || owner_ends || block_stride)) || (block_stride && !start_tokens)) {
+        if (error && error_capacity) std::snprintf(error, error_capacity, "invalid orbit profile parameters");
+        return 1;
+    }
+    // Explicit permutation moves supply the transformations. The old
+    // rotation entrypoints use the unit reversal for this same dispatch.
+    return traverse_native(n, permutations ? 1u : k, mode, devices, device_count, warmups,
+                           ring_capacity, layers, layer_capacity, penultimate_ids, terminal_ids,
+                           terminal_capacity, result, cancel, context, error, error_capacity,
+                           allocated_by_rank, sampled_by_rank, metric_capacity, true,
+                           permutations, move_count, dihedral != 0, start_tokens, owner_ends,
+                           committed_ns, block_stride, rank_storage, stop_at_commit != 0);
 }
 
 extern "C" int mgbfs_rotation_traverse_v1(

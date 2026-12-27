@@ -283,6 +283,13 @@ class _Result(ct.Structure):
     ]
 
 
+class _OrbitRank(ct.Structure):
+    _fields_ = [
+        ("owner_end", ct.c_uint64), ("addressable_states", ct.c_uint64),
+        ("arena_bytes", ct.c_uint64), ("bits_per_state", ct.c_uint32), ("planes", ct.c_uint32),
+    ]
+
+
 _Cancel = ct.CFUNCTYPE(ct.c_int, ct.c_void_p)
 
 
@@ -519,6 +526,18 @@ def _arena_flags(library, symbol="mgbfs_topspin_arena_modes_v1"):
     return modes()
 
 
+def _certified_reachability(request):
+    """Only a separately established orbit size can price a live completion."""
+    reachable = request.get("orbit_reachable_states")
+    if request.get("rotation_full_domain") is True:
+        if reachable is not None and reachable != request["rank_domain"]:
+            raise RuntimeError("ORBIT_REACHABILITY_MISMATCH")
+        reachable = request["rank_domain"]
+    if reachable is not None and (type(reachable) is not int or not 0 < reachable <= request["rank_domain"]):
+        raise RuntimeError("ORBIT_REACHABILITY_MISMATCH")
+    return reachable
+
+
 def _native_call(request):
     try:
         library = ct.CDLL(request["library"])
@@ -529,7 +548,9 @@ def _native_call(request):
     action_types = [u32]
     action = [request["n"]]
     rotation_types, rotation_args = [], []
-    committed = None
+    profiled = getattr(library, "mgbfs_orbit_traverse_profile_v1", None)
+    committed = rank_storage = permutations = start_tokens = owner_ends = None
+    stop_at_commit = profiled is not None and "pilot_layers" in request
     if moves is None:
         function = getattr(library, "mgbfs_topspin_traverse_v3", None)
         action_types.append(u32)
@@ -545,7 +566,7 @@ def _native_call(request):
                 raise FrontierUnavailable("DIHEDRAL_FRONTIER_NATIVE_ABI_UNAVAILABLE: live library changed after planning")
         else:
             function = getattr(library, "mgbfs_rotation_traverse_v1", None)
-        if function is None:
+        if function is None and profiled is None:
             raise FrontierUnavailable(f"{orbit.upper()}_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild the CUDA library")
         permutations = (u32 * (len(moves) * request["n"]))(*(source for row in moves for source in row))
         rotation_types = [ct.POINTER(u32), u32]
@@ -554,16 +575,31 @@ def _native_call(request):
             tokens = request.get("start_tokens")
             if tokens is not None or abi >= 2:
                 rotation_types.append(ct.POINTER(u32))
-                rotation_args.append(None if tokens is None else (u32 * len(tokens))(*tokens))
+                start_tokens = None if tokens is None else (u32 * len(tokens))(*tokens)
+                rotation_args.append(start_tokens)
             if abi >= 2:
                 ends = request.get("owner_ends")
                 owner_ends = None if ends is None else (u64 * len(ends))(*ends)
-                committed = (u64 * request.get("pilot_layers", _LAYER_CAPACITY))()
-                rotation_types.extend((ct.POINTER(u64), ct.POINTER(u64)))
-                rotation_args.extend((owner_ends, committed))
-                if request.get("block_codec"):
-                    rotation_types.append(u32)
-                    rotation_args.append(request["block_codec"]["stride"])
+                if profiled is None:
+                    committed = (u64 * request.get("pilot_layers", _LAYER_CAPACITY))()
+                    rotation_types.extend((ct.POINTER(u64), ct.POINTER(u64)))
+                    rotation_args.extend((owner_ends, committed))
+                    if request.get("block_codec"):
+                        rotation_types.append(u32)
+                        rotation_args.append(request["block_codec"]["stride"])
+    if profiled is not None:
+        # The common ABI retains the existing action validation and metrics.
+        # Its clocks cover all codecs and stop at the same published prefix.
+        function = profiled
+        action_types, action = [u32, u32], [request["n"], request.get("k", 1)]
+        committed = (u64 * request.get("pilot_layers", _LAYER_CAPACITY))()
+        rank_storage = (_OrbitRank * len(request["devices"]))()
+        rotation_types = [ct.POINTER(u32), u32, u32, ct.POINTER(u32), ct.POINTER(u64), u32,
+                          ct.POINTER(u64), ct.POINTER(_OrbitRank), u32]
+        rotation_args = [permutations, len(moves) if moves is not None else 0,
+                         int(request.get("orbit_kind") == "dihedral"), start_tokens, owner_ends,
+                         (request.get("block_codec") or {}).get("stride", 0),
+                         committed, rank_storage, int(stop_at_commit)]
     v3 = function is not None
     if not v3:
         function = getattr(library, "mgbfs_topspin_traverse_v2", None)
@@ -626,6 +662,7 @@ def _native_call(request):
     last_commit = 0
     last_wall = None
     if live:
+        reachable = _certified_reachability(request)
         hard_end = pilot_end
         pilot_end = min(hard_end, live["observe"])
         if __package__:
@@ -661,7 +698,7 @@ def _native_call(request):
             try:
                 count = result.layer_count
                 if (last_wall is not None and committed is not None and count <= len(layers)
-                        and config["domain"] == (request.get("orbit_reachable_states") or request["rank_domain"])
+                        and reachable is not None and config["domain"] == reachable
                         and result.states == sum(layers[:count])):
                     diagnostics = {}
                     decision = completion_retry(
@@ -715,6 +752,9 @@ def _native_call(request):
     return {"layers": layers[:result.layer_count], "status": result.status, "states": result.states,
             "live_decision": decision,
             "layer_committed_seconds": None if committed is None else [value / 1e9 for value in committed[:result.layer_count]],
+            "layer_limit_at_commit": stop_at_commit,
+            "rank_storage": None if rank_storage is None else [
+                {name: getattr(entry, name) for name, _ in _OrbitRank._fields_} for entry in rank_storage],
             "wall_ns": result.wall_ns, "frontier_peak_bytes": result.frontier_peak_bytes,
             "allocated_bytes": allocated[:] if metrics else result.allocated_bytes[:len(devices)],
             "sampled_used_bytes": used[:] if metrics else result.sampled_used_bytes[:len(devices)],
@@ -822,6 +862,12 @@ def _decode_ids(ids, count, labels, rank_layout, rank_domain, request=None):
     return sorted(states)
 
 
+def _resident_floor(bitmap_bytes, states):
+    # sizeof(Counters) is asserted in topspin_frontier.cu. Rank::init also
+    # reserves a uint64 terminal buffer even for a depth-limited traversal.
+    return bitmap_bytes + 40 + ct.sizeof(ct.c_uint64) * min(states, _TERMINAL_CAPACITY)
+
+
 def _fixed_dihedral_allocation(request, native_result, world):
     """Evidence of successful allocation, independent of depth or orbit reachability."""
     if (request.get("dihedral_abi") != 2 or request.get("mode") != "dense"
@@ -847,12 +893,63 @@ def _fixed_dihedral_allocation(request, native_result, world):
         # The guard is headroom, not an allocation. init() allocates the
         # terminal scratch even for a depth-capped pilot. No device arena
         # grows during traverse(), including on the largest layer.
-        fixed = bitmap + 40 + 8 * min(rows, _TERMINAL_CAPACITY)
+        fixed = _resident_floor(bitmap, rows)
         if not fixed <= required - _DENSE_CONTEXT_GUARD <= allocated:
             return None
         begin = end
     return dict(scope="FIXED_DEVICE_ARENAS", domain=domain, bits=bits,
                 allocated_bytes_by_rank=list(actual), owner_ends=list(ends))
+
+
+def _observed_allocation(request, native_result, world):
+    """Validate resident Dense storage separately from any orbit certificate."""
+    storage = native_result.get("rank_storage")
+    if storage is None:
+        # Existing dihedral V2 records a prevalidated owner plan and the
+        # actual device allocations. Older rotation ABIs lack a layout receipt.
+        return _fixed_dihedral_allocation(request, native_result, world)
+    if request["mode"] != "dense":
+        # A visited bitmap cannot certify the capacity of sparse ring queues.
+        return None
+    actual = native_result["allocated_bytes"]
+    guarded = request.get("guarded_minimum_bytes_by_rank")
+    if (len(storage) != world or len(actual) != world
+            or (guarded is not None and len(guarded) != world)):
+        raise RuntimeError("ORBIT_STORAGE_RANK_MISMATCH")
+    bits = request.get("dihedral_bits", request.get("orbit_storage_bits", 3))
+    if "arena" in request:
+        bits = 2 if request["arena"] == "two-bit" else 3
+    planes = 3 if bits == 3 else 1
+    width = 3 if bits == "packed3" else bits
+    slots = 32 if planes == 3 else 32 // width
+    period = request["n"] * (2 if request.get("orbit_kind") == "dihedral" else 1)
+    begin = 0
+    ends, capacities, arena_bytes = [], [], []
+    for rank, (row, allocated) in enumerate(zip(storage, actual)):
+        end = row["owner_end"]
+        if type(end) is not int or end < begin:
+            raise RuntimeError("ORBIT_STORAGE_LAYOUT_MISMATCH")
+        states = (end - begin) * period
+        expected = 4 * planes * ((states + slots - 1) // slots)
+        fixed = _resident_floor(expected, states)
+        minimum = fixed if guarded is None else guarded[rank] - _DENSE_CONTEXT_GUARD
+        if (row["addressable_states"] != states
+                or row["bits_per_state"] != width or row["planes"] != planes
+                or row["arena_bytes"] != expected or type(allocated) is not int
+                or not fixed <= minimum <= allocated):
+            raise RuntimeError("ORBIT_STORAGE_LAYOUT_MISMATCH")
+        ends.append(end)
+        capacities.append(states)
+        arena_bytes.append(expected)
+        begin = end
+    domain = sum(capacities)
+    if (not domain or domain != request.get("allocated_rank_domain", request["rank_domain"])
+            or domain > request["rank_domain"] or native_result["states"] > domain
+            or ("owner_ends" in request and list(request["owner_ends"]) != ends)):
+        raise RuntimeError("ORBIT_STORAGE_DOMAIN_MISMATCH")
+    return dict(scope="FIXED_DEVICE_ARENAS", domain=domain, bits=bits, owner_ends=ends,
+                state_capacity_by_rank=capacities, arena_bytes_by_rank=arena_bytes,
+                allocated_bytes_by_rank=list(actual))
 
 
 def traverse(graph, output, native, env, devices, request, *, pilot_deadline=None):
@@ -885,15 +982,25 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     if (not sizes or sizes[0] != 1 or any(type(size) is not int or size <= 0 for size in sizes)
             or total != native_result["states"] or total > rank_domain):
         raise RuntimeError("TOPSPIN_FRONTIER_INVALID_LAYER_RECEIPT")
-    full_domain = "arena" in request or request.get("rotation_full_domain", False)
+    # The parity codec also requires complete results to fill its rank space.
+    # Its allocation alone gives no independent reachable-size certificate.
+    require_full = "arena" in request or request.get("rotation_full_domain", False)
     dihedral = request.get("orbit_kind") == "dihedral"
     period = request["n"] * (2 if dihedral else 1)
-    if status == "COMPLETE" and (total % period or (full_domain and total != rank_domain)):
+    if status == "COMPLETE" and (total % period or (require_full and total != rank_domain)):
         raise RuntimeError("TOPSPIN_FRONTIER_INCOMPLETE_ROTATION_ORBIT")
-    reachable = request.get("orbit_reachable_states")
+    reachable = _certified_reachability(request)
     if reachable is not None and (total > reachable or (status == "COMPLETE" and total != reachable)):
         raise RuntimeError("ORBIT_REACHABILITY_MISMATCH")
 
+    committed = native_result.get("layer_committed_seconds")
+    if committed is not None:
+        if (len(committed) != len(sizes)
+                or any(type(t) not in (float, int) or not math.isfinite(t) or t < 0 for t in committed)
+                or any(a > b for a, b in zip(committed, committed[1:]))
+                or committed[-1] > native_result["wall_ns"] / 1e9):
+            raise RuntimeError("ORBIT_INVALID_COMMIT_CLOCK")
+    allocation = _observed_allocation(request, native_result, len(devices))
     coordinates = request["coordinates"]
     labels = [graph.start[index] for index in coordinates]
     previous_size = sizes[-2] if len(sizes) > 1 else 0
@@ -936,25 +1043,35 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         "sampled_used_bytes_by_device": native_result["sampled_used_bytes"],
         "sent_bytes": native_result["sent_bytes"], "sent_messages": native_result["sent_messages"],
     }
+    if committed is not None:
+        report["layer_committed_seconds"] = committed
+        report["layer_commit_clock"] = "NATIVE_STEADY_EXCLUDING_ID_EXTRACTION"
+    if native_result.get("layer_limit_at_commit") and reason == "LAYER_CAPACITY_LIMIT":
+        if committed is None or request.get("pilot_layers") != len(sizes):
+            raise RuntimeError("ORBIT_INVALID_COMMIT_LIMIT")
+        report.update(native_stop_reason=reason, reason="PROFILE_LAYER_LIMIT", layer_limit_at_commit=True)
+    report["orbit_full_domain_certified"] = reachable == rank_domain
+    report["orbit_reachable_states"] = reachable
+    if allocation is not None:
+        report["orbit_storage_bits_per_state"] = allocation["bits"]
+        report["orbit_storage_capacity"] = allocation["domain"]
+        report["orbit_owner_ends"] = allocation["owner_ends"]
+        if allocation["domain"] == rank_domain:
+            report["orbit_full_domain_allocation"] = allocation
+        else:
+            report["orbit_storage_allocation"] = allocation
     if "orbit_storage_bits" in request:
         report["orbit_storage_bits_per_state"] = request["orbit_storage_bits"]
     if dihedral:
         report["orbit_storage_bits_per_state"] = request.get("dihedral_bits", 3)
         report["orbit_local_generators"] = request["orbit_local_generators"]
         report["orbit_crossing_generators"] = len(request["rotation_moves"]) - request["orbit_local_generators"]
-        report["orbit_full_domain_certified"] = full_domain
-        report["orbit_reachable_states"] = reachable
         if request.get("block_codec"):
             report["orbit_block_stride"] = request["block_codec"]["stride"]
             report["ambient_rank_domain"] = request["ambient_rank_domain"]
-        allocation = _fixed_dihedral_allocation(request, native_result, len(devices))
-        if allocation is not None:
-            report["orbit_full_domain_allocation"] = allocation
         if "owner_ends" in request:
             report["orbit_owner_ends"] = list(request["owner_ends"])
             report["orbit_guarded_minimum_bytes_by_rank"] = list(request["guarded_minimum_bytes_by_rank"])
-        if native_result.get("layer_committed_seconds") is not None:
-            report["layer_committed_seconds"] = native_result["layer_committed_seconds"]
     elif generalized:
         report["rotation_shifts"] = request["rotation_shifts"]
         report["rotation_adjacent_moves"] = request.get("rotation_adjacent_moves", 0)

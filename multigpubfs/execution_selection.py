@@ -4404,6 +4404,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt.update(scope="FULL_BFS", layer_sizes=list(sizes), states=sum(sizes),
                                    native_seconds=_seconds(report.get("bfs_seconds")))
                     attempt.update(_observed_memory(report))
+                    clock = _committed_times(report, sizes)
+                    if clock:
+                        attempt["commit_seconds"] = clock[-1] - clock[0]
                     evidence.update(status="FIXED_DOMAIN_CAPACITY", scope="FULL_BFS",
                                     selected_fixed_domain=allocation, matched_layer_sizes=list(sizes),
                                     speed_status="UNVERIFIED", pilot_result_contract="LAYER_COUNTS",

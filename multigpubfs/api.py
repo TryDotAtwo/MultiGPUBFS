@@ -483,6 +483,10 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
                                     MatrixBlockProductLayers, MatrixTranslationProductLayers,
                                     StarTranspositionLayers, TranspositionPathLayers, XorRelationLayers)
 
+    from .structural_storage import timed_check
+
+    check = timed_check(check, deadline, selection_deadline=selection_deadline)
+
     def plans():
         if graph.action_kind == "permutation":
             orbit = graph.xor_orbit(check=check)
@@ -492,10 +496,11 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
                 else:
                     yield XorRelationLayers.compile(orbit, check), None
             for compiler, name in ((TranspositionPathLayers, "analytic_transposition_paths"),
-                                   (StarTranspositionLayers, None),
-                                   (IndependentPermutationLayers, "analytic_independent_permutation")):
+                                   (StarTranspositionLayers, None)):
                 check()
                 yield compiler.compile(graph, check=check), name
+            check()
+            yield IndependentPermutationLayers.compile(graph, check=check, traversal=True), None
         check()
         yield CyclicTranslationLayers.compile(graph, check=check), None
         if graph.action_kind == "matrix":
@@ -1978,8 +1983,8 @@ class BfsSession:
                                                                 dict(orbit_requests[key], max_seconds=None,
                                                                      pilot_layers=depth + 1, live_budget=live_budget),
                                                                 pilot_deadline=end)
-                                        # Only dihedral checks the requested cap immediately
-                                        # after commit, before starting another expansion.
+                                        # Legacy dihedral V2 stops on commit. The profiled
+                                        # orbit ABI already reports PROFILE_LAYER_LIMIT.
                                         if (actual.get("backend") == "dihedral_dense_frontier"
                                                 and actual.get("status") == "INCOMPLETE"
                                                 and actual.get("reason") == "LAYER_CAPACITY_LIMIT"

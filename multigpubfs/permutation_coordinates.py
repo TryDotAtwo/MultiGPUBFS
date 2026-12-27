@@ -61,7 +61,7 @@ class StarTranspositionPaths:
 
     @classmethod
     def compile(cls, graph, check):
-        if graph.action["kind"] != "permutation" or graph.state_elements * graph.generator_count > 262_144:
+        if graph.action_kind != "permutation":
             return None
         start = tuple(graph.start)
         neighbors = [{} for _ in start]
@@ -960,8 +960,8 @@ class XorOrbit:
         if action["kind"] != "matrix" or width > _INDEPENDENT_MAX_WIDTH:
             return None
         start = tuple(graph.start)
-        scan_work = _BINARY_MATRIX_NATIVE_SCAN_WORK if width <= 64 else _INDEPENDENT_SCAN_WORK
-        certificate = _binary_matrix_affine_shifts(action, start, scan_work, check)
+        # This host distance proof does not serialize a native scan program.
+        certificate = _binary_matrix_affine_shifts(action, start, _INDEPENDENT_SCAN_WORK, check)
         if certificate is None:
             return None
         shifts, _ = certificate

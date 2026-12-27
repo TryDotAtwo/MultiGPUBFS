@@ -50,6 +50,32 @@ def main():
         if project(label):
             print("POSTED_BY_LABEL", label, str(counts.get(label, "NOT_YET_LISTED")))
 
+    if "contrast" in request:
+        from provider import RESERVE, cuda_api_version
+        from decimal import Decimal
+
+        # Read-only quotes for a driver/worker failure. Report capabilities
+        # and the all-in quote only, with no seller or machine identifiers.
+        contrast = request["contrast"]
+        slots = contrast["workers"]
+        lease = contrast["lease_seconds"]
+        if not all(type(n) is int and n > 0 for n in (slots, lease)):
+            raise ValueError("bad deployment contrast")
+        index = json.loads(Path("multigpubfs/native_assets.json").read_text())
+        linked = index["components"][index["production"]["universal"]]["build"]
+        version = linked["cuda_toolkit"].split(".")
+        api_floor = cuda_api_version(".".join(version[:2]))
+        stand = dict(gpus=slots, cubins=linked["architectures"], ptx=linked["ptx_architectures"],
+                     jit_minimum=api_floor)
+        try:
+            amount, offer = choose(api, end, lease + RESERVE, Decimal("Infinity"), api_floor, stand=stand)
+        except RuntimeError as error:
+            if str(error) != "no eligible offer in this lease budget":
+                raise
+            print("QUOTE_NONE", slots, api_floor)
+        else:
+            print("QUOTE", slots, api_floor, int(offer["compute_cap"]), cuda_api_version(offer["cuda_max_good"]), str(amount))
+
 
 if __name__ == "__main__":
     main()

@@ -1,13 +1,14 @@
 """Find independent directed factors in certified affine representations."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from struct import Struct
 
 from .affine_coordinates import (
-    AffineBudgetExceeded, AffineCoordinates, _Budget, _identity, _matvec,
+    AffineBudgetExceeded, AffineCoordinates, _Budget, _identity, _matrix_field, _matvec, _vector,
     compile_cyclic_phase_coordinates, compile_matrix_coordinates,
 )
-from .graph_definition import I64_MAX
+from .graph_definition import GraphDefinition, I64_MAX
+from .structural_storage import ProofProgress, ProofStorage, ProofUnavailable, optional_proof
 from .matrix_coordinates import _inverse, _product, _rref, _transpose
 from . import workload_geometry as geometry
 
@@ -31,8 +32,11 @@ class _ProjectedProduct(geometry.MatrixBlockProductLayers):
         width, p = len(self.lift), self.modulus
         if not all(isinstance(f, geometry._EnumeratedMatrixBlock) for f in factors):
             return None
-        if sum(len(f.distances) for f in factors) * width > geometry._INDEPENDENT_LOCAL_ELEMENTS:
+        if self.coordinates.adapter_kind != "matrix-left-gx":
             return None
+        storage = ProofStorage(None)
+        # The cache is optional. A miss still decodes the very same row.
+        cache_enabled = True
         # Independent local rows are already bounded by the factor compiler.
         # Cache their physical deltas lazily, never the Cartesian product.
         codec = Struct(f"<{width}q")
@@ -56,6 +60,7 @@ class _ProjectedProduct(geometry.MatrixBlockProductLayers):
             suffix[i] = suffix[i+1] + len(factors[i].layers) - 1
 
         def visit(index, remaining, base):
+            nonlocal cache_enabled
             layers = factors[index].layers
             cache, terms = encoders[index]
             for d in range(max(0, remaining - suffix[index+1]), min(remaining+1, len(layers))):
@@ -64,21 +69,32 @@ class _ProjectedProduct(geometry.MatrixBlockProductLayers):
                     if delta is None:
                         delta = sum((sum(a * local[j] for j, a in coeffs) % p) << shift
                                     for shift, coeffs in terms)
-                        cache[local] = delta
+                        if cache_enabled:
+                            from sys import getsizeof
+                            try:
+                                size = getsizeof(cache)
+                                storage.retain(getsizeof(delta))
+                                cache[local] = delta
+                                storage.retain(getsizeof(cache)-size)
+                            except (ProofUnavailable, MemoryError):
+                                cache_enabled = False
+                                for partial, _ in encoders:
+                                    partial.clear()
                     total = base + delta
                     row = total - (((total + bias) & high) >> 63) * p
                     if index+1 == len(factors):
                         yield row.to_bytes(codec.size, "little")
                     else:
-                        yield from visit(index+1, remaining-d, row)
+                        yield visit(index+1, remaining-d, row)
 
-        return lambda depth: visit(0, depth, origin)
+        return lambda depth: geometry._rows(visit(0, depth, origin))
 
     def iter_layer_states(self, depth):
         for q in super().iter_layer_states(depth):
             # X = origin + B D q. Decode only rows requested by the caller.
-            yield tuple((value + sum(a * q[j] for j, a in terms)) % self.modulus
-                        for value, terms in self.lift)
+            ambient = tuple((value + sum(a * q[j] for j, a in terms)) % self.modulus
+                            for value, terms in self.lift)
+            yield tuple(self.coordinates._decode_state(ambient))
 
     def _path_targets(self, targets, depths, check):
         for index, target in targets:
@@ -103,12 +119,6 @@ class _PhaseProduct(_ProjectedProduct):
         # original signed symbols, even if the two widths happen to agree.
         return None
 
-    def iter_layer_states(self, depth):
-        # The parent has already applied origin + B D q in ambient phase
-        # space. Restore the full repeated words and fixed coordinates.
-        for phases in super().iter_layer_states(depth):
-            yield self.coordinates._decode_state(phases)
-
 
 def _change_of_basis(codec, budget):
     """Select independent directions from each label's possible displacements.
@@ -120,21 +130,27 @@ def _change_of_basis(codec, budget):
     The support check below certifies the split even for singular actions.
     """
     p, n = codec.prime, len(codec.basis)
-    budget.charge(len(codec.M) * n * (n + 1))
+    from .radix_certificate import Span
+
+    def directions():
+        for matrix, shift in zip(codec.M, codec.c):
+            yield shift
+            for j, column in enumerate(zip(*matrix)):
+                yield tuple((a - int(i == j)) % p for i, a in enumerate(column))
+
+    # Select original columns online. Elimination may reduce a pivot, but
+    # the actual basis vector must still lie in one label's displacement
+    # subspace. All labels are verified after this full-rank selection.
+    span = Span(p, ProofStorage(budget.charge))
     vectors = []
-    for matrix, shift in zip(codec.M, codec.c):
-        if any(shift):
-            vectors.append(shift)
-        for j, column in enumerate(zip(*matrix)):
-            delta = tuple((a - int(i == j)) % p for i, a in enumerate(column))
-            if any(delta):
-                vectors.append(delta)
+    for vector in directions():
+        if span.insert(vector):
+            vectors.append(vector)
+            if len(vectors) == n:
+                break
     if len(vectors) < n:
         return None
-    _, pivots = _rref(_transpose(vectors), len(vectors), p, budget)
-    if len(pivots) != n:
-        return None
-    basis = _transpose([vectors[i] for i in pivots])
+    basis = _transpose(vectors)
     projection = _inverse(basis, p, budget)
     if _product(projection, basis, p, budget) != _identity(n):
         return None
@@ -143,14 +159,15 @@ def _change_of_basis(codec, budget):
 
 def _compile(codec, check, product_type=_ProjectedProduct):
     p, n = codec.prime, len(codec.basis)
-    if n < 2 or n + 1 > geometry._INDEPENDENT_MAX_WIDTH:
+    if n < 2:
         return None
-    budget = _Budget(geometry._INDEPENDENT_SCAN_WORK, None, check)
+    budget = _Budget(None, None, check)
     change = _change_of_basis(codec, budget)
     if change is None:
         return None
     basis, projection = change
     updates, supports = [], []
+    progress = ProofProgress(check)
     for matrix, shift in zip(codec.M, codec.c):
         # z = D q, Q D = I. Compute every label, including seed-fixing
         # actions and aliases needed by window queries.
@@ -170,6 +187,7 @@ def _compile(codec, check, product_type=_ProjectedProduct):
             changed.append((i, terms + (((n, constant),) if constant else ())))
         updates.append(tuple(changed))
         supports.append(sorted(support))
+        progress.advance(1, len(codec.M)-len(updates))
 
     # Every changed row and every variable it reads are in a single
     # component per label. Other components are fixed. Therefore arbitrary
@@ -195,38 +213,85 @@ def _factor_or_count(codec, check, product_type, traversal):
     if traversal:
         from .affine_hamming import certify_hamming
 
-        hamming = certify_hamming(codec, check, geometry._INDEPENDENT_SCAN_WORK)
+        hamming = certify_hamming(codec, check, None)
         if hamming is not None:
             return hamming
     return _compile(codec, check, product_type)
 
 
+def _matrix_product_coordinates(graph, check):
+    """Reduce dependent columns before forming any square flattened map.
+
+    Row reduction gives X = X[:, pivots] R with R[:, pivots] = I. All
+    original generators act by left multiplication, hence this equation
+    and the selected physical columns reconstruct the full orbit exactly.
+    This host-only certificate never writes a native matrix descriptor.
+    """
+    action = graph._data["action"]
+    if action["kind"] != "matrix":
+        return None
+    rows, cols = action["rows"], action["cols"]
+    if cols == 1:
+        return compile_matrix_coordinates(graph, precompress=False, check=check, maximum_dimension=rows)
+    budget = _Budget(None, None, check)
+    validated = _matrix_field(graph, budget, graph.state_elements)
+    if validated is None:
+        return None
+    p, action, start = validated
+    matrix = tuple(start[i:i+cols] for i in range(0, len(start), cols))
+    right, selected = _rref(matrix, cols, p, budget)
+    rank = len(selected)
+    if not rank:
+        return None
+    if rank == cols:
+        return compile_matrix_coordinates(graph, precompress=False, check=check, maximum_dimension=len(start))
+
+    def select(state):
+        state = _vector(state, rows*cols, p)
+        return tuple(state[i*cols+j] for i in range(rows) for j in selected)
+
+    reduced = GraphDefinition.matrix(rows, rank,
+                                     [(g["matrix"], p) for g in action["generators"]],
+                                     list(select(start)), generator_names=graph.generator_names)
+    codec = compile_matrix_coordinates(reduced, precompress=False, check=check, maximum_dimension=rows*rank)
+    if codec is None:
+        return None
+    terms = tuple(tuple((j, a) for j, a in enumerate(col) if a) for col in zip(*right))
+
+    def restore(ambient):
+        return tuple(sum(ambient[i*rank+j]*a for j, a in col) % p for i in range(rows) for col in terms)
+
+    if restore(codec.origin) != start:
+        raise ValueError("MATRIX_PRODUCT_COLUMN_PROOF")
+    # encode_digits performs a full round trip, rejecting every inconsistent
+    # omitted column of a target, including changes outside the pivot rows.
+    return replace(codec, _encode_state=select, _decode_state=restore,
+                   adapter_kind="matrix-product-columns")
+
+
+@optional_proof
 def compile_affine_product(graph, check, *, traversal=False):
-    """Try one bounded basis on a coupled matrix action. Never enumerate the hull."""
+    """Prove a product on the actual affine hull rather than its whole box."""
     if graph.generator_count < 2:
         return None
     try:
-        # The uncompressed adapter proves physical X = origin + B z, including
-        # the original signed-int64 matrix arithmetic. No scalar p**n ID is used.
-        codec = compile_matrix_coordinates(graph, precompress=False, check=check,
-                                           maximum_dimension=geometry._INDEPENDENT_MAX_WIDTH)
+        codec = _matrix_product_coordinates(graph, check)
         return _factor_or_count(codec, check, _ProjectedProduct, traversal)
     except AffineBudgetExceeded:
         return None
 
 
+@optional_proof
 def compile_affine_phase_product(graph, check=None, *, traversal=False):
     """Factor fully certified actions on cyclic words of a common prime period."""
     width, labels = graph.state_elements, graph.generator_count
-    # Each variable phase occupies at least two physical positions. Bound
-    # the adapter's dense local maps before any of them can be materialized.
-    if (width < 4 or width > geometry._INDEPENDENT_MAX_WIDTH or labels < 2
-            or (width // 2) ** 2 * labels > geometry._INDEPENDENT_SCAN_WORK):
+    # At least two nonconstant factors, each using at least two positions.
+    if graph.action_kind != "permutation" or width < 4 or labels < 2:
         return None
     check = check if check is not None else lambda: None
     check()
     try:
-        codec = compile_cyclic_phase_coordinates(graph, check=check, maximum_dimension=geometry._INDEPENDENT_MAX_WIDTH)
+        codec = compile_cyclic_phase_coordinates(graph, check=check, maximum_dimension=width)
         if codec is None or codec.local_verification != "COMPLETE":
             return None
         return _factor_or_count(codec, check, _PhaseProduct, traversal)

@@ -1177,9 +1177,12 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None, sess
         if deadline is not None and perf_counter() >= deadline:
             raise _Stopped("TIME_LIMIT")
 
+    from .structural_storage import timed_check
+
+    check = timed_check(check, deadline)
     try:
         check()
-        paths = transposition_path_components(graph)
+        paths = transposition_path_components(graph, check=check)
         if paths is not None:
             return {"_analytic_swap": paths}
         stars = StarTranspositionPaths.compile(graph, check)
