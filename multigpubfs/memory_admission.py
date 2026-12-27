@@ -501,6 +501,7 @@ BITMAP_WEIGHTED_ADJACENT_ABI = "bitmap_dense_weighted_adjacent_v1"
 BITMAP_WEIGHTED_ORDINAL_ABI = "bitmap_dense_weighted_ordinal_v1"
 BITMAP_WEIGHTED_ROTATION_ABI = "segmented_dense_weighted_rotation_v1"
 BITMAP_WEIGHTED_ROTATION_ARCHIVE_ABI = "segmented_dense_weighted_rotation_archive_v1"
+BITMAP_WEIGHTED_ROTATION_BASIS_ABI = "segmented_dense_weighted_rotation_shift_basis_v2"
 BITMAP_WEIGHTED_ROTATION_COMPOSED_ABI = "segmented_dense_weighted_rotation_composed_cycle_v1"
 BITMAP_WEIGHTED_ROTATION_MAX_DEGREE = "segmented_dense_weighted_rotation_max_degree"
 BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE = "segmented_dense_weighted_rotation_multiset_max_degree"
@@ -2312,9 +2313,14 @@ def weighted_rotation_admitted(plan, world, graph, *, multiset=None):
             or not valid_weighted_rotation_geometry(rotation, ends)
             or rotation["phases_per_orbit"] != graph.state_elements):
         return False
-    orbit = discover_cyclic_orbit(graph)
-    return (orbit is not None and (multiset is None or orbit.multiset == multiset)
-            and rotation == orbit.describe())
+    # Older installed executors return their original coordinates. Preserve
+    # the exact binding for either negotiated descriptor, including the seed.
+    for legacy in (False, True):
+        orbit = discover_cyclic_orbit(graph, legacy=legacy)
+        if (orbit is not None and (multiset is None or orbit.multiset == multiset)
+                and rotation == orbit.describe()):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -3574,8 +3580,10 @@ def distributed_rotation_arm(graph, preset, capabilities, env, *, world, compact
         return None
     from .orbit_actions import discover_cyclic_orbit
 
+    basis = capabilities.get(BITMAP_WEIGHTED_ROTATION_BASIS_ABI) is True
     orbit = discover_cyclic_orbit(
-        graph, allow_composed=capabilities.get(BITMAP_WEIGHTED_ROTATION_COMPOSED_ABI) is True,
+        graph, allow_composed=basis or capabilities.get(BITMAP_WEIGHTED_ROTATION_COMPOSED_ABI) is True,
+        legacy=not basis,
     )
     if (orbit is None or orbit.orbit_count < world
             or degree > (multiset_limit if orbit.multiset else distinct_limit)):

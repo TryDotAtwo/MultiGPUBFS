@@ -4,7 +4,7 @@ use mgbfs_core::{
     graph_definition::{GraphAction, GraphDefinitionV2},
     Result,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
 pub(crate) struct RotationRank {
@@ -35,55 +35,142 @@ fn odd_permutation(tokens: &[usize]) -> bool {
         != 0
 }
 
-// Rows are validated permutations. Visiting all positions before returning
-// to zero identifies one cycle on the full positional domain.
-fn is_full_cycle(row: &[u32]) -> bool {
-    let mut position = 0;
-    for length in 1..=row.len() {
-        position = row[position] as usize;
-        if position == 0 {
-            return length == row.len();
+// Rows are validated permutations. Only equal-length cycles can be
+// shifts under a single regular cyclic action.
+fn equal_cycles(row: &[u32]) -> Option<Vec<Vec<usize>>> {
+    let mut seen = vec![false; row.len()];
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    for start in 0..row.len() {
+        if seen[start] {
+            continue;
         }
+        let mut part = Vec::new();
+        let mut i = start;
+        while !seen[i] {
+            part.push(i);
+            seen[i] = true;
+            i = row[i] as usize;
+        }
+        if parts.first().is_some_and(|first| part.len() != first.len()) {
+            return None;
+        }
+        parts.push(part);
     }
-    false
+    Some(parts)
 }
 
-fn rotation_cycle(generators: &[Vec<u32>]) -> Option<Vec<u32>> {
-    if let Some(row) = generators.iter().filter(|row| is_full_cycle(row)).min() {
-        return Some(row.clone());
-    }
-    // Nonidentity powers of a full cycle have no fixed points. Keep the
-    // lexicographically first unique candidates with bounded work per pair.
-    const LIMIT: usize = 32;
-    let mut rows = BTreeSet::new();
-    for row in generators {
-        if row
-            .iter()
-            .enumerate()
-            .all(|(i, &source)| i != source as usize)
-        {
-            rows.insert(row.as_slice());
-            if rows.len() > LIMIT {
-                rows.pop_last();
-            }
+fn compose(left: &[u32], right: &[u32]) -> Vec<u32> {
+    right.iter().map(|&i| left[i as usize]).collect()
+}
+
+fn powers(row: &[u32], order: usize) -> impl Iterator<Item = Vec<u32>> + '_ {
+    let identity: Vec<u32> = (0..row.len() as u32).collect();
+    std::iter::successors(Some(identity), move |x| Some(compose(row, x))).take(order)
+}
+
+struct ShiftSearch<'a> {
+    labels: BTreeMap<&'a [u32], usize>,
+    best: Option<(std::cmp::Reverse<usize>, bool, usize, Vec<u32>)>,
+}
+
+impl ShiftSearch<'_> {
+    fn offer(&mut self, cycle: Vec<u32>, extension: usize) {
+        let score = powers(&cycle, cycle.len())
+            .map(|row| self.labels.get(row.as_slice()).copied().unwrap_or(0))
+            .sum();
+        let candidate = (
+            std::cmp::Reverse(score),
+            !self.labels.contains_key(cycle.as_slice()),
+            extension,
+            cycle,
+        );
+        if self.best.as_ref().map_or(true, |old| candidate < *old) {
+            self.best = Some(candidate);
         }
     }
-    let rows: Vec<_> = rows.into_iter().collect();
-    for (i, &left) in rows.iter().enumerate() {
-        for &right in &rows[i + 1..] {
-            if left
-                .iter()
-                .zip(right)
-                .all(|(&l, &r)| left[r as usize] == right[l as usize])
-            {
-                let product: Vec<_> = right.iter().map(|&r| left[r as usize]).collect();
-                if is_full_cycle(&product) {
-                    return Some(product);
+
+    fn join(&mut self, factors: &[BTreeSet<Vec<u32>>], row: &[u32]) {
+        if let Some((first, rest)) = factors.split_first() {
+            self.join(rest, row);
+            for component in first {
+                let combined = compose(row, component);
+                if combined.iter().zip(row).all(|(&x, &j)| x == component[j as usize]) {
+                    self.join(rest, &combined);
                 }
             }
+        } else {
+            // Commuting components have pairwise coprime orders. A power
+            // fixing a point fixes it on every component, hence all orbits
+            // of the product have equal length. Interleave those orbits.
+            let Some(parts) = equal_cycles(row) else { return };
+            if parts.len() == row.len() {
+                return;
+            }
+            let mut cycle = vec![0u32; row.len()];
+            for (i, part) in parts.iter().enumerate() {
+                for (j, &pos) in part.iter().enumerate() {
+                    let next = if i + 1 < parts.len() {
+                        parts[i + 1][j]
+                    } else {
+                        parts[0][(j + 1) % part.len()]
+                    };
+                    cycle[pos] = next as u32;
+                }
+            }
+            self.offer(cycle, parts.len());
         }
     }
-    None
+}
+
+// Every subgroup generated by original shifts in a cyclic ordering
+// has one largest observed prime-power component per prime. Enumerate
+// those components, not permutations, generator prefixes or new edges.
+fn rotation_cycle(generators: &[Vec<u32>]) -> Option<Vec<u32>> {
+    let n = generators.first()?.len();
+    let mut labels = BTreeMap::new();
+    for row in generators {
+        *labels.entry(row.as_slice()).or_insert(0usize) += 1;
+    }
+    let mut components: BTreeMap<usize, BTreeSet<Vec<u32>>> = BTreeMap::new();
+    let mut direct = Vec::new();
+    for &row in labels.keys() {
+        let Some(parts) = equal_cycles(row) else { continue };
+        let order = parts.first()?.len();
+        if order == 1 {
+            continue;
+        }
+        if order == n {
+            direct.push(row);
+        }
+        let group: Vec<_> = powers(row, order).collect();
+        let mut remaining = order;
+        let mut p = 2;
+        while remaining > 1 {
+            let mut q = 1;
+            while remaining % p == 0 {
+                q *= p;
+                remaining /= p;
+            }
+            if q != 1 {
+                let generator = (1..q)
+                    .filter(|j| j % p != 0)
+                    .map(|j| &group[j * (order / q)])
+                    .min()?;
+                components.entry(p).or_default().insert(generator.clone());
+            }
+            p += 1;
+        }
+    }
+    let mut search = ShiftSearch { labels, best: None };
+    for row in direct {
+        search.offer(row.to_vec(), 1);
+    }
+    if !search.best.as_ref().is_some_and(|(count, _, _, _)| count.0 == generators.len()) {
+        let factors: Vec<_> = components.into_values().collect();
+        let unit: Vec<_> = (0..n as u32).collect();
+        search.join(&factors, &unit);
+    }
+    search.best.map(|(_, _, _, row)| row)
 }
 
 // For a prefix with `ways` completions, this token starts exactly
@@ -386,6 +473,21 @@ impl RotationRank {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_basis_counts_labels_and_extends_nontransitive_powers() {
+        let row = vec![1, 0, 3, 2, 5, 4];
+        let direct = vec![1, 2, 3, 4, 5, 0];
+        let mut moves = vec![direct, row.clone(), row.clone()];
+        let basis = rotation_cycle(&moves).unwrap();
+        assert_eq!(powers(&basis, 6).nth(3).unwrap(), row);
+        moves.reverse();
+        assert_eq!(rotation_cycle(&moves), Some(basis));
+        // These two neither move around a full ring on their own nor
+        // license a new graph edge. Their product supplies a coordinate.
+        let moves = vec![vec![3, 4, 5, 0, 1, 2], vec![2, 3, 4, 5, 0, 1]];
+        assert_eq!(rotation_cycle(&moves), Some(vec![5, 0, 1, 2, 3, 4]));
+    }
 
     #[test]
     fn rotation_rank_preserves_phases_and_signed_labels_in_original_coordinates() {

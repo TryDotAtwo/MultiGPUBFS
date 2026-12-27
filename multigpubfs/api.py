@@ -1024,7 +1024,8 @@ class BfsSession:
             if not isinstance(atlas_author, str) or not atlas_author.strip():
                 raise ValueError("atlas_author must be nonempty when atlas_token is supplied")
         result = self._traverse(graph, start, preset, output, max_seconds, native_options, save_all_states)
-        result = replace(result, api_seconds=time.perf_counter() - call_started)
+        if isinstance(result, TraversalResult):
+            result = replace(result, api_seconds=time.perf_counter() - call_started)
         if atlas_token is not None:
             _publish_saved_traversal(result, atlas_token, atlas_author)
         return result
