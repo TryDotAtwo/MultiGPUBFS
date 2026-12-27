@@ -3687,7 +3687,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
                      pressure_screen=None, retained_screen=None, screen_width=None, ready_counts=None,
                      capacity_screen=False, reference_storage=None,
-                     hash_stop_supported=False, capacity_direct=None, route_batch=None):
+                     hash_stop_supported=False, capacity_direct=None, route_batch=None, owner_screen=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -3969,6 +3969,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # another candidate's control, a selected group or a capacity recovery.
     basis_leaves = {}
     owner_leaves = {}
+    followups = {}
     if (preset == "balanced" and not save_all_states and not admitted_fallback and not first_probe
             and not pressure_screen and not product_screen and not route_batch and not fixed_trial):
         dependencies = _comparison_controls(candidates, excluded=excluded)
@@ -3986,6 +3987,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 owner_leaves[k] = control
             elif k in DENSE_LAYOUT_CONTROLS:
                 basis_leaves[k] = _layout_control(k, candidates)
+        if owner_screen and not pull_cohort and not leading and not screen_width:
+            required.add(order[0])
+            eligible = {k: parent for k in order if (parent := _owner_control(k)) in order}
+            order, followups = _owner_followups(order, eligible, required, dependencies, owner_screen,
+                                                dense_domains or {}, deadline - monotonic())
+            if followups:
+                evidence["owner_followups"] = followups
+                owner_leaves.update({k: entry["control"] for k, entry in followups.items()})
         if basis_leaves and (screen_width or pull_cohort and
                              pull_cohort.get("evidence_key") == "external_launch_schedule"):
             from .resident_route import order_interval_leaves
@@ -4217,6 +4226,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if forecast is None and candidate in owner_leaves and resident_control is None and recovery_depth is None:
                     price = _owner_replay_value(candidate, owner_leaves[candidate], reports, stamps,
                                                 dense_domains, phase_end - now)
+                    if price and candidate in followups:
+                        offer = followups[candidate]
+                        if (offer["witness"] not in price.get("observations", ())
+                                or any(v["net_seconds"]["growth"] > 0
+                                       for v in price.get("posteriors", {}).values())):
+                            price = None
                     if price:
                         evidence.setdefault("owner_replay_values", {})[candidate] = price
                         if not price["probe"]:
@@ -6106,6 +6121,52 @@ def _owner_control(key):
     return None
 
 
+def _owner_followups(order, eligible, required, dependencies, screen, domains, budget):
+    """Keep one observed challenger and its control before optional siblings.
+
+    Only a measured, comparable sibling can be deferred. Protect any
+    earlier phase reversal or favourable paired-rate scenario. A second
+    decision using fresh measurements is required at the point of launch.
+    """
+    from .pilot_value import rank_challengers
+
+    order = list(order)
+    rows = {r["candidate"]: r for r in screen["attempts"]
+            if r["candidate"] in screen.get("compared_seconds", {})}
+    groups = {}
+    for key, parent in eligible.items():
+        if (key not in rows or parent not in rows or not _matched_rank_geometry(rows[key], rows[parent])
+                or any(rows[key].get(k) != rows[parent].get(k) for k in (
+                    "pilot_launch_mode", "pilot_communicator_reused_by_rank", "admitted_batches"))
+                or set(dependencies.get(key, ())) - {parent}):
+            continue
+        groups.setdefault(parent, []).append(key)
+    offers = {}
+    for parent, keys in groups.items():
+        if len(keys) < 2 or parent not in order:
+            continue
+        leader = min(keys, key=screen["compared_seconds"].__getitem__)
+        scores = rank_challengers(list(rows.values()), leader, keys, screen.get("matched_layer_sizes"),
+                                  budget, domain=domains.get(leader))
+        optional = [k for k in keys if k not in required and k in scores and not scores[k]["late_reversal"]
+                    and max(scores[k]["net_seconds"]) <= 0]
+        if not optional:
+            continue
+        # Move only the parent and optional siblings within their slots.
+        # Preserve every prerequisite of the parent and every reserved arm.
+        start = max([order.index(k) for k in _comparison_group(parent, dependencies)
+                     if k in order and k != parent], default=-1)
+        slots = [i for i, k in enumerate(order) if i > start and (k == parent or k in optional)]
+        if order.index(parent) in slots and parent != order[0]:
+            pending = [order[i] for i in slots if order[i] != parent]
+            for i, k in zip(slots, [parent, *pending], strict=True):
+                order[i] = k
+        for key in optional:
+            if order.index(key) > max(order.index(parent), order.index(leader)):
+                offers[key] = dict(control=parent, witness=leader, previous=scores[key])
+    return order, offers
+
+
 def _owner_replay_value(candidate, control, rows, stamps, domains, budget):
     """Update a trial offer only from this launch and common committed inputs."""
     from .pilot_value import ownership_probe_value
@@ -7494,6 +7555,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                     screening, candidates=list(candidates), seconds=monotonic() - started,
                     final_round_skipped=extension.get("stop", "EXTENSION_OUTSIDE_REMAINING_WALL")))
             comparison_deadline -= extension["production_prefix_seconds"]
+            options["owner_screen"] = screening
     selected, final = _compare_execution(
         graph, finalists, preset, comparison_deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),
