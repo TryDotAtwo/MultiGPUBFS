@@ -1,0 +1,20 @@
+name: Check shared Registry admission clocks
+on:
+  push:
+    branches: ['validation/bfs-registry-check-66cef3eeeda1']
+    paths: ['.github/workflows/matrix-struct-validation.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 66cef3eeeda1420cb0c1ee6ffab4d6bd4899afb2
+      - name: Exercise uninterrupted Registry admission
+        run: |
+          python3 -m pip install -q pytest numpy pyarrow
+          python3 -m pytest -q --tb=short 'tests/test_profile_selection.py::test_local_profile_resolves_physical_slots_before_registry_lookup' 'tests/test_profile_selection.py::test_cluster_registry_resolves_numeric_slurm_masks' 'tests/test_profile_selection.py::test_activated_registry_discovery_shares_initial_deadline' 'tests/test_profile_selection.py::test_registry_without_autotune_charges_discovery_and_inventory' 'tests/test_profile_selection.py::test_live_refusals_only_exclude_the_tested_geometry' 'tests/test_profile_selection.py::test_cluster_coordinator_admits_one_recipe_for_all_ranks' 'tests/test_profile_selection.py::test_public_session_registry_preserves_manual_options_and_refuses_unverified_replacements[2]' 'tests/test_profile_selection.py::test_stalled_explicit_catalog_stops_before_live_selection[remote]' 'tests/test_profile_selection.py::test_registry_capacity_compares_against_fastest_live_recipe[True-False]' 'tests/test_session_api.py::test_registry_counts_replans_only_after_committed_hash_pressure[complete]'
