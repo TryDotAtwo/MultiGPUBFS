@@ -362,6 +362,51 @@ def price_repeated_axis(evidence, offer, accepted):
                                      scope="LOCAL_RESPONSE_SENSITIVITY_ONLY"))
 
 
+def _price_width_response(common, alternatives, trials, selected, layers, domain, budget):
+    """Price changing only a tile before observing its response.
+
+    Contrast the unrestricted proposal with an unchanged per-input cost
+    plus any nonnegative per-wave costs on any ranks. In the continuous
+    stream approximation those terms scale as 1 / usable tile width. For
+    a sum or the maximum across ranks the smallest retained fraction is
+    a lower bound on the new pace within this model. Take the best
+    attainable pace over the whole cohort, including losing layouts.
+    Waves need not be full in production, and changes to contention, cache
+    or overlap can violate this model. It never certifies a speed or fit.
+    """
+    floors = {}
+    constrained = {}
+    work = sum(layers[:-1])
+    for row in trials:
+        key = row["candidate"]
+        ranks = alternatives[key]["by_rank"]
+        stamps = row["committed_route"]["stamps"]
+        fraction = min(r["live_batch"] / r["projected_live_batch"] for r in ranks)
+        floors[key] = fraction * (stamps[-1] - stamps[0]) / work
+        constrained[key] = layout_probe_value(
+            layers, stamps, domain, row["wall_seconds"], budget, pace_floor=floors[key])
+    best = min(floors.values())
+    leader = next(r for r in trials if r["candidate"] == selected)
+    value = layout_probe_value(layers, leader["committed_route"]["stamps"], domain,
+                               leader["wall_seconds"], budget, pace_floor=best)
+    scenarios = {}
+    for name, old in common["scenarios"].items():
+        result = value["posteriors"][name]
+        gain = result["net_seconds"]["growth"] + result["expected_trial_seconds"]
+        cost = sum(max(row["wall_seconds"], constrained[row["candidate"]]["posteriors"][name][
+            "expected_trial_seconds"]) for row in trials)
+        scenarios[name] = dict(exchangeable_saving_seconds=old["projected_saving_seconds"],
+                               projected_saving_seconds=gain, charged_seconds=cost,
+                               net_seconds=gain - cost)
+    buy = common["probe"] and all(x["net_seconds"] > 0 and x["charged_seconds"] <= budget
+                                  for x in scenarios.values())
+    reason = ("NO_NET_WAVE_VALUE" if common["probe"] and not buy else common["reason"])
+    return dict(common, probe=buy, scenarios=scenarios, reason=reason,
+                response=dict(model="continuous_nonnegative_wave_cost_v1",
+                              scope="CONDITIONAL_FORECAST_ONLY", best_pace_floor=best,
+                              pace_floor_by_candidate=floors))
+
+
 def resident_offers(evidence, inventory, budget):
     """Reprice after each decision using only the current matched cohort.
 
@@ -429,9 +474,11 @@ def resident_offers(evidence, inventory, budget):
         after = _wave_count(layers, projected)
         if after >= before:
             return
+        ranks = [dict(r, projected_live_batch=b) for r, b in zip(ranks, projected)]
         extra = max(extra, *(r["observed_workspace_bytes"] * (size - r["active_batch"])
                              // r["active_batch"] for r in ranks))
         offers[key] = dict(batch=current, limit=limit, by_rank=ranks, price=prices[key],
                            observed_wave_floor=before, projected_wave_floor=after, replacement=key)
-    yield dict(common, kind="route", proposed_batch=size, alternatives=offers,
+    route = _price_width_response(common, offers, trials, selected, layers, domain, budget)
+    yield dict(route, kind="route", proposed_batch=size, alternatives=offers,
                projected_extra_bytes_per_rank=extra)
