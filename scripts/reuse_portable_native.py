@@ -70,6 +70,11 @@ def changed_package(git, source, target, *, rebuild_cli=False):
             (".github", "workflows"), ("scripts", "validation"),
             ("benchmarks", "preset-capacity"),
         } or path.as_posix() in {
+            # Run requests and the remote observation consumer do not
+            # contribute Python modules, the Rust CLI or CUDA sources.
+            ".github/bfs-ledger.json",
+            ".github/bfs-portability.json",
+            "benchmarks/portability/observe.py",
             "README.md",
             "scripts/benchmark_segmented_presets.py",
             "scripts/segmented_benchmark_gpu.py",
