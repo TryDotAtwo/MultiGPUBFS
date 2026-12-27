@@ -415,6 +415,8 @@ fn key_info() -> serde_json::Value {
         ("bitmap_dense_affine_layout_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_layout_abi_ready())),
         // V2 changes Rust's ownership proof. Device rank/codec ABI stays V1.
         ("bitmap_dense_affine_cyclic_layout_v2", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_layout_abi_ready())),
+        // V3 binds Q to balanced intervals through the existing mixed-rank route.
+        ("bitmap_dense_affine_interval_layout_v3", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_affine_layout_abi_ready() && mgbfs_runtime::segmented_strategy::bitmap_dense_mixed_rank_interval_abi_ready())),
         ("bitmap_affine_implicit_prime_order_v1", Value::from(true)),
         ("bitmap_dense_affine_binary_v1", Value::from(affine_binary)),
         ("bitmap_dense_affine_sparse_v1", Value::from(affine_sparse)),

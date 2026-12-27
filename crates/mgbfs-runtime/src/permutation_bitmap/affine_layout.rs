@@ -7,12 +7,19 @@ use sha2::{Digest, Sha256};
 // Launch preflight uses this same cap; larger models keep a canonical arm.
 const MAX_JSON_BYTES: usize = 24 * 1024;
 
+#[derive(Clone, Copy, Debug)]
+enum Ownership {
+    PreservedAxes,
+    Cyclic(u32),
+    Interval(u32),
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Layout {
     pub(super) transform: Vec<Vec<u32>>,
     inverse: Vec<Vec<u32>>,
     owner_axes: Vec<usize>,
-    cyclic_world: Option<u32>,
+    ownership: Ownership,
     canonical: serde_json::Value,
 }
 
@@ -61,7 +68,7 @@ struct Request {
     canonical_digest: String,
 }
 
-// Keep V1 strict even when the sender explicitly supplied a null V2 field.
+// Keep V1 strict even when the sender explicitly supplied a null ownership field.
 fn supplied<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
@@ -69,20 +76,34 @@ fn supplied<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl Request {
-    fn validate_ownership(&self, world: u32) -> Result<(), &'static str> {
-        match (self.schema, self.owner_mode.as_deref(), self.owner_world) {
-            (2, Some("cyclic_rank"), Some(bound)) => {
-                // The transformed rank is partitioned again by quotient and
-                // remainder. No owner digits are assumed fixed under Q.
+    fn validate_ownership(
+        &self,
+        world: u32,
+        interval_rank: bool,
+    ) -> Result<Ownership, &'static str> {
+        // Bind the certificate to the *actual* packet route in both directions.
+        // V2 and V3 repartition the transformed rank. Neither fixes any digit.
+        match (
+            self.schema,
+            self.owner_mode.as_deref(),
+            self.owner_world,
+            interval_rank,
+        ) {
+            (2, Some("cyclic_rank"), Some(bound), false)
+            | (3, Some("interval_rank"), Some(bound), true) => {
                 if bound != world || !(2..=128).contains(&world) {
                     return Err("BITMAP_AFFINE_LAYOUT_OWNER_GEOMETRY");
                 }
                 if !self.owner_axes.is_empty() {
                     return Err("BITMAP_AFFINE_LAYOUT_OWNER_AXES");
                 }
-                return Ok(());
+                return Ok(if interval_rank {
+                    Ownership::Interval(world)
+                } else {
+                    Ownership::Cyclic(world)
+                });
             }
-            (1, None, None) => {}
+            (1, None, None, false) => {}
             _ => return Err("BITMAP_AFFINE_LAYOUT_BINDING"),
         }
         // V1 preserves rank % world using the low k digits for world=p^k.
@@ -106,7 +127,7 @@ impl Request {
                 return Err("BITMAP_AFFINE_LAYOUT_OWNER_PROOF");
             }
         }
-        Ok(())
+        Ok(Ownership::PreservedAxes)
     }
 }
 
@@ -161,12 +182,15 @@ impl Layout {
             "canonical_digest":canonical_digest(&self.canonical),
             "execution_status":"NATIVE_EXPLICIT_LAYOUT_V1","measured_speed_status":"UNVERIFIED",
             "source_group_cost_evidence":"COST_MODEL_ONLY"});
-        if let Some(world) = self.cyclic_world {
-            proof["schema"] = 2.into();
-            proof["owner_mode"] = "cyclic_rank".into();
-            proof["owner_world"] = world.into();
-            proof["execution_status"] = "NATIVE_CYCLIC_LAYOUT_V2".into();
-        }
+        let (schema, mode, world, status) = match self.ownership {
+            Ownership::PreservedAxes => return proof,
+            Ownership::Cyclic(world) => (2, "cyclic_rank", world, "NATIVE_CYCLIC_LAYOUT_V2"),
+            Ownership::Interval(world) => (3, "interval_rank", world, "NATIVE_INTERVAL_LAYOUT_V3"),
+        };
+        proof["schema"] = schema.into();
+        proof["owner_mode"] = mode.into();
+        proof["owner_world"] = world.into();
+        proof["execution_status"] = status.into();
         proof
     }
 }
@@ -180,7 +204,17 @@ impl AffineRank {
             _ => Err("BITMAP_AFFINE_LAYOUT_REQUEST_LIMIT"),
         }
     }
-    pub(crate) fn with_layout(mut self, json: &str, world: u32) -> Result<Self, &'static str> {
+    #[cfg(test)]
+    pub(super) fn with_layout(self, json: &str, world: u32) -> Result<Self, &'static str> {
+        self.with_route_layout(json, world, false)
+    }
+
+    pub(crate) fn with_route_layout(
+        mut self,
+        json: &str,
+        world: u32,
+        interval_rank: bool,
+    ) -> Result<Self, &'static str> {
         if matches!(
             self.physical,
             super::Physical::Residue | super::Physical::ResidueSpan | super::Physical::Quadratic(_)
@@ -209,7 +243,7 @@ impl AffineRank {
                 return Err("BITMAP_AFFINE_LAYOUT_MATRIX_SHAPE");
             }
         }
-        request.validate_ownership(world)?;
+        let ownership = request.validate_ownership(world, interval_rank)?;
         let mut budget = Budget::default();
         if !identity(&product(
             &request.transform,
@@ -260,7 +294,7 @@ impl AffineRank {
             transform: request.transform,
             inverse: request.inverse_transform,
             owner_axes: request.owner_axes,
-            cyclic_world: request.owner_world,
+            ownership,
             canonical,
         });
         Ok(self)
