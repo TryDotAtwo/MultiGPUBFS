@@ -1,0 +1,41 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-timeout-checkpoint97']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Collect the latest committed case after an interrupted supervisor
+        run: |
+          python3 -m py_compile benchmarks/portability/{worker,observe}.py
+          PYTHONPATH=scripts/vast_bfs:benchmarks/portability python3 - <<'PY'
+          import sys, json, subprocess, tempfile, threading
+          from pathlib import Path
+          from observe import record, deadline_snapshot
+          from transport import COLLECT, write_evidence
+          with tempfile.TemporaryDirectory() as tmp:
+              root=Path(tmp)
+              out=root/'evidence'
+              out.mkdir()
+              checkpoint=out/'comparison.json'
+              record(out/'status.json',dict(phase='start',mode='gpu'))
+              record(checkpoint,{'wide':dict(case='wide',gpus=5,status='INTERRUPTED'),'perm':dict(status='COMPLETE')})
+              with tempfile.TemporaryDirectory() as child:
+                  row=dict(stage='bfs',case='wide',gpus=5,status='INTERRUPTED')
+                  frame={'__name__':'multigpubfs.test', 'snapshot':deadline_snapshot, 'args':(threading.get_ident(), Path(child)/'observation.json',row,checkpoint)}
+                  exec('snapshot(*args)',frame)
+              raw=subprocess.check_output([sys.executable,'-c',COLLECT,str(root)])
+              status=write_evidence(raw,root/'paired.tgz','gpu',dict(workload='portability'))
+              result=json.loads((root/'paired.json').read_text())
+              assert status['phase']=='start' and result['perm']['status']=='COMPLETE'
+              assert result['wide']['status']=='INTERRUPTED' and result['wide']['stage']=='bfs'
+              assert result['wide']['api_deadline_stack'][0][0]=='multigpubfs.test'
+              print('INTERRUPTED_CHECKPOINT_RECOVERED')
+          PY

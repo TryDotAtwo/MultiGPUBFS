@@ -252,10 +252,29 @@ def public(value):
     return value if isinstance(value, (bool, int)) else None
 
 
-def record(path, row):
+def record(path, row, checkpoint=None):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(public(row), separators=(",", ":"), allow_nan=False))
     temporary.replace(path)
+    if checkpoint is not None:
+        # One child per case, serialized by the worker. Keep the last
+        # committed JSON available even if the guest kills the worker.
+        cases = json.loads(checkpoint.read_text())
+        cases[row["case"]].update(json.loads(path.read_text()))
+        record(checkpoint, cases)
+
+
+def deadline_snapshot(thread_id, path, row, checkpoint):
+    """Record only public code locations. No arguments, paths or locals."""
+    frame = sys._current_frames().get(thread_id)
+    stack = []
+    while frame is not None:
+        module = frame.f_globals.get("__name__", "")
+        if module.split(".")[0] in ("multigpubfs", "cayleypy"):
+            stack.append([module, frame.f_code.co_name, frame.f_lineno])
+        frame = frame.f_back
+    row["api_deadline_stack"] = stack
+    record(path, row, checkpoint)
 
 
 
@@ -424,11 +443,12 @@ def measure(args):
     started = perf_counter()
     epoch = time_ns()
     args.output.mkdir(parents=True, exist_ok=True)
+    checkpoint = getattr(args, "checkpoint", None)
     path = args.output / "observation.json"
     observation = dict(status="INTERRUPTED", stage="activation", case=args.case, gpus=args.devices,
                        seconds=args.seconds, preset="balanced", tune="auto", entry_point="CayleyGraph.bfs",
                        observe_started_unix_ns=epoch)
-    record(path, observation)
+    record(path, observation, checkpoint)
     try:
         require(not any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ), "NATIVE_OVERRIDES")
         from multigpubfs import open_session
@@ -440,19 +460,27 @@ def measure(args):
         definition, facts = PROBLEMS[args.case]()
         graph = cayley_graph(definition)
         observation.update(graph=definition.digest(), stage="open_session")
-        record(path, observation)
+        record(path, observation, checkpoint)
         with TemporaryDirectory() as work:
             with open_session(gpus=args.devices, output_root=Path(work), tune="auto") as session:
                 observation.update(stage="bfs", bfs_stage_s=perf_counter()-started)
-                record(path, observation)
+                record(path, observation, checkpoint)
                 with sample_local_peak(tuple(range(args.devices)), os.environ) as peak:
+                    import threading
+                    timer = threading.Timer(args.seconds, deadline_snapshot,
+                                            (threading.get_ident(), path, observation, checkpoint))
+                    timer.daemon = True
+                    timer.start()
                     launch = perf_counter()
                     try:
                         result = graph.bfs(session=session, gpus=args.devices, preset="balanced", save_all_states=False)
                     finally:
                         ready = perf_counter()
+                        timer.cancel()
+                        timer.join()
                         observation.update(bfs_start_s=launch-started, bfs_end_s=ready-started,
                                            api_s=ready-launch, total_s=ready-started, before_bfs_s=launch-started)
+                record(path, observation, checkpoint)
                 report = result.report
                 sizes = list(result.layer_sizes)
                 choice = report.get("execution_selection") or {}
@@ -518,7 +546,7 @@ def measure(args):
             contrast = []
             diagnostic = observation["diagnostic"] = failure_evidence(exc, contrast=contrast)
             if contrast:
-                record(path, observation)
+                record(path, observation, checkpoint)
                 failure, workers, env = contrast[0]
                 result = _context_contrast(failure, workers, env, started + args.seconds)
                 diagnostic["context_contrast"] = dict(result, rank=failure["rank"],
@@ -531,7 +559,7 @@ def measure(args):
             observation.setdefault("execution_selection", exc.selection)
         code = 1
     observation["observed_s"] = perf_counter() - started
-    record(path, observation)
+    record(path, observation, checkpoint)
     print("OBSERVATION", json.dumps(public({k: observation.get(k) for k in (
         "case", "gpus", "stage", "status", "reason", "failure", "selected", "backend", "vertices",
         "total_s", "api_s", "pilot_s", "bfs_seconds")})), flush=True)
@@ -547,6 +575,7 @@ if __name__ == "__main__":
     parser.add_argument("--devices", type=int, required=True)
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path)
     options = parser.parse_args()
     if options.devices < 1 or options.seconds <= 0:
         parser.error("a positive visible GPU count and work deadline are required")

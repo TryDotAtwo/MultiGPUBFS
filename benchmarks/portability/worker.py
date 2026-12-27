@@ -82,7 +82,7 @@ def experiment(name, row, end):
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / "observation.json"
         args = [sys.executable, "observe.py", "--case", name, "--devices", str(row["gpus"]),
-                "--seconds", str(CONFIG["seconds"]), "--output", tmp]
+                "--seconds", str(CONFIG["seconds"]), "--output", tmp, "--checkpoint", str(OUT / "comparison.json")]
         samples = []
         row["external_budget_s"] = max(0, end - time.time())
         process = subprocess.Popen(["nvidia-smi", "--query-gpu=" + ",".join(FIELDS),
@@ -136,10 +136,13 @@ def main(mode, end):
     result = {case: dict(case=case, gpus=CONFIG["stand"]["gpus"], status="INTERRUPTED") for case in cases}
     machine = {}
     try:
+        record("comparison", result)
         machine = hardware(end)
+        record("hardware", machine)
         stage = "install"
         install(end)
         machine["installation_seconds"] = time.time() - started
+        record("hardware", machine)
         for index, case in enumerate(cases):
             stage = "observe"
             now = time.time()
