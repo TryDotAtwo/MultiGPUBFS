@@ -106,7 +106,19 @@ def write_evidence(raw, output, mode, binding):
     status = json.loads(records["status.json"])
     if status.get("mode") != mode or status.get("phase") not in ("start", "finished"):
         raise ValueError("wrong workload result")
-    if mode == "gpu" and status["phase"] == "finished":
+    if mode == "gpu" and status["phase"] == "finished" and binding.get("workload") == "portability":
+        if set(records) != {"status.json", "source.json", "hardware.json", "comparison.json"}:
+            raise ValueError("unexpected portability payload")
+        source = json.loads(records["source.json"])
+        if any(source.get(k) != binding.get(k) for k in ("source", "cases", "stand", "wheel_sha256", "seconds")):
+            raise ValueError("wrong installation or workload")
+        manifest = json.loads(records["comparison.json"])
+        if set(manifest) != set(binding["cases"]) or any(
+                row.get("case") != name or row.get("gpus") != binding["stand"]["gpus"]
+                or row.get("status") not in ("COMPLETE", "INCOMPLETE", "ERROR", "INTERRUPTED")
+                for name, row in manifest.items()):
+            raise ValueError("incomplete portability observations")
+    elif mode == "gpu" and status["phase"] == "finished":
         manifest = json.loads(records["comparison.json"])
         from worker import BOTH, PRESETS, result_key
         workload = binding["workload"]

@@ -1,0 +1,108 @@
+"""Stage one checked public wheel and an unforced, finite portability run."""
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import time
+from urllib.request import urlopen
+from zipfile import ZipFile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path[:0] = [str(ROOT / "scripts/vast_bfs"), str(ROOT)]
+from controller import FETCH, LEASE_SECONDS, PROVISION
+from multigpubfs.native_assets import toolkit_driver_api
+from pack import image
+from provider import REPO, number
+from request import BRANCH
+from observe import PROBLEMS
+
+TICKET = ".github/bfs-portability.json"
+
+
+def authorize(env, event, req, parent, changes):
+    if (env["GITHUB_REPOSITORY"] != REPO or env["GITHUB_REF"] != BRANCH
+            or env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_RUN_ATTEMPT"] != "1"
+            or env["GITHUB_ACTOR"] != REPO.split("/")[0]
+            or event.get("deleted") or event.get("forced") or event.get("created")
+            or event.get("after") != env["GITHUB_SHA"] or changes != [TICKET]
+            or event["before"] != parent or req.get("parent") != parent
+            or req.get("mode") != "portability" or type(req.get("expires")) is not int
+            or req["expires"] <= time.time()):
+        raise ValueError("not a fresh owner ticket")
+    if not all(env.get(key) == "true" for key in ("HF_AVAILABLE", "VAST_AVAILABLE")):
+        raise RuntimeError("remote integrations unavailable")
+    cases = req["cases"]
+    if (not isinstance(cases, list) or not cases or len(cases) != len(set(cases))
+            or not set(cases) <= PROBLEMS.keys()
+            or any(type(req[k]) is not int or req[k] <= 0 for k in ("gpus", "seconds", "lease_seconds"))
+            or not PROVISION + FETCH + req["seconds"]*len(cases) <= req["lease_seconds"] <= LEASE_SECONDS
+            or not 0 < number(req["allocation_usd"]) <= number(req["available_usd"]) <= 30
+            or not re.fullmatch(r"[0-9a-f]{40}", req["source"])
+            or not re.fullmatch(r"native-runtime-[a-z0-9-]+", req["tag"])
+            or not re.fullmatch(r"multigpubfs-[0-9a-z.]+-py3-none-any\.whl", req["wheel"])
+            or not re.fullmatch(r"[0-9a-f]{64}", req["wheel_sha256"])):
+        raise ValueError("invalid workload or budget")
+
+
+def prepare(dest):
+    env = os.environ
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+    req = json.loads(Path(TICKET).read_text())
+    parent = subprocess.check_output(["git", "rev-parse", "HEAD^"], text=True).strip()
+    changes = subprocess.check_output(["git", "diff", "--name-only", "HEAD^", "HEAD"], text=True)
+    authorize(env, event, req, parent, changes.splitlines())
+    dest.mkdir(parents=True, exist_ok=True)
+    tag, wheel = req["tag"], req["wheel"]
+    with urlopen(f"https://github.com/{REPO}/releases/download/{tag}/{wheel}", timeout=90) as r:
+        raw = r.read()
+    if sha256(raw).hexdigest() != req["wheel_sha256"]:
+        raise ValueError("wheel digest")
+    with ZipFile(BytesIO(raw)) as z:
+        index = json.loads(z.read("multigpubfs/native_assets.json"))
+    if index["id"] != tag:
+        raise ValueError("mismatched release")
+    build = index["components"][index["production"]["universal"]]["build"]
+    stand = dict(gpus=req["gpus"], cubins=build["architectures"], ptx=build["ptx_architectures"],
+                 jit_minimum=toolkit_driver_api(build["cuda_toolkit"]), allowed_sm=req.get("allowed_sm"))
+    manifest = dict(source=req["source"], wheel_sha256=req["wheel_sha256"], tag=tag,
+                    observer=env["GITHUB_SHA"], cases=req["cases"], stand=stand,
+                    seconds=req["seconds"], image=image(), workload="portability",
+                    driver_minimum=index["driver_minimum"])
+    payload = dest / "payload.tgz"
+    with tarfile.open(payload, "w:gz") as tar:
+        for name in ("worker.py", "observe.py"):
+            tar.add(HERE / name, arcname=name, recursive=False)
+        blobs = {wheel: raw}
+        if "consumer" in req:
+            consumer = req["consumer"]
+            if type(consumer["run"]) is not int or consumer["run"] <= 0:
+                raise ValueError("consumer source")
+            subprocess.run(["gh", "run", "download", str(consumer["run"]), "--repo", REPO,
+                            "--name", "partition-consumer", "--dir", str(dest)], check=True)
+            name = "mgbfs-segmented-batch-route-test"
+            data = (dest / name).read_bytes()
+            if sha256(data).hexdigest() != consumer["sha256"]:
+                raise ValueError("consumer identity")
+            blobs[name] = data
+            manifest["consumer"] = consumer
+        blobs["inputs.json"] = json.dumps(manifest).encode()
+        for name, data in blobs.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, BytesIO(data))
+    manifest["payload_sha256"] = sha256(payload.read_bytes()).hexdigest()
+    (dest / "binding.json").write_text(json.dumps(manifest))
+    print("BOUND_INPUT", manifest["cases"], stand["gpus"], manifest["tag"], manifest["payload_sha256"])
+    with open(env["GITHUB_OUTPUT"], "a") as out:
+        print("authorized=true", "publish=true", "allocation="+str(req["allocation_usd"]),
+              "kill_at="+str(int(time.time())+req["lease_seconds"]), sep="\n", file=out)
+
+
+if __name__ == "__main__":
+    prepare(Path(sys.argv[1]))

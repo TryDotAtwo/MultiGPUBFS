@@ -13,14 +13,11 @@ from provider import (API, GITHUB, VAST, POLL, RESERVE, REPO, choose, cost, endp
                       number, owned, posted_charge, release, seconds, shape)
 from transport import Remote, signed_input
 
-from worker import BOTH, PRESETS, TRAVERSAL_LIMIT
-
 FETCH = 180
 PROVISION = 600
-# The previous 64-minute ceiling covered four traversals at 600 s plus
-# 110 s of selection each. Keep the same non-traversal allowance.
-SETUP_LIMIT = 64 * 60 - PROVISION - FETCH - 4 * (600 + 110)
-LEASE_SECONDS = PROVISION + FETCH + SETUP_LIMIT + len(BOTH) * len(PRESETS) * (TRAVERSAL_LIMIT + 110)
+# Operations only. The owner job has 74 minutes. Leave two provider
+# cleanup windows for the independent watcher and final reconciliation.
+LEASE_SECONDS = 74 * 60 - 2 * RESERVE
 OBSERVE_LATE_CREATE = 90
 MAX_RUN_USD = Decimal("1")
 ARMED = "Hold the independent cleanup deadline"
@@ -77,7 +74,8 @@ def atomic(folder, filename, evidence):
 
 
 def check_live(row, offer, horizon, limit):
-    if not shape(row) or row.get("machine_id") != offer["machine_id"] or row.get("is_bid") is True:
+    expected = dict(name=offer["gpu_name"], gpus=offer["num_gpus"])
+    if not shape(row, expected) or row.get("machine_id") != offer["machine_id"] or row.get("is_bid") is True:
         raise RuntimeError("provider substituted a machine or instance type")
     # The v1 instance response can omit the bandwidth prices. Keep the
     # accepted offer's transfer terms and check the live rental and disk.
@@ -141,8 +139,8 @@ def connect(api, label, contract, offer, key, started, kill_at, limit, trace):
 
 
 def provision(api, label, stage, output, kill_at, limit, key, public, expires=None, *, download=None,
-              failed_machines=()):
-    if not 0 < limit <= MAX_RUN_USD:
+              failed_machines=(), authorized_limit=MAX_RUN_USD):
+    if not 0 < limit <= authorized_limit:
         raise ValueError("allocation outside the authorized trial")
     begin = int(time.time())
     if not PROVISION < kill_at - begin <= LEASE_SECONDS:
@@ -154,7 +152,7 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
     horizon = kill_at + RESERVE - begin
     binding = json.loads((stage / "binding.json").read_text())
     estimate, offer = choose(api, request_end, horizon, limit, binding["driver_minimum"],
-                             failed_machines=failed_machines)
+                             failed_machines=failed_machines, stand=binding.get("stand"))
     image = binding["image"]
     body = launch_body(image, label, public, kill_at)
     trace = dict(label=label, offer=offer["id"], machine=offer["machine_id"], image=image,
@@ -229,7 +227,7 @@ def main(command):
     elif command == "watch":
         watch(api, gh, run, label, kill_at)
     elif command == "owner":
-        request = json.loads(Path(".github/vast-bfs.json").read_text())
+        request = json.loads(Path(os.environ.get("BFS_TICKET", ".github/vast-bfs.json")).read_text())
         failed = retry_exclusions(request, gh)
         guard_ready(gh, run, min(kill_at - PROVISION, time.time() + 300))
         root = Path(os.environ["RUNNER_TEMP"])
@@ -240,6 +238,9 @@ def main(command):
             provision(api, label, root / "bundle", root / "trial", kill_at,
                       number(os.environ["ALLOCATION"]), key, public,
                       request["expires"], failed_machines=failed,
+                      authorized_limit=(number(request["allocation_usd"])
+                                        if os.environ.get("BFS_TICKET") == ".github/bfs-portability.json"
+                                        else MAX_RUN_USD),
                       download=lambda end: signed_input(gh, os.environ["INPUT_ARTIFACT"], end))
     elif command == "cleanup":
         # Backup for a killed controller. The independent watcher also

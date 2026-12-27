@@ -1,0 +1,149 @@
+name: BFS portability
+on:
+  push:
+    branches: [codex/prime-orders-delivery]
+    paths: [.github/bfs-portability.json]
+permissions:
+  actions: read
+  contents: read
+env:
+  BFS_TICKET: .github/bfs-portability.json
+jobs:
+  prepare:
+    environment: bfs-remote
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    outputs:
+      authorized: ${{ steps.ticket.outputs.authorized }}
+      allocation: ${{ steps.ticket.outputs.allocation }}
+      publish: ${{ steps.ticket.outputs.publish }}
+      kill_at: ${{ steps.ticket.outputs.kill_at }}
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Bind the checked public wheel, requested stand and hard cost envelope
+        id: ticket
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VAST_AVAILABLE: ${{ (secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY) != '' }}
+          HF_AVAILABLE: ${{ secrets.HF_TOKEN != '' }}
+        run: python3 benchmarks/portability/prepare.py "$RUNNER_TEMP/bfs-stage"
+      - name: Bind the immutable bundle for the hosted check and the worker
+        id: bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bfs-input
+          path: |
+            ${{ runner.temp }}/bfs-stage/payload.tgz
+            ${{ runner.temp }}/bfs-stage/binding.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  watch:
+    needs: prepare
+    if: always() && needs.prepare.result == 'success'
+    environment: bfs-remote
+    runs-on: ubuntu-22.04
+    timeout-minutes: 76
+    env:
+      KILL_AT: ${{ needs.prepare.outputs.kill_at }}
+      AUTHORIZED: ${{ needs.prepare.outputs.authorized }}
+      ALLOCATION: ${{ needs.prepare.outputs.allocation }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check the provider inventory before arming
+        id: inventory
+        if: env.AUTHORIZED == 'true'
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/vast_bfs/controller.py preflight
+      - name: Hold the independent cleanup deadline
+        if: always() && (env.AUTHORIZED != 'true' || steps.inventory.outcome == 'success')
+        env:
+          VAST_API_KEY: ${{ needs.prepare.outputs.authorized == 'true' && (secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY) || '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$AUTHORIZED" = true ]; then
+            python3 scripts/vast_bfs/controller.py watch
+          else
+            python3 scripts/vast_bfs/check.py watch
+          fi
+
+  owner:
+    needs: prepare
+    environment: bfs-remote
+    runs-on: ubuntu-22.04
+    timeout-minutes: 74
+    env:
+      INPUT_ARTIFACT: ${{ needs.prepare.outputs.artifact }}
+      KILL_AT: ${{ needs.prepare.outputs.kill_at }}
+      AUTHORIZED: ${{ needs.prepare.outputs.authorized }}
+      ALLOCATION: ${{ needs.prepare.outputs.allocation }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Receive the verified wheel and observer before the lease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name bfs-input --dir "$RUNNER_TEMP/bundle"
+          cd "$RUNNER_TEMP/bundle"
+          python3 -c 'import hashlib,json,pathlib; assert hashlib.sha256(pathlib.Path("payload.tgz").read_bytes()).hexdigest()==json.load(open("binding.json"))["payload_sha256"]'
+      - name: Simulate owner loss with no instance ID handoff
+        if: env.AUTHORIZED == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/vast_bfs/check.py owner
+      - name: Run ordinary public API calls on one owner-scoped lease
+        if: env.AUTHORIZED == 'true'
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/vast_bfs/controller.py owner
+      - name: Verify absence independently of benchmark exit
+        if: always() && env.AUTHORIZED == 'true'
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/vast_bfs/controller.py cleanup
+      - name: Preserve available results after cleanup
+        if: always() && env.AUTHORIZED == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bfs-capacity-results
+          path: ${{ runner.temp }}/trial/
+          retention-days: 30
+          if-no-files-found: warn
+
+  publish:
+    needs: [prepare, owner, watch]
+    if: needs.prepare.outputs.authorized == 'true' && needs.prepare.outputs.publish == 'true'
+    environment: bfs-remote
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Recover only the public result payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name bfs-capacity-results --dir "$RUNNER_TEMP/public"
+          python3 benchmarks/portability/summarize.py "$RUNNER_TEMP/public/paired.tgz"
+          python3 -m pip install 'huggingface_hub>=0.25,<2'
+      - name: Upload measurements to the public dataset and verify by revision
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: python3 scripts/vast_bfs/publish.py "$RUNNER_TEMP/public/paired.tgz"

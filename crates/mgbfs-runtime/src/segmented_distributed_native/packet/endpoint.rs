@@ -737,7 +737,9 @@ impl Dispatch {
             return Err("SEGMENT_PACKET_ENDPOINT_WIDTH_MISMATCH".into());
         }
         let supplied = self.scheduled().then_some(schedule);
-        s.round.widths.accept(geometry, full_sample, work, supplied)?;
+        s.round
+            .widths
+            .accept(geometry, full_sample, work, supplied)?;
         *s.calls.entry(geometry.threads).or_default() += 1;
         s.last = geometry;
         if applied {

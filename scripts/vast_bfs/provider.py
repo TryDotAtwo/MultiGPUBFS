@@ -16,10 +16,9 @@ VAST = "https://console.vast.ai/api/"
 REPO = "TryDotAtwo/MultiGPUBFS"
 GITHUB = "https://api.github.com/repos/" + REPO + "/actions/"
 DISK_GB = 12
-# This controller only provisions the hardware specified for this campaign.
-# The BFS library never sees offer data.
-GPU_NAME = "RTX 3060"
-GPUS = 2
+# The historical paired benchmark requested a particular physical stand.
+# A portability request specifies its own size and installed image support.
+PAIRED_STAND = {"name": "RTX 3060", "gpus": 2}
 RESERVE = 300
 TRANSFER_ALLOWANCE_GB = 2 * DISK_GB
 POLL = 15
@@ -187,8 +186,24 @@ def cost(row, horizon):
     return (base + extra) * number(horizon) / 3600 + transfer
 
 
-def shape(row):
-    return str(row.get("gpu_name")).replace("_", " ") == GPU_NAME and row.get("num_gpus") == GPUS
+def shape(row, stand=None):
+    stand = stand or PAIRED_STAND
+    if row.get("num_gpus") != stand["gpus"]:
+        return False
+    if "name" in stand:
+        return str(row.get("gpu_name")).replace("_", " ") == stand["name"].replace("_", " ")
+    # The offer API reports compute_cap = 10 * the native SM identifier.
+    # Do not guess a GPU's capabilities from its marketing name.
+    cc = int(row.get("compute_cap", 0))
+    if not cc or cc % 10:
+        return False
+    sm = cc // 10
+    if stand.get("allowed_sm") and sm not in stand["allowed_sm"]:
+        return False
+    native = any(a <= sm and a // 10 == sm // 10 for a in stand["cubins"])
+    jit = (any(a <= sm for a in stand["ptx"])
+           and cuda_api_version(row["cuda_max_good"]) >= stand["jit_minimum"])
+    return native or jit
 
 
 def cuda_api_version(value):
@@ -199,20 +214,24 @@ def cuda_api_version(value):
     return int(major) * 1000 + int(minor or 0) * 10
 
 
-def choose(api, end, horizon, limit, minimum_driver, *, failed_machines=()):
+def choose(api, end, horizon, limit, minimum_driver, *, failed_machines=(), stand=None):
     if type(minimum_driver) is not int or minimum_driver <= 0:
         raise ValueError("missing package driver requirement")
+    stand = stand or PAIRED_STAND
     query = {"type": "on-demand", "verified": {"eq": True}, "rentable": {"eq": True},
-             "rented": {"eq": False}, "gpu_name": {"in": [GPU_NAME, GPU_NAME.replace(" ", "_")]},
-             "num_gpus": {"eq": GPUS}, "cuda_max_good": {"gte": minimum_driver // 1000},
+             "rented": {"eq": False}, "num_gpus": {"eq": stand["gpus"]}, "cuda_max_good": {"gte": minimum_driver // 1000},
              "direct_port_count": {"gte": 1}, "disk_space": {"gte": DISK_GB},
              "allocated_storage": DISK_GB, "duration": {"gte": horizon},
              "order": [["dph_total", "asc"]], "limit": 100}
+    if "name" in stand:
+        query["gpu_name"] = {"in": [stand["name"], stand["name"].replace(" ", "_")]}
+    elif stand.get("allowed_sm"):
+        query["compute_cap"] = {"in": [cc * 10 for cc in stand["allowed_sm"]]}
     offers = api.call("v0/bundles/", end, "POST", query)["offers"]
     admitted = []
     for row in offers:
         try:
-            if (not shape(row) or row.get("verification", row.get("verified")) not in ("verified", True)
+            if (not shape(row, stand) or row.get("verification", row.get("verified")) not in ("verified", True)
                     or row.get("rented") or row.get("is_bid") or cuda_api_version(row["cuda_max_good"]) < minimum_driver
                     or not row.get("rentable") or row["direct_port_count"] < 1
                     or row["disk_space"] < DISK_GB or row["duration"] < horizon

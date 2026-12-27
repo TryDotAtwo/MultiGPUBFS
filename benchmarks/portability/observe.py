@@ -260,15 +260,28 @@ def measure(args):
                         "capacity_recovery", "rank_plans", "plan", "world", "owner_layout_selection",
                         "rank_layout", "owner_cuts", "segment_memory_by_rank", "segment_memory", "autotune",
                         "sent_bytes", "sent_messages", "layer_committed_seconds", "layer_seconds",
-                        "terminal_states_sha256", "memory_selection", "transport_selection") if k in report})
+                        "session_policy", "terminal_states_sha256", "states_sha256", "memory_selection", "transport_selection",
+                        "allocated_bytes_by_device", "sampled_used_bytes_by_device", "frontier_peak_bytes",
+                        "orbit_storage_layout", "orbit_storage_bits_per_state", "orbit_local_generators",
+                        "orbit_crossing_generators", "rotation_shifts", "rotation_direct_steps",
+                        "rotation_off_ring_generators", "live_decision", "product_launch", "partition") if k in report})
                 require(result.graph_definition.digest() == definition.digest(), "EXECUTED_GRAPH_MISMATCH")
                 require(devices == list(range(args.devices)), "REQUESTED_DEVICES_UNCONFIRMED")
-                if args.devices > 1:
-                    require(len(report.get("rank_plans") or ()) == args.devices, "MISSING_DISTRIBUTED_PLAN")
                 require(report["status"] in ("COMPLETE", "INCOMPLETE"), "INVALID_STATUS")
                 samples = {depth: data.reshape(-1, definition.state_elements).tolist()
                            for depth, data in result.layer_samples.items()}
                 observation["verification"] = verify(args.case, facts, sizes, result.bfs_completed, samples)
+                if args.devices > 1:
+                    # The resident orbit backend allocates by device and has
+                    # no segmented rank plans. Validate the actual contract.
+                    if report.get("rank_plans") is not None:
+                        require(len(report["rank_plans"]) == args.devices, "MISSING_DISTRIBUTED_PLAN")
+                        observation["allocation_evidence"] = "rank_plans"
+                    else:
+                        allocated = report.get("allocated_bytes_by_device") or ()
+                        require(len(allocated) == args.devices and all(
+                            type(n) is int and n > 0 for n in allocated), "MISSING_DEVICE_ALLOCATION")
+                        observation["allocation_evidence"] = "allocated_bytes_by_device"
         observation.update(status=report["status"], stage="finished")
         code = 0
     except Exception as exc:
