@@ -1,7 +1,8 @@
 """Resident generic ranks. CPU handles only job boundaries, never BFS states."""
 import contextlib,json,os,subprocess,tempfile,time
 from pathlib import Path
-from .process_control import NativeGraphAdmissionError
+from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired
+from .pilot_timing import ControlTimes, ensure_time
 _active=None
 _NEAREST_CANCEL_GRACE_SECONDS=5
 _JOB_POLL_SECONDS=.001  # Existing resident file-IPC polling cadence.
@@ -74,10 +75,11 @@ class Job:
    self.receipt_log.flush();self.logged=True
   return self.returncode
  def wait(self,timeout=None):
-  start=time.monotonic()
+  end=None if timeout is None else time.monotonic()+timeout
   while self.poll() is None:
-   if timeout is not None and time.monotonic()-start>timeout:raise subprocess.TimeoutExpired('generic resident job',timeout)
-   time.sleep(_JOB_POLL_SECONDS)
+   left=_JOB_POLL_SECONDS if end is None else end-time.monotonic()
+   if left<=0:raise subprocess.TimeoutExpired('generic resident job',timeout)
+   time.sleep(min(_JOB_POLL_SECONDS,left))
   return self.returncode
  def phase(self):
   path=self.worker.root/f'phase-{self.sequence:08}.json'
@@ -250,11 +252,17 @@ def _inventory_error(failure, rows):
     return error
 
 
-def resident_inventory(workers, env, seconds, *, failure="GENERIC_SESSION_INVENTORY_FAILED"):
+def resident_inventory(workers, env, seconds, *, failure="GENERIC_SESSION_INVENTORY_FAILED", deadline=None):
     """One submission per worker. A stalled rank must not mask a failed peer."""
-    deadline = time.monotonic() + seconds
+    bounded = deadline is not None
+    if not bounded:
+        deadline = time.monotonic() + seconds
     jobs = []
     for worker in workers:
+        if bounded and time.monotonic() >= deadline:
+            if not jobs:
+                raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
+            raise subprocess.TimeoutExpired("generic resident job", seconds)
         try:
             jobs.append(worker.submit("inventory", [], env))
         except RuntimeError as error:
@@ -308,6 +316,7 @@ class Pool:
   self.temporary=tempfile.TemporaryDirectory(prefix='mgbfs-generic-session-',dir=os.environ.get('MGBFS_GENERIC_SESSION_LOG_ROOT'))
   self.root=Path(self.temporary.name);self.visible_counts={};self.workers=[];self.identity=None;self.generation=0;self.poisoned=False
   self.nearest=None;self.nearest_identity=None;self.nearest_active=False
+  self.control_times=ControlTimes()
  def release_traversal_memory(self):
   jobs=[worker.submit('release-memory',[],{}) for worker in self.workers]
   for job in jobs:
@@ -386,8 +395,14 @@ class Pool:
    except BaseException:self.close_workers();raise
  def inventory(self,native,devices,env,seconds):
   self.select(native,devices,env)
-  return resident_inventory(self.workers,env,seconds)
+  # Do not charge process creation to an already resident RPC.
+  warmed=all(getattr(w,'sequence',0)>0 for w in self.workers)
+  started=time.monotonic()
+  rows=resident_inventory(self.workers,env,seconds)
+  if warmed:self.control_times.observe('inventory',time.monotonic()-started)
+  return rows
  def close_workers(self):
+  self.control_times=ControlTimes()
   for worker in self.workers:(worker.root/'shutdown').touch()
   for worker in self.workers:worker.close()
   self.workers=[];self.identity=None
@@ -416,8 +431,7 @@ def _invalidate_generation(pool,generation,workers,*,deadline=None,recover_prese
   if deadline is None:
    survivors=_stop_rank_jobs(processes)
   else:
-   grace=min(.10,max(0,deadline-time.monotonic())/2)
-   survivors=_stop_rank_jobs(processes,grace=grace,kill_grace=max(0,deadline-time.monotonic()-grace))
+   survivors=_stop_rank_jobs(processes,deadline=deadline)
   if recover_preseed and not survivors:
    survivors=[process.pid for process in processes if process.poll() is None]
   if not survivors:
@@ -560,22 +574,58 @@ def owner_pilot_selection(native, devices, env, inventory, *, warmed=True):
   return None
  return (pool,pool.generation,workers,str(native),tuple(devices))
 
+def owner_control_seconds(selection):
+ """Most recent full inventory response on the exact selected generation."""
+ pool=selection[0]
+ times=getattr(pool,'control_times',None)
+ if times is None or pool is not _active or selection[1]!=pool.generation:
+  return None
+ return times.inventory
+
 def read_owner_pilot_inventory(selection, env, deadline, *, release_storage=False):
- """Read current memory from the pinned generation under the pilot deadline."""
+ """Read the pinned generation without renewing the lease during handoffs."""
  pool,generation,workers,_,_=selection
- if _active is not pool or generation!=pool.generation or workers!=tuple(pool.workers):
+ if (_active is not pool or generation!=pool.generation or workers!=tuple(pool.workers)
+     or getattr(pool,'poisoned',False)):
   raise RuntimeError('OWNER_LAYOUT_RESIDENT_GENERATION_CHANGED')
- if deadline-time.monotonic()<.25:
-  from .process_control import ProfileBudgetExpired
-  raise ProfileBudgetExpired('AUTOTUNE_STARTUP_DEADLINE')
+ timing=getattr(pool,'control_times',None)
+ if timing is None:
+  timing=ControlTimes()
+  pool.control_times=timing
+ timing.admit(deadline,time.monotonic(),release=release_storage)
  try:
   if release_storage:
-   jobs=[worker.submit('release-memory',[],env) for worker in workers]
-   for job in jobs:
-    if job.wait(max(0.,deadline-.15-time.monotonic())):
-     raise RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED')
-  return resident_inventory(workers,env,max(0.,deadline-.15-time.monotonic()),
-                            failure='OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED')
+   started=time.monotonic()
+   jobs=[]
+   for worker in workers:
+    if time.monotonic()>=deadline:
+     if not jobs:raise ProfileBudgetExpired('AUTOTUNE_STARTUP_DEADLINE')
+     raise subprocess.TimeoutExpired('generic resident job',deadline-started)
+    jobs.append(worker.submit('release-memory',[],env))
+   while jobs:
+    pending=[]
+    for job in jobs:
+     status=job.poll()
+     if status is None:pending.append(job)
+     elif status:raise RuntimeError('OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED')
+    jobs=pending
+    if jobs:
+     left=deadline-time.monotonic()
+     if left<=0:raise subprocess.TimeoutExpired('generic resident job',deadline-started)
+     time.sleep(min(_JOB_POLL_SECONDS,left))
+   timing.observe('release',time.monotonic()-started)
+  # A completed release leaves the group healthy if no inventory fits.
+  started=time.monotonic()
+  timing.admit(deadline,started)
+  rows=resident_inventory(workers,env,deadline-started,deadline=deadline,
+                          failure='OWNER_LAYOUT_RESIDENT_INVENTORY_FAILED')
+  now=time.monotonic()
+  timing.observe('inventory',now-started)
+  ensure_time(deadline,now)
+  return rows
+ except ProfileBudgetExpired:
+  # This signal is raised only before submission or after every reply.
+  raise
  except BaseException as error:
   survivors=invalidate_launch_group(selection,deadline)
   if not isinstance(error,Exception):raise

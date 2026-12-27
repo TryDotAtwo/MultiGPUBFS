@@ -1387,7 +1387,7 @@ class BfsSession:
             def launch(memory, capabilities, recipe=None, *, target=output, phase_end=None, probe_depth=None,
                        probe_inventory=None, preset_override=None, prepare_execution=False, resident_pilot=None,
                        soft_profile_deadline=False, work_seconds=max_seconds, retry_env=None,
-                       hash_row_ceiling=None):
+                       hash_row_ceiling=None, profile_observations=None):
                 chosen = (preset_override or preset) if recipe is None else recipe.preset
                 probing = phase_end is not None
                 autotune = (output_contract.allows_layer_count_pilots and self._tune != "off"
@@ -1410,6 +1410,8 @@ class BfsSession:
                 kwargs = {} if not probing else {"_profile_layers": probe_depth,
                                                   "_profile_deadline": phase_end,
                                                   "_profile_isolated": resident_pilot is None}
+                if probing and profile_observations is not None:
+                    kwargs["_profile_observations"] = profile_observations
                 if resident_pilot is not None:
                     kwargs["_resident_owner_pilot"] = resident_pilot
                 if soft_profile_deadline:
@@ -1805,6 +1807,9 @@ class BfsSession:
                             pilot_used = False
                             first_probe_pending = True
                             footprint_group = None
+                            # Prices never cross requests or implementation arms.
+                            profile_observations = {}
+                            pilot_timing = []
 
                             def resident_setup(key, end, depth):
                                 nonlocal pilot_selection, resident_inventory
@@ -1877,7 +1882,7 @@ class BfsSession:
                                                           "MGBFS_SEGMENT_TEST_MAX_LOOKUP_SERIES"):
                                                 probe_settings.pop(limit, None)
                                             _, proof = preflight(native, devices, probe_settings,
-                                                                 str(public_output) + "-pilot", graph, end=end - 1)
+                                                                 str(public_output) + "-pilot", graph, end=end)
                                             pilot, fresh = resident_inventory_for(
                                                 group, settings, end, require_warm=True)
                                             bind_communication_group(self._pool)
@@ -1942,9 +1947,10 @@ class BfsSession:
 
                             def resident_inventory_for(group, launch_env, end, *, require_warm, direct_archive=False):
                                 from .owner_layout import _ResidentOwnerPilot
+                                from .pilot_timing import ensure_time
 
-                                if end - time.monotonic() < 0.8:
-                                    raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
+                                end = min(end, phase_limit)
+                                ensure_time(end, time.monotonic())
                                 fresh = generic_session.read_owner_pilot_inventory(
                                     group, launch_env, end, release_storage=pilot_used,
                                 )
@@ -1954,15 +1960,12 @@ class BfsSession:
                                             native, devices, launch_env, fresh, warmed=warmed,
                                         ) != group):
                                     raise FrontierUnavailable("EXECUTION_RESIDENT_PILOT_GROUP_UNAVAILABLE")
-                                # A resident cancel is acknowledged at a collective boundary.
-                                # Leave room for a wide layer and the final rank replies within
-                                # the original slot. Never extend the supervisor deadline.
-                                remaining = end - time.monotonic()
-                                if remaining < 0.8:
-                                    raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
-                                drain = max(0.40, min(3.0, remaining * 0.25))
+                                # A live inventory reply prices the current control
+                                # channel. At actual admission the launcher also knows
+                                # the physical rank plans and any matched return costs.
+                                ensure_time(end, time.monotonic())
                                 return _ResidentOwnerPilot(
-                                    None, group, end - drain, phase_limit, communicator_warm=warmed,
+                                    None, group, end, phase_limit, communicator_warm=warmed,
                                     save_all_states=save_all_states,
                                     enumerated_archive_depth=len(reference_prefix["layer_sizes"]) if single_export else None,
                                     direct_archive=direct_archive,
@@ -1973,6 +1976,9 @@ class BfsSession:
                             def probe(key, target, depth, end, *, live_budget=None, hash_row_ceiling=None,
                                       route_batch=None):
                                 nonlocal pilot_selection, pilot_used, first_archive, first_probe_pending, footprint_group
+                                end = min(end, phase_limit)
+                                if selection_budget_expired(end):
+                                    raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
                                 sample_archive, first_archive = first_archive, False
                                 sampler = (sample_local_peak(devices, env)
                                            if preset == "maxmemory" or sample_archive else nullcontext({}))
@@ -2026,8 +2032,8 @@ class BfsSession:
                                         finally:
                                             first_probe_pending = False
                                         soft_profile_deadline = (
-                                            key == "current" and preset == "balanced" and resident is None
-                                            and memory.backend == "segmented24" and not save_all_states
+                                            resident is None and not save_all_states
+                                            and memory.backend in ("segmented24", "permutation_bitmap")
                                             and capabilities.get("graph_profile_soft_deadline_v1") is True
                                         )
                                         try:
@@ -2035,7 +2041,10 @@ class BfsSession:
                                                             probe_depth=depth, probe_inventory=arm_inventory,
                                                             preset_override=arm.preset, resident_pilot=resident,
                                                             soft_profile_deadline=soft_profile_deadline,
-                                                            hash_row_ceiling=hash_row_ceiling)
+                                                            hash_row_ceiling=hash_row_ceiling,
+                                                            profile_observations=profile_observations.setdefault(key, {}))
+                                            if "pilot_timing" in actual:
+                                                pilot_timing.append(dict(actual["pilot_timing"], candidate=key))
                                         except NativeGraphAdmissionError as error:
                                             if resident is not None:
                                                 if self._pool.poisoned:
@@ -2313,6 +2322,8 @@ class BfsSession:
                                     adaptive_layout_screen=self._tune == "auto",
                                     save_all_states=save_all_states,
                                 )
+                                if pilot_timing:
+                                    execution_selection["pilot_timing"] = pilot_timing
                                 if single_export:
                                     execution_selection["screening_deferred_candidates"] = list(remaining)
                             else:
