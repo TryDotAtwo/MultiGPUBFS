@@ -1,0 +1,91 @@
+"""Independent tiny-box oracle plus symbolic cases too large to enumerate."""
+from bisect import bisect_right
+from itertools import accumulate, product
+from types import SimpleNamespace
+
+import pytest
+
+from multigpubfs.affine_interval_measure import interval_measure
+
+
+def _action(p, width, labels):
+    return SimpleNamespace(prime=p, domain=p ** width, M=tuple(m for m, _ in labels),
+                           c=tuple(v for _, v in labels))
+
+
+def _oracle(action, world):
+    p, n = action.prime, action.domain
+    rows, extra = divmod(n, world)
+    cuts = tuple(accumulate([rows + 1] * extra + [rows] * (world - extra)))[:-1]
+    by_source, by_label = [0] * world, [0] * len(action.M)
+    for rank in range(n):
+        source = bisect_right(cuts, rank)
+        x = [(rank // p ** j) % p for j in range(len(action.c[0]))]
+        for label, (matrix, bias) in enumerate(zip(action.M, action.c)):
+            child = 0
+            for row, value in reversed(tuple(zip(matrix, bias))):
+                child = child * p + (value + sum(a * b for a, b in zip(row, x))) % p
+            if bisect_right(cuts, child) != source:
+                by_source[source] += 1
+                by_label[label] += 1
+    return dict(total=sum(by_source), by_source=tuple(by_source), by_label=tuple(by_label),
+                guaranteed_local_labels=by_label.count(0), scope="FULL_COORDINATE_DOMAIN", exact=True)
+
+
+def test_all_two_digit_affine_maps_including_collapsed_outputs():
+    # All row ranks, pivot orders, offsets and balanced partitions in a
+    # small odd field. Repeat labels deliberately and keep the original order.
+    p = 3
+    labels = [((values[:2], values[2:4]), values[4:]) for values in product(range(p), repeat=6)]
+    action = _action(p, 2, labels + labels[::-1])
+    for world in range(2, action.domain + 1):
+        assert interval_measure(action, world) == _oracle(action, world)
+
+
+@pytest.mark.parametrize("p,width,world", [(2, 6, 5), (3, 4, 7), (5, 3, 25), (7, 3, 11), (31, 1, 6)])
+def test_unequal_cuts_repeated_matrices_and_dependent_prefixes(p, width, world):
+    labels = []
+    for shift in range(width):
+        # Reverse and rotate the input pivots, then introduce dependent rows.
+        perm = tuple(tuple(int((i + j - shift) % width == 0) for j in range(width)) for i in range(width))
+        dense = tuple(tuple((a + i * j + 1) % p for j, a in enumerate(row)) for i, row in enumerate(perm))
+        singular = tuple(dense[0] for _ in range(width))
+        for matrix in (perm, dense, singular):
+            labels.extend((matrix, tuple((i + k * i + k) % p for i in range(width))) for k in (0, 1, p - 1))
+    action = _action(p, width, labels)
+    assert interval_measure(action, world) == _oracle(action, world)
+
+
+def test_wide_non_aligned_binary_intervals_and_locally_free_digits():
+    r = 63
+    identity = tuple(tuple(int(i == j) for j in range(r)) for i in range(r))
+    low = (identity, (1,) + (0,) * (r - 1))
+    high = (identity, (0,) * (r - 1) + (1,))
+    action = _action(2, r, [low, high, low])
+    # The low-bit involution crosses just the odd first boundary in a
+    # three-way split of 2**63. The high bit flips the owner on aligned cuts.
+    odd = interval_measure(_action(2, r, [low]), 3)
+    assert odd["by_source"] == (1, 1, 0) and odd["total"] == 2
+    even = interval_measure(action, 128)
+    assert even["by_label"] == (0, action.domain, 0)
+    assert even["by_source"] == (action.domain // 128,) * 128
+    assert even["guaranteed_local_labels"] == 2
+
+
+def test_large_odd_field_reflection_and_check_propagation():
+    p = (1 << 31) - 1
+    # Complementing both base-p digits gives y=N-1-x. Only the middle
+    # element of an odd box remains with its original owner at a half cut.
+    action = _action(p, 2, [(((p - 1, 0), (0, p - 1)), (p - 1, p - 1))])
+    result = interval_measure(action, 2)
+    assert result["by_source"] == (action.domain // 2,) * 2
+    assert result["total"] == action.domain - 1
+
+    stopped = RuntimeError("CANCELLED")
+
+    def cancel():
+        raise stopped
+
+    with pytest.raises(RuntimeError) as caught:
+        interval_measure(action, 2, check=cancel)
+    assert caught.value is stopped

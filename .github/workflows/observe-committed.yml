@@ -1,0 +1,37 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-arc88-0162e4530e93']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          python3 -m pytest -q tests/test_affine_interval_measure.py tests/test_affine_interval_plan.py --tb=short
+          python3 - <<'PY'
+          from multigpubfs.affine_interval_measure import interval_measure
+          from benchmarks.portability.observe import PROBLEMS
+          from multigpubfs.affine_interval_plan import plan_intervals
+          from multigpubfs.affine_coordinates import compile_matrix_coordinates
+          from multigpubfs.physical_coordinates import AffineLayoutHardware
+          for key, world in [('flag', 2), ('flag6', 3)]:
+              graph, _ = PROBLEMS[key]()
+              source=compile_matrix_coordinates(graph, precompress=False, maximum_work=None)
+              for objective in ("aggregate", "busiest"):
+                  plan,proof=plan_intervals(source, AffineLayoutHardware(), world, objective=objective)
+                  print("BOUND",key,world,graph.digest(),source.domain,proof["dimension_multiplicity"],proof['dp_states'],objective,plan.baseline_cost.total,plan.selected_cost.total)
+                  for name, coords in (("origin", source), ("proposal", plan.coordinates)):
+                      cost=interval_measure(coords,world)
+                      print("ARC", key, world, name, objective, cost["total"], cost["by_source"], cost["by_label"])
+          PY
