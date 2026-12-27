@@ -23,3 +23,28 @@ def test_cohort_cost_counts_replays_and_keeps_production_prefix():
     assert price(46, degree=3, domain=10)["extra_parents_ceiling"] == 7
     screen["attempts"][0]["capacity_stop"] = True
     assert price(46) is None
+
+
+def test_ordinary_launch_receives_priced_depth(tmp_path, monkeypatch):
+    from multigpubfs import GraphDefinition, execution_selection as selector
+    from time import monotonic
+
+    graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 2), ([1, 0, 1, 1], 2)], [0, 1])
+    clock = [monotonic()]
+    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
+    calls = []
+    end = clock[0] + 100
+
+    def launch(key, path, depth, deadline, **kw):
+        calls.append((key, depth, deadline))
+        clock[0] += 2
+        return dict(status="INCOMPLETE", reason="PROFILE_LAYER_LIMIT",
+                    layer_sizes=[2**i for i in range(depth+1)], bfs_seconds=1.)
+
+    _, result = selector.choose_execution(
+        graph, ["current", "other", "third"], "balanced", end, launch,
+        pilot_directory=tmp_path, reference_prefix=dict(layer_sizes=[1], stop="WORK_LIMIT"))
+    assert "screening" in result, (calls, result.get("status"), result.get("final_round_skipped"))
+    price = result["screening"]["prefix_extension"]
+    assert calls[0][1] < price["depth"] == calls[-1][1] < selector._PILOT_DEPTH
+    assert calls[-1][2] <= end - price["production_prefix_seconds"]
