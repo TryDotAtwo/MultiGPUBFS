@@ -117,7 +117,7 @@ def _replay_cost_basis(times, split, depth, work):
     return slope, max(0., total - slope * work[depth]) / depth
 
 
-def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds):
+def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds, *, only=None):
     """Value a *decision* on a known layer curve, charging every fresh control.
 
     The unknown Y is the challenger/leader duration ratio for the new
@@ -169,7 +169,7 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
         if more <= 0:
             continue
         for challenger in finalists:
-            if leader == challenger:
+            if leader == challenger or (only is not None and challenger != only):
                 continue
             values = {}
             for name, count, start in scenarios:
@@ -220,6 +220,74 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
     return dict(best, probe=best["net_seconds"] > 0,
                 reason="POSITIVE_REPLAY_VALUE" if best["net_seconds"] > 0 else "REPLAY_NOT_ECONOMIC",
                 model="certified_suffix_ratio_v1", calibration="UNVERIFIED")
+
+
+def next_wave_value(rows, leader, challenger, sizes, domain, seconds):
+    """Value a single committed block when only its input frontier is known.
+
+    Use a fixed production horizon independent of the experiment. Report
+    both an immediate collapse and continuation of measured block growth.
+    The latter is a scenario, not an estimate of orbit cardinality.
+    """
+    depth = len(sizes) - 1
+    half = depth // 2
+    if half < 1 or not isfinite(seconds) or seconds <= 0:
+        return None
+    earlier = sum(sizes[-1-2*half:-1-half])
+    later = sum(sizes[-1-half:-1])
+    wave = sizes[-1]
+    if min(earlier, later, wave) <= 0:
+        return None
+    horizon = max(wave, later * later / earlier)
+    if domain is not None:
+        if domain < sum(sizes):
+            return None
+        horizon = min(horizon, domain - sum(sizes[:-1]))
+    slot = seconds / len(rows)
+    for row in rows.values():
+        blocks = row.get("matched_commit_blocks")
+        if (row.get("scope") != "MATCHED_PREFIX" or row.get("layer_sizes") != sizes
+                or row.get("reason") != "PROFILE_LAYER_LIMIT"
+                or any(row.get(k) for k in ("admission", "comparison_excluded", "capacity_stop",
+                                             "reused_full_pilot", "external_trial_failure"))
+                or not blocks or len(blocks) != 2 or not all(isfinite(x) and x > 0 for x in blocks)
+                or not row.get("native_seconds") or not row.get("wall_seconds")
+                or not sum(blocks) <= row["native_seconds"] <= row["wall_seconds"] < slot):
+            return None
+    anchor, rival = rows[leader], rows[challenger]
+    delta = anchor["native_seconds"] - rival["native_seconds"]
+    overhead_delta = anchor["wall_seconds"] - rival["wall_seconds"]
+    costs = fsum(r["wall_seconds"] for r in rows.values())
+    scenarios = {}
+    for model, n, start in (("pooled", 2, 0), ("reset", 1, depth//2)):
+        parents = sum(sizes[start:-1])
+        extension = {k: wave * sum(v["matched_commit_blocks"][-n:]) / parents
+                     for k, v in rows.items()}
+        if any(rows[k]["wall_seconds"] + t > slot for k, t in extension.items() if k != challenger):
+            return None
+        scale = fsum(y/x for x, y in zip(anchor["matched_commit_blocks"][-n:],
+                                         rival["matched_commit_blocks"][-n:]))
+        w = extension[leader]
+        cap = (slot - rival["wall_seconds"]) / w
+        # A censored observation pays the slot and cannot replace a result.
+        spent, _, _ = _ratio_integrals(n, scale, cap)
+        charge = costs + w * spent + fsum(t for k, t in extension.items() if k != challenger)
+        # Match the native prefix switch. Conditional on the observed
+        # ratio y, posterior mean future relative duration is (scale+y)/n.
+        cutoff = min(cap, 1 + delta / w)
+        _, switch, moment = _ratio_integrals(n, scale, cutoff)
+        net = {}
+        for case, work in (("collapse", wave), ("growth", horizon)):
+            tail = w * (work / wave)
+            gain = switch * (overhead_delta + tail * (1 - scale/n)) - tail * moment/n
+            net[case] = gain - charge
+        if not all(isfinite(x) for x in net.values()):
+            return None
+        scenarios[model] = dict(net_seconds=net, expected_charge_seconds=charge,
+                                switch_probability=switch)
+    return dict(model="ONE_COMMITTED_WAVE", calibration="CONDITIONAL_GROWTH",
+                depth=depth+1, projected_remaining_inputs=horizon, scenarios=scenarios,
+                net_seconds=min(s["net_seconds"]["growth"] for s in scenarios.values()))
 
 
 def _challenger_value(count, total, work, replay, incumbent, cap):

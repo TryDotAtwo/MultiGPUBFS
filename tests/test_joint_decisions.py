@@ -1,0 +1,47 @@
+from multigpubfs.execution_selection import _decision_cohorts, _joint_certified_replay
+
+
+def test_shared_prerequisites_are_charged_once_and_missing_control_is_not_dropped():
+    options = dict(_decision_cohorts(["base", "a", "control", "b", "c"], "a",
+                                    {"a": ["control"], "b": ["control"], "c": ["missing"]}))
+    assert options["b"] == ["base", "a", "control", "b"]
+    assert "c" not in options
+
+
+def test_unaffordable_full_group_can_still_buy_a_useful_pair():
+    sizes = [1, 2, 4, 8, 16, 4096]
+    def trial(key, blocks, overhead):
+        return dict(candidate=key, scope="MATCHED_PREFIX", layer_sizes=sizes[:5],
+                    matched_commit_blocks=blocks, native_seconds=sum(blocks),
+                    wall_seconds=sum(blocks)+overhead, reason="PROFILE_LAYER_LIMIT")
+    attempts = [trial("a", [.3, .7], .2), trial("b", [.6, .5], .2), trial("c", [1., 1.], 30.)]
+    order = [r["candidate"] for r in attempts]
+    def price(controls):
+        return _joint_certified_replay(sizes, 4, "a", order, controls, attempts, 10.)
+    offer = price({})
+    assert offer["cohort"] == ["a", "b"] and offer["depth"] == 5
+    assert offer["net_seconds"] > 0
+    assert price({"b": ["c"]}) is None
+
+
+def test_joint_next_wave_uses_single_known_input_and_prices_the_whole_contrast():
+    from multigpubfs.execution_selection import _joint_next_wave
+
+    sizes = [1, 1, 1000, 1000, 1000]
+    def trial(k, wall):
+        return dict(candidate=k, scope="MATCHED_PREFIX", layer_sizes=sizes,
+                    reason="PROFILE_LAYER_LIMIT", matched_commit_blocks=[.1, 1.],
+                    native_seconds=1.1, wall_seconds=wall)
+    screen = dict(attempts=[trial("a", 2.), trial("b", 2.), trial("c", 30.)],
+                  matched_layer_sizes=sizes)
+    def quote(deps, domain=None):
+        return _joint_next_wave(screen, "a", ["a","b","c"], deps, domain, 20.)
+
+    offer = quote({})
+    assert offer["cohort"] == ["a","b"] and offer["depth"] == len(sizes)
+    assert offer["net_seconds"] > 0
+    assert all(v["net_seconds"]["collapse"] < 0 for v in offer["scenarios"].values())
+    assert quote({"b": ["c"]}) is None
+    assert quote({}, sum(sizes)) is None
+    screen["attempts"][1]["reason"] = "DEADLINE"
+    assert quote({}) is None

@@ -5992,6 +5992,57 @@ def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, sec
     return decision
 
 
+def _decision_cohorts(order, winner, controls):
+    """One named alternative plus the mandatory transitive controls.
+
+    The first reference stays first. A shared control is paid once.
+    With a single named-switch payoff, unrelated additional launches
+    cannot improve that payoff and have nonnegative cost.
+    """
+    base = order[0]
+    anchors = set(_comparison_group(base, controls)) | set(_comparison_group(winner, controls))
+    available = set(order)
+    for arm in order:
+        if arm == winner:
+            continue
+        required = anchors.union(_comparison_group(arm, controls))
+        if required <= available:
+            yield arm, [k for k in order if k in required]
+
+
+def _joint_next_wave(screen, winner, order, controls, domain, seconds):
+    from .pilot_value import next_wave_value
+
+    rows = {r["candidate"]: r for r in screen["attempts"]}
+    best = None
+    for arm, group in _decision_cohorts(order, winner, controls):
+        if not set(group) <= rows.keys():
+            continue
+        offer = next_wave_value({k: rows[k] for k in group}, winner, arm,
+                                screen["matched_layer_sizes"], domain, seconds)
+        if offer and offer["net_seconds"] > 0 and (best is None or offer["net_seconds"] > best["net_seconds"]):
+            best = dict(offer, cohort=group, challenger=arm)
+    return best
+
+
+def _joint_certified_replay(sizes, depth, leader, order, controls, attempts, seconds):
+    """Price complete decisions before imposing any common depth ceiling."""
+    from .pilot_value import certified_replay
+
+    best = None
+    for challenger, group in _decision_cohorts(order, leader, controls):
+        ceiling = _certified_final_depth(sizes, depth, group, attempts, seconds)
+        if ceiling <= depth:
+            continue
+        offer = certified_replay(sizes, depth, ceiling, leader, group, attempts,
+                                 seconds, only=challenger)
+        if not offer or not offer.get("probe"):
+            continue
+        if best is None or offer["net_seconds"] > best["net_seconds"]:
+            best = dict(offer, cohort=group, coverage_ceiling=ceiling)
+    return best
+
+
 def _certified_final_depth(sizes, depth, finalists, attempts, seconds):
     """Estimate a common layer cap, including launch time, from completed pilots."""
     measured = {row["candidate"]: row for row in attempts if row.get("scope") == "MATCHED_PREFIX"
@@ -7455,12 +7506,20 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         # capacity witness or an archive has a different loss function.
         productive = capture_counts is not None and final_depth == len(pilot_layer_sizes)
         if (preset == "balanced" and not save_all_states and not admitted_fallback and not productive
-                and screening.get("status") == "MEASURED" and final_depth > screen_depth
+                and screening.get("status") == "MEASURED"
                 and winner in finalists and set(finalists) <= set(measured)):
-            from .pilot_value import certified_replay
+            if (screening.get("joint_delegation_probe") or product_screen or options.get("first_probe")
+                    or fixed_orbits or reusable):
+                from .pilot_value import certified_replay
 
-            price = certified_replay(pilot_layer_sizes, screen_depth, final_depth, winner, finalists,
-                                     screening["attempts"], deadline - monotonic())
+                price = certified_replay(pilot_layer_sizes, screen_depth, final_depth, winner, finalists,
+                                         screening["attempts"], deadline - monotonic())
+            else:
+                price = _joint_certified_replay(pilot_layer_sizes, screen_depth, winner, finalists, controls,
+                                                screening["attempts"], deadline - monotonic())
+            if price and "cohort" in price:
+                finalists = price["cohort"]
+                screening["certified_coverage_ceiling"] = price["coverage_ceiling"]
             screening["certified_replay"] = price or dict(probe=False, reason="NO_MATCHED_REPLAY_PRICE")
             final_depth = price["depth"] if price and price["probe"] else screen_depth
         screening["certified_final_depth"] = final_depth
@@ -7554,6 +7613,16 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         if extension:
             screening["prefix_extension"] = extension
             final_depth = extension["depth"]
+            if (final_depth <= len(screening["matched_layer_sizes"]) - 1
+                    and extension.get("next_cohort_seconds") and winner in finalists
+                    and not fixed_orbits and not screening.get("joint_delegation_probe")
+                    and not screening.get("deferred_final_probe") and not extension["proxy_arms"]
+                    and screening.get("timing_basis") == "native_seconds"):
+                offer = _joint_next_wave(screening, winner, finalists, controls, domain_floor,
+                                         deadline - monotonic() - extension["production_prefix_seconds"])
+                if offer:
+                    screening["joint_next_wave"] = offer
+                    finalists, final_depth = offer["cohort"], offer["depth"]
             if final_depth <= len(screening["matched_layer_sizes"]) - 1:
                 return _keep_dormant_mixed_pull(preset, winner, dict(
                     screening, candidates=list(candidates), seconds=monotonic() - started,
