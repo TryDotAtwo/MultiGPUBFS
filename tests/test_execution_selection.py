@@ -491,12 +491,14 @@ def test_storage_bound_uses_admitted_rows_and_all_physical_memory(monkeypatch):
 def test_capacity_screen_stops_on_installed_domain_beyond_the_refusal(preset, source):
     from multigpubfs.production_selection import require_native_selection
 
+    from multigpubfs.memory_admission import DENSE_COORDINATE_RECIPES
+
     direct = "ranked_dense_affine_matrix" + ("_normal_geometry" if preset == "maxmemory" else "")
     domain = 1 << 30
     certificate = {"domain": domain}
-    recipe = dict(coordinate_codec="affine-coordinates-v1", coordinate_certificate=certificate,
-                  coordinate_certificate_field="bitmap_affine_coordinates", logical_owners=[0, 1],
-                  generation="direct", frontier_bits=3)
+    recipe = dict(DENSE_COORDINATE_RECIPES[direct].evidence(), coordinate_certificate=certificate,
+                  logical_owners=[0, 1], generation="direct")
+    assert recipe["route_geometry"] == ("balanced" if preset == "maxmemory" else "requested")
     calls = []
 
     graph = _binary_graph()
@@ -6637,3 +6639,65 @@ def test_delta_request_is_bound_to_key_and_every_rank_even_for_tagged_legacy(suf
         assert check(changed, 2, recipe, candidate=key) is None
         with pytest.raises(RuntimeError, match="BITMAP_AFFINE_DELTA_RECEIPT_MISMATCH"):
             _check_affine_delta_receipt(changed, env, 1)
+
+
+def test_one_shot_prices_depth_from_committed_work_and_keeps_the_unseen_arm(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from hashlib import sha256
+    from multigpubfs import execution_selection as selector
+    from multigpubfs.production_selection import LocalPilotResult
+
+    cap = selector._PILOT_DEPTH
+    graph = _binary_graph(cap - 1)
+    clock = [0.]
+    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
+    calls = []
+    with ExitStack() as stack:
+        pilot = LocalPilotResult(stack, tmp_path / "result")
+
+        def launch(key, target, depth, end):
+            calls.append((key, depth))
+            target.mkdir()
+            count = min(cap-1, depth)
+            elapsed = .02 * (1 + (key == "current"))
+            clock[0] += 4 + elapsed
+            report = _prefix_report(count, elapsed)
+            report.update(layer_committed_seconds=[elapsed*i/count for i in range(count+1)])
+            if depth == cap:
+                data = b'{"terminal":[]}'
+                (target / "states.json").write_bytes(data)
+                report.update(status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                              graph_digest=graph.digest(), states_sha256=sha256(data).hexdigest())
+            pilot.capture(key, target, report, layout_graph=graph)
+            return report
+
+        arms = ("current", "control", "unknown", "unreached")
+        key, evidence = choose_execution(graph, arms, "balanced", 180., launch,
+            reference_prefix={"layer_sizes": _layers(2), "stop": "EXPOSURE"},
+            capture_counts=pilot.confirm_direct_counts, retained_counts=pilot.can_publish_counts)
+        depth = calls[0][1]
+        assert depth < cap
+        assert calls == [("current", depth), ("control", depth), ("unknown", cap)]
+        purchase = evidence["screening"]["deepen_decision"]
+        assert key == purchase["scheduled"] == "unknown" and purchase["price_seconds"] == pytest.approx(4.02)
+        assert purchase["input_scenarios"]["frontier"] == _layers(depth)[-1]
+        assert pilot.can_publish_counts(evidence)
+        assert evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
+
+
+def test_purchase_reverses_with_startup_price_and_rejects_a_censored_arm():
+    from multigpubfs.experiment_design import depth_purchase
+
+    times = {k: [0., .5, 1.] for k in ("p", "q")}
+    rows = {k: dict(_prefix_report(2, 1.), scope="MATCHED_PREFIX", wall_seconds=1.) for k in times}
+    def value():
+        return depth_purchase(rows, times, list(rows), ("next",), 1000., domain=10**8)
+
+    assert value()["decision"] == "KEEP_SCREEN"
+    for r in rows.values():
+        r["wall_seconds"] += 100.
+    priced = value()
+    assert priced["decision"] == "PRODUCTIVE_PROBE"
+    assert max(x["net_if_free_kernel"] for x in priced["forecasts"]["box"].values()) > 0
+    rows["p"]["reason"] = "TIME_LIMIT"
+    assert value() is None

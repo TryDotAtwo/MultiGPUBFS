@@ -189,3 +189,104 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
                         budget_seconds=budget, net_range_seconds=[min(net), max(net)],
                         probe=min(net) > 0)
     return out
+
+
+def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None):
+    """Can another nonproductive prefix pay before the next decision?
+
+    All arms see the same labelled graph. A committed, nonempty input
+    frontier must still be expanded. Neither growth nor filling the rank
+    box is certain. Model speed only on *observed* arms, never the as yet
+    unseen one. Give information the optimistic value of replacing all
+    remaining timed work, including the replay, by a free kernel. The cost
+    comparison is conditional on repeating the cheapest measured launch
+    overhead. Also expose the zero-overhead sensitivity, not a hard bound.
+
+    If this fails to pay even at the optimistic extreme for the committed
+    frontier, promote the next intact experiment to a productive launch.
+    It still competes, can provide deeper observations and can finish this
+    very call. Never remove it, declare a winner or shorten the caller cap.
+    """
+    if (not fresh or not isfinite(budget) or budget <= 0 or len(eligible) < 2
+            or len(set(eligible)) != len(eligible)):
+        return None
+    rows = []
+    for key in eligible:
+        row, ts = reports.get(key), stamps.get(key)
+        if not _timed(row, ts):
+            return None
+        sizes = row["layer_sizes"]
+        if rows and sizes != rows[0][1]["layer_sizes"]:
+            return None
+        rows.append((key, row, ts))
+    sizes = rows[0][1]["layer_sizes"]
+    depth = len(sizes) - 1
+    expanded, frontier = sum(sizes[:-1]), sizes[-1]
+    if domain is not None and (type(domain) is not int or domain < expanded + frontier):
+        return None
+    # Contrasts need two disjoint durations. Split each clock at its
+    # closest observable exposure midpoint, shared by all alternatives.
+    cuts = [i for i in range(1, depth) if all(t[0] < t[i] < t[-1] for _, _, t in rows)]
+    if not cuts:
+        return None
+    cumulative = list(accumulate(sizes[:-1]))
+    input_cut = min(cuts, key=lambda i: abs(2*cumulative[i-1]-expanded))
+    time_cut = min(cuts, key=lambda i: abs(2*i-depth))
+    work = cumulative[input_cut-1], expanded-cumulative[input_cut-1]
+    wall = min(row["wall_seconds"] for _, row, _ in rows)
+    startup = min(row["wall_seconds"] - (t[-1]-t[0]) for _, row, t in rows)
+    charge = len(fresh)*wall
+    if not (0 < charge < budget and 0 <= startup <= wall):
+        return None
+    # Over an equal number of next commits, repeat the measured work
+    # ratio. It is a scenario, not a claim that depth predicts progress.
+    half = depth // 2
+    former, latest = sum(sizes[-1-2*half:-1-half]), sum(sizes[-1-half:-1])
+    growth = max(frontier, (latest*latest + former-1)//former)
+    horizons = {"frontier": frontier, "growth": growth}
+    if domain is not None:
+        horizons.update(growth=min(growth, domain-expanded), box=domain-expanded)
+    estimates = {}
+    for name, states in horizons.items():
+        # A serial layer clock and an input-rate clock bracket nonnegative
+        # mixtures at unchanged pace. Refit both after the phase boundary.
+        levels = (states+frontier-1)//frontier
+        cases = {}
+        for unit, cut, exposure, upcoming in (("input", input_cut, work, states),
+                ("layer", time_cut, (time_cut, depth-time_cut), levels)):
+            for policy, k in (("persist", 2), ("reset", 1)):
+                losses = []
+                for key, row, ts in rows:
+                    first, last = ts[cut]-ts[0], ts[-1]-ts[cut]
+                    rate_sum = last/exposure[-1]
+                    if k == 2:
+                        rate_sum += first/exposure[0]
+                    try:
+                        scale = rate_sum*upcoming
+                    except OverflowError:
+                        return None
+                    if not (isfinite(scale) and scale > 0):
+                        return None
+                    # X | rate ~ Exp(rate), prior d(rate)/rate. The
+                    # posterior predictive survival is (s/(s+x))**k.
+                    # Integrate only to the time available after replay.
+                    replay = row["wall_seconds"]
+                    cap = max(0., budget-replay)
+                    expected = scale*log1p(cap/scale) if k == 1 else cap*(scale/(scale+cap))
+                    if not isfinite(expected):
+                        return None
+                    losses.append((min(budget, replay+expected), key))
+                best, key = min(losses, key=lambda x: x[0])
+                cases[unit+"_"+policy] = dict(anchor=key, expected_seconds=best,
+                    net_if_free_kernel=best-startup-charge, net_if_free_run=best-charge)
+        estimates[name] = cases
+    # A breadth-only experiment has to repay its own wall. Even the
+    # largest optimistic gain for the known work fails this test. If a
+    # longer phase would reverse it, seek deeper evidence in the next
+    # trial instead of assuming the unobserved tail is either full or empty.
+    productive = max(v["net_if_free_kernel"] for v in estimates["frontier"].values()) <= 0
+    return dict(model="frontier_option_v1", calibration="UNVERIFIED", decision=(
+                    "PRODUCTIVE_PROBE" if productive else "KEEP_SCREEN"),
+                controls=list(eligible), fresh=list(fresh), input_cut=input_cut, time_cut=time_cut, block_work=list(work),
+                input_scenarios=horizons, observed_setup_seconds=startup, price_seconds=charge,
+                budget_seconds=budget, forecasts=estimates)

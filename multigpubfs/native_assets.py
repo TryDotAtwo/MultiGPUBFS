@@ -116,9 +116,13 @@ def compatible_driver(validate,env,toolkit,*,runtime=None,after=None):
  try:return probe(env),None
  except DriverCompatibilityError as error:
   failure=error
- for _,directory in zip(range(3),_compat_directories(toolkit)):
-  if str(directory) in env.get('LD_LIBRARY_PATH','').split(os.pathsep):continue
-  try:return probe(loader_with_driver(env,directory,after=after)),directory
+ # A compat directory may already be present *behind* a rejected host
+ # driver. Test the reordered search path, retaining the bundled runtime
+ # first. Distinct installed candidates share the original probe deadline.
+ for directory in _compat_directories(toolkit):
+  candidate=loader_with_driver(env,directory,after=after)
+  if candidate['LD_LIBRARY_PATH']==env.get('LD_LIBRARY_PATH'):continue
+  try:return probe(candidate),directory
   except DriverCompatibilityError as error:failure=error
  raise DriverCompatibilityError(f'{failure}; update the host NVIDIA driver to one that supports the GPU and CUDA {toolkit}, or expose an NVIDIA-supported cuda-compat package on a compatible system') from failure
 
