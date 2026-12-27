@@ -1,0 +1,16 @@
+name: Inspect billing and failed offer
+on:
+  push:
+    branches: ['validation/bfs-failed-host-52129957750']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  receipt:
+    runs-on: ubuntu-22.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52129957750 -R "$GITHUB_REPOSITORY" -n bfs-capacity-results
+          find . -name lease.json -exec jq -c '{offer,machine,estimated_max_usd,posted_usd,reserved_usd,provider_phase,absent_at,start}' {} \;
