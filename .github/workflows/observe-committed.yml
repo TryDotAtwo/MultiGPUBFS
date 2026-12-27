@@ -1,0 +1,44 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-hf88-9ffa9367d574']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          python3 - <<'PY'
+          import json, tarfile, io, urllib.request, hashlib
+          for l,url,digest in [["p84c","https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/b388cd10ae0ab19469c41e6fd26c20d49893d950/runs/portability-52044083165/observation.tar.gz","583dd5c126d72eccf7c4b1e1a36ca4a664da1efc27047da8d9456e5ca291c67a"],["p85c","https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/8d977a9d643e3f7335b276bff6ea7fccb6941e28/runs/portability-52049455173/observation.tar.gz","0014b7d249ecd1e062bb5fbc0a073e005090c9b73cfc95e23315a1cc0dfbcf51"]]:
+              data=urllib.request.urlopen(url,timeout=90).read()
+              assert hashlib.sha256(data).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  results=json.load(tf.extractfile("comparison.json"))
+                  print("FILES",l,tf.getnames()[:50])
+              for name,row in results.items():
+                  ex=row.get("execution_selection") or {}
+                  s=ex.get('screening') or ex
+                  if not s: continue
+                  print("MAIN",l,name,list(row))
+                  for a in s["attempts"]:
+                      print("TRIAL",l,name,a.get("candidate"),list(a))
+                      print("RATES",l,name,a.get("committed_route",{}).get("stamps"),a.get("wall_seconds"),a.get("native_seconds"))
+                  print("OFFER",l,name,ex.get("resident_layout_offer"))
+                  print("DECISION",l,name, {k:s.get(k) for k in ('scope','selected','screen_plan','heavy_window_excluded','timing_basis','matched_layer_sizes','status')})
+                  print("AXES",l,name,[k for k in s if 'domain' in k or 'experiment' in k or 'price' in k or 'residen' in k])
+                  for a in s.get("attempts",[])[:s.get("screen_plan",{}).get("first_comparison",2)+1]:
+                      print("PREFIX",a["candidate"],{k:a.get(k) for k in ('native_seconds','commit_seconds','wall_seconds','matched_commit_blocks','reason','pilot_launch_mode','fixed_domain') if k in a})
+                  if ex.get('hash_storage_proof'):
+                      print("AXIS-COSTS", [(k,str(v)[:410]) for k,v in ex.items() if 'experiment' in k or 'resident_layout_offer' in k])
+          PY
