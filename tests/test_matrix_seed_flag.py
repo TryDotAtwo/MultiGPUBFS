@@ -33,6 +33,7 @@ def seed_catalogue(graph, *, v2=True):
     caps = dict.fromkeys((
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
         policy.BITMAP_AFFINE_ABI, policy.MATRIX_STRUCTURAL_COORDINATES.capability, policy.BITMAP_MIXED_WIDE_ABI,
+        policy.LOCAL_DIRECT_RANK_ABI,
         "segmented_packet_transport_v1", "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1",
     ), True)
     if v2:

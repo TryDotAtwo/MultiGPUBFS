@@ -491,10 +491,24 @@ pub(super) fn compile(
             let candidate = product(&projected, &trial, p, budget)?;
             let mask = variable_mask(&transformed, &candidate, p, budget)?;
             let old_cost = chart_cost(
-                &change, &inv, &right, &right_inverse, &coefficients, &variable, p, budget,
+                &change,
+                &inv,
+                &right,
+                &right_inverse,
+                &coefficients,
+                &variable,
+                p,
+                budget,
             )?;
             let new_cost = chart_cost(
-                &change, &inv, &trial, &reverse, &coefficients, &mask, p, budget,
+                &change,
+                &inv,
+                &trial,
+                &reverse,
+                &coefficients,
+                &mask,
+                p,
+                budget,
             )?;
             if new_cost < old_cost {
                 right = trial;

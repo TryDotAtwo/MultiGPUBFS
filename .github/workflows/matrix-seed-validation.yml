@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check structural ABI and advertised role
+      - name: Check structural ABI and local direct route
         run: |
           git grep -lE 'maximum_basis_work|MATRIX_STRUCTURAL|matrix_structural_bridge|NO_COMMON_UNITRIANGULAR_FLAG' -- 'tests/*.py' | sed 's/^/CONSUMER /'
           rustfmt --edition 2021 --config skip_children=true crates/mgbfs-runtime/src/permutation_bitmap/matrix_structural.rs crates/mgbfs-runtime/src/permutation_bitmap/affine.rs crates/mgbfs-runtime/src/permutation_bitmap/affine_packed.rs crates/mgbfs-cli/src/main.rs
