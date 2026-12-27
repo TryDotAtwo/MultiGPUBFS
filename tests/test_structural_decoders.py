@@ -96,6 +96,19 @@ def test_long_translation_clock_materializes_only_for_traversal(monkeypatch):
     assert session_radix_layers(big, check, session) is plan
 
 
+def test_public_output_limit_precedes_a_long_clock_word(tmp_path):
+    from multigpubfs import open_session
+
+    q = 1 << 30
+    graph = GraphDefinition.matrix(3, 1, [([2, 0, d, 0, 1, 1, 0, 0, 1], q)
+                                         for d in (0, 1)], [0, 0, 1])
+    with open_session(gpus=1, output_root=tmp_path) as session:
+        result = session.solve(graph, targets=[[3, q-1, 1]], goal_mode="nearest", max_output_bytes=q)
+        assert result.report["backend"] == "analytic_matrix_phased_radix"
+        assert result.report["d_min"] == q-1
+        assert result.status == "INCOMPLETE" and result.report["stop_reason"] == "OUTPUT_LIMIT"
+
+
 def test_long_scaled_chain_and_composite_line_without_a_unit_coordinate():
     q, length = 30, 66
     n = length + 2

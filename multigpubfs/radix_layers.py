@@ -3,7 +3,7 @@
 from bisect import bisect_right
 from dataclasses import dataclass, replace
 from heapq import merge
-from itertools import combinations, islice, product
+from itertools import combinations, islice, product, repeat
 from sys import getsizeof
 from math import comb, gcd
 
@@ -448,6 +448,22 @@ class _TranslationPhases:
 
 
 @dataclass(frozen=True)
+class _PaddedWitness:
+    """Delay zero padding until the path writer has admitted the row."""
+
+    length: int
+    zero: int
+    suffix: tuple
+
+    def __len__(self):
+        return self.length
+
+    def __iter__(self):
+        yield from repeat(self.zero, self.length - len(self.suffix))
+        yield from self.suffix
+
+
+@dataclass(frozen=True)
 class PhasedRadixLayers:
     base: RadixLayers
     positions: tuple
@@ -611,7 +627,26 @@ class PhasedRadixLayers:
                         check()
                         yield expanded
 
-    nearest = RadixLayers.nearest
+    def nearest(self, targets, check):
+        best = min(self.path_targets(targets, check), key=lambda x: x[:2], default=None)
+        if best is None:
+            return None
+        depth, index, target, value = best
+        # Depth is determined by the first compatible phase. Append the
+        # base digits, preceded by enough zero digits to reach that phase.
+        if self.active_labels:
+            _, value = value
+
+        def label(digit):
+            g = self.base.labels[digit]
+            return self.active_labels[g] if self.active_labels else g
+
+        suffix = []
+        while value:
+            check()
+            value, digit = divmod(value, len(self.base.labels))
+            suffix.append(label(digit))
+        return depth, index, target, _PaddedWitness(depth, label(0), tuple(reversed(suffix)))
 
 
 def _modular_solution(equations, width, q, check, *, return_kernel=False, storage=None):
@@ -962,8 +997,13 @@ def session_radix_layers(graph, check, session, *, traversal=False):
         plan = compile_radix_layers(graph, check)
         if session is not None and plan is not None:
             # Independent snapshots preserve even label multiplicity/order.
-            check()
-            session._radix_certificate = graph.action, graph.start, plan
+            try:
+                storage = ProofStorage(check)
+                n = graph._data["action"]["rows"]
+                storage.fits((graph.generator_count*n*n + graph.state_elements)*storage.pointer)
+                session._radix_certificate = graph.action, graph.start, plan
+            except (MemoryError, ProofStorageExceeded):
+                pass  # A cache miss must not invalidate the exact plan.
     check()
     if traversal and isinstance(plan, PhasedRadixLayers):
         try:
