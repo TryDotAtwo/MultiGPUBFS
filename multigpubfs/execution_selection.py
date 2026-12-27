@@ -4029,6 +4029,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                     candidate = max(worthwhile, key=lambda k: values[k]["net_range_seconds"][0])
                                     order.insert(index, order.pop(order.index(candidate, index)))
                                     forecast = values[candidate]
+                                    offer = forecast["budget_seconds"]
                                     decision["next"] = candidate
                                     stop = None
                                 elif candidate in values and stop is None:

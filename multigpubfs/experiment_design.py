@@ -92,6 +92,44 @@ def _value(samples, prefix, overhead, horizon, incumbent, budget):
                 probability_better_and_finished=probability)
 
 
+def _purchase_window(models, budget):
+    """Maximize the worst conditional net gain over one shared wall cap.
+
+    At cap overhead + prefix*x the derivative of net gain has the sign
+    n*(incumbent-overhead-horizon*x) - prefix*(sum_ratios+x)
+    until break-even, and is negative afterwards. Each model therefore
+    has interval upper level sets. Their intersection is an interval too.
+    A binding model increasing at the midpoint rules out every earlier
+    cap, and a decreasing one rules out every later cap. Search only between
+    the individual optima, stopping at representable time resolution.
+    """
+    floor = max(m[2] for m in models)
+    if floor >= budget:
+        return budget  # At least one context cannot even finish setup.
+    def peak(model):
+        samples, prefix, overhead, horizon, incumbent = model
+        n = len(samples)
+        x = (n*(incumbent-overhead) - prefix*fsum(samples))/(n*horizon+prefix)
+        return min(budget, max(floor, overhead + prefix*x))
+
+    peaks = [peak(m) for m in models]
+    lo, hi = min(peaks), max(peaks)
+    def gain(i, cap):
+        return _value(*models[i], cap)["net_seconds"]
+    while lo < hi:
+        mid = lo + (hi-lo)/2
+        if mid == lo or mid == hi:
+            break
+        active = min(range(len(models)), key=lambda i: gain(i, mid))
+        if peaks[active] == mid:
+            return mid
+        if peaks[active] > mid:
+            lo = mid
+        else:
+            hi = mid
+    return max((lo, hi), key=lambda cap: min(gain(i, cap) for i in range(len(models))))
+
+
 def _forecasts(anchor, left, right, reports, stamps, domain, budget):
     sizes = reports[anchor]["layer_sizes"]
     expanded = sum(sizes[:-1])
@@ -132,7 +170,7 @@ def _forecasts(anchor, left, right, reports, stamps, domain, budget):
             horizon = prefix + duration[anchor]*inputs/work
             if not isfinite(best + horizon):
                 return None
-            cases[name][scenario] = _value(sample, prefix, charge, horizon, best, budget)
+            cases[name][scenario] = (sample, prefix, charge, horizon, best)
     return dict(anchor=anchor, witnesses=[left, right], split=split, overhead_seconds=charge,
                 future_inputs=bounds, posteriors=cases)
 
@@ -183,10 +221,16 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
                     scenarios.append(dict(result, changed=[k for k, _, _ in change]))
         if not scenarios:
             continue
+        models = [p["growth"] for r in scenarios for p in r["posteriors"].values()]
+        cap = _purchase_window(models, budget)
+        for r in scenarios:
+            for phase in r["posteriors"].values():
+                for scenario, model in phase.items():
+                    phase[scenario] = _value(*model, cap)
         net = [p["growth"]["net_seconds"] for r in scenarios for p in r["posteriors"].values()]
         out[arm] = dict(model="MATCHED_FACTOR_POSTERIOR_V1", scope="CURRENT_CALL_ONLY",
                         calibration="CONDITIONAL_EXCHANGEABLE_RATIOS", support=scenarios,
-                        budget_seconds=budget, net_range_seconds=[min(net), max(net)],
+                        budget_seconds=cap, available_seconds=budget, net_range_seconds=[min(net), max(net)],
                         probe=min(net) > 0)
     return out
 
