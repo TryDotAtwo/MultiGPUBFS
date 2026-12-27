@@ -148,7 +148,7 @@ def _same_dense_storage(balanced, capacity):
     return all(balanced.get(key) == capacity.get(key) for key in balanced.keys() | capacity.keys() if key not in sizing)
 
 
-def _admit_balanced_dense(graph, native, env, inventory, scratch):
+def _admit_balanced_dense(graph, native, env, inventory, scratch, *, deadline=None):
     from .distributed_launch import _execution_graph_plan
     from .process_control import ProfileBudgetExpired, profile_budget
     from .shard_policy import choose_segmented_shards
@@ -158,7 +158,7 @@ def _admit_balanced_dense(graph, native, env, inventory, scratch):
         definition = directory / "graph.json"
         definition.write_text(graph.to_json(), encoding="utf-8")
         try:
-            with profile_budget(time.monotonic() + 1):
+            with profile_budget(deadline):
                 baseline = _execution_graph_plan(native, env, definition, directory, inventory, 1)
                 if baseline is None:
                     return None
@@ -176,12 +176,12 @@ def _admit_balanced_dense(graph, native, env, inventory, scratch):
 
 def _orbit_rank_devices(local_device, env, deadline):
     from .native_assets import AssetError, run_hardware_probe
-    from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout
+    from .process_control import ProfileBudgetExpired, profile_budget, profile_response_timeout
 
     try:
         boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
         with profile_budget(deadline):
-            hardware = run_hardware_probe(timeout=profile_timeout(1.25), env=env)
+            hardware = run_hardware_probe(timeout=profile_response_timeout(env), env=env)
         devices = {}
         for row in hardware["devices"]:
             pci = row["pci_bus_id"]
@@ -392,6 +392,7 @@ class Cluster:
             return self._run_job(job, output, pilots)
 
     def _run_job(self, job, output, pilots):
+        received = time.monotonic()
         if job["mode"] == "native-delivery":
             from .native_assets import index_path, prepare_cluster_runtime
 
@@ -428,14 +429,18 @@ class Cluster:
             return solve(graph, devices=(self._local_device(),), output=output, distributed=distributed,
                          _started=started, **job["options"])
 
-        from .execution_selection import initial_selection_deadline, selection_phase_deadline
+        from .execution_selection import initial_selection_deadline
+        from .process_control import profile_request_deadline
 
         # Absolute clocks are local to the coordinator. Peers receive a relative
         # lease and later clamp it to the coordinator's remaining discovery time.
         startup = job.get("selection_budget")
         inherited = (None if startup is None else startup["coordinator_deadline"]
-                     if self.placement.rank == 0 else time.monotonic() + startup["seconds"])
+                     if self.placement.rank == 0 else received + startup["seconds"])
         selection_deadline = initial_selection_deadline(job["tune"], job["max_seconds"], deadline=inherited)
+        registry_deadline = inherited if inherited is not None else selection_deadline
+        if registry_deadline is None and job.get("profile_registry") is not None:
+            registry_deadline = profile_request_deadline(None, job["max_seconds"])
         self.close_path()
         if job.get("release_idle_traversal") and not released_csr:
             # The coordinator made the same handoff request for every rank.
@@ -565,10 +570,7 @@ class Cluster:
                              and capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI) is True)
         if (explicit_orbit is not None or orbit is not None or rotations
                 or two_way_interval_generation or check_v2_topology) and not save_all_states:
-            probe_deadline = time.monotonic() + 1.25
-            if selection_deadline is not None:
-                probe_deadline = min(selection_deadline, probe_deadline)
-            orbit_identity = _orbit_rank_devices(self._local_device(), env, probe_deadline)
+            orbit_identity = _orbit_rank_devices(self._local_device(), env, registry_deadline)
         owner_node = None
         owner_placement = (
             world > 1 and automatic_execution and graph.action["kind"] == "permutation"
@@ -707,12 +709,25 @@ class Cluster:
                     and "segmented_network_agreement_v1" in features):
                 from .profile_selection import load_activated_catalog
 
-                active_catalog, discovery_budget = load_activated_catalog(
-                    registry, env, graph, startup_deadline=selection_deadline, save_all_states=save_all_states,
+                active_catalog = load_activated_catalog(
+                    registry, env, graph, startup_deadline=registry_deadline, save_all_states=save_all_states,
                 )
-                agreement["profile_discovery"] = {"matched": active_catalog is not None, "budget": discovery_budget}
+                agreement["profile_discovery"] = {"matched": active_catalog is not None}
+            if registry is not None and registry_deadline is not None:
+                agreement["registry_remaining"] = max(0, registry_deadline - time.monotonic())
             self.store.put(prefix + "preflight", agreement)
-        preflight = self.store.get(prefix + "preflight")
+
+        def coordinator_record(name):
+            # Only the coordinator can commit a lookup or its fallback. Healthy
+            # peers must not time out independently while that decision is pending.
+            if registry is not None and rank != 0 and hasattr(self.store, "await_value"):
+                return self.store.await_value(prefix + name, stop_key="error")
+            return self.store.get(prefix + name)
+
+        preflight = coordinator_record("preflight")
+        if rank != 0 and "registry_remaining" in preflight:
+            lease = time.monotonic() + preflight["registry_remaining"]
+            registry_deadline = lease if registry_deadline is None else min(registry_deadline, lease)
         rotations = preflight.get("rotations", {})
         rank_nodes = preflight.get("owner_rank_nodes")
         if not preflight["env_agrees"]:
@@ -829,39 +844,42 @@ class Cluster:
                 graph, output, native, env, orbit_devices, explicit_orbit, prefix, admit=admit,
             )
 
-        recipe = expected = profile_deadline = None
+        recipe = expected = None
         discovery = preflight.get("profile_discovery")
         if discovery is not None and not discovery["matched"]:
             registry = None
         if registry is not None and network:
-            from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout
+            from .process_control import ProfileBudgetExpired, profile_budget, profile_response_timeout
             from .profile_selection import (RegistryCatalogError, RegistryRecipe, cluster_hardware, cluster_rank_hardware,
                                             select_registry_recipe)
 
-            # Inventory is required by either policy. Bound the optional phase separately.
+            # Inventory is mandatory for both policies. Its elapsed time still
+            # consumes the original lookup lease, including on a discovery hit.
             inventory = load_inventory()
-            deadline = selection_phase_deadline(selection_deadline, 5 if discovery is None else discovery["budget"])
+            control_deadline = None
             try:
-                with profile_budget(deadline):
+                with profile_budget(registry_deadline):
+                    # One control exchange. Convert clocks once, before probing.
+                    control_deadline = time.perf_counter() + profile_response_timeout(env)
                     metadata = cluster_rank_hardware(env, socket.gethostname(), device=inventory[rank]["device"])
-                    self.store.put(prefix + f"profile-hardware/{rank}", metadata,
-                                   deadline=time.perf_counter() + profile_timeout(5))
+                    self.store.put(prefix + f"profile-hardware/{rank}", metadata, deadline=control_deadline)
             except (ProfileBudgetExpired, TimeoutError):
-                pass
+                control_deadline = None
             if rank == 0:
-                profile_deadline = deadline
                 def hardware():
-                    control_deadline = time.perf_counter() + profile_timeout(5)
+                    if control_deadline is None:
+                        raise ProfileBudgetExpired("REGISTRY_RANK_HARDWARE_DEADLINE")
                     try:
-                        metadata = [self.store.get(prefix + f"profile-hardware/{peer}", deadline=control_deadline)
-                                    for peer in range(world)]
+                        metadata = [self.store.get(prefix + f"profile-hardware/{peer}",
+                                                   timeout=max(0, control_deadline - time.perf_counter()),
+                                                   deadline=control_deadline) for peer in range(world)]
                     except TimeoutError as error:
                         raise ProfileBudgetExpired("REGISTRY_RANK_HARDWARE_DEADLINE") from error
                     return cluster_hardware(metadata, inventory)
 
                 try:
                     recipe, profile_status = select_registry_recipe(
-                        registry, graph, preset, native, env, capabilities, deadline,
+                        registry, graph, preset, native, env, capabilities, registry_deadline,
                         hardware=hardware, inventory=load_inventory,
                         packet_address=self._packet_address if self.placement.packet_port is not None else None,
                         catalog=active_catalog, save_all_states=save_all_states,
@@ -882,7 +900,7 @@ class Cluster:
                 self.store.put(prefix + "profile-selection", {"recipe": resolved, "receipt": profile_status})
             else:
                 # Only the coordinator may choose a recipe for this job.
-                profile = self.store.get(prefix + "profile-selection")
+                profile = coordinator_record("profile-selection")
                 if "registry_refusal" in profile:
                     return profile
                 profile_status = profile["receipt"]
@@ -1517,8 +1535,9 @@ class Cluster:
                         live = load_inventory(refresh=True)
                         if rank == 0:
                             if balanced_dense_env is not None:
-                                selected_plan = _admit_balanced_dense(graph, native, balanced_dense_env,
-                                                                      live, self.scratch)
+                                selected_plan = _admit_balanced_dense(
+                                    graph, native, balanced_dense_env, live, self.scratch, deadline=selection_deadline,
+                                )
                             else:
                                 selected_plan = readmit_external_execution(
                                     graph, native, arm_envs[selected], live, self, geometry)
@@ -1553,8 +1572,6 @@ class Cluster:
         autotune = autotune and output_contract.allows_layer_count_pilots
         prepared = {}
         if world > 1 and network:
-            if rank == 0 and profile_deadline is None and discovery is not None and job["tune"] == "auto":
-                profile_deadline = selection_phase_deadline(selection_deadline, discovery["budget"])
             if inventory is not None:
                 prepared["_external_inventory"] = inventory
             if recipe is not None:
@@ -1564,8 +1581,8 @@ class Cluster:
                                 shards=execution_admission["plan"]["shards"], _batch=execution_admission["plan"]["batch"])
                 if "segment_rows" in execution_admission:
                     prepared["segment_rows"] = execution_admission["segment_rows"]
-            elif autotune and (selection_deadline is not None or profile_deadline is not None):
-                prepared["_external_profile_deadline"] = selection_deadline or profile_deadline
+            elif autotune and selection_deadline is not None:
+                prepared["_external_profile_deadline"] = time.perf_counter() + (selection_deadline - time.monotonic())
         elif world == 1 and execution_admission is not None:
             prepared.update(shards=execution_admission["plan"]["shards"], _batch=execution_admission["plan"]["batch"])
         # Do not leak a registry arm's fixed geometry into a fresh capacity attempt.
@@ -2332,6 +2349,9 @@ class Cluster:
         from .execution_selection import initial_selection_deadline
 
         deadline = initial_selection_deadline(job["tune"], max_seconds, deadline=_selection_deadline)
+        if job["tune"] != "auto" and not native_options and orbit_request is None:
+            from .process_control import profile_request_deadline
+            deadline = profile_request_deadline(_selection_deadline, max_seconds)
         if deadline is not None:
             job["selection_budget"] = {"coordinator_deadline": deadline,
                                        "seconds": max(0, deadline - time.monotonic())}
@@ -2527,6 +2547,10 @@ class Cluster:
         self._check_generation()
         if job["mode"] != "native-delivery":
             self._prepare_delivery(job.get("executable"))
+        if job["mode"] == "traverse" and "selection_budget" in job:
+            # Native delivery precedes command publication and spends the lease.
+            budget = job["selection_budget"]
+            budget["seconds"] = max(0, budget["coordinator_deadline"] - time.monotonic())
         key = f"job/{self.sequence}/"
         try:
             self.store.put(key + "command", job)

@@ -18,17 +18,43 @@ class PilotWallDeadline(RuntimeError):
 
 @contextmanager
 def profile_budget(deadline):
+ # Nested discovery cannot renew, or clear, its caller's absolute lease.
+ parent=_profile_deadline.get()
+ if parent is not None:deadline=parent if deadline is None else min(parent,deadline)
  token=_profile_deadline.set(deadline)
  try:yield
  finally:_profile_deadline.reset(token)
 
 
-def profile_timeout(seconds):
+def profile_remaining():
  deadline=_profile_deadline.get()
- if deadline is None:return seconds
+ if deadline is None:return None
  left=deadline-time.monotonic()
  if left<=0:raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
- return min(seconds,left)
+ return left
+
+
+def profile_timeout(seconds):
+ left=profile_remaining()
+ return seconds if left is None else min(seconds,left)
+
+
+def profile_request_deadline(startup_deadline,max_seconds):
+ """Registry can be requested with tuning off. Anchor its work limit once."""
+ if startup_deadline is not None:return startup_deadline
+ from .execution_selection import automatic_selection_seconds
+ seconds=automatic_selection_seconds(max_seconds)
+ return None if seconds is None else time.monotonic()+seconds
+
+
+def profile_response_timeout(env):
+ """Bound a helper by the caller or, on unlimited work, the RPC contract."""
+ left=profile_remaining()
+ if left is None:return startup_timeout(env)
+ if 'MGBFS_NATIVE_QUERY_SECONDS' in (os.environ if env is None else env):
+  return min(left,startup_timeout(env))
+ return left
+
 
 class NativeGraphAdmissionError(RuntimeError):
  def __init__(self, message, native_code=None):

@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import socket
 from subprocess import CompletedProcess, TimeoutExpired
+from types import SimpleNamespace
 import time
 
 import pytest
 
-from multigpubfs import GraphDefinition, open_session
+from multigpubfs import GraphDefinition, open_session, process_control
 from multigpubfs import api, autotune, distributed_launch, generic_session, launch, native_assets, native_distribution, profile_selection
 from multigpubfs.cli import main as cli
 from multigpubfs.cluster import Cluster, Placement
@@ -111,11 +112,11 @@ def _activate_catalog(tmp_path, monkeypatch, case):
 def test_local_profile_resolves_physical_slots_before_registry_lookup(monkeypatch):
     topology = "GPU2 GPU4\nGPU2 X PHB\nGPU4 PHB X"
     driver = "535.14"
-    env = {"CUDA_VISIBLE_DEVICES": "GPU-reordered", "NCCL_P2P_DISABLE": "1"}
+    env = {"CUDA_VISIBLE_DEVICES": "GPU-reordered", "NCCL_P2P_DISABLE": "1", "MGBFS_NATIVE_QUERY_SECONDS": "17"}
     monkeypatch.setattr(profile_selection, "local_hardware", lambda: (topology, driver))
 
     def probe(*, timeout, env):
-        assert 0 < timeout <= 1 and env["CUDA_VISIBLE_DEVICES"] == "GPU-reordered"
+        assert timeout == 17 and env["CUDA_VISIBLE_DEVICES"] == "GPU-reordered"
         return {"devices": [{"logical_id": 0, "pci_bus_id": "0000:03:00.0"},
                             {"logical_id": 1, "pci_bus_id": "0000:04:00.0"}]}
 
@@ -182,7 +183,7 @@ def test_cluster_registry_resolves_numeric_slurm_masks(monkeypatch, registry_cas
     monkeypatch.setattr(autotune, "_system_info", lambda cmd: CompletedProcess(cmd, 0, stdout=physical))
 
     def probe(*, timeout, env):
-        assert 0 < timeout <= 1
+        assert timeout == process_control.startup_timeout(env)
         return {"devices": [{"logical_id": 0, "pci_bus_id": pci_by_mask[env["CUDA_VISIBLE_DEVICES"]]}]}
 
     monkeypatch.setattr(native_assets, "run_hardware_probe", probe)
@@ -484,14 +485,23 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
     case["catalog"].write_bytes(data)
     case["pin"] = hashlib.sha256(data).hexdigest()
     messages = defaultdict(Future)
+    metadata_end = {}
 
     class Store:
-        def put(self, key, value, **_):
+        def put(self, key, value, **options):
+            if "profile-hardware/" in key:
+                metadata_end[key.rsplit("/", 1)[1]] = options["deadline"]
+                if mode == "rolling":
+                    assert process_control.profile_remaining() > 5
             messages[key].set_result(json.loads(json.dumps(value)))
+
+        def await_value(self, key, *, stop_key):
+            assert stop_key == "error"
+            return self.get(key)
 
         def get(self, key, timeout=None, *, deadline=None):
             if "profile-hardware/" in key:
-                assert deadline is not None
+                assert deadline is not None and deadline == metadata_end["0"]
                 if metadata_timeout:
                     raise TimeoutError("RANK_METADATA_NOT_READY")
             wait = 3 if timeout is None else min(3, timeout)
@@ -571,7 +581,8 @@ def test_cluster_coordinator_admits_one_recipe_for_all_ranks(tmp_path, monkeypat
     else:
         _activate_catalog(tmp_path, monkeypatch, case)
         session = open_session(gpus=2)
-    reports = peers[0].traverse(session, case["graph"], tmp_path / "cluster", "balanced", None)
+    reports = peers[0].traverse(session, case["graph"], tmp_path / "cluster", "balanced",
+                                29 if mode == "rolling" else None)
     assert set(runs) == set(case["devices"])
     assert all(run["_external_inventory"] == cluster_inventory for run in runs.values())
     if metadata_timeout or legacy_placement:
@@ -694,6 +705,45 @@ def test_registry_skips_incompatible_profiles_without_spending_live_probes(monke
     assert recipe is not None and recipe.evidence["bfs_seconds"] == 2.0
     assert status["status"] == "LIVE_ADMITTED_REGISTRY_PROFILE"
     assert status["evidence_sha256"] == case["evidence"]
+
+
+@pytest.mark.parametrize("window", [None, 2])
+def test_live_refusals_only_exclude_the_tested_geometry(monkeypatch, registry_case, window):
+    case = registry_case
+    catalog = json.loads(case["catalog"].read_bytes())
+    matched = catalog["entries"][0]
+    for index, digest in enumerate(("d", "e")):
+        faster = {
+            arm: dict(case["profile"], shards=4 + 2 * index + i, bfs_seconds=1 + (2 * index + i) / 10)
+            for i, arm in enumerate(("balanced", "max_capacity"))
+        }
+        catalog["entries"].append(dict(matched, profiles=faster, evidence_sha256=digest * 64))
+    clock = [100.0]
+    attempts = []
+
+    def graph_plan(command, **_):
+        shards = int(command[4])
+        attempts.append(shards)
+        clock[0] += 1
+        if shards != case["plan"]["shards"]:
+            return CompletedProcess(command, 1)
+        return CompletedProcess(command, 0, stdout=json.dumps({"plan": case["plan"], "owner_cuts": case["cuts"]}))
+
+    monkeypatch.setattr(process_control, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: case["runtime"])
+    monkeypatch.setattr(profile_selection, "query", graph_plan)
+    recipe, status = profile_selection.select_registry_recipe(
+        {"source": None}, case["graph"], "balanced", "native", {}, case["capabilities"],
+        None if window is None else clock[0] + window, catalog=catalog, packet_address=None,
+        hardware=lambda: (case["inventory"], case["devices"], case["layout"], case["driver"]),
+        inventory=lambda: case["inventory"],
+    )
+    if window is None:
+        assert attempts == [4, 5, 6, 7, 3]
+        assert recipe is not None and status["evidence_sha256"] == case["evidence"]
+    else:
+        assert attempts == [4, 5]
+        assert recipe is None and status == {"status": "REGISTRY_STARTUP_DEADLINE"}
 
 
 @pytest.mark.parametrize("live_digest", [None, "f" * 64])
@@ -989,24 +1039,57 @@ def test_registry_replay_respects_unrecorded_worker_overrides(monkeypatch, regis
         assert recipe is None and not probes
 
 
-@pytest.mark.parametrize("startup_deadline,expected_remaining", [(99.0, 0.0), (102.0, 2.0)])
-def test_activated_registry_discovery_shares_initial_deadline(monkeypatch, startup_deadline, expected_remaining):
-    from multigpubfs import execution_selection
-    from multigpubfs.process_control import profile_timeout
-
-    clock = [100.0]
+@pytest.mark.parametrize("startup_deadline,env,expected", [
+    (99.0, {}, []), (102.0, {}, [2]), (177.0, {}, [77]),
+    (177.0, {"MGBFS_NATIVE_QUERY_SECONDS": "11"}, [11]),
+    (None, {"MGBFS_NATIVE_QUERY_SECONDS": "11"}, [11]),
+])
+def test_activated_registry_discovery_shares_initial_deadline(monkeypatch, startup_deadline, env, expected):
     calls = []
-    monkeypatch.setattr(profile_selection.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(process_control, "time", SimpleNamespace(monotonic=lambda: 100.0))
 
-    def load(*_):
-        calls.append(profile_timeout(5))
-        return None
+    def load(command, *, timeout, capture_output):
+        assert capture_output and "--timeout" not in command  # Public download timeout is independent.
+        calls.append(timeout)
+        return CompletedProcess(command, 0, stdout="null")
 
-    monkeypatch.setattr(profile_selection, "_load_catalog", load)
+    monkeypatch.setattr(profile_selection.subprocess, "run", load)
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
-    catalog, remaining = profile_selection.load_activated_catalog(
-        {"source": None}, {}, graph, startup_deadline=startup_deadline,
-    )
-    assert catalog is None and remaining == expected_remaining
-    assert calls == ([] if expected_remaining == 0 else [expected_remaining])
+    assert profile_selection.load_activated_catalog(
+        {"source": None, "sha256": None}, env, graph, startup_deadline=startup_deadline,
+    ) is None
+    assert calls == expected
+
+
+def test_registry_without_autotune_charges_discovery_and_inventory(tmp_path, monkeypatch, registry_case):
+    case = registry_case
+    clock = [100.0]
+    leases = []
+
+    def read(*_):
+        leases.append(process_control.profile_remaining())
+        clock[0] += 3
+        return json.loads(case["catalog"].read_bytes())
+
+    def inventory(*_):
+        clock[0] += 4
+        return case["inventory"]
+
+    def plan(command, **_):
+        assert command[1] == "graph-plan"
+        leases.append(process_control.profile_remaining())
+        raise RuntimeError("STOP_AT_LIVE_ADMISSION")
+
+    monkeypatch.setattr(process_control, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(api, "native_runtime", lambda *_a, **_k: ("test-native", {}))
+    monkeypatch.setattr(api, "_require_memory_backend", lambda *_: case["capabilities"])
+    monkeypatch.setattr(generic_session.Pool, "inventory", inventory)
+    monkeypatch.setattr(native_distribution, "runtime_identity", lambda *_: case["runtime"])
+    monkeypatch.setattr(profile_selection, "_load_catalog", read)
+    monkeypatch.setattr(profile_selection, "local_profile_hardware", lambda *_: (case["layout"], case["driver"]))
+    monkeypatch.setattr(profile_selection, "query", plan)
+    with open_session(devices=case["devices"], tune="off", output_root=tmp_path) as session:
+        with pytest.raises(RuntimeError, match="STOP_AT_LIVE_ADMISSION"):
+            session.bfs(case["graph"], max_seconds=23)
+    assert leases == [23, 16]
