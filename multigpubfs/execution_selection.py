@@ -5897,7 +5897,7 @@ def _recover_screening_capacity(winner, screening, final):
     return recovery
 
 
-def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, seconds):
+def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, seconds, *, can_retain=False, known_layers=()):
     """Price the whole cold cohort and leave room to resume productive work.
 
     Through d commits we expanded W parents. A further commit expands
@@ -5957,6 +5957,23 @@ def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, sec
             wave = min(wave, limit - expanded - work)
             if not wave:
                 break
+    # A confirmed nonempty layer at the proposed depth rules out an
+    # exhaustion commit there. A rank-domain upper bound cannot do this.
+    depth = decision["depth"]
+    productive = can_retain and not (
+        len(known_layers) > depth and tuple(known_layers[:d+1]) == tuple(sizes)
+        and all(type(n) is int and n > 0 for n in known_layers[d+1:depth+1]))
+    if depth > d:
+        from .pilot_value import prefix_information_ceiling
+
+        value = prefix_information_ceiling(rows, winner, finalists, sizes, limit)
+        if value:
+            decision["information"] = value
+            replay = sum(rows[k]["wall_seconds"] for k in finalists)
+            value.update(cold_replay_seconds=replay, completion_credit_possible=productive)
+            if not productive and replay >= value["optimistic_seconds"]:
+                decision.update(stop="PREFIX_REPLAY_EXCEEDS_INFORMATION",
+                                proposed_depth=depth, depth=d)
     return decision
 
 
@@ -7466,14 +7483,16 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and not options.get("fixed_trial") and not options.get("first_probe")
             and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"):
         extension = _priced_prefix_extension(screening, winner, finalists, graph.generator_count,
-                                             domain_floor, cap, deadline - monotonic())
+                                             domain_floor, cap, deadline - monotonic(),
+                                             can_retain=capture_counts is not None or retained_counts is not None,
+                                             known_layers=reference_prefix.get("layer_sizes") or ())
         if extension:
             screening["prefix_extension"] = extension
             final_depth = extension["depth"]
             if final_depth <= len(screening["matched_layer_sizes"]) - 1:
                 return _keep_dormant_mixed_pull(preset, winner, dict(
                     screening, candidates=list(candidates), seconds=monotonic() - started,
-                    final_round_skipped="EXTENSION_OUTSIDE_REMAINING_WALL"))
+                    final_round_skipped=extension.get("stop", "EXTENSION_OUTSIDE_REMAINING_WALL")))
             comparison_deadline -= extension["production_prefix_seconds"]
     selected, final = _compare_execution(
         graph, finalists, preset, comparison_deadline, launch, pilot_depth=final_depth,

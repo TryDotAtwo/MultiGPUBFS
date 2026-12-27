@@ -251,6 +251,62 @@ def _challenger_value(count, total, work, replay, incumbent, cap):
     return max(0., gain) - charge
 
 
+def prefix_information_ceiling(rows, winner, cohort, sizes, domain):
+    """Optimistic perfect-information value under paired_rate_v3.
+
+    Conditional on the leader's pace and stable prefix prices, even an
+    oracle can only save the best prefix difference plus the best suffix
+    improvement. Bound the maximum by a sum of positive parts, requiring
+    no independence between contenders. Never infer a reachable orbit
+    or the probability of a regime change from an encoding domain.
+    """
+    d = len(sizes) - 1
+    if (type(domain) is not int or domain < sum(sizes) or d < 2
+            or winner not in cohort or len(cohort) < 2):
+        return None
+    blocks = {}
+    for key in cohort:
+        row = rows.get(key) or {}
+        pair = row.get("matched_commit_blocks")
+        if (not pair or len(pair) != 2 or not all(isfinite(t) and t > 0 for t in pair)
+                or sum(pair) > row["wall_seconds"]):
+            return None
+        blocks[key] = pair
+    first, last = blocks[winner]
+    pending = domain - sum(sizes[:-1])
+    levels = domain - sum(sizes) + 1
+    mid = d // 2
+    try:
+        pooled = (first + last) * max(pending / sum(sizes[:-1]), levels / d)
+        reset = last * max(pending / sum(sizes[mid:-1]), levels / (d - mid))
+    except OverflowError:
+        return None
+    if not isfinite(pooled + reset):
+        return None
+
+    # For relative rate L ~ Gamma(n, rate=s), the fractional gain is
+    # (1-1/L)+. Conditional on L>1, concavity gives an upper bound at
+    # E[L | L>1]. For n=1,2 the survival and residual mean are analytic.
+    gains = {}
+    for key, (a, b) in blocks.items():
+        if key == winner:
+            continue
+        late = b / last
+        both = a / first + late
+        if not isfinite(both):
+            return None
+        gains[key] = dict(
+            pooled=exp(-both) * (1 + both) * ((both + 2) / (both + 1)) /
+                   (both + (both + 2) / (both + 1)),
+            reset=exp(-late) / (1 + late))
+    prefix = rows[winner]["wall_seconds"] - min(rows[k]["wall_seconds"] for k in cohort)
+    values = {mode: prefix + suffix * min(1., fsum(g[mode] for g in gains.values()))
+              for mode, suffix in (("pooled", pooled), ("reset", reset))}
+    return dict(model="paired_rate_v3", calibration="UNVERIFIED",
+                fractional_gain_ceiling=gains, oracle_seconds=values,
+                optimistic_seconds=max(values.values()))
+
+
 def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     """Price optional same-work comparisons. Mandatory controls are scheduled separately."""
     if not matched or len(matched) < 5 or budget <= 0:
