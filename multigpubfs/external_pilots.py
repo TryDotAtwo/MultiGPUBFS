@@ -463,12 +463,13 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
                 stop_sent = True
                 store.put(launch_key, request, deadline=cleanup_end)
                 local = {_UNAVAILABLE: "LAUNCH_CONTROL_TIMEOUT"} if selector_deadlines else None
-            elif time.perf_counter() >= trial_end:
+            else:
                 # The launch write can return after committing at the
                 # cutoff. A peer might have started and must still ACK.
-                local = {_UNAVAILABLE: "LAUNCH_BUDGET_EXHAUSTED"} if selector_deadlines else None
-            else:
-                local = launch(label, config, trial_end)
+                if time.perf_counter() >= trial_end:
+                    local = {_UNAVAILABLE: "LAUNCH_BUDGET_EXHAUSTED"} if selector_deadlines else None
+                else:
+                    local = launch(label, config, trial_end)
             store.put(reaped + "0", local, deadline=cleanup_end)
             reports = None
             if (local is not None and (not selector_deadlines or _UNAVAILABLE not in local)
