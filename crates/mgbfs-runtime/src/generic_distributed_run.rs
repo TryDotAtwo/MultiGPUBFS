@@ -671,7 +671,6 @@ fn admit(
     if devices.is_empty() || devices.len() > 128 || inventory.len() != devices.len() {
         return Err("GRAPH_GLOBAL_INVENTORY_SHAPE".into());
     }
-    let mut minimum = u64::MAX;
     let reserve = crate::generic_memory::admission_reserve_bytes()?;
     if inventory.iter().any(|v| {
         v.get("additional_reserve_bytes")
@@ -688,7 +687,6 @@ fn admit(
         if free == 0 || free > total {
             return Err("GRAPH_GLOBAL_MEMORY_RANGE".into());
         }
-        minimum = minimum.min(free);
     }
     let window = std::env::var("MGBFS_GENERIC_PATH_WINDOW").as_deref() == Ok("1");
     let bidirectional = std::env::var("MGBFS_GENERIC_PATH_BIDIRECTIONAL").as_deref() == Ok("1");
@@ -834,7 +832,7 @@ fn admit(
         cold_segment_history,
     )?;
     let route_generators = effective_graph.generator_count() as u32;
-    let mut path_queue_admission = None;
+    let mut queue_admission = None;
     let (mut rank_plans, owner_cuts) = if sorted {
         if inventory
             .iter()
@@ -959,125 +957,33 @@ fn admit(
             };
             (plans, cuts)
         }
-    } else if let Some(capacity) = requested {
-        let auto = Plan::automatic_storage_with_history_memory(
-            resident_elements,
-            devices.len() as u32,
-            shards,
-            route_generators,
-            generator_bytes,
-            available_for_history(minimum)?,
-            Some(u64::from(capacity)),
-            state_bytes,
-            history_layers,
-            history_memory,
-        )?;
-        if auto.capacity != capacity {
-            return Err("REQUESTED_CAPACITY_EXCEEDS_ADMISSION".into());
-        }
-        (vec![auto; devices.len()], None)
     } else {
         let free = inventory
             .iter()
             .map(|v| available_for_history(v["free_bytes"].as_u64().unwrap()))
             .collect::<Result<Vec<_>>>()?;
-        let upper = if bidirectional {
-            None
-        } else {
-            crate::generic_memory::state_space_bound(g)
+        let upper = match requested {
+            Some(capacity) => Some(u64::from(capacity)),
+            None if bidirectional => None,
+            None => crate::generic_memory::state_space_bound(g),
         };
-        // Only reprice the implicit arena for a segmented dense counts
-        // traversal. Explicit capacity, history/path contracts, sorted
-        // admission, and the bounded GEMM tile keep their existing rules.
-        let dense_batch = if batch.is_some()
-            && segmented
-            && !path_mode
-            && !full_segment_history
-            && !cold_segment_history
-            && std::env::var("MGBFS_EXPERIMENTAL_BITMAP").as_deref() == Ok("1")
-            && std::env::var("MGBFS_BITMAP_FRONTIER").as_deref() == Ok("dense")
-            && !crate::generic_gemm::requested()?
-        {
-            batch
-        } else {
-            None
-        };
-        let (plans, cuts) = if segmented_path
-            && batch.is_none()
-            && std::env::var("MGBFS_GENERIC_PATH_MAXMEMORY").as_deref() == Ok("1")
-        {
-            let (plans, cuts, evidence) = crate::generic_distributed_memory::path_queue::plan(
-                resident_elements,
-                shards,
-                route_generators,
-                generator_bytes,
-                &free,
-                upper,
-                state_bytes,
-                history_memory,
-                &inventory,
-            )?;
-            path_queue_admission = Some(evidence);
-            (plans, cuts)
-        } else {
-            crate::generic_distributed_memory::heterogeneous_plans_with_history_memory(
-                resident_elements,
-                shards,
-                route_generators,
-                generator_bytes,
-                &free,
-                upper,
-                state_bytes,
-                history_layers,
-                history_memory,
-                dense_batch,
-            )?
-        };
-        (plans, Some(cuts))
-    };
-    // Only the older non-segmented path uses the legacy workspace limit.
-    // Implicit compact paths priced their actual queues before owner cuts.
-    let batch = batch.or_else(|| {
-        if path_mode
-            && !segmented_path
-            && std::env::var("MGBFS_GENERIC_PATH_MAXMEMORY").as_deref() == Ok("1")
-        {
-            rank_plans
-                .iter()
-                .map(|p| p.batch)
-                .min()
-                .filter(|&batch| batch > 8192)
-                .map(|_| 8192)
-        } else {
-            None
-        }
-    });
-    if let Some(batch) = batch.filter(|_| !sorted) {
-        if batch == 0 || rank_plans.iter().any(|plan| batch > plan.capacity) {
-            return Err("REQUESTED_BATCH_EXCEEDS_ADMISSION".into());
-        }
-        for (p, item) in rank_plans.iter_mut().zip(&inventory) {
-            let candidate = Plan::with_storage_history(
-                p.elements,
-                p.world,
-                p.shards,
-                p.capacity,
-                batch,
-                route_generators,
-                p.generator_bytes,
-                state_bytes,
-                history_layers,
-            )?;
-            let free = item["free_bytes"].as_u64().unwrap();
-            let budget = available_for_history(free)?
-                .checked_sub(reserve)
-                .ok_or("GENERIC_DISTRIBUTED_HEADROOM")?;
-            if history_memory.required_bytes(&candidate)? > budget {
-                return Err("REQUESTED_BATCH_EXCEEDS_ADMISSION".into());
+        // A legacy window join iterates in WINDOW_JOIN_ROWS slices. This
+        // scratch allocation does not bound the number of parents routed.
+        let (plans, cuts, evidence) = crate::generic_distributed_memory::path_queue::admit(
+            devices.len() as u32, resident_elements, shards, route_generators, generator_bytes,
+            &free, upper, state_bytes, history_layers, history_memory, Some(&inventory), batch,
+            segmented && !path_mode, segmented_path,
+        )?;
+        if let Some(capacity) = requested {
+            if plans.iter().any(|p| p.capacity != capacity) {
+                return Err("REQUESTED_CAPACITY_EXCEEDS_ADMISSION".into());
             }
-            *p = candidate;
         }
-    }
+        if !evidence.is_null() {
+            queue_admission = Some(evidence);
+        }
+        (plans, requested.is_none().then_some(cuts))
+    };
     if segmented_path {
         for plan in &rank_plans {
             validate_segmented_nearest_plan(g, plan)?;
@@ -1111,8 +1017,13 @@ fn admit(
         false => None,
     };
     let mut receipt = serde_json::json!({"size_profile_capability":1,"graph_digest":digest(g)?,"devices":devices,"inventory":inventory,"plan":plan,"rank_plans":rank_plans,"path_arena_copies":arenas,"path_workspace_bytes":path_workspace,"shared_path_queue_bytes":shared_path_queue_bytes,"owner_cuts":owner_cuts,"additional_reserve_bytes":reserve,"reserve_policy":"ABSOLUTE_BYTES_COLD_2GIB_WARM_256MIB","profile_status":"MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED"});
-    if let Some(evidence) = path_queue_admission {
-        receipt["path_queue_admission"] = evidence;
+    if let Some(evidence) = queue_admission {
+        let name = if segmented_path {
+            "path_queue_admission"
+        } else {
+            "batch_admission"
+        };
+        receipt[name] = evidence;
     }
     if let Some(packed) = &packed {
         receipt["affine_packed"] = packed.receipt.clone();
