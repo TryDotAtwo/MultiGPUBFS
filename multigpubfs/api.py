@@ -1036,6 +1036,8 @@ class BfsSession:
         return result
 
     def _traverse(self, graph, start, preset, output, max_seconds, native_options, save_all_states):
+        from .work_limits import launch_seconds
+        entered = time.monotonic()
         with self._lock, ExitStack() as pilot_scope:
             self._release_csr_memory()
             graph = _normalize_graph(graph, start)
@@ -1045,6 +1047,8 @@ class BfsSession:
             from .process_control import profile_request_deadline
 
             selection_deadline = initial_selection_deadline(self._tune, max_seconds)
+            if selection_deadline is not None:
+                selection_deadline = entered + max_seconds
             allowed = {"memory_backend", "segment_strategy", "bitmap_pack4", "bitmap_frontier", "shards",
                        "capacity", "batch", "segment_rows", "bitmap_owner_page", "bitmap_owner_layout",
                        "queue_capacity", "owner_lanes", "resident_alphabet8", "transport", "packet_slots",
@@ -1455,9 +1459,11 @@ class BfsSession:
                     # starts. An unlimited request still has the portfolio's
                     # finite response deadline, distinct from this trial slot.
                     profile_options = dict(tuning, startup_deadline=phase_limit) if probing else tuning
+                    if not probing and selection_deadline is not None:
+                        kwargs["_work_deadline"] = selection_deadline
                     return run_graph(
                         graph, target, devices=devices, executable=native, backend="generic",
-                        autotune=autotune, max_seconds=None if probing else work_seconds,
+                        autotune=autotune, max_seconds=None if probing else launch_seconds(work_seconds, selection_deadline),
                         memory_backend=memory.backend, segment_strategy=memory.strategy, memory_preset=chosen,
                         _native_env=launch_env, _profile_options=profile_options, _registry_recipe=recipe, **kwargs, **options,
                     )
@@ -2381,7 +2387,10 @@ class BfsSession:
                             self._pool.release_memory()
                             report = local_pilot.publish(execution_selection)
                             if report is None:
-                                report = orbit_traverse(graph, output, native, env, devices, orbit_requests[selected])
+                                request = orbit_requests[selected]
+                                if selection_deadline is not None:
+                                    request = dict(request, max_seconds=launch_seconds(max_seconds, selection_deadline))
+                                report = orbit_traverse(graph, output, native, env, devices, request)
                             record_execution(report)
                             policy = dict(preset=preset, memory_backend=report["backend"],
                                           selection_reason="EXACT_EXECUTION_SELECTION")
@@ -2445,6 +2454,8 @@ class BfsSession:
                     # The initial traversal and all recovery work share one clock.
                     # No new pilot portfolio, pinned geometry or second time budget.
                     production_end = None if not max_seconds else started + max_seconds
+                    if selection_deadline is not None:
+                        production_end = time.perf_counter() + (selection_deadline - time.monotonic())
                     execution_archive_budget = execution_replay_geometry = None
                     pilot_attempted = True
                     if execution_cache_key is not None:
