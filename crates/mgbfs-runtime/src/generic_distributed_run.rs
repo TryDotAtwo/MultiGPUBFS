@@ -630,11 +630,7 @@ pub fn info(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let batch = if args.len() > 4 {
-        Some(args[4].parse::<u32>().map_err(|_| "CLI_GRAPH_BATCH")?)
-    } else {
-        None
-    };
+    let batch = graph_batch(args.get(4))?;
     crate::job_phase::set("graph-info-memory-admission")?;
     println!(
         "{}",
@@ -893,18 +889,12 @@ fn admit(
             let upper = requested
                 .map(u64::from)
                 .or_else(|| crate::generic_memory::state_space_bound(g));
-            let target = batch
-                .unwrap_or(
-                    upper
-                        .unwrap_or(u64::from(crate::generic_memory::MAX_ARENA_CAPACITY))
-                        .min(u64::from(crate::generic_memory::MAX_ARENA_CAPACITY))
-                        .min(u64::from((1 << 20) / (g.generator_count() as u32).max(1)))
-                        as u32,
-                )
-                .max(1);
             let mut plans = Vec::new();
             for (&device, item) in devices.iter().zip(&inventory) {
-                plans.push(Plan::automatic_sorted_for_graph(
+                let slots = item["sm_count"]
+                    .as_u64()
+                    .and_then(|sm| sm.checked_mul(item["threads_per_sm"].as_u64()?));
+                plans.push(Plan::sorted_for_inventory(
                     g,
                     device as i32,
                     devices.len() as u32,
@@ -913,9 +903,10 @@ fn admit(
                     item["free_bytes"].as_u64().unwrap(),
                     upper,
                     state_bytes,
-                    target,
+                    batch,
                     history_layers,
                     lanes,
+                    slots,
                 )?);
             }
             let common = plans.iter().map(|p| p.batch).min().unwrap();
@@ -1236,6 +1227,21 @@ fn plan_weighted_dense_owners(
         .map_err(|_| "DENSE_BITMAP_NO_VRAM")?;
     Ok((intervals.ends().to_vec(), rotation))
 }
+// The mandatory local argument and optional global argument use the same
+// spelling for automatic sorted sizing. Keep other modes' numeric grammar.
+fn graph_batch(arg: Option<&String>) -> Result<Option<u32>> {
+    match arg.map(String::as_str) {
+        None => Ok(None),
+        Some("auto") if std::env::var("MGBFS_GENERIC_HISTORY").as_deref() == Ok("sorted") => {
+            Ok(None)
+        }
+        Some(value) => value
+            .parse()
+            .map(Some)
+            .map_err(|_| "CLI_GRAPH_BATCH".into()),
+    }
+}
+
 /// Query only this rank's physical GPU; remote IDs must never be queried here.
 pub fn local_info(args: &[String]) -> Result<()> {
     println!("{}", local_plan(args)?);
@@ -1260,8 +1266,8 @@ pub fn local_plan(args: &[String]) -> Result<serde_json::Value> {
     } else {
         Some(args[4].parse::<u32>().map_err(|_| "CLI_GRAPH_CAPACITY")?)
     };
-    let target = args[5].parse::<u32>().map_err(|_| "CLI_GRAPH_BATCH")?;
-    if target == 0 {
+    let target = graph_batch(args.get(5))?;
+    if target == Some(0) {
         return Err("CLI_GRAPH_BATCH".into());
     }
     crate::generic_native::checked!(cudaSetDevice, unsafe { cudaSetDevice(device) })?;
@@ -1282,7 +1288,13 @@ pub fn local_plan(args: &[String]) -> Result<serde_json::Value> {
         .or_else(|| crate::generic_memory::state_space_bound(&g));
     let bytes = crate::generic_memory::preferred_state_bytes(&g);
     let banks = if g.inverse_closed()? { 3 } else { 1 };
-    let plan = Plan::automatic_sorted_for_graph(
+    crate::job_phase::set("graph-info-hardware-info")?;
+    let mut hw = [0u64; 8];
+    crate::generic_native::checked!(mgbfs_generic_hardware_info, unsafe {
+        mgbfs_generic_hardware_info(device, hw.as_mut_ptr())
+    })?;
+    crate::job_phase::set("graph-info-memory-admission")?;
+    let plan = Plan::sorted_for_inventory(
         &g,
         device,
         world,
@@ -1294,15 +1306,11 @@ pub fn local_plan(args: &[String]) -> Result<serde_json::Value> {
         target,
         banks,
         lanes,
+        hw[0].checked_mul(hw[5]),
     )?;
     if requested.map_or(false, |v| plan.capacity != v) {
         return Err("REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION".into());
     }
-    crate::job_phase::set("graph-info-hardware-info")?;
-    let mut hw = [0u64; 8];
-    crate::generic_native::checked!(mgbfs_generic_hardware_info, unsafe {
-        mgbfs_generic_hardware_info(device, hw.as_mut_ptr())
-    })?;
     Ok(
         serde_json::json!({"size_profile_capability":1,"graph_digest":digest(&g)?,"device":device,"free_bytes":free,"total_bytes":total,"sm_count":hw[0],"compute_major":hw[1],"compute_minor":hw[2],"l2_bytes":hw[3],"plan":plan}),
     )
@@ -1335,11 +1343,7 @@ pub fn global_plan(args: &[String]) -> Result<serde_json::Value> {
     } else {
         None
     };
-    let batch = if args.len() > 4 {
-        Some(args[4].parse().map_err(|_| "CLI_GRAPH_BATCH")?)
-    } else {
-        None
-    };
+    let batch = graph_batch(args.get(4))?;
     admit(&g, devices, inventory, shards, requested, batch)
 }
 
