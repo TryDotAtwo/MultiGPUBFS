@@ -10,7 +10,7 @@ from importlib.metadata import version
 from math import factorial, isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, time_ns
 import json
 import os
 import re
@@ -38,8 +38,8 @@ def flag_problem():
     """Change coordinates by an invertible rank-one update of identity."""
     from multigpubfs import GraphDefinition
 
-    d, p = 4, 23
-    u, v = (1, 2, 3, 4), (2, 3, 5, 7)
+    d, p = 5, 11
+    u, v = tuple(range(1, d+1)), tuple(range(d, 0, -1))
     scale = pow(1 + sum(x * y for x, y in zip(u, v)), -1, p)
     unit = identity(d)
 
@@ -62,20 +62,19 @@ def flag_problem():
     return graph, (d, p, forward, back)
 
 
-def perm_problem():
+def perm_problem(n):
     """A full rotation in both directions, a swap and a directed three-cycle."""
     from multigpubfs import GraphDefinition
 
-    n = 12
     root = list(range(n))
     spaced = root.copy()
-    a, b, c = range(0, n, n // 3)
+    a, b, c = 0, n // 3, 2*n // 3
     spaced[a], spaced[b], spaced[c] = b, c, a
     moves = [root[1:] + root[:1], root[-1:] + root[:-1], [1, 0, *root[2:]], spaced]
     return GraphDefinition.permutation(moves, root), (n,)
 
 
-PROBLEMS = {"flag": flag_problem, "perm": perm_problem}
+PROBLEMS = {"flag": flag_problem, "perm": lambda: perm_problem(13), "wide": lambda: perm_problem(14)}
 
 
 def cayley_graph(definition):
@@ -130,8 +129,9 @@ def independent_oracle(name, facts):
         yield x[1:] + x[:1]
         yield x[-1:] + x[:-1]
         yield (x[1], x[0], *x[2:])
-        # Split into equal arcs and rotate just their starting symbols.
-        a, b, c = (x[i:i+n//3] for i in range(0, n, n//3))
+        # Cut at the lower integer endpoints of the one-third and two-third
+        # arcs. Rotate only their starting symbols, leaving the tails intact.
+        a, b, c = x[:n//3], x[n//3:2*n//3], x[2*n//3:]
         yield (b[0], *a[1:], c[0], *b[1:], a[0], *c[1:])
 
     def canonical(x):
@@ -208,12 +208,14 @@ def record(path, row):
 
 
 def measure(args):
+    started = perf_counter()
+    epoch = time_ns()
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / "observation.json"
     observation = dict(status="INTERRUPTED", stage="activation", case=args.case, gpus=args.devices,
-                       seconds=args.seconds, preset="balanced", tune="auto", entry_point="CayleyGraph.bfs")
+                       seconds=args.seconds, preset="balanced", tune="auto", entry_point="CayleyGraph.bfs",
+                       observe_started_unix_ns=epoch)
     record(path, observation)
-    started = perf_counter()
     try:
         require(not any(k.startswith(("MGBFS_", "_MGBFS_")) for k in os.environ), "NATIVE_OVERRIDES")
         from multigpubfs import open_session
@@ -228,12 +230,16 @@ def measure(args):
         record(path, observation)
         with TemporaryDirectory() as work:
             with open_session(gpus=args.devices, output_root=Path(work), tune="auto") as session:
-                observation.update(stage="bfs")
+                observation.update(stage="bfs", bfs_stage_s=perf_counter()-started)
                 record(path, observation)
                 with sample_local_peak(tuple(range(args.devices)), os.environ) as peak:
                     launch = perf_counter()
-                    result = graph.bfs(session=session, gpus=args.devices, preset="balanced", save_all_states=False)
-                    ready = perf_counter()
+                    try:
+                        result = graph.bfs(session=session, gpus=args.devices, preset="balanced", save_all_states=False)
+                    finally:
+                        ready = perf_counter()
+                        observation.update(bfs_start_s=launch-started, bfs_end_s=ready-started,
+                                           api_s=ready-launch, total_s=ready-started, before_bfs_s=launch-started)
                 report = result.report
                 sizes = list(result.layer_sizes)
                 choice = report.get("execution_selection") or {}
@@ -242,7 +248,7 @@ def measure(args):
                 if devices is None and "device" in report:
                     devices = [report["device"]]
                 observation.update(
-                    stage="verify", api_s=ready-launch, total_s=ready-started, before_bfs_s=launch-started,
+                    stage="verify",
                     selected=choice.get("selected"), backend=result.execution_backend, devices=devices,
                     layer_sizes=sizes, vertices=sum(sizes), completed_depth=result.completed_depth,
                     pilot_s=choice.get("pilot_selection_seconds_this_call", choice.get("seconds")),
