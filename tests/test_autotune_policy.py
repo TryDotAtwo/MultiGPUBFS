@@ -14,15 +14,25 @@ class ProfilePolicy(unittest.TestCase):
    return {'layer_sizes':[1,20000,20000,20000,1],'layer_seconds':[.04,times[i],times[i],times[i]],'status':'INCOMPLETE','reason':'PROFILE_LAYER_LIMIT'}
   unavailable=subprocess.CompletedProcess([],1,'unavailable','')
   with patch('multigpubfs.autotune._admit',side_effect=self.admission),patch('multigpubfs.autotune._system_info',return_value=unavailable),patch('multigpubfs.launch.run_graph',side_effect=pilot):return choose_profile(self.g,None,None,60,str(self.native),{'MGBFS_GENERIC_HISTORY':'hash'})
- def test_margin_keeps_baseline(self):self.assertEqual(self.run_case([1,.98,1.1,.98,1.1])['shards'],1)
+ def test_reproducible_improvement_has_no_percentage_gate(self):self.assertEqual(self.run_case([1,.98,1.1,1,1.1])['shards'],2)
  def test_substantial_gain_selects_batch(self):
-  p=self.run_case([1,.9,.8,.7,1.1]);self.assertEqual((p['shards'],p['batch_fraction']),(4,.25))
+  p=self.run_case([1,.9,.8,.7,1.1]);self.assertEqual((p['shards'],p['batch_fraction']),(1,.5))
  def test_memory_inadmissible_alternatives_skip_gpu_pilots(self):
   def admit(*args):
    if args[3]!=1:raise RuntimeError('PROFILE_ADMISSION_FAILED: REQUESTED_CAPACITY_EXCEEDS_ADMISSION')
-   return self.admission(*args)
+   info=self.admission(*args)
+   info['plan']['batch']=1
+   return info
   with patch('multigpubfs.autotune._admit',side_effect=admit),patch('multigpubfs.autotune._system_info',return_value=subprocess.CompletedProcess([],1,'','')),patch('multigpubfs.launch.run_graph',side_effect=AssertionError('unneeded pilot')):
-   p=choose_profile(self.g,None,50000,60,str(self.native),{'MGBFS_GENERIC_HISTORY':'hash'});self.assertEqual(p['status'],'NO_ADMITTED_ALTERNATIVE_CONSERVATIVE_PROFILE')
+   p=choose_profile(self.g,None,50000,60,str(self.native),{'MGBFS_GENERIC_HISTORY':'hash','MGBFS_GENERIC_SORT':'none'});self.assertEqual(p['status'],'NO_ADMITTED_ALTERNATIVE_CONSERVATIVE_PROFILE')
+ def test_rejected_shards_do_not_hide_other_axes(self):
+  def admit(*args):
+   if args[3]!=1:raise RuntimeError('PROFILE_ADMISSION_FAILED: REQUESTED_CAPACITY_EXCEEDS_ADMISSION')
+   return ProfilePolicy.admission(self,*args)
+  with patch.object(self,'admission',side_effect=admit):
+   p=self.run_case([1,.7,.8])
+  self.assertEqual((p['shards'],p['batch_fraction']),(1,.5))
+  self.assertIn('radix',{q['candidate_order'] for q in p['pilots']})
  def test_real_admission_error_not_hidden(self):
   def admit(*args):
    if args[3]!=1:raise RuntimeError('PROFILE_ADMISSION_FAILED: CUDA_STATUS_700')
@@ -31,7 +41,7 @@ class ProfilePolicy(unittest.TestCase):
    with self.assertRaisesRegex(RuntimeError,'CUDA_STATUS_700'):choose_profile(self.g,None,None,60,str(self.native),{'MGBFS_GENERIC_HISTORY':'hash'})
  def test_wide_parent_mode_is_measured_and_selected(self):
   self.g=GraphDefinition.permutation([list(range(1,25))+[0]],list(range(25)))
-  p=self.run_case([1,.95,.9,.8,.6,.5,.8]);self.assertEqual((p['shards'],p['batch_fraction'],p['transport']),(4,.25,'parent'));self.assertEqual(len(p['pilots']),7)
+  p=self.run_case([1,.95,.9,.8,.6,.5,.8]);self.assertEqual((p['shards'],p['batch_fraction'],p['transport']),(1,.5,'parent'));self.assertEqual(len(p['pilots']),7)
  def test_packed_does_not_measure_duplicate_parent_transport(self):
   p=self.run_case([1,.9,.8,.7,1.1]);self.assertEqual(len(p['pilots']),5);self.assertEqual(p['transport'],'full')
  def test_transport_override_is_respected(self):
@@ -41,7 +51,7 @@ class ProfilePolicy(unittest.TestCase):
   self.assertTrue(all(p[2]=='full' for p in _transport_variants(wide,{'MGBFS_GENERIC_TRANSPORT':'full'})))
   with self.assertRaisesRegex(ValueError,'INVALID_TRANSPORT'):_transport_variants(wide,{'MGBFS_GENERIC_TRANSPORT':'typo'})
  def test_radix_order_can_win_without_changing_transport(self):
-  p=self.run_case([1,.9,.8,.7,.5]);self.assertEqual((p['shards'],p['transport'],p['candidate_order']),(4,'full','radix'))
+  p=self.run_case([1,.9,.8,.7,.5]);self.assertEqual((p['shards'],p['transport'],p['candidate_order']),(1,'full','radix'))
 class ConfigurationIdentity(unittest.TestCase):
  def test_communication_and_owner_knobs_invalidate_without_disclosing_values(self):
   from multigpubfs.autotune import _configuration_digest

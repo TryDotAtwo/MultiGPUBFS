@@ -13,6 +13,16 @@ class ExternalHistoryPolicy(unittest.TestCase):
   v=_external_variants(self.g,{'MGBFS_GENERIC_HISTORY':'sorted','MGBFS_GENERIC_OWNER_LANES':'8'})
   self.assertTrue(all(p[4]=='sorted' and p[5]==8 and p[0]>=8 and p[3]=='none' for p in v))
  def test_forced_radix_excludes_sorted_history_candidates(self):self.assertEqual({p[4] for p in _external_variants(self.g,{'MGBFS_GENERIC_SORT':'radix'})},{'hash'})
+ def test_sorted_batch_is_a_constraint_at_every_admission(self):
+  from multigpubfs.distributed_launch import _external_profile_plans
+  def admit(label,inventory,count,requested,*,batch,**kwargs):
+   self.assertEqual(batch,7)
+   return dict(inventory=inventory,plan=dict(capacity=6 if count==2 else 7,batch=batch))
+  env={'MGBFS_GENERIC_HISTORY':'sorted'}
+  _,variants,plans,common=_external_profile_plans(self.g,env,[],None,7,admit,False)
+  self.assertEqual(common,7)
+  self.assertGreater(len(variants),1)
+  self.assertTrue(all(v[1]==1 and v[0]!=2 for v in variants))
  def test_phase_environment_isolation(self):
   e={'MGBFS_GENERIC_HISTORY':'hash','MGBFS_GENERIC_OWNER_LANES':'1'}
   v=_phase_environment(e,'parent','none','sorted',8)
