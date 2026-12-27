@@ -4171,7 +4171,8 @@ def test_compiled_xor_pull_requires_the_same_push_geometry_and_committed_policy(
     assert not evidence["production_adaptation_confirmed"]
 
 
-def test_isolated_current_hard_timeout_records_bound_phases_without_scoring(monkeypatch, tmp_path):
+@pytest.mark.parametrize("timeout", [True, False])
+def test_isolated_current_records_bound_phases_without_scoring(monkeypatch, tmp_path, timeout):
     import json
     from pathlib import Path
     from subprocess import CompletedProcess
@@ -4221,9 +4222,32 @@ def test_isolated_current_hard_timeout_records_bound_phases_without_scoring(monk
                 schema=1, pid=child.pid + rank, rank=rank, device=rank, phase="bfs",
                 entered={"bfs": 1000.25 + control}, last_completed_layer=7,
             )), encoding="utf-8")
-            if rank == 1:
+            if timeout and rank == 1:
                 clock[0] = end
+            if not timeout:
+                import hashlib
+                folder = Path(argv[-2])
+                folder.mkdir()
+                (folder / "states.json").write_text("{}")
+                row = dict(_prefix_report(depth, .25), graph_digest=graph.digest(), setup_seconds=0.,
+                           states_sha256=hashlib.sha256(b"{}").hexdigest())
+                (folder / "report.json").write_text(json.dumps(row))
+                child.returncode = 0
+                clock[0] += .125
             return child
+
+        if not timeout:
+            def joined(*args, **kwargs):
+                clock[0] += .5
+                return False
+
+            def merge(parts, *_a, **_kw):
+                clock[0] += .25
+                return parts[0], {}
+
+            monkeypatch.setattr(launch, "_supervise_rank_jobs", joined)
+            monkeypatch.setattr("multigpubfs.traversal_receipt.merge_rank_traversal", merge)
+            monkeypatch.setattr(launch, "_check_memory_backend_receipt", lambda *_: None)
 
         monkeypatch.setattr(launch, "subprocess", SimpleNamespace(Popen=spawn, STDOUT=-2))
         return launch.run_graph(graph, target, devices=[0, 1], shards=1, autotune=False,
@@ -4234,6 +4258,13 @@ def test_isolated_current_hard_timeout_records_bound_phases_without_scoring(monk
     _, evidence = choose_execution(graph, ("current", "alternative"), "balanced", 15.0, probe,
                                    pilot_depth=10, pilot_directory=tmp_path)
     attempt = evidence["attempts"][0]
+    if not timeout:
+        phases = attempt["pilot_launch_phases"]
+        assert phases["submit_seconds"] == .25 and phases["supervise_seconds"] == .5
+        assert phases["merge_seconds"] == .25 and phases["cleanup_seconds"] == 0.
+        assert attempt["launch_wall_seconds"] == 1.
+        assert phases["rank_milestones"][1]["phase"] is None
+        return
     assert attempt["candidate"] == "current" and attempt["reason"] == "PILOT_DEADLINE"
     assert "last_depth" not in attempt
     assert attempt["pilot_deadline_diagnostics"]["pilot_timing"]["return_seconds"] == control
