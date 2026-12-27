@@ -47,3 +47,37 @@ def test_posterior_prices_a_short_probe_when_long_one_wastes_work():
     assert _purchase_window([model], .1) == .1
     result = request()['s']
     assert 0 < result['budget_seconds'] < result['available_seconds']
+
+
+def test_orbit_intervention_requires_observed_placement_and_matching_prefix():
+    from multigpubfs.experiment_design import rotation_factors, rotation_geometry
+
+    choices, reports, stamps = {}, {}, {}
+    for k, bits, decoded, cost in (("a", 3, False, 1.), ("b", 2, False, .25),
+                                    ("c", 3, True, .25), ("d", 2, True, None)):
+        spec = dict(mode="dense", rank_layout="permutations", rotation_full_domain=True,
+                    coordinates=(0, 1), rotation_moves=((1, 0),), orbit_storage_bits=bits,
+                    rank_domain=1 << 30)
+        if decoded:
+            spec["rotation_direct_steps"] = False
+        choices[k] = rotation_factors(spec)
+        if cost is None:
+            continue
+        allocation = dict(scope="FIXED_DEVICE_ARENAS", owner_ends=[1 << 29], bits=bits, domain=1 << 30)
+        actual = dict(devices=[0], cuda_library_sha256="lib", topspin_rank_layout="permutations",
+                      rotation_direct_steps=spec.get("rotation_direct_steps"))
+        assert rotation_geometry(actual, spec) is None
+        geometry = rotation_geometry(dict(actual, orbit_full_domain_allocation=allocation), spec)
+        stamps[k] = [i*cost for i in range(5)]
+        reports[k] = dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                          layer_sizes=[1, 4, 16, 64, 256], wall_seconds=4*cost, local_geometry=geometry)
+
+    def price():
+        return experiment_values(["d"], {}, choices, reports, stamps, dict.fromkeys(choices, 1 << 30), 100.)
+
+    assert price()["d"]["probe"]
+    reports["b"]["local_geometry"]["devices"] = [1]
+    assert not price()
+    reports["b"]["local_geometry"]["devices"] = [0]
+    reports["c"]["layer_sizes"][-1] += 1
+    assert not price()

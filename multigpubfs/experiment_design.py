@@ -30,6 +30,34 @@ def factors(recipe):
     )
 
 
+def rotation_factors(request):
+    """Same call, same graph. Coordinate equality identifies a program, not its speed."""
+    if (request.get("mode") != "dense" or request.get("rotation_full_domain") is not True
+            or not request.get("rotation_moves") or not request.get("coordinates")
+            or "arena" in request or request.get("orbit_kind", "rotation") != "rotation"):
+        return None
+    return factors(dict(coordinate_codec=request["rank_layout"],
+                        coordinate_request_digest=tuple(request["coordinates"]),
+                        generation="default" if "rotation_direct_steps" not in request
+                        else request["rotation_direct_steps"],
+                        frontier_bits=request.get("orbit_storage_bits", 3)))
+
+
+def rotation_geometry(report, request):
+    """Accept only the allocation observed by the native traversal."""
+    proof = report.get("orbit_full_domain_allocation") or {}
+    devices = report.get("devices")
+    ends = proof.get("owner_ends")
+    if (proof.get("scope") != "FIXED_DEVICE_ARENAS" or not devices or not ends
+            or len(ends) != len(devices) or not report.get("cuda_library_sha256")
+            or proof.get("domain") != request["rank_domain"]
+            or proof.get("bits") != request.get("orbit_storage_bits", 3)
+            or report.get("topspin_rank_layout") != request["rank_layout"]
+            or report.get("rotation_direct_steps") != request.get("rotation_direct_steps")):
+        return None
+    return dict(devices=list(devices), ends=list(ends), library=report["cuda_library_sha256"])
+
+
 def contrast(before, after):
     if not before or not after:
         return ()

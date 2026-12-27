@@ -2121,6 +2121,9 @@ class BfsSession:
                                 return actual
 
                             probe.live_domains = live_domains
+                            # Optional pricing only. No live admission or capacity proof.
+                            if "MGBFS_ORBIT_BITS" not in env and "MGBFS_ORBIT_DIRECT_STEPS" not in env:
+                                probe.rotation_choices = rotations
                             pilot_directory = archive_directory
                             retain_counts = (self._tune == "auto" and not save_all_states
                                              and request.automatic and not safe_fallback and admitted.get("current") is True)
