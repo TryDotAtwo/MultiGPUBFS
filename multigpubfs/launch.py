@@ -1402,9 +1402,10 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     except NativeGraphAdmissionError as error:
      if error.native_code not in EXECUTION_MEMORY_REFUSALS or output.exists():raise
   if owner_auto:
-   from .owner_layout import RELATIVE_ORDER, select_local_owner
+   from .owner_layout import RELATIVE_ORDER, owner_response_deadline, select_local_owner
    owner_started=time.monotonic()
-   owner_deadline=min(owner_started+5,(_profile_options or {}).get('startup_deadline',float('inf')))
+   owner_deadline=owner_response_deadline((_profile_options or {}).get('startup_deadline'),native_env,
+                                          started=admission_started,max_seconds=max_seconds)
    native_env,owner_layout_selection,raw_admission=select_local_owner(
     graph,native,native_env,raw_admission,command,temporary,memory_preset,owner_deadline,
     relative_order=not external)

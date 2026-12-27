@@ -382,7 +382,7 @@ def compile_matrix_coordinates(graph, *, precompress=True, **limits):
         from .matrix_coordinates import compile_structural_matrix_coordinates
 
         return compile_structural_matrix_coordinates(graph, **limits)
-    budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
+    budget = _Budget(limits.get("maximum_work"), limits.get("deadline"), limits.get("check"))
     validated = _matrix_field(graph, budget, limits.get("maximum_dimension", 256))
     if validated is None:
         return None

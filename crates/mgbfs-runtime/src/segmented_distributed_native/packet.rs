@@ -2911,10 +2911,11 @@ impl PacketRuntime {
         )?;
         transport.route_metadata = route_metadata;
         transport.route_prefetch = route_prefetch;
-        if config.product_rank_route.is_some()
-            && u64::from(plan.world) * u64::from(plan.shards) <= 2
-        {
-            transport.product_launch = endpoint::Dispatch::resolve();
+        if config.product_rank_route.is_some() {
+            // One or two spans have known exterior endpoints. With any
+            // interior spans use the optional stable partition dispatcher.
+            let interior = u64::from(plan.world) * u64::from(plan.shards) > 2;
+            transport.product_launch = endpoint::Dispatch::resolve(interior);
         }
         transport.producer_rows = producer_rows;
         transport.route_receive_progress = route_receive_progress;
@@ -5802,8 +5803,8 @@ impl SegmentedDistributedBfs {
                         slot,
                         local_rows,
                         local_winners,
-                        remaining.saturating_sub(u64::from(issue_next)),
-                        issue_next,
+                        remaining.saturating_sub(u64::from(prefetched.is_some())),
+                        prefetched.is_some(),
                     );
                 }
                 cursor = next_cursor;

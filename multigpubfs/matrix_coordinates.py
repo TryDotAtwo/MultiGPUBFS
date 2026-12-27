@@ -12,6 +12,10 @@ from .affine_coordinates import AffineCoordinates, _Budget, _identity, _matrix_f
 
 MAX_MATRIX_SOURCE_ELEMENTS = 4096
 MAX_MATRIX_AMBIENT_ELEMENTS = 256
+MAX_AUX_WORDS = 65_536
+# Only to reproduce the historical v1 wire descriptor exactly.
+_V1_FLAG_WORK = 100_000
+_V1_PREPARATION_WORK = 2_000_000
 
 
 def _transpose(matrix):
@@ -21,8 +25,11 @@ def _transpose(matrix):
 def _product(left, right, prime, budget):
     columns = _transpose(right)
     budget.charge(len(left) * len(right) * len(columns))
-    return tuple(tuple(sum(a * b for a, b in zip(row, column)) % prime for column in columns)
-                 for row in left)
+    rows = []
+    for row in left:
+        budget.charge(0)  # Check cancellation without changing v1 accounting.
+        rows.append(tuple(sum(a * b for a, b in zip(row, column)) % prime for column in columns))
+    return tuple(rows)
 
 
 def _rref(vectors, width, prime, budget):
@@ -132,7 +139,7 @@ class _NativePreparationBudget:
     """
     def __init__(self, host, validation_work):
         self.host = host
-        self.remaining = 2_000_000 - validation_work
+        self.remaining = _V1_PREPARATION_WORK - validation_work
         if self.remaining < 0:
             raise ValueError("MATRIX_STRUCTURAL_NATIVE_COMPILE_WORK_LIMIT")
 
@@ -156,8 +163,15 @@ def _upper(matrices):
                for row in range(len(matrix)) for column in range(row))
 
 
-def _unitriangular_basis(matrices, prime, budget, *, native_probe=False):
-    """Common flag V_(i+1)={v: (G-I)v in V_i for every G}; verify at end."""
+def _unitriangular_basis(matrices, prime, budget, *, seed=None, native_probe=False):
+    """Flag V_(i+1)={v: (G-I)v in V_i for every G}.
+
+    Every V_i is invariant. Stop as soon as the independent seed columns
+    lie in V_i. Their entire orbit then stays in V_i, regardless of the
+    action on the complementary coordinates. If the chain stabilizes
+    before containment, no common unipotent flag can contain the seed.
+    """
+
     width = len(matrices[0])
     current, pivots, ordered = (), (), []
     while len(current) < width:
@@ -183,13 +197,55 @@ def _unitriangular_basis(matrices, prime, budget, *, native_probe=False):
                 ordered.append(vector)
                 span = extended
         current, pivots = _rref(following, width, prime, budget)
+        if seed is not None and len(seed[0]) <= len(current) < width:
+            # The pivot rows read coordinates directly in the RREF basis.
+            projected = _product(_transpose(current), tuple(seed[i] for i in pivots), prime, budget)
+            if projected == seed:
+                break
+    active = len(current)
+    if active < width:
+        ordered.extend(tuple(int(i == j) for i in range(width)) for j in range(width) if j not in pivots)
     change = _transpose(ordered)
     inverse = (_native_inverse if native_probe else _inverse)(change, prime, budget)
     transformed = tuple(_product(_product(inverse, matrix, prime, budget), change, prime, budget)
                         for matrix in matrices)
-    if (not _upper(transformed) or any(matrix[i][i] != 1 for matrix in transformed for i in range(width))):
+    if any(matrix[i][j] != int(i == j) for matrix in transformed
+           for j in range(active) for i in range(j, width)):
         raise ValueError("MATRIX_COORDINATE_UNITRIANGULAR_PROOF")
-    return change, inverse, transformed
+    return change, inverse, transformed, active
+
+
+def _flag_column_chart(projected, prime, budget):
+    """Align a rectangular seed with the row flag using right multiplication.
+
+    Pivot on independent rows from the bottom. Every row below a pivot
+    belongs to the span of later pivots. Making those pivot rows a unit
+    matrix therefore clears each column below its pivot. This preserves
+    the left action and the ranks of every row suffix.
+    """
+    n = len(projected)
+    _, pivots = _rref(tuple(tuple(reversed(row)) for row in _transpose(projected)), n, prime, budget)
+    if len(pivots) != len(projected[0]):
+        raise ValueError("MATRIX_COORDINATE_COLUMN_PROOF")
+    chart = tuple(projected[n - 1 - i] for i in reversed(pivots))
+    return _inverse(chart, prime, budget), chart
+
+
+def _chart_cost(change, inverse, right, reverse, coefficients, variable, prime, budget):
+    """Exact physical descriptor size, including both sparse inverse maps."""
+    if len(variable) > MAX_MATRIX_AMBIENT_ELEMENTS:
+        return True, len(variable), 0
+    folded = _product(reverse, coefficients, prime, budget)
+    width = len(change) * len(coefficients[0])
+    # Each nonzero in E or D is a pair. The header contains four words,
+    # physical constants and the two CSR offset arrays.
+    words = 4 + width + len(variable) + 1 + width + 1
+    for index in variable:
+        i, j = divmod(index, len(right))
+        budget.charge(len(inverse[i]) + len(right) + len(change) + len(folded[j]))
+        words += 2 * (sum(map(bool, inverse[i])) * sum(bool(row[j]) for row in right)
+                      + sum(bool(row[i]) for row in change) * sum(map(bool, folded[j])))
+    return words > MAX_AUX_WORDS, len(variable), words
 
 
 def _variable_mask(matrices, origin, prime, budget):
@@ -243,18 +299,17 @@ class MatrixStructure:
         return self.rows * len(self.independent_columns)
 
 
-def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, _native_probe=False, **limits):
+def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=None, _native_probe=False, **limits):
     """Factor dependent columns and certify structural constants before RREF.
 
-    The optional common unitriangular probe has its own work cap. Failure keeps
-    the identity basis; global work/deadline failure publishes no partial plan.
-    Nonunit triangular structure is certified in the existing basis only. The
-    original source may be wider than the compressed affine ambient space;
-    packed output preserves it, while Dense applies its own physical limit.
+    The ordinary flag search advances by dimension until containment or
+    stationarity. An explicit host probe allowance can request a fallback.
+    The negotiated v1 decoder alone replays its historical work accounting.
+    Deadline/cancellation invalidates the entire proposal on either ABI.
     """
-    if type(maximum_basis_work) is not int or maximum_basis_work < 0:
+    if maximum_basis_work is not None and (type(maximum_basis_work) is not int or maximum_basis_work < 0):
         raise ValueError("MATRIX_COORDINATE_BASIS_BUDGET")
-    host_budget = _Budget(limits.get("maximum_work", 2_000_000), limits.get("deadline"), limits.get("check"))
+    host_budget = _Budget(limits.get("maximum_work"), limits.get("deadline"), limits.get("check"))
     validated = _matrix_field(graph, host_budget, MAX_MATRIX_SOURCE_ELEMENTS)
     if validated is None:
         return None
@@ -282,25 +337,43 @@ def compile_structural_matrix_coordinates(graph, *, maximum_basis_work=100_000, 
                              for row in range(rows)) for move in action["generators"])
     change = inverse = _identity(rows)
     transformed, search = generators, "NOT_NEEDED"
-    if not _upper(generators):
+    upper = _upper(generators)
+    # A triangular matrix with nonunit diagonal cannot have a full
+    # unipotent flag. Its restriction to an invariant seed space can.
+    if not upper or (not _native_probe and rank < rows
+                     and any(g[i][i] != 1 for g in generators for i in range(rows))):
         try:
-            allowance = min(maximum_basis_work, budget.remaining) if _native_probe else maximum_basis_work
-            result = _unitriangular_basis(generators, prime, _ProbeBudget(budget, allowance),
+            allowance = (min(_V1_FLAG_WORK, budget.remaining) if _native_probe else maximum_basis_work)
+            probe = budget if allowance is None else _ProbeBudget(budget, allowance)
+            result = _unitriangular_basis(generators, prime, probe, seed=None if _native_probe else left,
                                           native_probe=_native_probe)
         except _BasisSearchLimit:
             result, search = None, "BUDGET_FALLBACK"
         else:
             search = "CERTIFIED" if result is not None else "NO_COMMON_UNITRIANGULAR_FLAG"
         if result is not None:
-            change, inverse, transformed = result
+            change, inverse, transformed, active = result
+            if active < rows:
+                search = "CERTIFIED_SEED_FLAG"
     if rank == rows:
         # Right normalization makes the transformed full-rank start identity.
         right = _product((_native_inverse if _native_probe else _inverse)(left, prime, budget), change, prime, budget)
         right_inverse = _product(inverse, left, prime, budget)
     else:
         right = right_inverse = _identity(rank)
-    origin = _product(_product(inverse, left, prime, budget), right, prime, budget)
+    projected = _product(inverse, left, prime, budget)
+    origin = _product(projected, right, prime, budget)
     variable = _variable_mask(transformed, origin, prime, budget)
+    if (not _native_probe and rank < rows and variable
+            and (upper or search in ("CERTIFIED", "CERTIFIED_SEED_FLAG"))):
+        trial, reverse = _flag_column_chart(projected, prime, budget)
+        if trial != right:
+            candidate = _product(projected, trial, prime, budget)
+            mask = _variable_mask(transformed, candidate, prime, budget)
+            old_cost = _chart_cost(change, inverse, right, right_inverse, coefficients, variable, prime, budget)
+            new_cost = _chart_cost(change, inverse, trial, reverse, coefficients, mask, prime, budget)
+            if new_cost < old_cost:
+                right, right_inverse, origin, variable = trial, reverse, candidate, mask
     maximum_dimension = limits.get("maximum_dimension", MAX_MATRIX_AMBIENT_ELEMENTS)
     if (type(maximum_dimension) is not int or maximum_dimension < 1
             or len(variable) > min(maximum_dimension, MAX_MATRIX_AMBIENT_ELEMENTS)):

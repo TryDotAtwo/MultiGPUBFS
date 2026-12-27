@@ -6,13 +6,12 @@ from hashlib import sha256
 from itertools import accumulate
 import json
 from math import factorial, isfinite
-from statistics import median
 from time import monotonic
 
 from .memory_admission import (
     BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV, bitmap_domain, bitmap_owner_interval_kind,
 )
-from .owner_layout_evidence import RELATIVE_ORDER, collect_owner_layout_evidence, has_relative_order_certificate
+from .owner_layout_evidence import RELATIVE_ORDER, has_relative_order_certificate, owner_catalogue
 
 
 _ABI = "bitmap_dense_rank_interval_v1"
@@ -54,7 +53,6 @@ def _score(traffic, rates, nodes):
     remote_fraction = remote / candidates
     # Link and NIC terms are candidate pressure. Measured bandwidth is not available at this boundary.
     return {
-        "candidate_cost": work + 0.75 * link + 2.0 * nic + 0.5 * remote_fraction / len(nodes),
         "peak_rank_work_per_candidate": work,
         "peak_rank_exchange_per_candidate": link,
         "peak_node_exchange_per_candidate": nic,
@@ -62,162 +60,71 @@ def _score(traffic, rates, nodes):
     }
 
 
-def _exact_domain_cost(support, generators, rates, nodes):
-    if not support or not support.get("crossing_count_exact"):
-        return None
-    rows_per_rank = support["reachable_states_upper_bound"] * generators // 2
-    per_direction = support["cross_rank_candidates_upper_bound"] // 2
-    return _score({"generated_by_rank": [rows_per_rank] * 2,
-                   "owner_candidates_by_rank": [rows_per_rank] * 2,
-                   "remote_pairs": [(0, 1, per_direction), (1, 0, per_direction)]}, rates, nodes)["candidate_cost"]
+def _fronts(rows):
+    """Use Pareto fronts for trial order only. No conversion of bytes or edges to seconds."""
+    def axes(row):
+        support = row["generator_support_bound"]
+        return (support["cross_node_candidates_upper_bound"], support["cross_rank_candidates_upper_bound"],
+                *row["bitmap_bytes_by_rank"])
+
+    def dominates(a, b):
+        return a != b and all(x <= y for x, y in zip(a, b))
+
+    pending = [(axes(row), row) for row in rows]
+    front = 0
+    while pending:
+        survivors = []
+        for point, row in pending:
+            if any(dominates(other, point) for other, _ in pending):
+                survivors.append((point, row))
+            else:
+                row["trial_front"] = front
+                yield row
+        pending = survivors
+        front += 1
 
 
 def rank_layout_candidates(graph, inventory, nodes, *, deadline, cyclic_position_orbits, relative_order=False,
                            multiset_interval=False):
-    """Propose at most one alternate for an independent common-depth GPU pilot."""
+    """Return all compatible layouts and one first proposal for the paired API.
+
+    Counts bound traffic before coalescing over the entire orbit envelope.
+    They never veto a live comparison or count as a timing observation.
+    """
     report = {"schema": 1, "status": "OWNER_LAYOUT_NO_PROPOSAL", "baseline": "cyclic", "measured": False}
     if len(inventory) == len(nodes) == 1:
         return None, dict(report, sampling_reason="SINGLE_RANK")
-    if not 2 <= len(inventory) == len(nodes) <= 128 or monotonic() >= deadline:
-        return None, report
-    evidence = collect_owner_layout_evidence(
-        graph, len(inventory), deadline=min(deadline, monotonic() + 0.30),
-        max_candidates=8_192, cyclic_position_orbits=cyclic_position_orbits, relative_order=relative_order,
-        multiset_interval=multiset_interval, nodes=nodes)
+    if not 2 <= len(inventory) == len(nodes) <= 128:
+        return None, dict(report, sampling_reason="NATIVE_WORLD_UNAVAILABLE")
+    layouts, bounds = owner_catalogue(
+        graph, nodes, deadline=deadline, cyclic_position_orbits=cyclic_position_orbits,
+        relative_order=relative_order, multiset_interval=multiset_interval)
     if monotonic() >= deadline:
         return None, dict(report, sampling_reason="TIME_LIMIT")
-    if evidence["status"] != "COLLECTED":
-        return None, dict(report, sampling_status=evidence["status"], sampling_reason=evidence.get("reason"))
-    rates = [max(1, rank.get("sm_count", 1)) for rank in inventory]
-    reference_speed = max(rates)
-    rates = [speed / reference_speed for speed in rates]
-    prefix = evidence["prefix"]
-    selected_layers = prefix["layers"] if prefix["complete"] else sorted(
-        prefix["layers"], key=lambda layer: layer["candidates"], reverse=True)[:3]
-    holdout_count = evidence["holdout"]["candidates"]
-    strata = evidence["holdout"]["by_walk_length"]
-    heavy_layers = evidence.get("exact_layer_samples", ())
-    heavy_veto_layers = [index for index, row in enumerate(heavy_layers)
-                         if row["sampled_sources"] >= min(row["layer_size"], 4 * len(nodes))]
-    stratum_minimum = min(12, max(4, len(nodes) // 4))
-    comparable = [index for index, row in enumerate(strata) if row["distinct_sources"] >= stratum_minimum]
-    complete = prefix["complete"]
-    report.update(
-        sampled_prefix_layers=prefix["layer_sizes"], holdout_candidates=holdout_count,
-        prefix_exhausted=complete, sample_stop=[prefix["stop_reason"], evidence["holdout"]["stop_reason"]],
-        holdout_walk_lengths=[{key: row[key] for key in ("steps", "candidates", "distinct_sources")}
-                              for row in strata],
-        comparable_holdout_strata=comparable,
-        rank_domain_samples=evidence["rank_domain_samples"],
-        exact_layer_samples=[{key: layer[key] for key in ("depth", "layer_size", "sampled_sources")}
-                             for layer in heavy_layers],
-        comparable_heavy_layer_strata=heavy_veto_layers,
-        forecast_scope=("committed CPU prefix, distinct walk sources by length, and uniform parent samples "
-                        "at certified heavy depths when available; traffic estimates use candidate counts"),
-    )
-    if not selected_layers or not complete and (
-            holdout_count < max(32, graph.generator_count * 3)
-            or evidence["holdout"]["distinct_sources"] < 4):
-        return None, report
-    forecasts = []
+    if not layouts:
+        return None, dict(report, sampling_reason="OWNER_CODEC_UNAVAILABLE")
     budgets = [max(0, gpu["free_bytes"] - gpu.get("additional_reserve_bytes", 0)) for gpu in inventory]
-    prefix_candidates = sum(layer["candidates"] for layer in selected_layers)
-    for name, row in evidence["layouts"].items():
-        if monotonic() >= deadline:
-            return None, dict(report, sampling_reason="TIME_LIMIT")
-        dense_bytes = [24 * max(1, (rows + 63) // 64) for rows in row["owner_rows_by_rank"]]
-        prefix_cost = sum(layer["candidates"] * _score(layer["layouts"][name], rates, nodes)["candidate_cost"]
-                          for layer in selected_layers) / prefix_candidates
-        holdout = _score(row["holdout"], rates, nodes)
-        by_stratum = [_score(stratum["layouts"][name], rates, nodes) for stratum in strata]
-        heavy_costs = [_score(layer["layouts"][name], rates, nodes)["candidate_cost"] for layer in heavy_layers]
-        support = evidence["support_bounds"].get(name)
-        forecast = {
-            "name": name, "option": row["option"], "rank_domain": row["domain"],
-            "root_logical_owner": row["root_logical_owner"],
-            "owner_rows_by_rank": row["owner_rows_by_rank"], "bitmap_bytes_by_rank": dense_bytes,
-            "bitmap_planes_fit": all(used <= limit for used, limit in zip(dense_bytes, budgets)),
-            "prefix_cost": prefix_cost,
-            "holdout_cost": holdout["candidate_cost"],
-            "holdout_remote_candidates": sum(count for _, _, count in row["holdout"]["remote_pairs"]),
-            "holdout_pressure": holdout,
-            "holdout_pressure_by_stratum": by_stratum,
-            "sampled_heavy_layer_costs": heavy_costs,
-            "generator_support_bound": support,
-        }
-        domain_cost = _exact_domain_cost(support, graph.generator_count, rates, nodes)
-        if domain_cost is not None:
-            forecast["exact_domain_aggregate_cost"] = domain_cost
-        forecasts.append(forecast)
-    report["forecasts"] = forecasts
-    base = forecasts[0]
-
-    def certified_crossing_fraction(row):
-        support = row["generator_support_bound"]
-        if support is None:
-            return 1.0, 1.0
-        maximum_candidates = max(1, support["reachable_states_upper_bound"] * graph.generator_count)
-        return (support["cross_node_candidates_upper_bound"] / maximum_candidates,
-                support["cross_rank_candidates_upper_bound"] / maximum_candidates)
-
-    eligible = []
-    for forecast in forecasts[1:]:
-        prefix_ratio = forecast["prefix_cost"] / base["prefix_cost"]
-        if not forecast["bitmap_planes_fit"]:
-            continue
-        if complete:
-            if prefix_ratio <= 0.96:
-                eligible.append((prefix_ratio, forecast))
-            continue
-        if len(comparable) < 2:
-            continue
-        holdout_ratio = forecast["holdout_cost"] / base["holdout_cost"]
-        ratios = [forecast["holdout_pressure_by_stratum"][index]["candidate_cost"]
-                  / base["holdout_pressure_by_stratum"][index]["candidate_cost"] for index in comparable]
-        forecast["holdout_cost_ratios_by_stratum"] = ratios
-        heavy_ratios = [candidate / reference for candidate, reference in zip(
-            forecast["sampled_heavy_layer_costs"], base["sampled_heavy_layer_costs"])]
-        if heavy_ratios:
-            forecast["sampled_heavy_layer_cost_ratios"] = heavy_ratios
-        if len(heavy_veto_layers) >= 2 and median(heavy_ratios[index] for index in heavy_veto_layers) > 1.20:
-            continue
-        typical = median(ratios)
-        rank_crossing_bound = certified_crossing_fraction(forecast)[1]
-        if forecast["name"] == RELATIVE_ORDER and "exact_domain_aggregate_cost" in forecast:
-            domain_ratio = forecast["exact_domain_aggregate_cost"] / base["exact_domain_aggregate_cost"]
-            # Full-domain crossings give the aggregate cost. Layer evidence
-            # and independent walk strata can still veto adverse pressure.
-            if (domain_ratio <= 0.94 and prefix_ratio <= 1.10 and holdout_ratio <= 1.05
-                    and typical <= 1.02 and max(ratios) <= 1.12):
-                forecast["prefix_admission"] = "EXACT_DOMAIN_CROSSINGS_WITH_HOLDOUT"
-                eligible.append((0.5 * domain_ratio + 0.3 * typical + 0.2 * holdout_ratio, forecast))
-                continue
-        # An immature frontier can cluster around the start owner's interval.
-        # A verified routing bound and a large gain in distinct walk sources can
-        # earn one pilot despite that early skew. Live timing still decides.
-        if prefix_ratio > 1.10:
-            if not (prefix_ratio <= 1.40 and holdout_ratio <= 0.80 and typical <= 0.85 and rank_crossing_bound <= 0.30):
-                continue
-            forecast["prefix_admission"] = "CERTIFIED_LOCALITY_WITH_HOLDOUT"
-        broad_gain = max(ratios) <= 1.10
-        if not broad_gain and holdout_ratio <= 0.92 and typical <= 0.91:
-            # A strong independent projection plus a certified locality bound can justify
-            # spending a pilot even if one walk stratum shows a different bottleneck.
-            broad_gain = rank_crossing_bound <= 0.66
-        if holdout_ratio <= 1.00 and typical <= 0.98 and broad_gain and sum(r < 1 for r in ratios) >= 2:
-            eligible.append((0.6 * typical + 0.4 * holdout_ratio, forecast))
-    if monotonic() >= deadline:
-        return None, dict(report, sampling_reason="TIME_LIMIT")
+    forecasts = []
+    for layout in layouts:
+        rows = layout.owner_rows()
+        # Native dense storage has visited, current and next bitmaps, each
+        # allocated in nonempty uint64 arrays even for a zero-row rank.
+        planes = [3 * 8 * max(1, (n + 63) // 64) for n in rows]
+        forecasts.append({
+            "name": layout.name, "option": layout.option, "rank_domain": layout.domain,
+            "root_logical_owner": layout.seed_owner,
+            "owner_rows_by_rank": rows, "bitmap_bytes_by_rank": planes,
+            "bitmap_planes_fit": all(used <= limit for used, limit in zip(planes, budgets)),
+            "generator_support_bound": bounds[layout.name],
+        })
+    report.update(forecasts=forecasts, forecast_scope="ORBIT_ENVELOPE_LABELLED_CROSSINGS",
+                  trial_order="PARETO_NODE_RANK_AND_PHYSICAL_PLANES", native_admission_required=True)
+    eligible = list(_fronts(row for row in forecasts[1:] if row["bitmap_planes_fit"]))
     if not eligible:
         return None, report
-
-    near_best = 1.02 * min(score for score, _ in eligible)
-    eligible.sort(key=lambda item: (item[0] > near_best,
-                                    certified_crossing_fraction(item[1]) if item[0] <= near_best else (0, 0),
-                                    item[0], item[1]["prefix_cost"], item[1]["holdout_remote_candidates"]))
-    winner = eligible[0][1]
+    winner = eligible[0]
     return deepcopy(winner["option"]), dict(report, status="OWNER_LAYOUT_PROPOSED", proposed=winner["option"],
-                                            ranked_alternatives=[row["option"] for _, row in eligible])
+                                            ranked_alternatives=[row["option"] for row in eligible])
 
 
 def matching_owner_geometry(baseline_plan, candidate_plan):
@@ -229,33 +136,69 @@ def matching_owner_geometry(baseline_plan, candidate_plan):
     return normalized(baseline_plan) == normalized(candidate_plan)
 
 
+def _owner_prefix(rows):
+    """Barrier time by committed depth. Expansion i consumes F_i."""
+    if not rows:
+        return None
+    sizes = rows[0].get("layer_sizes")
+    if (not sizes or len(sizes) < 3 or any(type(n) is not int or n <= 0 for n in sizes)
+            or any(row.get("reason") not in ("PROFILE_LAYER_LIMIT", "FRONTIER_EXHAUSTED",
+                                              "LAYER_CAPACITY_LIMIT") for row in rows)):
+        return None
+    curves = []
+    for row in rows:
+        if row.get("layer_sizes") != sizes:
+            raise RuntimeError("OWNER_LAYOUT_PILOT_PREFIX_MISMATCH")
+        committed = row.get("layer_committed_seconds")
+        if committed is None:
+            times = row.get("layer_seconds", ())
+            if (len(times) < len(sizes) - 1
+                    or any(type(t) not in (int, float) or not isfinite(t) or t < 0 for t in times)):
+                return None
+            committed = list(accumulate(times[:len(sizes) - 1], initial=0.0))
+        if (len(committed) != len(sizes)
+                or any(type(t) not in (int, float) or not isfinite(t) or t < 0 for t in committed)
+                or any(a > b for a, b in zip(committed, committed[1:]))):
+            return None
+        curves.append([t - committed[0] for t in committed])
+    return sizes, [max(times) for times in zip(*curves)]
+
+
 def select_measured_owner(baseline_reports, candidate_reports, option, receipt):
     """Compare time to commit exactly the same finished layers on all ranks."""
+    from .pilot_value import matched_rate_evidence
+
     report = dict(receipt, status="OWNER_LAYOUT_PILOT_INCONCLUSIVE")
-    if not baseline_reports or not candidate_reports:
+    before, after = _owner_prefix(baseline_reports), _owner_prefix(candidate_reports)
+    if not before or not after or len(baseline_reports) != len(candidate_reports):
         return "cyclic", report
-    all_reports = (*baseline_reports, *candidate_reports)
-    if any(item.get("reason", "").startswith(("RESOURCE_", "CAPACITY", "NATIVE_"))
-           for item in all_reports):
-        return "cyclic", report
-    sizes = [item["layer_sizes"] for item in all_reports]
-    times = [item["layer_seconds"] for item in all_reports]
-    # layer_seconds[i] measures expansion of F_i; it commits F_(i+1).
-    end = min(min(map(len, sizes)) - 1, min(map(len, times)))
-    if end < 4 or sum(sizes[0][1:end + 1]) < 4_096:
-        return "cyclic", report
-    if any(row[:end + 1] != sizes[0][:end + 1] for row in sizes[1:]):
+    sizes, base = before
+    other, trial = after
+    if any(a != b for a, b in zip(sizes, other)):
         raise RuntimeError("OWNER_LAYOUT_PILOT_PREFIX_MISMATCH")
-    baseline = max(sum(item["layer_seconds"][1:end]) for item in baseline_reports)
-    alternative = max(sum(item["layer_seconds"][1:end]) for item in candidate_reports)
-    if not all(isfinite(value) and value > 0 for value in (baseline, alternative)):
+    if (sizes != other or {r["reason"] for r in baseline_reports + candidate_reports}
+            not in ({"PROFILE_LAYER_LIMIT"}, {"LAYER_CAPACITY_LIMIT"}, {"FRONTIER_EXHAUSTED"})):
         return "cyclic", report
-    report.update(measured=True, pilot_first_depth=2, pilot_last_depth=end,
-                  pilot_states=sum(sizes[0][2:end + 1]), baseline_seconds=baseline,
-                  candidate_seconds=alternative)
-    if alternative >= 0.95 * baseline:
+    rates = matched_rate_evidence(sizes, base, trial)
+    if rates is None:
+        return "cyclic", report
+    report.update(measured=True, pilot_first_depth=1, pilot_last_depth=len(sizes) - 1,
+                  pilot_states=sum(sizes[1:]), pilot_expanded_inputs=sum(sizes[:-1]),
+                  baseline_seconds=base[-1], candidate_seconds=trial[-1], rate_evidence=rates)
+    # A shorter prefix must also pay for its own startup. If components
+    # disagree, preserve the incumbent without caching a forecast as fact.
+    totals = [base[-1], trial[-1]]
+    attempts = report.get("pilot_attempts") or ()
+    if len(attempts) == 2:
+        wall = [row.get("wall_seconds") for row in attempts]
+        if all(type(t) in (int, float) and isfinite(t) and t >= v for v, t in zip(totals, wall)):
+            report["pilot_wall_seconds"] = totals = wall
+    if rates["improves"] and trial[-1] < base[-1] and totals[1] < totals[0]:
+        return option, dict(report, status="OWNER_LAYOUT_MEASURED_PREFIX_WINNER")
+    if (all(rates["before"][k] < rates["after"][k] for k in ("pooled", "reset"))
+            and base[-1] < trial[-1] and totals[0] < totals[1]):
         return "cyclic", dict(report, status="OWNER_LAYOUT_BASELINE_FASTER")
-    return option, dict(report, status="OWNER_LAYOUT_MEASURED_PREFIX_WINNER")
+    return "cyclic", report
 
 
 def finalize_owner_layout(graph, option, receipt, world):
@@ -312,13 +255,13 @@ def owner_cache_path(graph, admission, runtime, topology, env, *, relative_order
     if not topology or not runtime:
         return None
     context = {
-        "schema": 2, "graph": graph.digest(), "runtime": runtime, "topology": topology,
+        "schema": 3, "graph": graph.digest(), "runtime": runtime, "topology": topology,
         "settings": {key: value for key, value in env.items() if key.startswith((
             "MGBFS_SEGMENT_", "MGBFS_BITMAP_", "MGBFS_DENSE_ADJACENT_RANK", "MGBFS_DENSE_PRODUCT_RANK", "NCCL_", "CUDA_DEVICE_ORDER", "CUDA_VISIBLE_DEVICES"))
             and key not in ("MGBFS_SEGMENT_PACKET_CONTROL_ADDR", "MGBFS_SEGMENT_PACKET_BIND_ADDR")},
         "ranks": [
             [item.get("device"), item.get("compute_major"), item.get("compute_minor"),
-             item.get("sm_count"), item["free_bytes"] // (256 << 20), item.get("additional_reserve_bytes", 0)]
+             item.get("sm_count"), item["free_bytes"], item.get("additional_reserve_bytes", 0)]
             for item in admission["inventory"]
         ],
         "geometry": [{name: rank.get(name) for name in _PLAN_FIELDS}
@@ -342,7 +285,7 @@ def read_owner_profile(path, *, graph=None, world=None, relative_order=False, mu
     option = saved.get("chosen")
     if not (option in ("cyclic", "lex-rank-interval") or option == RELATIVE_ORDER and relative_order
             or isinstance(option, dict) and option.keys() == {"suffix_length"}
-            and type(option["suffix_length"]) is int and 1 <= option["suffix_length"] <= 4):
+            and type(option["suffix_length"]) is int and 1 <= option["suffix_length"] <= (graph.state_elements if graph is not None else 16)):
         return None
     if graph is not None:
         name = f"suffix-{option['suffix_length']}" if isinstance(option, dict) else option
@@ -427,15 +370,76 @@ def check_multiset_interval_receipts(graph, ranks, suffix):
         raise RuntimeError("BITMAP_OWNER_MULTISET_INTERVAL_RECEIPT_MISMATCH")
 
 
-def _adjacent_pilot_depth(degree):
-    # Inserting another label adds between zero and k-1 inversions, so this
-    # gives the exact number of states at each depth from any start order.
-    layers = [1]
-    for width in range(2, degree + 1):
-        prefix = [0, *accumulate(layers)]
-        layers = [prefix[min(len(layers), i + 1)] - prefix[max(0, i + 1 - width)]
-                  for i in range(len(layers) + width - 1)]
-    return next((depth for depth, total in enumerate(accumulate(layers)) if total >= 1 << 25), len(layers) - 1)
+def owner_observation_depth(graph, receipt):
+    """Cold comparison under depth and branching uncertainty.
+
+    Minimize worst multiplicative exposure over early and late stops.
+    For positive layers F(i+1) <= b F(i), W(d)/W(a) is at most the
+    ratio of the two geometric sums (the largest possible growth).
+    It is also at most U/a when U bounds all states. Price layer
+    barriers separately. No coefficient in seconds is known yet.
+    """
+    from fractions import Fraction
+    from .execution_selection import _PAIRED_OBSERVATIONS, _certified_cold_depth
+    from .transport_evidence import _PILOT_DEPTH
+
+    caps = [(row.get("generator_support_bound") or {}).get("reachable_states_upper_bound")
+            for row in receipt.get("forecasts", ())]
+    upper = min((v for v in caps if type(v) is int and v > 0), default=None)
+    if upper is None:
+        return min(_PAIRED_OBSERVATIONS, _PILOT_DEPTH)
+    hi = min(upper, _PILOT_DEPTH)
+    if has_relative_order_certificate(graph):
+        layers = [1]
+        for width in range(2, graph.state_elements + 1):
+            prefix = [0, *accumulate(layers)]
+            layers = [prefix[min(len(layers), i + 1)] - prefix[max(0, i + 1 - width)]
+                      for i in range(len(layers) + width - 1)]
+        return _certified_cold_depth(layers, hi)
+
+    lo = min(hi, _PAIRED_OBSERVATIONS)
+    # Only distinct nonidentity actions can enlarge the frontier.
+    branch = len(set(map(tuple, graph.action["generators"])) - {tuple(range(graph.state_elements))})
+    if not branch:
+        return 1
+    cone = [0]
+    for _ in range(hi):
+        cone.append(1 + branch * cone[-1])
+
+    def ratio(a, b):
+        return max(Fraction(b, a), min(Fraction(upper, a), Fraction(cone[b], cone[a])))
+
+    return min(range(lo, hi + 1), key=lambda d: max(ratio(lo, d), ratio(d, hi)))
+
+
+def owner_response_deadline(deadline, env, *, started=None, max_seconds=None):
+    """Only caller bounds and the request/response contract can end the pair."""
+    from .process_control import startup_timeout
+
+    if max_seconds and started is not None:
+        end = started + max_seconds
+        deadline = end if deadline is None else min(end, deadline)
+    if deadline is not None:
+        return deadline
+    # One cold plan and one execution response per side of a matched pair.
+    return monotonic() + len(("cold_plan", "execution")) * len(("control", "alternative")) * startup_timeout(env)
+
+
+def owner_replay_value(reports, receipt, budget):
+    """Value of the challenger after charging the complete observed control."""
+    from .pilot_value import ownership_probe_value
+
+    prefix = _owner_prefix(reports)
+    attempts = receipt.get("pilot_attempts", ())
+    upper = [(row.get("generator_support_bound") or {}).get("reachable_states_upper_bound")
+             for row in receipt.get("forecasts", ())]
+    domain = min((v for v in upper if type(v) is int and v > 0), default=None)
+    if not prefix or not attempts or domain is None:
+        return None
+    sizes, stamps = prefix
+    if any(row.get("reason") == "FRONTIER_EXHAUSTED" for row in reports) or sum(sizes) >= domain:
+        return dict(probe=False, reason="DOMAIN_ALREADY_COVERED")
+    return ownership_probe_value([("cyclic", sizes, stamps, attempts[0]["wall_seconds"])], domain, budget)
 
 
 @dataclass(frozen=True)
@@ -483,7 +487,7 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
     selection = None
     cache = None
     try:
-        with profile_budget(min(monotonic() + 0.40, deadline)):
+        with profile_budget(deadline):
             selection = owner_pilot_selection(native, devices, env, baseline["inventory"])
             hardware = local_profile_hardware(devices, env)
             if hardware is not None:
@@ -511,16 +515,8 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
         multiset_interval=multiset_interval)
     if chosen is None:
         return result("cyclic", receipt, baseline)
-    if chosen == RELATIVE_ORDER:
-        # The exact structural depth cap stops after a layer commit and parks
-        # NCCL. A one-second native timeout can abort an in-flight packet and
-        # deprive the second arm of the warmed communicator. Keep the outer
-        # pilot deadline and cancel/cleanup limits in either case.
-        pilot_depth = _adjacent_pilot_depth(graph.state_elements)
-        pilot_native_seconds = None
-        receipt["pilot_target_depth"] = pilot_depth
-    else:
-        pilot_depth, pilot_native_seconds = 36, 1
+    pilot_depth = owner_observation_depth(graph, receipt)
+    receipt["pilot_target_depth"] = pilot_depth
     alternative_env = owner_layout_env(env, chosen)
     if selection is not None:
         pilot_inventory = baseline["inventory"]
@@ -538,7 +534,7 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
         pilot_env = _match_resident_reserve(env, pilot_inventory)
     mode = "resident" if selection is not None else "isolated"
     receipt["pilot_attempts"] = []
-    cutoff = deadline - 0.50
+    cutoff = deadline
     stage = "candidate-admission"
     try:
         alternative = admit_with_inventory(pilot_inventory, mode, owner_layout_env(pilot_env, chosen), cutoff)
@@ -548,9 +544,17 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
         for index, (layout, admission) in enumerate((("cyclic", baseline), (chosen, alternative))):
             stage = f"pilot-{index}"
             now = monotonic()
-            phase_end = now + min(2.15, (cutoff - now) / (2 - index))
-            if phase_end - now < (0.65 if selection is not None else 0.35):
+            # No measured price before the matched pair. Both arms get the
+            # same opportunity. The second inherits time the first returned.
+            phase_end = now + (cutoff - now) / (2 - index)
+            if phase_end <= now:
                 return result("cyclic", dict(receipt, status="OWNER_LAYOUT_PILOT_INCONCLUSIVE"), baseline)
+            if index:
+                price = owner_replay_value([reports[0]], receipt, phase_end - now)
+                if price:
+                    receipt["owner_replay_value"] = price
+                    if not price["probe"]:
+                        return result("cyclic", dict(receipt, status="OWNER_LAYOUT_REPLAY_DEFERRED"), baseline)
             attempt = {"layout": layout, "mode": mode, "allocated_seconds": phase_end - now}
             receipt["pilot_attempts"].append(attempt)
             phase_env = owner_layout_env(pilot_env, layout)
@@ -559,13 +563,13 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
                 phase_env["_MGBFS_PROFILE_INVENTORY"] = json.dumps(pilot_inventory)
             else:
                 pilot_launch = {"_resident_owner_pilot": _ResidentOwnerPilot(
-                    admission, selection, cancel_at=phase_end - 0.40, cleanup_deadline=deadline)}
+                    admission, selection, cancel_at=phase_end, cleanup_deadline=deadline)}
             with profile_budget(phase_end):
                 reports.append(run_graph(
                     graph, Path(directory) / f"owner-pilot-{index}", devices=devices, executable=native,
                     backend="generic", memory_backend="permutation_bitmap", memory_preset=preset,
                     bitmap_owner_layout=None if layout == RELATIVE_ORDER else layout,
-                    segment_strategy="atomic", autotune=False, max_seconds=pilot_native_seconds,
+                    segment_strategy="atomic", autotune=False, max_seconds=None,
                     shards=baseline["plan"]["shards"], _batch=baseline["plan"]["batch"],
                     _profile_layers=pilot_depth, _native_env=phase_env,
                     _profile_deadline=phase_end, **pilot_launch))

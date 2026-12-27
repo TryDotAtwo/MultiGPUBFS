@@ -1,5 +1,5 @@
 //! Exact byte coordinates for segmented hash. No scalar hull rank is required.
-use super::{addmul, layout, AffineCoordinates, Physical, MAX_PROGRAM, MAX_WORK};
+use super::{addmul, layout, AffineCoordinates, Physical, MAX_PROGRAM};
 use mgbfs_core::graph_definition::GraphDefinitionV2;
 
 pub(crate) const MAX_KEY_BYTES: usize = 24;
@@ -112,18 +112,13 @@ impl PackedAffine {
         // Each physical output is a certified affine form followed by an
         // optional exact signed-symbol table; constants use a one-entry table.
         let mut physical: Vec<(u32, Vec<u32>, Option<Vec<i64>>)> = Vec::new();
-        let mut output_work = 0usize;
         for position in 0..graph.start.len() {
             if let Physical::Structural(model) = &out.coordinates.physical {
                 // Compose the already proved X=h+D*x with x=origin+B*z.
                 // The device sees one ordinary sparse affine output row.
                 let (row, constant) = model.inverse_row(position);
-                output_work = row
-                    .len()
-                    .checked_mul(r + 1)
-                    .and_then(|work| output_work.checked_add(work))
-                    .filter(|&work| work <= MAX_WORK)
-                    .ok_or("AFFINE_PACKED_OUTPUT_WORK_LIMIT")?;
+                // Width and rank are already checked, and the composed
+                // program below must fit the exact native byte limit.
                 let bias = row.iter().fold(constant, |sum, &(axis, value)| {
                     addmul(sum, value, out.coordinates.origin[axis], p)
                 });

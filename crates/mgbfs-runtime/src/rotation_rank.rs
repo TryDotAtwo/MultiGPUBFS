@@ -94,7 +94,11 @@ impl ShiftSearch<'_> {
             self.join(rest, row);
             for component in first {
                 let combined = compose(row, component);
-                if combined.iter().zip(row).all(|(&x, &j)| x == component[j as usize]) {
+                if combined
+                    .iter()
+                    .zip(row)
+                    .all(|(&x, &j)| x == component[j as usize])
+                {
                     self.join(rest, &combined);
                 }
             }
@@ -102,7 +106,9 @@ impl ShiftSearch<'_> {
             // Commuting components have pairwise coprime orders. A power
             // fixing a point fixes it on every component, hence all orbits
             // of the product have equal length. Interleave those orbits.
-            let Some(parts) = equal_cycles(row) else { return };
+            let Some(parts) = equal_cycles(row) else {
+                return;
+            };
             if parts.len() == row.len() {
                 return;
             }
@@ -134,7 +140,9 @@ fn rotation_cycle(generators: &[Vec<u32>]) -> Option<Vec<u32>> {
     let mut components: BTreeMap<usize, BTreeSet<Vec<u32>>> = BTreeMap::new();
     let mut direct = Vec::new();
     for &row in labels.keys() {
-        let Some(parts) = equal_cycles(row) else { continue };
+        let Some(parts) = equal_cycles(row) else {
+            continue;
+        };
         let order = parts.first()?.len();
         if order == 1 {
             continue;
@@ -165,7 +173,11 @@ fn rotation_cycle(generators: &[Vec<u32>]) -> Option<Vec<u32>> {
     for row in direct {
         search.offer(row.to_vec(), 1);
     }
-    if !search.best.as_ref().is_some_and(|(count, _, _, _)| count.0 == generators.len()) {
+    if !search
+        .best
+        .as_ref()
+        .is_some_and(|(count, _, _, _)| count.0 == generators.len())
+    {
         let factors: Vec<_> = components.into_values().collect();
         let unit: Vec<_> = (0..n as u32).collect();
         search.join(&factors, &unit);

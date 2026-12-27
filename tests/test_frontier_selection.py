@@ -2628,13 +2628,13 @@ def test_grouped_dense_prefix_uses_live_budget_and_native_capability():
     ) == (None, None)
 
 
-def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
+def test_mixed_rank_offers_interval_independently_of_a_cut_advantage(monkeypatch):
     from multigpubfs.memory_admission import (
         BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI, DENSE_COLOR_ABI, DENSE_COLOR_BITS_ENV,
         DENSE_INTERVAL_COLOR_ARM, DENSE_INTERVAL_COLOR_CONTROL, DENSE_MIXED_INTERVAL_ARM,
         DENSE_MIXED_INTERVAL_CONTROL, MIXED_INTERVAL_ENV,
     )
-    from multigpubfs.owner_layout_evidence import mixed_rank_prefers_interval
+    from multigpubfs.owner_layout_evidence import mixed_interval_available
     from multigpubfs.permutation_coordinates import PermutationCoordinates
 
     start = [1, 0] + [1, 0, 0] * 3
@@ -2662,7 +2662,7 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
             cyclic += (rank % 2) != (child % 2)
             interval += (rank // 27) != (child // 27)
     assert (cyclic, interval) == (298, 54)
-    assert mixed_rank_prefers_interval(coordinates, graph, 2)
+    assert mixed_interval_available(coordinates, graph, 2)
     capabilities = dict.fromkeys((
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
         "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", "segmented_packet_transport_v1",
@@ -2737,7 +2737,7 @@ def test_mixed_rank_qualifies_interval_only_with_a_cut_advantage(monkeypatch):
             launch.run_graph(graph, None, **settings)
 
     triangle = GraphDefinition.permutation([[1, 2, 0], [2, 0, 1]], [1, 0, 0])
-    assert not mixed_rank_prefers_interval(PermutationCoordinates.compile(triangle), triangle, 2)
+    assert mixed_interval_available(PermutationCoordinates.compile(triangle), triangle, 2)
 
 
 @pytest.mark.parametrize(("free", "interval_abi", "grouped_abi", "archive", "expected_layouts"), [
@@ -2814,7 +2814,7 @@ def test_capacity_only_color_portfolio_checks_mixed_interval_physical_owners(fre
         assert (options.get("bitmap_owner_layout") == "cyclic") == (key == DENSE_COLOR_ARM)
 
 
-def test_shared_portfolio_compares_interval_when_it_reduces_cross_node_traffic():
+def test_shared_portfolio_preserves_tradeoffs_even_when_node_and_rank_cuts_disagree():
     from multigpubfs.memory_admission import (
         BITMAP_MIXED_INTERVAL_ABI, DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL, MIXED_INTERVAL_ENV,
     )
@@ -2865,8 +2865,8 @@ def test_shared_portfolio_compares_interval_when_it_reduces_cross_node_traffic()
     graph = GraphDefinition.permutation(moves, states[-1])
     assert cuts(graph, 4) == (32, 24)
     assert cuts(graph, 0) == (32, 8)
-    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(graph, None)
-    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(graph, (0, 0, 0, 0))
+    assert DENSE_MIXED_INTERVAL_ARM in compile_arms(graph, None)
+    assert DENSE_MIXED_INTERVAL_ARM in compile_arms(graph, (0, 0, 0, 0))
     arms = compile_arms(graph, nodes)
     control = arms[DENSE_MIXED_INTERVAL_CONTROL]
     interval = arms[DENSE_MIXED_INTERVAL_ARM]
@@ -2879,13 +2879,13 @@ def test_shared_portfolio_compares_interval_when_it_reduces_cross_node_traffic()
     different_start = GraphDefinition.permutation(moves, states[3])
     assert cuts(different_start, 4) == (32, 24)
     assert cuts(different_start, 0) == (32, 32)
-    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(different_start, nodes)
+    assert DENSE_MIXED_INTERVAL_ARM in compile_arms(different_start, nodes)
 
     local_swap = [1, 0, 2, 3, 4, 5, 6, 7]
     tradeoff = GraphDefinition.permutation([*moves, local_swap], states[-1])
     assert cuts(tradeoff, 4) == (32, 24)
     assert cuts(tradeoff, 0) == (40, 8)
-    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(tradeoff, None)
+    assert DENSE_MIXED_INTERVAL_ARM in compile_arms(tradeoff, None)
     assert DENSE_MIXED_INTERVAL_ARM in compile_arms(tradeoff, nodes)
 
     trailing_swaps = [0, 1, 2, 3, 5, 4, 7, 6]
@@ -2893,11 +2893,11 @@ def test_shared_portfolio_compares_interval_when_it_reduces_cross_node_traffic()
     assert cuts(rank_gain, 4) == (32, 8)
     assert cuts(rank_gain, 0) == (16, 16)
     assert DENSE_MIXED_INTERVAL_ARM in compile_arms(rank_gain, None)
-    assert DENSE_MIXED_INTERVAL_ARM not in compile_arms(rank_gain, nodes)
+    assert DENSE_MIXED_INTERVAL_ARM in compile_arms(rank_gain, nodes)
 
 
-def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch):
-    from multigpubfs.owner_layout_evidence import mixed_rank_prefers_interval
+def test_mixed_rank_admission_needs_no_sampling_above_i64_max(monkeypatch):
+    from multigpubfs.owner_layout_evidence import mixed_interval_available
     from multigpubfs.permutation_coordinates import PermutationCoordinates
 
     width = 56
@@ -2921,14 +2921,10 @@ def test_mixed_rank_sampling_is_bounded_and_repeatable_above_i64_max(monkeypatch
         return step(self, rank, generator)
 
     monkeypatch.setattr(PermutationCoordinates, "step", record)
-    preferred = mixed_rank_prefers_interval(coordinates, graph, 2)
-    first = calls.copy()
-    calls.clear()
-    assert mixed_rank_prefers_interval(coordinates, graph, 2) == preferred
-    assert calls == first
-    parents = {rank for rank, _ in calls}
-    assert len(parents) >= 32
-    assert len(calls) == len(parents) * graph.generator_count <= 4096
+    assert mixed_interval_available(coordinates, graph, 2)
+    assert not calls
+
+
 def test_wide_binary_matrix_dense_requires_its_live_abi():
     from multigpubfs.memory_admission import (
         BITMAP_BINARY_MATRIX_WIDE_ABI, LOCAL_DIRECT_ARCHIVE_ABI, automatic_dense, dense_archive_layout,

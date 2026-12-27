@@ -156,11 +156,15 @@ fn upper(matrices: &[Matrix]) -> bool {
             .all(|(i, row)| row[..i].iter().all(|&v| v == 0))
     })
 }
+// V_{i+1} is the common preimage of V_i under every G-I. Each strict
+// increase adds a dimension. Containing the seed is sufficient even when
+// the action on an unreachable complement has no unipotent flag.
 fn unitriangular(
     matrices: &[Matrix],
+    seed: &Matrix,
     p: u32,
     budget: &mut Budget,
-) -> Result<Option<(Matrix, Matrix, Vec<Matrix>)>, &'static str> {
+) -> Result<Option<(Matrix, Matrix, Vec<Matrix>, usize)>, &'static str> {
     let n = matrices[0].len();
     let (mut current, mut pivots, mut ordered): (Matrix, Vec<usize>, Matrix) =
         (Vec::new(), Vec::new(), Vec::new());
@@ -229,6 +233,20 @@ fn unitriangular(
             }
         }
         (current, pivots) = rref(&following, n, p, budget)?;
+        if seed[0].len() <= current.len() && current.len() < n {
+            let projected = pivots.iter().map(|&i| seed[i].clone()).collect();
+            if product(&transpose(&current), &projected, p, budget)? == *seed {
+                break;
+            }
+        }
+    }
+    let active = current.len();
+    if active < n {
+        for j in 0..n {
+            if !pivots.contains(&j) {
+                ordered.push((0..n).map(|i| u32::from(i == j)).collect());
+            }
+        }
     }
     let change = transpose(&ordered);
     let inv = inverse(&change, p, budget)?;
@@ -236,11 +254,69 @@ fn unitriangular(
         .iter()
         .map(|g| product(&product(&inv, g, p, budget)?, &change, p, budget))
         .collect::<Result<Vec<_>, _>>()?;
-    if !upper(&transformed) || transformed.iter().any(|g| (0..n).any(|i| g[i][i] != 1)) {
+    if transformed
+        .iter()
+        .any(|g| (0..active).any(|j| (j..n).any(|i| g[i][j] != u32::from(i == j))))
+    {
         return Err("BITMAP_MATRIX_STRUCTURAL_FLAG_PROOF");
     }
-    Ok(Some((change, inv, transformed)))
+    Ok(Some((change, inv, transformed, active)))
 }
+
+// Right multiplication commutes with every original left action. Pivot
+// on rows from the bottom so column j vanishes below its chosen pivot.
+fn flag_column_chart(
+    projected: &Matrix,
+    p: u32,
+    budget: &mut Budget,
+) -> Result<(Matrix, Matrix), &'static str> {
+    let n = projected.len();
+    let mut columns = transpose(projected);
+    for col in &mut columns {
+        col.reverse();
+    }
+    let (_, pivots) = rref(&columns, n, p, budget)?;
+    if pivots.len() != projected[0].len() {
+        return Err("BITMAP_MATRIX_STRUCTURAL_COLUMN_PROOF");
+    }
+    let chart: Matrix = pivots
+        .iter()
+        .rev()
+        .map(|&i| projected[n - 1 - i].clone())
+        .collect();
+    Ok((inverse(&chart, p, budget)?, chart))
+}
+
+// Exact sparse E and D descriptor lengths. A smaller ambient mask can
+// still be inadmissible if the change of chart densifies the physical maps.
+fn chart_cost(
+    change: &Matrix,
+    inv: &Matrix,
+    right: &Matrix,
+    reverse: &Matrix,
+    coefficients: &Matrix,
+    variable: &[usize],
+    p: u32,
+    budget: &mut Budget,
+) -> Result<(bool, usize, usize), &'static str> {
+    if variable.len() > MAX_WIDTH {
+        return Ok((true, variable.len(), 0));
+    }
+    let folded = product(reverse, coefficients, p, budget)?;
+    let width = change.len() * coefficients[0].len();
+    let mut words = 4 + width + variable.len() + 1 + width + 1;
+    for &index in variable {
+        let (i, j) = (index / right.len(), index % right.len());
+        budget.charge(inv[i].len() + right.len() + change.len() + folded[j].len())?;
+        let e = inv[i].iter().filter(|&&v| v != 0).count()
+            * right.iter().filter(|row| row[j] != 0).count();
+        let d = change.iter().filter(|row| row[i] != 0).count()
+            * folded[j].iter().filter(|&&v| v != 0).count();
+        words += 2 * (e + d);
+    }
+    Ok((words > MAX_DESCRIPTOR_WORDS, variable.len(), words))
+}
+
 fn variable_mask(
     matrices: &[Matrix],
     origin: &Matrix,
@@ -374,24 +450,23 @@ pub(super) fn compile(
     }
     let (mut change, mut inv, mut transformed, mut search) =
         (identity(n), identity(n), matrices.clone(), "NOT_NEEDED");
-    if k != 0 && !upper(&matrices) {
-        let allowance = budget.0.min(100_000);
-        let mut probe = Budget(allowance);
-        let found = unitriangular(&matrices, p, &mut probe);
-        budget.charge(allowance - probe.0)?;
-        match found {
-            Ok(Some((s, inverse, g))) => {
-                change = s;
-                inv = inverse;
-                transformed = g;
-                search = "CERTIFIED";
-            }
-            Ok(None) => search = "NO_COMMON_UNITRIANGULAR_FLAG",
-            Err("BITMAP_AFFINE_COMPILE_WORK_LIMIT") => search = "BUDGET_FALLBACK",
-            Err(error) => return Err(error),
+    let triangular = upper(&matrices);
+    let nonunit = matrices.iter().any(|g| (0..n).any(|i| g[i][i] != 1));
+    if k != 0 && (!triangular || (k < n && nonunit)) {
+        if let Some((s, inverse, g, active)) = unitriangular(&matrices, &left, p, budget)? {
+            change = s;
+            inv = inverse;
+            transformed = g;
+            search = if active < n {
+                "CERTIFIED_SEED_FLAG"
+            } else {
+                "CERTIFIED"
+            };
+        } else {
+            search = "NO_COMMON_UNITRIANGULAR_FLAG";
         }
     }
-    let (right, right_inverse) = if k == n {
+    let (mut right, mut right_inverse) = if k == n {
         (
             product(&inverse(&left, p, budget)?, &change, p, budget)?,
             product(&inv, &left, p, budget)?,
@@ -399,12 +474,50 @@ pub(super) fn compile(
     } else {
         (identity(k), identity(k))
     };
-    let origin_matrix = if k == 0 {
+    let projected = product(&inv, &left, p, budget)?;
+    let mut origin_matrix = if k == 0 {
         vec![Vec::new(); n]
     } else {
-        product(&product(&inv, &left, p, budget)?, &right, p, budget)?
+        product(&projected, &right, p, budget)?
     };
-    let variable = variable_mask(&transformed, &origin_matrix, p, budget)?;
+    let mut variable = variable_mask(&transformed, &origin_matrix, p, budget)?;
+    if k != 0
+        && k < n
+        && !variable.is_empty()
+        && (triangular || matches!(search, "CERTIFIED" | "CERTIFIED_SEED_FLAG"))
+    {
+        let (trial, reverse) = flag_column_chart(&projected, p, budget)?;
+        if trial != right {
+            let candidate = product(&projected, &trial, p, budget)?;
+            let mask = variable_mask(&transformed, &candidate, p, budget)?;
+            let old_cost = chart_cost(
+                &change,
+                &inv,
+                &right,
+                &right_inverse,
+                &coefficients,
+                &variable,
+                p,
+                budget,
+            )?;
+            let new_cost = chart_cost(
+                &change,
+                &inv,
+                &trial,
+                &reverse,
+                &coefficients,
+                &mask,
+                p,
+                budget,
+            )?;
+            if new_cost < old_cost {
+                right = trial;
+                right_inverse = reverse;
+                origin_matrix = candidate;
+                variable = mask;
+            }
+        }
+    }
     if variable.len() > MAX_WIDTH {
         return Err("BITMAP_AFFINE_DIMENSION_LIMIT");
     }

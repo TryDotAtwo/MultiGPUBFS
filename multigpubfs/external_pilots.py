@@ -320,7 +320,10 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
                            *, prefix, max_trials, selector_deadlines=False, rank_context=True, resident=None):
     """Broadcast one coordinator decision after all trial children are reaped."""
     selection_key = f"{prefix}/selection"
-    remaining = 5.0 if startup_deadline is None else max(0.0, startup_deadline - time.monotonic())
+    if startup_deadline is None:
+        from .process_control import startup_timeout
+        startup_deadline = time.monotonic() + max_trials * startup_timeout()
+    remaining = max(0.0, startup_deadline - time.monotonic())
     if rank != 0:
         watchdog = (time.perf_counter() + remaining + _PEER_WATCHDOG_GRACE_SECONDS
                     + _EXECUTION_CONTROL_DRAIN_SECONDS)
@@ -422,10 +425,8 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
         # Leave time for another candidate, rank acknowledgements and readmission.
         if selector_deadlines:
             seconds = min(available_end, end - _CLEANUP_SECONDS) - now
-        elif remaining > 5.0:
-            seconds = (end - now - _CLEANUP_SECONDS) / (max_trials - index)
         else:
-            seconds = min(1.75, (end - now - _CLEANUP_SECONDS) / 2)
+            seconds = (end - now - _CLEANUP_SECONDS) / (max_trials - index)
         if seconds < _MIN_TRIAL_SECONDS:
             return failed("LAUNCH_BUDGET_EXHAUSTED")
         trace.update(launch_index=index, lease_seconds=seconds)

@@ -6,7 +6,8 @@ caller. Include noise in the worlds when measurements are not deterministic.
 """
 
 from dataclasses import dataclass
-from math import exp, fsum, isfinite, log1p
+from itertools import accumulate
+from math import exp, expm1, fsum, isfinite, log1p
 
 
 @dataclass(frozen=True)
@@ -487,6 +488,95 @@ def matched_rate_evidence(sizes, before, after):
     a, b = scales(before), scales(after)
     return dict(shared_split=i, expanded_inputs=[first, work], before=a, after=b,
                 improves=all(b[k] < a[k] for k in a))
+
+
+def ownership_probe_value(observations, domain, budget):
+    """Value a previously unmeasured owner map on the current execution.
+
+    Each entry is (key, sizes, commit stamps, wall) from this hardware and
+    graph. Treat wall minus expansion as a separate fixed replay charge.
+    The model is conditional on exchangeable effective times among these
+    owner maps. It estimates the value of a trial, never a winner.
+    """
+    if not observations or not isfinite(budget) or budget <= 0:
+        return None
+    sizes = observations[0][1]
+    if not sizes or any(other != sizes for _, other, _, _ in observations):
+        return None
+    if type(domain) is not int or domain < sum(sizes):
+        return None
+    if domain == sum(sizes):
+        return dict(probe=False, reason="DOMAIN_ALREADY_COVERED")
+    data = []
+    for key, _, stamps, wall in observations:
+        if type(wall) not in (int, float) or not isfinite(wall) or wall <= 0:
+            return None
+        obs = _observed_paces(sizes, stamps, domain, wall)
+        if not obs:
+            return None
+        data.append((key, stamps, wall, wall - (stamps[-1] - stamps[0])))
+    # Use the same split across every map. Zero-duration blocks cannot
+    # support the positive timing likelihood, even at very high throughput.
+    expanded = sum(sizes[:-1])
+    splits = [(abs(expanded - 2 * work), i, work)
+              for i, work in enumerate(accumulate(sizes[:-2]), 1)
+              if all(t[0] < t[i] < t[-1] for _, t, _, _ in data)]
+    if not splits:
+        return None
+    _, split, left = min(splits)
+    right = expanded - left
+    half = (len(sizes) - 1) // 2
+    earlier = sum(sizes[-1-2*half:-1-half])
+    later = sum(sizes[-1-half:-1])
+    horizons = dict(frontier=sizes[-1], growth=min(domain - expanded,
+                    max(sizes[-1], later * later / earlier)), full_box=domain - expanded)
+    # Use the largest observed setup/return overhead. Actual complete
+    # launch costs include native admission and returning the committed data.
+    overhead = max(setup for _, _, _, setup in data)
+    result = dict(observations=[v[0] for v in data], expanded=expanded, split=split,
+                  remaining_states=horizons, overhead_seconds=overhead, hard_seconds=budget,
+                  model="OWNER_MAP_PREDICTIVE_V1", calibration="CONDITIONAL_EXCHANGEABILITY")
+    if overhead >= budget:
+        return dict(result, probe=False, reason="NO_TIME_AFTER_OBSERVED_OVERHEAD")
+    limit = (budget - overhead) / expanded
+    details = {}
+    for name, reset in (("pooled", False), ("reset", True)):
+        rates = []
+        for key, t, wall, _ in data:
+            early, late = (t[split] - t[0]) / left, (t[-1] - t[split]) / right
+            rates.append((wall, late if reset else (t[-1] - t[0]) / expanded,
+                          (late,) if reset else (early, late)))
+        samples = [v for _, _, block in rates for v in block]
+        k, scale = len(samples), fsum(samples)
+
+        # d(lambda)/lambda and positive exponential times give posterior
+        # Gamma(k, scale) in rate parametrization. Predictive survival at
+        # x is (scale/(scale+x))**k. Integrate only to the wall deadline.
+        def truncated(x):
+            t = log1p(x / scale)
+            if k == 1:
+                return scale * t
+            return -scale * expm1(-(k - 1) * t) / (k - 1)
+
+        cost = min(budget, overhead + expanded * truncated(limit))
+        net, improve = {}, {}
+        for case, remaining in horizons.items():
+            # A fresh production pass owes both its prefix and the work
+            # still to be done. The cheapest measured plan can change with
+            # the horizon. A cancelled challenger cannot improve anything.
+            incumbent = min(wall + pace * remaining for wall, pace, _ in rates)
+            total = expanded + remaining
+            threshold = max(0., (incumbent - overhead) / total)
+            cap = min(limit, threshold)
+            probability = -expm1(-k * log1p(cap / scale))
+            gain = total * max(0., (threshold - cap) * probability + cap - truncated(cap))
+            net[case] = gain - cost
+            improve[case] = probability
+        details[name] = dict(observed_blocks=k, scale=scale, expected_trial_seconds=cost,
+                             net_seconds=net, probability_of_better_completed_trial=improve)
+    probe = all(row["net_seconds"]["growth"] > 0 for row in details.values())
+    return dict(result, probe=probe, posteriors=details,
+                reason="POSITIVE_OWNER_TRIAL_VALUE" if probe else "NO_ROBUST_OWNER_TRIAL_VALUE")
 
 
 def layout_probe_value(sizes, stamps, domain, wall, budget):

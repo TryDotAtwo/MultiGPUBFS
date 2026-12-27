@@ -8,14 +8,14 @@ from dataclasses import dataclass
 import json
 
 from .affine_coordinates import AffineBudgetExceeded, _Budget, _identity, compile_matrix_coordinates
-from .matrix_coordinates import _product, compile_structural_matrix_coordinates
+from .matrix_coordinates import MAX_AUX_WORDS, _V1_PREPARATION_WORK, _product, compile_structural_matrix_coordinates
 
 
 CAPABILITY = "bitmap_dense_matrix_structural_v1"
+FLAG_V2 = "bitmap_matrix_structure_flag_v2"
 ENVIRONMENT = "MGBFS_DENSE_AFFINE_COORDINATES"
 MODE = "matrix-structural"
 CODEC = "matrix-structural-affine-v1"
-MAX_AUX_WORDS = 65_536
 
 
 def _json(value):
@@ -113,28 +113,34 @@ class MatrixStructuralBridge:
 
 
 def compile_matrix_structural_bridge(graph, capabilities, *, deadline=None, check=None,
-                                     maximum_work=2_000_000, require_dense_domain=True):
+                                     maximum_work=None, require_dense_domain=True, _canonical=None):
     """Compile a finite-prime matrix proposal matching native kind3 ordering.
 
     Missing capability or unsupported original arithmetic returns None. Dense
     callers keep the scalar-domain guard; packed HASH reuses the same proof
     without requiring a scalar rank or the old Dense output kernel. Global
-    budget failure publishes no partial model. The fixed native probe uses its
-    own RREF accounting; a later native-budget-dependent refusal/mismatch stays
-    a refusal and must not consume compatibility evidence from another model.
+    budget failure publishes no partial model. V2 is deterministic up to
+    complete certification or refusal. Only old executors have the fixed
+    search window that determined their wire descriptors.
     """
     if (capabilities.get(CAPABILITY) is not True and (require_dense_domain
             or capabilities.get("segmented_affine_packed_structural_v1") is not True)):
         return None
     if require_dense_domain and graph.state_elements > 256:
         raise ValueError("MATRIX_STRUCTURAL_NATIVE_PHYSICAL_WIDTH_LIMIT")
+    legacy = capabilities.get(FLAG_V2) is not True
+    if legacy and maximum_work is None:
+        maximum_work = _V1_PREPARATION_WORK
     limits = {"maximum_work": maximum_work, "deadline": deadline, "check": check}
-    coordinates = compile_structural_matrix_coordinates(graph, _native_probe=True, **limits)
+    coordinates = compile_structural_matrix_coordinates(graph, _native_probe=legacy, **limits)
     if coordinates is None:
         return None
     canonical_exclusion = None
     try:
-        canonical = compile_matrix_coordinates(graph, precompress=False, **limits)
+        # The portfolio may already have paid for this exact plain
+        # control in the same request. Its conjugacy is rechecked below.
+        canonical = (_canonical if _canonical is not None else
+                     compile_matrix_coordinates(graph, precompress=False, **limits))
     except AffineBudgetExceeded as error:
         # A larger control model's algebra limit must not exclude an exact
         # compressed model. A shared deadline/cancellation still stops both.

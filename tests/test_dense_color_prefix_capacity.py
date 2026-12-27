@@ -93,7 +93,7 @@ def test_mixed_interval_color_templates_obey_the_same_owner_limit(grouped, monke
     monkeypatch.setattr(policy, "_native_xor_orbit", lambda *_: None)
     monkeypatch.setattr(permutation_coordinates.PermutationCoordinates, "compile",
                         lambda _: SimpleNamespace(domain=domain))
-    monkeypatch.setattr(owner_layout_evidence, "mixed_rank_prefers_interval", lambda *_, **__: True)
+    monkeypatch.setattr(owner_layout_evidence, "mixed_interval_available", lambda *_, **__: True)
     arms = policy._dense_mixed_interval_arms(None, product, color_caps(grouped=grouped), {}, 2, False, None)
     assert policy.DENSE_MIXED_INTERVAL_ARM in arms
     colors = {key: arm for key, arm in arms.items() if key in (
@@ -110,7 +110,7 @@ def test_shared_coordinate_catalog_can_keep_only_grouped_two_bit_capacity(groupe
     # stub, as for live native admission. No 2**40-sized object is constructed.
     codec = policy.CYCLIC_PHASE_COORDINATES
     coordinates = SimpleNamespace(domain=2 * (1 << 40), encode=lambda _: 1)
-    graph = SimpleNamespace(start=(0,), state_elements=1)
+    graph = SimpleNamespace(start=(0,), state_elements=1, generator_count=1)
     caps = dict(color_caps(grouped=grouped), **{codec.capability: True})
     diagnostics = {}
     result = policy._coordinate_dense_catalog(

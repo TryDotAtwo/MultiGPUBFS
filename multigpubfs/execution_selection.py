@@ -3797,6 +3797,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # Only standalone optional proposals can be deferred. Never strand
     # another candidate's control, a selected group or a capacity recovery.
     basis_leaves = {}
+    owner_leaves = {}
     if (preset == "balanced" and not save_all_states and not admitted_fallback and not first_probe
             and not pressure_screen and not product_screen and not route_batch and not fixed_trial):
         dependencies = _comparison_controls(candidates, excluded=excluded)
@@ -3806,7 +3807,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         if leading:
             required.update(leading)
         for k in candidates:
-            if k in DENSE_LAYOUT_CONTROLS and k not in required:
+            if k in required:
+                continue
+            control = _owner_control(k)
+            if control and control in candidates and screen_width:
+                owner_leaves[k] = control
+            elif k in DENSE_LAYOUT_CONTROLS:
                 basis_leaves[k] = _layout_control(k, candidates)
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
@@ -3943,6 +3949,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if not reusable:
                         break
                     continue
+                if candidate in owner_leaves and resident_control is None and recovery_depth is None:
+                    price = _owner_replay_value(candidate, owner_leaves[candidate], reports, stamps,
+                                                dense_domains, phase_end - now)
+                    if price:
+                        evidence.setdefault("owner_replay_values", {})[candidate] = price
+                        if not price["probe"]:
+                            attempt.update(reason="OPTIONAL_OWNER_REPLAY_DEFERRED", wall_seconds=0.,
+                                           comparison_excluded=price["reason"])
+                            continue
                 if candidate in basis_leaves and resident_control is None:
                     proposal = (recipes.get(candidate) or {}).get("coordinate_proposal") or {}
                     price = _basis_replay_value(candidate, basis_leaves[candidate], proposal, reports, stamps,
@@ -5590,6 +5605,52 @@ def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="
                                           DENSE_COORDINATE_RECIPES[key].operator is None), default=None)
 
 
+def _owner_control(key):
+    """Return the compatible control for a pure change of owner map."""
+    if key == DENSE_MIXED_INTERVAL_ARM:
+        return DENSE_MIXED_INTERVAL_CONTROL
+    prefix = "ranked_dense_owner_"
+    if key == "ranked_dense_owner" or key.startswith(prefix) and key[len(prefix):].isdecimal():
+        return "ranked_dense"
+    plan = DENSE_COORDINATE_RECIPES.get(key)
+    if plan and plan.owner_layout == "mixed-rank-interval":
+        return DENSE_LAYOUT_CONTROLS.get(key)
+    return None
+
+
+def _owner_replay_value(candidate, control, rows, stamps, domains, budget):
+    """Update a trial offer only from this launch and common committed inputs."""
+    from .pilot_value import ownership_probe_value
+
+    anchor = rows.get(control)
+    if not anchor or control not in stamps:
+        return None
+    # The alternative may encode more addressable states. The known
+    # smaller exact representation still bounds traversal work.
+    domain = domains.get(control)
+    target = domains.get(candidate)
+    if type(domain) is not int or type(target) is not int:
+        return None
+    samples = []
+    for key in dict.fromkeys([control, *rows]):
+        trial = rows[key]
+        if key != control and (_owner_control(key) != control or key == candidate
+                               or not _matched_rank_geometry(trial, anchor)
+                               or any(trial.get(field) != anchor.get(field) for field in (
+                                   "pilot_launch_mode", "pilot_communicator_reused_by_rank",
+                                   "admitted_batches", "layer_sizes"))):
+            continue
+        if (trial.get("scope") != "MATCHED_PREFIX" or key not in stamps
+                or trial.get("reason") not in ("PROFILE_LAYER_LIMIT", "LAYER_CAPACITY_LIMIT")
+                or any(trial.get(field) for field in ("comparison_excluded", "capacity_stop",
+                       "external_trial_failure", "admission", "reused_full_pilot"))):
+            if key == control:
+                return None
+            continue
+        samples.append((key, trial.get("layer_sizes"), stamps[key], trial.get("wall_seconds")))
+    return ownership_probe_value(samples, min(domain, target), budget)
+
+
 def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget):
     """Price a fresh, optional equal-work layout against a real control.
 
@@ -5653,10 +5714,6 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
                       dense_recipes=None):
     controls = _comparison_controls(candidates, excluded=excluded)
     order = candidates
-    if preset == "balanced" and DENSE_MIXED_INTERVAL_ARM in candidates:
-        # This arm only exists when the compiler's structural owner forecast
-        # predicts a benefit. Give the forecast a matched experiment.
-        order = (DENSE_MIXED_INTERVAL_ARM, *candidates)
     if preset == "balanced":
         # Keep each candidate with the operator that can check it.
         # An equal or larger descriptor can still expose a useful basis.
@@ -5698,13 +5755,11 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
         partner = next((k for k in candidates if k in DENSE_LAYOUT_CONTROLS
                         and DENSE_LAYOUT_CONTROLS[k] in candidates
                         and (((dense_recipes or {}).get(k) or {}).get("coordinate_proposal") or {}).get(
-                            "model_target") == "AFFINE_INTERVAL_CROSSINGS"), None)
+                            "model_target") == "AFFINE_INTERVAL_CROSSINGS"
+                        and ((((dense_recipes or {}).get(k) or {}).get("coordinate_proposal")
+                              or {}).get("bounds") or {}).get("qualifies")), None)
         if partner:
             order = (partner, *order)
-    if preset == "balanced" and DENSE_PHASE_INTERVAL_ARM in candidates:
-        # A sampled cut qualifies one matched pair. Neither timing nor
-        # reachability is inferred from the sampled positions.
-        order = (DENSE_PHASE_INTERVAL_ARM, *order)
     reserved = () if placement is None else (placement,)
     chosen = [candidates[0]]
     for arm in order:
