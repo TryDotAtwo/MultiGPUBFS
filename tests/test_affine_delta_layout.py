@@ -121,7 +121,14 @@ def test_physical_binary_case_has_a_matched_operator_and_unchanged_owner_digit()
     assert after.recipe.coordinate_control == control
     assert after.recipe.certificate["layout"]["canonical"] == before.recipe.certificate
     assert after.rank_domain == before.rank_domain == 1 << 21
-    assert all(arm.recipe.operator is not None for arm in arms.values() if arm.recipe.coordinate_control)
+    # At this width the tagged table exceeds the CUDA limit. Its control
+    # is materialized and the sparse decoders operate on both bases.
+    assert any(arm.recipe.generation == "materialized" and arm.recipe.coordinate_control
+               for arm in arms.values())
+    for arm in arms.values():
+        if arm.recipe.coordinate_control in arms:
+            other = arms[arm.recipe.coordinate_control].recipe
+            assert (arm.recipe.operator, arm.recipe.generation) == (other.operator, other.generation)
     launch = after.memory.compile_launch({})[1]
     request = json.loads(launch[policy.DENSE_AFFINE_LAYOUT_ENV])
     assert request["owner_axes"] == [0] and request["transform"][0] == [1] + [0] * 20
@@ -157,9 +164,13 @@ def test_delta_search_skips_no_gain_missing_abi_pins_and_unproved_geometry():
         _catalog(graph, 3),
         _catalog(graph, 2, features={policy.BITMAP_AFFINE_LAYOUT_ABI: False}),
         _catalog(graph, 2, env={policy.DENSE_AFFINE_LAYOUT_ENV: "0"}),
-        _catalog(graph, 2, env={policy.DENSE_AFFINE_BINARY_ENV: "0"}),
     ):
         assert not any(arm.recipe.coordinate_control for arm in arms.values())
+    # Disabling one decoder does not disable the basis or the other decoder.
+    plans = _catalog(graph, 2, env={policy.DENSE_AFFINE_BINARY_ENV: "0"})
+    assert all(arm.memory.workers.affine_binary is None for arm in plans.values())
+    assert any(arm.recipe.coordinate_control and arm.recipe.operator == policy.AFFINE_SPARSE_GENERATION
+               for arm in plans.values())
 
 
 def test_binary_owner_flag_changes_the_label_cut_on_the_actual_launch_path():
@@ -198,3 +209,119 @@ def test_binary_owner_flag_changes_the_label_cut_on_the_actual_launch_path():
         # The masks span the whole space. A nonzero owner bit must change
         # on at least one label. This construction attains that bound here.
         assert after == 1 < before
+
+
+@pytest.mark.parametrize("translation", [False, True])
+def test_explicit_delta_coexists_with_shorter_wire_programs_and_roundtrips(translation):
+    from dataclasses import replace
+    from multigpubfs.api import _execution_arm_identity
+    from multigpubfs.autotune import _configuration_digest
+    from multigpubfs.traversal_catalog import TraversalCatalog
+
+    # One reset and one translation span the same one-dimensional GF(2)
+    # hull in separate inputs. The old native programs are tagged and XOR.
+    graph = (GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 2)], [0, 1]) if translation else
+             GraphDefinition.matrix(1, 1, [([0], 2)], [1]))
+    caps = {policy.BITMAP_AFFINE_DELTA_ABI: True}
+    key = "ranked_dense_affine_matrix"
+    legacy = _catalog(graph, 2)
+    expected = {key, key + "_materialized"}
+    if translation:
+        expected.add(key + "_binary")
+        assert legacy[key + "_binary"].recipe.operator_certificate["mode"] == "xor-masks-v1"
+    assert set(legacy) == expected
+    arms = _catalog(graph, 2, features=caps)
+    assert set(arms) == expected | {key + "_binary_delta", key + "_sparse_delta"}
+    assert arms[key].recipe.generation == "direct"
+    assert arms[key + "_materialized"].recipe.generation == "materialized"
+    request = policy.TraversalRequest.build(
+        graph, "balanced", "auto", policy.TraversalOutput.LAYER_COUNTS,
+        caps, {}, {}, world=2, compact_allowed=True)
+    plans = {name: replace(arm, alternatives=()) for name, arm in arms.items()}
+    catalog = TraversalCatalog.freeze(request, None, None, plans, {}, portfolio=True, resources={}, context={})
+    restored = TraversalCatalog.receive(catalog.wire(), request, context={}).plans({})[3]
+    identities = set()
+    for suffix, mode in (("_binary_delta", "binary-delta-rows-v1"), ("_sparse_delta", "prime-delta-rows-v1")):
+        plan = restored[key + suffix]
+        assert _execution_arm_identity(plan) == _execution_arm_identity(plans[key + suffix])
+        operator = plan.recipe.operator
+        program = plan.recipe.operator_certificate
+        assert program["mode"] == mode and program["mixed_rank_action"] is True
+        assert program["program_words"] > (1 if translation else 6)
+        assert program == policy.coordinate_generation_program(operator, plan.recipe.certificate)
+        environment = plan.memory.compile_launch({})[1]
+        assert environment[operator.environment] == environment["MGBFS_DENSE_PRODUCT_RANK"] == "1"
+        assert environment[policy.DENSE_AFFINE_PROGRAM_ENV] == "delta"
+        assert policy.traversal_policy_environment(environment)[policy.DENSE_AFFINE_PROGRAM_ENV] == "delta"
+        assert policy.DENSE_AFFINE_PROGRAM_ENV in policy.coordinate_environment_keys()
+        negotiated = {**caps, operator.capability: True}
+        policy.check_affine_generation_request(environment, negotiated)
+        with pytest.raises(RuntimeError, match="BITMAP_AFFINE_DELTA_NATIVE_ABI_MISSING"):
+            policy.check_affine_generation_request(environment, {operator.capability: True})
+        with pytest.raises(RuntimeError, match="NATIVE_ABI_MISSING"):
+            policy.check_affine_generation_request(environment, caps)
+        identities.add(_configuration_digest(environment))
+        old = dict(environment)
+        old.pop(policy.DENSE_AFFINE_PROGRAM_ENV)
+        assert _configuration_digest(environment) != _configuration_digest(old)
+    assert len(identities) == 2
+
+
+def test_matched_program_replay_keeps_each_distinct_program_across_q():
+    from copy import deepcopy
+    from multigpubfs.resident_route import _program_choices
+
+    graph = _actions(2, 5, extra_labels=True)
+    arms = _catalog(graph, 2, features={policy.BITMAP_AFFINE_DELTA_ABI: True})
+    control = "ranked_dense_affine_matrix"
+    layout = control + "_layout"
+    recipes = {key: arm.recipe.evidence() for key, arm in arms.items()}
+    attempts = []
+    for key in (control, layout):
+        assert key + "_materialized" in arms
+        assert key + "_binary" not in arms and key + "_sparse" not in arms
+        assert arms[key].recipe.generation == "direct"
+        proof = recipes[key]["coordinate_certificate"]
+        attempts.append(dict(candidate=key, cyclic_phase_rank=dict(certificate=proof, generation="compact-mixed")))
+    evidence = dict(attempts=attempts, candidates=list(arms), dense_plan_recipes=recipes)
+    expected = [{key: key + suffix for key in (control, layout)} for suffix in ("_binary_delta", "_sparse_delta")]
+    offers = list(_program_choices(evidence))
+    assert [group for group, delta in offers] == expected
+    for group, delta in offers:
+        assert delta == max(arms[other].recipe.operator_certificate["program_bytes"]
+                            - 8 * (4 + graph.generator_count * (5 + 5 ** 2)) for other in group.values())
+    wrong = deepcopy(evidence)
+    wrong["dense_plan_recipes"][layout + "_binary_delta"]["generation_operator"]["certificate"]["schema"] = True
+    assert [group for group, delta in _program_choices(wrong)] == expected[1:]
+    wrong = deepcopy(evidence)
+    wrong["attempts"][0]["cyclic_phase_rank"]["generation_operator"] = recipes[control + "_binary_delta"]["generation_operator"]
+    assert not list(_program_choices(wrong))
+
+
+@pytest.mark.parametrize("binary", [True, False])
+def test_forced_program_limit_is_physical_and_never_turns_into_tagged(binary):
+    # Binary has 4 header words plus 2 per changed row. Prime sparse
+    # needs 5 header words and 6 more for one nonzero bias, row and entry.
+    # Both add three words per label. Place the final label on the ABI boundary.
+    compiler = policy.affine_binary_program if binary else policy.affine_sparse_program
+    resets = 2 if binary else 1
+    header = 4 + 2 * resets if binary else 5 + 6 * resets
+    labels, residue = divmod(policy.AFFINE_PROGRAM_WORDS - header, 3)
+    assert residue == 0
+    proof = dict(prime=2 if binary else 3, basis=[[1]],
+                 move_linear=[[[0]]] * resets + [[[1]]] * (labels - resets),
+                 move_deltas=[[1]] * resets + [[0]] * (labels - resets))
+    assert compiler(proof, require_delta=True)["program_words"] == policy.AFFINE_PROGRAM_WORDS
+    proof["move_linear"].append([[1]])
+    proof["move_deltas"].append([0])
+    assert compiler(proof)["mode"] == "tagged-affine-v1"
+    assert compiler(proof, require_delta=True, limit=policy.AFFINE_PROGRAM_WORDS + 3) is None
+    codec = policy.AFFINE_COORDINATES[0]
+    op = policy.AFFINE_BINARY_DELTA_GENERATION if binary else policy.AFFINE_SPARSE_DELTA_GENERATION
+    caps = dict.fromkeys((op.capability, policy.BITMAP_AFFINE_DELTA_ABI, policy.BITMAP_MIXED_WIDE_ABI,
+                          "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1"), True)
+    programs, rejected = policy._affine_generation_catalog(codec, proof, caps, {})
+    assert op not in programs
+    assert rejected[op] == dict(status="EXCLUDED", reason="AFFINE_GENERATION_PROGRAM_LIMIT",
+                                program_words=policy.AFFINE_PROGRAM_WORDS + 3,
+                                maximum_words=policy.AFFINE_PROGRAM_WORDS)

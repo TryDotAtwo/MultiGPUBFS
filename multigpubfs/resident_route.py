@@ -5,6 +5,7 @@ the number of resident bitmap states. Only use current rank inventory,
 actual queues and observed direct producers. The native loader has the
 last word on every attempt, including production.
 """
+import json
 from math import isfinite
 
 from .pilot_value import layout_probe_value
@@ -89,15 +90,41 @@ def _proposal(attempt, inventory, layers, domain):
 def _program_bytes(proof, operator):
     if operator:
         return operator["certificate"]["program_bytes"]
-    # The native dense program is [tag,p,r,G], then a bias vector
-    # and a square matrix of u64 words for each original action.
-    r = len(proof["basis"])
-    return 8 * (4 + len(proof["move_linear"]) * (r + r * r))
+    from .memory_admission import affine_tagged_program_bytes
+
+    return affine_tagged_program_bytes(proof)
+
+
+def _same_receipt(left, right):
+    # JSON numbers, booleans and nulls are not interchangeable wire types.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _matched_program(template, recipe, proof):
+    from .memory_admission import AFFINE_PROGRAM_WORDS, coordinate_generation_program
+
+    if (recipe.get("coordinate_plan", template.candidate) != template.candidate
+            or recipe.get("coordinate_control") != template.coordinate_control
+            or recipe.get("coordinate_codec") != template.coordinates.receipt_codec
+            or recipe.get("frontier_bits") != template.frontier_bits
+            or recipe.get("route_geometry", "requested") != template.route_geometry
+            or recipe.get("owner_layout", "cyclic") != template.owner_layout
+            or recipe.get("expansion_policy", "push") != template.expansion
+            or recipe.get("generation") != "direct" or template.generation == "materialized"):
+        return False
+    operator = template.operator
+    if operator is None:
+        return (recipe.get("generation_operator") is None
+                and _program_bytes(proof, None) <= 8 * AFFINE_PROGRAM_WORDS)
+    compiled = coordinate_generation_program(operator, proof)
+    return (compiled is not None and compiled["mixed_rank_action"]
+            and _same_receipt(recipe.get("generation_operator"), dict(
+                key=operator.key, receipt_field=operator.receipt_field, certificate=compiled)))
 
 
 def _program_choices(evidence):
     """All negotiated programs on the same coordinates and physical maps."""
-    from .memory_admission import DENSE_COORDINATE_RECIPES, coordinate_generation_program
+    from .memory_admission import DENSE_COORDINATE_RECIPES
 
     recipes = evidence.get("dense_plan_recipes") or {}
     alternatives = {}
@@ -112,8 +139,9 @@ def _program_choices(evidence):
                 or template.color_control or template.execution_control
                 or not template.coordinates.generation_operators or not proof
                 or not proof.get("basis") or not proof.get("move_linear")
-                or phase.get("certificate") != proof or phase.get("generation_operator") != old
-                or phase.get("generation") != "compact-mixed" or recipe.get("generation") != "direct"):
+                or not _same_receipt(phase.get("certificate"), proof)
+                or not _same_receipt(phase.get("generation_operator"), old)
+                or phase.get("generation") != "compact-mixed" or not _matched_program(template, recipe, proof)):
             return
         options = {}
         for other in evidence["candidates"]:
@@ -124,20 +152,16 @@ def _program_choices(evidence):
                     or alt.color_control or alt.execution_control
                     or alt.coordinates != template.coordinates or alt.owner_layout != template.owner_layout
                     or alt.expansion != template.expansion or alt.frontier_bits != template.frontier_bits
-                    or alt.route_geometry != template.route_geometry or spec.get("generation") != "direct"
-                    or spec.get("expansion_policy", "push") != "push"
-                    or any(spec.get(k) != recipe.get(k) for k in (
-                        "coordinate_certificate", "coordinate_codec", "logical_owners", "frontier_bits",
-                        "route_geometry", "owner_layout", "coordinate_request_digest"))):
+                    or alt.route_geometry != template.route_geometry
+                    or not _same_receipt(spec.get("coordinate_certificate"), proof)
+                    or any(spec.get(k) != recipe.get(k) for k in ("logical_owners", "coordinate_request_digest"))
+                    or not _matched_program(alt, spec, proof)):
                 continue
             operator = spec.get("generation_operator")
-            if alt.operator:
-                compiled = coordinate_generation_program(alt.operator, proof)
-                if (not compiled or not compiled["mixed_rank_action"] or compiled["mode"] == "tagged-affine-v1"
-                        or operator != dict(key=alt.operator.key, receipt_field=alt.operator.receipt_field,
-                                            certificate=compiled)):
-                    continue
-            elif operator is not None or not old or old["certificate"]["mode"] == "tagged-affine-v1":
+            # Different ABI spellings may still produce the same native code.
+            old_mode = old["certificate"]["mode"] if old else "tagged-affine-v1"
+            mode = operator["certificate"]["mode"] if operator else "tagged-affine-v1"
+            if mode == old_mode:
                 continue
             group = {} if not index else alternatives.get(alt.operator)
             if group is None or alt.coordinate_control != group.get(template.coordinate_control):
@@ -145,11 +169,13 @@ def _program_choices(evidence):
             options[alt.operator] = dict(group, **{key: other})
         alternatives = options
     for group in alternatives.values():
-        first = rows[0]["candidate"]
-        spec = recipes[first]
-        proof = spec["coordinate_certificate"]
-        delta = (_program_bytes(proof, recipes[group[first]].get("generation_operator"))
-                 - _program_bytes(proof, spec.get("generation_operator")))
+        # Programs can have different sizes before and after Q. Charge the
+        # largest change over the measured controls, not just the first one.
+        delta = max(
+            _program_bytes(recipes[key]["coordinate_certificate"], recipes[other].get("generation_operator"))
+            - _program_bytes(recipes[key]["coordinate_certificate"], recipes[key].get("generation_operator"))
+            for key, other in group.items()
+        )
         yield group, delta
 
 

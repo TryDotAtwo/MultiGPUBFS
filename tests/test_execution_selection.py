@@ -6592,3 +6592,48 @@ def test_storage_proof_can_change_bit_layout_after_a_real_device_refusal():
     assert confirms_execution(decision, production)
     production["segment_memory_by_rank"][0]["capacity_limit_per_rank"] = 1
     assert not confirms_execution(decision, production)
+
+
+@pytest.mark.parametrize("suffix", ["binary_delta", "sparse_delta"])
+def test_delta_request_is_bound_to_key_and_every_rank_even_for_tagged_legacy(suffix):
+    from copy import deepcopy
+    from dataclasses import replace
+    from multigpubfs import execution_selection as selection
+    from multigpubfs import memory_admission as policy
+    from multigpubfs.launch import _check_affine_delta_receipt
+
+    proof = dict(prime=2, basis=[[1]], move_linear=[[[0]]], move_deltas=[[1]], domain=2)
+    codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
+    plans = policy.coordinate_dense_recipes(codec)
+    key = codec.candidate + "_" + suffix
+    op = plans[key].operator
+    program = policy.coordinate_generation_program(op, proof)
+    recipe = replace(plans[key], certificate=proof, operator_certificate=program, logical_owners=(0, 1)).evidence()
+    env = {op.environment: "1", policy.DENSE_AFFINE_PROGRAM_ENV: "delta"}
+    ranks = _mixed_pull_ranks(2, moves=1)
+    for rank in ranks:
+        rank.update(bitmap_coordinate_codec=codec.receipt_codec, bitmap_affine_coordinates=proof,
+                    bitmap_storage_bits_per_state=3, bitmap_storage_bytes=24)
+        rank[op.receipt_field] = program
+    report = dict(world=2, segment_memory_by_rank=ranks)
+    check = selection._coordinate_recipe_evidence
+    assert check(report, 2, recipe, candidate=key)["generation_operator"] == recipe["generation_operator"]
+    _check_affine_delta_receipt(report, env, 1)
+    assert check(report, 2, recipe, candidate=key.removesuffix("_delta")) is None
+    control = replace(plans[codec.candidate], certificate=proof, generation="direct", logical_owners=(0, 1)).evidence()
+    assert check(report, 2, control, candidate=codec.candidate) is None
+    another = next(item.receipt_field for item in codec.generation_operators if item.receipt_field != op.receipt_field)
+    for issue in ("both", "legacy", "missing", "boolean-count"):
+        changed = deepcopy(report)
+        last = changed["segment_memory_by_rank"][-1]
+        if issue == "both":
+            last[another] = program
+        elif issue == "legacy":
+            last[op.receipt_field] = policy.coordinate_generation_program(plans[key.removesuffix("_delta")].operator, proof)
+        elif issue == "missing":
+            del last[op.receipt_field]
+        else:
+            last["product_route_generators"] = True
+        assert check(changed, 2, recipe, candidate=key) is None
+        with pytest.raises(RuntimeError, match="BITMAP_AFFINE_DELTA_RECEIPT_MISMATCH"):
+            _check_affine_delta_receipt(changed, env, 1)

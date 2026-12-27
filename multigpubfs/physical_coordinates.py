@@ -516,11 +516,12 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
     containing its image basis makes a rank-one action write one local row.
     Keep the owner digits fixed, including for moves crossing owner boundaries.
     Project *all* columns, since a local change can depend on an owner digit.
-    The dual construction instead puts independent rows of D into the
-    covector basis. These hypothesize fewer writes or simpler reads,
-    respectively. Neither ranks GPU time by descriptor length.
+    In the sparse prime decoder, the bias also contributes one pair per
+    nonzero digit, including over GF(2). The bias objective incorporates
+    these directions. The dual objective instead uses independent rows of D
+    as covectors. None of these ordering objectives ranks GPU time.
     """
-    if strategy not in ("image", "dual"):
+    if strategy not in ("image", "bias", "dual"):
         raise ValueError("AFFINE_LAYOUT_STRATEGY")
     width, prime = len(source.basis), source.prime
     if not isinstance(hardware, AffineLayoutHardware):
@@ -528,7 +529,8 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
     local, words, lanes, tiles = hardware.axes(width)
     identity = _identity(width)
     active = sum(move != identity for move in source.M)
-    if (not active and (prime == 2 or strategy == "dual")) or len(local) < 2:
+    include_bias = strategy == "bias" or prime != 2 and strategy == "image"
+    if (not active and not include_bias) or len(local) < 2:
         raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
     budget = _Budget(maximum_work, deadline, check)
 
@@ -549,8 +551,7 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
         if strategy == "dual":
             matrix = tuple(zip(*matrix))
         directions = {}
-        for j in range(width + int(prime != 2 and strategy == "image")):
-            # A binary bias costs one whole mask in every basis.
+        for j in range(width + int(include_bias)):
             vector = (tuple((matrix[i][j] - int(i == j)) % prime for i in local)
                       if j < width else tuple(bias[i] for i in local))
             leading = next((v for v in vector if v), None)
@@ -586,9 +587,9 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
     transform = tuple(columns) if strategy == "dual" else _inverse(tuple(zip(*columns)), prime, budget)
     changed = certify_affine_basis(source, transform, _budget=budget)
     proposed = cost(changed)
+    stop = {"image": "IMAGE_BASIS", "bias": "BIAS_IMAGE_BASIS", "dual": "DUAL_BASIS"}
     return AffineLayoutPlan(changed, transform, changed.inverse_transform, hardware.owner_axes,
-                            words, lanes, tiles, baseline, proposed, 2,
-                            "IMAGE_BASIS" if strategy == "image" else "DUAL_BASIS", hardware.hardware_key)
+                            words, lanes, tiles, baseline, proposed, 2, stop[strategy], hardware.hardware_key)
 
 
 def compile_affine_layout(source, hardware, *, generator_weights=None, maximum_candidates=None,

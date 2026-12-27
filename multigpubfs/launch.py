@@ -8,7 +8,7 @@ from .host_memory import (HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_T
                           local_tmpfs_refusal, parse_archive_disk_budget)
 from .memory_admission import (
  BITMAP_AFFINE_ABI, BITMAP_AFFINE_INTERVAL_ABI, BITMAP_AFFINE_LAYOUT_ABI, BITMAP_AFFINE_CYCLIC_LAYOUT_ABI,
- DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV,
+ DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV, DENSE_AFFINE_PROGRAM_ENV, check_affine_generation_request,
  BITMAP_BINARY_MATRIX_ABI, BITMAP_BINARY_MATRIX_WIDE_ABI, BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_INTERVAL_COLOR_ABI,
  BITMAP_MIXED_INTERVAL_GENERATION_V2_ABI,
  BITMAP_MULTISET_INTERVAL_ABI, BITMAP_OWNER_LAYOUT_ENV,
@@ -256,6 +256,28 @@ def _check_memory_backend_receipt(report,backend):
  expected={'segmented24':'EXPERIMENTAL_SEGMENTED24','permutation_bitmap':'EXPERIMENTAL_PERMUTATION_BITMAP'}.get(backend)
  if expected is not None and report.get('backend')!=expected:
   raise RuntimeError('NATIVE_MEMORY_BACKEND_RECEIPT_MISMATCH: expected '+expected+', got '+str(report.get('backend')))
+
+def _check_affine_delta_receipt(report, environment, generators):
+ # An explicit native request may bypass automatic pilot selection entirely.
+ from .memory_admission import (AFFINE_BINARY_DELTA_GENERATION, AFFINE_SPARSE_DELTA_GENERATION,
+                                coordinate_generation_program)
+ active,other=AFFINE_BINARY_DELTA_GENERATION,AFFINE_SPARSE_DELTA_GENERATION
+ if environment.get(other.environment)=='1':active,other=other,active
+ ranks=report.get('segment_memory_by_rank')
+ if (not isinstance(ranks,list) or not ranks or type(report.get('world')) is not int
+     or len(ranks)!=report['world'] or not all(isinstance(rank,dict) for rank in ranks)):
+  raise RuntimeError('BITMAP_AFFINE_DELTA_RECEIPT_MISMATCH')
+ proof=ranks[0].get('bitmap_affine_coordinates')
+ expected=coordinate_generation_program(active,proof)
+ def encoded(value):return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False)
+ program,coordinates=encoded(expected),encoded(proof)
+ if (expected is None or expected['original_generators']!=generators or any(
+     encoded(rank.get('bitmap_affine_coordinates'))!=coordinates
+     or encoded(rank.get(active.receipt_field))!=program or rank.get(other.receipt_field) is not None
+     or type(rank.get('product_route_generators')) is not int or rank['product_route_generators']!=generators
+     for rank in ranks)):
+  raise RuntimeError('BITMAP_AFFINE_DELTA_RECEIPT_MISMATCH')
+
 
 def _check_affine_matrix_receipt(graph, ranks, adapter, environment, capabilities, *, deadline=None):
  # Matrix AffineRank is a physical coordinate codec, independent of whether
@@ -978,6 +1000,11 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   native_env.pop(suffix_key,None)
   if owner_suffix is not None:native_env[suffix_key]=str(owner_suffix)
  segmented=(memory_backend in ('segmented24','permutation_bitmap'))
+ if native_env.get(DENSE_AFFINE_PROGRAM_ENV,'auto') not in ('auto','delta'):
+  raise ValueError('BITMAP_AFFINE_PROGRAM_OPTION')
+ if native_env.get(DENSE_AFFINE_PROGRAM_ENV)=='delta':
+  if memory_backend!='permutation_bitmap' or frontier_format!='dense' or native_env.get(DENSE_AFFINE_ENV,'0')=='0':
+   raise ValueError('BITMAP_AFFINE_DELTA_REQUIRES_DENSE_AFFINE_CODEC')
  if not segmented:
   # An inherited private experiment flag must not override an explicit API choice.
   native_env.pop('MGBFS_EXPERIMENTAL_SEGMENTED24',None);native_env.pop('MGBFS_EXPERIMENTAL_BITMAP',None);native_env.pop('MGBFS_SEGMENT_MAX_RANK_STATES',None)
@@ -991,6 +1018,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   else:native_env.setdefault('MGBFS_SEGMENT_MAX_ROWS',str(1<<32))
   if backend not in ('auto','generic') or peer_transport=='lsa' or transport not in ('auto','full') or candidate_order not in ('auto','none'):raise ValueError('SEGMENTED_BACKEND_OPTION_CONFLICT')
   capabilities=_require_memory_backend(native,native_env,memory_backend)
+  if DENSE_AFFINE_PROGRAM_ENV in native_env:
+   check_affine_generation_request(native_env,capabilities)
   if packed_affine:
    from .affine_packed import request_digest
    packed_affine_digest=request_digest(native_env,capabilities,archive=save_all_states,path=_path_targets is not None)
@@ -1243,6 +1272,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    except AffineBudgetExceeded as error:
     if str(error)=='AFFINE_COMPILE_DEADLINE':raise PilotWallDeadline() from error
     raise
+  if native_env.get(DENSE_AFFINE_PROGRAM_ENV)=='delta':
+   _check_affine_delta_receipt(report,native_env,graph.generator_count)
   matrix_codec='binary-matrix-wide-affine-v1' if binary_matrix_wide else 'binary-matrix-affine-v1'
   if binary_matrix_dense and (not isinstance(ranks,list) or not ranks or any(
    not isinstance(rank,dict) or rank.get('bitmap_coordinate_codec')!=matrix_codec
