@@ -1,0 +1,18 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-release-path91']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Locate universal release workflow and source checks
+        run: |
+          git grep -lE 'native-pip-wheel|native-runtime-universal|gh release create' -- .github/workflows
+          git ls-files '.github/*.json'
