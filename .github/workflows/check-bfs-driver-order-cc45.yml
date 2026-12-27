@@ -1,0 +1,19 @@
+name: Check CUDA loader precedence
+on:
+  push:
+    branches: ['validation/bfs-cuda-loader-cc45f984a4e9']
+    paths:
+      - 'multigpubfs/native_assets.py'
+      - 'tests/test_driver_loader_diagnostics.py'
+      - '.github/workflows/check-bfs-driver-order-cc45.yml'
+permissions:
+  contents: read
+jobs:
+  loader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the isolated libcuda loader against competing ELF fixtures
+        run: python3 -m unittest discover -s tests -p test_driver_loader_diagnostics.py -k compat_driver_after_shadowing_host -v

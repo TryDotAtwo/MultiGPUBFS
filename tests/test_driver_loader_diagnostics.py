@@ -39,3 +39,37 @@ class ActualDriverLoaderTests(unittest.TestCase):
    output=root/'partial.json';env=dict(os.environ,LD_LIBRARY_PATH=str(root),FAKE_HANG='1');env.pop('LD_PRELOAD',None)
    with self.assertRaises(subprocess.TimeoutExpired):subprocess.run([sys.executable,'-m','multigpubfs.driver_diagnostics','--output',str(output)],env=env,capture_output=True,text=True,timeout=2)
    partial=json.loads(output.read_text());self.assertEqual(partial['status'],'RUNNING');self.assertEqual(partial['driver']['api_version'],11080);self.assertEqual(partial['driver']['resolved_library'],str(root/'libcuda.so.1'))
+
+ def test_compat_driver_after_shadowing_host(self):
+  from unittest.mock import patch
+  from multigpubfs import native_assets as assets
+
+  # Exercise the isolated probe and ELF loader with no NVIDIA installation.
+  # Each directory has the same SONAME. Only the last driver is usable.
+  source=r"""
+int cuDriverGetVersion(int *v){*v=TEST_API;return 0;}
+int cuInit(unsigned flags){return 0;}
+int cuDeviceGetCount(int *n){*n=1;return 0;}
+int cuDeviceGet(int *d,int i){*d=i;return 0;}
+int cuDeviceGetAttribute(int *a,int key,int d){*a=0;return 0;}
+int cuDeviceGetName(char *s,int n,int d){*s=0;return 0;}
+int cuDeviceGetPCIBusId(char *s,int n,int d){return 1;}
+"""
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)
+   bundle,host=root/'bundle',root/'host'
+   candidates=[root/f'compat-{i}' for i in range(4)]
+   for folder in [bundle,host,*candidates]:folder.mkdir()
+   rejected,required=11080,12000
+   for folder,api in ((host,rejected),(candidates[-1],required)):
+    subprocess.run(['cc','-x','c','-shared','-fPIC','-DTEST_API='+str(api),'-Wl,-soname,libcuda.so.1',
+                    '-','-o',str(folder/'libcuda.so.1')],input=source,text=True,check=True)
+   for folder in candidates[:-1]:shutil.copyfile(host/'libcuda.so.1',folder/'libcuda.so.1')
+   env={'LD_LIBRARY_PATH':os.pathsep.join(map(str,(bundle,host,candidates[-1])))}
+   with patch.object(assets,'_compat_directories',return_value=iter(candidates)):
+    hw,selected=assets.compatible_driver(lambda data:assets._driver_api(data,required),
+                                        env,'12.0',after=bundle)
+   self.assertEqual(hw['driver_api'],required)
+   self.assertEqual(selected,candidates[-1])
+   applied=assets.loader_with_driver(env,selected,after=bundle)
+   self.assertEqual(applied['LD_LIBRARY_PATH'].split(os.pathsep),list(map(str,(bundle,selected,host))))
