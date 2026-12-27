@@ -3942,8 +3942,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         priority = [k for k in order if k in (base, first_orbit)]
         order = list(dict.fromkeys((*priority, "ranked_dense", *order)))
         evidence["orbit_pressure_screen"] = pressure_screen
-    if screen_width:
+    if screen_width or early_arenas:
         screen_controls = _comparison_controls(candidates, excluded=excluded)
+    if screen_width:
         evidence["screen_plan"] = dict(first_comparison=screen_width, pilot_depth=depth,
                                        depth_basis="CALLER_OR_AVAILABLE_EXPANSIONS")
     # Reuse a committed prefix for distinct, dependent direct trials.
@@ -4126,6 +4127,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             evidence["attempts"].append(attempt)
             previous = reusable.get(candidate)
             live_domain = None
+            next_calls = (_next_cold_comparison(order, index, reusable, screen_controls)
+                          if candidate in early_arenas else ())
             recovery_depth = None
             if previous is not None:
                 report = previous
@@ -4250,16 +4253,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         from ._topspin import _LAYER_CAPACITY
 
                         # Reserve a share for this observation, another
-                        # for a possible continuation, and one per cold arm.
+                        # for continuation and one per pending comparison call.
                         # The worker prices continuation after reserving its
                         # process return time inside the same hard deadline.
                         trial_depth = _LAYER_CAPACITY - 1
-                        pending = sum(k not in reusable for k in order[index + 1:])
-                        share = (deadline - now) / (pending + 2)
-                        observe = min(phase_end, now + share)
+                        share = (deadline - now) / (len(next_calls) + 2)
+                        observe = min(phase_end, now + share) if offer is not None else now + share
                         phase_end = min(deadline, observe + share)
                         if finalist_seconds is not None:
                             phase_end = min(phase_end, now + finalist_seconds)
+                        observe = min(observe, phase_end)
                         launch_options["live_budget"] = dict(start=now, observe=observe,
                                                             screening_cost=0., domain=live_domain)
                         evidence["live_screen"] = dict(candidate=candidate, observation_seconds=observe - now,
@@ -4414,22 +4417,25 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # price of one cold challenger. Preserve its original timing if the
             # extra launch times out. Never rank that longer prefix as a peer.
             completion_budget = False
-            cold = sum(k not in reusable for k in order[index + 1:])
-            # A speculative traversal gets one share of the remaining
-            # screen. Reserve the other launches and a recovery share.
-            slot = (deadline - monotonic()) / (cold + 2)
+            # Reserve the next comparison plus recovery. Only its first
+            # launch is credited: later controls may become unnecessary.
+            slot = (deadline - monotonic()) / (len(next_calls) + 2)
             if (candidate in early_arenas and not live_domain and attempt.get("fixed_domain")
                     and "early_completion" not in evidence and not any(done for _, done in observed)
                     and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == depth + 1
                     and report.get("status") == "INCOMPLETE" and not cpu_full
                     and report.get("graph_digest") == graph.digest()
-                    and cold and 0 < attempt["wall_seconds"] < slot):
+                    and next_calls and 0 < attempt["wall_seconds"] < slot):
                 from .pilot_value import completion_decision
 
+                price = attempt["wall_seconds"]
+                reserved = (len(next_calls) - 1) * price
+                attempt["completion_reserve"] = dict(calls=list(next_calls), control_seconds=reserved,
+                                                     next_launch_estimate_seconds=price)
                 forecast = completion_decision(sizes, report.get("layer_committed_seconds"),
                                                allocation["domain"], attempt["wall_seconds"],
-                                               slot, remaining=deadline - monotonic() if preset == "balanced" else None,
-                                               screening_cost=cold * attempt["wall_seconds"])
+                                               slot, remaining=deadline - monotonic() - reserved if preset == "balanced" else None,
+                                               screening_cost=price)
                 window = (forecast or {}).get("window") if preset == "balanced" else None
                 predicted = (forecast or {}).get("decision")
                 completion_budget = predicted == "TRY_COMPLETION"
@@ -4468,10 +4474,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         if any(type(x) is not int or x <= 0 for x in partial):
                             raise RuntimeError("EXECUTION_PILOT_INVALID_LAYERS")
                         _check_prefix(partial, False, tuple(sizes), False)
-                        cold = sum(k not in reusable for k in order[index + 1:])
                         retry = completion_retry(partial, full.get("layer_committed_seconds"),
                                                  allocation["domain"], monotonic() - begin,
-                                                 deadline - monotonic(), cold * attempt["wall_seconds"])
+                                                 deadline - monotonic() - reserved, price)
                         if retry:
                             attempt["bayesian_retry"] = retry
                             retry_start = monotonic()
@@ -5947,6 +5952,21 @@ def _comparison_group(arm, controls):
 
     visit(arm)
     return tuple(group)
+
+
+def _next_cold_comparison(order, index, reusable, controls):
+    """Price only the next decision and outstanding control obligations.
+
+    Once the next observation returns the optional queue is repriced.
+    A reusable result has no launch cost, even when it is a control.
+    """
+    pending = [k for k in order[index + 1:] if k not in reusable]
+    if not pending:
+        return ()
+    needed = set(_comparison_group(pending[0], controls))
+    for arm in order[:index + 1]:
+        needed.update(_comparison_group(arm, controls))
+    return tuple(k for k in pending if k in needed)
 
 
 def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="balanced"):
