@@ -16,7 +16,7 @@ jobs:
           cargo fmt -p mgbfs-runtime
           git diff --no-color -U0 -- crates/mgbfs-runtime/src/segmented_strategy.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet/endpoint.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet/timing.rs crates/mgbfs-runtime/src/segmented_distributed_native/packet/receive.rs crates/mgbfs-runtime/src/segmented_strategy/sender_prefilter.rs
       - name: Exercise the sender policy without a GPU
-        run: cargo test --locked -p mgbfs-runtime --lib segmented_strategy::sender_prefilter::
+        run: cargo test --locked -p mgbfs-runtime --lib segmented_strategy::sender_prefilter
       - name: Type-check the packet consumer without linking or running CUDA
         if: always()
         run: MGBFS_CUDA_LIB_DIR="$PWD/cuda" cargo check --locked -p mgbfs-runtime --features cuda --lib
