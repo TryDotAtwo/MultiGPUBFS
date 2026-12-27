@@ -6640,6 +6640,14 @@ def _cohort_comparison(original, wider, offer, record):
         a, b = previous["committed_route"]["stamps"], chosen["committed_route"]["stamps"]
         rates = matched_rate_evidence(original["matched_layer_sizes"], a, b)
         comparisons[previous["candidate"]] = rates
+        from .resident_route import continuation_cost
+        forecast = continuation_cost(previous, chosen, original["matched_layer_sizes"],
+                                     original["selected_fixed_domain"]["domain"], _clock_error)
+        if forecast is not None:
+            record.setdefault("continuation", {})[previous["candidate"]] = forecast
+            if not forecast["improves"]:
+                return "UNCONFIRMED_PHASE_GAIN"
+            continue
         if (len(a) != len(b) or len(a) <= 2 or not _seconds(chosen.get("native_seconds"))
                 or (a[-1] - a[1]) - (b[-1] - b[1]) <= _clock_error(a[-1], b[-1])
                 or previous["native_seconds"] - chosen["native_seconds"] <= _clock_error(
@@ -6647,6 +6655,8 @@ def _cohort_comparison(original, wider, offer, record):
             return "NO_MATCHED_IMPROVEMENT"
         if not rates or not rates["improves"]:
             return "UNCONFIRMED_PHASE_GAIN"
+    if record.get("continuation"):
+        return "PROJECTED_MATCHED_CONTINUATION"
     return "MEASURED_PROGRAM_PREFIX" if program else "MEASURED_WIDER_PREFIX"
 
 
@@ -6704,7 +6714,8 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
         )
         measured.update(row["candidate"] for row in other["attempts"])
         decision = _cohort_comparison(evidence, other, offer, record)
-        promote = decision in ("MEASURED_WIDER_PREFIX", "MEASURED_PROGRAM_PREFIX")
+        promote = decision in ("MEASURED_WIDER_PREFIX", "MEASURED_PROGRAM_PREFIX",
+                               "PROJECTED_MATCHED_CONTINUATION")
         record.update(reason=decision, promoted=promote, other_selected=(selected if promote else winner))
         secondary = evidence if promote else other
         record["other"] = {k: secondary[k] for k in (

@@ -1,0 +1,62 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-suffix-a91aca6b']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          PYTHONPATH=".:tests" python3 - <<'PY'
+          import hashlib,tarfile,io,urllib.request,json
+          from multigpubfs.resident_route import _price_width_response
+          for label,(url,digest) in {"p84c":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/b388cd10ae0ab19469c41e6fd26c20d49893d950/runs/portability-52044083165/observation.tar.gz","583dd5c126d72eccf7c4b1e1a36ca4a664da1efc27047da8d9456e5ca291c67a"],"p85c":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/8d977a9d643e3f7335b276bff6ea7fccb6941e28/runs/portability-52049455173/observation.tar.gz","0014b7d249ecd1e062bb5fbc0a073e005090c9b73cfc95e23315a1cc0dfbcf51"],"p88r2":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/aedea4061e4251f313d429b133aac1c76a682889/runs/portability-52082871453/observation.tar.gz","4c0a44fc8bed874b9d511a07ddfcac44e7e9c907ec91fe4bfdf81fc427b7d9c4"],"p88r3":["https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/9e154664fc5dc0bb3a992ee8ae0f06c18fc6371b/runs/portability-52081531736/observation.tar.gz","424d13935a1327b74298c1634d91174a94b766f48606b3c46097c0aff800282a"]}.items():
+              data=urllib.request.urlopen(url,timeout=75).read()
+              assert hashlib.sha256(data).hexdigest()==digest
+              with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                  rows=json.load(tf.extractfile("comparison.json"))
+                  print("FILES", label,tf.getnames()[:15])
+              for name,row in rows.items():
+                  if row.get("status")!="COMPLETE" or name not in ("flag","flag6"):continue
+                  e=row["execution_selection"]
+                  allsets=[e["attempts"]]+[(x.get("other") or {}).get("attempts",[]) for x in e["resident_experiments"]]
+                  for exp in e["resident_experiments"]:
+                      o=exp["offer"]
+                      if o["kind"]!="route" or not o["probe"]:continue
+                      k=o["current_batch"]
+                      keys=set(o["alternatives"])
+                      # Determine the source of each ORIGINAL row by the recorded offer.
+                      trialsets=[ts for ts in allsets if set(a["candidate"] for a in ts)==keys and all(
+                          a["admitted_batches"][0]==k for a in ts)]
+                      assert len(trialsets)==1
+                      src=trialsets[0]
+                      winner=exp["other_selected"] if exp["promoted"] else e["selected"]
+                      assert winner in keys
+                      for a in src:
+                          p=o["alternatives"][a["candidate"]]
+                          assert [q["live_batch"] for q in p["by_rank"]]==[r["queue_batch_ceiling"] for r in a["committed_route"]["ranks"]]
+                          for rank in p["by_rank"]:
+                              rank["projected_live_batch"]=rank["live_batch"]*o["proposed_batch"]//rank["active_batch"]
+                      d=e["selected_fixed_domain"]["domain"]
+                      value=_price_width_response(o,o["alternatives"],src,winner,e["matched_layer_sizes"],d,o["hard_seconds"])
+                      print("DECIDE",label,k,o["proposed_batch"],value["probe"],value["reason"],{name:[round(u[i],3) for i in ("exchangeable_saving_seconds","projected_saving_seconds","charged_seconds","net_seconds")] for name,u in value["scenarios"].items()})
+                      print("OBSERVED",label,exp["reason"],sum(a["wall_seconds"] for a in (exp["other"]["attempts"] if not exp["promoted"] else e["attempts"])))
+                      from multigpubfs.resident_route import continuation_cost
+                      from multigpubfs.execution_selection import _clock_error
+                      dst=next(ts for ts in allsets if set(a["candidate"] for a in ts)==keys and all(a["admitted_batches"][0]==o["proposed_batch"] for a in ts))
+                      get=lambda ts:next(x for x in ts if x["candidate"]==winner)
+                      fc=continuation_cost(get(src),get(dst),e["matched_layer_sizes"],d,_clock_error)
+                      print("PHASE",label,fc and fc["improves"],fc and [m["net_seconds"] for m in fc["scenarios"].values()])
+          PY
+          python3 -m pytest -q tests/test_affine_owner_interval.py
