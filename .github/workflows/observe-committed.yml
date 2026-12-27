@@ -1,0 +1,44 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-stable-support91']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest numpy
+          python3 -m pytest -q tests/test_affine_interval_plan.py
+          python3 - <<'PY'
+          from benchmarks.portability.observe import PROBLEMS
+          from multigpubfs.affine_coordinates import compile_matrix_coordinates
+          from multigpubfs.affine_interval_plan import plan_intervals
+          from multigpubfs.affine_interval_measure import interval_measure
+          from multigpubfs.physical_coordinates import AffineLayoutHardware
+          from multigpubfs.graph_definition import GraphDefinition
+          from time import perf_counter
+          d=4
+          def shift(v):
+              return [int(i==j) + (v[i] if j==d-1 and i<d-1 else 0) for i in range(d) for j in range(d)],3
+          coupled=GraphDefinition.matrix(d,1,[shift(v) for v in [(1,0,0)]*3+[(0,1,0)]*2+[(0,0,1),(1,1,1)]],[0,0,0,1])
+          for g,world in [(coupled,3),(PROBLEMS["flag"]()[0],2),(PROBLEMS["flag6"]()[0],3)]:
+              x=compile_matrix_coordinates(g,precompress=False,maximum_work=None)
+              cache={}
+              for objective in ("aggregate","busiest","support"):
+                  started=perf_counter()
+                  plan,proof=plan_intervals(x,AffineLayoutHardware(),world,objective=objective,_space_cache=cache)
+                  if objective=="aggregate": base=plan.transform
+                  m=interval_measure(plan.coordinates,world,check=lambda:None)
+                  print("DETAIL",x.domain,world,objective,m["total"],plan.transform==base,plan.selected_cost.total,perf_counter()-started)
+                  assert (max(m["by_source"]) if objective=="busiest" else m["total"])<=plan.selected_cost.total
+          PY
