@@ -94,6 +94,9 @@ def test_public_archive_hash_replays_live_cuts_then_refuses_unsafe_output(tmp_pa
             row['physical_free_bytes'] -= 32 << 20
         return report
 
+    # The analytic solver can now discharge this graph before native admission.
+    # Exercise the native archive consumer and its refusal paths in isolation.
+    monkeypatch.setattr(api, '_analytic_plan', lambda *_args: None)
     monkeypatch.setattr(api, 'native_runtime', lambda *_a, **_k: ('native', {}))
     monkeypatch.setattr(api, 'run_graph', run_graph)
     monkeypatch.setattr(api.BfsSession, '_live_inventory', lambda *_a: inventory)
