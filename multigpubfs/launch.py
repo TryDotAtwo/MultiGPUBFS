@@ -5,7 +5,7 @@ from .process_control import PilotWallDeadline, check_graph_admission, query as 
 from .graph_definition import _normalize_graph
 from .host_memory import (HISTORY_TMPFS_CGROUP_ENV, HISTORY_TMPFS_ENV, HISTORY_TMPFS_GROUPS_ENV,
                           STATE_ARCHIVE_DISK_ENV, archive_finalization_reserve, cold_history_inventory,
-                          parse_archive_disk_budget)
+                          local_tmpfs_refusal, parse_archive_disk_budget)
 from .memory_admission import (
  BITMAP_AFFINE_ABI, BITMAP_AFFINE_INTERVAL_ABI, BITMAP_AFFINE_LAYOUT_ABI, BITMAP_AFFINE_CYCLIC_LAYOUT_ABI,
  DENSE_AFFINE_ENV, DENSE_AFFINE_LAYOUT_ENV,
@@ -437,21 +437,54 @@ def _rank_stage_expired(phase,wall_now,max_seconds,setup_expired):
  return setup_expired
 
 
+# Environmental rejections from TmpfsHistory::certify only. Bad manifests,
+# mixed storage, runtime guard failures and I/O errors remain fatal.
+_TMPFS_CONFIG_REFUSALS = frozenset((
+ 'EXACT_HISTORY_TMPFS_LIMIT', 'EXACT_HISTORY_TMPFS_CGROUP', 'EXACT_HISTORY_TMPFS_SWAP',
+ 'EXACT_HISTORY_TMPFS_PAGE_SIZE', 'EXACT_HISTORY_TMPFS_PAGE_POLICY',
+ 'EXACT_HISTORY_TMPFS_REQUIRED', 'EXACT_HISTORY_TMPFS_DIRECTORY',
+ 'EXACT_HISTORY_TMPFS_MOUNT', 'EXACT_HISTORY_TMPFS_LOCAL_GROUP',
+))
+
+
+def _tmpfs_configuration_refusal(jobs,output,devices,selection,bootstrap,deadline):
+ """Certify a local pre-seed rejection even if another rank was ready."""
+ from .metadata_io import read_json
+
+ world=len(devices)
+ if not world or len(jobs)!=world:return None
+ votes=bootstrap.with_name(bootstrap.name+'.segmented-host')
+ try:
+  code=expected=None
+  for rank in range(world):
+   vote=read_json(votes/f'configuration-rank-{rank}.json')
+   if (not isinstance(vote,dict) or vote.get('schema')!=1 or vote.get('world')!=world
+       or vote.get('phase')!='configuration' or vote.get('rank')!=rank or 'error' not in vote):return None
+   detail=vote['error']
+   if detail is None:continue
+   if detail not in _TMPFS_CONFIG_REFUSALS or code is not None and code!=detail:return None
+   if code is None:
+    code=detail
+    expected=f'SEGMENTED_HOST_FAILURE phase=configuration rank={rank} error={code}'
+  if code is None:return None
+  # The log may precede exit. Never extend a pilot deadline or infer a vote
+  # from a sibling terminated by the supervisor.
+  if _failed_host_group(jobs,output,devices,selection,'segmented-host-configuration',expected,
+                        time.monotonic() if deadline is None else deadline,time.monotonic):
+   return code
+ except (OSError,ValueError,RuntimeError,TypeError,AttributeError):
+  pass
+ return None
+
+
 def _path_memory_agreement(jobs,output,devices,selection,bootstrap,code,deadline):
  """Verify this launch's pre-seed vote and failed job on every local path rank."""
- from . import generic_session
  from .metadata_io import read_json
  from .path_capacity import DRAINED_PATH_CODES
 
  world=len(devices)
  if code not in DRAINED_PATH_CODES or world<2 or len(jobs)!=world:return False
  try:
-  if selection is not None:
-   pool,generation,workers,_,ordered=selection
-   if (pool is not generic_session._active or pool.generation!=generation or pool.poisoned
-       or tuple(pool.workers)!=workers or len(workers)!=world or ordered!=tuple(devices)
-       or any(w.job is not job or job.worker is not w or w.process.pid!=job.pid
-              for w,job in zip(workers,jobs))):return False
   # HostAgreement reports the first failing rank to *all* peers. Inspect
   # their original votes as well, so a simultaneous different fault is fatal.
   votes=bootstrap.with_name(bootstrap.name+'.segmented-host')
@@ -468,9 +501,26 @@ def _path_memory_agreement(jobs,output,devices,selection,bootstrap,code,deadline
   # Never turn a killed sibling into a vote. Share one short grace period.
   until=time.perf_counter()+2
   if deadline is not None:until=min(until,deadline)
+  return _failed_host_group(jobs,output,devices,selection,'segmented-host-memory',expected,until,time.perf_counter)
+ except (OSError,ValueError,RuntimeError,TypeError,AttributeError):
+  return False
+
+
+def _failed_host_group(jobs,output,devices,selection,stage,expected,until,clock):
+ """Require a clean exit and the exact host vote in every rank's first and last fault."""
+ from . import generic_session
+
+ world=len(devices)
+ try:
+  if selection is not None:
+   pool,generation,workers,_,ordered=selection
+   if (pool is not generic_session._active or pool.generation!=generation or pool.poisoned
+       or tuple(pool.workers)!=workers or len(workers)!=world or ordered!=tuple(devices)
+       or any(w.job is not job or job.worker is not w or w.process.pid!=job.pid
+              for w,job in zip(workers,jobs))):return False
   while (any(job.poll() is None for job in jobs)
          or (selection is not None and any(w.process.poll() is None for w in workers))):
-   left=until-time.perf_counter()
+   left=until-clock()
    if left<=0:return False
    time.sleep(min(.002,left))
   if selection is not None and any(w.process.poll()!=1 for w in workers):return False
@@ -482,19 +532,18 @@ def _path_memory_agreement(jobs,output,devices,selection,bootstrap,code,deadline
    entered=phase.get('entered',{})
    if (phase.get('rank')!=rank or phase.get('device')!=device
        or phase.get('sequence')!=('' if selection is None else str(job.sequence))
-       or phase.get('phase') not in ('segmented-host-memory','failed')
-       or 'segmented-host-memory' not in entered or any(s in entered for s in ('bfs','retiring','done'))
+       or phase.get('phase') not in (stage,'failed')
+       or stage not in entered or any(s in entered for s in ('bfs','retiring','done'))
        or phase.get('layer') is not None or phase.get('last_completed_layer') is not None
        or phase.get('native_secondary_error_count')!=0 or not isinstance(fault,dict)
        or fault!=phase.get('native_last_error') or fault.get('kind')!='host'
-       or fault.get('call')!='host-agreement' or fault.get('phase')!='segmented-host-memory'
+       or fault.get('call')!='host-agreement' or fault.get('phase')!=stage
        or fault.get('rank')!=rank or fault.get('device')!=device or fault.get('code')!=-1
        or fault.get('layer') is not None or fault.get('last_completed_layer') is not None
        or fault.get('message')!=expected):return False
    if selection is not None and (not job.response or job.response.get('ok') is not False
                                  or job.response.get('error')!=expected):return False
-   # Native validation creates empty rank directories before memory
-   # agreement. Even an unfinished path receipt or CSR prevents a replay.
+   # Even an unfinished receipt or CSR prevents a replay.
    folder=output/f'rank-{rank}'
    if folder.is_symlink() or any(folder.iterdir()):return False
   return True
@@ -1480,6 +1529,9 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     from .path_search import _path_preflight_stop
     return _path_preflight_stop('WORK_DEADLINE',len(devices),_path_window,reason='TIME_LIMIT')
    max_seconds=seconds if max_seconds is None else min(max_seconds,seconds)
+  if tmpfs_history:
+   refusal=local_tmpfs_refusal(native_env,len(devices))
+   if refusal is not None:raise NativeGraphAdmissionError(refusal,refusal)
   output.mkdir();configuration=output/'launch.json';configuration.write_text(json.dumps(launch_config));bootstrap=Path(temporary)/'nccl-id';jobs=[];logs=[];failure=None;selection=None;started=time.monotonic()
   history_root=None
   if _path_targets is not None:
@@ -1494,7 +1546,13 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    if tmpfs_history:
     # Preserve the shared mount in admission and recipe identity. Only the
     # submitted jobs use this private directory, including detached pilots.
-    history_root=tempfile.mkdtemp(prefix='mgbfs-history-',dir=native_env[_COLD_HISTORY_ENV[0]])
+    try:history_root=tempfile.mkdtemp(prefix='mgbfs-history-',dir=native_env[_COLD_HISTORY_ENV[0]])
+    except OSError as error:
+     import errno
+     if error.errno in (errno.ENOSPC,errno.EDQUOT):code='EXACT_HISTORY_TMPFS_LIMIT'
+     elif error.errno in (errno.EACCES,errno.ENOENT,errno.ENOTDIR,errno.EROFS):code='EXACT_HISTORY_TMPFS_DIRECTORY'
+     else:raise
+     raise NativeGraphAdmissionError(code,code) from error
    if _path_targets is not None:
     path_sample=path_sampling.enter_context(sample_local_peak(devices,native_env))
    for rank in range(len(devices)):
@@ -1531,12 +1589,21 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                            soft_deadline_ms_by_rank=soft_ms_by_rank,
                            rank_phases=_pilot_rank_phases(jobs,output,devices,spawned_unix))
    _capture_rank_failure(jobs,output,error,when='before_cleanup')
+   if (tmpfs_history and isinstance(error,RuntimeError)
+       and str(error).startswith('NATIVE_DISTRIBUTED_RANK_FAILED ')):
+    code=_tmpfs_configuration_refusal(jobs,output,devices,selection,bootstrap,_profile_deadline)
+    if code is not None:
+     failure=NativeGraphAdmissionError(str(error),code)
+     raise failure from error
    raise
   finally:
    if _path_targets is not None:path_sampling.close()
    portfolio_pilot=_resident_owner_pilot is not None and _resident_owner_pilot.communicator_warm is not None
-   preseed_refusal=(isinstance(failure,NativeGraphAdmissionError) and failure.native_code in _RANK_MEMORY_REFUSALS
-                   and (_profile_layers is None or portfolio_pilot) and _path_targets is None)
+   tmpfs_refusal=(tmpfs_history and isinstance(failure,NativeGraphAdmissionError)
+                  and failure.native_code in _TMPFS_CONFIG_REFUSALS)
+   preseed_refusal=(tmpfs_refusal or (isinstance(failure,NativeGraphAdmissionError)
+                    and failure.native_code in _RANK_MEMORY_REFUSALS
+                    and (_profile_layers is None or portfolio_pilot) and _path_targets is None))
    path_refusal=(path_admission and isinstance(failure,NativeGraphAdmissionError)
                  and _path_memory_agreement(jobs,output,devices,selection,bootstrap,failure.native_code,_path_deadline))
    if failure is not None and selection is not None and (jobs or history_root is not None):
@@ -1585,6 +1652,8 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
         and all(w.process.poll() is not None for w in selection[2])))):
     failure.drained_rank_output=output
     failure.drained_path_devices=tuple(devices)
+   if tmpfs_refusal and jobs and failure.drained_rank_output is None:
+    raise RuntimeError('EXACT_HISTORY_TMPFS_TEARDOWN_UNVERIFIED') from failure
    if cleanup_error is not None:raise cleanup_error
   try:
    if _path_targets is not None:

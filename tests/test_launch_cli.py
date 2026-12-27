@@ -144,3 +144,88 @@ def test_guarded_tmpfs_and_disk_archive_preflight(tmp_path, monkeypatch):
 
 
 if __name__=='__main__':unittest.main()
+
+def test_tmpfs_trial_rechecks_headroom_and_proves_only_clean_preseed_refusals(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    import pytest
+    from multigpubfs import host_memory, launch
+    from multigpubfs.process_control import NativeGraphAdmissionError
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    graph = GraphDefinition.permutation([[1, 2, 0]], [0, 1, 2])
+    scratch = tmp_path / "shm"
+    scratch.mkdir()
+    devices = [1, 0]
+    identity = "a" * 64
+    env = {
+        "MGBFS_SEGMENT_HISTORY_DIRECTORY": str(scratch),
+        "MGBFS_SEGMENT_HISTORY_RAM_BYTES": str(1 << 20),
+        host_memory.HISTORY_TMPFS_ENV: str(16 << 20),
+        host_memory.HISTORY_TMPFS_CGROUP_ENV: identity,
+    }
+    caps = {"segmented_exact_cold_history_v1": True, "segmented_exact_exchange_v1": True,
+            "segmented_hash_series_v1": True, "segmented_strategies_v1": {"batch": True},
+            launch.COLD_HISTORY_TMPFS_ABI: True, launch.COLD_HISTORY_TMPFS_CGROUP_ABI: True}
+    plan = dict(graph_digest=graph.digest(), devices=devices, plan={"world": len(devices)})
+    # Native cgroup startup checks 4 * world * (ram + file quota + 1 MiB).
+    required = 4 * len(devices) * ((1 + 16 + 1) << 20)
+    live = dict(ram_bytes=required - 1, tmpfs_bytes=len(devices) * (16 << 20),
+                tmpfs_page_reserve_bytes=66 * 4096, tmpfs_grouped_cgroup_identity=identity,
+                tmpfs_cgroup_identity=identity)
+    monkeypatch.setattr(host_memory, "cold_history_inventory", lambda *a, **k: live)
+    monkeypatch.setattr(host_memory, "admit", lambda *a, **k: {})
+    monkeypatch.setattr(launch, "native_runtime", lambda *a, **k: ("mgbfs", {}))
+    monkeypatch.setattr(launch, "_require_memory_backend", lambda *a: caps)
+    monkeypatch.setattr(launch, "native_query", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout=json.dumps(plan)))
+    code = "EXACT_HISTORY_TMPFS_LIMIT"
+    started = []
+
+    def spawn(command, *, env, stdout, **kwargs):
+        started.append(int(command[4]))
+        rank, target = int(command[4]), Path(command[6])
+        target.mkdir()
+        scenario = target.parent.name
+        votes = Path(command[5] + ".segmented-host")
+        votes.mkdir(exist_ok=True)
+        # HostAgreement broadcasts rank zero's error, even if rank one
+        # has another failure. The original per-rank votes disambiguate.
+        local = code if rank == 0 else ("TRANSPORT_FAILURE" if scenario == "mixed" else None)
+        (votes / f"configuration-rank-{rank}.json").write_text(json.dumps(
+            dict(schema=1, phase="configuration", world=2, rank=rank, error=local)))
+        stage = "segmented-host-configuration"
+        fault = dict(phase=stage, kind="host", call="host-agreement", code=-1,
+                     message=f"SEGMENTED_HOST_FAILURE phase=configuration rank=0 error={code}",
+                     rank=rank, device=devices[rank], layer=None, last_completed_layer=None)
+        entered = {stage: 1}
+        if scenario == "late" and rank:
+            entered["bfs"] = 2
+        phase = dict(schema=1, rank=rank, device=devices[rank], pid=10 + rank, entered=entered, phase=stage,
+                     sequence="", native_error=fault, native_last_error=fault, layer=None,
+                     last_completed_layer=None, native_secondary_error_count=0)
+        Path(env["MGBFS_JOB_PHASE_PATH"]).write_text(json.dumps(phase))
+        stdout.write("MGBFS_NATIVE_ERROR " + json.dumps(fault) + "\n")
+        stdout.flush()
+        return SimpleNamespace(pid=10 + rank, returncode=1, poll=lambda: 1)
+
+    monkeypatch.setattr(launch.subprocess, "Popen", spawn)
+
+    def run(name):
+        return launch.run_graph(graph, tmp_path / name, devices=devices, shards=1, autotune=False,
+                                _native_env=env, _profile_layers=1, _profile_isolated=True,
+                                _profile_deadline=time.monotonic() + 30)
+
+    with pytest.raises(NativeGraphAdmissionError) as early:
+        run("stale")
+    assert early.value.native_code == code and not started and not (tmp_path / "stale").exists()
+    live["ram_bytes"] += 1
+    with pytest.raises(NativeGraphAdmissionError) as raced:
+        run("raced")
+    assert started == [0, 1] and raced.value.native_code == code
+    assert raced.value.drained_rank_output == tmp_path / "raced"
+    for scenario in ("mixed", "late"):
+        with pytest.raises(RuntimeError, match="NATIVE_DISTRIBUTED_RANK_FAILED") as fatal:
+            run(scenario)
+        assert not isinstance(fatal.value, NativeGraphAdmissionError)
+    assert not list(scratch.iterdir())
