@@ -1,0 +1,24 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-bounds89-e7f16289d4bd']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          git grep -nE '(8192|1048576|1_048_576|1 ?<< ?20|1u[lL]* ?<< ?20)' -- crates/mgbfs-runtime/src cuda | grep -Ei 'generic|gemm|segmented|path' | cut -c1-202
+          git grep -nE 'gemm|GEMM' -- crates/mgbfs-runtime/src/generic_distributed_memory.rs crates/mgbfs-runtime/src/generic_memory.rs crates/mgbfs-runtime/src/generic_gemm.rs | cut -c1-195
+          git grep -nE 'PATH_MAXMEMORY|path_queue_admission|SEGMENTED_PATH_RESOURCE_ENVELOPE|GENERIC_HETEROGENEOUS_WORLD|GEMM_BATCH_EXCEEDS_ADMISSION' -- tests crates/mgbfs-runtime/tests multigpubfs | cut -c1-190
+          git grep -n 'max.*rows\|min.*rows' -- cuda/generic*gemm* || true
