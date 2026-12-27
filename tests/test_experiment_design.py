@@ -34,3 +34,16 @@ def test_intervention_repriced_on_current_work_and_total_wall():
     assert not request(mismatch=True)
     assert not request(censored=True)
     assert not request(required=True)
+
+
+def test_posterior_prices_a_short_probe_when_long_one_wastes_work():
+    from multigpubfs.experiment_design import _purchase_window, _value
+    # One exponential observation. With no setup cost, the optimum is
+    # (incumbent - prefix * sample) / (horizon + prefix) in ratio units.
+    model = ((1.,), 1., 0., 2., 2.)
+    cap = _purchase_window([model], 100.)
+    assert cap == 1 / 3
+    assert _value(*model, cap)['net_seconds'] > 0 > _value(*model, 100.)['net_seconds']
+    assert _purchase_window([model], .1) == .1
+    result = request()['s']
+    assert 0 < result['budget_seconds'] < result['available_seconds']
