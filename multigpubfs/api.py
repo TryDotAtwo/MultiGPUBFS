@@ -497,7 +497,7 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
                     yield XorRelationLayers.compile(orbit, check), None
             for compiler, name in ((TranspositionPathLayers, "analytic_transposition_paths"),
                                    (StarTranspositionLayers, None),
-                                   (IndependentPermutationLayers, "analytic_independent_permutation")):
+                                   (IndependentPermutationLayers, None)):
                 check()
                 yield compiler.compile(graph, check=check), name
         check()

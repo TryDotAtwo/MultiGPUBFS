@@ -1054,13 +1054,21 @@ def test_binary_transposition_transport_matches_exact_layers_and_public_word(tmp
         unreachable = [gap] * len(start)
         assert IndependentPermutationLayers.compile(graph) is None
         assert IndependentPermutationLayers.compile_paths(graph) is None
-        assert IndependentPermutationLayers.compile_paths(graph, nearest_targets=10**9) is None
+        # Nearest streams targets. A large count alone allocates no matching
+        # tables; it cannot invalidate an otherwise usable certificate.
+        assert IndependentPermutationLayers.compile_paths(graph, nearest_targets=10**9) == plan
 
         fixed = list(range(6, 256))
         wide = GraphDefinition.permutation([move + fixed for move in moves], start + fixed)
         small_quote = IndependentPermutationLayers.compile_paths(wide, nearest_targets=4)
         assert small_quote.backend == plan.backend
-        assert IndependentPermutationLayers.compile_paths(wide, nearest_targets=100_000) is None
+        assert IndependentPermutationLayers.compile_paths(wide, nearest_targets=100_000) == small_quote
+        # The winning witness actually needs predecessor and matching rows.
+        from multigpubfs.structural_storage import ProofStorage
+        required = start.count(token) * (len(start)+start.count(token)) * ProofStorage.pointer
+        with monkeypatch.context() as low:
+            low.setattr("multigpubfs.structural_storage.inventory", lambda: {"available_bytes": required-1})
+            assert IndependentPermutationLayers.compile_paths(wide, nearest_targets=4) is None
 
     targets = [unreachable, first, first, tie]
     expected = {record for record in _oracle(graph, targets, 2) if len(record[1]) == 2}
@@ -1106,14 +1114,23 @@ def test_binary_transposition_window_preserves_labels_and_coverage(tmp_path, mon
         unreachable = [gap] * len(start)
     graph = GraphDefinition.permutation(moves, start)
     if not disconnected:
-        assert IndependentPermutationLayers.compile_paths(graph, window_targets=10**6) is None
+        # At most one reverse table per distinct projected row.
+        broad = IndependentPermutationLayers.compile_paths(graph, window_targets=10**6)
+        assert broad.components[0].table_limit == broad.components[0].domain
         longer_ring = [list(range(14)) for _ in range(14)]
         for i, move in enumerate(longer_ring):
             neighbor = (i + 1) % len(move)
             move[i], move[neighbor] = move[neighbor], move[i]
         many_local_states = GraphDefinition.permutation(longer_ring, [token] * 7 + [gap] * 7)
         assert IndependentPermutationLayers.compile_paths(many_local_states, nearest_targets=1) is not None
-        assert IndependentPermutationLayers.compile_paths(many_local_states, window_targets=4) is None
+        plan = IndependentPermutationLayers.compile_paths(many_local_states, window_targets=4)
+        assert plan.components[0].table_limit == 5  # The seed and four possible targets.
+        from multigpubfs.structural_storage import ProofStorage
+        # Even the seed's table alone cannot hold all coordinate references.
+        required = plan.components[0].domain * many_local_states.state_elements * ProofStorage.pointer
+        with monkeypatch.context() as low:
+            low.setattr("multigpubfs.structural_storage.inventory", lambda: {"available_bytes": required-1})
+            assert IndependentPermutationLayers.compile_paths(many_local_states, window_targets=4) is None
         directed_action = [1, 2, 0, *identity[3:]]
         directed = GraphDefinition.permutation([*moves, directed_action], start)
         assert IndependentPermutationLayers.compile_paths(directed, window_targets=4) is None

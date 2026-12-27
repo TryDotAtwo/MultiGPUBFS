@@ -1,4 +1,4 @@
-name: Check structural products with CPU-only path dependencies
+name: Check dynamic nearest and window price boundaries
 on:
   push:
     branches: ['validation/bfs-struct-f6151b49e2a7']
@@ -17,4 +17,4 @@ jobs:
         run: |
           python3 -m pip install -q pytest numpy pyarrow
           python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pytest -q -s --tb=short tests/test_structural_products.py tests/test_affine_phase_product.py::test_projected_phases_preserve_original_states_and_priority tests/test_affine_phase_product.py::test_only_complete_axis_moves_certify_affine_hamming_layers tests/test_path_search.py::test_session_analytic_binary_tree_keeps_exact_layers_and_words tests/test_path_search.py::test_session_analytic_xor_relations_match_coupled_labels tests/test_path_search.py::test_session_analytic_product_archives_xor_graph_without_bounded_xor_distances tests/test_path_search.py::test_session_composes_modular_translation_with_directed_matrix_block tests/test_path_search.py::test_session_certifies_synchronous_directed_matrix_blocks tests/test_path_search.py::test_session_analytic_product_preflight_obeys_request_deadline tests/test_path_search.py::test_binary_transposition_transport_matches_exact_layers_and_public_word tests/test_path_search.py::test_session_certifies_complete_cyclic_step_catalogue tests/test_path_search.py::test_session_certifies_synchronized_modular_shifts
+          python3 -m pytest -q -s --tb=short tests/test_path_search.py::test_binary_transposition_transport_matches_exact_layers_and_public_word tests/test_path_search.py::test_binary_transposition_window_preserves_labels_and_coverage tests/test_path_search.py::test_session_analytic_cyclic_translation_factors_disjoint_supports tests/test_path_search.py::test_session_composes_transpositions_with_coupled_directed_rotations

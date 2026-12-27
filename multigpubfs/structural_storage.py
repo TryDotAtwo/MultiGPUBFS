@@ -3,7 +3,7 @@
 from functools import wraps
 from struct import calcsize
 from time import get_clock_info, monotonic, perf_counter
-from sys import getsizeof
+from sys import getsizeof, maxsize
 
 from .host_memory import inventory
 
@@ -38,7 +38,7 @@ class ProofStorage:
 
     def fits(self, size):
         self.check()
-        if self.remaining is not None and size > self.remaining:
+        if size > maxsize or self.remaining is not None and size > self.remaining:
             raise ProofStorageExceeded
 
     def retain(self, size):
@@ -86,8 +86,10 @@ class ProofProgress:
 
     Count only pending work already forced by the algorithm. Compare its
     cost at the fastest resolved rate observed here with the whole lease
-    still available. A rejection is a forecast, never an impossibility
-    claim. No calibration phase, cross-input rates or fixed time shares.
+    still available. If even that price is unaffordable, so is every
+    Bayesian-bootstrap mean of the observed unit prices. This is a
+    forecast conditional on the measured work remaining comparable,
+    never a proof of infeasibility. Do not transfer rates across stages.
     """
 
     resolution = get_clock_info("perf_counter").resolution

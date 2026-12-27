@@ -1511,7 +1511,7 @@ class _BinaryTranspositionWindowFactor:
         # Charge one additional complete packed table during conversion to the
         # tuple keys used by the shared product writer.
         states = self.domain * (self.table_limit + 1)
-        elements = states * len(self.seed)
+        elements = self.domain * (self.table_limit * len(self.seed) + 1)
         return states, elements
 
     def _distances(self, target, check):
@@ -2597,7 +2597,7 @@ class IndependentPermutationLayers(_IndependentProductLayers):
     @classmethod
     @optional_proof
     def compile_paths(cls, graph, *, check=None, nearest_targets=None, window_targets=None):
-        """A known target-count bound admits bounded binary distance algorithms."""
+        """Nearest streams targets. A window can retain reverse distance tables."""
         return cls._compile(
             graph, check, False, paths_only=True, nearest_targets=nearest_targets, window_targets=window_targets,
         )
@@ -2652,6 +2652,16 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                         positions, seed, window_edges[positions], window_targets,
                     )
                     states, elements = factor.table_cost()
+                    # Reverse tables keep tuple keys concurrently. A large
+                    # count of targets cannot imply more than domain keys.
+                    storage = ProofStorage(check)
+                    tuples = factor.domain * factor.table_limit
+                    # One key and one depth reference per dictionary entry,
+                    # plus the construction queue of packed keys.
+                    required = (tuples*storage.tuple_bytes(len(seed))
+                                + (2*states+factor.domain)*storage.pointer)
+                    if storage.remaining is not None and required > storage.remaining:
+                        return cls.compile_paths(graph, check=check)
                     if states > remaining_states or elements > remaining_elements:
                         return cls.compile_paths(graph, check=check)
                     remaining_states -= states
@@ -2710,7 +2720,11 @@ class IndependentPermutationLayers(_IndependentProductLayers):
         if not components or len(components) == 1 and not isinstance(components[0], standalone_factors):
             return None
         if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
-            return None  # The standalone cyclic compiler can retain its direct rank and phase moves.
+            # Prefer the joint direct rank when it can be proved. Its failure
+            # must not discard a fully certified product of local charts.
+            joint = CyclicTranslationLayers.compile(graph, check=check)
+            if joint is not None:
+                return joint
         # Projecting a path gives the sum lower bound. Concatenating local
         # words attains it because each original move affects only one factor.
         path_args = start, tuple(components), tuple(moves_by_label)
@@ -2764,7 +2778,20 @@ def _independent_permutation_components(start, generators, check):
 def _local_permutation_layers(start, moves, state_limit, check):
     if state_limit < 1:
         return None
-    table = LocalTable(check)
+    from .permutation_coordinates import multiset_domain, position_components
+
+    # Swaps alone generate the full symmetric group on each connected
+    # subgraph. The resulting multinomial orbit is a lower bound even
+    # when other generators couple the subgraphs.
+    minimum = 1
+    swaps = [m for m, _ in moves if sum(i != source for i, source in enumerate(m)) == 2]
+    if swaps:
+        for block in position_components(len(start), swaps, check=check):
+            minimum *= multiset_domain(Counter(start[i] for i in block).values(), check=check)
+            if minimum > state_limit:
+                return None
+    table = LocalTable(check, total=minimum)
+    table.storage.fits(minimum * table.storage.tuple_bytes(len(start)))
     seen = {start}
     layers = [(start,)]
     while True:
@@ -2916,8 +2943,8 @@ class _XorWeightLayers:
         axes = tuple(map(tuple, groups.values()))
         widths = tuple(map(len, axes))
         if moves and all(w == 1 for w in widths):
-            # There is no weight quotient on this support. Leave the raw
-            # factor to the independent product / general traversal.
+            # All classes are singletons. A weight table would be the
+            # original support BFS and can use the generic factor path.
             return None
         total = prod(w+1 for w in widths)
         table = LocalTable(check, total=total)
@@ -3033,8 +3060,9 @@ class _CyclicFactor:
     def compile(cls, modulus, steps, check):
         storage = ProofStorage(check)
         reachable = modulus // gcd(modulus, *steps)
-        # Two dense index arrays plus one parent pair per reachable nonroot.
-        storage.fits(2*modulus*storage.pointer + (reachable-1)*storage.tuple_bytes(2))
+        # The two dense arrays coexist with their frozen tuple copies
+        # while returning the result. Parent pairs survive conversion.
+        storage.fits(4*modulus*storage.pointer + (reachable-1)*storage.tuple_bytes(2))
         progress = ProofProgress(check)
         distances = [-1] * modulus
         distances[0] = 0
