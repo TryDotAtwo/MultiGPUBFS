@@ -372,8 +372,8 @@ class AffineLayoutPlan:
     native_lowering: str = "PENDING_EXPLICIT_LAYOUT_ABI"
     measured_speed_status: str = "UNVERIFIED"
 
-    def native_request(self, canonical_certificate, *, cyclic_owner_world=None, deadline=None, check=None,
-                       matrix_bridge=None):
+    def native_request(self, canonical_certificate, *, cyclic_owner_world=None, interval_owner_world=None,
+                       deadline=None, check=None, matrix_bridge=None):
         """Bind an explicit layout to the current native canonical hull ABI.
 
         Native must independently recompute this digest and prove Q/ownership.
@@ -432,7 +432,7 @@ class AffineLayoutPlan:
             if ((axis in owners and row != identity[axis])
                     or axis not in owners and any(row[owner] for owner in owners)):
                 raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
-        ownership = _layout_ownership(owners, cyclic_owner_world)
+        ownership = _layout_ownership(owners, cyclic_owner_world, interval_owner_world)
         request = encode(dict(
             **ownership, prime=source.prime, r=width, transform=proved.transform,
             inverse_transform=proved.inverse_transform, owner_axes=owners,
@@ -443,7 +443,12 @@ class AffineLayoutPlan:
         return request
 
 
-def _layout_ownership(axes, cyclic_owner_world):
+def _layout_ownership(axes, cyclic_owner_world, interval_owner_world=None):
+    if interval_owner_world is not None:
+        if (cyclic_owner_world is not None or axes or type(interval_owner_world) is not int
+                or not 2 <= interval_owner_world <= 128):
+            raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+        return dict(schema=3, owner_mode="interval_rank", owner_world=interval_owner_world)
     if cyclic_owner_world is None:
         return {"schema": 1}
     if type(cyclic_owner_world) is not int or not 2 <= cyclic_owner_world <= 128 or axes:
@@ -455,7 +460,8 @@ def native_layout_certificate(canonical, changed, request, world):
     """Build the expected native proof at both planning and receipt verification.
 
     V1 keeps the original owner digits. V2 reassigns the *transformed* rank
-    by remainder and quotient, so the same Q need not preserve an owner.
+    by remainder and quotient. V3 uses balanced contiguous intervals in
+    the transformed rank. In both cases Q can change the owner.
     """
     def encode(value):
         return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
@@ -463,7 +469,11 @@ def native_layout_certificate(canonical, changed, request, world):
     width, prime = len(canonical["basis"]), canonical["prime"]
     if type(world) is not int or not 1 <= world <= 128:
         raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
-    if request.get("schema") == 2:
+    if request.get("schema") == 3:
+        axes = []
+        ownership = _layout_ownership(axes, None, world)
+        status = "NATIVE_INTERVAL_LAYOUT_V3"
+    elif request.get("schema") == 2:
         axes = []
         ownership = _layout_ownership(axes, world)
         status = "NATIVE_CYCLIC_LAYOUT_V2"
@@ -526,7 +536,9 @@ def verifies_layout_program(certificate, request_digest, world, adapter):
         if (not 1 <= width <= 63 or len(certificate["basis"]) != width
                 or type(canonical["domain"]) is not int or canonical["domain"] != prime ** width):
             return False
-        request = dict(_layout_ownership(proof["owner_axes"], world if proof["schema"] == 2 else None),
+        ownership = _layout_ownership(proof["owner_axes"], world if proof["schema"] == 2 else None,
+                                      world if proof["schema"] == 3 else None)
+        request = dict(ownership,
                        prime=prime, r=width, transform=proof["transform"], inverse_transform=proof["inverse_transform"],
                        owner_axes=proof["owner_axes"], canonical_digest=proof["canonical_digest"])
         if sha256(encode(request).encode("ascii")).hexdigest() != request_digest:
