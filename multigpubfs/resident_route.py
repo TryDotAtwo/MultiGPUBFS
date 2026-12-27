@@ -133,6 +133,19 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
             measure = proposal["basis_proof"]["canonical_measure"]
             charge["load_scope"] = ("VOLUME_AND_PEAK_SEND_RECEIVE" if "by_destination" in measure
                                     else "VOLUME_AND_PEAK_SEND")
+        proof = proposal.get("basis_proof") or {}
+        old = (proof.get("canonical_measure") or {}).get("inter_node")
+        new = (proof.get("proposed_measure") or {}).get("inter_node")
+        if old and new and old.get("rank_runs") == new.get("rank_runs"):
+            if old["total"]:
+                network = _logical_exposure(dict(basis_proof=dict(canonical_measure=old,
+                                                                  proposed_measure=new)))
+                if network is not None and exposure is not None:
+                    charge["network_worst_relative_load"] = [network.numerator, network.denominator]
+                    exposure = max(exposure, network)
+            elif new["total"]:
+                # No finite relative bound for introducing network traffic.
+                charge["network_load_unbounded"] = True
         evidence.setdefault("resident_layout_offer", charge)
         evidence.setdefault("resident_layout_offers", []).append(charge)
         if price["probe"]:
@@ -142,6 +155,10 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
         return None
     margin = max(x[0] for x in options)
     tied = [x for x in options if x[0] == margin]
+    # Unknown network prices include the case of dominant inter-node cost.
+    finite = [x for x in tied if not x[4].get("network_load_unbounded")]
+    if finite:
+        tied = finite
     chosen = min(tied, key=lambda x: x[1]) if all(x[1] is not None for x in tied) else tied[0]
     chosen[4]["purchased"] = True
     return chosen[2], chosen[3]

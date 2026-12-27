@@ -148,7 +148,21 @@ def _prefix(size, source, target, steps, shift, p, check):
     return below
 
 
-def _crossings(cuts, steps, sources, targets, shift, p, check):
+def _node_runs(rank_nodes, world):
+    """Use physical rank membership without publishing host identifiers."""
+    if rank_nodes is None or len(rank_nodes) != world or None in rank_nodes:
+        return ()
+    runs = {}
+    for i, node in enumerate(rank_nodes):
+        spans = runs.setdefault(node, [])
+        if spans and spans[-1][1] == i:
+            spans[-1] = (spans[-1][0], i+1)
+        else:
+            spans.append((i, i+1))
+    return tuple(runs.values()) if len(runs) > 1 else ()
+
+
+def _crossings(cuts, steps, sources, targets, shift, p, check, node_runs=()):
     """Inclusion-exclusion on each diagonal owner rectangle."""
     world = len(cuts) - 1
 
@@ -159,6 +173,7 @@ def _crossings(cuts, steps, sources, targets, shift, p, check):
             return cuts[i]
         return _prefix(cuts[i], sources[i], targets[j], steps, shift, p, check)
 
+    rank_flows = []
     previous = received = 0
     for i in range(world):
         check()
@@ -167,11 +182,28 @@ def _crossings(cuts, steps, sources, targets, shift, p, check):
         # The vertical strip counts every preimage, even for a singular
         # action. Remove the same local rectangle from both marginals.
         end = f(world, i + 1)
-        yield cuts[i + 1] - cuts[i] - local, end - received - local
+        flow = cuts[i + 1] - cuts[i] - local, end - received - local
+        if node_runs:
+            rank_flows.append(flow)
+        yield flow
         previous, received = diagonal, end
 
+    # For a node with input/output set U the local count is the mass
+    # of U x U, including distinct ranks on that node. Only these
+    # rectangles are needed, even for an interleaved assignment.
+    for spans in node_runs:
+        check()
+        if len(spans) == 1 and spans[0][1] == spans[0][0]+1:
+            yield rank_flows[spans[0][0]]
+            continue
+        local = sum(f(b, d) - f(a, d) - f(b, c) + f(a, c)
+                    for a, b in spans for c, d in spans)
+        outgoing = sum(cuts[b] - cuts[a] for a, b in spans)
+        incoming = sum(f(world, b) - f(world, a) for a, b in spans)
+        yield outgoing - local, incoming - local
 
-def interval_measure(coordinates, world, *, check=None):
+
+def interval_measure(coordinates, world, *, check=None, rank_nodes=None):
     """Count crossings by sending and receiving owner and by original label, with multiplicity.
 
     The input is a certified prime-field action with least significant input
@@ -224,6 +256,8 @@ def interval_measure(coordinates, world, *, check=None):
             continue
         groups.setdefault(key, {}).setdefault(shift, []).append(label)
 
+    node_runs = _node_runs(rank_nodes, world)
+    node_send, node_recv = [0]*len(node_runs), [0]*len(node_runs)
     by_source = [0] * world
     by_destination = [0] * world
     for key, shifts in groups.items():
@@ -234,13 +268,23 @@ def interval_measure(coordinates, world, *, check=None):
             check()
             reduced = _reduce(steps, shift, p, check)
             count = 0
-            for owner, (arcs, incoming) in enumerate(_crossings(cuts, steps, sources, targets, reduced, p, check)):
+            crossings = _crossings(cuts, steps, sources, targets, reduced, p, check, node_runs)
+            for owner in range(world):
+                arcs, incoming = next(crossings)
                 by_source[owner] += len(labels) * arcs
                 by_destination[owner] += len(labels) * incoming
                 count += arcs
+            for node, (sent, received) in enumerate(crossings):
+                node_send[node] += len(labels) * sent
+                node_recv[node] += len(labels) * received
             for label in labels:
                 by_label[label] = count
     check()
-    return dict(total=sum(by_source), by_source=tuple(by_source), by_destination=tuple(by_destination),
+    extra = {}
+    if node_runs:
+        extra["inter_node"] = dict(total=sum(node_send), by_source=tuple(node_send),
+                                   by_destination=tuple(node_recv), scope="FULL_COORDINATE_DOMAIN",
+                                   exact=True, rank_runs=node_runs)
+    return dict(**extra, total=sum(by_source), by_source=tuple(by_source), by_destination=tuple(by_destination),
                 by_label=tuple(by_label),
                 guaranteed_local_labels=by_label.count(0), scope="FULL_COORDINATE_DOMAIN", exact=True)

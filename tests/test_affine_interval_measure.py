@@ -108,3 +108,28 @@ def test_peak_load_can_move_to_the_same_owner_in_both_directions():
     assert _logical_exposure(dict(basis_proof=proof)) == Fraction(4, 3)
     proof["proposed_measure"]["by_destination"] = (6, 3, 2)
     assert _logical_exposure(dict(basis_proof=proof)) is None
+
+
+@pytest.mark.parametrize("nodes", [(0, 0, 1, 1, 2), (0, 1, 0, 2, 1), (0, 1, 2, 3, 4)])
+def test_node_marginals_count_remote_preimages_only(nodes):
+    # The last map is singular, and its duplicate is a distinct label.
+    swap = (((0, 1), (1, 0)), (1, 2))
+    collapse = (((1, 0), (0, 0)), (0, 1))
+    graph = _action(3, 2, [swap, collapse, collapse])
+    n = len(set(nodes))
+    send, receive = [0]*n, [0]*n
+    cuts = (2, 4, 6, 8)
+    for x in range(graph.domain):
+        a, b = x % 3, x // 3
+        src = nodes[bisect_right(cuts, x)]
+        for y in ((b+1) % 3 + 3*((a+2) % 3), a+3, a+3):
+            dst = nodes[bisect_right(cuts, y)]
+            if src != dst:
+                send[src] += 1
+                receive[dst] += 1
+    result = interval_measure(graph, len(nodes), rank_nodes=nodes)
+    remote = result.pop("inter_node")
+    assert result == _oracle(graph, len(nodes))
+    assert remote["by_source"] == tuple(send)
+    assert remote["by_destination"] == tuple(receive)
+    assert remote["total"] == sum(send)
