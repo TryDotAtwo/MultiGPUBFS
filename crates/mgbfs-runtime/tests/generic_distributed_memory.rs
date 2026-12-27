@@ -92,14 +92,15 @@ fn shard_tables_do_not_multiply_local_history_capacity() {
 }
 
 #[test]
-fn automatic_plan_uses_remaining_history_budget_after_bounded_transport() {
+fn automatic_plan_maximizes_history_at_the_selected_transport_geometry() {
     for (width, bytes) in [(14, 1), (17, 1), (257, 8)] {
         let free = 12u64 << 30;
         let budget = free - (2u64 << 30);
         let p = Plan::automatic_storage(width, 2, 4, 3, 4096, free, None, bytes).unwrap();
-        assert!(p.transport_bytes() <= budget / 4);
         assert!(p.device_bytes <= budget);
-        if p.capacity < (1 << 28) {
+        let smallest = Plan::with_storage(width, 2, 4, 1, 1, 3, 4096, bytes).unwrap();
+        assert!(p.transport_bytes() >= smallest.transport_bytes());
+        if p.capacity < mgbfs_runtime::generic_memory::MAX_ARENA_CAPACITY {
             assert!(
                 Plan::with_storage(width, 2, 4, p.capacity + 1, p.batch, 3, 4096, bytes)
                     .unwrap()

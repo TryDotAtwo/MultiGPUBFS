@@ -2241,10 +2241,10 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
     # destination shard can receive *all* of that source's labeled edges.
     # Splitting this bound by world would force replay on skewed layers.
     source_edges = max(owner_rows) * graph.generator_count
-    # Native auto plans target at most 2^20 edges per source, then divide
-    # compact queue rows across ranks (with a one-parent minimum). Avoid
-    # even emitting an override when that initial bound is already tighter.
-    queue_ceiling = max(graph.generator_count, ((1 << 20) + world - 1) // world)
+    # Compact producers use signed row indices with a reserved sentinel.
+    # Their recipient queue cannot exceed ceil(max native rows / world)
+    # or the one-parent minimum. The initial resource plan may be narrower.
+    queue_ceiling = max(graph.generator_count, ((1 << 31) - 2 + world - 1) // world)
     options = {
         "bitmap_frontier": "dense", "bitmap_pack4": False,
         "bitmap_owner_layout": "cyclic", "bitmap_owner_page": 0, "shards": 1,
