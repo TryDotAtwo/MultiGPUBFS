@@ -12,6 +12,17 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
+## dev90 universal package
+
+Use the [pinned command](../README.md#run) on every node. The
+[selector revision](https://github.com/TryDotAtwo/MultiGPUBFS/commit/034112e298c5a91103f2ef0a92a95d02a40f1be0)
+uses the same universal native components as dev89. The
+[release check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52121116924)
+resolved all supported targets to a shared executable and CUDA library,
+checked the packaged selector sources and verified the downloaded wheel digest.
+This check covers packaging. The [single-device traversal](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52099903185)
+used dev89. Its timings describe that run only.
+
 ## dev77 preview
 
 The [public installer check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/51982015366)
@@ -525,7 +536,7 @@ Install `pyarrow>=14` to run the native route examples in the
 [`package-native.yml`](../.github/workflows/package-native.yml).
 
 For maintainers, pushing a source candidate to `codex/package-native/**` builds
-the complete SM86 wheel and checks its installed Python/native interface outside
+the universal wheel and checks its installed Python/native interface outside
 the checkout. Python-only candidates reuse a compatible unexpired production
 bundle after checking its native inputs and payload; native changes use a fresh
 build. Manual workflow dispatch retains the other target architectures.
@@ -535,15 +546,13 @@ built without Pack4 is not a replacement for the complete production bundle.
 ## Published native component identity
 
 An ordinary source installation resolves the installed component index for the
-allocated GPUs. Each target can pin its own matching CLI/CUDA pair. The package
-reuses shared CUDA/NCCL runtime files only when their checksums match.
-The universal build serves unmanaged external ranks and can also supply local targets
-that have a native image in that build and lack a dedicated pair. An update
-to the universal build preserves separately pinned target pairs.
+allocated GPUs. In dev90 every supported target resolves to the same
+CLI and CUDA library. Historical indexes may contain dedicated pairs.
+The package verifies shared runtime files by checksum.
 The installed package metadata and resolved native manifest
 record the Python package, native CLI and CUDA source revisions separately.
 
-The dedicated SM86 pair and the [universal build](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/native-runtime-universal-20261220-r16) both include the codec for the [quadratic state export example](bfs-session.md#quadratic-state-export).
+Historically, the dedicated SM86 pair and the [universal build](https://github.com/TryDotAtwo/MultiGPUBFS/releases/tag/native-runtime-universal-20261220-r16) both included the codec for the [quadratic state export example](bfs-session.md#quadratic-state-export).
 The [two RTX 3060 measurements](https://github.com/TryDotAtwo/MultiGPUBFS-archive/tree/58ae8e6/docs/acceptance/2026-12-20-quadratic)
 used Python revision `4ce2b63`. Later Python changes include archive publication
 and pilot reuse. Check the rank reports for the codec actually executed.
