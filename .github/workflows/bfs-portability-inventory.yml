@@ -1,0 +1,62 @@
+name: Read available GPU shapes and project charges
+on:
+  push:
+    branches: ['ops/bfs-inventory-7aa6e9e0e26c']
+    paths: ['.github/workflows/bfs-portability-inventory.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    environment: bfs-remote
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 7aa6e9e0e26cb2735bd26178c7223f4f3bf4d182
+          persist-credentials: false
+      - name: Catalogue supported launch routes and their existing checks
+        run: |
+          git grep -lE 'rank_layout_candidates|select_measured_owner|owner_layout_evidence|mixed_rank_prefers_interval|discover_cyclic_orbit|_adjacent_pilot_depth' -- '*.py' | sed 's/^/CONSUMER /'
+          git ls-files scripts/vast_bfs/ | sed 's/^/REMOTE /'
+      - name: Query supply and aggregate only this project
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
+        run: |
+          python3 -u - <<'PY'
+          import json, os, sys, time, re
+          from urllib.parse import urlencode
+          sys.path.insert(0, 'scripts/vast_bfs')
+          from provider import API, VAST, DISK_GB, inventory, number, cuda_api_version
+          api = API(VAST, os.environ.pop('VAST_API_KEY'))
+          end = time.time() + 200
+          print('BFS_ACTIVE',sum(bool(re.fullmatch(r'mgbfs-[0-9]+-[0-9a-f]{12}',r.get('label') or '')) for r in inventory(api,end)))
+          meta = json.load(open('multigpubfs/native_assets.json'))
+          for devices in (5, 3, 2, 1):
+              query = dict(type='on-demand',verified={'eq':True},rentable={'eq':True},rented={'eq':False},
+                         num_gpus={'eq':devices},cuda_max_good={'gte':meta['driver_minimum']//1000},
+                         direct_port_count={'gte':1},disk_space={'gte':DISK_GB},allocated_storage=DISK_GB,
+                         order=[['dph_total','asc']],limit=100)
+              offers = api.call('v0/bundles/',end,'POST',query)['offers']
+              by_arch = {}
+              for r in offers:
+                  if r.get('num_gpus') != devices or r.get('cpu_arch','amd64') not in ('amd64','x86_64') or r.get('is_bid'):
+                      continue
+                  if cuda_api_version(r['cuda_max_good']) < meta['driver_minimum']:
+                      continue
+                  cc = str(r.get('compute_cap'))
+                  if cc not in by_arch:
+                      by_arch[cc]=[r['gpu_name'],r['dph_total'],r['inet_down_cost'],r['inet_up_cost'],r.get('gpu_ram')]
+              print('SUPPLY',devices,len(offers),json.dumps(by_arch))
+          params={'select_filters':json.dumps({'day':{'gte':1798070400,'lte':int(time.time())},'type':{'in':['instance']}}),'format':'table'}
+          amounts=[]
+          while True:
+              data=api.call('v0/charges/?'+urlencode(params),end)
+              if data.get('success') is not True: raise ValueError('no billing result')
+              for r in data['results']:
+                  if re.fullmatch(r'mgbfs-[0-9]+-[0-9a-f]{12}',(r.get('metadata') or {}).get('label') or '') and r.get('type')=='instance':
+                      amounts.append(number(r['amount']))
+              if not data.get('next_token'): break
+              params['after_token']=data['next_token']
+          print('BFS_LABELLED_POSTINGS',len(amounts),str(sum(amounts)))
+          PY
