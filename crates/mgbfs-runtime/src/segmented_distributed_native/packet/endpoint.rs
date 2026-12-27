@@ -112,14 +112,24 @@ struct RegisterPolicy {
     split: u32,
     active: u32,
     workers: u32,
-    reserved: u32,
+    inspect_mask: u32,
 }
 const _: [(); 24] = [(); std::mem::size_of::<RegisterPolicy>()];
 
 type RegisterLaunch = unsafe extern "C" fn(
-    *const DenseProductRankArgs, *const u64, u32, *mut c_void, usize, u32, *mut c_void,
-    *const Schedule, *mut Geometry, *const Claim, u32,
-    *mut PartitionInfo, *mut RegisterPolicy,
+    *const DenseProductRankArgs,
+    *const u64,
+    u32,
+    *mut c_void,
+    usize,
+    u32,
+    *mut c_void,
+    *const Schedule,
+    *mut Geometry,
+    *const Claim,
+    u32,
+    *mut PartitionInfo,
+    *mut RegisterPolicy,
 ) -> i32;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, serde::Serialize)]
@@ -129,6 +139,11 @@ struct Mode {
 }
 
 impl Mode {
+    fn bit(self) -> u32 {
+        // Row-major index into Profiles::mode[alternate][split].
+        1 << (2 * u32::from(self.alternate) + u32::from(self.split))
+    }
+
     fn name(self, interior: bool) -> &'static str {
         match (interior, self.alternate, self.split) {
             (true, false, false) => "radix",
@@ -162,15 +177,22 @@ struct RegisterStats {
 impl RegisterStats {
     fn report(&self, interior: bool) -> serde_json::Value {
         let mut modes = serde_json::Map::new();
-        for alternate in [false,true] {
-            for split in [false,true] {
-                let mode = Mode { alternate,split };
-                let kernel = self.last_profiles.as_ref().map(|p|mode.geometry(p))
-                    .filter(|g|g.threads != 0).map(Geometry::record);
-                modes.insert(mode.name(interior).into(), serde_json::json!({
-                    "launches": self.launches[alternate as usize][split as usize],
-                    "last_inspected_shape": kernel,
-                }));
+        for alternate in [false, true] {
+            for split in [false, true] {
+                let mode = Mode { alternate, split };
+                let kernel = self
+                    .last_profiles
+                    .as_ref()
+                    .map(|p| mode.geometry(p))
+                    .filter(|g| g.threads != 0)
+                    .map(Geometry::record);
+                modes.insert(
+                    mode.name(interior).into(),
+                    serde_json::json!({
+                        "launches": self.launches[alternate as usize][split as usize],
+                        "last_inspected_shape": kernel,
+                    }),
+                );
             }
         }
         serde_json::json!({
@@ -397,6 +419,8 @@ struct Handling {
     challenger: Mode,
     profiles: Option<Profiles>,
     inspectable: bool,
+    inspect_mask: u32,
+    claim_pending: bool,
     alternate_legal: bool,
     submit_ns: u64,
     tried: [[bool; 2]; 2],
@@ -407,55 +431,117 @@ struct Handling {
 }
 
 impl Handling {
-    fn inspect(&mut self, profiles: Profiles, info: PartitionInfo, product: &DenseProductRankArgs) {
+    fn work(&mut self, info: PartitionInfo, product: &DenseProductRankArgs, warp: u32) {
         let parents = product.base.parents;
-        for alternate in [false,true] {
-            for split in [false,true] {
-                let mode = Mode {alternate,split};
+        for alternate in [false, true] {
+            let active = if alternate && info.eligible != 0 {
+                parents.min(info.tiles.saturating_mul(warp))
+            } else {
+                parents
+            };
+            // Checked on entry by the producer: parents * generators < INT_MAX.
+            self.workers[alternate as usize] = [active, active.saturating_mul(product.generators)];
+        }
+    }
+
+    fn inspect(&mut self, profiles: Profiles, submitted: u64) {
+        let saved = self.profiles.get_or_insert_with(Profiles::default);
+        saved.mode[0][0] = profiles.mode[0][0];
+        for alternate in [false, true] {
+            for split in [false, true] {
+                let mode = Mode { alternate, split };
+                if self.inspect_mask & mode.bit() == 0 { continue; }
                 let g = mode.geometry(&profiles);
-                if g.threads == 0 { continue; }
-                let active = if alternate && info.eligible != 0 {
-                    parents.min(info.tiles.saturating_mul(g.warp))
-                } else { parents };
-                self.workers[alternate as usize][split as usize] =
-                    if split { active.saturating_mul(product.generators) } else { active };
+                saved.mode[alternate as usize][split as usize] = g;
+                // Unqueried, unavailable and previously compared are distinct.
+                // Only an explicit negative receipt makes a kernel unavailable.
+                if g.threads == 0 {
+                    self.tried[alternate as usize][split as usize] = true;
+                }
             }
         }
-        self.profiles = Some(profiles);
+        let queries = u64::from(self.inspect_mask.count_ones());
+        if queries != 0 {
+            // Inclusive host cost per queried kernel, not a throughput estimate.
+            self.submit_ns = self.submit_ns.max(submitted.div_ceil(queries));
+        }
+        self.inspect_mask = 0;
+    }
+
+    fn publication(&self, mode: Mode, interior: bool, join_ns: u64) -> u64 {
+        if !interior && mode.alternate && !self.selected.alternate && !self.claim_pending {
+            join_ns
+        } else { 0 }
+    }
+
+    fn unseen(&self, interior: bool, join_ns: u64) -> Vec<(Mode,u64)> {
+        let mut modes = Vec::new();
+        for alternate in [false, true] {
+            for split in [false, true] {
+                let m = Mode { alternate,split };
+                if m == Mode::default() || (alternate && !self.alternate_legal)
+                    || self.tried[alternate as usize][split as usize]
+                    || self.profiles.as_ref().is_some_and(|p| m.geometry(p).threads != 0) {
+                    continue;
+                }
+                modes.push((m, self.publication(m, interior, join_ns)));
+            }
+        }
+        // Before a profile exists, use productive work exposed by each
+        // mapping to order equally priced queries. It does not predict time.
+        modes.sort_by_key(|&(m, cost)| (cost, std::cmp::Reverse(
+            self.workers[m.alternate as usize][m.split as usize]
+        )));
+        modes
     }
 
     // No target-time conversion from occupancy or register counts.
     // They break an acquisition tie between equally priced unmeasured
     // modes. Every resident option remains eligible for a later comparison.
-    fn candidate(&self, interior: bool, join_ns: u64) -> Option<(Mode,u64)> {
+    fn candidate(&self, interior: bool, join_ns: u64) -> Option<(Mode, u64)> {
         let mut candidates = Vec::new();
-        for alternate in [false,true] {
-            for split in [false,true] {
-                let mode = Mode { alternate,split };
+        for alternate in [false, true] {
+            for split in [false, true] {
+                let mode = Mode { alternate, split };
                 if mode == Mode::default() || self.tried[alternate as usize][split as usize] {
                     continue;
                 }
                 let g = if let Some(profiles) = &self.profiles {
                     let g = mode.geometry(profiles);
-                    if g.threads == 0 { continue; }
+                    if g.threads == 0 {
+                        continue;
+                    }
                     g
                 } else {
                     // V1 libraries have just the original delivery crossover.
-                    if split || !self.alternate_legal { continue; }
+                    if self.inspectable || split || !self.alternate_legal || self.submit_ns == 0 {
+                        continue;
+                    }
                     Geometry::default()
                 };
                 let needs_claim = !interior && alternate;
-                if needs_claim && self.local_control == 0 && self.profiles.is_none() { continue; }
-                let extra = if needs_claim && !self.selected.alternate { join_ns } else { 0 };
+                if needs_claim && self.local_control == 0 && self.profiles.is_none() {
+                    continue;
+                }
+                let setup = if self.profiles.is_none() { self.submit_ns } else { 0 };
+                let extra = self.publication(mode,interior,join_ns).saturating_add(setup);
                 let workers = self.workers[alternate as usize][split as usize];
-                let blocks = u64::from(g.blocks).min(u64::from(g.sm)*u64::from(g.compact_active));
-                let lanes = (blocks*u64::from(g.threads)).min(u64::from(workers));
-                let key = (std::cmp::Reverse(extra), lanes, g.sm.min(g.blocks),
-                    std::cmp::Reverse(g.local_bytes),std::cmp::Reverse(g.regs));
-                candidates.push((key,mode,extra));
+                let blocks = u64::from(g.blocks).min(u64::from(g.sm) * u64::from(g.compact_active));
+                let lanes = (blocks * u64::from(g.threads)).min(u64::from(workers));
+                let key = (
+                    std::cmp::Reverse(extra),
+                    lanes,
+                    g.sm.min(g.blocks),
+                    std::cmp::Reverse(g.local_bytes),
+                    std::cmp::Reverse(g.regs),
+                );
+                candidates.push((key, mode, extra));
             }
         }
-        candidates.into_iter().max_by_key(|x| x.0).map(|(_,mode,cost)|(mode,cost))
+        candidates
+            .into_iter()
+            .max_by_key(|x| x.0)
+            .map(|(_, mode, cost)| (mode, cost))
     }
 }
 
@@ -495,7 +581,9 @@ impl Delivery {
             r.pending[slot] = Some((stamp, i));
             r.slot[slot] = if r.phase == Phase::Cross && CROSS[i] {
                 r.challenger
-            } else { r.selected };
+            } else {
+                r.selected
+            };
             r.issued += 1;
             r.clocks = r.clocks.max(elapsed(stamp));
         } else {
@@ -511,36 +599,52 @@ impl Delivery {
         let n = CROSS.len() as u64;
         let deploy = available.saturating_sub(n + u64::from(eager));
         let clocks = r.clocks.saturating_mul(n).saturating_mul(2);
-        if r.inspectable && r.profiles.is_none() {
-            // Known at this point: two productive control submissions and
-            // admission of the alternate delivery. For each additional
-            // kernel use a whole observed host submission as a setup cost
-            // scenario. Actual inclusive setup is reported separately.
-            let new_kernels = (1 + u64::from(r.alternate_legal)) * 2 - 1;
-            let setup = r.submit_ns.saturating_mul(new_kernels);
-            let cost = setup.saturating_add(clocks).saturating_add(r.clocks.saturating_mul(2));
+        let join = if self.join_ns != 0 {
+            self.join_ns
+        } else {
+            r.span[0].max(r.span[1])
+        };
+        let candidate = r.candidate(interior,join);
+        if r.inspectable && candidate.is_none() {
+            let unseen = r.unseen(interior,join);
+            if unseen.is_empty() { return; }
+            // The first deployment alone has to pay for collecting the
+            // ranking data. If a complete table is too costly, collect only
+            // affordable entries. Every deferred mode can be priced again
+            // after the current comparison changes the evidence and horizon.
             let after_inspect = deploy.saturating_sub(1 + u64::from(eager));
-            let approved = r.submit_ns != 0 && passes(r.span,after_inspect,cost);
+            let fixed = clocks.saturating_add(r.clocks.saturating_mul(2))
+                .saturating_add(unseen[0].1);
+            let mut mask = 0;
+            let mut cost = fixed.saturating_add(r.submit_ns);
+            for (mode,_) in &unseen {
+                let next = mask | mode.bit();
+                let quotation = fixed.saturating_add(
+                    r.submit_ns.saturating_mul(u64::from(next.count_ones()))
+                );
+                if r.submit_ns == 0 || !passes(r.span,after_inspect,quotation) { break; }
+                mask = next;
+                cost = quotation;
+            }
             let (gain,charge) = offer(r.span,after_inspect,cost);
             self.registers.setup_offer = Some(serde_json::json!({
                 "scope":"profile_then_compare", "control_ns":r.span,
-                "max_submission_ns":r.submit_ns,"additional_kernels":new_kernels,
+                "max_submission_per_kernel_ns":r.submit_ns,
+                "unseen_kernels":unseen.len(), "requested_mask":mask,
+                "additional_kernels":mask.count_ones(),
                 "deployable_full_tiles":after_inspect,"expected_gain_ns":gain,
-                "expected_charge_ns":charge,"approved":approved,
+                "expected_charge_ns":charge,"approved":mask != 0,
             }));
-            if approved {
+            if mask != 0 {
+                r.inspect_mask = mask;
                 r.phase = Phase::Control;
-                return;
             }
-            // Independent unprofiled delivery remains available even when
-            // inspection would not pay for itself on the remaining work.
-            r.inspectable = false;
+            return;
         }
-        let join = if self.join_ns != 0 { self.join_ns } else { r.span[0].max(r.span[1]) };
-        let Some((candidate,extra)) = r.candidate(interior,join) else { return; };
+        let Some((candidate,extra)) = candidate else { return; };
         let cost = clocks.saturating_add(extra);
         let approved = passes(r.span, deploy, cost);
-        let (gain,charge) = offer(r.span,deploy,cost);
+        let (gain, charge) = offer(r.span, deploy, cost);
         self.offer = Some(serde_json::json!({
             "model": "empirical_timing_endpoints", "control_ns": r.span,
             "incumbent": r.selected.name(interior), "challenger": candidate.name(interior),
@@ -555,15 +659,24 @@ impl Delivery {
     }
 
     fn delivered(
-        &mut self,slot: usize,local: u64,winners: u32,available: u64,eager: bool,partition: bool,
+        &mut self,
+        slot: usize,
+        local: u64,
+        winners: u32,
+        available: u64,
+        eager: bool,
+        partition: bool,
     ) {
         let r = &mut self.round;
         if r.slot[slot].alternate {
             self.tiles += 1;
             self.local += local;
             self.winners += u64::from(winners);
+            r.claim_pending |= !partition && winners != 0;
         }
-        let Some((start,i)) = r.pending[slot].take() else { return; };
+        let Some((start, i)) = r.pending[slot].take() else {
+            return;
+        };
         let end = Instant::now();
         let ns = elapsed(start);
         r.clocks = r.clocks.max(elapsed(end));
@@ -571,17 +684,19 @@ impl Delivery {
             r.span[i] = ns;
             r.local_control += local;
             if i + 1 == SUPPORT {
-                self.propose(available,eager,partition);
+                self.propose(available, eager, partition);
             }
         } else if r.phase == Phase::Control {
-            self.propose(available,eager,partition);
+            self.propose(available, eager, partition);
         } else if r.phase == Phase::Cross {
             r.cross[i] = ns;
             if i + 1 == CROSS.len() {
                 let old = r.selected;
                 let next = r.challenger;
                 let promote = available != 0 && choose_challenger(r.cross);
-                if promote { r.selected = next; }
+                if promote {
+                    r.selected = next;
+                }
                 let evidence = serde_json::json!({
                     "scope": "issue_through_delivery_with_pipeline",
                     "control_ns": r.span,"abba_ns": r.cross,
@@ -601,8 +716,12 @@ impl Delivery {
                     self.registers.promotions += u64::from(promote);
                     self.registers.last_decision = Some(evidence);
                 }
-                r.span = if promote { [r.cross[1],r.cross[2]] } else { [r.cross[0],r.cross[3]] };
-                self.propose(available,eager,partition);
+                r.span = if promote {
+                    [r.cross[1], r.cross[2]]
+                } else {
+                    [r.cross[0], r.cross[3]]
+                };
+                self.propose(available, eager, partition);
             }
         }
     }
@@ -696,12 +815,14 @@ impl Dispatch {
             None
         };
         let register = unsafe {
-            libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_segmented_product_register_v1\0".as_ptr().cast())
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"mgbfs_segmented_product_register_v1\0".as_ptr().cast(),
+            )
         };
         (!symbol.is_null()).then(|| Self {
-            register: (!register.is_null()).then(|| unsafe {
-                std::mem::transmute::<*mut c_void,RegisterLaunch>(register)
-            }),
+            register: (!register.is_null())
+                .then(|| unsafe { std::mem::transmute::<*mut c_void, RegisterLaunch>(register) }),
             partition,
             schedule: (!schedule.is_null())
                 .then(|| unsafe { std::mem::transmute::<*mut c_void, ScheduleLaunch>(schedule) }),
@@ -820,10 +941,15 @@ impl Dispatch {
             self.claim.is_some() && claim.is_some()
         };
         let eligible = full > 0 && (legal || self.register.is_some());
-        let inspect = full > 0 && !calibration
-            && s.delivery.round.phase == Phase::Control && s.delivery.round.issued == 0;
-        let meter = full > 0 && !calibration && s.delivery.round.inspectable
-            && s.delivery.round.phase == Phase::Host && s.delivery.round.issued < SUPPORT;
+        let inspect = full > 0
+            && !calibration
+            && s.delivery.round.phase == Phase::Control
+            && s.delivery.round.issued == 0;
+        let meter = full > 0
+            && !calibration
+            && (legal || s.delivery.round.inspectable)
+            && s.delivery.round.phase == Phase::Host
+            && s.delivery.round.issued < SUPPORT;
         let (mode, calibration) = s.delivery.start(slot, eligible, calibration);
         let alternate = mode.alternate;
         let r = &s.round;
@@ -857,19 +983,41 @@ impl Dispatch {
         let mut info = PartitionInfo::default();
         let mut profiles = Profiles::default();
         let mut policy = RegisterPolicy {
-            inspect: if inspect { &mut profiles } else { std::ptr::null_mut() },
-            split: mode.split.into(), active: 0, workers: 0, reserved: 0,
+            inspect: if inspect {
+                &mut profiles
+            } else {
+                std::ptr::null_mut()
+            },
+            split: mode.split.into(),
+            active: 0,
+            workers: 0,
+            inspect_mask: if inspect { s.delivery.round.inspect_mask } else { 0 },
         };
         let setup = (meter || inspect).then(Instant::now);
         let status = if let Some(register_fn) = self.register {
-            let admissible = if partition {
+            let admissible = if partition || !legal {
                 std::ptr::null()
             } else {
-                claim.as_ref().map_or(std::ptr::null(), |c| c as *const Claim)
+                claim
+                    .as_ref()
+                    .map_or(std::ptr::null(), |c| c as *const Claim)
             };
             unsafe {
-                register_fn(product, ends, mixed.into(), scratch, bytes, rows, stream.ptr,
-                    &schedule, &mut geometry, admissible, alternate.into(), &mut info, &mut policy)
+                register_fn(
+                    product,
+                    ends,
+                    mixed.into(),
+                    scratch,
+                    bytes,
+                    rows,
+                    stream.ptr,
+                    &schedule,
+                    &mut geometry,
+                    admissible,
+                    alternate.into(),
+                    &mut info,
+                    &mut policy,
+                )
             }
         } else if let Some(partition_fn) = self.partition {
             unsafe {
@@ -946,6 +1094,7 @@ impl Dispatch {
             d.alternate_legal = if partition { info.eligible != 0 } else { legal };
             if meter {
                 d.submit_ns = d.submit_ns.max(submitted);
+                d.work(info,product,geometry.warp);
             }
         }
         let mut work = product.base.parents;
@@ -968,15 +1117,18 @@ impl Dispatch {
         }
         if self.register.is_some() {
             if mode.split {
-                work = work.checked_mul(product.generators).ok_or("SEGMENT_PACKET_PRODUCT_WORK_OVERFLOW")?;
+                work = work
+                    .checked_mul(product.generators)
+                    .ok_or("SEGMENT_PACKET_PRODUCT_WORK_OVERFLOW")?;
             }
             if policy.workers != work || policy.active != u32::from(mode.split) {
                 return Err("SEGMENT_PACKET_PRODUCT_LIFETIME_MISMATCH".into());
             }
             if inspect {
-                s.delivery.round.inspect(profiles,info,product);
+                s.delivery.round.inspect(profiles, submitted);
+                let collected = s.delivery.round.profiles;
                 let stats = &mut s.delivery.registers;
-                stats.last_profiles = Some(profiles);
+                stats.last_profiles = collected;
                 stats.setup_calls += 1;
                 stats.setup_ns = stats.setup_ns.saturating_add(submitted);
             }
@@ -1113,35 +1265,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_price_does_not_suppress_a_cheaper_delivery_comparison() {
-        let mut costly = Delivery::default();
-        costly.round.inspectable = true;
-        costly.round.alternate_legal = true;
-        costly.round.span = [100, 118];
-        costly.round.submit_ns = 100;
-        costly.propose(100, false, true);
-        assert!(costly.round.phase == Phase::Cross);
-        assert!(costly.round.challenger.alternate && !costly.round.challenger.split);
+    fn profile_price_can_admit_an_individual_query_and_reprice_the_rest() {
+        let mut d = Delivery::default();
+        d.round.inspectable = true;
+        d.round.alternate_legal = true;
+        d.round.span = [100, 118];
+        d.round.workers = [[64, 1024], [32, 512]];
+        d.round.submit_ns = 100;
+        d.propose(100, false, true);
+        assert!(d.round.phase == Phase::Fixed && d.round.inspect_mask == 0);
 
-        let mut affordable = Delivery::default();
-        affordable.round.inspectable = true;
-        affordable.round.alternate_legal = true;
-        affordable.round.span = [100, 118];
-        affordable.round.submit_ns = 1;
-        affordable.propose(100, false, true);
-        assert!(affordable.round.phase == Phase::Control);
+        d.round.submit_ns = 50;
+        d.propose(100, false, true);
+        let first = Mode { alternate: false, split: true };
+        assert!(d.round.phase == Phase::Control && d.round.inspect_mask == first.bit());
+        let mut profiles = Profiles::default();
+        profiles.mode[0][1].threads = 32;
+        d.round.inspect(profiles, 50);
+        d.propose(99, false, true);
+        assert!(d.round.phase == Phase::Cross && d.round.challenger == first);
+        // New unissued work and timings can pay for both deferred profiles.
+        d.round.span = [100, 154];
+        d.propose(95, false, true);
+        assert!(d.round.phase == Phase::Control);
+        assert_eq!(d.round.inspect_mask.count_ones(), 2);
+        assert_eq!(d.round.inspect_mask & first.bit(), 0);
+
+        // Legacy launchers must price a cold submission too.
+        let mut legacy = Delivery::default();
+        legacy.round.alternate_legal = true;
+        legacy.round.span = [100, 118];
+        legacy.round.submit_ns = 100;
+        legacy.propose(100, false, true);
+        assert!(legacy.round.phase == Phase::Fixed);
+        legacy.round.submit_ns = 50;
+        legacy.propose(100, false, true);
+        assert!(legacy.round.phase == Phase::Cross && legacy.round.challenger.alternate);
     }
 
     #[test]
     fn split_lifetime_remains_eligible_without_partition_scratch() {
         let g = Geometry {
-            sm: 2, compact_active: 2, threads: 64, blocks: 4,
+            sm: 2,
+            compact_active: 2,
+            threads: 64,
+            blocks: 4,
             ..Geometry::default()
         };
         let mut d = Delivery::default();
         d.round.span = [100, 118];
         d.round.profiles = Some(Profiles {
-            mode: [[g, Geometry { regs: 42, ..g }], [Geometry::default(); 2]]
+            mode: [[g, Geometry { regs: 42, ..g }], [Geometry::default(); 2]],
         });
         d.round.workers = [[64, 1024], [0, 0]];
         d.propose(100, false, true);
