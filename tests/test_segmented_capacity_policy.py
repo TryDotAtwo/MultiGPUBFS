@@ -30,7 +30,7 @@ def test_expired_startup_budget_does_not_start_optional_admission(monkeypatch):
 def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
             capacity_loss=False, bitmap=False, slow_baseline=False, use_cache=False, free_bytes=100000, very_short=False, include_inventory=True, invalid_queue_receipt=False, cached_bytes=0, pool_bytes=0, total_bytes=200000, reserve_bytes=1000,
             bounded=False, budget_seconds=None, preserve_implicit_bitmap_banks=False, timeout_first=False, trace=None,
-            pilot_limit=3, slowdown_limit=4.0, physical_memory=None, speed_by_call=None):
+            pilot_limit=3, slowdown_limit=4.0, physical_memory=None, speed_by_call=None, balanced=False):
     native = tmp_path / 'native'
     native.write_bytes(b'native test executable')
     graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1]], [0, 1, 2])
@@ -43,7 +43,7 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
         env['MGBFS_SEGMENT_OWNER_LANES'] = str(explicit_lane)
     if explicit_queue is not None:
         env['MGBFS_SEGMENT_QUEUE_CAP'] = str(explicit_queue)
-    env = _apply_memory_preset(env, backend, 'max_capacity')
+    env = _apply_memory_preset(env, backend, 'balanced' if balanced else 'max_capacity')
     inventory = [
         {'device': d, 'free_bytes': free_bytes, 'total_bytes': total_bytes,
          'cached_reusable_bytes': cached_bytes, 'pool_reusable_bytes': pool_bytes,
@@ -58,7 +58,7 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
     def pilot(graph, target, **kw):
         actual = kw['_native_env']
         lane = int(actual['MGBFS_SEGMENT_OWNER_LANES'])
-        queue = int(actual['MGBFS_SEGMENT_QUEUE_CAP'])
+        queue = int(actual.get('MGBFS_SEGMENT_QUEUE_CAP', 16384))
         calls.append((lane, queue))
         if trace is not None:
             trace.append((kw['memory_preset'], actual.get('MGBFS_SEGMENT_COMPACT_POS'),
@@ -78,6 +78,10 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
         if invalid_queue_receipt:
             receipts[1]['actual_queue_capacity'] = queue + 1
         depth = 2 if very_short and queue == 2048 else (4 if slow_baseline and queue == 2048 else (8 if slow_baseline or very_short else 4))
+        if balanced:
+            return dict(backend='EXPERIMENTAL_PERMUTATION_BITMAP' if bitmap else 'EXPERIMENTAL_SEGMENTED24',
+                        segment_memory_by_rank=receipts, layer_sizes=[1, 2, 2, 1, 0],
+                        layer_seconds=[speed]*4, status='COMPLETE', reason='EXHAUSTED')
         return {'backend': 'EXPERIMENTAL_PERMUTATION_BITMAP' if bitmap else 'EXPERIMENTAL_SEGMENTED24',
                 'segment_memory_by_rank': receipts,
                 'layer_sizes': [1] + [20000] * depth,
@@ -487,3 +491,11 @@ def test_balanced_anchor_and_fallback_drop_only_implicit_packet_transport():
     for selected in (autotune._profile_environment(explicit, fallback),
                      autotune._profile_environment(implicit, capacity)):
         assert [selected[key] for key in packet] == [explicit[key] for key in packet]
+
+
+@pytest.mark.parametrize('bitmap', [False, True])
+def test_balanced_stops_when_no_suffix_remains(tmp_path, bitmap):
+    result, calls, _ = measure(tmp_path, balanced=True, bitmap=bitmap)
+    assert len(calls) == 1
+    assert result['trial_decisions'][0]['reason'] == 'COLD_REFERENCE'
+    assert not result['measured']
