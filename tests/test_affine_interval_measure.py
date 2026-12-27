@@ -108,3 +108,54 @@ def test_peak_load_can_move_to_the_same_owner_in_both_directions():
     assert _logical_exposure(dict(basis_proof=proof)) == Fraction(4, 3)
     proof["proposed_measure"]["by_destination"] = (6, 3, 2)
     assert _logical_exposure(dict(basis_proof=proof)) is None
+
+
+@pytest.mark.parametrize("nodes", [(0, 0, 1, 1, 2), (0, 1, 0, 2, 1), (0, 1, 2, 3, 4)])
+def test_node_marginals_count_remote_preimages_only(nodes):
+    # The last map is singular, and its duplicate is a distinct label.
+    swap = (((0, 1), (1, 0)), (1, 2))
+    collapse = (((1, 0), (0, 0)), (0, 1))
+    graph = _action(3, 2, [swap, collapse, collapse])
+    n = len(set(nodes))
+    send, receive = [0]*n, [0]*n
+    cuts = (2, 4, 6, 8)
+    for x in range(graph.domain):
+        a, b = x % 3, x // 3
+        src = nodes[bisect_right(cuts, x)]
+        for y in ((b+1) % 3 + 3*((a+2) % 3), a+3, a+3):
+            dst = nodes[bisect_right(cuts, y)]
+            if src != dst:
+                send[src] += 1
+                receive[dst] += 1
+    result = interval_measure(graph, len(nodes), rank_nodes=nodes)
+    remote = result.pop("inter_node")
+    assert result == _oracle(graph, len(nodes))
+    assert remote["by_source"] == tuple(send)
+    assert remote["by_destination"] == tuple(receive)
+    assert remote["total"] == sum(send)
+
+
+
+def test_equal_value_layouts_do_not_introduce_avoidable_network_load(monkeypatch):
+    from multigpubfs import memory_admission, resident_route
+
+    def exposure(delta):
+        action = _action(2, 2, [(((1, 0), (0, 1)), delta)])
+        return interval_measure(action, 4, rank_nodes=("a", "a", "b", "b"))
+
+    local, remote = exposure((1, 0)), exposure((0, 1))
+    assert local["by_source"] == remote["by_source"]
+    proposals = {}
+    for key, measure in (("cross", remote), ("within", local)):
+        proof = dict(canonical_measure=local, proposed_measure=measure)
+        proposals[key] = dict(coordinate_proposal=dict(
+            model_target="AFFINE_INTERVAL_CROSSINGS", basis_proof=proof))
+    monkeypatch.setattr(memory_admission, "DENSE_LAYOUT_CONTROLS", dict.fromkeys(proposals, "base"))
+    monkeypatch.setattr(resident_route, "layout_probe_value", lambda *a, **k: dict(
+        probe=True, posteriors={"same": {"net_seconds": {"growth": 1.}}}))
+    base = dict(candidate="base", layer_sizes=[1], fixed_domain=dict(domain=4),
+                wall_seconds=1., native_seconds=1.)
+    evidence = dict(dense_plan_recipes=proposals)
+    selected, _ = resident_route.next_layout(evidence, proposals, {"base": base}, base, {}, 10.)
+    assert selected == "within"
+    assert evidence["resident_layout_offers"][0]["network_load_unbounded"]
