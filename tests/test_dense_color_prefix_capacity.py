@@ -110,7 +110,7 @@ def test_shared_coordinate_catalog_can_keep_only_grouped_two_bit_capacity(groupe
     # stub, as for live native admission. No 2**40-sized object is constructed.
     codec = policy.CYCLIC_PHASE_COORDINATES
     coordinates = SimpleNamespace(domain=2 * (1 << 40), encode=lambda _: 1)
-    graph = SimpleNamespace(start=(0,), state_elements=1)
+    graph = SimpleNamespace(start=(0,), state_elements=1, generator_count=1)
     caps = dict(color_caps(grouped=grouped), **{codec.capability: True})
     diagnostics = {}
     result = policy._coordinate_dense_catalog(

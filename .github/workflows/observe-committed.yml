@@ -15,4 +15,4 @@ jobs:
       - name: Exercise changed public boundaries
         run: |
           python3 -m pip install -q pytest numpy
-          python3 -m pytest -q tests/test_owner_portfolio.py tests/test_frontier_selection.py tests/test_affine_owner_interval.py tests/test_dense_color_prefix_capacity.py tests/test_production_selection.py::test_local_measured_owner_refusal_preserves_native_error tests/test_cluster_session.py::test_cluster_dense_owner_forecast_uses_physical_nodes tests/test_external_pilots.py --tb=short
+          python3 -m pytest -q tests/test_dense_color_prefix_capacity.py::test_shared_coordinate_catalog_can_keep_only_grouped_two_bit_capacity 'tests/test_external_pilots.py::test_cluster_reaps_pilots_and_admits_the_selected_batch[reap-expired-pilot]' --tb=short

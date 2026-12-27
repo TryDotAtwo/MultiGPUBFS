@@ -253,7 +253,9 @@ else:
     jobs = []
     try:
         for rank in range(2):
-            env = dict(os.environ, RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK="0", MASTER_ADDR="127.0.0.1",
+            # Exercise a declared RPC deadline below the stalled child and parent watchdog.
+            env = dict(os.environ, MGBFS_NATIVE_QUERY_SECONDS="3",
+                       RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK="0", MASTER_ADDR="127.0.0.1",
                        MASTER_PORT=str(port - 1), MGBFS_CONTROL_PORT=str(port), MGBFS_RUN_ID="pilot-fixture",
                        PILOT_FIXTURE_CASE=case, PILOT_FIXTURE_REPLAY_PORT=str(replay_port),
                        PYTHONPATH=os.pathsep.join((str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", ""))))
