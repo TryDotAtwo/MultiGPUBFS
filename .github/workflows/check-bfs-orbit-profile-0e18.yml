@@ -1,0 +1,43 @@
+name: Check orbit native clock and allocation ABI
+on:
+  push:
+    branches: ['validation/bfs-rotation-times-0e189a47a456']
+    paths:
+      - 'cuda/topspin_frontier.cu'
+      - 'cuda/topspin_frontier.h'
+      - '.github/workflows/check-bfs-orbit-profile-0e18.yml'
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned compiler and headers only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import ast, hashlib, urllib.request, subprocess
+          pins = ast.parse(Path('kaggle/library-owner/kernel.py').read_text())
+          components = next(ast.literal_eval(n.value) for n in pins.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'CUDA_COMPONENTS' for t in n.targets))
+          root = Path('/tmp/orbit-tools')
+          root.mkdir()
+          for name, version, digest in components:
+              if name not in ('cuda_nvcc', 'cuda_cccl', 'cuda_cudart'):
+                  continue
+              archive = root/f'{name}-linux-x86_64-{version}-archive.tar.xz'
+              url = f'https://developer.download.nvidia.com/compute/cuda/redist/{name}/linux-x86_64/{archive.name}'
+              urllib.request.urlretrieve(url, archive)
+              if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+                  raise ValueError(name)
+              subprocess.run(['tar','xf',archive,'--strip-components=1','-C',root],check=True)
+          PY
+      - name: Compile the actual orbit dispatch without GPU execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH=/tmp/orbit-tools/bin:$PATH
+          nvcc -std=c++17 --expt-relaxed-constexpr -arch=sm_86 -O0 -Xptxas=-O0 -Icuda -c cuda/topspin_frontier.cu -o /tmp/orbit.o
+          nm --defined-only /tmp/orbit.o | grep -E ' T mgbfs_(orbit_traverse_profile|topspin_traverse|rotation_traverse|dihedral_traverse)_'
