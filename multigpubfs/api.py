@@ -1041,9 +1041,8 @@ class BfsSession:
             graph = _normalize_graph(graph, start)
             preset = _preset(preset)
             output_contract = TraversalOutput.requested(save_all_states)
-            from .execution_selection import (
-                initial_selection_deadline, selection_budget_expired, selection_phase_deadline,
-            )
+            from .execution_selection import initial_selection_deadline, selection_budget_expired
+            from .process_control import profile_request_deadline
 
             selection_deadline = initial_selection_deadline(self._tune, max_seconds)
             allowed = {"memory_backend", "segment_strategy", "bitmap_pack4", "bitmap_frontier", "shards",
@@ -1054,6 +1053,7 @@ class BfsSession:
                                               or native_options.keys() - allowed):
                 raise ValueError("INVALID_TRAVERSAL_NATIVE_OPTIONS")
             manual = dict(native_options or {})
+            registry_deadline = None if manual else profile_request_deadline(selection_deadline, max_seconds)
             if {"topspin_frontier", "topspin_ring_capacity", "topspin_arena"} & manual.keys():
                 if save_all_states:
                     raise ValueError("STATE_ARCHIVE_REQUIRES_SEGMENTED_BACKEND")
@@ -1176,7 +1176,7 @@ class BfsSession:
                     settings["_release_idle_traversal"] = True
                 if save_all_states:
                     settings["save_all_states"] = True
-                settings["_selection_deadline"] = selection_deadline
+                settings["_selection_deadline"] = selection_deadline if manual else registry_deadline
                 report = cluster.traverse(self, graph, output, preset, max_seconds, **settings)
                 policy = {"preset": preset, "memory_backend": report["cluster_memory_backend"], "placement": "external_ranks"}
                 if "cluster_memory_selection_reason" in report:
@@ -1223,10 +1223,10 @@ class BfsSession:
             profile_status = None
             if save_all_states and (self._tune != "auto" or explicit_frontier_environment(env)):
                 registry = None
-            catalog = discovery_budget = None
+            catalog = None
             if registry is not None and registry["source"] is None:
-                catalog, discovery_budget = load_activated_catalog(
-                    registry, env, graph, startup_deadline=selection_deadline, save_all_states=save_all_states,
+                catalog = load_activated_catalog(
+                    registry, env, graph, startup_deadline=registry_deadline, save_all_states=save_all_states,
                 )
                 if catalog is None:
                     registry = None
@@ -1237,7 +1237,6 @@ class BfsSession:
                 capabilities = _require_memory_backend(native, env, "segmented24")
                 # The worker inventory is required for native memory admission.
                 inventory = startup_control(self._live_inventory, native, devices, env)
-                deadline = selection_phase_deadline(selection_deadline, 5 if discovery_budget is None else discovery_budget)
 
                 def hardware():
                     identity = local_profile_hardware(devices, env)
@@ -1248,7 +1247,7 @@ class BfsSession:
                     return [_archive_volume(Path(output).parent, env)] * len(devices)
 
                 recipe, profile_status = select_registry_recipe(
-                    registry, graph, preset, native, env, capabilities, deadline,
+                    registry, graph, preset, native, env, capabilities, registry_deadline,
                     hardware=hardware, inventory=lambda: inventory, packet_address=self._local_packet_address,
                     catalog=catalog, save_all_states=save_all_states, archive_volumes=archive_volumes,
                 )

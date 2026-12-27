@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,7 +14,7 @@ from .memory_admission import (BITMAP_MIXED_INTERVAL_ABI, BITMAP_MIXED_WIDE_ABI,
                                LOCAL_DIRECT_RANK_ENV, MIXED_INTERVAL_ENV, TraversalMemory, bounded_hash_available,
                                mixed_rank_requires_wide_abi)
 from .preset_policy import _PHYSICAL_BASELINE_TOLERANCE, maxmemory_slowdown_limit
-from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout, query
+from .process_control import ProfileBudgetExpired, profile_budget, profile_remaining, profile_response_timeout, query
 from .profile_registry import _MIXED_INTERVAL_LAYOUT
 
 
@@ -82,7 +81,7 @@ def _physical_gpu_slots(devices, env):
     if sys.platform != "linux":
         return None
     try:
-        hardware = run_hardware_probe(timeout=profile_timeout(1), env=env)
+        hardware = run_hardware_probe(timeout=profile_response_timeout(env), env=env)
         by_device = {row["logical_id"]: row["pci_bus_id"] for row in hardware["devices"]}
         physical = _system_info(["nvidia-smi", "--query-gpu=index,pci.bus_id,mig.mode.current", "--format=csv,noheader"])
         if physical.returncode:
@@ -482,7 +481,7 @@ def _load_catalog(spec, env):
         command.extend(("--", source))
     # Local files and the pinned cache may also be on a stalled filesystem.
     try:
-        result = subprocess.run(command, timeout=profile_timeout(5), capture_output=True)
+        result = subprocess.run(command, timeout=profile_response_timeout(env), capture_output=True)
     except subprocess.TimeoutExpired as error:
         raise ProfileBudgetExpired("REGISTRY_CATALOG_DEADLINE") from error
     if result.returncode:
@@ -508,24 +507,22 @@ def _explicit_catalog(spec, env):
 
 def load_activated_catalog(spec, env, graph, *, startup_deadline=None, save_all_states=False):
     """Read the saved default once, charging discovery to the optional phase."""
-    from .execution_selection import selection_phase_deadline
     from .profile_registry import _GEOMETRY_SCHEMA
 
-    deadline = selection_phase_deadline(startup_deadline, 5)
     catalog = None
     try:
-        with profile_budget(deadline):
-            profile_timeout(5)
+        with profile_budget(startup_deadline):
+            profile_remaining()
             candidate = _load_catalog(spec, env)
             if candidate is not None and candidate.get("schema", 0) >= _GEOMETRY_SCHEMA:
                 digest = graph.digest()
                 if any(entry["graph_digest"] == digest and ("archive" in entry) == save_all_states
                        for entry in candidate["entries"]):
-                    profile_timeout(5)
+                    profile_remaining()
                     catalog = candidate
     except (ProfileBudgetExpired, OSError, ValueError):
         pass
-    return catalog, max(0.0, deadline - time.monotonic())
+    return catalog
 
 
 def registry_output_refusal(save_all_states, catalog=None):
@@ -552,7 +549,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             if catalog is None:
                 catalog = (_explicit_catalog(spec, env) if spec["source"] is not None
                            else _load_catalog(spec, env))
-            profile_timeout(5)
+            profile_remaining()
             if catalog is None:
                 return None, None
             if "error" in catalog:
@@ -563,6 +560,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             if not catalog["entries"] or catalog["schema"] < _GEOMETRY_SCHEMA:
                 return None, status
             supported = hardware()
+            profile_remaining()
             if supported is None:
                 return None, status
             rank_inventory, devices, topology, drivers = supported
@@ -581,6 +579,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 for entry in catalog["entries"]
             )
             identity = runtime_identity(native, env, profile_nccl=True) if verify_nccl else runtime_identity(native, env)
+            profile_remaining()
             if verify_nccl and not identity.get(_NCCL_RUNTIME):
                 return None, status
             matches = matching_profiles(catalog, graph_digest, key, identity, save_all_states=save_all_states)
@@ -616,13 +615,12 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             ):
                 return None, status
 
-            remaining_probes = 3
             certified_full_history = None
 
             def admit(item):
-                nonlocal remaining_probes, status, certified_full_history
+                nonlocal status, certified_full_history
                 entry, arm, profile = item
-                profile_timeout(5)
+                profile_remaining()
                 if save_all_states:
                     from .cluster import _archive_replay_fits
 
@@ -661,24 +659,25 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 if refusal is not None:
                     status = {"status": refusal}
                     return None
-                remaining_probes -= 1
+                profile_remaining()
                 admission, refusal = _live_admit(
                     graph, native, planning, live_inventory, profile,
                     freeze_owner_cuts=rank_metadata is None, full_history=full_history, archive=save_all_states,
                 )
+                profile_remaining()
                 if refusal is not None:
                     status = {"status": refusal}
                     return None
                 return RegistryRecipe(memory, settings, profile, recipe_preset, admission, archive=save_all_states)
 
+            # A live refusal applies to one geometry. The finite catalog and
+            # the request deadline bound this search, not a count of refusals.
             # This is also the recipe a balanced request would launch for the
             # same matching context. Rejected arms cannot anchor the slowdown bound.
             for index, item in enumerate(candidates):
                 recipe = admit(item)
                 if recipe is not None:
                     break
-                if not remaining_probes:
-                    return None, status
             else:
                 return None, status
 
@@ -697,6 +696,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     historical_network = None
                 memory_candidates = []
                 for candidate in candidates[index:]:
+                    profile_remaining()
                     source, arm, profile = candidate
                     if (arm != "max_capacity" or source["capacity_verification"] != "LOWER_PHYSICAL_PEAK"
                             or profile["pressure_namespace"] != baseline_pressure):
@@ -718,10 +718,9 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     if item is baseline:
                         recipe = baseline_recipe
                         break
-                    if remaining_probes:
-                        recipe = admit(item)
-                        if recipe is not None:
-                            break
+                    recipe = admit(item)
+                    if recipe is not None:
+                        break
                 else:
                     return None, status
 
@@ -757,7 +756,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     "slowdown_limit": limit,
                 }
                 status["historical_network_by_rank"] = historical_network
-            profile_timeout(5)
+            profile_remaining()
             return recipe, status
     except ProfileBudgetExpired:
         return None, {"status": "REGISTRY_STARTUP_DEADLINE"}
