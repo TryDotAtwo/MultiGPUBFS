@@ -1,0 +1,25 @@
+name: Check affine interval layout
+on:
+  push:
+    branches:
+      - 'validation/bfs-affine-interval-e5bd4cdba845'
+permissions:
+  contents: read
+jobs:
+  rank-layout:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify labelled transitions and ownership on host
+        run: |
+          rustup toolchain install 1.75.0 --profile minimal --component rustfmt
+          cargo +1.75.0 test --locked -p mgbfs-runtime --lib rank_layout_
+      - name: Typecheck native CUDA route and capability negotiation
+        env:
+          MGBFS_CUDA_LIB_DIR: /tmp
+          MGBFS_CUDART_LIB_DIR: /tmp
+        run: cargo +1.75.0 check --locked -p mgbfs-cli --features cuda
+      - name: Show formatting of touched source
+        run: rustfmt +1.75.0 --edition 2021 --config skip_children=true --check crates/mgbfs-runtime/src/permutation_bitmap/affine_layout.rs crates/mgbfs-runtime/src/permutation_bitmap/affine.rs crates/mgbfs-runtime/src/segmented_distributed_native/arena.rs crates/mgbfs-cli/src/main.rs

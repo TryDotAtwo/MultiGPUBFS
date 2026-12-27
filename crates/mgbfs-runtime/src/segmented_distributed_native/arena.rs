@@ -470,6 +470,14 @@ impl SegmentedDistributedBfs {
                 };
             let affine_adapter = AffineRank::requested()?;
             let affine_layout = AffineRank::requested_layout()?;
+            // Use one snapshot for the layout proof and the actual wire protocol.
+            let mixed_rank_interval = match action_option("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL")
+                .as_deref()
+            {
+                Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                Ok("1") => true,
+                _ => return Err("BITMAP_MIXED_INTERVAL_OPTION_INVALID".into()),
+            };
             let affine_binary = AffineRank::binary_requested()?;
             let affine_sparse = AffineRank::sparse_requested()?;
             let residue_span = affine_adapter == Some("matrix-residue-span");
@@ -649,7 +657,7 @@ impl SegmentedDistributedBfs {
                     if !crate::segmented_strategy::bitmap_dense_affine_layout_abi_ready() {
                         return Err("BITMAP_AFFINE_LAYOUT_NATIVE_ABI_MISSING".into());
                     }
-                    affine = affine.with_layout(layout, p.world)?;
+                    affine = affine.with_route_layout(layout, p.world, mixed_rank_interval)?;
                 }
                 if affine.rank(&graph()?.start)? != 0 {
                     return Err("BITMAP_AFFINE_ORIGIN_PROOF".into());
@@ -983,52 +991,45 @@ impl SegmentedDistributedBfs {
                     Ok("2") => return Err("BITMAP_MIXED_INTERVAL_GENERATION_V2_GEOMETRY".into()),
                     _ => return Err("BITMAP_MIXED_INTERVAL_GENERATION_VERSION".into()),
                 };
-            let mixed_rank_interval = match action_option("MGBFS_SEGMENT_DENSE_MIXED_INTERVAL")
-                .as_deref()
-            {
-                Err(std::env::VarError::NotPresent) | Ok("0") => false,
-                Ok("1") => {
-                    if !crate::segmented_strategy::bitmap_dense_mixed_rank_interval_abi_ready() {
-                        return Err("BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING".into());
-                    }
-                    // V1 is the two-rank policy. V2 uses the existing multi-peer
-                    // scheduler after same-node agreement.
-                    let generation_supported = generation_transfer_rows == 0
-                        || ((p.world == 2 || interval_generation_v2)
-                            && crate::segmented_strategy::bitmap_dense_mixed_interval_generation_abi_ready());
-                    if !bitmap_mode
-                        || dense_fns.is_none()
-                        || strategy_code != SegmentStrategy::Atomic.code()
-                        || !p.compact_transport
-                        || !(2..=128).contains(&p.world)
-                        || local_rank
-                        || route_provenance
-                        || (save_all_states
-                            && (action_option("MGBFS_DENSE_COLOR_BITS").as_deref() != Ok("2")
-                                || !bitmap_dense_ranked_colors_archive_abi_ready()))
-                        || relative_order
-                        || owner_suffix.is_some()
-                        || page_code != 0
-                        || dense::adaptive_owner_swap()
-                        || !dense::owner_swap_depths().is_empty()
-                        || !generation_supported
-                        || !matches!(
-                            std::env::var("MGBFS_SEGMENT_DENSE_RANK_PREFILTER").as_deref(),
-                            Err(std::env::VarError::NotPresent) | Ok("0")
-                        )
-                        || !matches!(
-                            std::env::var("MGBFS_DENSE_XOR_PULL").as_deref(),
-                            Err(std::env::VarError::NotPresent) | Ok("0")
-                        )
-                    {
-                        return Err(
-                            "BITMAP_MIXED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into()
-                        );
-                    }
-                    true
+            if mixed_rank_interval {
+                if !crate::segmented_strategy::bitmap_dense_mixed_rank_interval_abi_ready() {
+                    return Err("BITMAP_MIXED_INTERVAL_NATIVE_ABI_MISSING".into());
                 }
-                _ => return Err("BITMAP_MIXED_INTERVAL_OPTION_INVALID".into()),
-            };
+                // V1 is the two-rank policy. V2 uses the existing multi-peer
+                // scheduler after same-node agreement.
+                let generation_supported = generation_transfer_rows == 0
+                    || ((p.world == 2 || interval_generation_v2)
+                        && crate::segmented_strategy::bitmap_dense_mixed_interval_generation_abi_ready());
+                if !bitmap_mode
+                    || dense_fns.is_none()
+                    || strategy_code != SegmentStrategy::Atomic.code()
+                    || !p.compact_transport
+                    || !(2..=128).contains(&p.world)
+                    || local_rank
+                    || route_provenance
+                    || (save_all_states
+                        && (action_option("MGBFS_DENSE_COLOR_BITS").as_deref() != Ok("2")
+                            || !bitmap_dense_ranked_colors_archive_abi_ready()))
+                    || relative_order
+                    || owner_suffix.is_some()
+                    || page_code != 0
+                    || dense::adaptive_owner_swap()
+                    || !dense::owner_swap_depths().is_empty()
+                    || !generation_supported
+                    || !matches!(
+                        std::env::var("MGBFS_SEGMENT_DENSE_RANK_PREFILTER").as_deref(),
+                        Err(std::env::VarError::NotPresent) | Ok("0")
+                    )
+                    || !matches!(
+                        std::env::var("MGBFS_DENSE_XOR_PULL").as_deref(),
+                        Err(std::env::VarError::NotPresent) | Ok("0")
+                    )
+                {
+                    return Err(
+                        "BITMAP_MIXED_INTERVAL_REQUIRES_COMPACT_DENSE_MIXED_PUSH".into()
+                    );
+                }
+            }
             if interval_generation_v2 && !mixed_rank_interval {
                 return Err("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_MIXED_INTERVAL".into());
             }
@@ -1272,7 +1273,6 @@ impl SegmentedDistributedBfs {
                 if mixed_rank_interval
                     && (save_all_states
                         || generation_transfer_rows != 0
-                        || affine_layout.is_some()
                         || affine_bitmap
                             .as_ref()
                             .is_some_and(|codec| codec.size() < u64::from(p.world)))
