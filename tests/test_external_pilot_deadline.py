@@ -229,7 +229,10 @@ def test_certified_external_portfolio_prices_fresh_rounds(tmp_path, monkeypatch,
     admission = dict(plan=plan, rank_plans=[plan, plan], owner_cuts=[0, 1 << 31, 1 << 32])
     # Coordinate both clocks used by the collective wrapper. The native
     # times below must elapse before the selector prices the extension.
-    now, launches, depths = [time.monotonic()], [], []
+    # Cross a binary exponent boundary on the first measured second.
+    # Subtraction then loses one representable tick of the start clock.
+    from math import inf, nextafter
+    now, launches, depths = [nextafter(1023., inf)], [], []
     read = lambda: now[0]
     monkeypatch.setattr(execution_selection, "monotonic", read)
     monkeypatch.setattr(distributed_launch, "time", SimpleNamespace(monotonic=read, perf_counter=read))
@@ -268,6 +271,7 @@ def test_certified_external_portfolio_prices_fresh_rounds(tmp_path, monkeypatch,
     if not timed_commits:
         assert launches == ["current", "packed"] and depths[0] == depths[1]
         evidence = result["evidence"]
+        assert evidence["attempts"][0]["raw_wall_seconds"] < evidence["attempts"][0]["wall_seconds"] == 1.
         decision = evidence["certified_replay"]
         assert not decision["probe"] and evidence["certified_final_depth"] == depths[0]
         assert decision["scenarios"]["barrier_and_input"]["net_seconds"] <= 0

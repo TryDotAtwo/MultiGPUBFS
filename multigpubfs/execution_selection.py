@@ -4385,7 +4385,18 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 attempt["native_stop_reason"] = reason
                 reason = "DEADLINE"
             complete = report.get("status") == "COMPLETE" and reason in _FULL_REASONS
-            attempt.update(reason=reason, wall_seconds=monotonic() - now, last_depth=len(sizes) - 1)
+            returned = monotonic()
+            elapsed = returned - now
+            native_duration = _seconds(report.get("bfs_seconds"))
+            # A fresh synchronous call contains its native interval. Only
+            # reconcile a discrepancy within endpoint representation error.
+            # Preserve the raw difference for audit and reject larger gaps
+            # as before. Cached traversals have no such containment relation.
+            if (previous is None and native_duration and 0 < elapsed < native_duration
+                    and native_duration - elapsed <= _clock_error(now, returned, native_duration)):
+                attempt["raw_wall_seconds"] = elapsed
+                elapsed = native_duration
+            attempt.update(reason=reason, wall_seconds=elapsed, last_depth=len(sizes) - 1)
             if not sizes or sizes[0] != 1 or any(type(size) is not int or size <= 0 for size in sizes):
                 raise RuntimeError("EXECUTION_PILOT_INVALID_LAYERS")
             _check_prefix(sizes, complete, known, cpu_full)
