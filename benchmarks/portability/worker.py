@@ -159,9 +159,17 @@ def main(mode, end):
     except Exception as failure:
         machine["failed_stage"] = stage
         machine["failure_type"] = type(failure).__name__
+        # The child may already have saved a verified result or diagnostic
+        # while the parent was waiting for monitoring or process cleanup.
+        saved = OUT / "comparison.json"
+        if saved.is_file():
+            for key, latest in json.loads(saved.read_text()).items():
+                if result[key]["status"] == "INTERRUPTED":
+                    result[key].update(latest)
         for row in result.values():
             if row["status"] == "INTERRUPTED":
-                row.update(status="ERROR", stage=stage, failure_type=type(failure).__name__)
+                row.setdefault("stage", stage)
+                row.update(status="ERROR", failure_type=type(failure).__name__)
         if isinstance(failure, subprocess.CalledProcessError):
             machine["stage_exit_code"] = failure.returncode
     record("hardware", machine)
