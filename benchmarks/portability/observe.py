@@ -7,7 +7,7 @@ public observation outside the temporary native work directory.
 from argparse import ArgumentParser
 from hashlib import sha256
 from importlib.metadata import version
-from math import factorial, isfinite
+from math import factorial, isfinite, prod
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter, time_ns
@@ -74,7 +74,30 @@ def perm_problem(n):
     return GraphDefinition.permutation(moves, root), (n,)
 
 
-PROBLEMS = {"flag": flag_problem, "perm": lambda: perm_problem(13), "wide": lambda: perm_problem(14)}
+def product_problem():
+    """Independent local generators and one simultaneous unit-cost move."""
+    from multigpubfs import GraphDefinition
+
+    widths = (6, 6, 6, 5)
+    root = list(range(sum(widths)))
+    joint = root.copy()
+    moves = []
+    offset = 0
+    for width in widths:
+        cycle = root.copy()
+        for i in range(width):
+            cycle[offset + i] = offset + (i + 1) % width
+        swap = root.copy()
+        for move in (swap, joint):
+            move[offset], move[offset + 1] = offset + 1, offset
+        moves.extend((cycle, swap))
+        offset += width
+    moves.append(joint)
+    return GraphDefinition.permutation(moves, root), widths
+
+
+PROBLEMS = {"flag": flag_problem, "perm": lambda: perm_problem(13),
+            "wide": lambda: perm_problem(14), "product": product_problem}
 
 
 def cayley_graph(definition):
@@ -121,6 +144,34 @@ def independent_oracle(name, facts):
         # give every coefficient over F_p and row elimination generates UT.
         return (tuple(flatten(identity(d))), children, canonical, p ** (d * (d-1) // 2),
                 "CONJUGATE_UNITRIANGULAR_TRANSVECTIONS")
+
+    if name == "product":
+        widths = facts
+        # Local rotations conjugate the private swap to every adjacent
+        # transposition. Inverses are positive powers, so directed words
+        # reach every tuple of block permutations. The shared label stays
+        # inside this group but costs one step instead of four.
+        root = tuple(tuple(range(width)) for width in widths)
+
+        def children(x):
+            swapped = tuple((b[1], b[0], *b[2:]) for b in x)
+            for i, block in enumerate(x):
+                yield x[:i] + (block[1:] + block[:1],) + x[i+1:]
+                yield x[:i] + (swapped[i],) + x[i+1:]
+            yield swapped
+
+        def canonical(x):
+            require(len(x) == sum(widths), "BAD_PRODUCT_WIDTH")
+            pieces, start = [], 0
+            for width, identity_block in zip(widths, root, strict=True):
+                block = tuple(v - start for v in x[start:start+width])
+                require(tuple(sorted(block)) == identity_block, "SAMPLE_OUTSIDE_PRODUCT")
+                pieces.append(block)
+                start += width
+            return tuple(pieces)
+
+        return (root, children, canonical, prod(map(factorial, widths)),
+                "PRIVATE_SYMMETRIC_FACTORS_WITH_SIMULTANEOUS_SWAP")
 
     (n,) = facts
     root = tuple(range(n))
