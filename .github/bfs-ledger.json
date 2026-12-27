@@ -9,11 +9,10 @@
     "mgbfs-52048340125-b5fcc5b587c6",
     "mgbfs-52048382708-4a5ea0ee7adc",
     "mgbfs-52049455173-87a1a82b21ff",
-    "mgbfs-52049461385-72ef919a4b50"
+    "mgbfs-52049461385-72ef919a4b50",
+    "mgbfs-52081531736-70974346dcae",
+    "mgbfs-52081564475-95a0c16158f5",
+    "mgbfs-52081597494-9856a001dce0"
   ],
-  "revision": "dd6bd01b49c380e8fad8fad9dc247d38a2e77ee1",
-  "contrast": {
-    "workers": 5,
-    "lease_seconds": 2880
-  }
+  "revision": "0481ace8a207052c8633d4615b28a68c6cef813b"
 }
