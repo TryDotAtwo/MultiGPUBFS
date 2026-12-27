@@ -1,24 +1,20 @@
 {
   "mode": "portability",
-  "parent": "457d2cae680cc13300c6874d0d513f536e952cd4",
-  "expires": 1798340085,
+  "parent": "3236be901c87923f121ccc05e4086d19c35e8011",
+  "expires": 1798340100,
   "source": "7fee1acb9045b3b34d926437b290053b51bb328b",
   "tag": "native-runtime-3a221c206aaa",
   "wheel": "multigpubfs-0.2.0.dev84-py3-none-any.whl",
   "wheel_sha256": "bc147994d8b1e975e80fa127f35b38c836419c2d15739741451210524f6e7fd6",
-  "gpus": 2,
+  "gpus": 3,
   "cases": [
-    "perm",
-    "flag"
+    "product"
   ],
-  "seconds": 720,
+  "seconds": 1200,
   "allowed_sm": [
     86
   ],
   "allocation_usd": "1",
-  "available_usd": "27.48",
-  "lease_seconds": 2820,
-  "retry_of": [
-    52043959197
-  ]
+  "available_usd": "26.48",
+  "lease_seconds": 2580
 }
