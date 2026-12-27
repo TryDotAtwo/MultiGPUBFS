@@ -268,6 +268,7 @@ def test_certified_external_portfolio_prices_fresh_rounds(tmp_path, monkeypatch,
     if not timed_commits:
         assert launches == ["current", "packed"] and depths[0] == depths[1]
         evidence = result["evidence"]
+        print("DETAIL", depths, {k:v for k,v in evidence.items() if k != "attempts"}, evidence["attempts"])
         decision = evidence["certified_replay"]
         assert not decision["probe"] and evidence["certified_final_depth"] == depths[0]
         assert decision["scenarios"]["barrier_and_input"]["net_seconds"] <= 0
