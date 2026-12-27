@@ -3308,7 +3308,7 @@ def test_public_memory_evidence_cannot_replace_capacity_receipt():
 
     b = receipt("balanced", 1, 100)
     assert compare_preset_runs(b, receipt("maxmemory", 10, 50))["status"] == "MEASURED_MEMORY_GAIN"
-    assert compare_preset_runs(b, receipt("maxmemory", 10, 51))["status"] == "SLOWDOWN_EXCEEDED"
+    assert compare_preset_runs(b, receipt("maxmemory", 10, 51))["status"] == "MEASURED_MEMORY_GAIN"
     assert compare_preset_runs(b, receipt("maxmemory", 1, 100))["status"] == "NO_MEMORY_GAIN"
     m = receipt("maxmemory", 2, 50)
     assert compare_preset_runs(dict(b, graph_digest="other"), m)["status"] == "UNVERIFIED"

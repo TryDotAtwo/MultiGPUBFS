@@ -99,7 +99,7 @@ def test_registry_cannot_export_archive_timings_as_counts(tmp_path):
                         tmp_path / "catalog.json", tmp_path / "evidence")
 
 
-def test_export_extended_limit_requires_guarded_peaks_and_transport_identity(tmp_path):
+def test_export_preserves_timing_independent_of_peak_and_transport(tmp_path):
     graph = GraphDefinition.permutation([[1, 0]], [0, 1])
     layers = [[[0, 1]], [[1, 0]]]
     baseline = _case(tmp_path / "balanced", graph, layers, seconds=1)
@@ -120,8 +120,7 @@ def test_export_extended_limit_requires_guarded_peaks_and_transport_identity(tmp
     with pytest.raises(ValueError, match="VRAM_BASELINE"):
         export([11], identity)
     for idle, runtime in ((None, identity), ([12, 10], identity), ([11, 10], RUNTIME)):
-        with pytest.raises(ValueError, match="CAPACITY_TOO_SLOW"):
-            export(idle, runtime)
+        assert export(idle, runtime)["profiles"]["max_capacity"]["bfs_seconds"] == 7
     entry = export([11, 10], identity)
     assert entry["profiles"]["max_capacity"]["baseline_vram_bytes_by_rank"] == [11, 10]
     verify_publication(catalog, evidence)
@@ -817,8 +816,7 @@ def test_full_terminal_witness_must_be_bound_when_either_layer_exceeds_sample(tm
     catalog, evidence = tmp_path / "catalog.json", tmp_path / "evidence"
     with pytest.raises(ValueError, match="TERMINAL_SETS"):
         export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, full, sampled, catalog, evidence)
-    with pytest.raises(ValueError, match="CAPACITY_TOO_SLOW"):
-        export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, full, slower, catalog, evidence)
+    assert export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, full, slower, catalog, evidence)["capacity_verification"] == "UNVERIFIED"
     assert export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, full, full, catalog, evidence)[
         "capacity_verification"] == "UNVERIFIED"
     witness = full / "terminal_states.json"

@@ -9,7 +9,7 @@ from .process_control import ProfileBudgetExpired, profile_budget, profile_timeo
 from .profile_cache import read_mapping as _read_profile_cache, write_mapping as _write_profile_cache
 from .profile_families import admission_geometry as _profile_geometry,selector_inputs
 
-_CAPACITY_POLICY = 'physical-gain-v3'
+_CAPACITY_POLICY = 'physical-gain-no-implicit-limit-v4'
 _PHYSICAL_FIELDS = ('physical_peak_bytes_by_rank','physical_baseline_bytes_by_rank',
  'physical_peak_scope','physical_devices_by_rank','physical_work_identity')
 
@@ -310,8 +310,8 @@ def _bounded_segmented_profile(pilots,limit):
  physical=[_capacity_peak_comparison(p,pilots[timing[3]])
            if automatic and (timing[2] or len(p['layer_seconds'])==depth) else None
            for p,timing in zip(pilots,timings)]
- limits=[comparison[2] if comparison is not None else 4.0 for comparison in physical] if automatic else [limit]*len(pilots)
- eligible=[i for i,(b,t,_,_) in enumerate(timings) if t<=limits[i]*b]
+ limits=[None if automatic else limit]*len(pilots)
+ eligible=[i for i,(b,t,_,_) in enumerate(timings) if automatic or t<=limit*b]
  priorities=_segmented_capacity_priorities(pilots)
  if automatic:
   # Estimated rows ignore shard skew and fragmentation. They cannot justify a
@@ -457,7 +457,7 @@ def choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_special
    if 'MGBFS_GENERIC_GENERATOR' in env:result['generator_backend']=env['MGBFS_GENERIC_GENERATOR']
    if skip_balanced_anchor:
     result.update(segment_runtime_preset='max_capacity',capacity_slowdown={
-     'status':'UNVERIFIED','reason':'MATCHED_PREFIX_UNAVAILABLE','limit':4.0 if capacity_slowdown_limit=='auto' else capacity_slowdown_limit})
+     'status':'UNVERIFIED','reason':'MATCHED_PREFIX_UNAVAILABLE','limit':None if capacity_slowdown_limit=='auto' else capacity_slowdown_limit})
    return result
 
 
@@ -494,7 +494,7 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
    if bounded_capacity:
     alternatives=[p for p in result.get('pilots',[]) if p['segment_runtime_preset']=='max_capacity']
     result.update(segment_runtime_preset='max_capacity',capacity_slowdown={
-      'status':'UNVERIFIED','reason':'MATCHED_PREFIX_UNAVAILABLE','limit':4.0 if capacity_slowdown_limit=='auto' else capacity_slowdown_limit})
+      'status':'UNVERIFIED','reason':'MATCHED_PREFIX_UNAVAILABLE','limit':None if capacity_slowdown_limit=='auto' else capacity_slowdown_limit})
     if alternatives:
      priorities=_segmented_capacity_priorities(alternatives)
      candidate=alternatives[max(range(len(alternatives)),key=priorities.__getitem__)]
@@ -593,11 +593,11 @@ def _choose_profile(graph,devices,capacity,max_seconds,native,env,*,allow_specia
         or (capacity_slowdown_limit=='auto' and (
             stored.get('policy')!=_CAPACITY_POLICY or stored.get('requested_limit')!='auto'
             or stored.get('physical_peak_status')!='MEASURED_COMPATIBLE'
-            or stored.get('limit') not in (4.0,10.0)))
+            or stored.get('limit') is not None))
         or (capacity_slowdown_limit!='auto' and stored.get('limit')!=capacity_slowdown_limit)
         or type(stored.get('observed_ratio')) not in (int,float)
-        or type(stored.get('limit')) not in (int,float)
-        or not 0<stored['observed_ratio']<=stored['limit']
+        or not 0<stored['observed_ratio']<float('inf')
+        or (capacity_slowdown_limit!='auto' and stored['observed_ratio']>capacity_slowdown_limit)
         or saved.get('segment_runtime_preset') not in ('balanced','max_capacity')):
      saved={}
    if saved.get('generator_backend')=='gemm' and not _gemm_hardware_available(inventory,selected):saved={}
