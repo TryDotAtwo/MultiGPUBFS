@@ -31,7 +31,10 @@ pub(crate) struct Choice {
 
 impl Choice {
     pub(crate) fn fixed(filtered: bool) -> Self {
-        Self { filtered, stamp: None }
+        Self {
+            filtered,
+            stamp: None,
+        }
     }
 
     pub(crate) fn sampled(self) -> bool {
@@ -73,7 +76,10 @@ impl Work {
     }
 
     fn same_peers(&self, other: &Self) -> bool {
-        self.remote.iter().map(|p| p.0).eq(other.remote.iter().map(|p| p.0))
+        self.remote
+            .iter()
+            .map(|p| p.0)
+            .eq(other.remote.iter().map(|p| p.0))
     }
 
     // For a common nonnegative setup and nonnegative marginal local and
@@ -89,7 +95,11 @@ impl Work {
         if self.local != 0 {
             scale = scale.min(other.local as f64 / self.local as f64);
         }
-        let known = if self.remote.len() == 1 { other.removed } else { 0 };
+        let known = if self.remote.len() == 1 {
+            other.removed
+        } else {
+            0
+        };
         for ((_, a), (_, b)) in self.remote.iter().zip(&other.remote) {
             scale = scale.min((b + known) as f64 / *a as f64);
         }
@@ -149,18 +159,26 @@ impl Offer {
     // in both orders needs (2,0), then the posterior mean gap is half the
     // span. Each of the two B tiles risks a positive loss span/4. In addition
     // reserve one observed cold-control latency for the unseen first launch.
-    fn initial(samples: &[Sample], tiles: u64, overhead: f64) -> Option<Self> {
-        let [a,b] = samples else { return None };
-        if !a.work.same_peers(&b.work) ||
-           !(a.work.possible_duplicates() || b.work.possible_duplicates()) {
+    fn initial(samples: &[Sample], tiles: u64, overhead: f64, review: f64) -> Option<Self> {
+        let [a, b] = samples else { return None };
+        if !a.work.same_peers(&b.work)
+            || !(a.work.possible_duplicates() || b.work.possible_duplicates())
+        {
             return None;
         }
-        let span = a.service.abs_diff(b.service).min(a.elapsed.abs_diff(b.elapsed)) as f64;
+        let span = a
+            .service
+            .abs_diff(b.service)
+            .min(a.elapsed.abs_diff(b.elapsed)) as f64;
         let outcomes = (CONTROL + 1) as f64;
-        let value = span / (outcomes * outcomes * CONTROL as f64);
+        let value = (span / CONTROL as f64 - review).max(0.0) / (outcomes * outcomes);
         let risk = span / CONTROL as f64;
-        Some(Self::new("empirical_control_endpoints", tiles, value,
-            overhead + risk + a.elapsed.max(b.elapsed) as f64))
+        Some(Self::new(
+            "empirical_control_endpoints",
+            tiles,
+            value,
+            overhead + risk + a.elapsed.max(b.elapsed) as f64,
+        ))
     }
 }
 
@@ -199,24 +217,41 @@ impl Posterior {
     fn next(&self, tiles: u64, overhead: f64) -> Offer {
         let count = self.count();
         let per_order = count / PAIRS as f64;
-        let current = self.advantage().max(0.0);
+        let filtering = self.advantage() > 0.0;
         let mut posterior = 0.0;
         for i in 0..self.n.len() {
-            if self.n[i] == 0 { continue; }
+            if self.n[i] == 0 {
+                continue;
+            }
             for j in 0..self.n.len() {
-                if self.n[j] == 0 { continue; }
-                let weight = self.n[i] as f64 / count *
-                    ((self.n[j] + u64::from(i == j)) as f64 / (count + 1.0));
+                if self.n[j] == 0 {
+                    continue;
+                }
+                let weight = self.n[i] as f64 / count
+                    * ((self.n[j] + u64::from(i == j)) as f64 / (count + 1.0));
                 let ab = self.by_order[0] + self.sums[i] / self.n[i] as f64;
                 let ba = self.by_order[1] + self.sums[j] / self.n[j] as f64;
-                posterior += weight * ab.min(ba).max(0.0) / (per_order + 1.0);
+                // Reprice both decisions on the very same posterior.
+                // A different forecast for the same winner is worth
+                // nothing: observing it cannot improve the action.
+                let delta = ab.min(ba) / (per_order + 1.0);
+                let switch_gain = if filtering { -delta } else { delta };
+                posterior += weight * switch_gain.max(0.0);
             }
         }
         // The planned comparison runs two tiles on each route. Charge
         // the two on the other route for their observed positive regret.
-        let risk = if current > 0.0 { self.sums[1] } else { -self.sums[0] };
-        Offer::new("paired_retirement_bootstrap", tiles, posterior - current,
-            overhead + PAIRS as f64 * risk / count)
+        let risk = if filtering {
+            self.sums[1]
+        } else {
+            -self.sums[0]
+        };
+        Offer::new(
+            "paired_retirement_bootstrap",
+            tiles,
+            posterior,
+            overhead + PAIRS as f64 * risk / count,
+        )
     }
 }
 
@@ -229,6 +264,7 @@ struct Comparison {
     issue_to_retirement_ns: [u64; CROSS.len()],
     paired_saving_ns: [f64; PAIRS],
     removed_rows: u64,
+    deployment_review_ns: u64,
     order_mean_lower_ns: f64,
     remaining_unissued_full_tiles: u64,
     accepted: bool,
@@ -236,13 +272,16 @@ struct Comparison {
 
 #[derive(Default)]
 struct Scope {
-    incumbent: Option<Incumbent>,
+    context: Option<(u64, u32, Incumbent)>,
+    peers: Vec<u32>,
     fixed: bool,
     selected: bool,
     issued: usize,
     tiles: u64,
     lag: u64,
-    host_ns: u64,
+    issue_ns: u64,
+    capture_ns: u64,
+    retire_ns: u64,
     pending: VecDeque<Pending>,
     samples: Vec<Sample>,
     prior: Option<Instant>,
@@ -262,6 +301,7 @@ pub(crate) struct AutoSenderPrefilter {
     unresolved: u64,
     observed: u64,
     deferred: u64,
+    changed_peers: u64,
     applied_layers: u64,
     filtered_layers: u64,
     filtered_waves: u64,
@@ -271,12 +311,17 @@ pub(crate) struct AutoSenderPrefilter {
 }
 
 fn nanos(start: Instant, end: Instant) -> u64 {
-    end.saturating_duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64
+    end.saturating_duration_since(start)
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 impl AutoSenderPrefilter {
     pub(crate) fn new(link_override_ns_per_kib: Option<u64>) -> Self {
-        Self { link_override_ns_per_kib, ..Default::default() }
+        Self {
+            link_override_ns_per_kib,
+            ..Default::default()
+        }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -285,17 +330,30 @@ impl AutoSenderPrefilter {
 
     // Called at issuance, including speculative issuance. A later policy
     // decision cannot change which kernel produced a prefetched tile.
-    pub(crate) fn choose(&mut self, epoch: u64, batch: u32, full: u64, incumbent: Incumbent) -> Choice {
-        if full == 0 { return Choice::default(); }
-        if self.scope.incumbent != Some(incumbent) {
+    pub(crate) fn choose(
+        &mut self,
+        epoch: u64,
+        batch: u32,
+        full: u64,
+        incumbent: Incumbent,
+    ) -> Choice {
+        if full == 0 {
+            return Choice::default();
+        }
+        let context = (epoch, batch, incumbent);
+        if self.scope.context != Some(context) {
             self.reset();
-            self.scope.incumbent = Some(incumbent);
+            self.scope.context = Some(context);
         }
         if self.scope.fixed {
             return Choice::fixed(self.scope.selected);
         }
         let start = Instant::now();
-        let target = if self.scope.comparing { CROSS.len() } else { CONTROL };
+        let target = if self.scope.comparing {
+            CROSS.len()
+        } else {
+            CONTROL
+        };
         if self.scope.samples.len() == target {
             self.decide(epoch, batch, full);
         }
@@ -322,10 +380,13 @@ impl AutoSenderPrefilter {
         };
         scope.issued += 1;
         let issued_at = Instant::now();
-        scope.host_ns = scope.host_ns.max(nanos(start, issued_at));
+        scope.issue_ns = scope.issue_ns.max(nanos(start, issued_at));
         Choice {
             filtered,
-            stamp: Some(Stamp { start: issued_at, issue: scope.tiles }),
+            stamp: Some(Stamp {
+                start: issued_at,
+                issue: scope.tiles,
+            }),
         }
     }
 
@@ -335,38 +396,53 @@ impl AutoSenderPrefilter {
         s.issued = 0;
         let rows = std::mem::take(&mut s.samples);
         let deploy = full.saturating_sub((CROSS.len() as u64).saturating_add(s.lag));
-        let overhead = s.host_ns as f64 * CROSS.len() as f64;
+        let overhead = (s.issue_ns as f64 + s.capture_ns as f64 + s.retire_ns as f64)
+            * CROSS.len() as f64;
         if !s.comparing {
-            self.offer = Offer::initial(&rows, deploy, overhead);
+            self.offer = Offer::initial(&rows, deploy, overhead, s.capture_ns as f64);
+            if self.offer.is_some() {
+                s.peers = rows[0].work.remote.iter().map(|entry| entry.0).collect();
+            }
         } else {
-            let [a,b,c,d] = rows.as_slice() else { unreachable!() };
+            let [a, b, c, d] = rows.as_slice() else {
+                unreachable!()
+            };
             // Both directions have to compare the same physical links.
-            if !rows.iter().all(|r| a.work.same_peers(&r.work)) {
+            if !rows.iter().all(|r| r.work.remote.iter().map(|entry| entry.0).eq(s.peers.iter().copied())) {
                 self.unmatched += 1;
+                s.selected = false;
+                self.offer = None;
                 return;
             }
-            let (Some(ab), Some(ba)) = (a.saving(b),d.saving(c)) else {
+            let (Some(ab), Some(ba)) = (a.saving(b), d.saving(c)) else {
                 self.unresolved += 1;
+                s.selected = false;
+                self.offer = None;
                 return;
             };
             self.compared += 1;
             let removed = b.work.removed + c.work.removed;
-            let gaps = [ab,ba];
-            s.posterior.update(gaps,removed);
+            // Production checks the active peers. Use the largest measured
+            // capture cost (which also builds the sample) as its price scenario.
+            let gaps = [ab, ba].map(|saving| saving - s.capture_ns as f64);
+            s.posterior.update(gaps, removed);
             let gain = s.posterior.advantage();
             s.selected = s.posterior.removed != 0 && gain > 0.0;
             self.comparison = Some(Comparison {
-                epoch, batch, incumbent: s.incumbent.unwrap(),
-                service_ns: [a.service,b.service,c.service,d.service],
-                issue_to_retirement_ns: [a.elapsed,b.elapsed,c.elapsed,d.elapsed],
+                epoch,
+                batch,
+                incumbent: s.context.unwrap().2,
+                service_ns: [a.service, b.service, c.service, d.service],
+                issue_to_retirement_ns: [a.elapsed, b.elapsed, c.elapsed, d.elapsed],
                 paired_saving_ns: gaps,
                 removed_rows: removed,
+                deployment_review_ns: s.capture_ns,
                 order_mean_lower_ns: gain,
                 remaining_unissued_full_tiles: full,
                 accepted: s.selected,
             });
             // No demonstrated filtering action, no projected filtering gain.
-            self.offer = (s.posterior.removed != 0).then(|| s.posterior.next(deploy,overhead));
+            self.offer = (s.posterior.removed != 0).then(|| s.posterior.next(deploy, overhead));
         }
         if self.offer.is_some_and(|offer| offer.approved) {
             self.trials += 1;
@@ -375,45 +451,96 @@ impl AutoSenderPrefilter {
         }
     }
 
-    pub(crate) fn delivered(&mut self, choice: Choice, work: Work, last: Option<PacketId>, started: Instant) {
-        let Some(stamp) = choice.stamp else { return; };
+    // Exact identities have exactly one physical queue. Keeping one
+    // representative therefore preserves the set of active peers, even
+    // when many rows were filtered. Ignore a different fan-out from here
+    // on. Already issued tiles retain their original decisions.
+    pub(crate) fn deployed(&mut self, peers: impl Iterator<Item=u32>) {
         let s = &mut self.scope;
-        if s.fixed { return; }
-        s.pending.push_back(Pending {
-            stamp, work, last, delivered: Instant::now()
+        if !s.selected { return; }
+        let mut previous = None;
+        let unique = peers.filter(|&peer| {
+            let new = previous != Some(peer);
+            previous = Some(peer);
+            new
         });
-        if last.is_some() { self.deferred += 1; }
-        self.complete_ready(started);
+        if !unique.eq(s.peers.iter().copied()) {
+            s.selected = false;
+            s.fixed = true;
+            s.pending.clear();
+            self.changed_peers += 1;
+        }
+    }
+
+    pub(crate) fn delivered(
+        &mut self,
+        choice: Choice,
+        work: Work,
+        last: Option<PacketId>,
+        started: Instant,
+    ) {
+        let Some(stamp) = choice.stamp else {
+            return;
+        };
+        let s = &mut self.scope;
+        if s.fixed {
+            return;
+        }
+        s.pending.push_back(Pending {
+            stamp,
+            work,
+            last,
+            delivered: started,
+        });
+        if last.is_some() {
+            self.deferred += 1;
+        }
+        self.complete_ready();
+        let s = &mut self.scope;
+        s.capture_ns = s.capture_ns.max(nanos(started, Instant::now()));
     }
 
     pub(crate) fn retired(&mut self, id: PacketId) {
-        let Some(row) = self.scope.pending.front_mut() else { return; };
-        if row.last != Some(id) { return; }
+        let Some(row) = self.scope.pending.front_mut() else {
+            return;
+        };
+        if row.last != Some(id) {
+            return;
+        }
         let started = Instant::now();
         row.last = None;
         row.delivered = started;
-        self.complete_ready(started);
+        self.complete_ready();
+        let s = &mut self.scope;
+        s.retire_ns = s.retire_ns.max(nanos(started, Instant::now()));
     }
 
-    fn complete_ready(&mut self, started: Instant) {
+    fn complete_ready(&mut self) {
         let s = &mut self.scope;
         while s.pending.front().is_some_and(|row| row.last.is_none()) {
             let row = s.pending.pop_front().unwrap();
             let elapsed = nanos(row.stamp.start, row.delivered);
-            let from = s.prior.map_or(row.stamp.start, |prev| prev.max(row.stamp.start));
-            let service = nanos(from,row.delivered);
+            let from = s
+                .prior
+                .map_or(row.stamp.start, |prev| prev.max(row.stamp.start));
+            let service = nanos(from, row.delivered);
             if service == 0 || elapsed == 0 {
                 self.unresolved += 1;
                 s.fixed = true;
+                s.selected = false;
+                self.offer = None;
                 s.pending.clear();
                 break;
             }
             s.prior = Some(row.delivered);
             s.lag = s.lag.max(s.tiles.saturating_sub(row.stamp.issue));
-            s.samples.push(Sample { work: row.work, elapsed, service });
+            s.samples.push(Sample {
+                work: row.work,
+                elapsed,
+                service,
+            });
             self.observed += 1;
         }
-        s.host_ns = s.host_ns.max(nanos(started,Instant::now()));
     }
 
     // Only the owner of the committed layer may contribute counters
@@ -439,7 +566,7 @@ impl AutoSenderPrefilter {
             "trial_attempts": self.trials, "trials": self.trials,
             "comparable_trials": self.compared, "unmatched_peer_trials": self.unmatched,
             "unresolved_samples": self.unresolved, "observed_tiles": self.observed,
-            "deferred_until_last_tx": self.deferred,
+            "deferred_until_last_tx": self.deferred, "changed_deployment_peers": self.changed_peers,
             "active_after_last_commit": false, "accepted_batch": null,
             "committed_filtered_layers": self.filtered_layers,
             "committed_filtered_waves": self.filtered_waves,
@@ -465,7 +592,11 @@ mod tests {
         let mut work = Work::default();
         work.add_queue(peer, 11 - removed as u32);
         work.removed = removed;
-        Sample { elapsed: ns, service: ns, work }
+        Sample {
+            elapsed: ns,
+            service: ns,
+            work,
+        }
     }
 
     #[test]
@@ -474,10 +605,10 @@ mod tests {
         let mut s = AutoSenderPrefilter::new(None);
         // No fixed row gate. This batch has 11 rows and duplicates can survive.
         let submit = |s: &mut AutoSenderPrefilter| {
-            s.scope.incumbent = Some(route);
-            s.scope.samples = vec![sample(1000, 7, 0),sample(2000, 7, 0)];
+            s.scope.context = Some((1,11,route));
+            s.scope.samples = vec![sample(1000, 7, 0), sample(2000, 7, 0)];
             s.scope.issued = CONTROL;
-            s.scope.host_ns = 10;
+            s.scope.issue_ns = 10;
         };
         submit(&mut s);
         s.scope.lag = 2;
@@ -496,23 +627,30 @@ mod tests {
         // cannot be relabeled as a production removal after the decision.
         let lookahead = s.choose(1, 11, 196, route);
         s.scope.samples = vec![
-            sample(1800, 7, 0),sample(1100, 7, 1),sample(1200, 7, 1),sample(1700, 7, 0)
+            sample(1800, 7, 0),
+            sample(1100, 7, 1),
+            sample(1200, 7, 1),
+            sample(1700, 7, 0),
         ];
         let selected = s.choose(1, 11, 195, route);
         assert!(selected.filtered && !selected.sampled());
         assert!(!lookahead.filtered && !lookahead.sampled());
-        assert_eq!(s.committed_policy_removed_rows,0);
+        s.deployed([7,7].into_iter());
+        assert!(s.choose(1,11,194,route).filtered);
+        s.deployed([7,8].into_iter());
+        assert!(!s.choose(1,11,193,route).filtered);
+        assert_eq!(s.committed_policy_removed_rows, 0);
         s.commit(1, 3, true, 1);
-        assert_eq!(s.committed_policy_removed_rows,1);
-        assert_eq!(s.first_removal,Some(1));
+        assert_eq!(s.committed_policy_removed_rows, 1);
+        assert_eq!(s.first_removal, Some(1));
         assert!(!s.choose(2, 11, 195, route).filtered);
     }
 
     #[test]
     fn sender_prefilter_does_not_price_missing_peers_or_cheaper_input_as_savings() {
-        let a = sample(1000,3,0);
-        assert!(a.saving(&sample(200,2,4)).is_none());
-        let mut b = sample(800,3,1);
+        let a = sample(1000, 3, 0);
+        assert!(a.saving(&sample(200, 2, 4)).is_none());
+        let mut b = sample(800, 3, 1);
         b.work.remote[0].1 = 7;
         assert!(a.saving(&b).unwrap() < 0.0);
         b.work.remote[0].1 = 10;
@@ -532,31 +670,35 @@ mod tests {
         let mut s = AutoSenderPrefilter::new(None);
         let route = ("radix", Some(64));
         let issue = s.choose(8, 11, 100, route);
-        s.delivered(issue, sample(500,5,0).work, Some((8,9)), Instant::now());
-        s.retired((8,8));
-        s.retired((7,9));
+        s.delivered(issue, sample(500, 5, 0).work, Some((8, 9)), Instant::now());
+        s.retired((8, 8));
+        s.retired((7, 9));
         assert_eq!(s.scope.pending.len(), 1);
         assert!(s.scope.samples.is_empty());
-        s.retired((8,9));
+        s.retired((8, 9));
         assert!(s.scope.pending.is_empty());
-        assert_eq!(s.observed,1);
+        assert_eq!(s.observed, 1);
         let next = s.choose(8, 11, 99, route);
-        s.delivered(next, sample(500,5,0).work, Some((8,10)), Instant::now());
+        s.delivered(next, sample(500, 5, 0).work, Some((8, 10)), Instant::now());
         s.reset();
-        s.retired((8,10));
+        s.retired((8, 10));
         assert!(s.scope.samples.is_empty());
-        assert_eq!(s.observed,1);
-        assert_eq!(s.trials,0);
+        assert_eq!(s.observed, 1);
+        assert_eq!(s.trials, 0);
     }
 
     #[test]
     fn sender_prefilter_reprices_disagreement_without_a_retry_limit() {
+        let mut unanimous = Posterior::default();
+        unanimous.update([700.0, 500.0], 2);
+        // Re-estimating an unchanged winner has zero decision value.
+        assert_eq!(unanimous.next(u64::MAX, 0.0).expected_gain_ns, 0.0);
         let mut p = Posterior::default();
-        p.update([900.0,-100.0], 1);
+        p.update([900.0, -100.0], 1);
         assert!(p.advantage() < 0.0);
         assert!(!p.next(1, 1000.0).approved);
         assert!(p.next(1000, 1000.0).approved);
-        p.update([600.0,800.0], 2);
+        p.update([600.0, 800.0], 2);
         assert!(p.advantage() > 0.0);
         assert!(!p.next(0, 0.0).approved);
     }

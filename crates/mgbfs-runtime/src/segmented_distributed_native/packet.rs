@@ -13,7 +13,9 @@ use crate::segmented_packet_transport::{
     PACKET_DEADLINE, PACKET_LINEAGE_DISK_FULL, PACKET_LINEAGE_IO, PACKET_LINEAGE_LIMIT,
     REMOTE_FAILURE, SHARD_DESCRIPTOR_BYTES,
 };
-use crate::segmented_strategy::sender_prefilter::{AutoSenderPrefilter, Choice as FilterChoice, Work as FilterWork};
+use crate::segmented_strategy::sender_prefilter::{
+    AutoSenderPrefilter, Choice as FilterChoice, Work as FilterWork,
+};
 use crate::segmented_strategy::{generation_rate_sample, MIN_GENERATION_TIMED_PARENTS};
 use mgbfs_core::Result;
 use mgbfs_cuda::ffi::{
@@ -2904,10 +2906,16 @@ impl PacketRuntime {
     }
 
     pub(super) fn diagnostics(&self, producer_queue_bytes: usize) -> serde_json::Value {
-        let rank_prefilter_auto = self.auto_prefilter.as_ref()
-            .filter(|_| self.config.rank_prefilter_enabled()).map(AutoSenderPrefilter::diagnostics);
-        let wide_sender_filter_auto = self.auto_prefilter.as_ref()
-            .filter(|_| self.config.wide_sender_filter_enabled()).map(AutoSenderPrefilter::diagnostics);
+        let rank_prefilter_auto = self
+            .auto_prefilter
+            .as_ref()
+            .filter(|_| self.config.rank_prefilter_enabled())
+            .map(AutoSenderPrefilter::diagnostics);
+        let wide_sender_filter_auto = self
+            .auto_prefilter
+            .as_ref()
+            .filter(|_| self.config.wide_sender_filter_enabled())
+            .map(AutoSenderPrefilter::diagnostics);
         let transport = serde_json::json!({
             "protocol": if self.receive.is_some() { "nccl_compact_credit_v2" } else { "nccl_compact_credit_v1" },
             "packet_scope": "peer",
@@ -3165,13 +3173,24 @@ impl PacketRuntime {
     }
 
     fn observe_sender_filter(
-        &mut self, choice: FilterChoice, spans: &[RouteSpan], rank: u32, shards: u32,
-        local: u64, removed: u32, sequence: u64,
+        &mut self,
+        choice: FilterChoice,
+        spans: &[RouteSpan],
+        rank: u32,
+        shards: u32,
+        local: u64,
+        removed: u32,
+        sequence: u64,
     ) {
+        let Some(auto) = &mut self.auto_prefilter else {
+            return;
+        };
         if !choice.sampled() {
+            if choice.filtered {
+                auto.deployed(spans.iter().map(|s| s.queue / shards).filter(|&peer| peer != rank));
+            }
             return;
         }
-        let Some(auto) = &mut self.auto_prefilter else { return; };
         let started = Instant::now();
         let mut work = FilterWork::default();
         work.local = local;
@@ -3187,10 +3206,14 @@ impl PacketRuntime {
         // The carousel offers and retires in FIFO order. The back is this
         // tile's final packet if still outstanding. With synchronous TX the
         // final packet has already retired when delivery returns.
-        let last = self.carousel.as_ref()
+        let last = self
+            .carousel
+            .as_ref()
             .and_then(|tx| tx.queue.back())
             .map(|slot| slot.packet)
-            .filter(|p| remote && p.depth == self.epoch && p.sequence.checked_add(1) == Some(sequence))
+            .filter(|p| {
+                remote && p.depth == self.epoch && p.sequence.checked_add(1) == Some(sequence)
+            })
             .map(|p| (p.depth, p.sequence));
         auto.delivered(choice, work, last, started);
     }
@@ -3211,11 +3234,16 @@ impl PacketRuntime {
             );
         }
         if let Some(auto) = &mut self.auto_prefilter {
-            auto.commit(source_depth, layer.filtered_waves, layer.policy_filter_used,
-                layer.policy_removed_rows);
+            auto.commit(
+                source_depth,
+                layer.filtered_waves,
+                layer.policy_filter_used,
+                layer.policy_removed_rows,
+            );
         }
-        // Checkpoint j follows expansion of source j-1. Retain the selector's
-        // bounded 64-layer horizon, even for an unlimited production run.
+        // transport_evidence._wide_sender_checkpoints consumes exactly
+        // min(expanded_depths, _PILOT_DEPTH) + 1 entries. This reporting
+        // format never caps the selector's available work.
         if source_depth < 64 {
             let removed = self.wide_sender_filter_removed;
             let raw = self.sent_rows.checked_add(removed);
@@ -5076,10 +5104,23 @@ impl SegmentedDistributedBfs {
                     Some(prefetch) => prefetch,
                     None => {
                         let choice = transport.choose_sender_filter(
-                            fixed_filter, cursor, range.end, *batch, timer.is_some(), full_samples.as_ref());
+                            fixed_filter,
+                            cursor,
+                            range.end,
+                            *batch,
+                            timer.is_some(),
+                            full_samples.as_ref(),
+                        );
                         self.start_packet_route_from(
-                            transport, 0, *range, cursor, *batch, received,
-                            timer.or(sample.and(timing.as_ref())), choice.filtered, future,
+                            transport,
+                            0,
+                            *range,
+                            cursor,
+                            *batch,
+                            received,
+                            timer.or(sample.and(timing.as_ref())),
+                            choice.filtered,
+                            future,
                         )?;
                         (0, choice)
                     }
@@ -5096,7 +5137,13 @@ impl SegmentedDistributedBfs {
                     // copy before the host consumes this tile. Its event covers only
                     // this tile's metadata.
                     next_choice = transport.choose_sender_filter(
-                        fixed_filter, next_cursor, range.end, *batch, false, full_samples.as_ref());
+                        fixed_filter,
+                        next_cursor,
+                        range.end,
+                        *batch,
+                        false,
+                        full_samples.as_ref(),
+                    );
                     self.start_packet_route_from(
                         transport,
                         next_slot,
@@ -5230,7 +5277,13 @@ impl SegmentedDistributedBfs {
                 if transport.route_lookahead && issue_next {
                     if !eager_route {
                         next_choice = transport.choose_sender_filter(
-                            fixed_filter, next_cursor, range.end, *batch, false, full_samples.as_ref());
+                            fixed_filter,
+                            next_cursor,
+                            range.end,
+                            *batch,
+                            false,
+                            full_samples.as_ref(),
+                        );
                         self.start_packet_route_from(
                             transport,
                             next_slot,
@@ -5326,7 +5379,8 @@ impl SegmentedDistributedBfs {
                     stop,
                 )?;
                 transport.observe_sender_filter(
-                    choice, spans, rank, p.shards, local_rows, removed, sequence);
+                    choice, spans, rank, p.shards, local_rows, removed, sequence,
+                );
                 if let Some(dispatch) = transport.product_launch.as_ref().filter(|_| !filtered) {
                     let remaining = (range.end - next_cursor) / u64::from(*batch);
                     dispatch.delivered(
