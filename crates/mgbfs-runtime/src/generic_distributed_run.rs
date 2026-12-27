@@ -832,6 +832,7 @@ fn admit(
     let route_generators = effective_graph.generator_count() as u32;
     let mut path_queue_admission = None;
     let (mut rank_plans, owner_cuts) = if sorted {
+        let lanes = sorted_lanes(shards)?;
         if inventory
             .iter()
             .all(|v| v.get("local_sorted_plan").is_some())
@@ -852,6 +853,7 @@ fn admit(
                     || p.state_bytes != state_bytes
                     || p.history_layers != history_layers
                     || p.history_algorithm != "SORTED_RUNS"
+                    || lanes.is_some_and(|count| p.owner_lanes != count)
                     || p.device_bytes > budget
                     || requested.map_or(false, |v| p.capacity != v)
                     || batch.map_or(false, |v| p.batch != v)
@@ -881,20 +883,14 @@ fn admit(
             };
             (plans, cuts)
         } else {
-            let lanes = std::env::var("MGBFS_GENERIC_OWNER_LANES")
-                .ok()
-                .map(|v| v.parse::<u32>().map_err(|_| "SORTED_OWNER_LANES"))
-                .transpose()?
-                .unwrap_or(shards.min(4));
             let upper = requested
                 .map(u64::from)
                 .or_else(|| crate::generic_memory::state_space_bound(g));
-            let mut plans = Vec::new();
-            for (&device, item) in devices.iter().zip(&inventory) {
+            let price = |device: u32, item: &serde_json::Value, width| {
                 let slots = item["sm_count"]
                     .as_u64()
                     .and_then(|sm| sm.checked_mul(item["threads_per_sm"].as_u64()?));
-                plans.push(Plan::sorted_for_inventory(
+                Plan::sorted_for_inventory(
                     g,
                     device as i32,
                     devices.len() as u32,
@@ -903,11 +899,15 @@ fn admit(
                     item["free_bytes"].as_u64().unwrap(),
                     upper,
                     state_bytes,
-                    batch,
+                    width,
                     history_layers,
                     lanes,
                     slots,
-                )?);
+                )
+            };
+            let mut plans = Vec::new();
+            for (&device, item) in devices.iter().zip(&inventory) {
+                plans.push(price(device, item, batch)?);
             }
             let common = plans.iter().map(|p| p.batch).min().unwrap();
             if let Some(wanted) = batch {
@@ -916,19 +916,7 @@ fn admit(
                 }
             }
             for ((p, &device), item) in plans.iter_mut().zip(&devices).zip(&inventory) {
-                *p = Plan::automatic_sorted_for_graph(
-                    g,
-                    device as i32,
-                    devices.len() as u32,
-                    shards,
-                    graph_bytes(g),
-                    item["free_bytes"].as_u64().unwrap(),
-                    upper,
-                    state_bytes,
-                    common,
-                    history_layers,
-                    lanes,
-                )?;
+                *p = price(device, item, Some(common))?;
                 if requested.map_or(false, |v| p.capacity != v) {
                     return Err("REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION".into());
                 }
@@ -1227,6 +1215,19 @@ fn plan_weighted_dense_owners(
         .map_err(|_| "DENSE_BITMAP_NO_VRAM")?;
     Ok((intervals.ends().to_vec(), rotation))
 }
+fn sorted_lanes(shards: u32) -> Result<Option<u32>> {
+    match std::env::var("MGBFS_GENERIC_OWNER_LANES") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|&count| (1..=shards).contains(&count))
+            .map(Some)
+            .ok_or_else(|| "SORTED_OWNER_LANES".into()),
+        Err(_) => Err("SORTED_OWNER_LANES".into()),
+    }
+}
+
 // The mandatory local argument and optional global argument use the same
 // spelling for automatic sorted sizing. Keep other modes' numeric grammar.
 fn graph_batch(arg: Option<&String>) -> Result<Option<u32>> {
@@ -1278,11 +1279,7 @@ pub fn local_plan(args: &[String]) -> Result<serde_json::Value> {
     })?;
     let free =
         free as u64 + crate::session_cache::reusable_bytes() + crate::generic_pool::available()?;
-    let lanes = std::env::var("MGBFS_GENERIC_OWNER_LANES")
-        .ok()
-        .map(|v| v.parse::<u32>().map_err(|_| "SORTED_OWNER_LANES"))
-        .transpose()?
-        .unwrap_or(shards.min(4));
+    let lanes = sorted_lanes(shards)?;
     let upper = requested
         .map(u64::from)
         .or_else(|| crate::generic_memory::state_space_bound(&g));

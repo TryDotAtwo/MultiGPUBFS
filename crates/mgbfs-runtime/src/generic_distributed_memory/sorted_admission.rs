@@ -7,6 +7,27 @@
 
 use mgbfs_core::Result;
 
+/// Unmeasured startup only. The native origin pass visits world * queue
+/// rows per shard, including padding. Among widths preserving the chosen
+/// history and batch, use the fewest lanes exposing one nominal thread
+/// wave, or as much of it as fits. Streams serialize shards modulo the
+/// lane count. A measured/explicit plan can use any width up to shards,
+/// including a larger width for overlapping carries or load imbalance.
+pub(super) fn seed_lanes(
+    shards: u32,
+    origin_rows: u64,
+    thread_slots: Option<u64>,
+    lane_bytes: u64,
+    spare_bytes: u64,
+) -> Result<u32> {
+    if shards == 0 || origin_rows == 0 || lane_bytes == 0 {
+        return Err("SORTED_OWNER_GEOMETRY".into());
+    }
+    let extra = (spare_bytes / lane_bytes).min(u64::from(shards - 1));
+    let wave = thread_slots.unwrap_or_default().div_ceil(origin_rows).max(1);
+    Ok(wave.min(1 + extra) as u32)
+}
+
 /// Largest admitted integer on a feasible prefix. Repeated values and
 /// discontinuous upward steps are allowed. A hardware-informed first
 /// query only orders the search; neither side is excluded without a test.
@@ -86,7 +107,29 @@ pub(super) fn choose(
 
 #[cfg(test)]
 mod tests {
-    use super::choose;
+    use super::{choose, seed_lanes};
+
+    #[test]
+    fn plan_preserves_non_power_of_two_lanes_up_to_the_shard_count() {
+        use super::super::GenericDistributedMemoryPlan as Plan;
+        let base = Plan::new(4, 2, 17, 1000, 20, 3, 100).unwrap();
+        let plan = base.clone().with_sorted_admission(11, 100, 128 << 20).unwrap();
+        assert_eq!(plan.owner_lanes, 11);
+        plan.validate(3).unwrap();
+        assert!(base.clone().with_sorted_admission(17, 100, 128 << 20).is_ok());
+        assert!(base.with_sorted_admission(18, 100, 128 << 20).is_err());
+    }
+
+    #[test]
+    fn one_wave_preserves_history_and_spends_only_spare_lane_bytes() {
+        // No device name, power-of-two stream count, or global lane cap.
+        let n = |slots, spare| seed_lanes(17, 100, slots, 16, spare).unwrap();
+        assert_eq!(n(Some(1001), 160), 11);
+        assert_eq!(n(Some(1001), 159), 10);
+        assert_eq!(n(Some(1001), 0), 1);
+        assert_eq!(n(None, u64::MAX), 1);
+        assert_eq!(n(Some(u64::MAX), u64::MAX), 17);
+    }
 
     #[test]
     fn frontier_matches_all_discrete_pairs_with_rounded_queues_and_history_pools() {

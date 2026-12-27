@@ -64,7 +64,14 @@ fn run() -> mgbfs_core::Result<()> {
         a.get(10).map(|v| v.parse::<u32>().unwrap()).unwrap_or(1),
     )?;
     let plan = if std::env::var("MGBFS_GENERIC_HISTORY").as_deref() == Ok("sorted") {
-        plan.with_sorted_for_graph(&graph, rank as i32, shards.min(4))?
+        // This fixed-geometry test requests one stream per shard unless
+        // the caller supplies a particular shared-lane arrangement.
+        let lanes = std::env::var("MGBFS_GENERIC_OWNER_LANES")
+            .ok()
+            .map(|raw| raw.parse::<u32>().map_err(|_| "SORTED_OWNER_LANES"))
+            .transpose()?
+            .unwrap_or(shards);
+        plan.with_sorted_for_graph(&graph, rank as i32, lanes)?
     } else {
         plan
     };

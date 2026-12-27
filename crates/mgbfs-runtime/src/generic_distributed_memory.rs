@@ -1362,7 +1362,6 @@ impl GenericDistributedMemoryPlan {
         if self.history_algorithm != "HASH"
             || lanes == 0
             || lanes > self.shards
-            || lanes > 8
             || owner_bytes == 0
             || driver_bytes
                 < (128u64 << 20)
@@ -1400,6 +1399,17 @@ impl GenericDistributedMemoryPlan {
         device: i32,
         lanes: u32,
     ) -> Result<Self> {
+        self.priced_sorted_for_graph(graph, device, lanes)
+            .map(|(plan, _)| plan)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn priced_sorted_for_graph(
+        self,
+        graph: &mgbfs_core::graph_definition::GraphDefinitionV2,
+        device: i32,
+        lanes: u32,
+    ) -> Result<(Self, u64)> {
         use crate::generic_sorted_native::{Input, OwnerShape};
         use mgbfs_core::graph_definition::GraphAction;
         if graph.start.len() != self.elements as usize {
@@ -1433,7 +1443,8 @@ impl GenericDistributedMemoryPlan {
         let shape = OwnerShape::query(&input, self.capacity, self.history_layers, lanes, device)?;
         let reserve =
             (128u64 << 20).max(u64::from(self.shards) * u64::from(self.history_layers) * 65536);
-        self.with_sorted_admission(lanes, shape.allocated_bytes as u64, reserve)
+        let plan = self.with_sorted_admission(lanes, shape.allocated_bytes as u64, reserve)?;
+        Ok((plan, shape.lane_bytes))
     }
     #[cfg(feature = "cuda")]
     pub fn automatic_sorted_for_graph(
@@ -1460,7 +1471,7 @@ impl GenericDistributedMemoryPlan {
             bytes,
             Some(batch_target),
             banks,
-            lanes,
+            Some(lanes),
             None,
         )
     }
@@ -1477,7 +1488,7 @@ impl GenericDistributedMemoryPlan {
         bytes: u32,
         batch: Option<u32>,
         banks: u32,
-        lanes: u32,
+        requested_lanes: Option<u32>,
         thread_slots: Option<u64>,
     ) -> Result<Self> {
         let budget = free
@@ -1491,7 +1502,10 @@ impl GenericDistributedMemoryPlan {
                 MAX_ARENA_CAPACITY
             })) as u32;
         let generators = graph.generator_count() as u32;
-        let candidate = |capacity: u32, width: u32| -> Result<Self> {
+        // Only one lane is mandatory. Protect an explicit lane count, or
+        // choose history and parent width before spending memory on overlap.
+        let lanes = requested_lanes.unwrap_or(1);
+        let candidate = |capacity: u32, width: u32, count: u32| -> Result<(Self, u64)> {
             let base = Self::with_storage_history(
                 graph.start.len() as u32,
                 world,
@@ -1510,7 +1524,7 @@ impl GenericDistributedMemoryPlan {
             {
                 return Err("GENERIC_QUEUE_INDEX_RANGE".into());
             }
-            base.with_sorted_for_graph(graph, device, lanes)
+            base.priced_sorted_for_graph(graph, device, count)
         };
         // One nominal generation wave is an ordering hint, never a limit.
         // Actual occupancy and skew need a running kernel to be observed.
@@ -1526,8 +1540,8 @@ impl GenericDistributedMemoryPlan {
             if 2 * u64::from(capacity).next_power_of_two() > i32::MAX as u64 {
                 return Ok(false);
             }
-            match candidate(capacity, width) {
-                Ok(plan) => Ok(plan.device_bytes <= budget),
+            match candidate(capacity, width, lanes) {
+                Ok((plan, _)) => Ok(plan.device_bytes <= budget),
                 Err(error)
                     if matches!(
                         error.as_str(),
@@ -1555,9 +1569,24 @@ impl GenericDistributedMemoryPlan {
         )?;
         // Re-price the selected, integer shape. Never interpolate across
         // queue rounding, power-of-two run pools or an opaque CUB workspace.
-        let plan = candidate(capacity, width)?;
-        if plan.device_bytes > budget {
-            return Err("SORTED_ADMISSION_NO_CAPACITY".into());
+        let (mut plan, lane_bytes) = candidate(capacity, width, lanes)?;
+        let spare = budget
+            .checked_sub(plan.device_bytes)
+            .ok_or("SORTED_ADMISSION_NO_CAPACITY")?;
+        if requested_lanes.is_none() {
+            let count = sorted_admission::seed_lanes(
+                shards,
+                u64::from(world) * u64::from(plan.queue_capacity),
+                thread_slots,
+                lane_bytes,
+                spare,
+            )?;
+            if count != lanes {
+                plan = candidate(capacity, width, count)?.0;
+                if plan.device_bytes > budget {
+                    return Err("SORTED_ADMISSION_NO_CAPACITY".into());
+                }
+            }
         }
         Ok(plan)
     }

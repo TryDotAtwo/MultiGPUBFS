@@ -1,4 +1,4 @@
-name: Sorted owners check
+name: Sorted owner check
 on:
   push:
     branches: ['validation/bfs-sorted-lanes-8f842b169633-check']
@@ -11,6 +11,24 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: |
-          git grep -nE 'OWNER_LANES|owner_lanes|SortedOwner|SORTED_OWNER_GEOMETRY|SORTED_PLAN_ADMISSION|owner_streams|OWNER_STREAMS' -- 'crates/*.rs' 'multigpubfs/*.py' 'cuda/*' 'tests/*.py' 'docs/*.md' | cut -c1-260
-          git grep -nE 'max.*lane|lanes.*8|lane.*[<>].*8' -- 'crates/mgbfs-runtime/src/generic*' 'cuda/generic_sorted*' | cut -c1-260
+      - name: Compare Rust formatting with the submitted source
+        run: |
+          python3 - <<'PY'
+          import subprocess, json, difflib, pathlib
+          files = {"gm2":"crates/mgbfs-runtime/src/generic_distributed_memory.rs","gr2":"crates/mgbfs-runtime/src/generic_distributed_run.rs","sortedcode2":"crates/mgbfs-runtime/src/generic_distributed_memory/sorted_admission.rs","gns2":"crates/mgbfs-runtime/src/generic_sorted_native.rs","exgate2":"crates/mgbfs-runtime/examples/generic_distributed_gate.rs"}
+          for key, path in files.items():
+              f = pathlib.Path(path)
+              old = f.read_text().splitlines(True)
+              subprocess.run(["rustfmt", "--edition", "2021", "--config", "skip_children=true", path],check=True)
+              new = f.read_text().splitlines(True)
+              for tag,i,j,k,l in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+                  if tag != "equal":
+                      print("FMT", json.dumps([key,i,j,new[k:l]]))
+          PY
+      - name: CPU frontier and CUDA feature type check
+        env:
+          MGBFS_CUDA_LIB_DIR: /tmp
+          MGBFS_CUDART_LIB_DIR: /tmp
+        run: |
+          cargo test --locked -p mgbfs-runtime --lib sorted_admission
+          cargo check --locked -p mgbfs-runtime --features cuda --example generic_distributed_gate

@@ -357,6 +357,7 @@ struct Lane {
 pub(crate) struct OwnerShape {
     pub allocated_bytes: usize,
     pub lanes: u32,
+    pub lane_bytes: u64,
     pub banks: u32,
     regions: u32,
     classes: u32,
@@ -382,7 +383,6 @@ impl OwnerShape {
             || ![1, 3].contains(&banks)
             || lanes == 0
             || lanes > input.shards
-            || lanes > 8
         {
             return Err("SORTED_OWNER_GEOMETRY".into());
         }
@@ -442,6 +442,7 @@ impl OwnerShape {
         Ok(Self {
             allocated_bytes: usize::try_from(allocated).map_err(|_| "SORTED_OWNER_BYTES")?,
             lanes,
+            lane_bytes,
             banks,
             regions: regions as u32,
             classes,
