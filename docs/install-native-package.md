@@ -12,15 +12,23 @@ with Python 3.11 and a CPU CayleyPy graph.
 python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0+cpu"
 ```
 
-## dev90 universal package
+## dev91 universal package
 
 Use the [pinned command](../README.md#run) on every node. The
-[selector revision](https://github.com/TryDotAtwo/MultiGPUBFS/commit/034112e298c5a91103f2ef0a92a95d02a40f1be0)
+[selector revision](https://github.com/TryDotAtwo/MultiGPUBFS/commit/692caf4d900916c81c01e743fea0eb77016bcf00)
 uses the same universal native components as dev89. The
-[release check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52121116924)
+[release check](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52129188273)
 resolved all supported targets to a shared executable and CUDA library,
 checked the packaged selector sources and verified the downloaded wheel digest.
-This check covers packaging. The [single-device traversal](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52099903185)
+This check covers packaging. GPU completion with dev91 remains unverified.
+The [five-device dev90 attempt](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52121206492)
+hit its pilot deadline before returning a traversal. In dev91, matched timing
+blocks support a conditional upper estimate of the value of switching plans.
+A potentially reusable complete answer keeps its opportunity to finish.
+The production reserve covers the measured prefix and one more expansion
+at projected prices. It does not guarantee the remaining traversal will fit.
+
+ The [single-device traversal](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52099903185)
 used dev89. Its timings describe that run only.
 
 ## dev77 preview
@@ -546,7 +554,7 @@ built without Pack4 is not a replacement for the complete production bundle.
 ## Published native component identity
 
 An ordinary source installation resolves the installed component index for the
-allocated GPUs. In dev90 every supported target resolves to the same
+allocated GPUs. In dev91 every supported target resolves to the same
 CLI and CUDA library. Historical indexes may contain dedicated pairs.
 The package verifies shared runtime files by checksum.
 The installed package metadata and resolved native manifest

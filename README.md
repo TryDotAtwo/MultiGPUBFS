@@ -4,10 +4,11 @@ Exact breadth-first traversal on NVIDIA GPUs for implicit Cayley graphs and supp
 
 ## Run
 
-The [dev90 wheel](docs/install-native-package.md#dev90-universal-package)
+The [dev91 wheel](docs/install-native-package.md#dev91-universal-package)
 uses one native runtime for all supported targets. The selector prices
 optional storage and decoding experiments from comparable observations
-in the current call.
+in the current call. It budgets deeper comparisons using observed prefix costs,
+frontier growth bounds and the cost of replaying control runs.
 
 On Linux x86_64, use a fresh Python 3.10+ environment. The wheel
 includes the Python selector and a component index. The first native
@@ -17,7 +18,7 @@ If only MultiGPUBFS needs CUDA, [install CPU PyTorch first](docs/install-native-
 Otherwise pip may download a separate CUDA stack for CayleyPy.
 
 ```bash
-python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-universal-20261227-r52098307262/multigpubfs-0.2.0.dev90-py3-none-any.whl#sha256=a42b4c460307cf1c7b311718058e3c504bb6cbcfce3bdfaf3e252a74ddad83c2"
+python -m pip install "multigpubfs[cayleypy] @ https://github.com/TryDotAtwo/MultiGPUBFS/releases/download/native-runtime-universal-20261227-r52098307262/multigpubfs-0.2.0.dev91-py3-none-any.whl#sha256=4dfe216e41eb88b90a13061ff6849bf712d1d00b4d156ab1ec4da6fea87d3b2d"
 ```
 
 For `nearest` and `window`, replace `[cayleypy]` with `[cayleypy,search]`
