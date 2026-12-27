@@ -507,13 +507,20 @@ def storage_candidates(requests, preset, env, *, explore=False):
 def rotation_execution_candidates(graph, max_seconds, preset, env):
     requests = automatic_requests(graph, max_seconds, env, explore_coordinates=True)
     candidates = {}
-    for index, coordinates in enumerate(requests):
-        for request in storage_candidates((coordinates,), preset, env, explore=index == 0):
+    from itertools import zip_longest
+    streams = [storage_candidates((item,), preset, env, explore=True) for item in requests]
+    for ordinal, variants in enumerate(zip_longest(*streams)):
+        for index, request in enumerate(variants):
+            if request is None:
+                continue
+            decode = request.get("rotation_adjacent_moves") and "MGBFS_ORBIT_DIRECT_STEPS" not in env
+            # Keep the original key for the preset’s default decoded variant.
             width = request.get("orbit_storage_bits", 3)
-            candidates[f"rotation_dense_{index}_{width}bit"] = request
-        if coordinates.get("rotation_adjacent_moves") and "MGBFS_ORBIT_DIRECT_STEPS" not in env:
-            request = next(storage_candidates((coordinates,), preset, env))
-            candidates[f"rotation_dense_{index}_decoded"] = dict(request, rotation_direct_steps=False)
+            key = f"rotation_dense_{index}_{width}bit"
+            candidates[key] = request
+            if decode:
+                alias = f"{key}_decoded" if ordinal else f"rotation_dense_{index}_decoded"
+                candidates[alias] = dict(request, rotation_direct_steps=False)
     return candidates
 
 
