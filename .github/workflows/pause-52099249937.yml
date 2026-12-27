@@ -1,0 +1,42 @@
+name: Pause BFS run 52099249937
+on:
+  push:
+    branches: ['codex/prime-orders-delivery']
+    paths: [.github/workflows/pause-52099249937.yml]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.actor == github.repository_owner
+    environment: bfs-remote
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Stop only the active BFS lease and retain cleanup
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          from scripts.vast_bfs.provider import API, VAST, owned
+          import os,time
+          api=API(VAST,os.environ['VAST_API_KEY'])
+          end=time.time()+180
+          label='mgbfs-52099249937-14b647024bd4'
+          row=owned(api,label,end)
+          if not row:
+              print("PHASE absent")
+              quit()
+          key=row['id']
+          api.call(f"v0/instances/{key}/",end,"PUT",{"state":"stopped"})
+          while True:
+              row=owned(api,label,end,key)
+              print("PHASE",key,row.get("actual_status") if row else "absent",flush=True)
+              if not row or row.get("actual_status") in ("stopped","exited","offline"): break
+              time.sleep(6)
+          PY
