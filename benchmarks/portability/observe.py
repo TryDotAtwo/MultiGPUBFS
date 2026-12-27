@@ -370,6 +370,14 @@ def failure_evidence(exc, *, contrast=None):
                         "matched_depth", "trial_depth", "screen_depth", "requested_depth", "world"):
                 if type(local.get(key)) in (str, int):
                     fault[key] = local[key]
+            if frame.f_code.co_name == "_choose_execution_rounds":
+                screen = local.get("screening") or {}
+                if isinstance(screen, dict):
+                    fault["screen_summary"] = {k: screen[k] for k in (
+                        "status", "scope", "selected", "pilot_depth", "prefix_extension",
+                        "final_round_skipped", "followup_budget") if k in screen}
+                    fault["finalists"] = list(local.get("finalists") or ())
+                    fault["final_depth"] = local.get("final_depth")
             for key in ("evidence", "execution_selection", "screening"):
                 data = local.get(key)
                 if isinstance(data, dict) and isinstance(data.get("attempts"), list):
