@@ -77,7 +77,7 @@ def measure(tmp_path, *, explicit_lane=None, explicit_queue=None,
                      'segment_rows_per_bank_by_shard': [[100]], 'peak_live_rows': 1} for _ in range(2)]
         if invalid_queue_receipt:
             receipts[1]['actual_queue_capacity'] = queue + 1
-        depth = 3 if very_short and queue == 2048 else (4 if slow_baseline and queue == 2048 else (8 if slow_baseline or very_short else 4))
+        depth = 2 if very_short and queue == 2048 else (4 if slow_baseline and queue == 2048 else (8 if slow_baseline or very_short else 4))
         return {'backend': 'EXPERIMENTAL_PERMUTATION_BITMAP' if bitmap else 'EXPERIMENTAL_SEGMENTED24',
                 'segment_memory_by_rank': receipts,
                 'layer_sizes': [1] + [20000] * depth,
