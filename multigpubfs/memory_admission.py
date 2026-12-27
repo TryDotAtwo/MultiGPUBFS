@@ -1221,6 +1221,16 @@ def automatic_prime_phase(graph, preset, capabilities, env, options, load_invent
     )
 
 
+def _affine_tagged_words(width, labels):
+    # [tag, p, rank, labels] then one bias vector and one full matrix per label.
+    return 4 + labels * (width + width * width)
+
+
+def affine_tagged_program_bytes(certificate):
+    """The common shape is certified for canonical and transformed coordinates."""
+    return 8 * _affine_tagged_words(len(certificate["basis"]), len(certificate["move_linear"]))
+
+
 def _affine_binary_description(certificate, *, force_delta):
     """Exact wire size before testing the decoder's physical limit."""
     if (not isinstance(certificate, dict) or type(certificate.get("prime")) is not int
@@ -1249,7 +1259,7 @@ def _affine_binary_description(certificate, *, force_delta):
     if not force_delta and not any(changed):
         mode, words, mixed = "xor-masks-v1", count, False
     else:
-        sparse, tagged = 4 + 3 * count + 2 * sum(changed), 4 + count * (width + width * width)
+        sparse, tagged = 4 + 3 * count + 2 * sum(changed), _affine_tagged_words(width, count)
         mode, words, mixed = (("tagged-affine-v1", tagged, True) if not force_delta and tagged <= sparse else
                               ("binary-delta-rows-v1", sparse, True))
     return dict(schema=1, mode=mode, prime=2, rank_bits=width, original_generators=count,
@@ -1289,7 +1299,7 @@ def _affine_sparse_description(certificate, *, force_delta):
     count = len(maps)
     sparse = 5 + count + sum(2 + 2 * (bias + rows + terms)
                              for bias, rows, terms in zip(biases, changed, coefficients))
-    tagged = 4 + count * (width + width * width)
+    tagged = _affine_tagged_words(width, count)
     mode, words = (("tagged-affine-v1", tagged) if not force_delta and tagged <= sparse else
                    ("prime-delta-rows-v1", sparse))
     return dict(schema=1, mode=mode, prime=prime, rank_digits=width, original_generators=count,
@@ -1412,9 +1422,8 @@ def _binary_coordinate_pull_available(certificate, domain, world, capabilities, 
 
 def _affine_transition_words(coordinates, limit=AFFINE_PROGRAM_WORDS):
     """The native tagged Mz+c program retains every original label without lookup tables."""
-    rank = len(coordinates.basis)
-    words = 4 + len(coordinates.move_linear) * (rank + rank * rank)
-    return words if words <= limit else None
+    words = _affine_tagged_words(len(coordinates.basis), len(coordinates.move_linear))
+    return words if words <= min(limit, AFFINE_PROGRAM_WORDS) else None
 
 
 def _legacy_compile_limit(adapter, capabilities):
@@ -2236,7 +2245,7 @@ def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, e
         elif plan.coordinates.generation_operators and plan.generation == "direct":
             # Canonical and transformed unflagged affine direct plans run the
             # full tagged table. Materialized execution carries no such table.
-            fixed_bytes += 8 * _affine_transition_words(coordinates)
+            fixed_bytes += affine_tagged_program_bytes(certificate)
         archive_bytes = ([(item or {}).get("scratch_bytes", 0)
                           for item in dense_archive_layout(graph.state_elements, owner_rows)]
                          if save_all_states else [0] * world)

@@ -90,10 +90,9 @@ def _proposal(attempt, inventory, layers, domain):
 def _program_bytes(proof, operator):
     if operator:
         return operator["certificate"]["program_bytes"]
-    # The native dense program is [tag,p,r,G], then a bias vector
-    # and a square matrix of u64 words for each original action.
-    r = len(proof["basis"])
-    return 8 * (4 + len(proof["move_linear"]) * (r + r * r))
+    from .memory_admission import affine_tagged_program_bytes
+
+    return affine_tagged_program_bytes(proof)
 
 
 def _same_receipt(left, right):
