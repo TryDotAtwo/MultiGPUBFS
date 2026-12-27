@@ -1,0 +1,22 @@
+name: Matrix structural layout validation
+on:
+  push:
+    branches: ['validation/bfs-struct-f6151b49e2a7']
+    paths: ['.github/workflows/matrix-struct-validation.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install -q pytest numpy
+      - name: Compare physical successors, owner bounds and legacy controls
+        run: |
+          python3 -m pytest -q -s --tb=short \
+            tests/test_affine_owner_coordinates.py \
+            tests/test_central_layout.py::test_structural_binary_central_arm_lowers_and_binds_installed_receipt \
+            tests/test_frontier_selection.py::test_affine_layout_catalog_binds_exact_request_control_and_live_memory

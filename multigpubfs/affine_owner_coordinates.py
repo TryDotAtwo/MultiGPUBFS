@@ -1,0 +1,165 @@
+"""Cyclic owner charts for arbitrary labelled affine actions over a prime field.
+
+The direction space D_g = span(c_g, columns of M_g-I) is the span of
+all displacements, by evaluating at zero and at the unit vectors. A
+whole label is local for world=p**k iff D_g maps to the high digits.
+Detected directions are used only to propose Q. Every transition is
+still lowered in its original position by the ordinary physical codec.
+"""
+
+from collections import Counter
+from fractions import Fraction
+
+from .affine_coordinates import _Budget, _identity
+from .matrix_coordinates import _inverse, _product, _rref
+from .physical_coordinates import (
+    AffineLayoutPlan, AffineOwnerCost, _native_layout_work, certify_affine_basis,
+)
+
+
+def _spaces(source, budget):
+    width, prime = len(source.basis), source.prime
+    spaces = Counter()
+    for matrix, shift in zip(source.M, source.c, strict=True):
+        columns = tuple(tuple((a - (i == j)) % prime for i, a in enumerate(col))
+                        for j, col in enumerate(zip(*matrix)))
+        rows, _ = _rref((*columns, shift), width, prime, budget)
+        if rows:
+            spaces[rows] += 1
+    return spaces
+
+
+def _quotient(spaces, block, width, prime, budget):
+    """Coalesce labels that differ only in the already local subspace."""
+    reduced = Counter()
+    for rows, count in spaces.items():
+        residual = []
+        for row in rows:
+            for pivot, vector in block:
+                budget.charge()
+                if row[pivot]:
+                    budget.charge(width)
+                    row = tuple((a - row[pivot] * b) % prime for a, b in zip(row, vector))
+            residual.append(row)
+        basis, _ = _rref(residual, width, prime, budget)
+        if basis:
+            reduced[basis] += count
+    return reduced
+
+
+def _targets(places, prime):
+    # Pair equal or opposite nonzero place values modulo world. Use a
+    # star per class so the contrasts are independent even when several
+    # digits have the same weight. An untouched anchor completes each star.
+    identity = _identity(len(places))
+    local, pairs, roots = [], [], {}
+    for i, weight in enumerate(places):
+        if not weight:
+            local.append(identity[i])
+            continue
+        key = abs(weight)
+        if key not in roots:
+            roots[key] = i
+            continue
+        root = roots[key]
+        contrast = list(identity[i])
+        contrast[root] = (-1 if weight == places[root] else 1) % prime
+        pairs.append(tuple(contrast))
+    return local, pairs
+
+
+def _complete(columns, identity, prime, budget):
+    _, pivots = _rref(columns, len(identity), prime, budget)
+    return tuple(zip(*columns, *(unit for i, unit in enumerate(identity) if i not in pivots)))
+
+
+def _change(source, places, budget):
+    width, prime = len(places), source.prime
+    local, pairs = _targets(places, prime)
+    if not local and not pairs:
+        return None
+    spaces = _spaces(source, budget)
+    directions, targets = [], []
+    while len(targets) < len(local):
+        # Gain is the original label multiplicity per additional dimension,
+        # not a device price. Recompute in the quotient after each block.
+        # This is a greedy proposal, not a proof of an optimal owner cut.
+        free = len(local) - len(targets)
+        best = min((s for s in spaces if len(s) <= free),
+                   key=lambda s: (-Fraction(spaces[s], len(s)), s), default=None)
+        if best is None:
+            break
+        directions.extend(best)
+        targets.extend(local[len(targets):len(directions)])
+        if len(targets) < len(local) or pairs:
+            block = tuple((next(i for i, v in enumerate(row) if v), row) for row in best)
+            spaces = _quotient(spaces, block, width, prime, budget)
+
+    # A single independent residual ray can be put on a paired contrast.
+    # Matroid greedy maximizes the number of labels witnessed on those rays.
+    if pairs:
+        rays = sorted((s for s in spaces if len(s) == 1), key=lambda s: (-spaces[s], s))
+        for ray in rays:
+            rows, _ = _rref((*directions, *ray), width, prime, budget)
+            if len(rows) > len(directions):
+                targets.append(pairs[len(targets) - len(local)])
+                directions.extend(ray)
+                if len(targets) == len(local) + len(pairs):
+                    break
+    if not directions:
+        return None
+    identity = _identity(width)
+    old = _complete(directions, identity, prime, budget)
+    new = _complete(targets, identity, prime, budget)
+    return _product(new, _inverse(old, prime, budget), prime, budget)
+
+
+def _crossings(coordinates, places, exact, budget):
+    """Count logical arcs. No inference about frontier density, bytes or time."""
+    width, p, domain = len(places), coordinates.prime, coordinates.domain
+    always_local = total = 0
+    for matrix, shift in zip(coordinates.M, coordinates.c, strict=True):
+        rows = {i: tuple((a - (i == j)) % p for j, a in enumerate(row)) + (shift[i],)
+                for i, row in enumerate(matrix) if places[i]}
+        changed = [i for i, row in rows.items() if any(row)]
+        if not changed:
+            always_local += 1
+            continue
+        # Count solutions where all significant digits agree. This is
+        # necessary and sufficient when the owner is the low base-p digits.
+        _, pivots = _rref(tuple(rows[i] for i in changed), width + 1, p, budget)
+        local = 0 if width in pivots else domain // p ** len(pivots)
+        if len(changed) == 2:
+            i, j = changed
+            if abs(places[i]) == abs(places[j]):
+                sign = 1 if places[i] == places[j] else -1
+                if all((a + sign * b) % p == 0 for a, b in zip(rows[i], rows[j])):
+                    # The digit sum (difference) stays fixed modulo p. At
+                    # sum p-1 (difference 0) it has a unique integer lift.
+                    # These domain/p parents stay local, even for a shear.
+                    local = max(local, domain // p)
+        total += domain - local
+    return AffineOwnerCost(total, exact, always_local)
+
+
+def compile_owner_layout(source, hardware, world, *, maximum_work=None, deadline=None, check=None):
+    """Construct one owner proposal using no state or owner-pair enumeration."""
+    width, p = len(source.basis), source.prime
+    if (hardware.owner_axes or type(world) is not int or not 2 <= world <= min(128, source.domain)):
+        raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
+    _native_layout_work(source)
+    _, words, lanes, tiles = hardware.axes(width)
+    budget = _Budget(maximum_work, deadline, check)
+    # Symmetric representatives expose opposite weights over arbitrary
+    # cyclic rank counts. A zero residue is an unconditionally local digit.
+    places = tuple((pow(p, i, world) + world // 2) % world - world // 2 for i in range(width))
+    transform = _change(source, places, budget)
+    if transform is None or transform == _identity(width):
+        raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
+    changed = certify_affine_basis(source, transform, _budget=budget)
+    exact = source.domain % world == 0
+    return AffineLayoutPlan(
+        changed, transform, changed.inverse_transform, (), words, lanes, tiles,
+        _crossings(source, places, exact, budget), _crossings(changed, places, exact, budget),
+        2, "CYCLIC_DISPLACEMENT_SPACES", hardware.hardware_key,
+    )
