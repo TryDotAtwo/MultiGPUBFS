@@ -1,7 +1,7 @@
 name: Package native pip wheel
 on:
   push:
-    branches: ['codex/package-native/**']
+    branches: ['validation/bfs-universal-0162e4530e93']
   workflow_dispatch:
     inputs:
       release_tag:
@@ -34,7 +34,7 @@ jobs:
     # The full set of cubins plus PTX can take over 100 minutes, including
     # more than an hour for the sorted and segmented hash translation units.
     # Keep the shorter bound for single-SM and Python-only packaging.
-    timeout-minutes: ${{ inputs.target_arch == 'universal' && !inputs.reuse_package_run && !inputs.reuse_release && 165 || 100 }}
+    timeout-minutes: 165
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -48,7 +48,7 @@ jobs:
           REUSE_RELEASE: ${{ inputs.reuse_release }}
           REUSE_RUN: ${{ inputs.reuse_package_run }}
           REBUILD_CLI: ${{ inputs.rebuild_cli && 'true' || 'false' }}
-          NATIVE_TARGET: ${{ inputs.target_arch || 'sm86' }}
+          NATIVE_TARGET: universal
         run: |
           if [[ -n "$REUSE_RELEASE" && -n "$REUSE_RUN" ]]; then
             echo "Choose one packaging input."
@@ -59,47 +59,6 @@ jobs:
             exit 1
           fi
           automatic=false
-          if [[ "$EVENT_NAME" == push ]]; then
-            # Manual run inputs do not expose their target through the runs API.
-            # Previous packaging-candidate pushes use the SM86 production default.
-            candidates="$RUNNER_TEMP/mgbfs-package-candidates.json"
-            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/package-native.yml/runs?status=success&per_page=20" \
-              > "$candidates"
-            jq -r --arg repo "$GITHUB_REPOSITORY" '
-              .workflow_runs[]
-              | select(.path == ".github/workflows/package-native.yml"
-                       and .conclusion == "success" and .event == "push"
-                       and .head_repository.full_name == $repo
-                       and (.head_branch | startswith("codex/package-native/"))
-                       and (.head_sha | test("^[0-9a-f]{40}$")))
-              | [.id, .head_sha] | @tsv
-            ' "$candidates" > "$RUNNER_TEMP/mgbfs-package-candidates.tsv"
-            while IFS=$'\t' read -r candidate source; do
-              if ! git cat-file -e "$source^{commit}" 2>/dev/null; then
-                git -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin "$source"
-              fi
-              if python3 scripts/reuse_portable_native.py --check-auto-source "$source"; then
-                :
-              else
-                eligibility=$?
-                # Only a declared source mismatch may fall through to a fresh build.
-                if [[ "$eligibility" != 3 ]]; then exit "$eligibility"; fi
-                continue
-              fi
-              artifacts="$RUNNER_TEMP/mgbfs-package-artifacts.json"
-              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$candidate/artifacts?per_page=100" \
-                > "$artifacts"
-              available="$(jq -r '[.artifacts[]
-                | select(.name == "native-pip-wheel" and .expired == false and .size_in_bytes > 0
-                         and (.expires_at | fromdateiso8601) > now)] | length' "$artifacts")"
-              if [[ "$available" == 1 ]]; then
-                REUSE_RUN="$candidate"
-                automatic=true
-                echo "AUTO_REUSE_SELECTED run=$candidate source=$source target=$NATIVE_TARGET"
-                break
-              fi
-            done < "$RUNNER_TEMP/mgbfs-package-candidates.tsv"
-          fi
           mode=fresh
           if [[ -n "$REUSE_RELEASE" ]]; then mode=release; fi
           if [[ -n "$REUSE_RUN" ]]; then mode=actions; fi
@@ -169,6 +128,7 @@ jobs:
             *) exit 2 ;;
           esac
           python3 scripts/build_portable_native.py
+          /tmp/mgbfs-portable/cuda/bin/cuobjdump --dump-resource-usage /tmp/mgbfs-portable/native-build/libmgbfs_cuda.so | c++filt | grep -E -A1 'dense_(endpoint|two_bucket|prepare)_product_ranks' || true
       - name: Reuse checked portable native artifacts for Python-only updates
         if: steps.packaging.outputs.mode == 'release'
         env:
