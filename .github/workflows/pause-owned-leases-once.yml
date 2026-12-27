@@ -1,0 +1,55 @@
+name: Pause two active BFS trials
+on:
+  push:
+    branches: [codex/prime-orders-delivery]
+    paths: ['.github/workflows/pause-owned-leases-once.yml']
+permissions:
+  contents: read
+jobs:
+  stop:
+    environment: bfs-remote
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.actor == github.repository_owner && github.run_attempt == 1 && github.event.before == 'c79f5f5d00fe09e226ceaa41233a3f1cbd7e7e4e'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: c79f5f5d00fe09e226ceaa41233a3f1cbd7e7e4e
+      - name: Request stopped state only for the two owner labels
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
+        run: |
+          PYTHONPATH=scripts/vast_bfs python3 -u - <<'PY'
+          import time, os
+          from provider import API, VAST, owned, POLL
+          api = API(VAST, os.environ.pop('VAST_API_KEY'))
+          end = time.time()+180
+          targets = [["mgbfs-52081597494-9856a001dce0",1],["mgbfs-52081564475-95a0c16158f5",5]]
+          pending = {}
+          for label, count in targets:
+              row = owned(api, label, end)
+              if not row:
+                  print("ABSENT", label)
+                  continue
+              if row["num_gpus"] != count:
+                  raise RuntimeError("different contract shape")
+              contract = row["id"]
+              pending[label] = contract
+              print("OWNED", label, contract, row["actual_status"])
+              if row["actual_status"] not in ("stopped","exited"):
+                  try:
+                      out = api.call(f"v0/instances/{contract}/", end, "PUT", {"state":"stopped"})
+                      print("STOP_REQUEST", label, out.get("success"))
+                  except RuntimeError as exc:
+                      print("CONTROL_ERROR",label, str(exc))
+          while pending and time.time() < end:
+              for label,contract in list(pending.items()):
+                  row = owned(api, label, end, contract)
+                  state = "absent" if row is None else row["actual_status"]
+                  print("STATUS", label, contract, state)
+                  if state in ("stopped","exited","absent"):
+                      del pending[label]
+              if pending: time.sleep(min(POLL, max(0,end-time.time())))
+          if pending: raise RuntimeError("stop unconfirmed")
+          PY
