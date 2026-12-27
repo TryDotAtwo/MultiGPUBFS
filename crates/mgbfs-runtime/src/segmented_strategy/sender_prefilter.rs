@@ -396,8 +396,8 @@ impl AutoSenderPrefilter {
         s.issued = 0;
         let rows = std::mem::take(&mut s.samples);
         let deploy = full.saturating_sub((CROSS.len() as u64).saturating_add(s.lag));
-        let overhead = (s.issue_ns as f64 + s.capture_ns as f64 + s.retire_ns as f64)
-            * CROSS.len() as f64;
+        let overhead =
+            (s.issue_ns as f64 + s.capture_ns as f64 + s.retire_ns as f64) * CROSS.len() as f64;
         if !s.comparing {
             self.offer = Offer::initial(&rows, deploy, overhead, s.capture_ns as f64);
             if self.offer.is_some() {
@@ -408,7 +408,13 @@ impl AutoSenderPrefilter {
                 unreachable!()
             };
             // Both directions have to compare the same physical links.
-            if !rows.iter().all(|r| r.work.remote.iter().map(|entry| entry.0).eq(s.peers.iter().copied())) {
+            if !rows.iter().all(|r| {
+                r.work
+                    .remote
+                    .iter()
+                    .map(|entry| entry.0)
+                    .eq(s.peers.iter().copied())
+            }) {
                 self.unmatched += 1;
                 s.selected = false;
                 self.offer = None;
@@ -455,9 +461,11 @@ impl AutoSenderPrefilter {
     // representative therefore preserves the set of active peers, even
     // when many rows were filtered. Ignore a different fan-out from here
     // on. Already issued tiles retain their original decisions.
-    pub(crate) fn deployed(&mut self, peers: impl Iterator<Item=u32>) {
+    pub(crate) fn deployed(&mut self, peers: impl Iterator<Item = u32>) {
         let s = &mut self.scope;
-        if !s.selected { return; }
+        if !s.selected {
+            return;
+        }
         let mut previous = None;
         let unique = peers.filter(|&peer| {
             let new = previous != Some(peer);
@@ -605,7 +613,7 @@ mod tests {
         let mut s = AutoSenderPrefilter::new(None);
         // No fixed row gate. This batch has 11 rows and duplicates can survive.
         let submit = |s: &mut AutoSenderPrefilter| {
-            s.scope.context = Some((1,11,route));
+            s.scope.context = Some((1, 11, route));
             s.scope.samples = vec![sample(1000, 7, 0), sample(2000, 7, 0)];
             s.scope.issued = CONTROL;
             s.scope.issue_ns = 10;
@@ -635,10 +643,10 @@ mod tests {
         let selected = s.choose(1, 11, 195, route);
         assert!(selected.filtered && !selected.sampled());
         assert!(!lookahead.filtered && !lookahead.sampled());
-        s.deployed([7,7].into_iter());
-        assert!(s.choose(1,11,194,route).filtered);
-        s.deployed([7,8].into_iter());
-        assert!(!s.choose(1,11,193,route).filtered);
+        s.deployed([7, 7].into_iter());
+        assert!(s.choose(1, 11, 194, route).filtered);
+        s.deployed([7, 8].into_iter());
+        assert!(!s.choose(1, 11, 193, route).filtered);
         assert_eq!(s.committed_policy_removed_rows, 0);
         s.commit(1, 3, true, 1);
         assert_eq!(s.committed_policy_removed_rows, 1);

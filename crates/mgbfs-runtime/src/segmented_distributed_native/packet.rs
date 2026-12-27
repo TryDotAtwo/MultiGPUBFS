@@ -3187,7 +3187,12 @@ impl PacketRuntime {
         };
         if !choice.sampled() {
             if choice.filtered {
-                auto.deployed(spans.iter().map(|s| s.queue / shards).filter(|&peer| peer != rank));
+                auto.deployed(
+                    spans
+                        .iter()
+                        .map(|s| s.queue / shards)
+                        .filter(|&peer| peer != rank),
+                );
             }
             return;
         }
