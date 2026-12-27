@@ -2544,10 +2544,10 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       shards=max(1,shards//2)
      else:break
     if shards==1:admitted_plan=baseline if batch is None else admit('segmented-admit-1',inventory,1,capacity,batch)
-    if (not owner_auto and autotune and path_targets is None and batch is None and capacity is None
-        and (max_seconds is None or max_seconds>=10)):
+    if not owner_auto and autotune and path_targets is None and batch is None and capacity is None and not save_all_states:
      from functools import partial
      from .external_pilots import launch_trial, run_batch_trials
+     from .execution_selection import startup_prefix
      from .process_control import ProfileBudgetExpired, profile_budget, profile_timeout
      from .segmented_profile import batch_profile_geometry, batch_profile_key, remember_batch_profile
 
@@ -2556,15 +2556,22 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       profile_key=batch_profile_key(identity,native_env,inventory,admitted_plan)
 
      cold_inventory=_cold_profile_inventory(inventory) if rank==0 else None
+     batch_deadline=profile_deadline
+     if max_seconds is not None:
+      work_deadline=started+max_seconds
+      batch_deadline=work_deadline if batch_deadline is None else min(work_deadline,batch_deadline)
+
+     def work_prefix(end):
+      return startup_prefix(graph,time.monotonic()+max(0.,end-time.perf_counter()))
 
      def readmit(rows,requested_batch,end,label):
       if rows is None:return None
       deadline=time.monotonic()+max(0.,end-time.perf_counter())
       try:
        with profile_budget(deadline):
-        profile_timeout(5)
+        profile_timeout(float("inf"))
         response=graph_plan(label,rows,shards,None,requested_batch,native_env)
-        profile_timeout(5)
+        profile_timeout(float("inf"))
       except ProfileBudgetExpired:
        return None
       plan=response.get('value')
@@ -2573,7 +2580,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      def admit_cold(requested_batch,end):
       plan=readmit(cold_inventory,requested_batch,end,'cold-pilot')
       if plan is None:return None
-      config=_rank_launch_config(plan,digest,bitmap=native_env.get('MGBFS_EXPERIMENTAL_BITMAP')=='1',depth=36)
+      config=_rank_launch_config(plan,digest,bitmap=native_env.get('MGBFS_EXPERIMENTAL_BITMAP')=='1')
       return plan,_with_packet_job_token(config,native_env)
 
      def admit_resident(requested_batch,end):
@@ -2584,15 +2591,16 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
       if cached is None:return None
       geometry,evidence=cached
       requested_batch=evidence['selected_batch']
-      candidate=admitted_plan if requested_batch==admitted_plan['plan']['batch'] else admit_resident(requested_batch,end-0.125)
+      candidate=admitted_plan if requested_batch==admitted_plan['plan']['batch'] else admit_resident(requested_batch,end)
       if candidate is None or batch_profile_geometry(candidate)!=geometry:return None
       return candidate,dict(evidence,status='REUSED_MEASURED_EXTERNAL_BATCH_PROFILE')
 
      run_trial=partial(launch_trial,store,temporary=temporary,native=native,definition=definition,
                        env=native_env,rank=rank,world=world,device=device,
-                       native_seconds=None if profile_deadline is not None else 1)
-     admitted_plan,segmented_profile=run_batch_trials(store,rank,world,admitted_plan,profile_deadline,
-                                                     admit_cold,admit_resident,run_trial,reuse=reuse_batch)
+                       native_seconds=0)
+     admitted_plan,segmented_profile=run_batch_trials(store,rank,world,admitted_plan,batch_deadline,
+                                                     admit_cold,admit_resident,run_trial,reuse=reuse_batch,
+                                                     work_prefix=work_prefix)
    if owner_auto:
     from .external_pilots import launch_trial
     from .owner_layout import matching_owner_geometry

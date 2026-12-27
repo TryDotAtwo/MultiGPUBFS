@@ -18,9 +18,9 @@ from multigpubfs.network_control import ControlStore
 
 
 @pytest.mark.parametrize("mode,lease,expected_ms", [
-    ("balanced", 2, "1125"), ("balanced", 1, None), ("no-capability", 2, None),
+    ("balanced", 2, "1750"), ("balanced", 1, "750"), ("no-capability", 2, None),
     ("maxmemory", 2, None), ("certified", 2, None), ("archive", 2, None), ("legacy", 2, None),
-    ("preseed-refusal", 2, "1125"), ("postseed-failure", 2, "1125"),
+    ("preseed-refusal", 2, "1750"), ("postseed-failure", 2, "1750"),
 ])
 def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_path, monkeypatch, mode, lease,
                                                                          expected_ms):
@@ -35,7 +35,7 @@ def test_external_portfolio_uses_only_eligible_rank_lease_for_soft_deadline(tmp_
         def try_get(self, key, *, deadline, ranks=None):
             assert ranks in (None, 1)
             if key.endswith("/stop"):
-                clock.now += 0.125  # The child must use the lease left after this delay.
+                clock.now += 0.125  # Outbound control cost also prices the return trip.
             return self.get(key) if ranks is None else [self[key + "0"]]
 
     clock = SimpleNamespace(now=100.0, perf_counter=lambda: clock.now, monotonic=lambda: clock.now)
@@ -279,10 +279,14 @@ def test_certified_external_portfolio_prices_fresh_rounds(tmp_path, monkeypatch,
     assert result["evidence"]["final_round"]["selected"] == result["selected"] == "packed"
 
 
-def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monkeypatch):
+@pytest.mark.parametrize("late", [False, True], ids=["launched", "lease_expired_before_peer_start"])
+def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monkeypatch, late):
     first_trial = "segmented-profile/trial-0"
     delay = 0.82
     ack_outage = 0.88
+    acknowledgements = {}
+    received_launch = {}
+    children = []
 
     class DelayedCoordinator(ControlStore):
         def try_get(self, key, **kwargs):
@@ -299,12 +303,16 @@ def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monk
                     self.ack_available_at = now + ack_outage
                 if now < self.ack_available_at:
                     raise OSError("transient ACK path outage")
-            return super()._request(path, key, value, timeout=timeout)
+            result = super()._request(path, key, value, timeout=timeout)
+            if path == "/put" and key == f"{first_trial}/reaped/1":
+                acknowledgements[1] = value
+            return result
 
         def await_value(self, key, **kwargs):
             request = super().await_value(key, **kwargs)
             if key == f"{first_trial}/launch" and request is not None:
-                time.sleep(delay)
+                received_launch.update(request)
+                time.sleep(request["lease_seconds"] if late else delay)
             return request
 
         def try_get(self, key, **kwargs):
@@ -328,11 +336,13 @@ def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monk
 
     def child(command, **kwargs):
         assert "MGBFS_PROFILE_SOFT_DEADLINE_MS" not in kwargs["env"]
-        return real_popen([sys.executable, "-c", "import time; time.sleep(15)"], **kwargs)
+        process = real_popen([sys.executable, "-c", "import time; time.sleep(15)"], **kwargs)
+        children.append(process)
+        return process
 
     monkeypatch.setenv("MGBFS_PROFILE_SOFT_DEADLINE_MS", "9999")
     monkeypatch.setattr(subprocess, "Popen", child)
-    startup_deadline = time.monotonic() + 5
+    startup_deadline = time.monotonic() + 3
 
     def run(rank, store):
         folder = tmp_path / str(rank)
@@ -358,7 +368,15 @@ def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monk
         assert remote.value.trial_evidence == profile
         assert profile["selected_batch"] is None
         assert profile["attempted_batches"] == [64] and not profile["measured"]
-        assert deadlines[1] <= deadlines[0]
+        assert received_launch and acknowledgements == {1: None}
+        assert all(child.poll() is not None for child in children)
+        if late:
+            # A delayed peer must confirm cancellation without starting a
+            # child on an expired lease. Its absent deadline is intentional.
+            assert set(deadlines) == {0} and len(children) == 1
+        else:
+            assert set(deadlines) == {0, 1} and len(children) == 2
+            assert deadlines[1] <= deadlines[0]
     finally:
         coordinator.close()
         peer.close()

@@ -1,0 +1,22 @@
+name: Check external segmented admissions and deadlines
+on:
+  push:
+    branches: ['validation/bfs-batch-1d20bf1e68fb']
+
+permissions:
+  contents: read
+jobs:
+  external:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Run the external profile and cancellation contracts on CPU
+        run: |
+          python3 -m pip install -q pytest
+          python3 -m pytest -q --tb=short tests/test_segmented_profile.py tests/test_external_pilot_deadline.py tests/test_external_pilots.py tests/test_multinode_execution.py
