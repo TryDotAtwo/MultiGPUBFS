@@ -113,6 +113,7 @@ def test_public_archive_hash_replays_live_cuts_then_refuses_unsafe_output(tmp_pa
         first = session.bfs(graph, save_all_states=True)
         second = session.bfs(graph, save_all_states=True)
         assert str(first.output.parent) != str(second.output.parent)
+        print("PHASE",len(cold_directories),len(launches),len(pilots),str(second.report.get("execution_selection"))[:1200],str(first.report.get("execution_selection"))[:500])
         assert cold_directories[0] != cold_directories[1]
         replay = second.report['execution_selection']
         assert replay['reused'] and replay['production_hash_recipe_confirmed']
