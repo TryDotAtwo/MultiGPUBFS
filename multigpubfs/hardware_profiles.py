@@ -103,6 +103,51 @@ def trial_layout(plan, shards, batch, transport, order, generator):
                 owner_lanes=plan.get("owner_lanes", 0))
 
 
+def _independent_offer(pilots, offer, available):
+    """Compare regrets without assigning a rate or win odds to an unseen backend.
+
+    For a predicted incumbent loss L and probe charge C the possible saving
+    ranges from zero to L. At zero, buying wastes C. At L, skipping forfeits
+    max(0,L-C). Prefer buying only when it lowers worst regret for both
+    continuation models, including the cheapest measured fallback.
+    """
+    from .resident_route import _block_share
+
+    forecasts = []
+    for row in pilots:
+        times, layers = row["layer_seconds"], row["layer_sizes"]
+        wall = row.get("wall_seconds")
+        if (not elapsed_supported(times[1:]) or len(layers) != len(times) + 1
+                or not all(map(_positive, layers)) or type(wall) not in (int, float)
+                or not isfinite(wall) or not 0 < fsum(times) <= wall):
+            continue
+        # Exclude seed work from rate fitting. Forecast another block of
+        # equal depth from observed growth, without claiming reachability.
+        half = (len(times) - 1) // 2
+        a, b = sum(layers[-1-2*half:-1-half]), sum(layers[-1-half:-1])
+        early, late = fsum(times[-2*half:-half]), fsum(times[-half:])
+        if min(early, late) <= 0:
+            continue
+        work = max(layers[-1], (b*b+a-1)//a)
+        share = _block_share(a, b)
+        paired = share * (early/a) + (1-share) * (late/b)
+        # Bootstrap over paired work and duration blocks for this control
+        # alone. Startup is a request-local cost scenario, never a guarantee
+        # of what a new compiler or communicator will cost.
+        forecasts.append(dict(paired=paired*work, reset=late/b*work,
+                              projected_inputs=work, overhead=wall-fsum(times)))
+    if not forecasts:
+        return dict(offer, probe=False, reason="NO_INDEPENDENT_COST_EVIDENCE")
+    cost = offer["native_seconds"] + max(x["overhead"] for x in forecasts)
+    loss = min(available, min(min(x["paired"], x["reset"]) for x in forecasts))
+    skip = max(0., loss-cost)
+    run = cost < skip
+    return dict(offer, probe=run, reason=("COLD_INDEPENDENT_CONTRAST" if run
+                else "NO_NET_INDEPENDENT_VALUE"), control_forecasts=forecasts,
+                buy_regret_seconds=cost, skip_regret_seconds=skip,
+                scope="CONDITIONAL_REGRET_NO_CROSS_BACKEND_RATE")
+
+
 def profile_offer(pilots, layout, remaining):
     """Price a restart only against compatible measurements from this call.
 
@@ -141,7 +186,7 @@ def profile_offer(pilots, layout, remaining):
         offer["depth"] = depth
     groups = {axis: rows for axis, rows in compatible.items() if rows}
     if not groups:
-        return dict(offer, probe=True, reason="COLD_INDEPENDENT_CONTRAST")
+        return _independent_offer(pilots, offer, available)
     # A candidate can have multiple equal-work controls. Keep the axes
     # separate and require positive value under each applicable contrast.
     # Never pool a change in owner routing with a change in lane count.
@@ -186,7 +231,7 @@ def _price_axis(axis, peers, depth, available, seconds_limit=None):
         non_native.append(wall - total)
         obs.append((p["trial_layout"][axis], sizes, stamps, wall))
     if not obs:
-        return dict(offer, probe=True, reason="NO_COMPARABLE_WALL_CLOCK")
+        return dict(offer, probe=False, reason="NO_COMPARABLE_WALL_CLOCK")
     sizes = obs[0][1]
     if any(other != sizes for _, other, _, _ in obs):
         raise RuntimeError("AUTOTUNE_PREFIX_CORRECTNESS_MISMATCH")
