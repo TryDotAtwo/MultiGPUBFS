@@ -893,18 +893,12 @@ fn admit(
             let upper = requested
                 .map(u64::from)
                 .or_else(|| crate::generic_memory::state_space_bound(g));
-            let target = batch
-                .unwrap_or(
-                    upper
-                        .unwrap_or(u64::from(crate::generic_memory::MAX_ARENA_CAPACITY))
-                        .min(u64::from(crate::generic_memory::MAX_ARENA_CAPACITY))
-                        .min(u64::from((1 << 20) / (g.generator_count() as u32).max(1)))
-                        as u32,
-                )
-                .max(1);
             let mut plans = Vec::new();
             for (&device, item) in devices.iter().zip(&inventory) {
-                plans.push(Plan::automatic_sorted_for_graph(
+                let slots = item["sm_count"].as_u64().and_then(|sm| {
+                    sm.checked_mul(item["threads_per_sm"].as_u64()?)
+                });
+                plans.push(Plan::sorted_for_inventory(
                     g,
                     device as i32,
                     devices.len() as u32,
@@ -913,9 +907,10 @@ fn admit(
                     item["free_bytes"].as_u64().unwrap(),
                     upper,
                     state_bytes,
-                    target,
+                    batch,
                     history_layers,
                     lanes,
+                    slots,
                 )?);
             }
             let common = plans.iter().map(|p| p.batch).min().unwrap();
@@ -1260,8 +1255,12 @@ pub fn local_plan(args: &[String]) -> Result<serde_json::Value> {
     } else {
         Some(args[4].parse::<u32>().map_err(|_| "CLI_GRAPH_CAPACITY")?)
     };
-    let target = args[5].parse::<u32>().map_err(|_| "CLI_GRAPH_BATCH")?;
-    if target == 0 {
+    let target = if args[5] == "auto" {
+        None
+    } else {
+        Some(args[5].parse::<u32>().map_err(|_| "CLI_GRAPH_BATCH")?)
+    };
+    if target == Some(0) {
         return Err("CLI_GRAPH_BATCH".into());
     }
     crate::generic_native::checked!(cudaSetDevice, unsafe { cudaSetDevice(device) })?;
@@ -1282,7 +1281,13 @@ pub fn local_plan(args: &[String]) -> Result<serde_json::Value> {
         .or_else(|| crate::generic_memory::state_space_bound(&g));
     let bytes = crate::generic_memory::preferred_state_bytes(&g);
     let banks = if g.inverse_closed()? { 3 } else { 1 };
-    let plan = Plan::automatic_sorted_for_graph(
+    crate::job_phase::set("graph-info-hardware-info")?;
+    let mut hw = [0u64; 8];
+    crate::generic_native::checked!(mgbfs_generic_hardware_info, unsafe {
+        mgbfs_generic_hardware_info(device, hw.as_mut_ptr())
+    })?;
+    crate::job_phase::set("graph-info-memory-admission")?;
+    let plan = Plan::sorted_for_inventory(
         &g,
         device,
         world,
@@ -1294,15 +1299,11 @@ pub fn local_plan(args: &[String]) -> Result<serde_json::Value> {
         target,
         banks,
         lanes,
+        hw[0].checked_mul(hw[5]),
     )?;
     if requested.map_or(false, |v| plan.capacity != v) {
         return Err("REQUESTED_CAPACITY_EXCEEDS_SORTED_ADMISSION".into());
     }
-    crate::job_phase::set("graph-info-hardware-info")?;
-    let mut hw = [0u64; 8];
-    crate::generic_native::checked!(mgbfs_generic_hardware_info, unsafe {
-        mgbfs_generic_hardware_info(device, hw.as_mut_ptr())
-    })?;
     Ok(
         serde_json::json!({"size_profile_capability":1,"graph_digest":digest(&g)?,"device":device,"free_bytes":free,"total_bytes":total,"sm_count":hw[0],"compute_major":hw[1],"compute_minor":hw[2],"l2_bytes":hw[3],"plan":plan}),
     )

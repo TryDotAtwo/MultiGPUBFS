@@ -1449,9 +1449,27 @@ impl GenericDistributedMemoryPlan {
         banks: u32,
         lanes: u32,
     ) -> Result<Self> {
-        if batch_target == 0 {
-            return Err("SORTED_BATCH_TARGET".into());
-        }
+        Self::sorted_for_inventory(
+            graph, device, world, shards, generator_bytes, free, upper, bytes,
+            Some(batch_target), banks, lanes, None,
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn sorted_for_inventory(
+        graph: &mgbfs_core::graph_definition::GraphDefinitionV2,
+        device: i32,
+        world: u32,
+        shards: u32,
+        generator_bytes: u64,
+        free: u64,
+        upper: Option<u64>,
+        bytes: u32,
+        batch: Option<u32>,
+        banks: u32,
+        lanes: u32,
+        thread_slots: Option<u64>,
+    ) -> Result<Self> {
         let budget = free
             .checked_sub(crate::generic_memory::admission_reserve_bytes()?)
             .ok_or("SORTED_ADMISSION_HEADROOM")?;
@@ -1462,35 +1480,57 @@ impl GenericDistributedMemoryPlan {
             } else {
                 MAX_ARENA_CAPACITY
             })) as u32;
-        if ceiling == 0 {
-            return Err("SORTED_EMPTY_BOUND".into());
-        }
-        let candidate = |cap: u32| -> Result<Self> {
-            Self::with_storage_history(
+        let generators = graph.generator_count() as u32;
+        let candidate = |capacity: u32, width: u32| -> Result<Self> {
+            let base = Self::with_storage_history(
                 graph.start.len() as u32,
                 world,
                 shards,
-                cap,
-                cap.min(batch_target),
-                graph.generator_count() as u32,
+                capacity,
+                width,
+                generators,
                 generator_bytes,
                 bytes,
                 banks,
-            )?
-            .with_sorted_for_graph(graph, device, lanes)
+            )?;
+            // generic_sorted_native.cu checks the entire shard address
+            // space, even when a compact packet shares capacity.
+            if u64::from(world) * u64::from(shards) * u64::from(base.queue_capacity)
+                >= i32::MAX as u64
+            {
+                return Err("GENERIC_QUEUE_INDEX_RANGE".into());
+            }
+            base.with_sorted_for_graph(graph, device, lanes)
         };
-        if candidate(1)?.device_bytes > budget {
+        // One nominal generation wave is an ordering hint, never a limit.
+        // Actual occupancy and skew need a running kernel to be observed.
+        let pivot = thread_slots
+            .filter(|&n| n > 0 && generators > 0)
+            .and_then(|n| u32::try_from(n.div_ceil(u64::from(generators))).ok());
+        let fits = |capacity: u32, width: u32| -> Result<bool> {
+            match candidate(capacity, width) {
+                Ok(plan) => Ok(plan.device_bytes <= budget),
+                Err(error) if matches!(
+                    error.as_str(),
+                    "GENERIC_QUEUE_INDEX_RANGE" | "SORTED_POOL_INDEX_RANGE"
+                        | "GEMM_BATCH_EXCEEDS_ADMISSION" | "GENERIC_DISTRIBUTED_BYTES_OVERFLOW"
+                        | "GEMM_WORKSPACE_OVERFLOW" | "SORTED_PLAN_BYTES"
+                ) => Ok(false),
+                // A CUDA query or ABI failure is not evidence that a smaller
+                // request would work. Preserve the original error.
+                Err(error) => Err(error),
+            }
+        };
+        let (capacity, width) = sorted_admission::choose(
+            ceiling, upper == Some(u64::from(ceiling)), batch, pivot, fits,
+        )?;
+        // Re-price the selected, integer shape. Never interpolate across
+        // queue rounding, power-of-two run pools or an opaque CUB workspace.
+        let plan = candidate(capacity, width)?;
+        if plan.device_bytes > budget {
             return Err("SORTED_ADMISSION_NO_CAPACITY".into());
         }
-        let (mut low, mut high) = (1, ceiling);
-        while low < high {
-            let mid = low + (high - low + 1) / 2;
-            match candidate(mid) {
-                Ok(p) if p.device_bytes <= budget => low = mid,
-                _ => high = mid - 1,
-            }
-        }
-        candidate(low)
+        Ok(plan)
     }
     pub(crate) fn with_generator_count(&self, generators: u32) -> Result<Self> {
         let mut expected = Self::with_storage_history_layout(
@@ -1733,6 +1773,9 @@ fn owner_cuts_for_plans(plans: &[GenericDistributedMemoryPlan]) -> Vec<u64> {
     }
     cuts
 }
+
+#[cfg(any(feature = "cuda", test))]
+mod sorted_admission;
 
 #[cfg(any(all(feature = "cuda", target_os = "linux"), test))]
 pub(crate) mod path_queue;
