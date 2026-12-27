@@ -1,0 +1,20 @@
+name: Check shared inventory and recovery deadlines
+on:
+  push:
+    branches: ['validation/bfs-control-check-40aed470c86f']
+    paths: ['.github/workflows/matrix-struct-validation.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 40aed470c86f6a7d59f53176a5e3892f914a49c7
+      - name: Exercise inventory, local plan drain and production readmission
+        run: |
+          python3 -m pip install -q pytest numpy pyarrow
+          python3 -m pytest -q --tb=short tests/test_control_deadlines.py tests/test_autotune_plan_session.py::NativePlanningRejections::test_all_submitted_local_plans_are_drained_before_resource_refusal_returns tests/test_autotune_plan_session.py::NativePlanningRejections::test_unknown_local_plan_failure_keeps_fail_fast_behavior 'tests/test_session_api.py::test_registry_counts_replans_only_after_committed_hash_pressure[complete]'
