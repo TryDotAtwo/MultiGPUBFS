@@ -19,7 +19,7 @@ from urllib.request import urlopen
 from .artifact_paths import artifact_path
 from .graph_definition import GraphDefinition
 from .memory_admission import HASH_DEDUP_REDUCED
-from .preset_policy import guarded_candidate_peak, maxmemory_slowdown_limit
+from .preset_policy import guarded_candidate_peak
 from .workload_geometry import (CyclicTranslationLayers, IndependentPermutationLayers, XorRelationLayers,
                                 _INDEPENDENT_MAX_WIDTH, _INDEPENDENT_SCAN_WORK, coxeter_frontier_bound)
 
@@ -525,10 +525,6 @@ def validate_registry(value):
             raise ValueError("PROFILE_REGISTRY_PRESETS")
         for preset in _PRESETS:
             _validate_profile(profiles[preset], len(hardware["ranks"]), schema)
-        peaks = _comparable_capacity_peaks(profiles) if schema >= _GEOMETRY_SCHEMA else (None, None)
-        limit = maxmemory_slowdown_limit(*peaks)
-        if profiles["max_capacity"]["bfs_seconds"] > limit * profiles["balanced"]["bfs_seconds"]:
-            raise ValueError("PROFILE_REGISTRY_CAPACITY_TOO_SLOW")
         if schema >= _GEOMETRY_SCHEMA and entry["capacity_verification"] != _capacity_verification(profiles):
             raise ValueError("PROFILE_REGISTRY_CAPACITY_VERIFICATION")
     return value
@@ -1290,11 +1286,6 @@ def export_profiles(graph, inventory, topology, baseline, capacity, registry, ev
         evidence_payload["rank_slots_version"] = _RANK_SLOTS_VERSION
     data = _canonical(evidence_payload)
     entry = verify_evidence(data)
-    balanced, candidate = (entry["profiles"][key] for key in _PRESETS)
-    if candidate["bfs_seconds"] > balanced["bfs_seconds"] * maxmemory_slowdown_limit() and (
-            _guarded_profile_peak(balanced, candidate) is None
-            or len(devices) > 1 and _NCCL_RUNTIME not in entry["runtime"]):
-        raise ValueError("PROFILE_REGISTRY_CAPACITY_TOO_SLOW")
     registry = _path(Path(registry).resolve())
     evidence = _path(evidence_dir) / (entry["evidence_sha256"] + ".json")
     with _catalog_lock(registry):

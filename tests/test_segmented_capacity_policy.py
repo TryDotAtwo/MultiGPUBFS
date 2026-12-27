@@ -430,11 +430,11 @@ def test_auto_capacity_tier_requires_compatible_observed_peak(issue):
         candidate['physical_peak_scope'] = 'allocator bytes'
     _, _, winner, _, evidence = autotune._bounded_segmented_profile([anchor, candidate], 'auto')
     assert winner == (0 if issue else 1)
-    assert evidence['candidate_limits']['capacity'] == (4 if issue else 10)
+    assert evidence['candidate_limits']['capacity'] is None
     assert evidence['candidate_physical_peak_status']['capacity'] == ('UNVERIFIED' if issue else 'MEASURED_COMPATIBLE')
     if issue is None:
         assert evidence['observed_ratio'] == 4.1
-        assert evidence['limit'] == 10 and evidence['status'] == 'MEASURED_FULL_BFS_BOUND'
+        assert evidence['limit'] is None and evidence['status'] == 'MEASURED_FULL_BFS_BOUND'
         # A caller's explicit numeric policy is not widened by observed savings.
         assert autotune._bounded_segmented_profile([anchor, candidate], 4.0)[2] == 0
 
@@ -446,7 +446,7 @@ def test_auto_capacity_without_physical_peak_retains_balanced_unverified():
         for key in autotune._PHYSICAL_FIELDS:
             row.pop(key, None)
     _, _, winner, _, evidence = autotune._bounded_segmented_profile([anchor, candidate], 'auto')
-    assert winner == 0 and evidence['limit'] == 4
+    assert winner == 0 and evidence['limit'] is None
     assert evidence['selection_reason'] == 'PHYSICAL_PEAK_UNAVAILABLE'
     assert evidence['status'] == evidence['physical_peak_status'] == 'UNVERIFIED'
     assert evidence['timing_status'] == 'MEASURED_FULL_BFS_BOUND'
@@ -476,7 +476,7 @@ def test_capacity_consumer_carries_nvml_evidence_and_policy_cache_identity(tmp_p
 
     options = dict(bounded=True, use_cache=True, capacity_loss=True, slowdown_limit='auto', physical_memory=physical)
     first, calls, _ = measure(tmp_path, **options)
-    assert calls and first['capacity_slowdown']['limit'] == 10
+    assert calls and first['capacity_slowdown']['limit'] is None
     assert first['capacity_slowdown']['physical_peak_status'] == 'MEASURED_COMPATIBLE'
     assert first['segment_runtime_preset'] == 'max_capacity'
     assert first['identity']['schema'] == 21

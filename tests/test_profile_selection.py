@@ -452,10 +452,10 @@ def test_public_presets_report_historical_bounds_for_the_replayed_recipe(
     assert receipt["runtime_geometry"] == ("CHANGED" if drift == "geometry" else "MATCHED")
     assert receipt["capacity_comparison"]["baseline_evidence_sha256"] == case["evidence"]
     if drift in ("legacy-peaks", "legacy-runtime"):
-        assert receipt["capacity_comparison"]["slowdown_limit"] == 4
+        assert receipt["capacity_comparison"]["slowdown_limit"] is None
     assert receipt["capacity_comparison"]["baseline_arm"] == ("max_capacity" if capacity_faster else "balanced")
     assert receipt["historical_ratio"] == capacity_seconds / min(capacity_seconds, balanced["bfs_seconds"])
-    bound = "MEASURED_FULL_BFS_HISTORICAL_BOUND"
+    bound = "MEASURED_FULL_BFS_HISTORICAL_RATIO"
     assert policy["capacity_slowdown_status"] == ("UNVERIFIED" if drift else bound)
     assert policy["cross_backend_slowdown_status"] == ("UNVERIFIED" if drift or capacity_faster else bound)
 
@@ -770,8 +770,8 @@ def test_nccl_mismatch_does_not_fall_through_to_legacy_timing(monkeypatch, regis
 
 @pytest.mark.parametrize("idle_shift, free_shift, selected, charged", [
     ([10, 20], 0, 7, 500),  # take the maximum after charging each device
-    ([20, 0], 0, 3, 900),   # 490 + 20 > 1000 / 2
-    ([0, 0], 21, 3, 900),   # post-teardown drift on the second rank
+    ([20, 0], 0, 7, 510),   # drift is charged before comparison
+    ([0, 0], 21, 7, 501),   # post-teardown drift on the second rank
     (None, 0, 3, 900),      # legacy peaks cannot justify a cross-pair bound
 ])
 def test_merged_profile_compares_drift_to_actual_fastest_admitted_arm(
@@ -811,7 +811,7 @@ def test_merged_profile_compares_drift_to_actual_fastest_admitted_arm(
     comparison = status["capacity_comparison"]
     assert comparison["baseline_evidence_sha256"] == case["evidence"]
     assert comparison["guarded_selected_peak_vram_bytes"] == charged
-    assert comparison["slowdown_limit"] == (10 if selected == 7 else 4)
+    assert comparison["slowdown_limit"] is None
 
 
 @pytest.mark.parametrize("reject_fastest, unknown_pressure", [(False, False), (True, False), (False, True)])

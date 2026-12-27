@@ -67,7 +67,7 @@ from .memory_admission import (
 )
 from .preset_policy import (
     _capacity_comparison, _compatible_memory, _covers_declared_ranks, _observed_memory,
-    _FULL_REASONS, _PHYSICAL_BASELINE_TOLERANCE, maxmemory_slowdown_limit,
+    _FULL_REASONS, _PHYSICAL_BASELINE_TOLERANCE,
 )
 from .process_control import NativeGraphAdmissionError, PilotWallDeadline, ProfileBudgetExpired, profile_budget
 from .transport_evidence import (
@@ -1035,13 +1035,6 @@ def _choose_capacity_cohort(base, comparable, balanced, timing, resolved, eviden
     if not reference_peaks:
         return base["candidate"], dict(evidence, status="PHYSICAL_PEAK_UNAVAILABLE")
     reference = max(reference_peaks)
-    shared = min(
-        (row for row in comparable if row["candidate"] in (BALANCED_COMPACT_CONTROL_ARM, COMPACT_CAROUSEL_ARM)
-         and row["candidate"] in resolved),
-        key=lambda row: row[timing], default=None,
-    )
-    if shared is balanced:
-        shared = None
     admissible = []
     compared_memory = False
     retained = balanced
@@ -1052,18 +1045,7 @@ def _choose_capacity_cohort(base, comparable, balanced, timing, resolved, eviden
         compared_memory |= row is not balanced
         peak, slowdown, limit = comparison
         row.update(slowdown_vs_balanced=slowdown, slowdown_limit=limit, guarded_peak_bytes=peak)
-        shared_comparison = _capacity_comparison(row, shared, timing) if shared is not None else None
-        if shared_comparison is not None and shared_comparison[1] > shared_comparison[2]:
-            # A comparable shared recipe can rule out a capacity arm without
-            # establishing that the separate Balanced request would choose it.
-            _, shared_slowdown, shared_limit = shared_comparison
-            row["shared_balanced_recipe_refusal"] = dict(
-                candidate=shared["candidate"], slowdown=shared_slowdown, limit=shared_limit,
-            )
-            if row is balanced:
-                retained = shared
-            continue
-        if peak < reference and slowdown <= limit:
+        if peak < reference:
             admissible.append((peak, row[timing], row["candidate"]))
     if not admissible:
         if compared_memory:

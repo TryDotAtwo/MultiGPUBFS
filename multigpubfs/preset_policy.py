@@ -1,22 +1,7 @@
 """Shared slowdown policy for exact BFS presets."""
 
-DEFAULT_MAXMEMORY_SLOWDOWN = 4.0
-HALF_PEAK_MAXMEMORY_SLOWDOWN = 10.0
-
-
-def maxmemory_slowdown_limit(balanced_peak_vram_bytes=None, maxmemory_peak_vram_bytes=None):
-    """Use the 10× tier only for comparable, observed device-wide peak VRAM.
-
-    Callers must supply peaks for the same scope of work, hardware, and pressure.
-    Allocation estimates and peaks from unmatched runs are treated as unavailable.
-    """
-    peaks = (balanced_peak_vram_bytes, maxmemory_peak_vram_bytes)
-    if (all(type(peak) is int and peak > 0 for peak in peaks)
-            and maxmemory_peak_vram_bytes * 2 <= balanced_peak_vram_bytes):
-        return HALF_PEAK_MAXMEMORY_SLOWDOWN
-    return DEFAULT_MAXMEMORY_SLOWDOWN
-
-
+# Peak bytes cannot imply a slowdown budget. Report the observed ratio
+# even when the caller has supplied no constraint on elapsed time.
 _PHYSICAL_BASELINE_TOLERANCE = 64 << 20
 _FULL_REASONS = {"FRONTIER_EXHAUSTED", "GRAPH_EXHAUSTED"}
 
@@ -106,7 +91,7 @@ def _capacity_comparison(row, reference, timing):
     baseline = row["physical_baseline_bytes_by_rank"]
     reference_baseline = reference["physical_baseline_bytes_by_rank"]
     peak, _ = guarded_candidate_peak(peaks, baseline, reference_baseline)
-    return peak, row[timing] / reference[timing], maxmemory_slowdown_limit(max(reference_peaks), peak)
+    return peak, row[timing] / reference[timing], None
 
 
 def _production_observation(result, preset, *, coverage_only=False):
@@ -324,8 +309,7 @@ def compare_preset_runs(balanced, maxmemory):
     guarded, slowdown, limit = comparison
     reference_peak = max(reference["physical_peak_bytes_by_rank"])
     saved = reference_peak - guarded
-    status = ("NO_MEMORY_GAIN" if saved <= 0 else
-              "SLOWDOWN_EXCEEDED" if slowdown > limit else "MEASURED_MEMORY_GAIN")
+    status = "NO_MEMORY_GAIN" if saved <= 0 else "MEASURED_MEMORY_GAIN"
     return dict(status=status, scope="FULL_BFS", work=reference["physical_work_identity"],
                 selected=[reference["selected"], candidate["selected"]],
                 balanced_peak_bytes_by_rank=reference["physical_peak_bytes_by_rank"],
