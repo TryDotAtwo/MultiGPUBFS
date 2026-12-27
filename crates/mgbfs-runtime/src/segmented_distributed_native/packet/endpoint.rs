@@ -450,7 +450,9 @@ impl Handling {
         for alternate in [false, true] {
             for split in [false, true] {
                 let mode = Mode { alternate, split };
-                if self.inspect_mask & mode.bit() == 0 { continue; }
+                if self.inspect_mask & mode.bit() == 0 {
+                    continue;
+                }
                 let g = mode.geometry(&profiles);
                 saved.mode[alternate as usize][split as usize] = g;
                 // Unqueried, unavailable and previously compared are distinct.
@@ -471,17 +473,24 @@ impl Handling {
     fn publication(&self, mode: Mode, interior: bool, join_ns: u64) -> u64 {
         if !interior && mode.alternate && !self.selected.alternate && !self.claim_pending {
             join_ns
-        } else { 0 }
+        } else {
+            0
+        }
     }
 
-    fn unseen(&self, interior: bool, join_ns: u64) -> Vec<(Mode,u64)> {
+    fn unseen(&self, interior: bool, join_ns: u64) -> Vec<(Mode, u64)> {
         let mut modes = Vec::new();
         for alternate in [false, true] {
             for split in [false, true] {
-                let m = Mode { alternate,split };
-                if m == Mode::default() || (alternate && !self.alternate_legal)
+                let m = Mode { alternate, split };
+                if m == Mode::default()
+                    || (alternate && !self.alternate_legal)
                     || self.tried[alternate as usize][split as usize]
-                    || self.profiles.as_ref().is_some_and(|p| m.geometry(p).threads != 0) {
+                    || self
+                        .profiles
+                        .as_ref()
+                        .is_some_and(|p| m.geometry(p).threads != 0)
+                {
                     continue;
                 }
                 modes.push((m, self.publication(m, interior, join_ns)));
@@ -489,9 +498,12 @@ impl Handling {
         }
         // Before a profile exists, use productive work exposed by each
         // mapping to order equally priced queries. It does not predict time.
-        modes.sort_by_key(|&(m, cost)| (cost, std::cmp::Reverse(
-            self.workers[m.alternate as usize][m.split as usize]
-        )));
+        modes.sort_by_key(|&(m, cost)| {
+            (
+                cost,
+                std::cmp::Reverse(self.workers[m.alternate as usize][m.split as usize]),
+            )
+        });
         modes
     }
 
@@ -523,8 +535,14 @@ impl Handling {
                 if needs_claim && self.local_control == 0 && self.profiles.is_none() {
                     continue;
                 }
-                let setup = if self.profiles.is_none() { self.submit_ns } else { 0 };
-                let extra = self.publication(mode,interior,join_ns).saturating_add(setup);
+                let setup = if self.profiles.is_none() {
+                    self.submit_ns
+                } else {
+                    0
+                };
+                let extra = self
+                    .publication(mode, interior, join_ns)
+                    .saturating_add(setup);
                 let workers = self.workers[alternate as usize][split as usize];
                 let blocks = u64::from(g.blocks).min(u64::from(g.sm) * u64::from(g.compact_active));
                 let lanes = (blocks * u64::from(g.threads)).min(u64::from(workers));
@@ -604,29 +622,33 @@ impl Delivery {
         } else {
             r.span[0].max(r.span[1])
         };
-        let candidate = r.candidate(interior,join);
+        let candidate = r.candidate(interior, join);
         if r.inspectable && candidate.is_none() {
-            let unseen = r.unseen(interior,join);
-            if unseen.is_empty() { return; }
+            let unseen = r.unseen(interior, join);
+            if unseen.is_empty() {
+                return;
+            }
             // The first deployment alone has to pay for collecting the
             // ranking data. If a complete table is too costly, collect only
             // affordable entries. Every deferred mode can be priced again
             // after the current comparison changes the evidence and horizon.
             let after_inspect = deploy.saturating_sub(1 + u64::from(eager));
-            let fixed = clocks.saturating_add(r.clocks.saturating_mul(2))
+            let fixed = clocks
+                .saturating_add(r.clocks.saturating_mul(2))
                 .saturating_add(unseen[0].1);
             let mut mask = 0;
             let mut cost = fixed.saturating_add(r.submit_ns);
-            for (mode,_) in &unseen {
+            for (mode, _) in &unseen {
                 let next = mask | mode.bit();
-                let quotation = fixed.saturating_add(
-                    r.submit_ns.saturating_mul(u64::from(next.count_ones()))
-                );
-                if r.submit_ns == 0 || !passes(r.span,after_inspect,quotation) { break; }
+                let quotation =
+                    fixed.saturating_add(r.submit_ns.saturating_mul(u64::from(next.count_ones())));
+                if r.submit_ns == 0 || !passes(r.span, after_inspect, quotation) {
+                    break;
+                }
                 mask = next;
                 cost = quotation;
             }
-            let (gain,charge) = offer(r.span,after_inspect,cost);
+            let (gain, charge) = offer(r.span, after_inspect, cost);
             self.registers.setup_offer = Some(serde_json::json!({
                 "scope":"profile_then_compare", "control_ns":r.span,
                 "max_submission_per_kernel_ns":r.submit_ns,
@@ -641,7 +663,9 @@ impl Delivery {
             }
             return;
         }
-        let Some((candidate,extra)) = candidate else { return; };
+        let Some((candidate, extra)) = candidate else {
+            return;
+        };
         let cost = clocks.saturating_add(extra);
         let approved = passes(r.span, deploy, cost);
         let (gain, charge) = offer(r.span, deploy, cost);
@@ -991,7 +1015,11 @@ impl Dispatch {
             split: mode.split.into(),
             active: 0,
             workers: 0,
-            inspect_mask: if inspect { s.delivery.round.inspect_mask } else { 0 },
+            inspect_mask: if inspect {
+                s.delivery.round.inspect_mask
+            } else {
+                0
+            },
         };
         let setup = (meter || inspect).then(Instant::now);
         let status = if let Some(register_fn) = self.register {
@@ -1094,7 +1122,7 @@ impl Dispatch {
             d.alternate_legal = if partition { info.eligible != 0 } else { legal };
             if meter {
                 d.submit_ns = d.submit_ns.max(submitted);
-                d.work(info,product,geometry.warp);
+                d.work(info, product, geometry.warp);
             }
         }
         let mut work = product.base.parents;
@@ -1277,7 +1305,10 @@ mod tests {
 
         d.round.submit_ns = 50;
         d.propose(100, false, true);
-        let first = Mode { alternate: false, split: true };
+        let first = Mode {
+            alternate: false,
+            split: true,
+        };
         assert!(d.round.phase == Phase::Control && d.round.inspect_mask == first.bit());
         let mut profiles = Profiles::default();
         profiles.mode[0][1].threads = 32;
