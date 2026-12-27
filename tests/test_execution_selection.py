@@ -5854,7 +5854,7 @@ def test_affine_layout_production_binds_all_rank_certificate_request_and_generat
 
     codec = next(codec for codec in AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
     domain = 1 << 24
-    certificate = {"prime": 2, "domain": domain, "layout": {"canonical_digest": "c" * 64}}
+    certificate = {"prime": 2, "domain": domain, "layout": {"schema": 1, "canonical_digest": "c" * 64}}
     recipe = replace(coordinate_dense_recipes(codec)[f"{codec.candidate}_materialized"],
                      certificate=certificate, request="{\"schema\":1}", logical_owners=(0, 1)).evidence()
     rows = domain // 2
@@ -6133,7 +6133,7 @@ def test_wide_binary_pull_completes_a_basis_comparison_when_push_times_out(monke
     moves = [[(mask >> i) & 1 for i in range(bits)] for mask in masks]
     certificate = dict(prime=2, basis=identity, move_linear=[identity] * bits, move_deltas=moves,
                        domain=domain, full_reachable_orbit_certified=True)
-    changed = dict(certificate, basis=moves, move_deltas=identity, layout={"canonical": certificate})
+    changed = dict(certificate, basis=moves, move_deltas=identity, layout={"schema": 1, "canonical": certificate})
     assert policy.affine_binary_pull_groups(certificate, 2) is None
     grouping = policy.affine_binary_pull_groups(changed, 2)
     assert grouping[0] < grouping[1]
