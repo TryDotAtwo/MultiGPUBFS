@@ -122,3 +122,26 @@ def test_price_and_memory_decline_only_the_current_proposal(monkeypatch):
     monkeypatch.setattr(structural_storage, "inventory", lambda: {"available_bytes": 1 << 20})
     graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 1 << 30)], [0, 1])
     assert geometry.CyclicTranslationLayers.compile(graph, check=check) is None
+
+
+def test_shared_step_inside_a_product_never_needs_the_joined_state_table(tmp_path, monkeypatch):
+    # Two private swaps, a common directed rotation and an independent
+    # tail. The repeated rotation remains a separate original label.
+    start = list(range(8))
+    moves = [[1, 0, 2, 3, 4, 5, 6, 7],
+             [0, 1, 2, 4, 3, 5, 6, 7],
+             [1, 2, 0, 4, 5, 3, 6, 7],
+             [0, 1, 2, 3, 4, 5, 7, 6]]
+    graph = GraphDefinition.permutation(moves + [moves[2]], start)
+    exact = graph.exact_layers(factorial(3)**2 * factorial(2))
+
+    def refuse_joint(*args):
+        pytest.fail("attempted to enumerate a factor with a shared-step proof")
+
+    monkeypatch.setattr(geometry, "_local_permutation_layers", refuse_joint)
+    with open_session(gpus=1, output_root=tmp_path) as session:
+        result = session.bfs(graph, save_all_states=True)
+    assert result.execution_backend == "analytic_independent_permutation"
+    assert result.layer_sizes == list(map(len, exact))
+    for depth, layer in enumerate(exact):
+        assert sorted(result.iter_states(depth)) == sorted(map(tuple, layer))

@@ -496,10 +496,11 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
                 else:
                     yield XorRelationLayers.compile(orbit, check), None
             for compiler, name in ((TranspositionPathLayers, "analytic_transposition_paths"),
-                                   (StarTranspositionLayers, None),
-                                   (IndependentPermutationLayers, None)):
+                                   (StarTranspositionLayers, None)):
                 check()
                 yield compiler.compile(graph, check=check), name
+            check()
+            yield IndependentPermutationLayers.compile(graph, check=check, traversal=True), None
         check()
         yield CyclicTranslationLayers.compile(graph, check=check), None
         if graph.action_kind == "matrix":

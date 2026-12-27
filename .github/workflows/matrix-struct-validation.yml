@@ -1,4 +1,4 @@
-name: Check dynamic nearest and window price boundaries
+name: Check cyclic labels and composed shared moves
 on:
   push:
     branches: ['validation/bfs-struct-f6151b49e2a7']
@@ -17,4 +17,4 @@ jobs:
         run: |
           python3 -m pip install -q pytest numpy pyarrow
           python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pytest -q -s --tb=short tests/test_path_search.py::test_binary_transposition_transport_matches_exact_layers_and_public_word tests/test_path_search.py::test_binary_transposition_window_preserves_labels_and_coverage tests/test_path_search.py::test_session_analytic_cyclic_translation_factors_disjoint_supports tests/test_path_search.py::test_session_composes_transpositions_with_coupled_directed_rotations
+          python3 -m pytest -q -s --tb=short tests/test_path_search.py::test_session_analytic_cyclic_translation_factors_disjoint_supports tests/test_path_search.py::test_session_analytic_cyclic_translation_lifts_unequal_periods tests/test_structural_products.py::test_shared_step_inside_a_product_never_needs_the_joined_state_table

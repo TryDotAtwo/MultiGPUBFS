@@ -2586,13 +2586,40 @@ class _IndependentProductLayers(_IndependentProductPaths):
 
 
 @dataclass(frozen=True)
+class _ProjectedCounts:
+    """A local layer certificate. It makes no assertion about shortest words."""
+    positions: tuple
+    plan: object
+
+    def layer_sizes(self):
+        return self.plan.layer_sizes()
+
+    def iter_layer_states(self, depth):
+        return self.plan.iter_layer_states(depth)
+
+
+@dataclass(frozen=True)
+class _ComposedPermutationLayers:
+    """Only expose the layer protocol if a factor cannot decode paths."""
+    start: tuple
+    components: tuple
+    sizes: tuple
+    domain: int
+
+    backend = "analytic_independent_permutation"
+    layer_sizes = _IndependentProductLayers.layer_sizes
+    iter_layer_states = _IndependentProductLayers.iter_layer_states
+
+
+@dataclass(frozen=True)
 class IndependentPermutationLayers(_IndependentProductLayers):
     """Cartesian sums of enumerated and certified local distance layers."""
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, *, check=None, complete_transpositions_only=False):
-        return cls._compile(graph, check, complete_transpositions_only, paths_only=False)
+    def compile(cls, graph, *, check=None, complete_transpositions_only=False, traversal=False):
+        return cls._compile(graph, check, complete_transpositions_only,
+                            paths_only=False, traversal=traversal)
 
     @classmethod
     @optional_proof
@@ -2604,7 +2631,7 @@ class IndependentPermutationLayers(_IndependentProductLayers):
 
     @classmethod
     def _compile(cls, graph, check, complete_transpositions_only, *, paths_only, nearest_targets=None,
-                 window_targets=None):
+                 window_targets=None, traversal=False):
         width = graph.state_elements
         action = graph.action
         if action["kind"] != "permutation":
@@ -2679,12 +2706,26 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                     budget = _CyclicCompileBudget(remaining_states, remaining_coefficients)
                     candidate = _CyclicPermutationFactor.compile(positions, seed, moves, budget, check)
                     if candidate is not None:
-                        elements = sum(len(axes) * len(rotations) for axes, rotations in candidate.layers.cycles)
+                        # Positions, seed and prefix table are linear in the
+                        # physical width, regardless of the rotation period.
+                        elements = sum(len(axes) + len(rotations.seed) + len(rotations.prefix)
+                                       for axes, rotations in candidate.layers.cycles)
                         if elements <= remaining_elements:
                             factor = candidate
                             remaining_states = budget.states
                             remaining_elements -= elements
                             remaining_coefficients = budget.coefficients
+            if factor is None and coupled and traversal:
+                # One label can move several position orbits. An exact
+                # profile closure inside that support can be convolved with
+                # disjoint factors before materializing the joined orbit.
+                from .coupled_layers import compile_coupled_layers
+                from .graph_definition import GraphDefinition
+
+                local = GraphDefinition.permutation([list(move) for move, _ in moves], list(seed))
+                proof = compile_coupled_layers(local, check)
+                if proof is not None:
+                    factor = _ProjectedCounts(positions, proof)
             if factor is None:
                 layers = _local_permutation_layers(seed, moves, state_limit, check)
                 if layers is None:
@@ -2719,7 +2760,13 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                               _BinaryTranspositionWindowFactor)
         if not components or len(components) == 1 and not isinstance(components[0], standalone_factors):
             return None
+        if any(isinstance(factor, _ProjectedCounts) for factor in components):
+            return _ComposedPermutationLayers(start, tuple(components), tuple(sizes), sum(sizes))
         if all(isinstance(factor, _CyclicPermutationFactor) for factor in components):
+            # The standalone mixed-factor recognizer delegates this class
+            # to CyclicTranslationLayers. Session dispatch admits either.
+            if not (paths_only or traversal):
+                return None
             # Prefer the joint direct rank when it can be proved. Its failure
             # must not discard a fully certified product of local charts.
             joint = CyclicTranslationLayers.compile(graph, check=check)
@@ -3849,6 +3896,55 @@ def _recover_cyclic_order(block, generators, check):
     return positions if len(positions) == width else None
 
 
+@dataclass(frozen=True)
+class _RotationValues:
+    """All distinct rotations, with linear storage and linear exact lookup."""
+    seed: tuple
+    prefix: tuple
+    period: int
+
+    @classmethod
+    def compile(cls, seed, storage):
+        width = len(seed)
+        check = storage.check
+        storage.retain(storage.tuple_bytes(width))
+        storage.fits(width * storage.pointer)
+        prefix = [0] * width
+        for i in range(1, width):
+            if check is not None:
+                check()
+            matched = prefix[i - 1]
+            while matched and seed[i] != seed[matched]:
+                matched = prefix[matched - 1]
+            prefix[i] = matched + (seed[i] == seed[matched])
+        # A proper period of the circle must divide its physical length.
+        stride = width - prefix[-1]
+        return cls(seed, tuple(prefix), width if width % stride else stride)
+
+    def __len__(self):
+        return self.period
+
+    def __getitem__(self, phase):
+        if not 0 <= phase < self.period:
+            raise IndexError(phase)
+        return self.seed[phase:] + self.seed[:phase]
+
+    def index(self, word):
+        width = len(self.seed)
+        if len(word) == width:
+            # Search for the seed in the circular query. A match starting
+            # at offset s makes the query a rotation by -s, modulo period.
+            matched = 0
+            for i in range(width + self.period - 1):
+                symbol = word[i % width]
+                while matched and symbol != self.seed[matched]:
+                    matched = self.prefix[matched - 1]
+                matched += symbol == self.seed[matched]
+                if matched == width:
+                    return (width - 1 - i) % self.period
+        raise ValueError("STATE_OUTSIDE_ROTATION_ORBIT")
+
+
 def _cyclic_phase_actions(start, generators, check):
     from .permutation_coordinates import position_components
 
@@ -3862,6 +3958,7 @@ def _cyclic_phase_actions(start, generators, check):
     blocks = [block for block in blocks if any(start[i] != start[block[0]] for i in block[1:])]
     if not blocks:
         return None
+    storage = ProofStorage(check)
     cycles, vectors = [], [[] for _ in generators]
     for block in blocks:
         origin = block[0]
@@ -3873,7 +3970,7 @@ def _cyclic_phase_actions(start, generators, check):
         seed = tuple(start[i] for i in positions)
         # A periodic starting word has fewer distinguishable rotations than
         # its physical block. Distinct rotations are exactly its first period.
-        rotations = tuple(dict.fromkeys(seed[i:] + seed[:i] for i in range(width)))
+        rotations = _RotationValues.compile(seed, storage)
         period = len(rotations)
         for label, generator in enumerate(checked_generators()):
             shift = index[generator[origin]]
