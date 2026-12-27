@@ -1649,11 +1649,13 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
      # but before Python obtains the job handle.
      submitting=True
      jobs.append(launch_rank(argv,env,log,devices,_selection=selection))
+   if _profile_layers is not None:submitted_at=time.monotonic()
    pilot_cancel_sent=_supervise_rank_jobs(jobs,output,started,max_seconds,deadline=_profile_deadline,
                         deadline_error=pilot_timeout_error,
                         cancel_at=None if _resident_owner_pilot is None else _resident_owner_pilot.cancel_at,
                         **({'pilot_window':window,'pilot_devices':devices} if _resident_owner_pilot is not None else {}),
                         **({'path_admission':True} if path_admission else {}))
+   if _profile_layers is not None:joined_at=time.monotonic()
    if soft_profile and time.monotonic()>=_profile_deadline:raise PilotWallDeadline()
 
   except BaseException as error:
@@ -1759,6 +1761,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
     from .path_capacity import with_path_packet_geometry
     result=with_path_packet_geometry(result,launch_config,native_env,graph.generator_count)
     return _with_local_path_peak(result,path_sample,len(devices))
+   if _profile_layers is not None:collect_at=time.monotonic()
    parts=[_receipt(output/f'rank-{rank}',digest) for rank in range(len(devices))]
    from .traversal_receipt import (merge_rank_traversal, merge_terminal_evidence,
                                   read_terminal_evidence, write_terminal_evidence)
@@ -1777,9 +1780,18 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
                    for rank,part in enumerate(parts)]
     write_state_archive(output,report,rank_archives)
    (output/'states.json').write_bytes(json.dumps(states).encode())
+   merged_at=time.monotonic()
    report.update(rank_receipts=[f'rank-{r}/report.json' for r in range(len(devices))],
-                 launch_wall_seconds=time.monotonic()-started,rank_worker_pids=[p.pid for p in jobs],
+                 launch_wall_seconds=merged_at-started,rank_worker_pids=[p.pid for p in jobs],
                  scope='single host general exact retained-history path; bounded profile evidence in autotune receipt when enabled; larger hardware not verified')
+   if _profile_layers is not None:
+    # Parent intervals partition launch_wall_seconds. Child clocks overlap
+    # these intervals and never establish committed work or a speed ranking.
+    report['pilot_launch_phases']=dict(submit_seconds=submitted_at-started,
+     supervise_seconds=joined_at-submitted_at,cleanup_seconds=collect_at-joined_at,
+     merge_seconds=merged_at-collect_at)
+    if soft_profile:
+     report['pilot_launch_phases']['rank_milestones']=_pilot_rank_phases(jobs,output,devices,spawned_unix)
    if _profile_isolated:
     report.update(pilot_admission_wall_seconds=admission_seconds,pilot_launch_mode='isolated')
    if soft_profile:
