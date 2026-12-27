@@ -14,6 +14,7 @@ from time import perf_counter, time_ns
 import json
 import os
 import re
+import sys
 
 
 def require(condition, code):
@@ -258,7 +259,72 @@ def record(path, row):
 
 
 
-def failure_evidence(exc):
+def _runtime_context(runtime, device):
+    """Child only. No frontend, native kernels or communicator are imported."""
+    import ctypes
+
+    def mappings():
+        # Inspect the actual loader result without loading libcuda ourselves.
+        files = set()
+        for line in Path("/proc/self/maps").read_text(errors="replace").splitlines():
+            fields = line.split(maxsplit=5)
+            if len(fields) == 6 and fields[5].startswith("/"):
+                files.add(Path(fields[5].removesuffix(" (deleted)")))
+        return files
+
+    def isolated(files):
+        return not any(p.name.startswith(("libmgbfs_cuda.", "libnccl.")) for p in files)
+
+    if not isolated(mappings()):
+        return dict(status="OTHER_GPU_MODULE_PRELOADED")
+    lib = ctypes.CDLL(str(runtime))
+    lib.cudaSetDevice.argtypes = [ctypes.c_int]
+    lib.cudaSetDevice.restype = ctypes.c_int
+    code = lib.cudaSetDevice(device)
+    try:
+        files = mappings()
+        names = sorted({p.name for p in files if re.fullmatch(r"libcuda(?:rt)?\.so(?:\.[0-9]+)*", p.name)})
+        runtimes = {p for p in files if p.name.startswith("libcudart.so")}
+        clean = isolated(files) and runtimes == {runtime.resolve()}
+        return dict(status="ISOLATED" if clean else "LOADER_MISMATCH", code=code, libraries=names)
+    finally:
+        if code == 0:
+            lib.cudaDeviceReset()
+
+
+def _context_contrast(failure, workers, env, deadline):
+    """One failed ordinal, only after its whole original group has exited."""
+    import subprocess
+
+    device = failure["device"]
+    worker = next((w for w in workers if w.rank == failure["rank"] and w.device == device), None)
+    if worker is None or any(w.process.poll() is None for w in workers):
+        return dict(status="GROUP_EXIT_UNCONFIRMED")
+    # Worker was started with this exact bundle and this loader environment.
+    # Do not resolve a fresh native build or select another host driver.
+    runtime = Path(worker.process.args[0]).parent.parent / "lib/libcudart.so.12"
+    if not runtime.is_absolute() or not runtime.is_file():
+        return dict(status="PACKAGED_RUNTIME_UNAVAILABLE")
+    child_env = dict(env, RANK=str(worker.rank), LOCAL_RANK=str(worker.device))
+    for key in ("CUDA_MODULE_LOADING", "CUDA_MODULE_DATA_LOADING"):
+        if child_env.setdefault(key, "EAGER") != "EAGER":
+            return dict(status="LOADING_MODE_MISMATCH")
+    command = [sys.executable, "-I", "-S", str(Path(__file__).resolve()),
+               "--isolated-cudart", str(runtime), str(device)]
+    remaining = deadline - perf_counter()
+    if remaining <= 0:
+        return dict(status="NO_REMAINING_TIME")
+    try:
+        # Remain in the observer's process group for the outer wall deadline.
+        child = subprocess.run(command, env=child_env, timeout=remaining, capture_output=True)
+    except subprocess.TimeoutExpired:
+        return dict(status="DEADLINE")
+    if child.returncode:
+        return dict(status="CHILD_FAILED", exit=child.returncode)
+    return json.loads(child.stdout)
+
+
+def failure_evidence(exc, *, contrast=None):
     """Capture package locations and typed rank failures, never raw logs."""
     import traceback
 
@@ -291,6 +357,15 @@ def failure_evidence(exc):
             if not module.startswith("multigpubfs"):
                 continue
             local = frame.f_locals
+            if (contrast is not None and not contrast and module == "multigpubfs.generic_session"
+                    and frame.f_code.co_name == "resident_inventory"):
+                for failure in fault.get("inventory", ()):
+                    if (failure.get("call") == "cudaSetDevice"
+                            and all(type(failure.get(k)) is int for k in ("device", "rank", "code"))
+                            and failure["code"]):
+                        # Keep private launch objects outside the serializable evidence.
+                        contrast.append((failure, local["workers"], local["env"]))
+                        break
             for key in ("candidate", "selected", "reason", "phase", "status", "rank", "depth",
                         "matched_depth", "trial_depth", "screen_depth", "requested_depth", "world"):
                 if type(local.get(key)) in (str, int):
@@ -432,7 +507,14 @@ def measure(args):
         err = code_match[1] if code_match else "UNCLASSIFIED_FAILURE"
         observation.update(status="ERROR", failure=err, failure_type=type(exc).__name__)
         try:
-            observation["diagnostic"] = failure_evidence(exc)
+            contrast = []
+            diagnostic = observation["diagnostic"] = failure_evidence(exc, contrast=contrast)
+            if contrast:
+                record(path, observation)
+                failure, workers, env = contrast[0]
+                result = _context_contrast(failure, workers, env, started + args.seconds)
+                diagnostic["context_contrast"] = dict(result, rank=failure["rank"],
+                    device=failure["device"], original_code=failure["code"])
         except Exception as diagnostic_error:
             observation["diagnostic_error"] = type(diagnostic_error).__name__
         if "peak" in locals():
@@ -449,6 +531,9 @@ def measure(args):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--isolated-cudart":
+        print(json.dumps(_runtime_context(Path(sys.argv[2]), int(sys.argv[3]))))
+        raise SystemExit(0)
     parser = ArgumentParser()
     parser.add_argument("--case", choices=PROBLEMS, required=True)
     parser.add_argument("--devices", type=int, required=True)
