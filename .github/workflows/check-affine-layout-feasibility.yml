@@ -1,0 +1,27 @@
+name: Check affine layout feasibility
+on:
+  push:
+    branches: ['validation/bfs-affine-feasibility-40b04f5cdee1']
+
+permissions:
+  contents: read
+jobs:
+  selector:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise transformed-only programs and preserve ordinary paired controls on CPU
+        run: |
+          python3 -m pip install -q pytest
+          python3 -m pytest -q --tb=short tests/test_affine_delta_layout.py \
+              tests/test_execution_selection.py::test_affine_layout_requires_actual_same_generation_canonical_measurement \
+              tests/test_execution_selection.py::test_affine_layout_production_binds_all_rank_certificate_request_and_generation \
+              tests/test_execution_selection.py::test_composed_layout_pull_preserves_both_controls_and_transitive_dependencies \
+              tests/test_execution_selection.py::test_delta_request_is_bound_to_key_and_every_rank_even_for_tagged_legacy \
+              tests/test_frontier_selection.py::test_affine_binary_catalog_keeps_independent_program_and_two_bit_fit

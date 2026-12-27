@@ -500,6 +500,70 @@ def native_layout_certificate(canonical, changed, request, world):
     )
 
 
+def verifies_layout_program(certificate, request_digest, world, adapter):
+    """Replay the exact algebra when there is no canonical kernel to measure.
+
+    The native worker binds the canonical hull to the physical graph. Rebuild
+    its complete expected transformed receipt, including the inverse, basis,
+    projection, every original label, and ownership. No sampled edges.
+    """
+    from types import SimpleNamespace
+    from .affine_coordinates import _prime
+
+    def encode(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+    try:
+        proof = certificate["layout"]
+        canonical = proof["canonical"]
+        names = {"matrix": "matrix-left-gx", "matrix-structural": "matrix-structural",
+                 "cyclic": "cyclic-complete-local-tables", "permutation": "permutation-symbols"}
+        if canonical["adapter"] != names[adapter] or "layout" in canonical:
+            return False
+        budget = _Budget(None, None, None)
+        prime = _prime(canonical["prime"], budget)
+        width, ambient = len(canonical["basis"]), len(canonical["origin"])
+        if (not 1 <= width <= 63 or len(certificate["basis"]) != width
+                or type(canonical["domain"]) is not int or canonical["domain"] != prime ** width):
+            return False
+        request = dict(_layout_ownership(proof["owner_axes"], world if proof["schema"] == 2 else None),
+                       prime=prime, r=width, transform=proof["transform"], inverse_transform=proof["inverse_transform"],
+                       owner_axes=proof["owner_axes"], canonical_digest=proof["canonical_digest"])
+        if sha256(encode(request).encode("ascii")).hexdigest() != request_digest:
+            return False
+        q = tuple(_vector(row, width, prime) for row in proof["transform"])
+        if len(q) != width:
+            return False
+        inverse = _inverse(q, prime, budget)
+        _vector(canonical["origin"], ambient, prime)
+        basis = tuple(zip(*(_vector(row, ambient, prime) for row in canonical["basis"])))
+        pivots = canonical["pivot_columns"]
+        if (len(pivots) != width or any(type(i) is not int or not 0 <= i < ambient for i in pivots)
+                or tuple(basis[i] for i in pivots) != _identity(width)):
+            return False
+        projection = tuple(tuple(int(i == j) for j in range(ambient)) for i in pivots)
+        identity = _identity(width)
+        # The program descriptions already validate field entries and shapes.
+        def transform(matrix):
+            rows = tuple(map(tuple, matrix))
+            if rows == identity:
+                return identity
+            return _product(_product(q, rows, prime, budget), inverse, prime, budget)
+
+        changed = SimpleNamespace(
+            transform=q, inverse_transform=inverse,
+            B=_product(basis, inverse, prime, budget), P=_product(q, projection, prime, budget),
+            M=tuple(transform(matrix) for matrix in canonical["move_linear"]),
+            c=tuple(_apply(q, delta, prime) for delta in canonical["move_deltas"]),
+        )
+        expected = native_layout_certificate(canonical, changed, request, world)
+        if adapter == "matrix-structural":
+            expected["device_metadata_words"] += width * width
+        return encode(expected) == encode(certificate)
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False
+
+
 def legacy_layout_work(source):
     """Exact pre-resource-ABI AffineRank::with_layout cost, including its identity shortcut."""
     width = len(source.basis)

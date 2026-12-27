@@ -2559,10 +2559,14 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
             or type(recipe.get("frontier_bits")) is not int or recipe["frontier_bits"] not in (2, 3)
             or recipe.get("expansion_policy", "push") not in ("push", "xor-pull-auto")):
         return None
+    standalone = template and template.unrepresentable_control is not None
     if codec.canonical_candidate is not None:
         digest = recipe.get("coordinate_request_digest")
-        control = DENSE_LAYOUT_CONTROLS.get(recipe.get("coordinate_plan"))
-        if (control is None or recipe.get("coordinate_control") != control
+        plan = recipe.get("coordinate_plan")
+        if not isinstance(plan, str):
+            return None
+        control = DENSE_LAYOUT_CONTROLS.get(plan)
+        if (control is None and not standalone or recipe.get("coordinate_control") != control
                 or not isinstance(digest, str) or len(digest) != 64
                 or any(character not in "0123456789abcdef" for character in digest)):
             return None
@@ -2648,6 +2652,22 @@ def _coordinate_recipe_evidence(report, domain, recipe, *, candidate=None):
         if not isinstance(expected, dict) or expected.get("domain") != domain:
             return None
         proof = expected.get("layout")
+        if standalone:
+            from .memory_admission import affine_program_barrier
+            from .physical_coordinates import verifies_layout_program
+
+            proposal = recipe.get("coordinate_proposal")
+            if (not isinstance(proof, dict) or not isinstance(proposal, dict)
+                    or proposal.get("requires_matched_canonical_pilot") is not False
+                    or proposal.get("measured_speed_status") != "UNVERIFIED"
+                    or proposal.get("unavailable_control") != template.unrepresentable_control
+                    or json.dumps(recipe.get("logical_owners")) != json.dumps(list(range(len(ranks))))):
+                return None
+            barrier = affine_program_barrier(definition, proof.get("canonical"), expected_program)
+            if (barrier is None or json.dumps(proposal.get("canonical_program_barrier"), sort_keys=True)
+                    != json.dumps(barrier, sort_keys=True)
+                    or not verifies_layout_program(expected, digest, len(ranks), codec.worker_value)):
+                return None
         if codec.canonical_candidate and codec.worker_value == "matrix-structural":
             # The structure certificate proves the coordinate transform.
             # Rank action, generation operator and expansion are separate
@@ -2836,6 +2856,7 @@ def confirms_execution(selection, report):
                 or comparison.get("control") != _layout_control(selected, selection.get("candidates", ()))):
             return False
     if selected in DENSE_COORDINATE_RECIPES:
+        selection.pop("production_layout_feasibility", None)
         # Coordinate decoding can be materialized; it is not proof of rank->rank.
         selection.pop("production_direct_rank_confirmed", None)
         selection["production_cyclic_phase_rank_confirmed"] = False
@@ -3009,8 +3030,19 @@ def confirms_execution(selection, report):
         selection["production_cyclic_phase_rank_confirmed"] = confirmed
         if coordinate_phase is not None and coordinate_phase["generation"] != "materialized":
             selection["production_direct_rank_confirmed"] = confirmed
+        if coordinate_phase is None and DENSE_COORDINATE_RECIPES[selected].unrepresentable_control is not None:
+            # A standalone layout has no reference execution to fall back on.
+            # A missing or inconsistent actual program is a correctness error.
+            raise RuntimeError("AFFINE_STANDALONE_EXECUTION_MISMATCH")
         if not confirmed:
             return False
+        if DENSE_COORDINATE_RECIPES[selected].unrepresentable_control is not None:
+            # The exact result can stand alone. An absent canonical executable
+            # cannot give evidence of a speedup, even on a cached selection.
+            if (selection.get("coordinate_layout_comparisons") or {}).get(selected) is not None:
+                return False
+            selection.update(speed_status="UNVERIFIED", production_performance_status="UNVERIFIED",
+                             production_layout_feasibility=recipe["coordinate_proposal"]["canonical_program_barrier"])
         if selected in DENSE_COORDINATE_PULL_CONTROLS:
             counts = _dense_pull_layers_by_rank(report)
             selection["production_pull_layers_by_rank"] = counts
