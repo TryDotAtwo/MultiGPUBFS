@@ -18,6 +18,7 @@ def _oracle(action, world):
     rows, extra = divmod(n, world)
     cuts = tuple(accumulate([rows + 1] * extra + [rows] * (world - extra)))[:-1]
     by_source, by_label = [0] * world, [0] * len(action.M)
+    incoming = [0] * world
     for rank in range(n):
         source = bisect_right(cuts, rank)
         x = [(rank // p ** j) % p for j in range(len(action.c[0]))]
@@ -26,9 +27,11 @@ def _oracle(action, world):
             for row, value in reversed(tuple(zip(matrix, bias))):
                 child = child * p + (value + sum(a * b for a, b in zip(row, x))) % p
             if bisect_right(cuts, child) != source:
+                incoming[bisect_right(cuts, child)] += 1
                 by_source[source] += 1
                 by_label[label] += 1
-    return dict(total=sum(by_source), by_source=tuple(by_source), by_label=tuple(by_label),
+    return dict(total=sum(by_source), by_source=tuple(by_source), by_destination=tuple(incoming),
+                by_label=tuple(by_label),
                 guaranteed_local_labels=by_label.count(0), scope="FULL_COORDINATE_DOMAIN", exact=True)
 
 
@@ -89,3 +92,19 @@ def test_large_odd_field_reflection_and_check_propagation():
     with pytest.raises(RuntimeError) as caught:
         interval_measure(action, 2, check=cancel)
     assert caught.value is stopped
+
+
+def test_peak_load_can_move_to_the_same_owner_in_both_directions():
+    from fractions import Fraction
+    from multigpubfs.resident_route import _logical_exposure
+
+    def load(incoming):
+        return dict(total=12, by_source=(6, 3, 3), by_destination=incoming,
+                    exact=True, scope="FULL_COORDINATE_DOMAIN")
+
+    # Both one-way peaks and total volume agree. With equal prices
+    # the busiest owner handles 12 records instead of 9.
+    proof = dict(canonical_measure=load((3, 6, 3)), proposed_measure=load((6, 3, 3)))
+    assert _logical_exposure(dict(basis_proof=proof)) == Fraction(4, 3)
+    proof["proposed_measure"]["by_destination"] = (6, 3, 2)
+    assert _logical_exposure(dict(basis_proof=proof)) is None

@@ -159,17 +159,20 @@ def _crossings(cuts, steps, sources, targets, shift, p, check):
             return cuts[i]
         return _prefix(cuts[i], sources[i], targets[j], steps, shift, p, check)
 
-    previous = 0
+    previous = received = 0
     for i in range(world):
         check()
         diagonal = f(i + 1, i + 1)
         local = diagonal + previous - f(i + 1, i) - f(i, i + 1)
-        yield cuts[i + 1] - cuts[i] - local
-        previous = diagonal
+        # The vertical strip counts every preimage, even for a singular
+        # action. Remove the same local rectangle from both marginals.
+        end = f(world, i + 1)
+        yield cuts[i + 1] - cuts[i] - local, end - received - local
+        previous, received = diagonal, end
 
 
 def interval_measure(coordinates, world, *, check=None):
-    """Count crossings by source owner and by original label, with multiplicity.
+    """Count crossings by sending and receiving owner and by original label, with multiplicity.
 
     The input is a certified prime-field action with least significant input
     digit first. Matrices may be singular. A cancellation from check propagates
@@ -222,6 +225,7 @@ def interval_measure(coordinates, world, *, check=None):
         groups.setdefault(key, {}).setdefault(shift, []).append(label)
 
     by_source = [0] * world
+    by_destination = [0] * world
     for key, shifts in groups.items():
         check()
         steps = _compile(key, p, check)
@@ -230,11 +234,13 @@ def interval_measure(coordinates, world, *, check=None):
             check()
             reduced = _reduce(steps, shift, p, check)
             count = 0
-            for owner, arcs in enumerate(_crossings(cuts, steps, sources, targets, reduced, p, check)):
+            for owner, (arcs, incoming) in enumerate(_crossings(cuts, steps, sources, targets, reduced, p, check)):
                 by_source[owner] += len(labels) * arcs
+                by_destination[owner] += len(labels) * incoming
                 count += arcs
             for label in labels:
                 by_label[label] = count
     check()
-    return dict(total=sum(by_source), by_source=tuple(by_source), by_label=tuple(by_label),
+    return dict(total=sum(by_source), by_source=tuple(by_source), by_destination=tuple(by_destination),
+                by_label=tuple(by_label),
                 guaranteed_local_labels=by_label.count(0), scope="FULL_COORDINATE_DOMAIN", exact=True)

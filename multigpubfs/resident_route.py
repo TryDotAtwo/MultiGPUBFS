@@ -44,12 +44,43 @@ def record_transport(report, stamps):
     return dict(ranks=records, stamps=list(stamps))
 
 
-def _logical_exposure(proposal):
-    """A scheduling tie-break, never a timing or reachability estimate.
+def _directional_load_ratio(before, after):
+    """Worst ratio of peak per-owner work for common nonnegative send/receive prices.
 
-    With arbitrary nonnegative prices on total and busiest-source records,
-    the ratio of linear costs is at most the worse of the two ratios.
-    The extreme prices attain it. This concerns the full coordinate box.
+    Normalize receive price to one and sweep send price t >= 0. Between
+    breakpoints of the original upper envelope each competing line divided
+    by the original peak is monotone. Check the endpoints and the send-only
+    limit. Parallel lines need only the largest intercept.
+    """
+    from fractions import Fraction
+
+    outgoing, incoming = before["by_source"], before["by_destination"]
+    proposed = tuple(zip(after["by_source"], after["by_destination"], strict=True))
+    slopes = {}
+    for sent, received in zip(outgoing, incoming, strict=True):
+        slopes[sent] = max(slopes.get(sent, 0), received)
+    hull = []
+    for sent, received in sorted(slopes.items()):
+        while hull:
+            last, intercept, start = hull[-1]
+            cross = Fraction(intercept - received, sent - last)
+            if cross > start:
+                break
+            hull.pop()
+        hull.append((sent, received, cross if hull else Fraction(0)))
+    worst = Fraction(max(after["by_source"]), max(outgoing))
+    for sent, received, price in hull:
+        work = max(a * price.numerator + b * price.denominator for a, b in proposed)
+        reference = sent * price.numerator + received * price.denominator
+        worst = max(worst, Fraction(work, reference))
+    return worst
+
+
+def _logical_exposure(proposal):
+    """Tie-break on logical volume and peak directional load over the full box.
+
+    The worst ratio bounds every nonnegative combination of these costs.
+    It does not predict physical bytes, frontier occupancy or elapsed time.
     """
     from fractions import Fraction
 
@@ -59,10 +90,16 @@ def _logical_exposure(proposal):
     if not all(x.get("scope") == "FULL_COORDINATE_DOMAIN" and x.get("exact") is True
                and x.get("by_source") and x.get("total") == sum(x["by_source"]) for x in (before, after)):
         return None
-    if not before["total"]:
+    if not before["total"] or len(before["by_source"]) != len(after["by_source"]):
         return None
-    return max(Fraction(after["total"], before["total"]),
-               Fraction(max(after["by_source"]), max(before["by_source"])))
+    volume = Fraction(after["total"], before["total"])
+    if all("by_destination" not in x for x in (before, after)):
+        # Historical receipts only support the send-side comparison.
+        return max(volume, Fraction(max(after["by_source"]), max(before["by_source"])))
+    if not all(x.get("by_destination") and len(x["by_destination"]) == len(x["by_source"])
+               and sum(x["by_destination"]) == x["total"] for x in (before, after)):
+        return None
+    return max(volume, _directional_load_ratio(before, after))
 
 
 def next_layout(evidence, candidates, observed, leader, stamps, budget, *, replay=False):
@@ -93,6 +130,9 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
         exposure = _logical_exposure(proposal)
         if exposure is not None:
             charge["full_box_worst_relative_load"] = [exposure.numerator, exposure.denominator]
+            measure = proposal["basis_proof"]["canonical_measure"]
+            charge["load_scope"] = ("VOLUME_AND_PEAK_SEND_RECEIVE" if "by_destination" in measure
+                                    else "VOLUME_AND_PEAK_SEND")
         evidence.setdefault("resident_layout_offer", charge)
         evidence.setdefault("resident_layout_offers", []).append(charge)
         if price["probe"]:
