@@ -1,0 +1,62 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-thin-034112e298c5']
+permissions:
+  contents: write
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Check universal runtime and wheel against the published index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: native-runtime-universal-20261227-r52098307262
+          WHEEL: multigpubfs-0.2.0.dev90-py3-none-any.whl
+        run: |
+          set -euo pipefail
+          gh release download 'native-runtime-universal-20261227-r52098307262' -p native-assets.json -D "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import json,os
+          from pathlib import Path
+          from multigpubfs.native_assets import AssetManager
+          from multigpubfs.architecture_support import NATIVE_ARCHITECTURES, PTX_ARCHITECTURES
+          idx=json.loads(Path('multigpubfs/native_assets.json').read_text())
+          assert idx==json.loads((Path(os.environ['RUNNER_TEMP'])/'native-assets.json').read_text())
+          component=idx['production']['universal']
+          assert set(idx['production'].values())==set(idx['runtime_profiles'])=={component}
+          build=idx['components'][component]['build']
+          assert build['architectures']==NATIVE_ARCHITECTURES and build['ptx_architectures']==PTX_ARCHITECTURES
+          manager=AssetManager(idx, Path(os.environ['RUNNER_TEMP'])/'cache')
+          plan=manager.prefetch(all_architectures=True,dry_run=True)
+          names=[row['component'] for row in plan['components']]
+          assert names==[idx['common'],idx['runtime_profiles'][component]['executable'],component]
+          print('UNIFIED_PREFETCH',plan['targets'],names)
+          PY
+          python3 -m unittest discover -s tests -p test_portable_reuse_inputs.py
+          python3 -m pip wheel --no-deps --no-cache-dir -w dist .
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,json,zipfile
+          with zipfile.ZipFile(Path('dist') / os.environ['WHEEL']) as z:
+              index=z.read('multigpubfs/native_assets.json')
+              assert index==Path('multigpubfs/native_assets.json').read_bytes()
+              assert json.loads(index)['id']==os.environ['TAG']
+              assert not any('/_native/bin/' in n for n in z.namelist())
+              for module in ('execution_selection','experiment_design','api','_topspin','production_selection','autotune','preset_policy','hardware_profiles'):
+                  name='multigpubfs/'+module+'.py'
+                  assert z.read(name)==Path(name).read_bytes()
+          PY
+          cd dist
+          sha256sum "$WHEEL" > SHA256SUMS
+          gh release upload "$TAG" "$WHEEL"
+          gh release download "$TAG" -p "$WHEEL" -D "$RUNNER_TEMP/readback"
+          (cd "$RUNNER_TEMP/readback" && sha256sum -c "$GITHUB_WORKSPACE/dist/SHA256SUMS")
+          echo WHEEL_DIGEST "$(cut -d' ' -f1 SHA256SUMS)"
