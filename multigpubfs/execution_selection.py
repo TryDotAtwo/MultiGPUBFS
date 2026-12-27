@@ -5482,8 +5482,7 @@ def execution_trial_bound(candidates, preset, external_candidates, *, certified_
     """Allocate collective sequence numbers, never a quota for optional measurements.
 
     Each remote candidate occurs at most once in the screen and once in
-    the follow-up. A sensitivity recheck is legal only for previously
-    single observations. Local completion/restart work uses no collectives.
+    the follow-up. Local completion/restart work uses no collectives.
     """
     ordered = tuple(dict.fromkeys(candidates))
     external = set(ordered).intersection(external_candidates)
@@ -6259,57 +6258,6 @@ def _same_trial_context(earlier, later):
     # A peak comparison can charge bytes of drift. There is no measured
     # conversion from a changed idle allocation to a timing correction.
     return before == after
-
-
-def _confirm_close_finalists(graph, final, screening, depth, deadline, launch, options):
-    """Reprobe exactly two once when end-of-run overhead can reverse the order."""
-    if (final.get("status") != "MEASURED" or final.get("scope") != "FULL_BFS"
-            or final.get("timing_basis") != "native_seconds"):
-        return None
-    times = final["compared_seconds"]
-    if len(times) < 2:
-        return None
-    keys = sorted(times, key=times.get)[:2]
-    launches = [row for row in (*screening["attempts"], *final["attempts"])
-                if not row.get("reused_full_pilot")]
-    first = {row["candidate"]: row for row in launches}
-    # Never schedule a third observation or spend a control's retry slot.
-    if len(launches) != len(first) or any(key not in first for key in keys):
-        return None
-    commits = [first[key].get("commit_seconds") for key in keys]
-    if any(c is None or c > times[key] for key, c in zip(keys, commits)):
-        return None
-    a, b = keys
-    gap = times[b] - times[a]
-    spread = abs((times[a] - commits[0]) - (times[b] - commits[1]))
-    if gap > spread or final["selected"] not in keys:
-        return None
-    note = dict(candidates=keys, native_gap_seconds=gap, tail_spread_seconds=spread)
-    cached = options["completed_pilots"]
-    ordered = [key for key in first if key in keys]
-    remaining = deadline - monotonic()
-    if (any(key not in cached for key in final["candidates"])
-            or len(keys) * max(first[key]["wall_seconds"] for key in keys) > remaining):
-        return dict(note, status="NO_MATCHED_REPROBE_BUDGET")
-    # Replay the complete cohort for control checks, changing only these
-    # two observations. Reverse physical order, including deferred launches.
-    saved = {key: report for key, report in cached.items() if key not in keys}
-    _, repeat = _compare_execution(
-        graph, final["candidates"], "balanced", deadline, launch, pilot_depth=depth,
-        **dict(options, first_probe=ordered[-1], completed_pilots=saved, fallback=final["selected"]),
-    )
-    fresh = {row["candidate"]: row for row in repeat["attempts"] if not row.get("reused_full_pilot")}
-    note.update(attempts=list(fresh.values()), status="UNVERIFIED_REPROBE")
-    if (repeat.get("scope") != "FULL_BFS" or repeat.get("status") != "MEASURED"
-            or repeat.get("timing_basis") != "native_seconds"
-            or list(fresh) != ordered[::-1]
-            or any(key not in repeat["compared_seconds"] or not _same_trial_context(first[key], fresh[key])
-                   for key in keys)):
-        return note
-    _check_prefix(tuple(repeat["matched_layer_sizes"]), True, tuple(final["matched_layer_sizes"]), True)
-    means = {key: (times[key] + repeat["compared_seconds"][key]) / 2 for key in keys}
-    return dict(note, status="PAIRED_FULL_BFS", means=means,
-                selected=min(means, key=means.get), repeat=repeat)
 
 
 def _cold_archive_probe(graph, inventory, depth):
@@ -7528,24 +7476,17 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 evidence.update(selected=selected, balanced_reference=selected,
                                 timing_basis="two_round_mean_native_seconds", compared_seconds=mean_times)
                 _bind_selected_pilot(evidence, later[selected])
-    extra = []
-    if (bounded_screen and preset == "balanced" and not retain_screening
-            and evidence.get("timing_basis") == "native_seconds"):
-        check = _confirm_close_finalists(graph, final, screening, final_depth, deadline, launch, options)
-        if check:
-            extra = check.get("attempts", [])
-            if check["status"] == "PAIRED_FULL_BFS":
-                selected = check["selected"]
-                evidence = dict(check.pop("repeat"), selected=selected, balanced_reference=selected,
-                                timing_basis="two_round_mean_native_seconds",
-                                compared_candidates=check["candidates"], compared_seconds=check["means"])
-                _bind_selected_pilot(evidence, next(row for row in extra if row["candidate"] == selected))
-            evidence["finalist_confirmation"] = check
+    # No replay just to refine a FULL_BFS timing order. Under the same
+    # predictive model, the pair includes the incumbent, so its expected
+    # charge already covers one remaining traversal before the challenger
+    # and setup. Perfect information can save at most that one traversal.
+    # Keep the independent measurements above when depth or coverage
+    # required the second round. Do not assume extra future requests.
     if ((screening.get("excluded_from_final_by_elapsed_time") or screening.get("completed_product_screen"))
             and "unmeasured_baseline" not in evidence):
         evidence["unmeasured_baseline"] = screening["unmeasured_baseline"]
     evidence.update(candidates=list(candidates), screening=screening, final_round=final,
-                    attempts=[*screening["attempts"], *final["attempts"], *extra], seconds=monotonic() - started)
+                    attempts=[*screening["attempts"], *final["attempts"]], seconds=monotonic() - started)
     fresh = any(attempt["candidate"] == _MIXED_PULL_ARM for attempt in final["attempts"])
     chosen_round = final if fresh else screening
     return _keep_dormant_mixed_pull(preset, selected, evidence, chosen_round["attempts"])
