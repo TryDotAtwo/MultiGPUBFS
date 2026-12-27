@@ -3975,6 +3975,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         required = {k for group in dependencies.values() for k in group}
         if pull_cohort:
             required.update(pull_cohort["candidates"])
+        required.update((base, fallback))
         if leading:
             required.update(leading)
         for k in candidates:
@@ -3985,6 +3986,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 owner_leaves[k] = control
             elif k in DENSE_LAYOUT_CONTROLS:
                 basis_leaves[k] = _layout_control(k, candidates)
+        if basis_leaves and (screen_width or pull_cohort and
+                             pull_cohort.get("evidence_key") == "external_launch_schedule"):
+            from .resident_route import order_interval_leaves
+            order = order_interval_leaves(order, basis_leaves, recipes, dependencies, evidence)
+    print("SCHED",basis_leaves,order,locals().get("dependencies"),evidence.get("interval_probe_order"))
     factors_by_arm = {}
     rotations = getattr(launch, "rotation_choices", {})
     if (screen_width and (recipes or rotations) and preset == "balanced" and not save_all_states

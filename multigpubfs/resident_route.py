@@ -102,6 +102,67 @@ def _logical_exposure(proposal):
     return max(volume, _directional_load_ratio(before, after))
 
 
+def layout_exposure(proposal, charge):
+    """Share the same physical uncertainty set across local and external probes."""
+    exposure = _logical_exposure(proposal)
+    if exposure is not None:
+        charge["full_box_worst_relative_load"] = [exposure.numerator, exposure.denominator]
+        measure = proposal["basis_proof"]["canonical_measure"]
+        charge["load_scope"] = ("VOLUME_AND_PEAK_SEND_RECEIVE" if "by_destination" in measure
+                                else "VOLUME_AND_PEAK_SEND")
+    proof = proposal.get("basis_proof") or {}
+    old = (proof.get("canonical_measure") or {}).get("inter_node")
+    new = (proof.get("proposed_measure") or {}).get("inter_node")
+    if old and new and old.get("rank_runs") == new.get("rank_runs"):
+        if old["total"]:
+            network = _logical_exposure(dict(basis_proof=dict(canonical_measure=old,
+                                                              proposed_measure=new)))
+            if network is not None and exposure is not None:
+                charge["network_worst_relative_load"] = [network.numerator, network.denominator]
+                exposure = max(exposure, network)
+        elif new["total"]:
+            # No finite relative bound for introducing network traffic.
+            charge["network_load_unbounded"] = True
+    return exposure
+
+
+def order_interval_leaves(order, leaves, recipes, dependencies, evidence):
+    """Order interchangeable optional probes within their existing slots.
+
+    Never move a control, a reserved launch, or a candidate across operator
+    families. The worst ratio is a structural tie-break only. No transfer
+    count is converted to seconds or used to prune a feasible program.
+    """
+    groups = {}
+    for index, key in enumerate(order):
+        parent = leaves.get(key)
+        if not parent or parent not in order:
+            continue
+        recipe = recipes.get(key) or {}
+        proposal = recipe.get("coordinate_proposal") or {}
+        if proposal.get("model_target") != "AFFINE_INTERVAL_CROSSINGS":
+            continue
+        charge = dict(candidate=key, control=parent)
+        exposure = layout_exposure(proposal, charge)
+        if exposure is None:
+            continue
+        group = (parent, tuple(dependencies.get(key, ())), recipe.get("generation"),
+                 recipe.get("frontier_bits"), recipe.get("route_geometry"),
+                 tuple(recipe.get("logical_owners") or ()), charge["load_scope"],
+                 "network_worst_relative_load" in charge or "network_load_unbounded" in charge)
+        groups.setdefault(group, []).append((index, charge.get("network_load_unbounded", False),
+                                             exposure, charge))
+    result = list(order)
+    for entries in groups.values():
+        if len(entries) < 2:
+            continue
+        ranked = sorted(entries, key=lambda entry: entry[1:3])
+        evidence.setdefault("interval_probe_order", []).append([entry[3] for entry in ranked])
+        for (slot, *_), (_, _, _, charge) in zip(entries, ranked, strict=True):
+            result[slot] = charge["candidate"]
+    return result
+
+
 def next_layout(evidence, candidates, observed, leader, stamps, budget, *, replay=False):
     """Reprice every ready branch of the actual layout dependency graph.
 
@@ -127,25 +188,7 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
         price = layout_probe_value(control["layer_sizes"], stamps.get(parent), domain,
                                    control["wall_seconds"], budget, incumbent_stamps=stamps.get(best))
         charge = dict(price, candidate=key, control=parent, incumbent=best)
-        exposure = _logical_exposure(proposal)
-        if exposure is not None:
-            charge["full_box_worst_relative_load"] = [exposure.numerator, exposure.denominator]
-            measure = proposal["basis_proof"]["canonical_measure"]
-            charge["load_scope"] = ("VOLUME_AND_PEAK_SEND_RECEIVE" if "by_destination" in measure
-                                    else "VOLUME_AND_PEAK_SEND")
-        proof = proposal.get("basis_proof") or {}
-        old = (proof.get("canonical_measure") or {}).get("inter_node")
-        new = (proof.get("proposed_measure") or {}).get("inter_node")
-        if old and new and old.get("rank_runs") == new.get("rank_runs"):
-            if old["total"]:
-                network = _logical_exposure(dict(basis_proof=dict(canonical_measure=old,
-                                                                  proposed_measure=new)))
-                if network is not None and exposure is not None:
-                    charge["network_worst_relative_load"] = [network.numerator, network.denominator]
-                    exposure = max(exposure, network)
-            elif new["total"]:
-                # No finite relative bound for introducing network traffic.
-                charge["network_load_unbounded"] = True
+        exposure = layout_exposure(proposal, charge)
         evidence.setdefault("resident_layout_offer", charge)
         evidence.setdefault("resident_layout_offers", []).append(charge)
         if price["probe"]:
