@@ -2620,8 +2620,8 @@ namespace {
 template<class Wire, bool Decode>
 __global__ void dense_rank_packet(uint32_t rows, uint32_t world, uint32_t owner,
                                   uint64_t owner_rows, GenericRouteRecord* records, Wire* wire) {
-    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
-         row += blockDim.x * gridDim.x) {
+    for (uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
+         row += uint64_t(blockDim.x) * gridDim.x) {
         if constexpr (Decode) {
             const uint64_t local = wire[row];
             const uint64_t id = local < owner_rows ? local * world + owner : UINT64_MAX;
@@ -2635,8 +2635,8 @@ __global__ void dense_rank_packet(uint32_t rows, uint32_t world, uint32_t owner,
 template<bool Decode>
 __global__ void dense_global_rank_packet(uint32_t rows, uint64_t domain,
                                          GenericRouteRecord* records, uint64_t* wire) {
-    for (uint32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < rows;
-         row += blockDim.x * gridDim.x) {
+    for (uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
+         row += uint64_t(blockDim.x) * gridDim.x) {
         if constexpr (Decode) {
             const uint64_t rank = wire[row];
             records[row] = {rank < domain ? rank : UINT64_MAX, 0, 0, 0, 0, 0};
@@ -2644,6 +2644,25 @@ __global__ void dense_global_rank_packet(uint32_t rows, uint64_t domain,
             wire[row] = records[row].hash;
         }
     }
+}
+
+template<class Wire, bool Decode>
+cudaError_t launch_local_codec(uint32_t rows, uint32_t world, uint32_t owner,
+                               uint64_t owner_rows, GenericRouteRecord* records,
+                               void* payload, cudaStream_t stream) {
+    return launch_preparer(dense_rank_packet<Wire, Decode>, rows, [&](const EndpointLaunchV1& shape) {
+        dense_rank_packet<Wire, Decode><<<shape.blocks, shape.threads, 0, stream>>>(
+            rows, world, owner, owner_rows, records, static_cast<Wire*>(payload));
+    });
+}
+
+template<bool Decode>
+cudaError_t launch_global_codec(uint32_t rows, uint64_t domain, GenericRouteRecord* records,
+                                void* payload, cudaStream_t stream) {
+    return launch_preparer(dense_global_rank_packet<Decode>, rows, [&](const EndpointLaunchV1& shape) {
+        dense_global_rank_packet<Decode><<<shape.blocks, shape.threads, 0, stream>>>(
+            rows, domain, records, static_cast<uint64_t*>(payload));
+    });
 }
 
 }  // namespace
@@ -2658,17 +2677,10 @@ extern "C" int mgbfs_segmented_dense_rank_packet_v1(
     if (!rows) return 0;
     const uint64_t owner_rows = owner < domain ? 1 + (domain - 1 - owner) / world : 0;
     const auto stream = static_cast<cudaStream_t>(opaque_stream);
-    const auto blocks = std::min((rows + 255) / 256, 65535u);
-    if (id_bytes == 4) {
-        auto* wire = static_cast<uint32_t*>(payload);
-        if (decode) dense_rank_packet<uint32_t, true><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
-        else dense_rank_packet<uint32_t, false><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
-    } else {
-        auto* wire = static_cast<uint64_t*>(payload);
-        if (decode) dense_rank_packet<uint64_t, true><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
-        else dense_rank_packet<uint64_t, false><<<blocks, 256, 0, stream>>>(rows, world, owner, owner_rows, records, wire);
-    }
-    return int(cudaGetLastError());
+    const auto launch = id_bytes == 4
+        ? (decode ? launch_local_codec<uint32_t, true> : launch_local_codec<uint32_t, false>)
+        : (decode ? launch_local_codec<uint64_t, true> : launch_local_codec<uint64_t, false>);
+    return int(launch(rows, world, owner, owner_rows, records, payload, stream));
 }
 
 extern "C" int mgbfs_segmented_dense_global_rank_packet_v1(
@@ -2679,11 +2691,8 @@ extern "C" int mgbfs_segmented_dense_global_rank_packet_v1(
         return int(cudaErrorInvalidValue);
     if (!rows) return 0;
     const auto stream = static_cast<cudaStream_t>(opaque_stream);
-    const auto blocks = std::min((rows + 255) / 256, 65535u);
-    auto* wire = static_cast<uint64_t*>(payload);
-    if (decode) dense_global_rank_packet<true><<<blocks, 256, 0, stream>>>(rows, domain, records, wire);
-    else dense_global_rank_packet<false><<<blocks, 256, 0, stream>>>(rows, domain, records, wire);
-    return int(cudaGetLastError());
+    const auto launch = decode ? launch_global_codec<true> : launch_global_codec<false>;
+    return int(launch(rows, domain, records, payload, stream));
 }
 
 namespace {
