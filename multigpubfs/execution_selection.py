@@ -4229,7 +4229,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if price and candidate in followups:
                         offer = followups[candidate]
                         if (offer["witness"] not in price.get("observations", ())
-                                or any(v["net_seconds"]["growth"] > 0
+                                or any(v["decision_seconds"] > 0
                                        for v in price.get("posteriors", {}).values())):
                             price = None
                     if price:
