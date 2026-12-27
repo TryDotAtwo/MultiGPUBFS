@@ -4905,9 +4905,10 @@ def test_local_capacity_bounds_tuning_after_comparable_full_traversals(monkeypat
 
     selected, evidence = choose_execution(_binary_graph(20), plans, "maxmemory", 110.0, launch,
                                           pilot_depth=48, capture_counts=lambda *args: True)
-    assert selected == ("current" if drift else "packed") and calls == list(plans)
-    if drift:
-        assert evidence["status"] == "PHYSICAL_PEAK_UNAVAILABLE"
+    assert selected == "packed" and calls == list(plans)
+    assert evidence["status"] == "MEASURED"
+    row = next(item for item in evidence["attempts"] if item["candidate"] == "packed")
+    assert row["guarded_peak_bytes"] == (512 + (256 if drift else 0)) << 20
     assert evidence["final_round_skipped"] == "COMPLETE_CAPACITY_SCREEN_COST"
     assert evidence["scope"] == "FULL_BFS" and "retry" not in evidence["compared_seconds"]
 
