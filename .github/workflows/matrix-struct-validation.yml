@@ -1,0 +1,21 @@
+name: Verify product, clock and admission corrections
+on:
+  push:
+    branches: ['validation/bfs-struct-e5bd4cdba845']
+    paths: ['.github/workflows/matrix-struct-validation.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: a75fdfdc69dec8e161841eb27777df39c3cc37db
+      - name: Exercise real layer and path consumers
+        run: |
+          python3 -m pip install -q pytest numpy pyarrow
+          python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch
+          python3 -m pytest -q -s --tb=short tests/test_session_api.py::test_independent_permutation_factors_archive_the_reachable_product tests/test_session_api.py::test_analytic_star_traversal_streams_exact_cycle_layers tests/test_path_search.py::test_session_analytic_product_nearest_preserves_directed_labels 'tests/test_path_search.py::test_session_analytic_product_window_matches_labeled_oracle[analytic_independent_permutation-forward]' tests/test_execution_selection.py::test_interleaved_path_work_budget_declines_before_allocating_histograms tests/test_execution_selection.py::test_independent_permutation_layers_reject_coupling_and_enforce_cumulative_state_budget tests/test_frontier_selection.py::test_binary_matrix_sparse_pull_uses_native_pivot_peers_for_workspace tests/test_execution_selection.py::test_adjacent_path_histogram_factors_local_interleaving_at_large_domain tests/test_path_search.py::test_session_analytic_cyclic_translation_factors_disjoint_supports tests/test_path_search.py::test_session_analytic_product_preflight_obeys_request_deadline
