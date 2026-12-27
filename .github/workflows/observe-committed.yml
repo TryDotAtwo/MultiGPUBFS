@@ -1,0 +1,23 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-counter88-8e254435fa69']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          git grep -nE 'dense_rank_domain_exhausted|remote_records_sent|dense_domain_exhausted' -- crates/mgbfs-runtime/src/segmented_distributed_native | head -n 60
+          git grep -nE 'resident_layout_offer|resident_offers|hash_row_ceiling|layout_probe_value|route_batch_experiment' -- 'tests/*.py' | head -n 60
+          git grep -nE 'mgbfs_orbit_traverse_profile_v1' -- 'cuda/*' 'crates/*' | head -n 15
