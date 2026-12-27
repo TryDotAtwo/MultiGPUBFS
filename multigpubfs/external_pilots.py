@@ -372,9 +372,9 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
         probe.trace = trace
 
         def failed(reason, error=None):
+            trace.update(reason=reason, elapsed_seconds=time.perf_counter() - started)
             if not selector_deadlines:
                 return None
-            trace.update(reason=reason, elapsed_seconds=time.perf_counter() - started)
             if error is None:
                 error = (ProfileBudgetExpired(reason) if reason == "NATIVE_DEADLINE"
                          else ExternalTrialUnavailable(reason))
@@ -447,6 +447,8 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
 
         def collect(cutoff, key=reaped):
             while True:
+                if time.perf_counter() >= cutoff:
+                    raise TimeoutError
                 values = store.try_get(key, ranks=world, deadline=cutoff)
                 if values is not None:
                     return values
@@ -523,7 +525,8 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
     if selector_deadlines:
         result["evidence"]["external_trials"] = observations
     # This mandatory decision releases ranks that are waiting for production.
-    store.put(selection_key, result, deadline=time.perf_counter() + _EXECUTION_CONTROL_DRAIN_SECONDS)
+    control_end = end + _EXECUTION_CONTROL_DRAIN_SECONDS + _PEER_WATCHDOG_GRACE_SECONDS
+    store.put(selection_key, result, deadline=min(control_end, time.perf_counter() + _EXECUTION_CONTROL_DRAIN_SECONDS))
     return result
 
 
@@ -555,6 +558,13 @@ def run_batch_trials(store, rank, world, baseline, startup_deadline, admit_cold,
                 return (*result, probe.trace["admission_seconds"])
 
         selected, profile = select_batch_pilot(baseline, measure, deadline=end, prefix=prefix, clock=time.perf_counter)
+        if selected is None and "launch_index" not in probe.trace and probe.trace.get("reason") in {
+                "LAUNCH_BUDGET_EXHAUSTED", "CONTROL_TIMEOUT", "RANK_NOT_READY"}:
+            # No launch was published, so there is no child to reap. The
+            # selection key releases peers waiting on the unpublished label.
+            selected = baseline
+            profile.update(status="EXTERNAL_PROFILE_CANCELLED_BEFORE_LAUNCH",
+                           selected_batch=baseline["plan"]["batch"], cancellation=probe.trace["reason"])
         if selected is not None and selected is not baseline:
             winner = selected["plan"]["batch"]
             selected = admit_resident(winner, end) if time.perf_counter() < end else None

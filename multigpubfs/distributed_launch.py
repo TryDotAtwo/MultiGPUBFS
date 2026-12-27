@@ -2558,7 +2558,9 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      cold_inventory=_cold_profile_inventory(inventory) if rank==0 else None
      batch_deadline=profile_deadline
      if max_seconds is not None:
-      work_deadline=started+max_seconds
+      # graph-rank accepts whole seconds. Zero means unlimited, so keep
+      # at least the smallest finite production lease (work_limits.wire).
+      work_deadline=started+max_seconds-1
       batch_deadline=work_deadline if batch_deadline is None else min(work_deadline,batch_deadline)
 
      def work_prefix(end):

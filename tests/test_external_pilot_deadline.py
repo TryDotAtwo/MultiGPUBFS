@@ -380,3 +380,34 @@ def test_delayed_launch_and_reap_ack_respect_coordinator_deadline(tmp_path, monk
     finally:
         coordinator.close()
         peer.close()
+
+
+def test_late_ready_cancels_before_launch_and_publishes_selection(monkeypatch):
+    """The ready response itself consumes all of the shared lease."""
+    now = [100.0]
+    clock = SimpleNamespace(perf_counter=lambda: now[0], monotonic=lambda: now[0])
+    monkeypatch.setattr(external_pilots, "time", clock)
+
+    class Store(dict):
+        def put(self, key, value, *, deadline):
+            assert now[0] < deadline
+            self[key] = value
+
+        def try_get(self, key, *, ranks, deadline):
+            assert key.endswith("/ready/") and ranks == 2
+            now[0] = deadline
+            return [True, True]
+
+    store = Store()
+    baseline = {"plan": {"batch": 20}}
+
+    def unexpected(*_):
+        pytest.fail("No planning or child may start after expiry")
+
+    selected, evidence = external_pilots.run_batch_trials(
+        store, 0, 2, baseline, now[0] + 1, unexpected, unexpected, unexpected)
+    assert selected == baseline and not evidence["measured"]
+    assert evidence["status"] == "EXTERNAL_PROFILE_CANCELLED_BEFORE_LAUNCH"
+    assert evidence["cancellation"] == "RANK_NOT_READY"
+    assert store["segmented-profile/selection"] == {"admission": baseline, "profile": evidence}
+    assert not any(key.endswith("/launch") for key in store)

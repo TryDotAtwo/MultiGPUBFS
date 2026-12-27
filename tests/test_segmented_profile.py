@@ -7,6 +7,7 @@ from multigpubfs.segmented_profile import select_batch_pilot
     "matched", "bitmap", "planned-cuts-changed", "live-cuts-changed",
     "rank-cuts-disagree", "invalid-cuts", "wrong-short-prefix",
     "deadline-at-seed", "complete-at-seed", "expensive", "reset-disagrees",
+    "same-pace", "expensive-switch",
 ])
 def test_external_batch_pilots_compare_commits_from_every_rank(case):
     # Two short followed by two long input layers give a meaningful
@@ -28,14 +29,16 @@ def test_external_batch_pilots_compare_commits_from_every_rank(case):
         anchor = len(attempted) == 1
         cut = 1 << (29 if not anchor and case == "planned-cuts-changed" else 30)
         candidate = admission(batch, capacity=32768, cut=cut)
-        if anchor:
+        if anchor or case == "same-pace":
             timings = ([0, 10, 11, 12, 13, 14], [0, 1, 2.5, 4, 5.5, 7])
         elif case == "wrong-short-prefix":
             timings = ([0, 1], [0, 2])
         elif case == "reset-disagrees":
             timings = ([0, 1, 1.1, 1.2, 3.2], [0, 1, 1.1, 1.2, 3.2])
-        else:
+        elif case == "expensive-switch":
             timings = ([0, 20, 20.5, 21, 22], [0, 1, 2, 2.5, 3.5])
+        else:
+            timings = ([0, 10, 10.5, 11, 12], [0, 1, 2, 2.5, 3.5])
         now[0] += 999 if case == "expensive" else max(t[-1] for t in timings)
         assert now[0] <= deadline
         reports = []
@@ -101,6 +104,15 @@ def test_external_batch_pilots_compare_commits_from_every_rank(case):
         assert receipt["pilots"][1]["comparison"] == "INCOMPARABLE_GEOMETRY"
         if case == "live-cuts-changed":
             assert receipt["pilots"][1]["admitted_owner_cuts"] == [0, 1 << 29, 1 << 32]
+        return
+    if case == "same-pace":
+        assert selected is baseline and receipt["measured"]
+        assert len(receipt["attempted_batches"]) == 2
+        assert receipt["offers"][-1]["reason"] == "OBSERVED_BATCH_SPREAD_DOES_NOT_PAY"
+        return
+    if case == "expensive-switch":
+        assert selected is baseline and receipt["measured"]
+        assert receipt["pilots"][1]["switch_net_seconds"] < 0
         return
     if case == "reset-disagrees":
         assert selected is baseline and receipt["measured"]

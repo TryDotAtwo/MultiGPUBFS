@@ -3,7 +3,7 @@
 from fractions import Fraction
 from itertools import accumulate
 import json
-from math import isqrt, ulp
+from math import fsum, isqrt, ulp
 import time
 
 from .execution_cache import coordinate_scope
@@ -203,6 +203,31 @@ def _uncertainty(committed, depth):
     return max(sum(max(1e-9, ulp(t[i])) for i in (1, depth)) for t in committed)
 
 
+def _contrast_value(observations, offer):
+    """Sensitivity to the *observed* effect of changing source width.
+
+    The positive-time posterior alone would keep exploring identical
+    widths on a large frontier. For another exchangeable contrast, average
+    the positive savings over all ordered pairs of distinct observed arms.
+    This empirical scenario assumes the observed spread transfers, not
+    that all untested widths are equal. No weights mix the two models.
+    """
+    n = len(observations)
+    split = offer["split"]
+    whole = offer["expanded"]
+    right = sum(observations[0][1][split:-1])
+    horizon = whole + offer["remaining_states"]["growth"]
+    scenarios = {}
+    for name, start, inputs in (("pooled", 0, whole), ("reset", split, right)):
+        rates = sorted((stamps[-1] - stamps[start]) / inputs for _, _, stamps, _ in observations)
+        # Each positive ordered difference appears once in this sum.
+        spread = fsum((2 * i + 1 - n) * rate for i, rate in enumerate(rates))
+        benefit = max(0., spread) * horizon / (n * (n - 1))
+        cost = offer["posteriors"][name]["expected_trial_seconds"] + offer["readmission_seconds"]
+        scenarios[name] = dict(expected_saving_seconds=benefit, net_seconds=benefit - cost)
+    return scenarios
+
+
 def select_batch_pilot(baseline, probe, *, deadline, prefix=None, clock=time.perf_counter):
     """Price the next cold replay after each comparable collective observation.
 
@@ -215,7 +240,7 @@ def select_batch_pilot(baseline, probe, *, deadline, prefix=None, clock=time.per
     exact = prefix.get("stop") == "EXHAUSTED"
     # The u64 visited counter is an arithmetic ceiling, never a claim of
     # reachability. The growth scenario below uses the latest measured work.
-    domain = sum(known) if exact else (1 << 64) - 1
+    domain = sum(known) if exact else prefix.get("domain_upper_bound") or (1 << 64) - 1
     batch = baseline["plan"]["batch"]
     receipt = {
         "status": "INSUFFICIENT_PREFIX_CONSERVATIVE_PROFILE",
@@ -297,13 +322,19 @@ def select_batch_pilot(baseline, probe, *, deadline, prefix=None, clock=time.per
                          or any(actual_batches == entry[0] for entry in eligible)):
             trial["comparison"] = "NO_SMALLER_DISTINCT_BATCH"
             break
-        depth = min(len(sizes) - 1, *(t["completed_depth"] for _, _, _, t in eligible)) if eligible else len(sizes)-1
+        depth = min([len(sizes) - 1] + [t["completed_depth"] for _, _, _, t in eligible])
         work = reference[1:depth + 1]
         stamps = _elapsed(committed, depth)
-        if matched_rate_evidence(work, stamps, stamps) is None:
+        if (matched_rate_evidence(work, stamps, stamps) is None or any(
+                matched_rate_evidence(work, _elapsed(times, depth), stamps) is None
+                for _, _, times, _ in eligible)):
             trial["comparison"] = "INSUFFICIENT_PREFIX"
             break
         if not eligible:
+            domains = [r["segment_memory"].get("bitmap_domain") for r in reports]
+            if (type(domains[0]) is int and domains[0] >= sum(sizes)
+                    and all(n == domains[0] for n in domains)):
+                domain = min(domain, domains[0])
             limit, source = _source_ceiling(sizes, actual_batches, reports)
             receipt.update(source_ceiling=limit, source_evidence=source)
         eligible.append((actual_batches, admission, committed, trial))
@@ -311,19 +342,32 @@ def select_batch_pilot(baseline, probe, *, deadline, prefix=None, clock=time.per
         # Recompute *all* comparisons on the same committed inputs if a
         # shorter replay arrived. A cold launch never owns production.
         observations = []
-        winner, best, best_error = baseline, None, None
+        winner, best, best_error, best_wall = baseline, None, None, None
         for _, plan, times, row in eligible:
             elapsed = _elapsed(times, depth)
             error = _uncertainty(times, depth)
             row.update(seconds=elapsed[-1], comparison="MATCHED_PREFIX", recording_error_seconds=error)
             observations.append((row["requested_batch"], work, elapsed, row["wall_seconds"]))
             if best is None:
-                best, best_error = elapsed, error
+                best, best_error, best_wall = elapsed, error, row["wall_seconds"]
             else:
                 support = matched_rate_evidence(work, best, elapsed)
                 row["rate_evidence"] = support
-                if (support and support["improves"] and best[-1] - elapsed[-1] > error + best_error):
-                    winner, best, best_error = plan, elapsed, error
+                if not support or not support["improves"] or best[-1] - elapsed[-1] <= error + best_error:
+                    continue
+                # Production replays the same prefix. Include measured
+                # overhead as well as the next resident query. Only credit
+                # the known remaining inputs, not an unproved address box.
+                pending = (sum(reference[depth:]) if exact else work[-1])
+                if complete and depth == len(sizes) - 1:
+                    pending = 0
+                recent = support["before"]["reset"] - support["after"]["reset"]
+                pooled = (best[-1] - elapsed[-1]) / sum(work[:-1])
+                query = readmission if winner is baseline else 0.
+                net = best_wall - row["wall_seconds"] + min(recent, pooled) * pending - query
+                row.update(switch_net_seconds=net, switch_known_inputs=pending)
+                if net > error + best_error:
+                    winner, best, best_error, best_wall = plan, elapsed, error, row["wall_seconds"]
         if len(eligible) > 1:
             selected = winner
             receipt.update(status="MEASURED_EQUAL_PREFIX_EXTERNAL_BATCH_PROFILE", measured=True,
@@ -350,12 +394,19 @@ def select_batch_pilot(baseline, probe, *, deadline, prefix=None, clock=time.per
                      readmission_seconds=readmission)
         receipt["offers"].append(value)
         if not value["probe"]:
+            if "posteriors" in value:
+                value["reason"] = "NO_ROBUST_BATCH_VALUE"
             break
         net = min(row["net_seconds"]["growth"] for row in value["posteriors"].values()) - readmission
         value.update(net_after_readmission_seconds=net, probe=net > 0,
                      reason="POSITIVE_BATCH_VALUE" if net > 0 else "READMISSION_NOT_RECOVERED")
         if net <= 0:
             break
+        if len(observations) > 1:
+            contrast = value["observed_contrasts"] = _contrast_value(observations, value)
+            if any(scenario["net_seconds"] <= 0 for scenario in contrast.values()):
+                value.update(probe=False, reason="OBSERVED_BATCH_SPREAD_DOES_NOT_PAY")
+                break
         cutoff = deadline - readmission
     receipt["scores_seconds"] = [trial["seconds"] for trial in receipt["pilots"]]
     return selected, receipt
