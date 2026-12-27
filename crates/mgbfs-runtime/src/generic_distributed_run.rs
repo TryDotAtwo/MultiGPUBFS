@@ -630,11 +630,7 @@ pub fn info(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let batch = if args.len() > 4 {
-        Some(args[4].parse::<u32>().map_err(|_| "CLI_GRAPH_BATCH")?)
-    } else {
-        None
-    };
+    let batch = graph_batch(args.get(4))?;
     crate::job_phase::set("graph-info-memory-admission")?;
     println!(
         "{}",
@@ -1231,6 +1227,18 @@ fn plan_weighted_dense_owners(
         .map_err(|_| "DENSE_BITMAP_NO_VRAM")?;
     Ok((intervals.ends().to_vec(), rotation))
 }
+// The mandatory local argument and optional global argument use the same
+// spelling for automatic sorted sizing. Keep other modes' numeric grammar.
+fn graph_batch(arg: Option<&String>) -> Result<Option<u32>> {
+    match arg.map(String::as_str) {
+        None => Ok(None),
+        Some("auto") if std::env::var("MGBFS_GENERIC_HISTORY").as_deref() == Ok("sorted") => {
+            Ok(None)
+        }
+        Some(value) => value.parse().map(Some).map_err(|_| "CLI_GRAPH_BATCH".into()),
+    }
+}
+
 /// Query only this rank's physical GPU; remote IDs must never be queried here.
 pub fn local_info(args: &[String]) -> Result<()> {
     println!("{}", local_plan(args)?);
@@ -1255,11 +1263,7 @@ pub fn local_plan(args: &[String]) -> Result<serde_json::Value> {
     } else {
         Some(args[4].parse::<u32>().map_err(|_| "CLI_GRAPH_CAPACITY")?)
     };
-    let target = if args[5] == "auto" {
-        None
-    } else {
-        Some(args[5].parse::<u32>().map_err(|_| "CLI_GRAPH_BATCH")?)
-    };
+    let target = graph_batch(args.get(5))?;
     if target == Some(0) {
         return Err("CLI_GRAPH_BATCH".into());
     }
@@ -1336,11 +1340,7 @@ pub fn global_plan(args: &[String]) -> Result<serde_json::Value> {
     } else {
         None
     };
-    let batch = if args.len() > 4 {
-        Some(args[4].parse().map_err(|_| "CLI_GRAPH_BATCH")?)
-    } else {
-        None
-    };
+    let batch = graph_batch(args.get(4))?;
     admit(&g, devices, inventory, shards, requested, batch)
 }
 

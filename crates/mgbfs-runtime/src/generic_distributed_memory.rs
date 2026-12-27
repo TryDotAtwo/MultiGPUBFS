@@ -1518,6 +1518,14 @@ impl GenericDistributedMemoryPlan {
             .filter(|&n| n > 0 && generators > 0)
             .and_then(|n| u32::try_from(n.div_ceil(u64::from(generators))).ok());
         let fits = |capacity: u32, width: u32| -> Result<bool> {
+            // OwnerShape asks for the carry graph before validating its
+            // shared pool. For a power-of-two page the carry span is twice
+            // max(page, next_power_of_two(capacity)). Reject a provably
+            // oversized span before CUDA would return InvalidValue from
+            // generic_sorted_disjoint_carry_shape, obscuring smaller fits.
+            if 2 * u64::from(capacity).next_power_of_two() > i32::MAX as u64 {
+                return Ok(false);
+            }
             match candidate(capacity, width) {
                 Ok(plan) => Ok(plan.device_bytes <= budget),
                 Err(error)
