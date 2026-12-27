@@ -93,9 +93,6 @@ from .transport_evidence import (
 )
 
 
-_CPU_EDGE_LIMIT = 12_000
-_CPU_RAM_BYTES = 4 << 20
-_CPU_SECONDS = 0.18
 # Two disjoint phases and the two samples needed for a difference
 # within each phase. This is a data requirement, not a vertex threshold.
 _PAIRED_OBSERVATIONS = 2 * 2
@@ -331,12 +328,9 @@ def _cpu_prefix(graph, deadline):
         return {"layer_sizes": sizes, "checked_edges": edges, "stop": reason}
 
     width = graph.state_elements
-    if width > 256:
-        return receipt("WIDTH_LIMIT")
-    # A certified formula supplies exact reference layers even when the
-    # graph is too large for the startup oracle to enumerate.
-    if (graph.generator_count * width <= _CPU_EDGE_LIMIT
-            and monotonic() < deadline):
+    # Algebraic certificates validate every layer. The caller's live
+    # deadline applies even when the generator array is large.
+    if monotonic() < deadline:
         from .process_control import ProfileBudgetExpired
 
         def check_analysis():
@@ -357,14 +351,31 @@ def _cpu_prefix(graph, deadline):
                             "stop": "EXHAUSTED", "method": "CERTIFIED_TRANSPOSITION_PATHS"}
         except ProfileBudgetExpired:
             return receipt("TIME_LIMIT")
-    state_limit = _CPU_RAM_BYTES // _startup_vector_bytes(width)
+    from .host_memory import inventory
+    from sys import getsizeof
+
+    # This is an independent reference, not a second traversal used to
+    # estimate a GPU's rate. Check the two matched phases required by
+    # the timing protocol. A caller with an existing complete proof
+    # passes it through reference_prefix and does not pay for enumeration.
     start = tuple(graph.start)
     seen = {start}
     frontier = seen.copy()
     generators = graph.generator_count
-    for _ in range(_PILOT_DEPTH):
-        if edges + generators * len(frontier) > _CPU_EDGE_LIMIT:
-            return receipt("EDGE_LIMIT")
+    state_bytes = _startup_vector_bytes(width)
+    for _ in range(min(_PAIRED_OBSERVATIONS, _PILOT_DEPTH)):
+        expanded = generators * len(frontier)
+        if monotonic() >= deadline:
+            return receipt("TIME_LIMIT")
+        memory = inventory()["available_bytes"]
+        # Estimate the largest all-new next frontier before starting a
+        # layer. Later arrivals can only reduce this set. Count both
+        # destination sets and the sorted input references separately.
+        set_per_item = max(getsizeof(seen) // len(seen), getsizeof(frontier) // len(frontier))
+        refs = getsizeof([]) + len(frontier) * (getsizeof([None]) - getsizeof([]))
+        stage_bytes = expanded * (state_bytes + 2 * set_per_item) + refs
+        if memory is not None and stage_bytes > memory:
+            return receipt("MEMORY_LIMIT")
         following = set()
         for parent in sorted(frontier):
             parent = list(parent)
@@ -375,32 +386,32 @@ def _cpu_prefix(graph, deadline):
                 edges += 1
                 if child in seen or child in following:
                     continue
-                if len(seen) + len(following) >= state_limit:
-                    return receipt("MEMORY_LIMIT")
                 following.add(child)
         if not following:
             return receipt("EXHAUSTED")
         seen.update(following)
         frontier = following
         sizes.append(len(frontier))
-    return receipt("DEPTH_LIMIT")
+    return receipt("REFERENCE_PHASES_CHECKED")
 
 
 def _startup_vector_bytes(width):
-    """Estimate Python container overhead plus boxed integers and references."""
-    return 128 + 40 * width
+    """CPython storage estimate for one tuple of signed 64-bit values."""
+    from sys import getsizeof
+    ref = getsizeof((None,)) - getsizeof(())
+    return getsizeof(()) + width * (ref + getsizeof(-(1 << 63)))
 
 
 def startup_prefix(graph, deadline):
-    """Charge a bounded traversal once, even when screening several cohorts."""
-    return _cpu_prefix(graph, min(deadline, monotonic() + _CPU_SECONDS))
+    """Use the caller's deadline. No graph-size or device-identity gate."""
+    return _cpu_prefix(graph, deadline)
 
 
 def fully_enumerated(graph, prefix):
-    """Analytic counts alone do not certify a small amount of edge work."""
+    """Require actual closure and all labelled edges, independently of size."""
     return (prefix.get("stop") == "EXHAUSTED"
             and prefix.get("checked_edges") == graph.generator_count * sum(prefix["layer_sizes"])
-            and 0 < prefix["checked_edges"] <= _CPU_EDGE_LIMIT)
+            and prefix["checked_edges"] > 0)
 
 
 def _check_prefix(sizes, complete, known, known_complete):
@@ -1540,7 +1551,8 @@ def _first_direct_counts(candidates, domains, recipes):
                     or recipe.get("coordinate_codec") != DENSE_COORDINATE_RECIPES[key].coordinates.receipt_codec):
                 continue
         eligible.append(key)
-    return min(eligible, key=lambda k: (domains[k], k != _MIXED_PUSH_ARM), default=None)
+    # Equal rank domains give no evidence for one operator over another.
+    return min(eligible, key=domains.__getitem__, default=None)
 
 
 def _direct_retry_order(screen, finalists, recipes):
@@ -5298,16 +5310,80 @@ def _certified_cold_depth(sizes, cap):
     return min(range(lo, hi + 1), key=exposure)
 
 
-def _observation_depth(prefix, cap):
+def _uncertain_work_depth(sizes, degree, cap, domain=None, *, horizon=None):
+    """Minimize a worst-case relative cost bound before the first timing.
+
+    With f[i+1] <= degree * f[i], let W(d) count expanded parents
+    through d barriers. A nonnegative combination of fixed setup, barriers
+    and parent work has a cost ratio bounded by the largest term ratio.
+    The unknown useful comparison extends from the identifiable minimum
+    to the last observable commit in one record. A smaller pilot cap
+    restricts the *action*, not the possible size of the production job.
+    A rank box limits width, it does not identify a distance curve.
+    """
+    from fractions import Fraction
+    from itertools import accumulate
+
+    lo = min(cap, _PAIRED_OBSERVATIONS)
+    if lo == cap:
+        return cap
+    permitted = cap
+    if horizon is not None:
+        if type(horizon) is not int or horizon < cap:
+            raise ValueError("INVALID_OBSERVATION_HORIZON")
+        cap = horizon
+    known = tuple(sizes[:cap])
+    work = (0, *accumulate(known))
+    if not known or any(type(n) is not int or n <= 0 for n in known) or degree <= 0:
+        raise ValueError("INVALID_PREFIX_WORK")
+    # The first unknown layer is bounded by all labeled successes.
+    # A terminated graph has zero further work, which can only reduce
+    # the upper envelope. No branching-rate estimate is needed.
+    limit = domain if type(domain) is int and domain >= work[-1] else None
+    high = list(work)
+    wave = known[-1]
+    while len(high) <= cap:
+        wave *= degree
+        nxt = high[-1] + wave
+        high.append(nxt if limit is None else min(nxt, limit))
+    floor = work[min(lo, len(known))]
+
+    def exposure(d):
+        if d <= len(known):
+            later = Fraction(high[cap], work[d])
+        else:
+            # x is the *unknown* part of W(d). If the last frontier
+            # is y, its ancestors in these layers contribute at least
+            # a*y, while later expansions add at most b*y. Thus
+            # W(cap) / W(d) <= min(high[cap], W(d) + (b/a)*x) / W(d).
+            # The two terms have opposite slopes. Maximize their minimum
+            # at the crossing or the feasible endpoint.
+            missing = d - len(known)
+            if degree == 1:
+                a, b = missing, cap-d
+            else:
+                a = Fraction(degree**missing-1, (degree-1)*degree**(missing-1))
+                b = degree * (degree**(cap-d)-1)//(degree-1)
+            slope = Fraction(b, a)
+            x = min(high[d]-work[-1], (high[cap]-work[-1]) / (1+slope))
+            later = 1 + slope*x / (work[-1]+x)
+        return max(Fraction(d, lo), Fraction(cap, d), Fraction(high[d], floor), later)
+
+    return min(range(lo, permitted+1), key=exposure)
+
+
+def _observation_depth(prefix, cap, *, degree=None, domain=None):
     """Set a cold observation boundary without assuming a rate per vertex.
 
     Use the work already available. For an exact curve, split the total
     expansion cost under a constant per-input rate at its work median.
-    Otherwise compare the known block of input layers with one new
-    block of equal length. Two observations per block permit a timing
-    spread; a shorter explicit cap or actual exhaustion always wins.
+    With a generator count, use the envelope of all continuations.
+    A legacy caller without that count only supplies one observed block;
+    reserve a second equally long block to estimate a change in pace.
     """
     sizes = prefix.get("layer_sizes") or ()
+    if sizes and prefix.get("stop") != "EXHAUSTED" and degree is not None:
+        return _uncertain_work_depth(sizes, degree, cap, domain, horizon=_PILOT_DEPTH)
     if not sizes or len(sizes) == 1 and prefix.get("stop") != "EXHAUSTED":
         return cap
     minimum = _PAIRED_OBSERVATIONS
@@ -5772,6 +5848,14 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
         from fractions import Fraction
         reference = {candidates[0]}
         available = set(candidates)
+        # A policy that is only armed may perform exactly its control's
+        # work through the entire prefix. Such a closure alone cannot
+        # guarantee a new contrast. A layout or representation inside
+        # the same closure is independently observable.
+        contingent = (set(_DENSE_PULL_CONTROLS) | set(DENSE_COORDINATE_PULL_CONTROLS)
+                      | set(_RANK_PREFILTER_CONTROLS) | set(WIDE_SENDER_FILTER_CONTROLS)
+                      | set(DENSE_GENERATION_ARMS) | {_HASH_GENERATION_ARM})
+
         def initial_information(arm):
             group = set(_comparison_group(arm, controls))
             bundle = group | reference
@@ -5779,7 +5863,10 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
                 bundle.add(placement)
             if not bundle <= available or len(bundle) > slots:
                 return -1
+            if not any(controls.get(k) and k not in contingent for k in group):
+                return 0
             return Fraction(len(group) - 1, len(bundle))
+
         order = sorted(candidates, key=initial_information, reverse=True)
     if speed_probe is not None:
         # Color controls disable the active index. They cannot stand in for
@@ -6053,7 +6140,9 @@ def _small_action_screen(graph, domain_floor=None, *, archive=False, inventory=N
     # Python vector footprint estimate, not its edge count. Include the
     # seed and one successor. Matrix rows cannot exceed flattened width.
     rows_per_move = width if graph.action_kind == "matrix" else 1
-    if (degree * rows_per_move + 2) * _startup_vector_bytes(width) > _CPU_RAM_BYTES:
+    from .host_memory import inventory as host_inventory
+    available = host_inventory()["available_bytes"]
+    if available is None or (degree * rows_per_move + 2) * _startup_vector_bytes(width) > available:
         return False
     if graph.action_kind == "matrix":
         action, seed = graph.action, graph.start
@@ -6447,7 +6536,11 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         family = _product_screen_order(candidates, candidates, dense_domains or {}, excluded)
         if family:
             screen_slots = max(screen_slots, max(candidates.index(k) for k in family) + 1)
-    bounded_screen = screen_slots < len(candidates)
+    # An arm missing a required control remains a legal recovery route.
+    # It cannot supply another measurable contrast that justifies a replay.
+    available = set(candidates)
+    comparable = sum(available.issuperset(_comparison_group(k, groups)) for k in candidates)
+    bounded_screen = screen_slots < comparable
     if (bounded_screen and preset == "balanced" and not save_all_states
             and first_probe not in candidates and not has_certified_extension):
         cohort = _binary_pull_cohort(candidates, dense_domains or {}, dense_recipes or {},
@@ -6506,7 +6599,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     if reference_prefix is None:
         options["reference_prefix"] = reference_prefix = startup_prefix(graph, deadline)
     cap = pilot_depth if pilot_depth is not None else _PILOT_DEPTH
-    screen_depth = cap if has_certified_extension else _observation_depth(reference_prefix, cap)
+    screen_depth = cap if has_certified_extension else _observation_depth(
+        reference_prefix, cap, degree=graph.generator_count, domain=domain_floor)
     if (not has_certified_extension and not product_screen
             and (capture_archive if save_all_states else capture_counts) is not None
             and cap > screen_depth and _small_action_screen(
@@ -6547,6 +6641,14 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
         ), **options,
     )
+    if screening.get("screen_plan") is not None:
+        screening["screen_plan"].update(
+            depth_basis=("CALLER_CERTIFIED" if has_certified_extension else
+                         "CERTIFIED_WORK_MEDIAN" if reference_prefix.get("stop") == "EXHAUSTED" else
+                         "COLD_COST_RATIO_ENVELOPE" if screen_depth < cap else "CALLER_OR_FITTING_WAVE"),
+            degree=graph.generator_count, rank_domain_ceiling=domain_floor,
+            reference_layers=len(reference_prefix.get("layer_sizes", [])), allowed_expansions=cap,
+            observation_horizon=_PILOT_DEPTH, measurable_candidates=comparable)
     tried = {row["candidate"] for row in screening["attempts"]}
     deferred = [k for k in candidates if k not in tried]
     bounded_screen = bool(deferred) or bool(product_screen)

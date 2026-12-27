@@ -1,0 +1,23 @@
+name: Focused remote verification
+on:
+  push:
+    branches: ['validation/bfs-causal85c-c5e002b5a9e9']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Exercise changed public boundaries
+        run: |
+          python3 -m pip install pytest
+          git grep -nE '(_PILOT_DEPTH|MAX_(GRAPH_|NATIVE_)?PILOT_(LAYERS|DEPTH)|[Pp]ilot.{0,22}(64|\.\.=?[0-9]+)|layer_committed_seconds.{0,30}64)' -- multigpubfs crates | cut -c1-210
+          git ls-files 'multigpubfs/*.py' 'crates/mgbfs-runtime/src/*.rs' | grep -E '(pilot|basis|coordinate|program|plan|profil|autotune|symmetr|experiment|policy|synchron|pipeline)' | sed 's,^,CODE ,'
+          python3 -m pytest -q tests/test_execution_selection.py -k 'timed_out_finalists'

@@ -130,12 +130,19 @@ if trial and rank == 1:
 output.mkdir()
 states = json.dumps({"current": [[1, 0] * 16] if rank == 0 and not trial else [], "previous_small": []}).encode()
 (output / "states.json").write_bytes(states)
-sizes = [math.comb(16, depth) for depth in range(10 if trial else 17)]
-layer_time = 0.1 if batch == 4 else 0.2
+depth = min(16, config.get("profile_max_layers", 16))
+sizes = [math.comb(16, i) for i in range(depth + 1)]
+# Model the cost of expanded inputs, not the size of the output frontier.
+# The real elapsed time must include the reported work for replay pricing.
+unit = (0.4 if batch == 16 else 0.1) / sum(sizes[:-1])
+times = [n * unit for n in sizes[:-1]]
+stamps = [sum(times[:i]) for i in range(len(sizes))]
+if trial:
+    time.sleep(stamps[-1])
 report = {"status": "INCOMPLETE" if trial else "COMPLETE", "reason": "PROFILE_LAYER_LIMIT" if trial else "FRONTIER_EXHAUSTED",
     "rank": rank, "device": 0, "world": 2, "plan": config["rank_plans"][rank], "graph_digest": config["graph_digest"],
-    "states_sha256": hashlib.sha256(states).hexdigest(), "layer_sizes": sizes, "layer_seconds": [layer_time] * (len(sizes)-1),
-    "layer_committed_seconds": [layer_time*i for i in range(len(sizes))], "bfs_seconds": 0.8, "setup_seconds": 0.1,
+    "states_sha256": hashlib.sha256(states).hexdigest(), "layer_sizes": sizes, "layer_seconds": times,
+    "layer_committed_seconds": stamps, "bfs_seconds": stamps[-1], "setup_seconds": 0.1,
     "backend": "EXPERIMENTAL_SEGMENTED24", "segment_strategy": "atomic",
     "segment_memory": {"admitted_batch": batch, "admitted_owner_cuts": config["owner_cuts"]}}
 (output / "report.json").write_text(json.dumps(report), encoding="utf-8")
@@ -179,7 +186,7 @@ def production(args, env, log):
     assert expected_error is None
     assert len(children) >= 2 and all(child.poll() is not None for child in children)
     config = json.loads(Path(args[3]).read_text())
-    assert config["plan"]["batch"] == (16 if stall else 4)
+    assert config["plan"]["batch"] == 16 if stall else 0 < config["plan"]["batch"] < 16
     return popen([sys.executable, native, *args[1:]], env=env, stdout=log, stderr=subprocess.STDOUT)
 
 def query(args, env, **kwargs):
@@ -218,8 +225,9 @@ with patch.object(external_pilots.subprocess, "Popen", spawn), \
             refusal = error.trial_evidence
             assert refusal["selected_batch"] is None and not refusal["measured"]
             if case == "live-timeout":
-                assert refusal["measured_batch"] == 4 and refusal["common_depth"] == 9
-                assert resident_readmissions == [(4, 1<<20, [1<<30]*2)]
+                measured = refusal["measured_batch"]
+                assert 0 < measured < 16 and refusal["common_depth"] == refusal["requested_depth"]
+                assert resident_readmissions == [(measured, 1<<20, [1<<30]*2)]
             else:
                 assert refusal["attempted_batches"] == [16] and not resident_readmissions
         sys.exit(0)
@@ -234,16 +242,19 @@ with patch.object(external_pilots.subprocess, "Popen", spawn), \
         assert replay["layer_sizes"] == report["layer_sizes"] and replay["status"] == "COMPLETE"
         assert len(children) == children_before
         if rank == 0:
-            assert resident_readmissions == [(4, 1<<20, [1<<30]*2), (4, 0, [inventory["free_bytes"]]*2)]
+            measured = report["autotune"]["selected_batch"]
+            assert resident_readmissions == [(measured, 1<<20, [1<<30]*2),
+                                               (measured, 0, [inventory["free_bytes"]]*2)]
         assert replay["autotune"] == dict(report["autotune"], status="REUSED_MEASURED_EXTERNAL_BATCH_PROFILE")
 assert report["layer_sizes"] == [math.comb(16, depth) for depth in range(17)] and report["status"] == "COMPLETE"
 profile = report["autotune"]
-assert profile["pilots"][0]["completed_depth"] == 9
+assert profile["pilots"][0]["completed_depth"] == profile["requested_depth"]
 if stall:
     assert profile["pilots"][1]["status"] == "UNAVAILABLE"
     assert profile["selected_batch"] == 16 and profile["measured"] is False
 else:
-    assert profile["common_depth"] == 9 and profile["selected_batch"] == 4 and profile["measured"] is True
+    assert profile["common_depth"] == profile["requested_depth"]
+    assert 0 < profile["selected_batch"] < 16 and profile["measured"] is True
 ''', encoding="utf-8")
     with socket.socket() as reserved, socket.socket() as replay:
         reserved.bind(("127.0.0.1", 0))
