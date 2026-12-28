@@ -132,6 +132,16 @@ def test_replay_prices_setup_and_can_switch_with_remaining_work():
     def choose():
         return replay_choice(rows, times, list(rows), "quick_kernel", 1000.)
     assert choose()["selected"] == "quick_start"
+    rows["quick_start"]["fixed_domain"] = {"domain": 1000}
+    assert choose()["remaining_inputs"] is None
+    rows["quick_start"]["certified_reachable_states"] = 1000
+    assert choose()["remaining_inputs"] == 998
+    assert choose()["selected"] == "quick_kernel"
+    rows["quick_kernel"]["certified_reachable_states"] = 999
+    assert choose() is None
+    for row in rows.values():
+        row.pop("certified_reachable_states")
+    rows["quick_start"].pop("fixed_domain")
     for row in rows.values():
         row["layer_sizes"] = [1, 100, 10000]
     assert choose()["selected"] == "quick_kernel"

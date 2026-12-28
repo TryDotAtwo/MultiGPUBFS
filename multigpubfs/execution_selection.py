@@ -4598,6 +4598,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     and type(allocation.get("domain")) is int and allocation["domain"] >= sum(sizes)
                     and allocation.get("allocated_bytes_by_rank") and allocation.get("owner_ends")):
                 attempt["fixed_domain"] = allocation
+                # Allocation alone is an upper bound. Only an independent
+                # reachability certificate on this graph fixes the work.
+                if (report.get("orbit_full_domain_certified") is True
+                        and report.get("orbit_reachable_states") == allocation["domain"]
+                        and report.get("graph_digest") == graph.digest()):
+                    attempt["certified_reachable_states"] = allocation["domain"]
             if report.get("live_decision"):
                 attempt["live_decision"] = report["live_decision"]
             if live_domain:
@@ -6029,7 +6035,8 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
         return None
     return dict(candidate=choices[leader], source=leader, budget_seconds=cap,
                 source_sent_bytes=reports[leader]["sent_bytes"], proposed_owner_ends=list(targets[leader]),
-                replay_seconds=low,
+                replay_seconds=low, remaining_inputs=replay.get("remaining_inputs"),
+                layer_model=replay.get("layer_model"),
                 replay_range_seconds=[low, high], replay_model=replay["model"],
                 model="CONDITIONAL_TWO_PREFIX_BREAK_EVEN", target_rate="UNOBSERVED")
 

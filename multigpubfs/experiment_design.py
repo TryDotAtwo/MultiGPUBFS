@@ -330,6 +330,7 @@ def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
     selected = min(eligible, key=lambda key: (regrets[key], key != incumbent))
     return dict(selected=selected, prefix_leader=incumbent, replay_regret_seconds=regrets,
                 replay_ranges_seconds=result["replay_ranges_seconds"],
+                remaining_inputs=result["remaining_inputs"], layer_model=result["layer_model"],
                 budget_seconds=budget, calibration="CONDITIONAL_WINDOW_REPLAY",
                 model="MINIMAX_POSTERIOR_REPLAY_REGRET",
                 prefix_wall_seconds={k: reports[k]["wall_seconds"] for k in eligible},
@@ -354,6 +355,22 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
     expanded, frontier = sum(sizes[:-1]), sizes[-1]
     if domain is not None and (type(domain) is not int or domain < expanded + frontier):
         return None
+    # Prefix work is sunk, but the current frontier still needs expansion.
+    # Only a proof for this graph, never a capacity estimate, fixes the
+    # number of inputs to a full traversal. Depth extensions still have to pay
+    # for themselves on their own shorter observation horizon.
+    exact = None
+    if not fresh:
+        for _, row, _ in rows:
+            count = row.get("certified_reachable_states")
+            if count is None:
+                continue
+            if (type(count) is not int or count < expanded + frontier
+                    or domain is not None and count > domain
+                    or exact is not None and count != exact):
+                return None
+            exact = count
+    remaining_inputs = None if exact is None else exact - expanded
     # Contrasts need two disjoint durations. Split each clock at its
     # closest observable exposure midpoint, shared by all alternatives.
     cuts = [i for i in range(1, depth) if all(t[0] < t[i] < t[-1] for _, _, t in rows)]
@@ -443,9 +460,26 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
         # no inferred speed. Normalize prior windows to today's frontier.
         # Each window has half+1 input layers, possibly shortened by the
         # domain ceiling. A layer cannot consume more inputs than remain.
-        paths_work = _remaining_work_samples(sizes, domain-expanded if domain else float("inf"))
-        trajectories = [forecast(states, min(half+1, states), detailed=True)
-                        for states in paths_work.values()]
+        if remaining_inputs is None:
+            paths_work = _remaining_work_samples(sizes, domain-expanded if domain else float("inf"))
+            trajectories = [forecast(states, min(half+1, states), detailed=True)
+                            for states in paths_work.values()]
+        else:
+            # One known frontier followed by unknown positive layers.
+            # Conditional on repeating each observed window's mean relative
+            # width AFTER its first layer, forecast how many commits remain.
+            # The input count is exact. Layer durations and widths are not.
+            unseen = remaining_inputs - frontier
+            trajectories = []
+            width_sum = sum(sizes[1:half+1])
+            for i in range(len(sizes)-half):
+                if i:
+                    width_sum += sizes[i+half] - sizes[i]
+                if sizes[i] <= 0 or width_sum <= 0 or frontier <= 0:
+                    return None
+                denominator = frontier * width_sum
+                tail = (unseen * half * sizes[i] + denominator - 1) // denominator
+                trajectories.append(forecast(remaining_inputs, 1 + min(unseen, tail), detailed=True))
         if not trajectories or any(sample is None for sample in trajectories):
             return None
         # Minimax regret over alternative conditional posterior means:
@@ -467,4 +501,5 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
                 input_scenarios=horizons, observed_setup_seconds=startup, price_seconds=charge,
                 launch_prices=prices, launch_paths={k: paths.get(k) for k in fresh},
                 budget_seconds=budget, forecasts=estimates, replay_regret_seconds=replay_regret,
-                replay_ranges_seconds=replay_ranges)
+                replay_ranges_seconds=replay_ranges, remaining_inputs=remaining_inputs,
+                layer_model="WINDOW_RELATIVE_WIDTH" if exact is not None else "OBSERVED_WINDOW")
