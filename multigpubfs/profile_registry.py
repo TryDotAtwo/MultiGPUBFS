@@ -359,6 +359,10 @@ def _validate_profile(value, nranks, schema):
     if schema >= SCHEMA and isinstance(value, dict) and value.get("resident_codec") == "dense-ranked-v1":
         dense = "dense_product" if "dense_product" in value else "dense_interval"
         fields += " " + dense
+    if isinstance(value, dict) and "api_seconds" in value:
+        if not _seconds(value["api_seconds"]) or not _seconds(value.get("bfs_seconds")) or value["api_seconds"] < value["bfs_seconds"]:
+            raise ValueError("PROFILE_REGISTRY_API_TIME")
+        fields += " api_seconds"
     if not _mapping(value, fields):
         raise ValueError("PROFILE_REGISTRY_GEOMETRY")
     backend = value["memory_backend"]
@@ -981,6 +985,8 @@ def _case_profile(report, devices, schema, *, graph=None):
         raise ValueError("PROFILE_EVIDENCE_UNREPLAYABLE_WORKER_PLAN")
     profile = {"memory_backend": _BACKENDS[report["backend"]], "bfs_seconds": report["bfs_seconds"],
                "peak_resident_rows_by_rank": [rank.get("peak_live_rows") for rank in ranks]}
+    if "api_seconds" in report:
+        profile["api_seconds"] = report["api_seconds"]
     names = {"strategy": "segment_strategy", "queue_capacity": "actual_queue_capacity",
              "segment_rows": "configured_segment_rows", "packet_wire": "packet_transport"}
     common = _COMMON if schema >= _GEOMETRY_SCHEMA else ("strategy", "owner_lanes", "queue_capacity", "exact_exchange", "banks")
@@ -1172,8 +1178,17 @@ def _project_inventory(inventory):
 
 
 def _case(directory, *, cluster=False, graph=None, archive=False):
-    directory = Path(directory)
+    from .api import TraversalResult
+
+    result = directory if isinstance(directory, TraversalResult) else None
+    directory = Path(result.output if result is not None else directory)
     report = json.loads(_read(directory / "report.json"))
+    if result is not None:
+        if (cluster or graph is None or result.graph.digest() != graph.digest()
+                or json.loads(json.dumps(result.report)) != report
+                or not _seconds(result.api_seconds) or not _seconds(report.get("bfs_seconds"))
+                or result.api_seconds < report["bfs_seconds"]):
+            raise ValueError("PROFILE_EVIDENCE_API_TIMING_MISMATCH")
     ranks = report.get("segment_memory_by_rank")
     if not isinstance(ranks, list) or not all(isinstance(rank, dict) for rank in ranks):
         raise ValueError("PROFILE_EVIDENCE_RANKS")
@@ -1183,6 +1198,8 @@ def _case(directory, *, cluster=False, graph=None, archive=False):
               "profile_peak_vram_bytes_by_rank", "profile_pressure_namespace",
               *("profile_" + key for key in (_VRAM_BASELINE, *_VRAM_BOUNDARIES)))
     projected = {key: report[key] for key in fields if key in report}
+    if result is not None:
+        projected["api_seconds"] = result.api_seconds
     if _selected_hash_full_history(report):
         projected["execution_selection"] = {"selected": "hash_full_history"}
     projected["runtime_identity"] = _runtime_projection(report.get("runtime_identity"), archive=archive)
@@ -1265,7 +1282,9 @@ def _write_evidence(path, data):
 
 
 def export_profiles(graph, inventory, topology, baseline, capacity, registry, evidence_dir, *, save_all_states=False):
-    """Add one independently checked pair of full traversals to a local catalog."""
+    """Add a checked pair of full traversals. Local TraversalResult inputs
+    retain time through JSON publication. Paths retain native timing only.
+    """
     cluster = isinstance(topology, dict) and "rank_metadata" in topology
     devices = inventory["devices"]
     rank_inventory = _project_inventory(inventory["inventory"])

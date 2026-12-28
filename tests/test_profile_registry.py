@@ -823,3 +823,32 @@ def test_full_terminal_witness_must_be_bound_when_either_layer_exceeds_sample(tm
     witness.write_bytes(witness.read_bytes() + b" ")
     with pytest.raises(ValueError, match="TERMINAL_DIGEST"):
         export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, full, full, catalog, evidence)
+
+
+def test_profile_clock_includes_publication_without_mixing_legacy_times(tmp_path):
+    from multigpubfs.api import TraversalResult
+    from multigpubfs.profile_selection import _ordered_profiles
+
+    graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+    layers = [[[0, 1]], [[1, 0]]]
+
+    def measured(name, native, wall, packed):
+        path = _case(tmp_path / name, graph, layers, seconds=native, pack4=packed)
+        report = json.loads((path / "report.json").read_bytes())
+        return TraversalResult(path, graph, report, {}, {}, api_seconds=wall)
+
+    baseline = measured("baseline", 1., 9., False)
+    capacity = measured("capacity", 4., 5., True)
+    catalog, evidence = tmp_path / "catalog.json", tmp_path / "evidence"
+    entry = export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, capacity, catalog, evidence)
+    verify_publication(catalog, evidence)
+    rows, clock = _ordered_profiles([entry], "balanced")
+    assert clock == "api_seconds" and rows[0][1] == "max_capacity"
+    assert _ordered_profiles([entry], "maxmemory")[1] == "bfs_seconds"
+    legacy = export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline.output, capacity.output,
+                             catalog, evidence)
+    rows, clock = _ordered_profiles([legacy, entry], "balanced")
+    assert clock == "bfs_seconds" and rows[0][1] == "balanced"
+    baseline.report["bfs_seconds"] = 2.
+    with pytest.raises(ValueError, match="API_TIMING_MISMATCH"):
+        export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, capacity, catalog, evidence)

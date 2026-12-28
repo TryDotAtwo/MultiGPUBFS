@@ -533,6 +533,16 @@ def registry_output_refusal(save_all_states, catalog=None):
     return None
 
 
+def _ordered_profiles(matches, preset):
+    """Use one clock across the comparison. The physical memory contract
+    still uses the historical native slowdown reference.
+    """
+    rows = [(entry, arm, profile) for entry in matches for arm, profile in entry["profiles"].items()]
+    clock = ("api_seconds" if preset == "balanced" and rows and all("api_seconds" in p for _, _, p in rows)
+             else "bfs_seconds")
+    return sorted(rows, key=lambda item: item[2][clock]), clock
+
+
 def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadline, *,
                            hardware, inventory, packet_address, catalog=None, save_all_states=False,
                            archive_volumes=None):
@@ -605,10 +615,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                        and entry["profiles"]["balanced"]["pressure_namespace"] in acceptable]
             if not matches:
                 return None, status
-            candidates = sorted(
-                ((entry, arm, profile) for entry in matches for arm, profile in entry["profiles"].items()),
-                key=lambda item: item[2]["bfs_seconds"],
-            )
+            candidates, selection_clock = _ordered_profiles(matches, preset)
             if preset == "maxmemory" and not any(
                 entry["capacity_verification"] == "LOWER_PHYSICAL_PEAK" for entry in matches
             ):
@@ -728,6 +735,8 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 "requested_preset": preset,
                 "recipe_preset": recipe.preset,
                 "historical_verification": entry["capacity_verification"],
+                "historical_selection_clock": selection_clock,
+                "historical_selection_seconds": recipe.evidence[selection_clock],
                 "historical_ratio": entry["profiles"]["max_capacity"]["bfs_seconds"] / fastest,
                 "scope": "FULL_BFS_HISTORICAL_PROFILE",
             }
