@@ -808,31 +808,78 @@ def ownership_probe_value(observations, domain, budget, *, proofs=()):
                 reason="POSITIVE_OWNER_TRIAL_VALUE" if probe else "NO_ROBUST_OWNER_TRIAL_VALUE")
 
 
+def _restart_predictive(paces):
+    """Return E[min(X,x)] and P(X >= x) for one new whole-prefix pace.
+
+    X = a + Exp(lambda), with unknown common work a >= 0. The reference
+    measure da d(lambda)/lambda is flat in location and log rate. Given
+    n paces the location density is proportional to (sum(X)-n*a)^(-n)
+    on [0,min(X)]. Use it only with measured variation. A single pace or
+    unresolved ties retain the scale-only model, never zero uncertainty.
+    """
+    n = len(paces)
+    m = min(paces)
+    residual = fsum(x - m for x in paces)
+    if not residual:
+        scale = fsum(paces)
+
+        def unshifted(x):
+            z = log1p(x / scale)
+            spent = scale * z if n == 1 else -scale * expm1((1-n)*z) / (n-1)
+            return spent, exp(-n*z)
+
+        return unshifted, "SCALE_ONLY"
+
+    # t=(m-a)/residual normalizes the largest posterior density to one.
+    # Integrate (base + slope*u)^(-power) over u in [0,width].
+    def integral(base, slope, width, power):
+        z = log1p(slope * width / base)
+        if power == 1:
+            return z / slope
+        return base**(1-power) * (-expm1((1-power)*z)) / ((power-1)*slope)
+
+    norm = integral(1., n, m / residual, n)
+
+    def shifted(x):
+        if x <= 0:
+            return 0., 1.
+        # Locations above x pay the cap and never switch. For a <= x
+        # integrate the conditional Lomax survival and truncated mean.
+        start = max(m-x, 0.) / residual
+        width = min(m, x) / residual
+        base = 1. + n * start
+        tail = base + max(x-m, 0.) / residual
+        above = integral(1., n, start, n)
+        mass = integral(base, n, width, n)
+        first = integral(base, n, width, n-1)
+        location = m * mass - residual * (first - mass) / n
+        duration = residual * (first - integral(tail, n+1, width, n-1)) / (n-1)
+        survival = (above + integral(tail, n+1, width, n)) / norm
+        spent = fsum((x * above, location, duration)) / norm
+        return min(x, max(0., spent)), min(1., max(0., survival))
+
+    return shifted, "COMMON_LOCATION_AND_SCALE"
+
+
 def _paired_restart(profiles, work, budget, rates, incumbent_wall, work_models,
                     paths, scenarios, data, floor):
     """One replay duration and one switch event across both phase forecasts.
 
-    Model whole-prefix pace X by the exponential scale posterior predictive
-    (one observation per launch, prior d lambda / lambda). Independently
+    Fit whole-prefix pace using one observation per launch. Independently
     resample a joint (suffix/whole pace, overhead) profile using Bayesian
     bootstrap predictive weights, one per matched launch. Independence of
     scale and profile is a scheduling hypothesis, not a speed certificate.
     """
     count = len(profiles)
-    scale = fsum(row[0] for row in profiles)
-
-    def truncated(x):
-        # E[min(X,x)] by integrating predictive survival.
-        z = log1p(x / scale)
-        return scale * z if count == 1 else -scale * expm1((1-count)*z) / (count-1)
-
+    predict, data["pace_model"] = _restart_predictive([row[0] for row in profiles])
+    floor_gain = floor - predict(floor)[0]
     costs, fixed, moments, chances, cutoffs = [], [], [], [], []
     for whole, suffix, overhead in profiles:
         shape = suffix / whole
         prefix = incumbent_wall - overhead
         limit = max(0., (budget - overhead) / work)
         costs.append(min(budget, overhead + work * (
-            truncated(limit) + floor - truncated(floor))))
+            predict(limit)[0] + floor_gain)))
         # Production replays the entire prefix even in the reset model.
         # Only subsequent inputs run at the projected suffix pace.
         cutoff = min(limit, *((prefix + n * rate) / (work + n * factor)
@@ -840,12 +887,9 @@ def _paired_restart(profiles, work, budget, rates, incumbent_wall, work_models,
         cutoffs.append(cutoff)
         if cutoff <= floor:
             continue
-        probability = -expm1(-count * log1p(cutoff / scale))
-        # E[min(X,c)] includes the cap on the *unsuccessful* tail.
-        # Compute survival directly to retain it when the CDF rounds to 1.
-        survival = exp(-count * log1p(cutoff / scale))
-        moment = max(0., fsum((truncated(cutoff), -cutoff * survival,
-                               floor, -truncated(floor))))
+        capped, survival = predict(cutoff)
+        probability = 1. - survival
+        moment = max(0., fsum((capped, -cutoff * survival, floor_gain)))
         chances.append(probability)
         fixed.append(prefix * probability - work * moment)
         moments.append((moment, shape * moment))
@@ -862,7 +906,7 @@ def _paired_restart(profiles, work, budget, rates, incumbent_wall, work_models,
             net_seconds={key: gain + n * unit - cost for key, n in scenarios.items()})
     probe = min(_work_decision(row, paths) for row in posteriors.values()) > 0
     return dict(probe=probe, reason="PERSISTENT_LAYOUT_EFFECT" if probe else "NO_ROBUST_REPLAY_VALUE",
-                model="paired_restart_profile_v2", observed=data, remaining_states=scenarios,
+                model="paired_restart_profile_v3", observed=data, remaining_states=scenarios,
                 posteriors=posteriors, hard_seconds=budget, conditional_pace_floor=floor)
 
 

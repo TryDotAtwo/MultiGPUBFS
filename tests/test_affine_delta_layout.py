@@ -786,3 +786,25 @@ def test_restart_charges_capped_tail_and_only_switches_on_success():
     assert mixed["observed"]["restart_cutoffs"][0] == 1.
     assert mixed["posteriors"]["pooled"]["expected_trial_seconds"] == pytest.approx(
         (10 + 1 + 2 * 4 * 4.5 / (4 + 4.5)) / 2)
+
+
+def test_restart_learns_shared_cost_without_fixing_an_observed_minimum():
+    from math import log
+    from multigpubfs.pilot_value import _restart_predictive
+
+    # For data (1,2), location density is 3/(3-2a)^2 on [0,1].
+    # At x=1 the survival integral is 3 * integral (4-3a)^-2 da.
+    # Its integral over x in [0,1] gives the capped mean below.
+    predict, _ = _restart_predictive([1., 2.])
+    spent, survival = predict(1.)
+    assert survival == pytest.approx(3/4)
+    assert spent == pytest.approx(1.5 + .75*log(3) - log(4))
+    # Same total, different spread. Positive mass below the fastest
+    # observation remains, but tight timings reduce that mass at x=1.
+    tight, _ = _restart_predictive([1.4, 1.6])
+    assert survival < tight(1.)[1] < 1
+    for cap in (.5, 1., 3.):
+        scaled, _ = _restart_predictive([1e-9, 2e-9])
+        cost, tail = predict(cap)
+        tiny, probability = scaled(cap * 1e-9)
+        assert (tiny * 1e9, probability) == pytest.approx((cost, tail))
