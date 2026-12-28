@@ -765,3 +765,24 @@ def test_restart_uses_one_full_launch_for_both_phase_forecasts():
     assert reset["expected_trial_seconds"] == pooled["expected_trial_seconds"]
     assert reset["restart_prefix_gain_seconds"] == pooled["restart_prefix_gain_seconds"]
     assert result["observed"]["restart_cutoffs"] == pytest.approx([5.5])
+
+
+def test_restart_charges_capped_tail_and_only_switches_on_success():
+    from math import log1p
+    from multigpubfs.pilot_value import layout_probe_value
+
+    # One launch at pace 2. Incumbent pace 1 gives cutoff 1 for
+    # both phases. F(1) = 1/3, E[min(X,1)] = 2 log(3/2).
+    result = layout_probe_value([1, 1, 8], [0., 2., 4.], 100, 5., 111.,
+                                incumbent_stamps=[0., 1., 2.], incumbent_wall=3.)
+    for row in result["posteriors"].values():
+        assert row["restart_prefix_gain_seconds"] == pytest.approx(2 * (1 - 2 * log1p(.5)))
+        assert not result["probe"]
+
+    # An expensive sibling times out. The cheap profile remains observable.
+    mixed = layout_probe_value([1, 1, 8], [0., 2., 4.], 100, 5., 10.,
+                               incumbent_stamps=[0., 1., 2.], incumbent_wall=3.,
+                               siblings=[([0., 2., 4.], 104.)])
+    assert mixed["observed"]["restart_cutoffs"][0] == 1.
+    assert mixed["posteriors"]["pooled"]["expected_trial_seconds"] == pytest.approx(
+        (10 + 1 + 2 * 4 * 4.5 / (4 + 4.5)) / 2)

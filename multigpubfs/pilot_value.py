@@ -841,7 +841,11 @@ def _paired_restart(profiles, work, budget, rates, incumbent_wall, work_models,
         if cutoff <= floor:
             continue
         probability = -expm1(-count * log1p(cutoff / scale))
-        moment = truncated(cutoff) - cutoff * probability + floor - truncated(floor)
+        # E[min(X,c)] includes the cap on the *unsuccessful* tail.
+        # Compute survival directly to retain it when the CDF rounds to 1.
+        survival = exp(-count * log1p(cutoff / scale))
+        moment = max(0., fsum((truncated(cutoff), -cutoff * survival,
+                               floor, -truncated(floor))))
         chances.append(probability)
         fixed.append(prefix * probability - work * moment)
         moments.append((moment, shape * moment))
@@ -920,7 +924,9 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
     data["replay_overhead_seconds"] = overhead
     limit = (budget - overhead) / work
     cutoff = min(limit, incumbent)
-    if cutoff <= 0:
+    # Restart charges each observed overhead separately. An expensive
+    # sibling can exhaust its own budget without excluding cheaper profiles.
+    if cutoff <= 0 and incumbent_wall is None:
         return dict(probe=False, reason="NO_TIMED_WORK")
     # Forecast only the next equal-depth block, using the last two
     # disjoint blocks with the same number of layers. Include at least
