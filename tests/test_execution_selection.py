@@ -7380,6 +7380,7 @@ def test_capped_exact_counts_stop_only_with_consistent_certificate(tmp_path, ext
         def run():
             return choose_execution(graph, ("current", "other"), "balanced", monotonic()+100, launch,
                                     pilot_depth=4, pilot_layer_sizes=_layers(3 + extra_layer),
+                                    reference_prefix=dict(layer_sizes=_layers(1), stop="EXPOSURE"),
                                     capture_counts=pilot.confirm_direct_counts,
                                     retained_counts=pilot.can_publish_counts)
         if extra_layer:
