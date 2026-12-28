@@ -4,7 +4,8 @@ from multigpubfs.profile_selection import _other_local_groups
 
 def test_group_outside_capacity_seed_uses_current_physical_slot_mapping():
     def entry(slots, cost):
-        return dict(local_slots=slots, graph_digest="input",
+        return dict(local_slots=slots, graph_digest="input", hardware={"slots": slots},
+                    runtime={}, evidence_sha256=f"{slots}-{cost}",
                     profiles={"balanced": dict(api_seconds=cost, pressure_namespace="ambient")})
 
     visible = {8: 2, 1: 0, 4: 1}
