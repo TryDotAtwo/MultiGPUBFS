@@ -6851,13 +6851,34 @@ def test_resident_probe_needs_reachability_and_each_rank_floor():
         return _resident_probe(requests, requests, live, {"optimistic_rows": ceiling}, controls or {})
 
     winner = propose()
-    assert winner["candidate"] == "b" and winner["off_ring_edges"] == 105
+    assert winner["candidate"] == "a" and winner["isolatable_axes"] == []
+    # Reversing the edge count alone cannot reverse a cold design.
+    spec["rotation_shifts"] = 3
+    assert propose()["candidate"] == "a"
+    spec["rotation_shifts"] = 1
     assert propose(controls={"b": ["a"]})["candidate"] == "a"
     assert propose(105) is None
     requests["b"]["rotation_full_domain"] = False
     assert propose()["candidate"] == "a"
     live[1]["free_bytes"] = winner["arena_floor_bytes_by_rank"][1] - 1
     assert propose() is None
+
+
+def test_cold_design_isolates_independent_interventions():
+    from multigpubfs.execution_selection import _resident_probe
+    base = dict(mode="dense", rotation_full_domain=True, rank_domain=120, n=5,
+                rotation_moves=[(), (), ()], rotation_shifts=1, rank_layout="layout",
+                coordinates=[0, 1], orbit_storage_bits=3)
+    requests = {"bits": dict(base, orbit_storage_bits=8),
+                "basis": dict(base, coordinates=[1, 0]), "joint": base}
+    def open_design():
+        return _resident_probe(requests, requests, [dict(free_bytes=10000)],
+                               {"optimistic_rows": 100}, {})
+    assert open_design()["isolatable_axes"] == ["basis", "bits"]
+    assert open_design()["candidate"] == "joint"
+    del requests["basis"]
+    assert open_design()["candidate"] == "joint"
+    assert open_design()["isolatable_axes"] == ["bits"]
 
 
 def test_internal_resident_opener_keeps_adaptive_screen_and_retained_result(monkeypatch):

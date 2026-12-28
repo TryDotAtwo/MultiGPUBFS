@@ -6986,9 +6986,38 @@ def _resident_probe(candidates, requests, inventory, storage, controls):
             proposals.append(dict(candidate=key, domain=domain, arena_floor_bytes_by_rank=floors,
                                   off_ring_edges=domain * (len(moves) - local),
                                   append_only_row_ceiling=storage["optimistic_rows"]))
-    # Same reachability contract. Fewer off-ring edges means fewer generic
-    # transitions, not necessarily less time. Retain catalogue ties.
-    return min(proposals, key=lambda row: row["off_ring_edges"], default=None)
+    if not proposals:
+        return None
+    from fractions import Fraction
+    from .experiment_design import rotation_factors
+
+    # Cold design only. A single-factor neighbour lets the experiment
+    # model isolate one intervention. Count independent axes, never the
+    # number of aliases of an arm. Index by all unchanged factors.
+    buckets = {}
+    keys = {}
+    for row in proposals:
+        k = row["candidate"]
+        spec = requests[k]
+        features = rotation_factors(spec) or {}
+        axes = keys[k] = {}
+        for name, value in features.items():
+            fixed = tuple((axis, repr(v)) for axis, v in features.items() if axis != name)
+            group = (row["domain"], spec["n"], name, fixed)
+            axes[name] = group
+            buckets.setdefault(group, set()).add(repr(value))
+
+    def cold_design(row):
+        axes = keys[row["candidate"]]
+        isolated = sorted(name for name, group in axes.items() if len(buckets[group]) > 1)
+        pressure = max(Fraction(size, available) for size, available in
+                       zip(row["arena_floor_bytes_by_rank"], budgets))
+        row.update(isolatable_axes=isolated, peak_floor_fraction=float(pressure),
+                   design="COLD_MATCHED_AXES_THEN_MEMORY_HEADROOM")
+        # No timing prior. Equal designs retain catalogue order.
+        return -len(isolated), pressure
+
+    return min(proposals, key=cold_design)
 
 
 def choose_execution(graph, candidates, preset, deadline, launch, *, allow_route_batch=False, **options):
