@@ -72,6 +72,8 @@ def changed_package(git, source, target, *, rebuild_cli=False):
         } or path.as_posix() in {
             # Run requests and the remote observation consumer do not
             # contribute Python modules, the Rust CLI or CUDA sources.
+            ".github/native-package.json",
+            "scripts/bfs_accounting.py",
             ".github/bfs-ledger.json",
             ".github/bfs-portability.json",
             "benchmarks/portability/observe.py",
