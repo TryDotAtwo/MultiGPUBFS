@@ -7355,9 +7355,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             final_order = [next(queue) if k in scores else k for k in final_order]
             uneconomic = {k for k in scores if scores[k]["defer"] and k not in fixed_orbits}
             screening["bayesian_challengers"] = dict(
-                model="paired_rate_v3", calibration="UNVERIFIED", anchor=winner,
+                model="paired_rate_v4", calibration="UNVERIFIED", anchor=winner,
                 estimated_slot_seconds=slot, scores=scores, order=ranked_probes,
-                priors=["persistent", "reset"], workloads=["plateau", "growth"],
+                priors=["persistent", "reset"], workloads=["exchangeable", "recent"],
                 defer_candidates=[k for k in ranked_probes if k in uneconomic], deferred=[],
             )
     finalists, _ = _priced_final_cohort(final_order, [*final_order[:1], winner], [], controls,

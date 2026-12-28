@@ -324,7 +324,7 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
                 net_seconds=min(_work_decision(s, paths) for s in scenarios.values()))
 
 
-def _challenger_value(count, total, work, replay, incumbent, cap):
+def _challenger_value(count, total, work, replay, incumbent, cap, *, probe_work=None):
     """Expected gain from one more matched block after paying for prefix replay.
 
     Model a positive relative duration Y by an exponential given its rate.
@@ -334,9 +334,12 @@ def _challenger_value(count, total, work, replay, incumbent, cap):
     """
     # Predictive survival is (total / (total + y)) ** count. Integrate
     # survival up to the timeout, so the censored branch pays the full cap.
-    deadline = (cap - replay) / work
+    # The observation spans the next frontier. Production can span many
+    # more frontiers. Its uncertain duration must not affect censoring.
+    trial = work if probe_work is None else probe_work
+    deadline = (cap - replay) / trial
     spent, _, _ = _ratio_integrals(count, total, deadline)
-    charge = min(cap, replay + work * spent)
+    charge = min(cap, replay + trial * spent)
 
     # Only a completed measurement can change the incumbent. After y the
     # posterior mean relative duration for production is (total+y)/count.
@@ -411,7 +414,7 @@ def prefix_information_ceiling(rows, winner, cohort, sizes, domain):
 
 def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     """Price optional same-work comparisons. Mandatory controls are scheduled separately."""
-    if not matched or len(matched) < 5 or budget <= 0:
+    if not matched or len(matched) < 3 or matched[-1] <= 0 or budget <= 0:
         return {}
 
     def usable(row):
@@ -438,12 +441,18 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     later = sum(matched[mid:-1])
     if not earlier or not later:
         return {}
-    growth = later / earlier
-    # A new production pass owes its prefix once and still has to expand
-    # the last committed frontier. The domain bounds work, not reachability.
-    blocks = ((domain - sum(matched[:-1])) / later
-              if type(domain) is int and domain >= sum(matched) else None)
-    scales = [min(s, blocks) if blocks is not None else s for s in (1., growth)]
+    # Price the marginal next wave before choosing a cohort. The actual
+    # extension is priced again at its chosen depth with controls included.
+    # A domain is an upper bound only. With no bound, use the finite
+    # observed paths as-is. Average work BEFORE taking the switch option:
+    # a future timing observation does not reveal the future graph.
+    if type(domain) is int and domain < sum(matched):
+        return {}
+    ceiling = domain - sum(matched[:-1]) if type(domain) is int else float("inf")
+    paths = _remaining_work_samples(matched, ceiling)
+    inputs = dict(exchangeable=fsum(paths.values()) / len(paths), recent=next(reversed(paths.values())))
+    trial = last * matched[-1] / later
+    blocks = ceiling / later if type(domain) is int else None
     scores = {}
     for key in ordered:
         row = arms.get(key)
@@ -457,9 +466,9 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
         # Both scenarios use each included observation once. The phase
         # reset discards the early block. Neither needs a fixed noise scale.
         scenarios = ((2, before + now), (1, now))
-        net = [_challenger_value(count, total, scale * last, wall,
-                                 anchor["wall_seconds"], budget)
-               for count, total in scenarios for scale in scales]
+        net = [_challenger_value(count, total, last * work / later, wall,
+                                 anchor["wall_seconds"], budget, probe_work=trial)
+               for count, total in scenarios for work in inputs.values()]
         if not all(isfinite(value) for value in net):
             continue
         # Even a free suffix and a separate choice for the prefix must
@@ -473,6 +482,7 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
         wins = [exp(-total) * (1 + total) if count == 2 else exp(-total)
                 for count, total in scenarios]
         scores[key] = dict(launch_seconds=wall, net_seconds=net, full_domain_net_seconds=optimistic,
+                           probe_inputs=matched[-1], probe_anchor_seconds=trial, remaining_inputs=inputs,
                            late_reversal=reversal, win_probability=wins, block_ratios=[before, now],
                            defer=not reversal and optimistic is not None and max(*net, optimistic) <= 0)
     return scores

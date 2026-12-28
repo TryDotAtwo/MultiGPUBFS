@@ -3098,6 +3098,31 @@ def test_capped_comparison_accounts_for_censoring_before_the_next_decision():
     assert _challenger_value(2, 2., 1., 1., 2., 2.) == pytest.approx(-11 / 9)
 
 
+def test_challenger_censoring_depends_on_probe_not_production():
+    from math import log
+    from multigpubfs.pilot_value import _challenger_value, rank_challengers
+
+    # With one second for a single wave the completion cutoff remains 1.
+    # Two seconds of production doubles the integral of (1-y) on [0,1]
+    # against the predictive law, leaving the charge 1 + log(2) unchanged.
+    value = _challenger_value(1, 1., 2., 1., 3., 2., probe_work=1.)
+    assert value == pytest.approx(1 - 3 * log(2))
+
+    sizes = [1, 2, 4]
+    rows = [dict(candidate=k, scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                 layer_sizes=sizes, matched_commit_blocks=[1., 2.], wall_seconds=3.)
+            for k in ("a", "b")]
+
+    def score(domain):
+        return rank_challengers(rows, "a", ["b"], sizes, 10., domain=domain)["b"]
+
+    short, long = score(sum(sizes)), score(None)
+    assert short["probe_anchor_seconds"] == long["probe_anchor_seconds"] == 4.
+    assert set(short["remaining_inputs"].values()) == {4.}
+    assert set(long["remaining_inputs"].values()) == {12.}
+    assert rank_challengers(rows, "a", ["b"], sizes, 10., domain=6) == {}
+
+
 def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch):
     from multigpubfs import execution_selection
 
@@ -3120,7 +3145,7 @@ def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch)
     assert result["final_round_skipped"] == "EXTENSION_OUTSIDE_REMAINING_WALL"
     comparison = result["bayesian_challengers"]
     assert comparison["order"] == ["cheap", "expensive"]
-    assert comparison["model"] == "paired_rate_v3"
+    assert comparison["model"] == "paired_rate_v4"
     # Both challengers observed the same pair. Their observation laws
     # agree even though replay costs differ. A reset keeps only block two.
     from math import exp
