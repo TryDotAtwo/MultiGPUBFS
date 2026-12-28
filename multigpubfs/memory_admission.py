@@ -874,20 +874,27 @@ def dense_grouped_prefix_bytes(tile_count):
 def _grouped_dense_prefix_candidate(domain, budgets, capabilities):
     if capabilities.get("bitmap_dense_grouped_prefix_v1") is not True:
         return False
-    # The default owner map is balanced by domain size, but can move the
-    # largest range to any physical rank. Native workspace admission also
-    # accounts for routes, CUB scratch and the optional active-tile index.
-    largest = (domain + len(budgets) - 1) // len(budgets)
-    tiles = (largest + 511) // 512
-    if tiles > (1 << 31) - 1:
-        return False  # Native auto already requires grouping above this bound.
-    planes = 3 * 8 * max(1, (largest + 63) // 64)
-    flat = 8 * (tiles + 1)
-    grouped = dense_grouped_prefix_bytes(tiles)
-    budget = min(budgets)
-    # Native auto already tries grouped when flat cannot fit. Reserve a
-    # separate pilot for a plausible flat control and a meaningful difference.
-    return planes + flat <= budget and flat - grouped >= 1 << 20
+    if not budgets or domain <= 0:
+        return False
+    # Balance by quotient/remainder. The native seed swap can permute
+    # owners. Sorted matching is an optimistic feasibility test over ALL
+    # permutations, not a promise that the actual placement will fit.
+    rows, tail = divmod(domain, len(budgets))
+    required = []
+    savings = 0
+    for rank in range(len(budgets)):
+        count = rows + (rank < tail)
+        tiles = (count + 511) // 512
+        if tiles > (1 << 31) - 1:
+            return False  # The native flat scan requires a signed tile count.
+        planes = 3 * 8 * max(1, (count + 63) // 64)
+        flat = 8 * (tiles + 1)
+        grouped = dense_grouped_prefix_bytes(tiles)
+        required.append(planes + max(flat, grouped))
+        savings += flat - grouped
+    # Positive storage savings qualify a proposal, never a timing win.
+    # Live preflight handles scratch, routes and the actual owner order.
+    return savings > 0 and all(need <= free for need, free in zip(sorted(required), sorted(budgets)))
 
 
 def _native_xor_orbit(graph, capabilities):
