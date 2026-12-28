@@ -59,6 +59,7 @@ def summarize(path):
                         emit("SELECTION", dict(scope=scope, branch=branch,
                              decision={k: v for k, v in data.items() if not isinstance(v, (dict, list))},
                              evidence={k: data.get(k) for k in ("resident_probe_proposal", "compared_seconds", "screening_deferred_candidates",
+                             "opening_contrasts", "opening_transferable_contrasts", "production_replay", "allocated_replay",
                              "experiment_value", "probe_decisions", "certified_replay", "capacity_replans",
                              "screen_plan", "arena_placements", "placement_sources", "placement_windows",
                              "placement_checkpoints", "exchange_contrasts", "pilot_value", "deepen_decision", "hash_storage_proof") if k in data},
