@@ -65,7 +65,11 @@ jobs:
             source="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REUSE_RUN" --jq '.head_sha')"
             [[ "$source" =~ ^[0-9a-f]{40}$ ]]
             git -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin "$source"
-            if git diff --quiet "$source" HEAD -- Cargo.toml Cargo.lock crates cuda; then
+            if ! git diff --quiet "$source" HEAD -- cuda; then
+              # A CLI rebuild would still bundle the old kernels.
+              REUSE_RUN=""
+              REBUILD_CLI=false
+            elif git diff --quiet "$source" HEAD -- Cargo.toml Cargo.lock crates; then
               automatic=true
             else
               REBUILD_CLI=true

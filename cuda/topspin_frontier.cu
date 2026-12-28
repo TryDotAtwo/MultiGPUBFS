@@ -1,5 +1,6 @@
 #define MGBFS_TOPSPIN_BUILD
 #include "topspin_frontier.h"
+#include "launch_resources.cuh"
 
 #include <cuda_runtime.h>
 
@@ -96,6 +97,21 @@ struct Rank {
     using Index = Ring<N, layout>;
     static constexpr bool wide = sizeof(Index) > sizeof(Word);
     int device = 0;
+    // Each rank executes one expansion specialization for this traversal.
+    launch::EndpointResources expansion;
+    struct ExpansionShape {
+        Word compact = 0, compact_active = 0, wide = 0, wide_active = 0;
+        Word blocks = 0;
+    };
+    template<class Kernel>
+    ExpansionShape expansion_shape(Kernel kernel, Word amount) {
+        TOPSPIN_CUDA(launch::kernel_resources(device, expansion, kernel));
+        ExpansionShape shape{};
+        launch::resident_shapes(expansion, amount, shape, false, word_bits);
+        if (!shape.compact) throw std::runtime_error("no legal full-warp expansion grid");
+        shape.blocks = 1 + (amount - 1) / shape.compact;
+        return shape;
+    }
     Index begin = 0, end = 0;
     Word records = 0, capacity = 0;
     uint64_t states = 0, committed_visited = 0;
@@ -313,27 +329,32 @@ struct Rank {
             if constexpr (layout == Layout::dihedral) {
                 static_assert(!Sparse, "dihedral traversal uses a Dense frontier");
                 if (request.blocks.stride) {
-                    expand_dihedral<N, false, TwoBit, true><<<grid(amount), block_size, 0, stream>>>(
+                    const auto shape = expansion_shape(expand_dihedral<N, false, TwoBit, true>, amount);
+                    expand_dihedral<N, false, TwoBit, true><<<shape.blocks, shape.compact, 0, stream>>>(
                         owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, request.blocks);
                 } else if (request.multiset.suffix_count) {
                     if constexpr (N >= 5) {
-                        expand_dihedral<N, true, TwoBit><<<grid(amount), block_size, 0, stream>>>(
+                        const auto shape = expansion_shape(expand_dihedral<N, true, TwoBit>, amount);
+                        expand_dihedral<N, true, TwoBit><<<shape.blocks, shape.compact, 0, stream>>>(
                             owner(), bitmaps[current_bank], offset, amount, *request.rotation, request.multiset, {});
                     }
                 } else {
-                    expand_dihedral<N, false, TwoBit><<<grid(amount), block_size, 0, stream>>>(
+                    const auto shape = expansion_shape(expand_dihedral<N, false, TwoBit>, amount);
+                    expand_dihedral<N, false, TwoBit><<<shape.blocks, shape.compact, 0, stream>>>(
                         owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, {});
                 }
             } else if (request.rotation) {
                 if constexpr (!Sparse && N >= 3 && N <= rotation_degree_limit
                               && !alternating_layout<layout>) {
-                    expand_rotations<N, layout, TwoBit><<<grid(amount), block_size, 0, stream>>>(
+                    const auto shape = expansion_shape(expand_rotations<N, layout, TwoBit>, amount);
+                    expand_rotations<N, layout, TwoBit><<<shape.blocks, shape.compact, 0, stream>>>(
                         owner(), bitmaps[current_bank], offset, amount, *request.rotation);
                 } else {
                     throw std::logic_error("rotation traversal requires a supported Dense rank");
                 }
             } else {
-                expand<N, Sparse, layout, TwoBit><<<grid(amount), block_size, 0, stream>>>(
+                const auto shape = expansion_shape(expand<N, Sparse, layout, TwoBit>, amount);
+                expand<N, Sparse, layout, TwoBit><<<shape.blocks, shape.compact, 0, stream>>>(
                     owner(), bitmaps[current_bank], queues[current_bank], offset, amount, request.k);
             }
             TOPSPIN_CUDA(cudaGetLastError());

@@ -513,16 +513,16 @@ __device__ __forceinline__ Word admit(Owner<N, layout> owner, Ring<N, layout> ri
     }
 }
 
-template<class Count>
+template<Word MaxWarps = block_size / word_bits, class Count>
 __device__ __forceinline__ void add_layer_count(Count count, unsigned long long* total) {
-    __shared__ Count warp_sums[block_size / word_bits];
+    __shared__ Count warp_sums[MaxWarps];
     for (int stride = word_bits / 2; stride; stride /= 2)
         count += __shfl_down_sync(0xffffffffu, count, stride);
     if (threadIdx.x % word_bits == 0) warp_sums[threadIdx.x / word_bits] = count;
     __syncthreads();
     if (threadIdx.x == 0) {
         Count block_sum = 0;
-        for (Count sum : warp_sums) block_sum += sum;
+        for (Word i = 0; i < blockDim.x / word_bits; ++i) block_sum += warp_sums[i];
         if (block_sum) atomicAdd(total, block_sum);
     }
 }
@@ -573,9 +573,10 @@ __device__ __forceinline__ Word adjacent_ring_rank(Word rank, Word position) {
 template<int N, Layout layout, bool Packed>
 __global__ void expand_rotations(Owner<N, layout> owner, const Word* current_bits,
                                 Word offset, Word count, RotationMoves moves) {
-    const Word work = blockIdx.x * block_size + threadIdx.x;
+    const uint64_t lane_index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const Word work = Word(lane_index);
     Word discovered = 0;
-    if (work < count) {
+    if (lane_index < count) {
         Word phases;
         if constexpr (Packed)
             phases = read_packed_color<N>(owner.visited, work + offset, owner.current_color, owner.field_bits);
@@ -629,7 +630,7 @@ __global__ void expand_rotations(Owner<N, layout> owner, const Word* current_bit
             }
         }
     }
-    add_layer_count(discovered, &owner.counts->states);
+    add_layer_count<word_bits>(discovered, &owner.counts->states);
 }
 
 // Decode the oriented representative beginning with 0 and having the smaller
@@ -920,9 +921,10 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
                                 DihedralMultiset multiset, DihedralBlocks blocks) {
     constexpr auto layout = Layout::dihedral;
     using Mask = PhaseMask<2 * N>;
-    const Word thread = blockIdx.x * block_size + threadIdx.x;
+    const uint64_t lane_index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const Word thread = Word(lane_index);
     Word discovered = 0;
-    if (thread < count) {
+    if (lane_index < count) {
         const auto local = offset + thread;
         Mask phases;
         if constexpr (Colored) {
@@ -977,15 +979,16 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
             }
         }
     }
-    add_layer_count(discovered, &owner.counts->states);
+    add_layer_count<word_bits>(discovered, &owner.counts->states);
 }
 
 template<int N, bool Sparse, Layout layout, bool TwoBit = false>
 __global__ void expand(Owner<N, layout> owner, const Word* current_bits,
                        const Record<N, layout>* current_records, Word offset, Word count, Word k) {
-    const Word work = blockIdx.x * block_size + threadIdx.x;
+    const uint64_t lane_index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const Word work = Word(lane_index);
     Word discovered = 0;
-    if (work < count) {
+    if (lane_index < count) {
         Word local = work + offset;
         Word mask;
         if constexpr (Sparse) {
@@ -1019,7 +1022,7 @@ __global__ void expand(Owner<N, layout> owner, const Word* current_bits,
             }
         }
     }
-    add_layer_count(discovered, &owner.counts->states);
+    add_layer_count<word_bits>(discovered, &owner.counts->states);
 }
 
 template<int N, bool Sparse, Layout layout, bool TwoBit = false>
