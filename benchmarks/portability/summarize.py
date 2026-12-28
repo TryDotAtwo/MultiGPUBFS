@@ -67,9 +67,19 @@ def summarize(path):
                         if data.get("candidates"):
                             emit("CATALOGUE", dict(case=name, scope=scope, branch=branch,
                                                    candidates=data["candidates"]))
+                        for offer in data.get("resident_layout_offers") or ():
+                            if not isinstance(offer, dict):
+                                continue
+                            emit("LAYOUT_OFFER", dict(case=name, branch=branch,
+                                 **{k: offer.get(k) for k in ("candidate", "control", "incumbent",
+                                    "probe", "purchased", "reason", "hard_seconds")},
+                                 certified_inputs=(offer.get("remaining_states") or {}).get("path_certified"),
+                                 net_seconds={k: scenario.get("decision_seconds")
+                                              for k, scenario in (offer.get("posteriors") or {}).items()}))
                         emit("SELECTION", dict(scope=scope, branch=branch,
                              decision={k: v for k, v in data.items() if not isinstance(v, (dict, list))},
                              evidence={k: data.get(k) for k in ("resident_probe_proposal", "compared_seconds", "screening_deferred_candidates",
+                             "affine_reachability", "resident_layout_decisions", "coordinate_layout_comparisons",
                              "opening_contrasts", "opening_transferable_contrasts", "production_replay", "allocated_replay",
                              "experiment_value", "probe_decisions", "certified_replay", "capacity_replans",
                              "screen_plan", "arena_placements", "placement_sources", "placement_windows",
