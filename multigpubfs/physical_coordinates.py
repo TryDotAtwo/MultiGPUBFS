@@ -584,6 +584,89 @@ def legacy_layout_work(source):
     return width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
 
 
+def triangular_orbit_size(certificate, *, deadline=None, check=None):
+    """Sufficient full-orbit proof on an already certified prime affine action.
+
+    In triangular order the stabilizer of the zero suffix translates
+    its next digit. A nonzero translation reaches the whole prime field.
+    Finding such a word for every suffix proves transitivity inductively.
+    Failure to find witnesses says nothing about orbit size.
+    """
+    if not isinstance(certificate, dict) or certificate.get("domain_kind") != "invariant-affine-hull":
+        return None
+    p = certificate["prime"]
+    maps, shifts = certificate["move_linear"], certificate["move_deltas"]
+    if not shifts or len(shifts) != len(maps):
+        return None
+    n = len(shifts[0])
+    if not n or certificate["domain"] != p ** n:
+        return None
+    if certificate.get("full_reachable_orbit_certified") is True:
+        return certificate["domain"]
+    budget = _Budget(None, deadline, check)
+    # A common permutation is sufficient. Include already conjugated
+    # bases, including lower triangular ones. Dependency cycles abstain.
+    needed = [set() for _ in range(n)]
+    for matrix in maps:
+        budget.charge(n*n)
+        for i, row in enumerate(matrix):
+            if row[i] != 1:
+                return None
+            needed[i].update(j for j, x in enumerate(row) if x and j != i)
+    order = []
+    while len(order) < n:
+        budget.charge(n*n)
+        layer = [i for i in range(n) if i not in order and not needed[i].difference(order)]
+        if not layer:
+            return None
+        order.extend(layer)
+
+    def mul(a, b):
+        return _product(a, b, p, budget)
+
+    words = {}
+    queue = []
+    def insert(word):
+        for axis in order:
+            x = word[axis][-1]
+            if not x:
+                continue
+            if axis not in words:
+                words[axis] = word
+                queue.append(word)
+                return
+            # Left-compose by positive powers of an existing witness.
+            # Both words fix the previous zero digits.
+            base = words[axis]
+            power = (-x * pow(base[axis][-1], -1, p)) % p
+            while power:
+                if power & 1:
+                    word = mul(base, word)
+                power >>= 1
+                if power:
+                    base = mul(base, base)
+
+    def generators():
+        for m, c in zip(maps, shifts, strict=True):
+            budget.charge(n*n)
+            yield tuple(tuple(row) + (x,) for row, x in zip(m, c, strict=True)) + ((0,)*n + (1,),)
+
+    for g in generators():
+        insert(g)
+        if len(words) == n:
+            return certificate["domain"]
+    # At most n successful insertions. Commute each new pivot with
+    # each generator. Finite invertible actions have positive-word inverses.
+    for h in queue:
+        for g in generators():
+            gh, hg = mul(g, h), mul(h, g)
+            if gh != hg:
+                insert(mul(gh, _inverse(hg, p, budget)))
+                if len(words) == n:
+                    return certificate["domain"]
+    return None
+
+
 def _common_unitriangular(source, local, budget, *, quotient_digits=0, block_form=False, transpose=False):
     """Find a common upper unitriangular basis of the local linear blocks.
 

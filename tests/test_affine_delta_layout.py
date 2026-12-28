@@ -515,6 +515,21 @@ def test_dual_flag_recovers_fixed_line_without_a_trivial_quotient(p):
                 graph.successor(list(state), label))
 
 
+@pytest.mark.parametrize("p", [2, 3, 5])
+def test_triangular_stabilizer_words_distinguish_span_from_reachability(p):
+    from multigpubfs.physical_coordinates import triangular_orbit_size
+
+    # The shear alone, with a shift of y, has an affine hull of size
+    # p^2. Over odd fields its p-th power is identity. A second label
+    # translating y supplies an independent x direction by commutation.
+    proof = dict(domain_kind="invariant-affine-hull", prime=p, domain=p**2,
+                 move_linear=[[[1, 1], [0, 1]]], move_deltas=[[0, 1]])
+    assert triangular_orbit_size(proof) is None
+    proof["move_linear"].append([[1, 0], [0, 1]])
+    proof["move_deltas"].append([0, 1])
+    assert triangular_orbit_size(proof) == p**2
+
+
 def test_common_flag_rejects_whole_space_stable_image():
     graph = _actions(2, 5)
     source = compile_matrix_coordinates(graph, precompress=False)

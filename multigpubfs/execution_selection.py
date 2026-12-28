@@ -4016,6 +4016,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     work_proof = {k: cpu[k] for k in ("certified_reachable_states", "certified_diameter_bound") if k in cpu}
     if cpu_full:
         work_proof.update(certified_reachable_states=sum(known), certified_layer_count=len(known))
+    affine_proof_pending = bool(recipes) and not work_proof
     stamps = {}
     runnable = set()
     baseline_refusal = None
@@ -4616,6 +4617,35 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     work_proof["certified_reachable_states"] = count
                     for prior in reports.values():
                         prior.update(work_proof)
+            if affine_proof_pending and reports and not work_proof and not complete:
+                # Spend proof time only once there are measured alternatives.
+                # The canonical and conjugate programs describe one graph.
+                affine_proof_pending = False
+                from .physical_coordinates import triangular_orbit_size
+                from .affine_coordinates import AffineBudgetExceeded
+                checked = set()
+                for key, recipe in recipes.items():
+                    cert = recipe.get("coordinate_certificate") or {}
+                    if cert.get("domain_kind") != "invariant-affine-hull":
+                        continue
+                    token = recipe.get("coordinate_request_digest") or id(cert)
+                    if token in checked:
+                        continue
+                    checked.add(token)
+                    try:
+                        exact = triangular_orbit_size(cert, deadline=deadline)
+                    except AffineBudgetExceeded:
+                        break
+                    if exact is None:
+                        continue
+                    if exact < sum(sizes):
+                        raise RuntimeError("AFFINE_REACHABILITY_MISMATCH")
+                    evidence["affine_reachability"] = dict(candidate=key, states=exact,
+                                                           proof="TRIANGULAR_STABILIZER_TRANSLATIONS")
+                    work_proof["certified_reachable_states"] = exact
+                    for prior in reports.values():
+                        prior.update(work_proof)
+                    break
             attempt.update(work_proof)
             allocation = report.get("orbit_full_domain_allocation")
             if (isinstance(allocation, dict) and allocation.get("scope") == "FIXED_DEVICE_ARENAS"
