@@ -137,6 +137,12 @@ def test_replay_prices_setup_and_can_switch_with_remaining_work():
     rows["quick_start"]["certified_reachable_states"] = 1000
     assert choose()["remaining_inputs"] == 998
     assert choose()["selected"] == "quick_kernel"
+    rows["quick_start"]["certified_layer_count"] = 12
+    assert choose()["remaining_layers"] == 10
+    assert choose()["layer_model"] == "CERTIFIED_LAYERS"
+    rows["quick_start"]["certified_layer_count"] = 3
+    assert choose() is None
+    del rows["quick_start"]["certified_layer_count"]
     rows["quick_kernel"]["certified_reachable_states"] = 999
     assert choose() is None
     for row in rows.values():

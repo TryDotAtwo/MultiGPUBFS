@@ -4001,6 +4001,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     }
     observed = []
     reports = {}
+    # Reachability belongs to this graph and start, never to the
+    # representation's allocation. Keep it across changes of layout.
+    work_proof = {}
+    if cpu_full:
+        work_proof.update(certified_reachable_states=sum(known), certified_layer_count=len(known))
     stamps = {}
     runnable = set()
     baseline_refusal = None
@@ -4590,6 +4595,18 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             for prior_sizes, previous_complete in observed:
                 _check_prefix(sizes, complete, prior_sizes, previous_complete)
             observed.append((sizes, complete))
+            count = report.get("orbit_reachable_states")
+            if count is not None and report.get("graph_digest") == graph.digest():
+                domain = report.get("topspin_rank_domain")
+                if (type(count) is not int or type(domain) is not int or not sum(sizes) <= count <= domain
+                        or count != work_proof.get("certified_reachable_states", count)
+                        or complete and sum(sizes) != count):
+                    raise RuntimeError("ORBIT_REACHABILITY_MISMATCH")
+                if not work_proof:
+                    work_proof["certified_reachable_states"] = count
+                    for prior in reports.values():
+                        prior.update(work_proof)
+            attempt.update(work_proof)
             allocation = report.get("orbit_full_domain_allocation")
             if (isinstance(allocation, dict) and allocation.get("scope") == "FIXED_DEVICE_ARENAS"
                     and (report.get("orbit_full_domain_certified") is True or
@@ -4598,12 +4615,6 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     and type(allocation.get("domain")) is int and allocation["domain"] >= sum(sizes)
                     and allocation.get("allocated_bytes_by_rank") and allocation.get("owner_ends")):
                 attempt["fixed_domain"] = allocation
-                # Allocation alone is an upper bound. Only an independent
-                # reachability certificate on this graph fixes the work.
-                if (report.get("orbit_full_domain_certified") is True
-                        and report.get("orbit_reachable_states") == allocation["domain"]
-                        and report.get("graph_digest") == graph.digest()):
-                    attempt["certified_reachable_states"] = allocation["domain"]
             if report.get("live_decision"):
                 attempt["live_decision"] = report["live_decision"]
             if live_domain:
