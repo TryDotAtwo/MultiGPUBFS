@@ -4179,6 +4179,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         order = list(order)
     if getattr(launch, "placement_sources", None):
         order = list(order)
+    exchange_started = None
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             forecast = None
@@ -4303,12 +4304,22 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         and not product_screen and not pull_cohort and not cpu_full
                         and getattr(launch, "placement_sources", None)
                         and _matched_opening(base, order[:index], screen_controls, reports)):
+                    # All optional merges compete for the same single
+                    # production replay. A timeout consumes real wall and
+                    # cannot renew the original acquisition allowance.
+                    if exchange_started is None:
+                        exchange_started = monotonic()
                     contrast_offer = _exchange_contrast(
                         order[index:], launch.placement_sources, launch.cost_groups, evidence["attempts"],
                         reports, stamps, screen_controls, portfolio_domain_floor, deadline - monotonic(),
                         programs=getattr(launch, "placement_programs", None),
                         peer_snapshot=getattr(launch, "placement_peers", None),
                         matched=reports[base]["layer_sizes"])
+                    if contrast_offer:
+                        now = monotonic()
+                        if not _charge_merge_search(contrast_offer, now - exchange_started):
+                            stop = dict(reason="MERGE_SEARCH_BUDGET_SPENT", **contrast_offer)
+                            contrast_offer = None
                     if contrast_offer:
                         candidate = contrast_offer["candidate"]
                         order.insert(index, order.pop(order.index(candidate, index)))
@@ -6296,6 +6307,19 @@ def _staging_design(before, ends, alternatives, groups, report, design, peer_sna
                                       minimum_staged_bytes=best, alternatives=len(costs),
                                       retained_span=retained)
     return key
+
+
+def _charge_merge_search(offer, elapsed):
+    """One search and one replay, both priced against a single incumbent.
+
+    Before knowing the winner the most expensive measured prefix could
+    consume the entire search window. Reserve its replay at the same price.
+    Repricing may change the envelope but never refunds prior experiments.
+    """
+    ceiling = offer["budget_seconds"]
+    offer.update(search_ceiling_seconds=ceiling, search_elapsed_seconds=elapsed,
+                 budget_seconds=max(0., ceiling - elapsed))
+    return offer["budget_seconds"] > 0
 
 
 def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, controls, domain, seconds,

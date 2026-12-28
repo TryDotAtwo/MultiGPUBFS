@@ -7452,3 +7452,17 @@ def test_exchange_witness_respects_native_peer_direction_and_tile_mode(width):
     result = offer()
     assert result["candidate"] == "other"
     assert result["merge_design"]["physical_witness"]["staged_payload_bytes"]["peer_bytes"] == 0
+
+
+def test_exchange_search_cannot_reuse_one_replay_saving_after_a_timeout():
+    from multigpubfs.execution_selection import _charge_merge_search
+
+    def price(ceiling, elapsed):
+        offer = dict(budget_seconds=ceiling)
+        allowed = _charge_merge_search(offer, elapsed)
+        return allowed, offer["budget_seconds"]
+
+    assert price(4, 1) == (True, 3)
+    assert price(4, 4) == (False, 0)
+    assert price(4, 5) == (False, 0)
+    assert price(7, 5) == (True, 2)
