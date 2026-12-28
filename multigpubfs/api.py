@@ -1859,7 +1859,7 @@ class BfsSession:
                             preflight_options = {"geometry_by_arm": geometry_by_arm} if geometry_by_arm else {}
                             # The graph-plan pass already has the real HASH row width and all devices.
                             # No extra admission or allocation is needed for this upper bound.
-                            if (time_for_probe and not save_all_states and self._tune == "auto" and dense_recipes
+                            if (time_for_probe and not save_all_states and self._tune == "auto" and (dense_recipes or rotations)
                                     and registry is None and not explicit_frontier_environment(env)
                                     and "current" in remaining and configurations["current"].memory.backend == "segmented24"
                                     and (preset == "balanced" or capabilities.get("graph_profile_hash_footprint_v1") is True)

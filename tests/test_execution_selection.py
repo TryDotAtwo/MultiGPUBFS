@@ -6837,3 +6837,24 @@ def test_repeat_timing_cannot_translate_memory_drift_to_seconds():
     row = dict(physical_baseline_bytes_by_rank=[100, 200])
     assert _same_trial_context(row, dict(row))
     assert not _same_trial_context(row, dict(physical_baseline_bytes_by_rank=[100, 201]))
+
+
+def test_resident_probe_needs_reachability_and_each_rank_floor():
+    from multigpubfs.execution_selection import _resident_probe
+
+    spec = dict(mode="dense", rotation_full_domain=True, rank_domain=105, n=5,
+                rotation_moves=[(), (), ()], rotation_shifts=1)
+    requests = {"a": spec, "b": dict(spec, rotation_shifts=2)}
+    live = [{"free_bytes": 10000}, {"free_bytes": 10000}]
+
+    def propose(ceiling=104, controls=None):
+        return _resident_probe(requests, requests, live, {"optimistic_rows": ceiling}, controls or {})
+
+    winner = propose()
+    assert winner["candidate"] == "b" and winner["off_ring_edges"] == 105
+    assert propose(controls={"b": ["a"]})["candidate"] == "a"
+    assert propose(105) is None
+    requests["b"]["rotation_full_domain"] = False
+    assert propose()["candidate"] == "a"
+    live[1]["free_bytes"] = winner["arena_floor_bytes_by_rank"][1] - 1
+    assert propose() is None

@@ -6942,8 +6942,66 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
                           seconds=initial_seconds + (monotonic() - start))
 
 
+def _resident_probe(candidates, requests, inventory, storage, controls):
+    """Price a first *measurement*, never certify an allocation or reject HASH.
+
+    A full append-only history cannot fit above optimistic_rows. Rolling
+    banks may still fit. Prefer a probe that can also settle fixed storage
+    and completion, using the native uniform partition and arena floor.
+    """
+    from ._topspin import _resident_floor, _ORBIT_MODES
+
+    if not inventory or not storage or type(storage.get("optimistic_rows")) is not int:
+        return None
+    budgets = []
+    for row in inventory:
+        free, reserve = row.get("free_bytes"), row.get("additional_reserve_bytes", 0)
+        if type(free) is not int or type(reserve) is not int or not 0 <= reserve < free:
+            return None
+        budgets.append(free - reserve)
+    proposals = []
+    for key in candidates:
+        spec = requests.get(key) or {}
+        domain, period = spec.get("rank_domain"), spec.get("n")
+        moves, local = spec.get("rotation_moves"), spec.get("rotation_shifts")
+        bits = spec.get("orbit_storage_bits", 3)
+        if (controls.get(key) or spec.get("mode") != "dense" or spec.get("rotation_full_domain") is not True
+                or "owner_ends" in spec or "arena" in spec or spec.get("orbit_kind") == "dihedral"
+                or type(period) is not int or period <= 0 or type(domain) is not int or domain % period
+                or domain <= storage["optimistic_rows"] or bits not in _ORBIT_MODES
+                or not moves or type(local) is not int or not 0 < local <= len(moves)):
+            continue
+        rings, world = domain // period, len(budgets)
+        planes, slots = (3, 32) if bits == 3 else (1, 32 // (3 if bits == "packed3" else bits))
+        floors = []
+        for rank in range(world):
+            states = ((rank + 1) * rings // world - rank * rings // world) * period
+            floors.append(_resident_floor(4 * planes * ((states + slots - 1) // slots), states))
+        if all(n <= budget for n, budget in zip(floors, budgets)):
+            proposals.append(dict(candidate=key, domain=domain, arena_floor_bytes_by_rank=floors,
+                                  off_ring_edges=domain * (len(moves) - local),
+                                  append_only_row_ceiling=storage["optimistic_rows"]))
+    # Same reachability contract. Fewer off-ring edges means fewer generic
+    # transitions, not necessarily less time. Retain catalogue ties.
+    return min(proposals, key=lambda row: row["off_ring_edges"], default=None)
+
+
 def choose_execution(graph, candidates, preset, deadline, launch, *, allow_route_batch=False, **options):
+    proposal = None
+    if (preset == "balanced" and not options.get("save_all_states") and not options.get("admitted_fallback")
+            and options.get("first_probe") is None and options.get("pilot_depth") is None
+            and options.get("capture_counts") is not None and options.get("retained_counts") is not None
+            and options.get("fixed_orbits") and getattr(launch, "rotation_choices", None)):
+        candidates = tuple(candidates)
+        proposal = _resident_probe(
+            [k for k in candidates if k in options["fixed_orbits"]], launch.rotation_choices,
+            options.get("capacity_inventory"), options.get("reference_storage"),
+            _comparison_controls(candidates, excluded=options.get("excluded")))
+        if proposal:
+            options["first_probe"] = proposal["candidate"]
     selected, evidence = _choose_execution_rounds(graph, candidates, preset, deadline, launch, **options)
+    if proposal:
+        evidence["resident_probe_proposal"] = proposal
     if (allow_route_batch and preset == "balanced" and not options.get("save_all_states")
             and options.get("hash_stop_supported") and options.get("reference_storage")
             and evidence.get("final_round_skipped") == "HASH_STORAGE_LOWER_BOUND"):
