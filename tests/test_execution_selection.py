@@ -7011,3 +7011,19 @@ def test_optional_placement_preserves_measured_control_complete_replay():
     assert window["replay_candidates"] == ["base", "control"]
     assert window["available_seconds"] == 3.
     assert _placement_window("base", "new", list(rows), controls, rows, 5.)["available_seconds"] == 0.
+
+
+def test_exchange_contrast_prices_only_measured_work_and_requires_real_traffic():
+    from multigpubfs.execution_selection import _exchange_contrast
+
+    row = dict(candidate="source", scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+               layer_sizes=[1, 3, 6], wall_seconds=5., orbit_execution={"devices": [7, 2]},
+               fixed_domain={"domain": 10}, sent_bytes=12)
+    def quote(attempts):
+        return _exchange_contrast(["one", "other"], {"one": "source", "other": "source"},
+                                  {"one": ("library", (7,)), "other": ("library", (2,))},
+                                  attempts, {"source": row}, {"source": [0., 1., 4.]}, {}, None, 20.)
+    assert quote([row])["budget_seconds"] == (5. + 6.) / 2
+    assert quote([row, {"candidate": "one"}]) is None
+    row["sent_bytes"] = 0
+    assert quote([row]) is None

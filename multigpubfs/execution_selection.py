@@ -4183,6 +4183,20 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             if buy["decision"] == "PRODUCTIVE_PROBE":
                                 stop = dict(reason="BUY_DEEPER_OBSERVATION", group=list(group),
                                             next=fresh[0], after=index)
+                if (stop and stop["reason"] == "RESERVE_MEASURED_FINAL_ROUND"
+                        and adaptive_cold_screen and not completed_pilots and not fixed_trial
+                        and not product_screen and not pull_cohort and not cpu_full
+                        and getattr(launch, "placement_sources", None)
+                        and _matched_opening(base, order[:index], screen_controls, reports)):
+                    contrast_offer = _exchange_contrast(
+                        order[index:], launch.placement_sources, launch.cost_groups, evidence["attempts"],
+                        reports, stamps, screen_controls, portfolio_domain_floor, deadline - monotonic())
+                    if contrast_offer:
+                        candidate = contrast_offer["candidate"]
+                        order.insert(index, order.pop(order.index(candidate, index)))
+                        offer = contrast_offer["budget_seconds"]
+                        evidence.setdefault("exchange_contrasts", []).append(contrast_offer)
+                        stop = None
                 # Check the actual next arm after all forecast-driven reordering.
                 # Unknown cold cost does not make the measured fallback free.
                 if (stop is None and adaptive_cold_screen and not completed_pilots
@@ -5901,6 +5915,65 @@ def _replay_opportunity(rows, domains, *, winner=None, matched=None, stamps=None
     price = min(r["wall_seconds"] for r in rows)
     return dict(model="CONDITIONAL_FULL_DOMAIN", anchor=key, expanded=expanded, domain=domain,
                 suffix_seconds=[pooled, reset], avoidable_seconds=forecast, low_wall_seconds=price)
+
+
+def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, controls, domain, seconds):
+    """Price the first observed crossing from positive traffic to no inter-device traffic.
+
+    No timing distribution is identified for a new worker set. Estimate only
+    the incumbent's remaining replay from its own committed intervals. For
+    a nonproductive observation both the trial and a fresh production call
+    must pay for the same prefix. Even a free suffix cannot recover more.
+    This is a conditional acquisition ceiling, not a predicted speedup.
+    """
+    from .pilot_value import _remaining_work_samples
+    from math import fsum
+
+    if not sources or not groups or seconds <= 0:
+        return None
+    attempted = {row["candidate"] for row in attempts}
+    covered = {sources[k] for k in attempted if k in sources and len(groups[k][1]) == 1}
+    choices = {}
+    for k in pending:
+        source = sources.get(k)
+        if (source is None or source in covered or source not in reports or controls.get(k)
+                or k not in groups or len(groups[k][1]) != 1):
+            continue
+        row = reports[source]
+        observed = (row.get("orbit_execution") or {}).get("devices") or ()
+        if (len(observed) <= 1 or groups[k][1][0] not in observed or not row.get("sent_bytes")
+                or row["sent_bytes"] <= 0 or not row.get("fixed_domain")):
+            continue
+        choices.setdefault(source, k)
+    if not choices:
+        return None
+    forecasts = {}
+    domain = min([reports[k]["fixed_domain"]["domain"] for k in choices] + ([domain] if domain else []))
+    for k, row in reports.items():
+        sizes, ts = row.get("layer_sizes"), stamps.get(k)
+        if (row.get("scope") != "MATCHED_PREFIX" or row.get("reason") != "PROFILE_LAYER_LIMIT"
+                or not sizes or len(sizes) < 3 or not ts or len(ts) != len(sizes)
+                or not _seconds(row.get("wall_seconds")) or row.get("comparison_excluded")
+                or row.get("capacity_stop") or not 0 < ts[-1] - ts[0] <= row["wall_seconds"]):
+            continue
+        if domain is not None and domain < sum(sizes):
+            return None
+        paths = _remaining_work_samples(sizes, domain - sum(sizes[:-1]))
+        work = min(fsum(paths.values()) / len(paths), next(reversed(paths.values())))
+        rates = [(ts[-1] - ts[i]) / sum(sizes[i:-1]) for i in (0, (len(sizes)-1)//2)]
+        if min(rates) > 0:
+            forecasts[k] = row["wall_seconds"] + work * min(rates)
+    if not forecasts:
+        return None
+    leader = min(forecasts, key=forecasts.get)
+    if leader not in choices:
+        return None
+    cap = min(seconds, forecasts[leader] / 2)
+    if cap <= 0 or not isfinite(cap):
+        return None
+    return dict(candidate=choices[leader], source=leader, budget_seconds=cap,
+                source_sent_bytes=reports[leader]["sent_bytes"], replay_seconds=forecasts[leader],
+                model="CONDITIONAL_TWO_PREFIX_BREAK_EVEN", target_rate="UNOBSERVED")
 
 
 def _placement_window(base, candidate, attempted, controls, reports, seconds):

@@ -61,7 +61,7 @@ def summarize(path):
                              evidence={k: data.get(k) for k in ("resident_probe_proposal", "compared_seconds", "screening_deferred_candidates",
                              "experiment_value", "probe_decisions", "certified_replay", "capacity_replans",
                              "screen_plan", "arena_placements", "placement_sources", "placement_windows",
-                             "placement_checkpoints", "pilot_value", "deepen_decision", "hash_storage_proof") if k in data},
+                             "placement_checkpoints", "exchange_contrasts", "pilot_value", "deepen_decision", "hash_storage_proof") if k in data},
                              attempts=[{k: v for k, v in a.items() if not isinstance(v, (dict, list))}
                                        for a in data.get("attempts") or () if isinstance(a, dict)]))
             for rank in row.get("segment_memory_by_rank") or [row.get("segment_memory")]:
