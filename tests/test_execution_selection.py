@@ -7060,3 +7060,18 @@ def test_exchange_coarsening_keeps_every_local_transition_local():
     assert _coarser_owners(owners, 3, spec) is None
     assert _coarser_owners(owners, 2, {"owner_ends": [9, 12]}) == (9, 12)
     assert _coarser_owners(owners, 2, {"owner_ends": [7, 12]}) is None
+
+
+def test_measured_subset_can_anchor_a_further_owner_merge():
+    from multigpubfs.execution_selection import _exchange_contrast
+
+    sizes = [1, 3, 6]
+    row = dict(candidate="subset", scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+               layer_sizes=sizes, wall_seconds=5., orbit_execution={"devices": [9, 7, 2, 1]},
+               fixed_domain={"domain": 12, "owner_ends": [3, 6, 9, 12]}, sent_bytes=12)
+    offer = _exchange_contrast(
+        ["pair"], {"subset": "original", "pair": "original"}, {"pair": ("library", (7, 2))},
+        [row], {"subset": row}, {"subset": [0., 1., 4.]}, {}, None, 20.,
+        programs={"pair": {"owner_ends": [6, 12]}}, matched=sizes)
+    assert offer["source"] == "subset"
+    assert offer["proposed_owner_ends"] == [6, 12]

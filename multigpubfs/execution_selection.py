@@ -4193,7 +4193,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     contrast_offer = _exchange_contrast(
                         order[index:], launch.placement_sources, launch.cost_groups, evidence["attempts"],
                         reports, stamps, screen_controls, portfolio_domain_floor, deadline - monotonic(),
-                        programs=getattr(launch, "placement_programs", None))
+                        programs=getattr(launch, "placement_programs", None),
+                        matched=reports[base]["layer_sizes"])
                     if contrast_offer:
                         candidate = contrast_offer["candidate"]
                         order.insert(index, order.pop(order.index(candidate, index)))
@@ -5975,7 +5976,7 @@ def _coarser_owners(before, width, program):
 
 
 def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, controls, domain, seconds,
-                       *, programs=None):
+                       *, programs=None, matched=None):
     """Price a strict coarsening of a measured placement with positive traffic.
 
     No timing distribution is identified for a new worker set. Estimate only
@@ -5990,38 +5991,39 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
         return None
     attempted = {row["candidate"] for row in attempts}
     programs = programs or {}
+    # Any actually measured member of a program family can be the
+    # anchor, including a subset picked by the opening design.
+    observations = {}
+    measured_cuts = set()
+    for key, row in reports.items():
+        if (matched is not None and row.get("layer_sizes") != matched
+                or row.get("scope") != "MATCHED_PREFIX" or row.get("comparison_excluded")
+                or row.get("capacity_stop") or not row.get("fixed_domain")):
+            continue
+        family = sources.get(key, key)
+        before = tuple(row["fixed_domain"].get("owner_ends") or ())
+        measured_cuts.add((family, before))
+        devices = (row.get("orbit_execution") or {}).get("devices") or ()
+        if (len(before) == len(devices) and row.get("sent_bytes", 0) > 0
+                and _timed(row, stamps.get(key))):
+            observations.setdefault(family, []).append((key, before, set(devices)))
     choices = {}
     targets = {}
     for k in pending:
-        source = sources.get(k)
-        if (source is None or k in attempted or source not in reports or controls.get(k)
-                or k not in groups):
+        family = sources.get(k)
+        if family not in observations or k in attempted or controls.get(k) or k not in groups:
             continue
-        row = reports[source]
-        observed = (row.get("orbit_execution") or {}).get("devices") or ()
         devices = groups[k][1]
-        if (not set(devices) <= set(observed) or not row.get("sent_bytes")
-                or row["sent_bytes"] <= 0 or not row.get("fixed_domain")):
-            continue
-        before = row["fixed_domain"].get("owner_ends", ())
-        if len(before) != len(observed):
-            continue
-        ends = _coarser_owners(before, len(devices), programs.get(k))
-        if not ends:
-            continue
-        # Prefer the largest change of partition for the initial contrast.
-        # Count neither duplicate programs nor device names as extra axes.
-        if source not in targets or len(ends) < len(targets[source]):
-            choices[source], targets[source] = k, ends
-    for k in attempted:
-        source = sources.get(k)
-        if source not in choices or k not in reports:
-            continue
-        row = reports[k]
-        actual = (row.get("fixed_domain") or {}).get("owner_ends") or ()
-        if (row.get("scope") == "MATCHED_PREFIX" and not row.get("comparison_excluded")
-                and tuple(actual) == targets[source]):
-            del choices[source]
+        for source, before, observed in observations[family]:
+            if not set(devices) <= observed:
+                continue
+            ends = _coarser_owners(before, len(devices), programs.get(k))
+            if not ends:
+                continue
+            if source not in targets or len(ends) < len(targets[source]):
+                choices[source], targets[source] = k, ends
+    choices = {source: k for source, k in choices.items()
+               if (sources[k], targets[source]) not in measured_cuts}
     if not choices:
         return None
     # Use the same conditional posterior as the execution choice. A
