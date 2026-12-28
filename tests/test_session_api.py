@@ -3455,3 +3455,31 @@ def test_count_only_auto_pins_compatible_capacity_subset(monkeypatch, tmp_path):
     with open_session(gpus=2, output_root=tmp_path) as session:
         monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: ("other", {}))
         assert session._native_devices("native", {}) == (0, 1)
+
+
+def test_auto_count_prefers_direct_peers_within_capacity_floor(monkeypatch, tmp_path):
+    import ctypes as ct
+    from types import SimpleNamespace
+    from multigpubfs import gpu_memory
+
+    class Driver:
+        def cuDeviceCanAccessPeer(self, output, source, target):
+            # Device handles differ from the visible ordinals.
+            direct = {(10, 11), (11, 12), (12, 11), (10, 13), (13, 10)}
+            ct.cast(output, ct.POINTER(ct.c_int))[0] = int((source, target) in direct)
+            return 0
+
+    def snapshot(available, env, discovery):
+        discovery.update(driver=Driver(), devices=[10, 11, 12, 13])
+        return (12, 10, 10, 8)
+
+    monkeypatch.delenv("MGBFS_EXECUTABLE", raising=False)
+    monkeypatch.setattr(gpu_memory, "_visible_free_bytes", snapshot)
+    monkeypatch.setattr(api, "native_query", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="4"))
+    monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: ("native", {}))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        assert session._native_devices(*session._native_runtime()) == (1, 2)
+    with open_session(devices=(3, 0), output_root=tmp_path) as session:
+        assert session._native_devices(*session._native_runtime()) == (3, 0)
+    monkeypatch.setattr(Driver, "cuDeviceCanAccessPeer", lambda *args: 1)
+    assert gpu_memory.capacity_subset(4, 2, {}) == (0, 1)

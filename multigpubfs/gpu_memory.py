@@ -70,8 +70,8 @@ def _physical_handles(nvml, pci_ids):
     return handles
 
 
-def _visible_free_bytes(available, env):
-    """A single CUDA-ordinal snapshot, only for interchangeable CUDA images."""
+def _visible_free_bytes(available, env, discovery=None):
+    """Bind live free memory and optional peer discovery to the same CUDA ordinals."""
     if (any(env.get(k) != os.environ.get(k) for k in _VISIBILITY)
             or os.environ.get("NVML_MPS_DEVICE_ENUMERATION") == "1"):
         return None
@@ -81,14 +81,16 @@ def _visible_free_bytes(available, env):
     _call(driver, "cuDeviceGetCount", ct.byref(count))
     if count.value != available:
         return None
-    pci_ids, capabilities = [], set()
+    pci_ids, devices = [], []
     for ordinal in range(available):
         device, pci = _cuda_device_pci(driver, ordinal)
         major, minor = ct.c_int(), ct.c_int()
         _call(driver, "cuDeviceComputeCapability", ct.byref(major), ct.byref(minor), device)
-        capabilities.add((major.value, minor.value))
+        if major.value <= 0:
+            return None
+        devices.append(device)
         pci_ids.append(pci)
-    if len(capabilities) != 1 or major.value <= 0 or len(set(pci_ids)) != available:
+    if len(set(pci_ids)) != available:
         return None
     nvml = ct.CDLL("libnvidia-ml.so.1")
     _call(nvml, "nvmlInit_v2")
@@ -100,24 +102,78 @@ def _visible_free_bytes(available, env):
             if not info.total or info.free > info.total or info.used > info.total - info.free:
                 return None
             free.append(info.free)
+        if discovery is not None:
+            discovery.update(driver=driver, devices=devices)
         return tuple(free)
     finally:
         _call(nvml, "nvmlShutdown")
 
 
-def capacity_subset(available, requested, env):
-    """Maximize the minimum observed free capacity, preserving ordinal order.
+def _peer_subset(free, requested, eligible, baseline, driver, devices):
+    """Compare directed peer reachability without assuming a bandwidth.
 
-    Taking the largest values also maximizes each remaining order statistic.
-    A tie stays in CUDA order. Native admission still owns feasibility.
+    Include the capacity incumbent. Grow one group from every eligible
+    seed by adding the most connected remaining rank. This is exact for
+    a pair, a polynomial proposal for larger groups. No probe enables
+    peer access or allocates device storage.
     """
+    edges = {}
+    for i in eligible:
+        for j in eligible:
+            if i == j:
+                continue
+            access = ct.c_int()
+            _call(driver, "cuDeviceCanAccessPeer", ct.byref(access), devices[i], devices[j])
+            if access.value not in (0, 1):
+                return baseline
+            edges[i, j] = access.value
+    if len(set(edges.values())) == 1:
+        return baseline
+
+    def score(group):
+        links = sum(edges[i, j] for i in group for j in group if i != j)
+        return links, sorted(free[i] for i in group), tuple(-i for i in group)
+
+    best = baseline
+    for seed in eligible:
+        group = [seed]
+        connected = dict.fromkeys(eligible, 0)
+        while len(group) < requested:
+            i = group[-1]
+            del connected[i]
+            for j in connected:
+                connected[j] += edges[i, j] + edges[j, i]
+            group.append(max(connected, key=lambda j: (connected[j], free[j], -j)))
+        proposal = tuple(sorted(group))
+        if score(proposal) > score(best):
+            best = proposal
+    return best
+
+
+def capacity_subset(available, requested, env):
+    """Maximize minimum free memory, then seek direct peer paths.
+
+    The session verifies the proposed subset against the installed
+    runtime before pinning it, including heterogeneous architectures.
+    """
+    discovery = {}
     try:
-        free = _visible_free_bytes(available, env)
+        free = _visible_free_bytes(available, env, discovery)
     except (AttributeError, OSError, RuntimeError, ValueError):
         return None
-    if not free or len(free) != available:
+    if not free or len(free) != available or not 1 <= requested <= available:
         return None
-    return tuple(sorted(sorted(range(available), key=free.__getitem__, reverse=True)[:requested]))
+    ranked = sorted(range(available), key=free.__getitem__, reverse=True)
+    baseline = tuple(sorted(ranked[:requested]))
+    floor = free[ranked[requested - 1]]
+    eligible = [i for i in ranked if free[i] >= floor]
+    if requested == 1 or len(eligible) == requested or not discovery:
+        return baseline
+    try:
+        return _peer_subset(free, requested, eligible, baseline, **discovery)
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        # A partial peer matrix cannot distinguish absent and unknown links.
+        return baseline
 
 
 def _start_sampling(pci_ids, interval):
