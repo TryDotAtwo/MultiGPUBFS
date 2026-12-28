@@ -54,3 +54,24 @@ def test_joint_next_wave_uses_single_known_input_and_prices_the_whole_contrast()
     assert quote({}, sum(sizes)) is None
     screen["attempts"][1]["reason"] = "DEADLINE"
     assert quote({}) is None
+
+
+def test_owner_offer_uses_one_action_before_future_frontier_is_known():
+    from math import isclose
+    from multigpubfs.pilot_value import ownership_probe_value
+
+    sizes = [1, 2, 4, 8, 16]
+    # Short prefix favors the first plan, long suffix the second.
+    measured = [("cheap_setup", sizes, [0., 1., 3., 7., 15.], 15.),
+                ("cheap_work", sizes, [0., .5, 1.5, 3.5, 7.5], 30.)]
+    offer = ownership_probe_value(measured, 1000, 200.)
+    assert offer["incumbent"] == "cheap_work"
+    assert offer["switch_pace_cutoff"] == .5
+    for model in offer["posteriors"].values():
+        net = model["net_seconds"]
+        # A fixed action has affine savings, even across the crossing.
+        work = offer["remaining_states"]
+        slopes = [(net[k] - net["frontier"]) / (n - work["frontier"])
+                  for k, n in work.items() if n > work["frontier"]]
+        assert slopes and all(isclose(v, slopes[0]) for v in slopes)
+    assert ownership_probe_value(measured[::-1], 1000, 200.)["incumbent"] == "cheap_work"

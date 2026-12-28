@@ -705,17 +705,37 @@ def ownership_probe_value(observations, domain, budget):
     overhead = max(setup for _, _, _, setup in data)
     result = dict(observations=[v[0] for v in data], expanded=expanded, split=split,
                   remaining_states=horizons, overhead_seconds=overhead, hard_seconds=budget,
-                  model="OWNER_MAP_PREDICTIVE_V1", calibration="CONDITIONAL_EXCHANGEABILITY")
+                  model="OWNER_MAP_PREDICTIVE_V2", calibration="CONDITIONAL_EXCHANGEABILITY")
     if overhead >= budget:
         return dict(result, probe=False, reason="NO_TIME_AFTER_OBSERVED_OVERHEAD")
     limit = (budget - overhead) / expanded
-    details = {}
+    # A placement decision precedes both the future frontier and the
+    # choice of timing model. Costs are affine in remaining work, so the
+    # mean of each predictive work model suffices for a fixed action.
+    work_models = (fsum(paths.values()) / len(paths), next(reversed(paths.values())))
+    models = {}
     for name, reset in (("pooled", False), ("reset", True)):
         rates = []
         for key, t, wall, _ in data:
             early, late = (t[split] - t[0]) / left, (t[-1] - t[split]) / right
             rates.append((wall, late if reset else (t[-1] - t[0]) / expanded,
                           (late,) if reset else (early, late)))
+        models[name] = rates
+    # No odds between models. Pick one measured fallback minimizing the
+    # largest expected regret. The challenger must clear one observable
+    # pace cutoff across these same models, including its production replay.
+    forecasts = [(n, [wall + pace * n for wall, pace, _ in rates])
+                 for rates in models.values() for n in work_models]
+    minima = [min(costs) for _, costs in forecasts]
+    def regret(i):
+        return max(costs[i] - best for (_, costs), best in zip(forecasts, minima))
+    chosen = min(range(len(data)), key=regret)
+    cap = max(0., min(limit, *((costs[chosen] - overhead) / (expanded + n)
+                              for n, costs in forecasts)))
+    result.update(incumbent=data[chosen][0], incumbent_max_regret_seconds=regret(chosen),
+                  switch_pace_cutoff=cap)
+    details = {}
+    for name, rates in models.items():
         samples = [v for _, _, block in rates for v in block]
         k, scale = len(samples), fsum(samples)
 
@@ -729,21 +749,20 @@ def ownership_probe_value(observations, domain, budget):
             return -scale * expm1(-(k - 1) * t) / (k - 1)
 
         cost = min(budget, overhead + expanded * truncated(limit))
+        probability = -expm1(-k * log1p(cap / scale))
+        # E[X 1{X <= cap}]. A single switch policy applies even on a
+        # realized path where the chosen alternative turns out slower.
+        moment = truncated(cap) - cap * (1 - probability)
+        wall, pace, _ = rates[chosen]
         net, improve = {}, {}
         for case, remaining in horizons.items():
-            # A fresh production pass owes both its prefix and the work
-            # still to be done. The cheapest measured plan can change with
-            # the horizon. A cancelled challenger cannot improve anything.
-            incumbent = min(wall + pace * remaining for wall, pace, _ in rates)
-            total = expanded + remaining
-            threshold = max(0., (incumbent - overhead) / total)
-            cap = min(limit, threshold)
-            probability = -expm1(-k * log1p(cap / scale))
-            gain = total * max(0., (threshold - cap) * probability + cap - truncated(cap))
+            gain = ((wall + pace * remaining - overhead) * probability
+                    - (expanded + remaining) * moment)
             net[case] = gain - cost
-            improve[case] = probability
+            beneficial = max(0., (wall + pace * remaining - overhead) / (expanded + remaining))
+            improve[case] = -expm1(-k * log1p(min(cap, beneficial) / scale))
         details[name] = dict(observed_blocks=k, scale=scale, expected_trial_seconds=cost,
-                             net_seconds=net, probability_of_better_completed_trial=improve)
+                             net_seconds=net, switch_probability=probability, probability_of_better_completed_trial=improve)
     probe = min(_work_decision(row, paths) for row in details.values()) > 0
     return dict(result, probe=probe, posteriors=details,
                 reason="POSITIVE_OWNER_TRIAL_VALUE" if probe else "NO_ROBUST_OWNER_TRIAL_VALUE")
@@ -835,7 +854,6 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
         data.update(incumbent_wall_seconds=incumbent_wall, restart_cutoff=cutoff)
         if cutoff <= pace_floor:
             return dict(probe=False, reason="RESTART_CANNOT_PAY", observed=data)
-    posteriors = {}
     posteriors = {}
     for name, count, scale in (("pooled", 2, first + last), ("reset", 1, last)):
         # As for ranked challengers, a positive exponential duration with
