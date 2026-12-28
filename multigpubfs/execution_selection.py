@@ -7038,11 +7038,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     cap = pilot_depth if pilot_depth is not None else _PILOT_DEPTH
     screen_depth = cap if has_certified_extension else _observation_depth(
         reference_prefix, cap, degree=graph.generator_count, domain=domain_floor)
-    if (not has_certified_extension and not product_screen
-            and (capture_archive if save_all_states else capture_counts) is not None
-            and cap > screen_depth and _small_action_screen(
-                graph, domain_floor, archive=save_all_states, inventory=capacity_inventory)):
-        screen_depth = cap
+    # Fitting a logical successor wave is a capacity fact, not evidence
+    # that extending every trial to the record limit pays for itself.
+    # Retain any exact completion at the selected depth as usual.
     if not has_certified_extension and pilot_depth is not None and screen_depth == cap:
         # Nothing deeper can be requested. Share the caller's cap across
         # all alternatives once instead of duplicating the same observation.
@@ -7082,7 +7080,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         screening["screen_plan"].update(
             depth_basis=("CALLER_CERTIFIED" if has_certified_extension else
                          "CERTIFIED_WORK_MEDIAN" if reference_prefix.get("stop") == "EXHAUSTED" else
-                         "COLD_COST_RATIO_ENVELOPE" if screen_depth < cap else "CALLER_OR_FITTING_WAVE"),
+                         "COLD_COST_RATIO_ENVELOPE" if reference_prefix.get("layer_sizes") else "NO_PREFIX"),
             degree=graph.generator_count, rank_domain_ceiling=domain_floor,
             reference_layers=len(reference_prefix.get("layer_sizes", [])), allowed_expansions=cap,
             observation_horizon=_PILOT_DEPTH, measurable_candidates=comparable)

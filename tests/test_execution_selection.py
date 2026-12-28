@@ -6575,6 +6575,32 @@ def test_optional_basis_uses_committed_progress_and_paid_startup():
     assert offer() is None
 
 
+def test_memory_headroom_alone_does_not_extend_a_cold_screen(monkeypatch):
+    from multigpubfs import execution_selection as selection
+
+    graph = _binary_graph()
+    prefix = dict(layer_sizes=[1, 1, 2, 4], stop="LIMIT")
+    domain = 1 << 30
+    cap = selection._PILOT_DEPTH
+    expected = selection._observation_depth(prefix, cap, degree=graph.generator_count, domain=domain)
+    assert expected < cap
+
+    class FirstScreen(Exception):
+        pass
+
+    def observe(*args, **kwargs):
+        raise FirstScreen(kwargs["pilot_depth"])
+
+    monkeypatch.setattr(selection, "_compare_execution", observe)
+    for free in (1 << 30, 1 << 40):
+        with pytest.raises(FirstScreen) as first:
+            choose_execution(graph, ("a", "b", "c", "d"), "balanced", monotonic() + 30, None,
+                             reference_prefix=prefix, dense_domains={"a": domain},
+                             capture_counts=lambda *args: None,
+                             capacity_inventory=[dict(free_bytes=free, additional_reserve_bytes=0)])
+        assert first.value.args == (expected,)
+
+
 def test_unknown_work_exposure_follows_reachable_work_and_receipt_cap():
     from multigpubfs.execution_selection import _uncertain_work_depth, _PAIRED_OBSERVATIONS
 
