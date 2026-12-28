@@ -5132,12 +5132,27 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     attempt["layer_sizes"] = list(sizes)
             if resident_control is not None:
                 planes = _fixed_coordinate_planes(report, attempt.get("cyclic_phase_rank"))
-                if (reason != "PROFILE_HASH_FOOTPRINT" or report.get("status") != "INCOMPLETE"
-                        or sizes != tuple(resident_control["layer_sizes"]) or "external_trial" in report
-                        or report.get("graph_digest") != graph.digest() or not planes
-                        or planes != resident_control["fixed_domain"] or monotonic() > deadline
-                        or not geometry or not attempt.get("admitted_queue_capacities")
-                        or not attempt.get("admitted_batches") or attempt.get("comparison_excluded")):
+                failures = []
+                if attempt.get("comparison_excluded"):
+                    failures.append(attempt["comparison_excluded"])
+                if reason != "PROFILE_HASH_FOOTPRINT" or report.get("status") != "INCOMPLETE":
+                    failures.append("STOP_CONTRACT")
+                if sizes != tuple(resident_control["layer_sizes"]):
+                    failures.append("LAYERS")
+                if "external_trial" in report:
+                    failures.append("EXTERNAL_TRIAL")
+                if report.get("graph_digest") != graph.digest():
+                    failures.append("GRAPH")
+                if not planes:
+                    failures.append("UNCONFIRMED_PLANES")
+                elif planes != resident_control["fixed_domain"]:
+                    failures.append("DIFFERENT_PLANES")
+                if not geometry or not attempt.get("admitted_queue_capacities") or not attempt.get("admitted_batches"):
+                    failures.append("LAUNCH_GEOMETRY")
+                if monotonic() > deadline:
+                    failures.append("DEADLINE")
+                if failures:
+                    attempt["resident_failure_reasons"] = "+".join(failures)
                     attempt["comparison_excluded"] = "RESIDENT_LAYOUT_PREFIX_UNVERIFIED"
                     break
                 attempt.update(scope="COMMITTED_PREFIX", layer_sizes=list(sizes), fixed_domain=planes,
