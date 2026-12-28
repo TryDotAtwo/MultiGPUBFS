@@ -87,7 +87,9 @@ def prepare(dest):
             index = json.loads(z.read("multigpubfs/native_assets.json"))
         else:
             from multigpubfs.architecture_support import NATIVE_ARCHITECTURES, PTX_ARCHITECTURES
-            build = json.loads(z.read("multigpubfs/_native/manifest.json"))
+            relative = "multigpubfs/_native/manifest.json"
+            member, = (path for path in z.namelist() if path == relative or path.endswith("/" + relative))
+            build = json.loads(z.read(member))
             if (build != receipt["manifest"] or not build["bundled_runtime"]
                     or build["package_source_commit"] != req["source"]
                     or build["architectures"] != NATIVE_ARCHITECTURES
