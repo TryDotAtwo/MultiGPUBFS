@@ -67,6 +67,14 @@ def summarize(path):
                         if data.get("candidates"):
                             emit("CATALOGUE", dict(case=name, scope=scope, branch=branch,
                                                    candidates=data["candidates"]))
+                        for trial in data.get("attempts") or ():
+                            if not isinstance(trial, dict) or trial.get("peer_bytes") is None:
+                                continue
+                            emit("PAIR_PAYLOAD", dict(case=name, scope=scope, branch=branch,
+                                 candidate=trial.get("candidate"),
+                                 devices=(trial.get("orbit_execution") or {}).get("devices"),
+                                 owner_ends=(trial.get("fixed_domain") or {}).get("owner_ends"),
+                                 sent_bytes=trial.get("sent_bytes"), peer_bytes=trial["peer_bytes"]))
                         for offer in data.get("resident_layout_offers") or ():
                             if not isinstance(offer, dict):
                                 continue
