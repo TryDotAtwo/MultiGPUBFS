@@ -1562,6 +1562,12 @@ def _direct_counts_arm(key):
                 and admission_only_execution_eligible(key))
 
 
+def _contingent_arms():
+    return (set(_DENSE_PULL_CONTROLS) | set(DENSE_COORDINATE_PULL_CONTROLS)
+            | set(_RANK_PREFILTER_CONTROLS) | set(WIDE_SENDER_FILTER_CONTROLS)
+            | set(DENSE_GENERATION_ARMS) | {_HASH_GENERATION_ARM})
+
+
 def _coordinate_opening(eligible, candidates, domains, recipes, *, trace=None):
     """Cold experiment design on the smallest common rank space.
 
@@ -1582,11 +1588,12 @@ def _coordinate_opening(eligible, candidates, domains, recipes, *, trace=None):
     if not all(pool.get(k) for k in tied):
         return tied[0]
     controls = _comparison_controls(candidates)
+    contingent = _contingent_arms()
     axes = {}
     for key in tied:
         isolated = set()
         for other, features in pool.items():
-            if any(c != key for c in controls.get(other, ())):
+            if other in contingent or any(c != key for c in controls.get(other, ())):
                 continue
             diff = contrast(pool[key], features)
             if len(diff) == 1:
@@ -1804,13 +1811,15 @@ def _completed_reference_result(selection, expected):
                 trial.get("external_trial"), evidence=trial))
 
 
-def _first_layout_pair(candidates, recipes, domains, floor):
+def _first_layout_pair(candidates, recipes, domains, floor, *, reference=None):
     """Prefer an admitted direct comparison on the smallest certified domain."""
     if type(floor) is not int or floor < 1:
         return None
     for key in candidates:
         control = DENSE_LAYOUT_CONTROLS.get(key)
         proposal = (recipes.get(key) or {}).get("coordinate_proposal")
+        if reference is not None and control != reference:
+            continue
         if (control not in candidates or not proposal or not admission_only_execution_eligible(control)
                 or key in DENSE_COORDINATE_PULL_CONTROLS):
             continue
@@ -3934,7 +3943,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if (adaptive_layout_screen and retain_direct and not save_all_states and preset == "balanced"
             and not admitted_fallback and not pull_cohort and first_probe not in candidates
             and allow_small_completion and base in ("balanced_default", "current")):
-        pair = _first_layout_pair(candidates, recipes, product_domains, portfolio_domain_floor)
+        pair = _first_layout_pair(candidates, recipes, product_domains, portfolio_domain_floor,
+                                  reference=direct_key if direct_first else None)
         storage_first = (pair and capacity_screen and reference_storage and hash_stop_supported
                          and base == fallback == "current" and direct_first
                          and _hash_bound_probe(pair[0], product_domains, recipes, reference_storage,
@@ -6414,9 +6424,7 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
         # work through the entire prefix. Such a closure alone cannot
         # guarantee a new contrast. A layout or representation inside
         # the same closure is independently observable.
-        contingent = (set(_DENSE_PULL_CONTROLS) | set(DENSE_COORDINATE_PULL_CONTROLS)
-                      | set(_RANK_PREFILTER_CONTROLS) | set(WIDE_SENDER_FILTER_CONTROLS)
-                      | set(DENSE_GENERATION_ARMS) | {_HASH_GENERATION_ARM})
+        contingent = _contingent_arms()
 
         def initial_information(arm):
             group = set(_comparison_group(arm, controls))
