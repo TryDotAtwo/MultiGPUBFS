@@ -26,16 +26,16 @@ def counters(row):
     return out
 
 
-def nested(value):
+def nested(value, field="product_launch"):
     if isinstance(value, list):
         for part in value:
-            yield from nested(part)
+            yield from nested(part, field)
     if isinstance(value, dict):
         for key, part in value.items():
-            if key == "product_launch" and part:
+            if key == field and part:
                 yield part
             else:
-                yield from nested(part)
+                yield from nested(part, field)
 
 
 def summarize(path):
@@ -49,6 +49,14 @@ def summarize(path):
             emit("OBSERVED", {k: v for k, v in row.items() if k not in bulk})
             if "monitor" in row:
                 emit("GPU_DURING_CALL", counters(row))
+            # Keep construction, admission and execution distinct. Only
+            # summarize the existing sanitized public report after the run.
+            seen = set()
+            for objectives in nested(row, "basis_objectives"):
+                identity = json.dumps(objectives, sort_keys=True)
+                if identity not in seen:
+                    emit("BASIS", dict(case=name, objectives=objectives))
+                    seen.add(identity)
             for scope in ("session_policy", "execution_selection", "transport_selection", "owner_layout_selection"):
                 selection = row.get(scope) or {}
                 if isinstance(selection, dict) and selection:
@@ -56,6 +64,9 @@ def summarize(path):
                         data = selection if branch is None else selection.get(branch)
                         if not isinstance(data, dict):
                             continue
+                        if data.get("candidates"):
+                            emit("CATALOGUE", dict(case=name, scope=scope, branch=branch,
+                                                   candidates=data["candidates"]))
                         emit("SELECTION", dict(scope=scope, branch=branch,
                              decision={k: v for k, v in data.items() if not isinstance(v, (dict, list))},
                              evidence={k: data.get(k) for k in ("resident_probe_proposal", "compared_seconds", "screening_deferred_candidates",
