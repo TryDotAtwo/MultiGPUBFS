@@ -590,41 +590,62 @@ def _ordered_profiles(matches, preset, *, predictions=None):
     return sorted(rows, key=lambda item: item[2][clock]), clock
 
 
-def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers, incumbent, *, required_count=None):
+def _pressure_matches(entry, namespace):
+    acceptable = {None, "ambient"} if namespace == "ambient" else {namespace}
+    recorded = entry["profiles"]["balanced"]["pressure_namespace"]
+    return recorded in acceptable and all(arm["pressure_namespace"] == recorded
+                                          for arm in entry["profiles"].values())
+
+
+def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers, incumbent, *,
+                          required_count=None, runtime_for=None, namespace=None):
     """Map historical physical slots onto current ordinals. Admission still
     checks runtime, pressure, graph, network, shape and actual memory.
     """
-    from .profile_registry import hardware_key
+    from .profile_registry import _NCCL_RUNTIME, _runtime_projection, hardware_key
 
     slots = topology.get("topology_devices", ()) if isinstance(topology, dict) else ()
     if len(slots) != len(devices) or len(set(slots)) != len(slots) or not isinstance(drivers, str):
         return []
     mapping = dict(zip(slots, devices))
     by_device = {row["device"]: row for row in inventory}
-    choices = {}
-    entries = [entry for entry in catalog["entries"] if entry.get("local_slots")
-               and entry["graph_digest"] == digest and "archive" not in entry
-               and all("api_seconds" in profile for profile in entry["profiles"].values())]
-    estimates = _profile_predictions([(entry, arm, profile) for entry in entries
-                                      for arm, profile in entry["profiles"].items()])
-    for entry in entries:
+    grouped = {}
+    for entry in catalog["entries"]:
         layout = entry.get("local_slots")
-        if (not layout or layout == list(slots)
-                or (required_count is not None and len(layout) != required_count) or entry["graph_digest"] != digest
+        if (not layout or layout == list(slots) or entry["graph_digest"] != digest
                 or "archive" in entry or not set(layout) <= mapping.keys()
-                or not all("api_seconds" in profile for profile in entry["profiles"].values())):
+                or (required_count is not None and len(layout) != required_count)):
             continue
         group = tuple(mapping[i] for i in layout)
-        if not set(group) <= by_device.keys():
-            continue
+        if set(group) <= by_device.keys():
+            grouped.setdefault(group, []).append(entry)
+
+    choices = []
+    for group, entries in grouped.items():
         rows = [by_device[i] for i in group]
-        shape = dict(topology, topology_devices=layout)
-        if hardware_key(rows, group, shape, driver_versions=drivers, require_rank_slots=True) != entry["hardware"]:
+        shape = dict(topology, topology_devices=entries[0]["local_slots"])
+        key = hardware_key(rows, group, shape, driver_versions=drivers, require_rank_slots=True)
+        entries = [e for e in entries if e["hardware"] == key]
+        if not entries:
             continue
-        cost = min(estimates[entry["evidence_sha256"], arm]["expected_seconds"] for arm in entry["profiles"])
-        if cost < incumbent and (group not in choices or cost < choices[group][0]):
-            choices[group] = (cost, group, shape, rows)
-    return sorted(choices.values())
+        # Mirror live admission before ordering checks. An incompatible
+        # record must not consume another group's remaining startup time.
+        if runtime_for is not None:
+            verify = len(group) > 1 and any(_NCCL_RUNTIME in e["runtime"] for e in entries)
+            identity = runtime_for(verify)
+            if verify and not identity.get(_NCCL_RUNTIME):
+                continue
+            projection = _runtime_projection(identity)
+            entries = [e for e in entries if e["runtime"] == projection]
+        if namespace is not None:
+            entries = [e for e in entries if _pressure_matches(e, namespace)]
+        candidates = [(e, arm, profile) for e in entries for arm, profile in e["profiles"].items()]
+        if not candidates or any("api_seconds" not in profile for _, _, profile in candidates):
+            continue
+        cost = min(value["expected_seconds"] for value in _profile_predictions(candidates).values())
+        if cost < incumbent:
+            choices.append((cost, group, shape, rows))
+    return sorted(choices)
 
 
 def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadline, *,
@@ -667,6 +688,15 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 return None, status
             graph_digest = graph.digest()
 
+            namespace = env.get("MGBFS_PROFILE_PRESSURE_NAMESPACE", "ambient")
+            identities = {}
+
+            def runtime_for(verify):
+                if verify not in identities:
+                    identities[verify] = (runtime_identity(native, env, profile_nccl=True) if verify
+                                          else runtime_identity(native, env))
+                return identities[verify]
+
             def compare_groups(recipe, status, admission_cost=0.):
                 # A missing or rejected full-group profile gives no timing
                 # reference. Still allow a verified subset to compete with
@@ -682,7 +712,8 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 original = status.get("historical_selection_seconds") if recipe is not None else None
                 baseline_seconds = original if original is not None else float("inf")
                 groups = _local_profile_groups(catalog, graph_digest, devices, topology,
-                                               rank_inventory, drivers, baseline_seconds, required_count=required_count)
+                                               rank_inventory, drivers, baseline_seconds, required_count=required_count,
+                                               runtime_for=runtime_for, namespace=namespace)
                 for lower, group, shape, rows in groups:
                     # Past admission time is sunk for both alternatives.
                     # Charge the next check before ordering it. The best
@@ -717,7 +748,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 and entry["hardware"] == key and _NCCL_RUNTIME in entry["runtime"]
                 for entry in catalog["entries"]
             )
-            identity = runtime_identity(native, env, profile_nccl=True) if verify_nccl else runtime_identity(native, env)
+            identity = runtime_for(verify_nccl)
             profile_remaining()
             if verify_nccl and not identity.get(_NCCL_RUNTIME):
                 return compare_groups(None, status)
@@ -737,12 +768,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 legacy_key = hardware_key(rank_inventory, devices, topology, driver_versions=drivers,
                                           legacy_cluster=True)
                 matches = matching_profiles(catalog, graph_digest, legacy_key, identity)
-            namespace = env.get("MGBFS_PROFILE_PRESSURE_NAMESPACE", "ambient")
-            acceptable = {None, "ambient"} if namespace == "ambient" else {namespace}
-            matches = [entry for entry in matches if
-                       all(arm["pressure_namespace"] == entry["profiles"]["balanced"]["pressure_namespace"]
-                           for arm in entry["profiles"].values())
-                       and entry["profiles"]["balanced"]["pressure_namespace"] in acceptable]
+            matches = [entry for entry in matches if _pressure_matches(entry, namespace)]
             if not matches:
                 return compare_groups(None, status)
             predictions = {}

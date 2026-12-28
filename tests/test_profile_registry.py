@@ -860,6 +860,19 @@ def test_profile_clock_includes_publication_without_mixing_legacy_times(tmp_path
 
     assert [row[1] for row in groups(6.)] == [(1, 0)]
     assert not groups(5.)
+    # Stale fast observations cannot advance this group past a faster incumbent.
+    stale = json.loads(json.dumps(entry))
+    stale["evidence_sha256"] = "c" * 64
+    for arm in stale["profiles"].values():
+        arm["api_seconds"] = 1.
+    for wrong_runtime in (True, False):
+        stale["runtime"] = dict(RUNTIME, native_sha256="d" * 64) if wrong_runtime else RUNTIME
+        if not wrong_runtime:
+            for arm in stale["profiles"].values():
+                arm["pressure_namespace"] = "other"
+        assert not _local_profile_groups(
+            {"entries": [entry, stale]}, graph.digest(), (0, 1, 2), expanded, inventory, "535.14", 4.,
+            runtime_for=lambda verify: RUNTIME, namespace="fixed-headroom")
 
     assert not _local_profile_groups({"entries": [entry]}, graph.digest(), (0, 1, 2),
                                      expanded, inventory, "535.14", 6., required_count=3)
