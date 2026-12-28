@@ -120,42 +120,45 @@ def _value(samples, prefix, overhead, horizon, incumbent, budget):
                 probability_better_and_finished=probability)
 
 
-def _purchase_window(models, budget):
-    """Maximize the worst conditional net gain over one shared wall cap.
+def _purchase_window(models, budget, *, mixtures=None):
+    """Maximize worst expected net over contexts and work distributions.
 
-    At cap overhead + prefix*x the derivative of net gain has the sign
-    n*(incumbent-overhead-horizon*x) - prefix*(sum_ratios+x)
-    until break-even, and is negative afterwards. Each model therefore
-    has interval upper level sets. Their intersection is an interval too.
-    A binding model increasing at the midpoint rules out every earlier
-    cap, and a decreasing one rules out every later cap. Search only between
-    the individual optima, stopping at representable time resolution.
+    Within a distribution only horizon H and incumbent I vary. After
+    dividing by positive predictive density, the derivative has sign
+    n E[max(0, I-overhead-H*x)] - prefix*(sum_ratios+x).
+    This decreases even across break-even points. The binding distribution
+    therefore rules out one side of the midpoint, down to clock precision.
     """
-    floor = max(m[2] for m in models)
-    if floor >= budget:
-        return budget  # At least one context cannot even finish setup.
-    def peak(model):
-        samples, prefix, overhead, horizon, incumbent = model
+    groups = mixtures if mixtures is not None else [(m,) for m in models]
+    lo = max(group[0][2] for group in groups)
+    if lo >= budget:
+        return budget
+    # A mixture cannot peak outside the range of component maxima.
+    def peak(m):
+        samples, prefix, overhead, horizon, incumbent = m
         n = len(samples)
-        x = (n*(incumbent-overhead) - prefix*fsum(samples))/(n*horizon+prefix)
-        return min(budget, max(floor, overhead + prefix*x))
+        x = (n*(incumbent-overhead)-prefix*fsum(samples))/(n*horizon+prefix)
+        return min(budget, max(lo, overhead+prefix*x))
 
-    peaks = [peak(m) for m in models]
+    peaks = [peak(m) for group in groups for m in group]
     lo, hi = min(peaks), max(peaks)
-    def gain(i, cap):
-        return _value(*models[i], cap)["net_seconds"]
+
+    def gain(group, cap):
+        return fsum(_value(*m, cap)["net_seconds"] for m in group)/len(group)
+
     while lo < hi:
         mid = lo + (hi-lo)/2
         if mid == lo or mid == hi:
             break
-        active = min(range(len(models)), key=lambda i: gain(i, mid))
-        if peaks[active] == mid:
-            return mid
-        if peaks[active] > mid:
+        active = min(groups, key=lambda group: gain(group, mid))
+        samples, prefix, overhead, _, _ = active[0]
+        x = (mid-overhead)/prefix
+        upside = fsum(max(0., i-overhead-h*x) for _, _, _, h, i in active)/len(active)
+        if len(samples)*upside > prefix*(fsum(samples)+x):
             lo = mid
         else:
             hi = mid
-    return max((lo, hi), key=lambda cap: min(gain(i, cap) for i in range(len(models))))
+    return max((lo, hi), key=lambda cap: min(gain(group, cap) for group in groups))
 
 
 def _forecasts(anchor, left, right, reports, stamps, domain, budget):
@@ -185,6 +188,8 @@ def _forecasts(anchor, left, right, reports, stamps, domain, budget):
     prev, curr = sum(sizes[-1-2*half:-1-half]), sum(sizes[-1-half:-1])
     bounds = dict(frontier=sizes[-1], growth=min(domain-expanded, max(sizes[-1], curr*curr/prev)),
                   domain=domain-expanded)
+    from .pilot_value import _remaining_work_samples
+    bounds.update(_remaining_work_samples(sizes, domain-expanded))
     cases = {}
     for name, sample, work in (("stationary", (early, late), expanded),
                                ("new_phase", (late,), expanded-prior)):
@@ -249,14 +254,23 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
                     scenarios.append(dict(result, changed=[k for k, _, _ in change]))
         if not scenarios:
             continue
-        models = [p["growth"] for r in scenarios for p in r["posteriors"].values()]
-        cap = _purchase_window(models, budget)
+        mixtures = []
         for r in scenarios:
             for phase in r["posteriors"].values():
+                paths = tuple(v for k, v in phase.items() if k.startswith("path_"))
+                mixtures.extend((paths, paths[-1:]))
+        cap = _purchase_window(None, budget, mixtures=mixtures)
+        net = []
+        for r in scenarios:
+            r["work_models"] = {}
+            for name, phase in r["posteriors"].items():
                 for scenario, model in phase.items():
                     phase[scenario] = _value(*model, cap)
-        net = [p["growth"]["net_seconds"] for r in scenarios for p in r["posteriors"].values()]
-        out[arm] = dict(model="MATCHED_FACTOR_POSTERIOR_V1", scope="CURRENT_CALL_ONLY",
+                values = [v["net_seconds"] for k, v in phase.items() if k.startswith("path_")]
+                prices = dict(exchangeable=fsum(values)/len(values), recent=values[-1])
+                r["work_models"][name] = prices
+                net.extend(prices.values())
+        out[arm] = dict(model="MATCHED_FACTOR_POSTERIOR_V2", scope="CURRENT_CALL_ONLY",
                         calibration="CONDITIONAL_EXCHANGEABLE_RATIOS", support=scenarios,
                         budget_seconds=cap, available_seconds=budget, net_range_seconds=[min(net), max(net)],
                         probe=min(net) > 0)

@@ -29,6 +29,9 @@ def test_intervention_repriced_on_current_work_and_total_wall():
     priced = request()
     assert set(priced) == {"s"} and priced["s"]["probe"]
     assert priced["s"]["net_range_seconds"][0] > 0
+    prices = [v for row in priced["s"]["support"] for model in row["work_models"].values()
+              for v in model.values()]
+    assert priced["s"]["net_range_seconds"] == [min(prices), max(prices)]
     assert not request(slow=True)["s"]["probe"]
     assert not request(overhead=80.)["s"]["probe"]
     assert not request(mismatch=True)
@@ -81,3 +84,13 @@ def test_orbit_intervention_requires_observed_placement_and_matching_prefix():
     reports["b"]["local_geometry"]["devices"] = [0]
     reports["c"]["layer_sizes"][-1] += 1
     assert not price()
+
+
+def test_work_distribution_changes_cancellation_even_with_same_speed_evidence():
+    from multigpubfs.experiment_design import _purchase_window
+    short = ((1.,), 1., 0., 1., 1.)
+    long = ((1.,), 1., 0., 5., 5.)
+    # Both terms are active at x=1/2, where mean upside = 1+x.
+    from math import isclose
+    assert isclose(_purchase_window(None, 10., mixtures=[(short, long)]), .5)
+    assert _purchase_window([long], 10.) > .5
