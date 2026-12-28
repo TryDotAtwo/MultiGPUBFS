@@ -6954,3 +6954,24 @@ def test_route_width_opportunity_preserves_skew_at_equal_wave_floors():
     assert _can_reduce_source_waves(layers, live, wider)
     assert not _can_reduce_source_waves(layers, live, [4, 16])
     assert not _can_reduce_source_waves([1, 4, 19], live, wider)
+
+
+def test_coordinate_opening_uses_independent_contrasts_not_catalogue_votes(monkeypatch):
+    from types import SimpleNamespace
+    from multigpubfs import execution_selection as selection
+
+    base = dict(coordinate_codec="a", generation="direct", frontier_bits=3)
+    recipes = dict(start=base, middle=dict(base, frontier_bits=2),
+                   end=dict(base, frontier_bits=2, owner_layout="interval"),
+                   alias=base)
+    monkeypatch.setattr(selection, "DENSE_COORDINATE_RECIPES",
+                        {k: SimpleNamespace(color_control=False) for k in recipes})
+    controls = {}
+    monkeypatch.setattr(selection, "_comparison_controls", lambda _: controls)
+    domains = dict.fromkeys(recipes, 100)
+    for order in (list(recipes), list(reversed(recipes))):
+        trace = {}
+        assert selection._coordinate_opening(order, order, domains, recipes, trace=trace) == "middle"
+        assert trace["opening_contrasts"]["middle"] == ["bits", "placement"]
+    controls["end"] = ["unavailable"]
+    assert selection._coordinate_opening(["start", "middle"], list(recipes), domains, recipes) == "start"

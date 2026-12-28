@@ -1562,7 +1562,42 @@ def _direct_counts_arm(key):
                 and admission_only_execution_eligible(key))
 
 
-def _first_direct_counts(candidates, domains, recipes):
+def _coordinate_opening(eligible, candidates, domains, recipes, *, trace=None):
+    """Cold experiment design on the smallest common rank space.
+
+    No speed observations yet. Prefer a reference exposing more independent
+    single-factor contrasts without needing another control first. Duplicate
+    plans for a factor cannot increase its weight. Missing factor receipts
+    are not evidence against an otherwise eligible reference.
+    """
+    from .experiment_design import contrast, factors
+
+    size = min((domains.get(k, float("inf")) for k in eligible), default=None)
+    tied = [k for k in eligible if domains.get(k, float("inf")) == size]
+    if len(tied) < 2 or type(size) is not int:
+        return next(iter(tied), None)
+    pool = {k: factors(dict(recipes[k], color_control=DENSE_COORDINATE_RECIPES[k].color_control))
+            for k in candidates if domains.get(k) == size and k in DENSE_COORDINATE_RECIPES
+            and recipes.get(k)}
+    if not all(pool.get(k) for k in tied):
+        return tied[0]
+    controls = _comparison_controls(candidates)
+    axes = {}
+    for key in tied:
+        isolated = set()
+        for other, features in pool.items():
+            if any(c != key for c in controls.get(other, ())):
+                continue
+            diff = contrast(pool[key], features)
+            if len(diff) == 1:
+                isolated.add(diff[0][0])
+        axes[key] = sorted(isolated)
+    if trace is not None:
+        trace["opening_contrasts"] = axes
+    return max(tied, key=lambda k: len(axes[k]))
+
+
+def _first_direct_counts(candidates, domains, recipes, *, trace=None):
     eligible = []
     for key in candidates:
         domain = domains.get(key)
@@ -1579,8 +1614,7 @@ def _first_direct_counts(candidates, domains, recipes):
                     or recipe.get("coordinate_codec") != DENSE_COORDINATE_RECIPES[key].coordinates.receipt_codec):
                 continue
         eligible.append(key)
-    # Equal rank domains give no evidence for one operator over another.
-    return min(eligible, key=domains.__getitem__, default=None)
+    return _coordinate_opening(eligible, candidates, domains, recipes, trace=trace)
 
 
 def _direct_retry_order(screen, finalists, recipes):
@@ -3875,7 +3909,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # IDs. Try it once ahead of the ordinary reference
     # only when we can publish the requested output, and no smaller
     # certified representation, pinned probe or reserved cohort competes.
-    direct_key = _first_direct_counts(candidates, product_domains, recipes)
+    direct_key = _first_direct_counts(candidates, product_domains, recipes, trace=evidence)
     direct_domain = product_domains.get(direct_key)
     # Local archive capture owns the complete directory on the destination
     # filesystem. External probes cannot promise that all rank files survive.
@@ -6209,10 +6243,7 @@ def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="
             continue
         if (recipes.get(key) or {}).get("generation", plan.generation) == "direct":
             eligible.append(key)
-    # The domain estimates scan cost. Break ties in favor of a compiled
-    # transition program, then use the admitted order. Only timing ranks plans.
-    return min(eligible, key=lambda key: (domains.get(key, float("inf")),
-                                          DENSE_COORDINATE_RECIPES[key].operator is None), default=None)
+    return _coordinate_opening(eligible, candidates, domains, recipes)
 
 
 def _owner_control(key):
