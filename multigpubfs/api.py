@@ -1966,7 +1966,7 @@ class BfsSession:
                         orbit_placements = {}
                         if orbit is not None:
                             orbit_requests["dihedral_dense"] = orbit
-                            if capabilities.get("dihedral_frontier_v2") is True:
+                            if orbit.get("dihedral_abi") == 2:
                                 for variant in dihedral_storage_candidates(
                                         graph, native, env, devices, orbit, load_inventory(),
                                         capabilities.get("dihedral_frontier_arena_modes", 0) or 0, phase_limit):

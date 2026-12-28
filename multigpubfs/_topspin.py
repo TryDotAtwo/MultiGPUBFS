@@ -514,7 +514,9 @@ def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=
                            start_tokens=blocks["start_tokens"], token_labels=blocks["token_labels"],
                            ambient_rank_domain=request["rank_domain"], rank_domain=domain,
                            allocated_rank_domain=domain, rotation_full_domain=True)
-    return _admit_widths(request, inventory, widths, abi, dihedral_modes)
+    # Preserve the modes from the exact library used for admission.
+    # A shape-specific ABI probe supersedes the general capability summary.
+    return _admit_widths(dict(request, dihedral_modes=dihedral_modes), inventory, widths, abi, dihedral_modes)
 
 
 def _admit_widths(request, inventory, widths, abi, dihedral_modes):
@@ -609,6 +611,7 @@ def prioritize_dihedral_capacity(candidates, requests, preset, env):
 def dihedral_storage_candidates(graph, native, env, devices, orbit, inventory, modes, deadline):
     if _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env or orbit.get("dihedral_abi") != 2:
         return
+    modes = orbit.get("dihedral_modes", modes)
     for width, flag in _ORBIT_MODES.items():
         if width == orbit["dihedral_bits"] or flag and not (modes & flag):
             continue

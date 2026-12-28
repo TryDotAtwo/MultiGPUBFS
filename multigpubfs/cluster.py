@@ -1212,10 +1212,10 @@ class Cluster:
                     orbit_requests = dict(rotations) if orbit_devices else {}
                     if orbit is not None:
                         orbit_requests["dihedral_dense"] = orbit
-                        if capabilities.get("dihedral_frontier_v2") is True:
+                        if orbit.get("dihedral_abi") == 2:
                             for request in dihedral_storage_candidates(
                                     graph, native, env, orbit_devices, orbit, inventory,
-                                    capabilities["dihedral_frontier_arena_modes"], deadline):
+                                    capabilities.get("dihedral_frontier_arena_modes", 0) or 0, deadline):
                                 orbit_requests[f'dihedral_dense_{request["dihedral_bits"]}bit'] = request
                     candidates.extend(orbit_requests)
                     # Dihedral frontiers passed their own live ABI/memory admission;

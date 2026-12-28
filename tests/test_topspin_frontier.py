@@ -38,9 +38,10 @@ def test_storage_variants_share_one_antipodal_probe_and_reprice_memory(monkeypat
     args = (None, None, {}, (0, 1))
     inventory = [dict(free_bytes=1 << 30)] * 2
     parent = _topspin.admit_frontier(*args, request, inventory, v2_available=True)
-    variants = list(_topspin.dihedral_storage_candidates(*args, parent, inventory, 16 | 32, None))
+    variants = list(_topspin.dihedral_storage_candidates(*args, parent, inventory, 64, None))
     assert calls == [True]
     minima = {r["dihedral_bits"]: r["guarded_minimum_bytes_by_rank"] for r in [parent, *variants]}
+    assert set(minima) == {2, 3, 4}
     assert minima[2] < minima[3] < minima[4]
 
 
