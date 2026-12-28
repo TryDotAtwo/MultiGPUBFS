@@ -4339,23 +4339,25 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 # instead of discarding it to measure unrelated storage.
                 if (candidate in early_arenas and preset in ("balanced", "maxmemory") and not pressure_screen
                         and not save_all_states and capture_counts is not None and not cpu_full
-                        and "live_screen" not in evidence and not any(done for _, done in observed)):
+                        and not any(done for _, done in observed)):
                     live_domain = getattr(launch, "live_domains", {}).get(candidate)
-                    rotation = rotations.get(candidate) or {}
-                    if (not live_domain and ready_counts is not None and adaptive_cold_screen
+                    rotation = rotations.get(candidate) or getattr(launch, "live_rotations", {}).get(candidate) or {}
+                    matched_domain = live_domain and getattr(launch, "cost_groups", {}).get(candidate)
+                    if (ready_counts is not None and adaptive_cold_screen
                             and trial_depth == depth and not launch_options
-                            and rotation.get("rotation_full_domain") is True
+                            and (matched_domain or (rotation.get("rotation_full_domain") is True
                             and rotation.get("mode") == "dense" and rotation.get("rotation_moves")
-                            and rotation.get("orbit_kind", "rotation") == "rotation"
+                            and rotation.get("orbit_kind", "rotation") == "rotation"))
                             and (getattr(launch, "launch_paths", None) or {}).get(candidate) == "library"):
                         # Ask at the original screen boundary, never by charging
                         # another launcher's price or treating spare time as gain.
                         launch_options["live_budget"] = dict(
                             start=now, observe=phase_end, screening_cost=0.,
-                            domain=rotation["rank_domain"], commit_layers=depth+1)
-                        evidence["live_screen"] = dict(candidate=candidate, commit_layers=depth+1,
-                                                       hard_seconds=phase_end-now)
-                    if live_domain:
+                            domain=live_domain or rotation["rank_domain"], commit_layers=depth+1)
+                        checkpoint = dict(candidate=candidate, commit_layers=depth+1, hard_seconds=phase_end-now)
+                        evidence.setdefault("live_screen", checkpoint)
+                        evidence.setdefault("placement_checkpoints", []).append(checkpoint)
+                    elif live_domain and not getattr(launch, "cost_groups", {}).get(candidate):
                         from ._topspin import _LAYER_CAPACITY
 
                         # Reserve a share for this observation, another
@@ -4537,7 +4539,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # Reserve the next comparison plus recovery. Only its first
             # launch is credited: later controls may become unnecessary.
             slot = (deadline - monotonic()) / (len(next_calls) + 2)
-            if (candidate in early_arenas and not live_domain and attempt.get("fixed_domain")
+            if (candidate in early_arenas and not live_domain and not report.get("live_decision")
+                    and attempt.get("fixed_domain")
                     and "early_completion" not in evidence and not any(done for _, done in observed)
                     and reason == "PROFILE_LAYER_LIMIT" and len(sizes) == depth + 1
                     and report.get("status") == "INCOMPLETE" and not cpu_full

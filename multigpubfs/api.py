@@ -2550,6 +2550,9 @@ class BfsSession:
                                         candidates[position:position] = orbit_placements
                                         # Share observed start costs only for identical launchers
                                         # and ordered devices. Keep ABI classification separate.
+                                        # Continuation eligibility does not imply comparable rates.
+                                        probe.live_rotations = {k: orbit_requests[k] for k in orbit_placements
+                                                                if reference in rotations}
                                         probe.cost_groups = {
                                             name: (path, orbit_placements.get(name, devices))
                                             for name, path in probe.launch_paths.items()
