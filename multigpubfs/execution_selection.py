@@ -5954,8 +5954,7 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
     must pay for the same prefix. Even a free suffix cannot recover more.
     This is a conditional acquisition ceiling, not a predicted speedup.
     """
-    from .pilot_value import _remaining_work_samples
-    from math import fsum
+    from .experiment_design import _timed, replay_choice
 
     if not sources or not groups or seconds <= 0:
         return None
@@ -5977,32 +5976,34 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
         choices.setdefault(source, k)
     if not choices:
         return None
-    forecasts = {}
-    domain = min([reports[k]["fixed_domain"]["domain"] for k in choices] + ([domain] if domain else []))
-    for k, row in reports.items():
-        sizes, ts = row.get("layer_sizes"), stamps.get(k)
-        if (row.get("scope") != "MATCHED_PREFIX" or row.get("reason") != "PROFILE_LAYER_LIMIT"
-                or not sizes or len(sizes) < 3 or not ts or len(ts) != len(sizes)
-                or not _seconds(row.get("wall_seconds")) or row.get("comparison_excluded")
-                or row.get("capacity_stop") or not 0 < ts[-1] - ts[0] <= row["wall_seconds"]):
-            continue
-        if domain is not None and domain < sum(sizes):
-            return None
-        paths = _remaining_work_samples(sizes, domain - sum(sizes[:-1]))
-        work = min(fsum(paths.values()) / len(paths), next(reversed(paths.values())))
-        rates = [(ts[-1] - ts[i]) / sum(sizes[i:-1]) for i in (0, (len(sizes)-1)//2)]
-        if min(rates) > 0:
-            forecasts[k] = row["wall_seconds"] + work * min(rates)
-    if not forecasts:
+    # Use the same conditional posterior as the execution choice. A
+    # constant per-layer cost cannot be extrapolated as per-input work.
+    # Price only observed peers covering exactly the same committed layers.
+    bounds = [reports[k]["fixed_domain"]["domain"] for k in choices]
+    if domain is not None:
+        bounds.append(domain)
+    sizes = reports[next(iter(choices))].get("layer_sizes")
+    eligible = [k for k, row in reports.items() if row.get("layer_sizes") == sizes
+                and _timed(row, stamps.get(k))]
+    sources_seen = [k for k in eligible if k in choices]
+    if not sources_seen:
         return None
-    leader = min(forecasts, key=forecasts.get)
+    incumbent = min(sources_seen, key=lambda k: reports[k]["wall_seconds"])
+    replay = replay_choice(reports, stamps, eligible, incumbent, seconds, domain=min(bounds))
+    if not replay:
+        return None
+    leader = replay["selected"]
     if leader not in choices:
         return None
-    cap = min(seconds, forecasts[leader] / 2)
+    # A probe followed by a replay of the same prefix must break even
+    # even in the cheapest plausible continuation of the incumbent.
+    low, high = replay["replay_ranges_seconds"][leader]
+    cap = low / 2
     if cap <= 0 or not isfinite(cap):
         return None
     return dict(candidate=choices[leader], source=leader, budget_seconds=cap,
-                source_sent_bytes=reports[leader]["sent_bytes"], replay_seconds=forecasts[leader],
+                source_sent_bytes=reports[leader]["sent_bytes"], replay_seconds=low,
+                replay_range_seconds=[low, high], replay_model=replay["model"],
                 model="CONDITIONAL_TWO_PREFIX_BREAK_EVEN", target_rate="UNOBSERVED")
 
 

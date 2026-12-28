@@ -7024,7 +7024,12 @@ def test_exchange_contrast_prices_only_measured_work_and_requires_real_traffic()
         return _exchange_contrast(["one", "other"], {"one": "source", "other": "source"},
                                   {"one": ("library", (7,)), "other": ("library", (2,))},
                                   attempts, reports, {"source": [0., 1., 4.]}, {}, None, 20.)
-    assert quote([row])["budget_seconds"] == (5. + 6.) / 2
+    # Two past layer durations sum to 4s. Two future layers give
+    # predictive scale 8s, censored at 20 - 5 seconds after startup.
+    offer = quote([row])
+    low, high = offer["replay_range_seconds"]
+    assert low == pytest.approx(5. + 15. * 8. / (15. + 8.))
+    assert offer["budget_seconds"] == low / 2 < high / 2
     assert quote([row, {"candidate": "one"}])["candidate"] == "other"
     reports["one"] = dict(row, candidate="one")
     assert quote([row, reports["one"]]) is None

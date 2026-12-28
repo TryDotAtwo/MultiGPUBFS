@@ -315,7 +315,7 @@ def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
     time is already absent from the remaining deadline. Preserve the
     incumbent on ties and when any required evidence is missing.
     """
-    if incumbent not in eligible:
+    if incumbent not in eligible or not eligible:
         return None
     result = _depth_decision(reports, stamps, eligible, (), budget, domain, None)
     if not result:
@@ -323,6 +323,7 @@ def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
     regrets = result["replay_regret_seconds"]
     selected = min(eligible, key=lambda key: (regrets[key], key != incumbent))
     return dict(selected=selected, prefix_leader=incumbent, replay_regret_seconds=regrets,
+                replay_ranges_seconds=result["replay_ranges_seconds"],
                 budget_seconds=budget, calibration="CONDITIONAL_WINDOW_REPLAY",
                 model="MINIMAX_POSTERIOR_REPLAY_REGRET",
                 prefix_wall_seconds={k: reports[k]["wall_seconds"] for k in eligible},
@@ -330,7 +331,7 @@ def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
 
 
 def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths):
-    if (not isfinite(budget) or budget <= 0 or len(eligible) < 2
+    if (not isfinite(budget) or budget <= 0 or not eligible or (fresh and len(eligible) < 2)
             or len(set(eligible)) != len(eligible)):
         return None
     rows = []
@@ -428,6 +429,7 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
     # trial instead of assuming the unobserved tail is either full or empty.
     productive = max(v["net_if_free_kernel"] for v in estimates["frontier"].values()) <= 0
     replay_regret = {}
+    replay_ranges = {}
     if productive or not fresh:
         from .pilot_value import _remaining_work_samples
 
@@ -443,6 +445,7 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
         # Minimax regret over alternative conditional posterior means:
         # no invented odds for clock choice, change point or window reuse.
         replay_regret = dict.fromkeys(eligible, 0.)
+        replay_ranges = {key: [budget, 0.] for key in eligible}
         for model in trajectories[-1]:
             mean = {key: fsum(sample[model][key] for sample in trajectories)/len(trajectories)
                     for key in eligible}
@@ -450,9 +453,12 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
                 best = min(losses.values())
                 for key, loss in losses.items():
                     replay_regret[key] = max(replay_regret[key], loss-best)
+                    low, high = replay_ranges[key]
+                    replay_ranges[key] = [min(low, loss), max(high, loss)]
     return dict(model="frontier_option_v1", calibration="UNVERIFIED", decision=(
                     "PRODUCTIVE_PROBE" if productive else "KEEP_SCREEN"),
                 controls=list(eligible), fresh=list(fresh), input_cut=input_cut, time_cut=time_cut, block_work=list(work),
                 input_scenarios=horizons, observed_setup_seconds=startup, price_seconds=charge,
                 launch_prices=prices, launch_paths={k: paths.get(k) for k in fresh},
-                budget_seconds=budget, forecasts=estimates, replay_regret_seconds=replay_regret)
+                budget_seconds=budget, forecasts=estimates, replay_regret_seconds=replay_regret,
+                replay_ranges_seconds=replay_ranges)
