@@ -2585,6 +2585,7 @@ class BfsSession:
                                         candidates = [*candidates, *orbit_placements]
                                         # No rate transfer across devices, even for identical programs.
                                         probe.placement_sources = placement_sources
+                                        probe.placement_peers = peer_snapshot
                                         probe.placement_programs = {k: orbit_requests[k] for k in placement_sources}
                                         probe.live_rotations = {k: orbit_requests[k] for k, source in placement_sources.items()
                                                                 if source in rotations}

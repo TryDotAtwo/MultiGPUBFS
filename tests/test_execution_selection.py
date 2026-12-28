@@ -7424,3 +7424,31 @@ def test_graph_proof_constrains_other_launchers_and_final_output():
         confirms_execution(selection, launch())
     with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_LAYER_BOUND"):
         confirms_execution(selection, dict(_prefix_report(3, .01), layer_sizes=[1, 1, 2, 3]))
+
+
+@pytest.mark.parametrize("width", [2, 3])
+def test_exchange_witness_respects_native_peer_direction_and_tile_mode(width):
+    from multigpubfs.execution_selection import _exchange_contrast
+
+    matrix = [[0]*6 for _ in range(6)]
+    matrix[0][-1] = 42
+    source = dict(candidate="source", scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                  layer_sizes=[1, 3, 6], wall_seconds=5., orbit_execution={"devices": list(range(6))},
+                  fixed_domain={"domain": 12, "owner_ends": [2, 4, 6, 8, 10, 12]},
+                  sent_bytes=42, peer_bytes=matrix)
+    groups = {"kept": ("library", (0, 5) if width == 2 else (0, 2, 5)),
+              "other": ("library", (1, 4) if width == 2 else (1, 3, 4))}
+    programs = dict.fromkeys(groups, dict(owner_ends=list(range(12//width, 13, 12//width))))
+    edges = {(i, j): 0 for i in range(6) for j in range(6) if i != j}
+    edges[4, 1] = 1
+
+    def offer():
+        return _exchange_contrast(list(groups), dict.fromkeys(groups, "source"), groups,
+                                  [source], {"source": source}, {"source": [0., 1., 4.]},
+                                  {}, None, 20., programs=programs, peer_snapshot=lambda: edges)
+
+    assert offer()["candidate"] == ("kept" if width == 2 else "other")
+    edges[1, 4] = 1
+    result = offer()
+    assert result["candidate"] == "other"
+    assert result["merge_design"]["physical_witness"]["staged_payload_bytes"]["peer_bytes"] == 0

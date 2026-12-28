@@ -4307,6 +4307,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         order[index:], launch.placement_sources, launch.cost_groups, evidence["attempts"],
                         reports, stamps, screen_controls, portfolio_domain_floor, deadline - monotonic(),
                         programs=getattr(launch, "placement_programs", None),
+                        peer_snapshot=getattr(launch, "placement_peers", None),
                         matched=reports[base]["layer_sizes"])
                     if contrast_offer:
                         candidate = contrast_offer["candidate"]
@@ -6241,8 +6242,64 @@ def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None, las
                                  for ends, span in spans.items()])
 
 
+def _staging_design(before, ends, alternatives, groups, report, design, peer_snapshot):
+    """Choose a physical witness for a logical merge, without inferring rates."""
+    from bisect import bisect_left
+    from fractions import Fraction
+
+    if (len(alternatives) < 2 or len(ends) < 2 or peer_snapshot is None
+            or design["crossing_model"] != "OBSERVED_PAIR_MIX"):
+        return None
+    owner = [bisect_left(ends, end) for end in before]
+    traffic = {}
+    for name in ("peer_bytes", "last_peer_bytes"):
+        if name == "last_peer_bytes" and not design["last_expansion_bytes"]:
+            continue
+        flows = {}
+        for i, row in enumerate(report[name]):
+            for j, value in enumerate(row):
+                if value and owner[i] != owner[j]:
+                    pair = owner[i], owner[j]
+                    flows[pair] = flows.get(pair, 0) + value
+        if flows:
+            traffic[name] = flows
+    if not traffic:
+        return None
+    edges = peer_snapshot()
+    if not edges:
+        return None
+    costs = {}
+    for retained, key in alternatives:
+        devices = groups[key][1]
+        def staged(i, j):
+            # peer_topology checks access from the receiving device.
+            # exchange_tiles uses one bidirectional mode for both streams.
+            direct = edges[devices[j], devices[i]]
+            if len(devices) == 2:
+                direct = direct and edges[devices[i], devices[j]]
+            return not direct
+        try:
+            costs[key] = {name: sum(n for (i, j), n in flows.items() if staged(i, j))
+                          for name, flows in traffic.items()}
+        except KeyError:
+            return None
+    best = {name: min(row[name] for row in costs.values()) for name in traffic}
+    totals = {name: sum(flows.values()) for name, flows in traffic.items()}
+
+    def loss(option):
+        retained, key = option
+        return max(Fraction(costs[key][n] - best[n], totals[n]) for n in traffic), -retained
+
+    retained, key = min(alternatives, key=loss)
+    design["physical_witness"] = dict(model="CONDITIONAL_HOST_STAGING", candidate=key,
+                                      staged_payload_bytes=costs[key], crossing_bytes=totals,
+                                      minimum_staged_bytes=best, alternatives=len(costs),
+                                      retained_span=retained)
+    return key
+
+
 def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, controls, domain, seconds,
-                       *, programs=None, matched=None):
+                       *, programs=None, matched=None, peer_snapshot=None):
     """Price a strict coarsening of a measured placement with positive traffic.
 
     No timing distribution is identified for a new worker set. Estimate only
@@ -6273,7 +6330,7 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
         if (len(before) == len(devices) and row.get("sent_bytes", 0) > 0
                 and _timed(row, stamps.get(key))):
             observations.setdefault(family, []).append((key, before, set(devices)))
-    choices = {}
+    choices, witnesses = {}, {}
     for k in pending:
         family = sources.get(k)
         if family not in observations or k in attempted or controls.get(k) or k not in groups:
@@ -6291,6 +6348,7 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
             # Device-specific observations remain separate in replay_choice.
             original = reports[source]["orbit_execution"]["devices"]
             retained = _retained_span(before, original, ends, devices)
+            witnesses.setdefault((source, ends), []).append((retained, k))
             options = choices.setdefault(source, {})
             if ends not in options or retained > options[ends][0]:
                 options[ends] = (retained, k)
@@ -6325,7 +6383,9 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
     ends, design = _merge_design(before, choices[leader], peer_bytes=reports[leader].get("peer_bytes"),
                                  sent_bytes=reports[leader]["sent_bytes"],
                                  last_peer_bytes=reports[leader].get("last_peer_bytes"))
-    return dict(candidate=choices[leader][ends][1], source=leader, budget_seconds=cap,
+    witness = _staging_design(before, ends, witnesses[leader, ends], groups, reports[leader],
+                              design, peer_snapshot)
+    return dict(candidate=witness or choices[leader][ends][1], source=leader, budget_seconds=cap,
                 source_sent_bytes=reports[leader]["sent_bytes"], proposed_owner_ends=list(ends),
                 merge_design=design,
                 replay_seconds=low, remaining_inputs=replay.get("remaining_inputs"),
