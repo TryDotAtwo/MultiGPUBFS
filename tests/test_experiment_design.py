@@ -156,3 +156,21 @@ def test_replay_prices_setup_and_can_switch_with_remaining_work():
     assert choose()["selected"] == "quick_kernel"
     rows["quick_kernel"]["reason"] = "TIME_LIMIT"
     assert choose() is None
+
+
+def test_full_domain_frontier_has_only_one_expansion_left():
+    from multigpubfs.experiment_design import replay_choice
+    from multigpubfs.pilot_value import _layer_paths
+
+    sizes = [1, 2, 4, 8, 16]
+    assert _layer_paths(sizes, [], {"a": 16, "b": 17, "c": 18}, 18) == [1, 2, 3]
+    times = {"a": [0., 1., 2., 3., 4.], "b": [0., .2, .8, 2., 5.]}
+    rows = {k: dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                    layer_sizes=sizes, wall_seconds=ts[-1]) for k, ts in times.items()}
+    def price():
+        return replay_choice(rows, times, list(rows), "a", 100., domain=sum(sizes))
+    inferred = price()
+    rows["a"].update(certified_reachable_states=sum(sizes), certified_layer_count=len(sizes))
+    exact = price()
+    assert inferred["replay_ranges_seconds"] == exact["replay_ranges_seconds"]
+    assert inferred["replay_regret_seconds"] == exact["replay_regret_seconds"]

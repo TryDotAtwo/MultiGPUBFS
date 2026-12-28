@@ -485,8 +485,15 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
             trajectories = [forecast(remaining_inputs, remaining_layers, detailed=True)]
         elif remaining_inputs is None:
             paths_work = _remaining_work_samples(sizes, domain-expanded if domain else float("inf"))
-            trajectories = [forecast(states, min(half+1, states), detailed=True)
-                            for states in paths_work.values()]
+            from .pilot_value import _layer_paths
+            levels = _layer_paths(sizes, [row for _, row, _ in rows], paths_work,
+                                  domain-expanded if domain else float("inf"))
+            if not levels:
+                return None
+            if len(levels) == 1:
+                levels *= len(paths_work)
+            trajectories = [forecast(states, steps, detailed=True)
+                            for states, steps in zip(paths_work.values(), levels, strict=True)]
         else:
             from .pilot_value import certified_input_layer_paths
             trajectories = [forecast(remaining_inputs, levels, detailed=True)

@@ -332,7 +332,12 @@ def _layer_paths(matched, proofs, paths, ceiling):
             return None
         levels = list(certified_input_layer_paths(matched, ceiling, level_cap))
     else:
-        levels = [min(mid + 1, n, level_cap or mid + 1) for n in paths.values()]
+        # The pending frontier consumes one whole expansion. Each
+        # additional nonempty layer needs at least one NEW input.
+        # For fractional window forecasts the same affine bound holds
+        # in expectation. Keep the subtraction before the addition.
+        levels = [min(mid + 1, 1 + max(0, n - matched[-1]), level_cap or mid + 1)
+                  for n in paths.values()]
     return levels
 
 
@@ -440,7 +445,7 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
         cutoff = min(cap, *(n * (1 + overhead_delta / tail) - scale for tail in horizons))
         _, switch, moment = _ratio_integrals(n, scale, cutoff)
         net = {}
-        tails = dict(collapse=w, growth=marginal * horizon + barrier * (half + 1))
+        tails = dict(collapse=w, growth=marginal * horizon + barrier * min(half + 1, 1 + (horizon - wave)))
         tails.update(zip(keys, durations, strict=True))
         for case, tail in tails.items():
             gain = switch * (overhead_delta + tail * (1 - scale/n)) - tail * moment/n
