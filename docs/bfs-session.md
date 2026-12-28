@@ -83,6 +83,33 @@ These changes postdate the [pinned dev91 install](../README.md#run).
 The placement search described here does not cover every storage backend,
 archive request, CSR traversal or path query.
 
+### What the replay estimate knows
+
+When a matched pilot cannot supply the final output, the selector prices
+another launch. In the [dev106 traversal](results/2026-12-28-free-replay.md)
+the one-device pilot fit the acquisition window. The conditional replay
+model agreed with the fastest prefix. No full run of the other placements
+was needed to make that decision.
+
+Later source revisions distinguish three kinds of evidence in
+`execution_selection.production_replay` when a replay comparison is available.
+
+- With a complete certified layer histogram, `remaining_inputs` and
+  `remaining_layers` are exact for the suffix beyond the measured prefix.
+  The last observed frontier still needs expansion. The price of repeating
+  the prefix includes setup and its measured wall time.
+- A reachable orbit size fixes the input count even when the rank space
+  contains holes. For XOR spans and connected transposition components,
+  `remaining_layer_ceiling` can also bound the estimated number of layers.
+  The selector projects relative frontier widths within that bound.
+- Without a reachability proof the allocation only caps the workload.
+  `OBSERVED_WINDOW` projects prior windows. Its price is conditional on
+  that horizon.
+
+These certificates do not predict throughput. Replay regret compares
+conditional costs across the measured alternatives. The cost ranges
+are ranges of model means, not confidence intervals or guarantees.
+
 ### Results and output paths
 
 Traversals write exact counts for completed distance layers and bounded samples of terminal states. `layers` contains the retained layers with the full expected row count. `layer_samples` also contains partial samples. `solve()` writes `graph.json`, a receipt and the committed Parquet output. Output paths are unique unless supplied explicitly. `session.bfs()` is an alias for `session.traverse()`. Defaults go to the user state directory outside the source checkout. Pass `output_root`, set `MGBFS_ARTIFACT_ROOT`, or give a query an explicit `output` path.
