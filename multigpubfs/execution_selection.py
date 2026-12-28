@@ -4112,6 +4112,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             fresh = stop["slots"] - stop["reserve"]
                             if fresh > 0:
                                 offer = available / stop["slots"]
+                        # Purchase windows and posterior gains must see the
+                        # same replay obligation as actual optional launches.
+                        if (offer > 0 and adaptive_cold_screen and not fixed_trial and not pull_cohort
+                                and getattr(launch, "placement_sources", None)):
+                            reserve = _placement_window(base, candidate, order[:index], screen_controls,
+                                                        reports, deadline - monotonic())
+                            if reserve is not None:
+                                offer = min(offer, reserve["available_seconds"])
+                                if offer <= 0:
+                                    stop = dict(reason="RESERVE_MATCHED_REPLAY", **reserve)
                         if offer > 0:
                             values = experiment_values(order[index:], screen_controls, factors_by_arm,
                                                        reports, stamps, priced_domains, offer, protected=protected,
@@ -4176,7 +4186,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 # Check the actual next arm after all forecast-driven reordering.
                 # Unknown cold cost does not make the measured fallback free.
                 if (stop is None and adaptive_cold_screen and not completed_pilots
-                        and candidate in getattr(launch, "placement_sources", {})
+                        and getattr(launch, "placement_sources", None)
                         and index >= screen_width and not fixed_trial and not pull_cohort):
                     window = _placement_window(base, candidate, order[:index], screen_controls,
                                                reports, deadline - monotonic())
