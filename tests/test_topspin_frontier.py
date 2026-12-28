@@ -559,3 +559,13 @@ def test_live_arena_opening_respects_memory_and_owner_work_without_exclusion():
     assert list(ordered) == ["balanced", "skewed", "original"]
     plans["balanced"]["guarded_minimum_bytes_by_rank"][0] += 1
     assert list(_topspin.order_live_arenas(domains, plans)) == list(domains)
+
+
+def test_rotation_placement_charges_uniform_owner_and_exchange_storage():
+    spec = dict(n=6, rank_layout="permutations", rank_domain=720, rotation_full_domain=True,
+                mode="dense", rotation_moves=(0, 1, 2), rotation_shifts=1)
+    size = _topspin.rotation_placement_bytes(spec, 3)
+    fixed = _topspin._resident_floor(12 * ((240 + 31) // 32), 240)
+    routes = 3 * _topspin._MAX_DEVICES * 4
+    assert size == (fixed + 3 * 6 * 2 * 4 + routes + _topspin._DENSE_CONTEXT_GUARD,) * 3
+    assert _topspin.rotation_placement_bytes(dict(spec, rotation_full_domain=False), 3) is None

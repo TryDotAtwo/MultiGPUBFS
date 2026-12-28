@@ -2498,21 +2498,33 @@ class BfsSession:
                                 # Compare placement as an intervention on the same admitted
                                 # fixed-arena program. Discovery is inside the caller deadline.
                                 # Keep the old plan and the ordinary exact fallback available.
-                                if (live_domains and retain_counts and preset == "balanced"
+                                if ((live_domains or rotations) and retain_counts and preset == "balanced"
                                         and self._devices is None and self._gpus == len(devices)
                                         and 1 < len(devices) < getattr(self, "_visible_count", 0)
                                         and not self._executable and not env.get("MGBFS_EXECUTABLE")
                                         and not explicit_frontier_environment(env)
                                         and not selection_budget_expired(phase_limit)):
-                                    reference = next(iter(live_domains))
-                                    spec = orbit_requests[reference]
+                                    reference = next(iter(live_domains), None)
+                                    if reference:
+                                        need = orbit_requests[reference]["guarded_minimum_bytes_by_rank"]
+                                    else:
+                                        from ._topspin import rotation_placement_bytes
+                                        from .execution_selection import _resident_probe, _comparison_controls
+
+                                        opening = _resident_probe(
+                                            [k for k in candidates if k in rotations], rotations, live,
+                                            reference_storage, _comparison_controls(candidates, excluded=excluded))
+                                        reference = opening["candidate"] if opening else None
+                                        need = rotation_placement_bytes(rotations[reference], len(devices)) if reference else None
                                     placement = self._arena_alternative(
-                                        native, env, devices, spec, live, phase_limit)
+                                        native, env, devices, {"guarded_minimum_bytes_by_rank": need},
+                                        live, phase_limit) if need else None
                                     if placement is not None:
                                         key = reference + "_peer_placement"
                                         orbit_placements[key] = placement
-                                        orbit_requests[key] = spec
-                                        live_domains[key] = live_domains[reference]
+                                        orbit_requests[key] = orbit_requests[reference]
+                                        if reference in live_domains:
+                                            live_domains[key] = live_domains[reference]
                                         probe.launch_paths[key] = "library"
                                         admitted[key] = True
                                         candidates = list(candidates)

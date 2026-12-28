@@ -333,21 +333,15 @@ def _frontier_dependency(native, env):
     return dependency, library
 
 
-def _dihedral_owner_plan(request, inventory, *, weighted):
-    phases = 2 * request["n"]
-    rings = request["allocated_rank_domain"] // phases
-    world = len(inventory)
-    edges = max(1, len(request["rotation_moves"]) - request["orbit_local_generators"])
+def _arena_requirement(phases, rings, edges, payload_bytes, world, bits):
+    """Minimum dense slot in native run(), before rounding and live admission."""
     slot = phases * edges
-    payload_bytes = 8 if math.factorial(request["n"]) > _ABSENT else 4
-    budgets = tuple(max(0, item["free_bytes"] - item.get("additional_reserve_bytes", 0)) for item in inventory)
-    bits = request.get("dihedral_bits", 3)
 
     def guarded_bytes(count):
         states = count * phases
         slots = 32 // (3 if bits == "packed3" else bits)
         bitmap = (3 * ((states + 31) // 32) if bits == 3 else (states + slots - 1) // slots) * 4
-        gpu = bitmap + 40 + 8 * min(states, _TERMINAL_CAPACITY)
+        gpu = _resident_floor(bitmap, states)
         if count and world > 1:
             send = min(states * edges, slot)
             receive = min((rings - count) * phases * edges, slot)
@@ -356,6 +350,34 @@ def _dihedral_owner_plan(request, inventory, *, weighted):
                 gpu += 3 * _MAX_DEVICES * 4
         return gpu + _DENSE_CONTEXT_GUARD
 
+    return guarded_bytes
+
+
+def rotation_placement_bytes(spec, world):
+    """A placement proposal for the native uniform full rotation domain."""
+    if (world < 2 or spec.get("mode") != "dense" or not spec.get("rotation_full_domain")
+            or spec.get("rank_layout") not in ("permutations", "even_permutations")
+            or "owner_ends" in spec or "arena" in spec):
+        return None
+    phases = spec["n"]
+    domain = spec["rank_domain"]
+    rings, tail = divmod(domain, phases)
+    edges = len(spec["rotation_moves"]) - spec["rotation_shifts"]
+    if tail or edges <= 0 or rings < world:
+        return None
+    need = _arena_requirement(phases, rings, edges, 8 if domain > _ABSENT else 4,
+                              world, spec.get("orbit_storage_bits", 3))
+    return tuple(need((rank + 1) * rings // world - rank * rings // world) for rank in range(world))
+
+
+def _dihedral_owner_plan(request, inventory, *, weighted):
+    phases = 2 * request["n"]
+    rings = request["allocated_rank_domain"] // phases
+    world = len(inventory)
+    edges = max(1, len(request["rotation_moves"]) - request["orbit_local_generators"])
+    payload_bytes = 8 if math.factorial(request["n"]) > _ABSENT else 4
+    budgets = tuple(max(0, item["free_bytes"] - item.get("additional_reserve_bytes", 0)) for item in inventory)
+    guarded_bytes = _arena_requirement(phases, rings, edges, payload_bytes, world, request.get("dihedral_bits", 3))
     boundaries = tuple(index * rings // world for index in range(world + 1))
     counts = tuple(end - begin for begin, end in zip(boundaries, boundaries[1:]))
     if any(guarded_bytes(count) > budget for count, budget in zip(counts, budgets)):
