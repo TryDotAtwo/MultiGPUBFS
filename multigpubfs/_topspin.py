@@ -717,6 +717,32 @@ def _certified_reachability(request):
     return reachable
 
 
+def _pilot_progress(raw):
+    """Decode only complete worker markers, never promote partial results."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", errors="ignore")
+    result = {"pilot_last_event": "DISPATCH"}
+    for line in (raw or "").split("\n")[:-1]:
+        fields = line.split()
+        if len(fields) != 4 or fields[0] != "MGBFS_PROGRESS":
+            continue
+        _, event, elapsed, count = fields
+        if event not in ("READY", "LAYER", "RETURNED"):
+            continue
+        try:
+            elapsed, count = float(elapsed), int(count)
+        except ValueError:
+            continue
+        if not math.isfinite(elapsed) or elapsed < 0 or count < 0:
+            continue
+        result["pilot_last_event"] = event
+        result["pilot_" + event.lower() + "_seconds"] = elapsed
+        if event == "LAYER" and count:
+            result["pilot_observed_depth"] = count - 1
+            result.setdefault("pilot_first_commit_seconds", elapsed)
+    return result
+
+
 def _native_call(request):
     try:
         library = ct.CDLL(request["library"])
@@ -877,13 +903,26 @@ def _native_call(request):
             return [payload[i:i+world] for i in range(0, len(payload), world)]
         return None
 
+    dispatch = request.get("progress_dispatch")
+    marked = 0
+
+    def mark(event, count):
+        if dispatch is not None:
+            try:
+                os.write(2, f"\nMGBFS_PROGRESS {event} {time.monotonic()-dispatch} {count}\n".encode())
+            except OSError:
+                pass  # Missing telemetry cannot invalidate the traversal.
+
     previous_payload = None
     sample_at = (checkpoint or len(layers)) - 1
     capture = stop_at_commit and world > 1 and read_peers is not None
 
     @_Cancel
     def cancel(_):
-        nonlocal capture, previous_payload
+        nonlocal capture, previous_payload, marked
+        if dispatch is not None and result.layer_count > marked:
+            marked = result.layer_count
+            mark('LAYER', marked)
         # Only the first callback at this depth precedes all tile work.
         if capture and result.layer_count == sample_at:
             capture = False
@@ -951,9 +990,11 @@ def _native_call(request):
             deadline = now + seconds
         return int(now >= deadline)
 
+    mark('READY', 0)
     code = function(*action, mode, devices, len(devices), 0,
                     request["ring_capacity"], layers, len(layers), previous, terminal, len(terminal),
                     ct.byref(result), cancel, None, error, len(error), *metrics, *rotation_args)
+    mark('RETURNED', result.layer_count)
     if code:
         message = error.value.decode(errors="replace")
         if message.startswith(("TOPSPIN_DENSE_RANK_ADMISSION", "TOPSPIN_DEVICE_CAPACITY",
@@ -1015,7 +1056,9 @@ def _invoke(request, env, pilot_deadline=None):
         receipt = Path(directory) / "native.json"
         command = [sys.executable, os.fspath(Path(__file__).resolve()), os.fspath(receipt)]
         if pilot_deadline is not None and not request.get("probe_abi"):
-            request = dict(request, pilot_soft_deadline=pilot_deadline, pilot_dispatch=time.monotonic())
+            dispatched = time.monotonic()
+            request = dict(request, pilot_soft_deadline=pilot_deadline, pilot_dispatch=dispatched,
+                           progress_dispatch=dispatched)
         kwargs = {"env": env, "input": json.dumps(request), "text": True, "capture_output": True}
         if pilot_deadline is None:
             if request.get("work_deadline") is not None:
@@ -1030,7 +1073,9 @@ def _invoke(request, env, pilot_deadline=None):
             try:
                 process = subprocess.run(command, timeout=remaining, **kwargs)
             except subprocess.TimeoutExpired as error:
-                raise ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE") from error
+                failure = ProfileBudgetExpired("AUTOTUNE_STARTUP_DEADLINE")
+                failure.pilot_progress = _pilot_progress(error.stderr)
+                raise failure from error
         if process.returncode:
             raise RuntimeError((process.stderr or process.stdout)[-4000:].strip()
                                or f"TOPSPIN_FRONTIER_WORKER_FAILED: exit {process.returncode}")

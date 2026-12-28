@@ -4611,6 +4611,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             held_contract = contract
                 except (NativeGraphAdmissionError, ProfileBudgetExpired, TimeoutExpired, FrontierUnavailable) as error:
                     attempt.update(reason=type(error).__name__, wall_seconds=monotonic() - now)
+                    if isinstance(error, ProfileBudgetExpired) and getattr(error, "pilot_progress", None):
+                        attempt.update(error.pilot_progress)
                     if isinstance(getattr(error, "trial_evidence", None), dict):
                         attempt["external_trial_failure"] = error.trial_evidence
                     if isinstance(error, NativeGraphAdmissionError) and error.native_code:

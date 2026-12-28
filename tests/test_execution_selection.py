@@ -7466,3 +7466,24 @@ def test_exchange_search_cannot_reuse_one_replay_saving_after_a_timeout():
     assert price(4, 4) == (False, 0)
     assert price(4, 5) == (False, 0)
     assert price(7, 5) == (True, 2)
+
+
+def test_isolated_timeout_records_committed_depth_without_buying_a_speed_sample(monkeypatch):
+    from multigpubfs import _topspin, execution_selection
+
+    def timeout(*args, **kwargs):
+        raise _topspin.subprocess.TimeoutExpired("worker", 1., stderr=(
+            b"noise\nMGBFS_PROGRESS READY 0.2 0\nMGBFS_PROGRESS LAYER 0.4 1\n"
+            b"MGBFS_PROGRESS LAYER 0.7 4\nMGBFS_PROGRESS LAYER 0.8 5"))
+
+    monkeypatch.setattr(_topspin.subprocess, "run", timeout)
+    def launch(key, target, depth, end):
+        return _topspin._invoke({"max_seconds": None}, {}, end)
+    _, evidence = execution_selection._compare_execution(
+        _binary_graph(), ["current", "other"], "balanced", monotonic()+100, launch,
+        reference_prefix=dict(layer_sizes=[1], stop="LIMIT"))
+    row = evidence["attempts"][0]
+    assert row["reason"] == "ProfileBudgetExpired"
+    assert row["pilot_last_event"] == "LAYER" and row["pilot_observed_depth"] == 3
+    assert row["pilot_first_commit_seconds"] == .4 and row["pilot_layer_seconds"] == .7
+    assert "scope" not in row and "native_seconds" not in row
