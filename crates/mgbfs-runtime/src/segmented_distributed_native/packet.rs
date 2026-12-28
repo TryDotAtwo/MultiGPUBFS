@@ -467,7 +467,7 @@ impl GenerationStaging {
         boundary: &[u64],
         stride: usize,
     ) {
-        debug_assert!(matches!(stride, 2 | 4));
+        debug_assert!(matches!(stride, 2 | super::layer::OWNER_BOUNDARY_WORDS));
         debug_assert_eq!(boundary.len(), self.peers.len() * stride);
         for (rank, words) in boundary.chunks_exact(stride).enumerate() {
             let sample = (words[1] >> GENERATION_BOUNDARY_LOCALITY_SHIFT) as u16;
@@ -946,8 +946,8 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
     staging.record_committed_observations(
         1,
         5,
-        &[100, boundary, 987, 654, 0, 0, 321, 456, 0, 0, 99, 88],
-        4,
+        &[100, boundary, 987, 654, 3000, 30, 0, 0, 321, 456, 2000, 20, 0, 0, 99, 88, 1000, 10],
+        super::layer::OWNER_BOUNDARY_WORDS,
     );
     assert_eq!(staging.committed.received, 10);
     assert_eq!(staging.committed.sent, 0);

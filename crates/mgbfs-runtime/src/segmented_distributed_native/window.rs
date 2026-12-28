@@ -451,7 +451,7 @@ impl SegmentedDistributedBfs {
                 return Ok(DistributedAdvance::Resource { fatal: code });
             }
             let layer = self
-                .prepare_layer_commit(0, &[], stop, boundary, 0, 0, [0; 2])?
+                .prepare_layer_commit(0, &[], stop, boundary, 0, 0, Default::default())?
                 .ok_or("WINDOW_UNEXPECTED_PACKET_CAPACITY_VOTE")?;
             if layer.global == 0 {
                 return Ok(DistributedAdvance::Complete);

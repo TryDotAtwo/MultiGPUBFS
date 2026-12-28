@@ -208,7 +208,7 @@ impl SegmentedDistributedBfs {
             }
         }
         let mut stop = 0;
-        let Some(layer) = self.prepare_layer_commit(0, &before, &|| 0, &mut stop, 0, 0, [0; 2])?
+        let Some(layer) = self.prepare_layer_commit(0, &before, &|| 0, &mut stop, 0, 0, Default::default())?
         else {
             return Ok(DistributedAdvance::Resource { fatal: 10 });
         };
