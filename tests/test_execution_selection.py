@@ -3098,6 +3098,21 @@ def test_capped_comparison_accounts_for_censoring_before_the_next_decision():
     assert _challenger_value(2, 2., 1., 1., 2., 2.) == pytest.approx(-11 / 9)
 
 
+def test_balanced_collects_two_intervals_at_first_identifiable_depth():
+    from multigpubfs.execution_selection import _compare_execution
+
+    def launch(candidate, target, depth, phase_end):
+        duration = 1. if candidate == "a" else 2.
+        return dict(_prefix_report(depth, duration),
+                    layer_committed_seconds=[duration * i / depth for i in range(depth + 1)])
+
+    _, result = _compare_execution(_binary_graph(), ("a", "b"), "balanced",
+                                   monotonic() + 30, launch, pilot_depth=2)
+    assert result["matched_depth"] == 2
+    assert {row["candidate"]: row["matched_commit_blocks"] for row in result["attempts"]} == {
+        "a": [.5, .5], "b": [1., 1.]}
+
+
 def test_challenger_censoring_depends_on_probe_not_production():
     from math import log
     from multigpubfs.pilot_value import _challenger_value, rank_challengers

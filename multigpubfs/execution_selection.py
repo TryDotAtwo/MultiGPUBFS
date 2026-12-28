@@ -5405,14 +5405,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if preset == "balanced" and decision.get("scope") == "MATCHED_PREFIX":
         layers = decision.get("matched_layer_sizes") or []
         last = len(layers) - 1
-        if last >= _PAIRED_OBSERVATIONS:
+        mid = last // 2
+        # Two disjoint durations need three timestamps. Neither duration
+        # requires an additional difference within its phase.
+        if 0 < mid < last:
             # Keep raw wall cost but condition only on the shared prefix.
             for row in decision["attempts"]:
                 key = row["candidate"]
                 ts = stamps.get(key)
                 if (key in decision.get("compared_seconds", {}) and ts and len(ts) > last
                         and row.get("layer_sizes", [])[:last + 1] == layers):
-                    mid = last // 2
                     row["matched_commit_blocks"] = [ts[mid] - ts[0], ts[last] - ts[mid]]
     if admitted_fallback and decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE"}:
         decision.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
