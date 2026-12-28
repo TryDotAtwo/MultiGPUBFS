@@ -870,3 +870,22 @@ def test_profile_clock_includes_publication_without_mixing_legacy_times(tmp_path
     baseline.report["bfs_seconds"] = 2.
     with pytest.raises(ValueError, match="API_TIMING_MISMATCH"):
         export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, capacity, catalog, evidence)
+
+
+def test_repeated_profile_clock_uses_exchangeable_records_not_the_fastest_pair():
+    from multigpubfs.profile_selection import _ordered_profiles
+
+    def entry(name, seconds, batch=10):
+        return dict(evidence_sha256=name, graph_digest="graph", hardware={"ranks": [1]}, runtime={},
+                    profiles=dict(balanced=dict(api_seconds=seconds, bfs_seconds=.5,
+                                                rank_geometry=[dict(admitted_batch=batch)]),
+                                  max_capacity=dict(api_seconds=4., bfs_seconds=1.)))
+
+    estimates = {}
+    rows, clock = _ordered_profiles([entry("a", 1.), entry("b", 11.), entry("c", 1.),
+                                     entry("d", 20., batch=12)], "balanced", predictions=estimates)
+    assert clock == "api_seconds" and rows[0][1] == "max_capacity"
+    paired = estimates["a", "balanced"]
+    assert paired["observations"] == 2 and paired["expected_seconds"] == 6.
+    assert paired["mean_sd_seconds"] == pytest.approx(5/3**.5)
+    assert estimates["d", "balanced"]["mean_sd_seconds"] is None

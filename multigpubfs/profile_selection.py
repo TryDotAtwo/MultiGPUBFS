@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -533,13 +534,56 @@ def registry_output_refusal(save_all_states, catalog=None):
     return None
 
 
-def _ordered_profiles(matches, preset):
+def _profile_predictions(rows):
+    """Conditional Bayesian bootstrap of the API clock for the same plan.
+
+    A complete recorded profile reused in several pairs is one observation.
+    With no independent run ID, identical records cannot establish repeats.
+    Keep allocation geometry, reserve policy, pressure and output fixed.
+    Dirichlet(1,...,1) on observed records gives the sample mean and
+    population variance divided by n+1 for the uncertain mean. One point
+    does not identify run-to-run noise.
+    """
+    from math import fsum, hypot, sqrt
+    from .profile_registry import _VRAM_BASELINE, _VRAM_BOUNDARIES, _canonical
+
+    outcomes = {"api_seconds", "bfs_seconds", "peak_resident_rows_by_rank",
+                "peak_vram_bytes_by_rank", _VRAM_BASELINE, *_VRAM_BOUNDARIES}
+    groups = {}
+    for entry, arm, profile in rows:
+        plan = {k: v for k, v in profile.items() if k not in outcomes}
+        plan["rank_geometry"] = [{k: v for k, v in rank.items() if k != "free_bytes_at_admission"}
+                                 for rank in profile.get("rank_geometry", ())]
+        key = _canonical([entry["graph_digest"], entry["hardware"], entry["runtime"],
+                          entry.get("archive"), arm, plan])
+        observations, members = groups.setdefault(key, ({}, []))
+        observations[_canonical(profile)] = profile["api_seconds"]
+        members.append((entry["evidence_sha256"], arm))
+    results = {}
+    for observations, members in groups.values():
+        values = list(observations.values())
+        n = len(values)
+        mean = fsum(x/n for x in values)
+        spread = hypot(*((x-mean)/sqrt(n*(n+1)) for x in values)) if n > 1 else None
+        prediction = dict(model="exchangeable_api_bootstrap", observations=n, expected_seconds=mean,
+                          mean_sd_seconds=spread, observed_range_seconds=[min(values), max(values)])
+        for member in members:
+            results[member] = prediction
+    return results
+
+
+def _ordered_profiles(matches, preset, *, predictions=None):
     """Use one clock across the comparison. The physical memory contract
     still uses the historical native slowdown reference.
     """
     rows = [(entry, arm, profile) for entry in matches for arm, profile in entry["profiles"].items()]
     clock = ("api_seconds" if preset == "balanced" and rows and all("api_seconds" in p for _, _, p in rows)
              else "bfs_seconds")
+    if clock == "api_seconds":
+        estimates = _profile_predictions(rows)
+        if predictions is not None:
+            predictions.update(estimates)
+        return sorted(rows, key=lambda item: estimates[item[0]["evidence_sha256"], item[1]]["expected_seconds"]), clock
     return sorted(rows, key=lambda item: item[2][clock]), clock
 
 
@@ -555,7 +599,12 @@ def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers
     mapping = dict(zip(slots, devices))
     by_device = {row["device"]: row for row in inventory}
     choices = {}
-    for entry in catalog["entries"]:
+    entries = [entry for entry in catalog["entries"] if entry.get("local_slots")
+               and entry["graph_digest"] == digest and "archive" not in entry
+               and all("api_seconds" in profile for profile in entry["profiles"].values())]
+    estimates = _profile_predictions([(entry, arm, profile) for entry in entries
+                                      for arm, profile in entry["profiles"].items()])
+    for entry in entries:
         layout = entry.get("local_slots")
         if (not layout or len(layout) >= len(devices) or entry["graph_digest"] != digest
                 or "archive" in entry or not set(layout) <= mapping.keys()
@@ -568,7 +617,7 @@ def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers
         shape = dict(topology, topology_devices=layout)
         if hardware_key(rows, group, shape, driver_versions=drivers, require_rank_slots=True) != entry["hardware"]:
             continue
-        cost = min(profile["api_seconds"] for profile in entry["profiles"].values())
+        cost = min(estimates[entry["evidence_sha256"], arm]["expected_seconds"] for arm in entry["profiles"])
         if cost < incumbent and (group not in choices or cost < choices[group][0]):
             choices[group] = (cost, group, shape, rows)
     return sorted(choices.values())
@@ -646,7 +695,8 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                        and entry["profiles"]["balanced"]["pressure_namespace"] in acceptable]
             if not matches:
                 return None, status
-            candidates, selection_clock = _ordered_profiles(matches, preset)
+            predictions = {}
+            candidates, selection_clock = _ordered_profiles(matches, preset, predictions=predictions)
             if preset == "maxmemory" and not any(
                 entry["capacity_verification"] == "LOWER_PHYSICAL_PEAK" for entry in matches
             ):
@@ -712,7 +762,9 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             # This is also the recipe a balanced request would launch for the
             # same matching context. Rejected arms cannot supply the reference time.
             for index, item in enumerate(candidates):
+                admission_start = time.monotonic()
                 recipe = admit(item)
+                admission_cost = time.monotonic() - admission_start
                 if recipe is not None:
                     break
             else:
@@ -793,30 +845,41 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     "slowdown_limit": None,
                 }
                 status["historical_network_by_rank"] = historical_network
+            if predictions:
+                prediction = predictions[entry["evidence_sha256"], item[1]]
+                status.update(timing_prediction=prediction, historical_selection_seconds=prediction["expected_seconds"])
             if (free_placement and local_multigpu and not save_all_states
                     and preset == "balanced" and selection_clock == "api_seconds"):
-                import time
-
                 started = time.monotonic()
-                baseline_seconds = recipe.evidence["api_seconds"]
+                # Cold estimate from the admission just made. Replace it
+                # with comparable subgroup checks once available.
+                checks = []
+                original = baseline_seconds = status["historical_selection_seconds"]
                 groups = _local_profile_groups(catalog, graph_digest, devices, topology,
                                                rank_inventory, drivers, baseline_seconds)
                 for lower, group, shape, rows in groups:
-                    elapsed = time.monotonic() - started
-                    if lower + elapsed >= baseline_seconds:
+                    # Past admission time is sunk for both alternatives.
+                    # Charge the next check before ordering it. The best
+                    # matching mean is optimistic until live validation.
+                    expected_cost = sum(checks)/len(checks) if checks else admission_cost
+                    if lower + expected_cost >= baseline_seconds:
                         break
+                    admission_started = time.monotonic()
                     candidate, decision = select_registry_recipe(
                         spec, graph, preset, native, env, capabilities, deadline,
                         hardware=lambda: (rows, group, shape, drivers), inventory=lambda: rows,
                         packet_address=packet_address, catalog=catalog)
+                    checks.append(time.monotonic() - admission_started)
                     if candidate is None or decision.get("historical_selection_clock") != "api_seconds":
                         continue
                     elapsed = time.monotonic() - started
-                    if candidate.evidence["api_seconds"] + elapsed < baseline_seconds:
+                    if decision["historical_selection_seconds"] < baseline_seconds:
                         decision.update(selected_local_devices=list(group), placement_seconds=elapsed,
-                                        original_group_api_seconds=baseline_seconds)
+                                        admission_seconds=checks[-1],
+                                        original_group_api_seconds=original)
                         recipe, status = candidate, decision
-                        baseline_seconds = candidate.evidence["api_seconds"]
+                        baseline_seconds = decision["historical_selection_seconds"]
+                status.update(placement_seconds=time.monotonic() - started, subgroup_check_seconds=checks)
             profile_remaining()
             return recipe, status
     except ProfileBudgetExpired:
