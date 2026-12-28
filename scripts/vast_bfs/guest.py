@@ -13,6 +13,29 @@ from urllib.request import Request, urlopen
 from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
 import zipfile
+import threading
+
+
+class Progress:
+    """Publish counters only when the existing controller poll requests them."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.received = 0
+        self.stage = "CONNECT"
+
+    def note(self, stage=None, n=0):
+        with self.lock:
+            self.received += n
+            if stage is None and not os.path.exists("sample"):
+                return
+            if stage is not None:
+                self.stage = stage
+            Path("sample").unlink(missing_ok=True)
+            Path("progress.tmp").write_text(f"{self.stage} {self.received}")
+            os.replace("progress.tmp", "progress")
+
+
+progress = Progress()
 
 
 def download(link, bound, end):
@@ -25,9 +48,20 @@ def download(link, bound, end):
         req = Request(link, headers={"Range": f"bytes={start}-{stop-1}"})
         return urlopen(req, timeout=min(45, remaining))
 
+    progress.note("CONNECT")
     with request(0, 1) as response:
         if response.status == 200:
-            return response.read(bound+1)
+            progress.note("STREAM")
+            data = bytearray()
+            while len(data) <= bound:
+                if time.time() >= end:
+                    raise TimeoutError("input deadline")
+                chunk = response.read1(min(io.DEFAULT_BUFFER_SIZE, bound+1-len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                progress.note(n=len(chunk))
+            return data
         interval, sep, length = response.headers.get("Content-Range", "").partition("/")
         if response.status != 206 or interval != "bytes 0-0" or not sep:
             raise ValueError("invalid artifact range")
@@ -37,6 +71,7 @@ def download(link, bound, end):
 
     # Disjoint writes into one bounded buffer. A connection failure
     # reopens only the unfinished suffix. Verify the whole digest below.
+    progress.note("RANGES")
     data = bytearray(size)
     def part(bounds):
         start, stop = bounds
@@ -56,6 +91,7 @@ def download(link, bound, end):
                             raise OSError("short artifact range")
                         data[start:start+n] = chunk
                         start += n
+                        progress.note(n=n)
                         delay = 1
             except (URLError, OSError, IncompleteRead) as error:
                 if isinstance(error, HTTPError) and error.code < 500 and error.code != 429:
@@ -81,6 +117,7 @@ def fetch(link, size, digest, end):
             body = download(link, bound, end)
             if len(body)>bound:
                 raise ValueError("oversized input artifact")
+            progress.note("VERIFY")
             with zipfile.ZipFile(io.BytesIO(body)) as archive:
                 member = archive.getinfo("payload.tgz")
                 if member.file_size != size:
@@ -112,6 +149,7 @@ def main():
     digest, size, mode, end, collect_at, fetch_end = sys.argv[1:]
     deadline = int(end)
     raw = fetch(sys.stdin.readline().strip(), int(size), digest, min(deadline, float(fetch_end)))
+    progress.note("UNPACK")
     unpack(raw)
     Path("unpacked").touch()
     # The worker stops computation at end. Allow its cleanup and atomic

@@ -52,7 +52,9 @@ if (root/"exit").exists():
 elif (root/"unpacked").is_file():
     print("RUNNING")
 else:
-    print("FETCHING")
+    (root/"sample").touch()
+    progress=root/"progress"
+    print("FETCHING",progress.read_text() if progress.is_file() else "CONNECT 0")
 """
 COLLECT = r"""
 import io,json,pathlib,sys,tarfile
@@ -238,6 +240,9 @@ class Remote:
         try:
             while True:
                 state = self.exchange([PYTHON,"-c",CHECK,root],min(end,time.time()+180)).strip()
+                if re.fullmatch(rb"FETCHING (CONNECT|STREAM|RANGES|VERIFY|UNPACK) [0-9]+", state):
+                    print("INPUT_PROGRESS", state.decode(), flush=True)
+                    state = b"FETCHING"
                 if state not in (b"FETCHING", b"RUNNING", b"FINISHED"):
                     raise RuntimeError("unknown worker state")
                 if state != last:
