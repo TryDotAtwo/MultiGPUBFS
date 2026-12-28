@@ -584,7 +584,7 @@ def legacy_layout_work(source):
     return width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
 
 
-def _common_unitriangular(source, local, budget, *, quotient_digits=0, block_form=False):
+def _common_unitriangular(source, local, budget, *, quotient_digits=0, block_form=False, transpose=False):
     """Find a common upper unitriangular basis of the local linear blocks.
 
     V[0] is the local space. V[k+1] = sum_g (M_g - I) V[k] descends.
@@ -614,6 +614,8 @@ def _common_unitriangular(source, local, budget, *, quotient_digits=0, block_for
         for matrix in source.M:
             budget.charge(n * n)
             delta = tuple(tuple((matrix[i][j] - int(i == j)) % p for j in local) for i in local)
+            if transpose:
+                delta = tuple(zip(*delta))
             if not any(map(any, delta)):
                 continue
             for vector in space.values():
@@ -660,7 +662,9 @@ def _common_unitriangular(source, local, budget, *, quotient_digits=0, block_for
         for i, x in zip(local, vector, strict=True):
             column[i] = x
         full[axis] = tuple(column)
-    change = _inverse(tuple(zip(*full)), p, budget)
+    # The columns stored as rows already give Q^-T for the dual
+    # action. Avoid two cancelling matrix inversions.
+    change = tuple(full) if transpose else _inverse(tuple(zip(*full)), p, budget)
     return (change, stable) if block_form else change
 
 
@@ -677,7 +681,7 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
     these directions. The dual objective instead uses independent rows of D
     as covectors. None of these ordering objectives ranks GPU time.
     """
-    if strategy not in ("image", "bias", "dual", "flag"):
+    if strategy not in ("image", "bias", "dual", "flag", "dual_flag"):
         raise ValueError("AFFINE_LAYOUT_STRATEGY")
     width, prime = len(source.basis), source.prime
     if not isinstance(hardware, AffineLayoutHardware):
@@ -699,17 +703,21 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
         return AffineProgramCost(value["program_words"], value["mode"])
 
     baseline = cost(source)
-    if strategy == "flag":
-        transform, stable = _common_unitriangular(source, local, budget, block_form=True)
+    if strategy in ("flag", "dual_flag"):
+        dual = strategy == "dual_flag"
+        transform, stable = _common_unitriangular(source, local, budget, block_form=True, transpose=dual)
+        # Q M^T Q^-1 = H implies Q^-T M Q^T = H^T. The annihilator
+        # of the stable dual space is invariant for the local linear action.
         if transform == identity:
             raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
         changed = certify_affine_basis(source, transform, _budget=budget)
-        if any(matrix[i][j] != int(i == j) for matrix in changed.M
-               for i in local[stable:] for j in local if i >= j):
+        if any((matrix[j][i] if dual else matrix[i][j]) != int(i == j)
+               for matrix in changed.M for i in local[stable:] for j in local if i >= j):
             raise ValueError("AFFINE_LAYOUT_FLAG_PROOF")
         return AffineLayoutPlan(changed, transform, changed.inverse_transform, hardware.owner_axes,
                                 words, lanes, tiles, baseline, cost(changed), 2,
-                                ("COMMON_LOCAL_UNITRIANGULAR" if not stable else
+                                (f"UNITRIANGULAR_SUBSPACE_DIM_{len(local)-stable}" if dual else
+                                 "COMMON_LOCAL_UNITRIANGULAR" if not stable else
                                  f"UNITRIANGULAR_QUOTIENT_STABLE_DIM_{stable}"), hardware.hardware_key)
     # Count one vote per direction per label. Repeated columns of a single
     # rank-one generator all span the same line, even over an odd field.

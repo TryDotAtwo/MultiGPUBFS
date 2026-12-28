@@ -426,8 +426,8 @@ _AFFINE_BASIS_ALTERNATIVES = {
     (codec.canonical_candidate, objective): replace(codec, candidate=codec.candidate + "_" + objective)
     for codec in AFFINE_LAYOUT_COORDINATES
     # The original structural layout identifier belongs to the central extension.
-    for objective in (("image", "sources", "moves", "bias", "dual", "flag", "owner", "quotient")
-                      if codec.worker_value == "matrix-structural" else ("moves", "bias", "dual", "flag", "owner", "quotient"))
+    for objective in (("image", "sources", "moves", "bias", "dual", "flag", "dual_flag", "owner", "quotient")
+                      if codec.worker_value == "matrix-structural" else ("moves", "bias", "dual", "flag", "dual_flag", "owner", "quotient"))
 }
 
 # A distinct control graph for the joint action: compare Q to the
@@ -1853,7 +1853,7 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     delta = any(matrix != identity for matrix in coordinates.M)
     objectives = ["central"] if bridge is not None else []
     if delta:
-        objectives += ["image", "dual", "flag"]
+        objectives += ["image", "dual", "flag", "dual_flag"]
     elif coordinates.prime == 2:
         objectives += ["sources", "moves"]
     else:
@@ -1954,7 +1954,7 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
         remaining //= coordinates.prime
     width = len(coordinates.basis)
     identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
-    delta_program = objective in ("image", "bias", "dual", "flag")
+    delta_program = objective in ("image", "bias", "dual", "flag", "dual_flag")
     owner_program = objective == "quotient" or (objective == "owner" and (
         remaining != 1 or coordinates.prime != 2 or any(matrix != identity for matrix in coordinates.M)))
     cyclic_world = None

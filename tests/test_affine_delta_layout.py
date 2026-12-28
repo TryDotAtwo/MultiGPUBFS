@@ -478,6 +478,28 @@ def test_common_flag_for_noncommuting_shears_reaches_catalog(p):
     assert any("_flag" in key and arm.recipe.coordinate_control in arms for key, arm in arms.items())
 
 
+@pytest.mark.parametrize("p", [2, 3])
+def test_dual_flag_recovers_fixed_line_without_a_trivial_quotient(p):
+    # All three output directions are changed, but no shear reads x0.
+    edges = [(0, 3), (1, 3), (2, 3), (1, 2), (2, 1), (0, 1)]
+    moves = [([int(i == j) + int((i, j) == edge) for i in range(4) for j in range(4)], p)
+             for edge in edges]
+    graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+    source = compile_matrix_coordinates(graph, precompress=False)
+    program = policy.affine_binary_program if p == 2 else policy.affine_sparse_program
+    with pytest.raises(ValueError, match="NO_COMMON_LOCAL_UNITRIANGULAR_FLAG"):
+        compile_delta_layout(source, AffineLayoutHardware(), program=program, strategy="flag")
+    plan = compile_delta_layout(source, AffineLayoutHardware(), program=program, strategy="dual_flag")
+    assert plan.search_stop_reason == "UNITRIANGULAR_SUBSPACE_DIM_1"
+    changed = plan.coordinates
+    assert all(tuple(row[-1] for row in m) == (0, 0, 1) for m in changed.M)
+    for rank in range(source.domain):
+        state = source.decode(rank)
+        for label in range(len(edges)):
+            assert changed.decode(changed.step(changed.encode(state), label)) == tuple(
+                graph.successor(list(state), label))
+
+
 def test_common_flag_rejects_whole_space_stable_image():
     graph = _actions(2, 5)
     source = compile_matrix_coordinates(graph, precompress=False)
