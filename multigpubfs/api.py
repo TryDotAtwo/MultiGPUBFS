@@ -1283,6 +1283,7 @@ class BfsSession:
 
             registry = registry_source(self._profile_registry, self._profile_registry_sha256, env) if not manual else None
             profile_status = None
+            original_devices = devices
             if save_all_states and (self._tune != "auto" or explicit_frontier_environment(env)):
                 registry = None
             catalog = None
@@ -1317,6 +1318,11 @@ class BfsSession:
                 )
                 if recipe is not None and (profile_status or {}).get("selected_local_devices"):
                     devices = tuple(profile_status["selected_local_devices"])
+                    if (self._devices is not None or self._gpus is not None or preset != "balanced"
+                            or save_all_states or self._tune != "auto" or manual
+                            or any(type(d) is not int for d in devices) or len(set(devices)) != len(devices)
+                            or not set(devices) < set(original_devices)):
+                        raise RuntimeError("INVALID_REGISTRY_SUBGROUP")
                     by_device = {row["device"]: row for row in inventory}
                     inventory = [by_device[d] for d in devices]
 
@@ -1575,9 +1581,31 @@ class BfsSession:
                 and not manual and not explicit_frontier_environment(env)
             )
             if recipe is not None and not prepare_registry_recovery:
+                from .capacity_recovery import retired_preseed
+                from .process_control import NativeGraphAdmissionError
+                from .profile_selection import RegistryAdmissionRefused
+
                 memory = recipe.memory
-                report = launch(memory, capabilities, recipe)
-                expected = recipe.evidence
+                try:
+                    report = launch(memory, capabilities, recipe)
+                except (NativeGraphAdmissionError, RegistryAdmissionRefused) as exc:
+                    refusal = exc.__cause__ if isinstance(exc, RegistryAdmissionRefused) else exc
+                    if (devices == original_devices or self._pool.poisoned
+                            or not retired_preseed(output, refusal) or Path(output).exists()
+                            or selection_budget_expired(selection_deadline)):
+                        raise
+                    # Only the profiled subgroup was refused. Retire its
+                    # allocations and re-enter ordinary planning with the
+                    # original devices and the original absolute deadline.
+                    startup_control(self._pool.release_memory)
+                    profile_status = dict(status="SUBGROUP_ADMISSION_REFUSED", reason=refusal.native_code,
+                                          refused_devices=list(devices), restored_devices=list(original_devices),
+                                          evidence_sha256=profile_status.get("evidence_sha256"))
+                    devices = original_devices
+                    inventory = startup_control(self._live_inventory, native, devices, env)
+                    recipe = None
+                else:
+                    expected = recipe.evidence
             if recipe is None or prepare_registry_recovery:
                 def load_inventory():
                     nonlocal inventory
