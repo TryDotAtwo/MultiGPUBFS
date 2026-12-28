@@ -60,11 +60,12 @@ def test_owner_offer_uses_one_action_before_future_frontier_is_known():
     from math import isclose
     from multigpubfs.pilot_value import ownership_probe_value
 
-    sizes = [1, 2, 4, 8, 16]
+    sizes = [1, 2, 4, 8, 6]
     # Short prefix favors the first plan, long suffix the second.
     measured = [("cheap_setup", sizes, [0., 1., 3., 7., 15.], 15.),
                 ("cheap_work", sizes, [0., .5, 1.5, 3.5, 7.5], 30.)]
     offer = ownership_probe_value(measured, 1000, 200.)
+    assert offer["remaining_states"]["path_0"] > 30 > offer["remaining_states"]["path_2"]
     assert offer["incumbent"] == "cheap_work"
     assert offer["switch_pace_cutoff"] == .5
     for model in offer["posteriors"].values():
