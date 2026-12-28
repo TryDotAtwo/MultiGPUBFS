@@ -6976,6 +6976,32 @@ def test_coordinate_opening_uses_independent_contrasts_not_catalogue_votes(monke
     assert selection._coordinate_opening(["start", "middle"], list(recipes), domains, recipes) == "start"
 
 
+def test_opening_counts_only_reusable_interventions_on_the_same_path(monkeypatch):
+    from types import SimpleNamespace
+    from multigpubfs import execution_selection as selection
+
+    recipes = {}
+    for codec, width in (("a", 2), ("b", 2), ("c", 4)):
+        for bits in (3, width):
+            recipes[codec + str(bits)] = dict(coordinate_codec=codec, generation="direct",
+                                              frontier_bits=bits, owner_layout=codec)
+    monkeypatch.setattr(selection, "DENSE_COORDINATE_RECIPES",
+                        {k: SimpleNamespace(color_control=False) for k in recipes})
+    monkeypatch.setattr(selection, "_comparison_controls", lambda _: {})
+    groups = dict.fromkeys(recipes, ("worker", (1, 0)))
+    domains = dict.fromkeys(recipes, 100)
+    for order in (list(recipes), list(reversed(recipes))):
+        trace = {}
+        assert selection._coordinate_opening(["c3", "a3", "b3"], order, domains, recipes,
+                                             trace=trace, cost_groups=groups) in {"a3", "b3"}
+        assert trace["opening_transferable_contrasts"] == {"a3": ["bits"], "b3": ["bits"], "c3": []}
+    groups["a2"] = ("worker", (0, 1))
+    groups["b2"] = ("coordinator", (1, 0))
+    assert selection._coordinate_opening(["a3", "b3", "c3"], order, domains, recipes,
+                                         trace=trace, cost_groups=groups) == "c3"
+    assert trace["opening_contrasts"] == {"a3": [], "b3": [], "c3": ["bits"]}
+
+
 def test_cold_price_does_not_cross_ordered_gpu_groups():
     from multigpubfs.execution_selection import _screen_offer
 

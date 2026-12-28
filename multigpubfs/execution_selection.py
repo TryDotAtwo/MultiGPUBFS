@@ -1568,7 +1568,7 @@ def _contingent_arms():
             | set(DENSE_GENERATION_ARMS) | {_HASH_GENERATION_ARM})
 
 
-def _coordinate_opening(eligible, candidates, domains, recipes, *, trace=None):
+def _coordinate_opening(eligible, candidates, domains, recipes, *, trace=None, cost_groups=None):
     """Cold experiment design on the smallest common rank space.
 
     No speed observations yet. Prefer a reference exposing more independent
@@ -1590,21 +1590,42 @@ def _coordinate_opening(eligible, candidates, domains, recipes, *, trace=None):
     controls = _comparison_controls(candidates)
     contingent = _contingent_arms()
     axes = {}
+    edges = {}
+    contexts = {}
     for key in tied:
         isolated = set()
         for other, features in pool.items():
             if other in contingent or any(c != key for c in controls.get(other, ())):
                 continue
+            path = cost_groups.get(key) if cost_groups else None
+            if cost_groups and (path is None or path != cost_groups.get(other)):
+                continue
             diff = contrast(pool[key], features)
             if len(diff) == 1:
-                isolated.add(diff[0][0])
+                name, before, after = diff[0]
+                isolated.add(name)
+                # An observed A -> A' can inform B -> B' only for the
+                # identical intervention in a distinct context. No timing
+                # is inferred here. experiment_values checks actual launches.
+                try:
+                    signature = (path, name, before, after)
+                    hash(signature)
+                except TypeError:
+                    continue
+                edges.setdefault(key, set()).add(signature)
+                context = contexts.setdefault(signature, pool[key])
+                if context != pool[key]:
+                    contexts[signature] = None
         axes[key] = sorted(isolated)
+    transferable = {key: sorted({edge[1] for edge in edges.get(key, ())
+                                 if contexts[edge] is None}) for key in tied}
     if trace is not None:
         trace["opening_contrasts"] = axes
-    return max(tied, key=lambda k: len(axes[k]))
+        trace["opening_transferable_contrasts"] = transferable
+    return max(tied, key=lambda k: (len(axes[k]), len(transferable[k])))
 
 
-def _first_direct_counts(candidates, domains, recipes, *, trace=None):
+def _first_direct_counts(candidates, domains, recipes, *, trace=None, cost_groups=None):
     eligible = []
     for key in candidates:
         domain = domains.get(key)
@@ -1621,7 +1642,7 @@ def _first_direct_counts(candidates, domains, recipes, *, trace=None):
                     or recipe.get("coordinate_codec") != DENSE_COORDINATE_RECIPES[key].coordinates.receipt_codec):
                 continue
         eligible.append(key)
-    return _coordinate_opening(eligible, candidates, domains, recipes, trace=trace)
+    return _coordinate_opening(eligible, candidates, domains, recipes, trace=trace, cost_groups=cost_groups)
 
 
 def _direct_retry_order(screen, finalists, recipes):
@@ -3921,7 +3942,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # IDs. Try it once ahead of the ordinary reference
     # only when we can publish the requested output, and no smaller
     # certified representation, pinned probe or reserved cohort competes.
-    direct_key = _first_direct_counts(candidates, product_domains, recipes, trace=evidence)
+    direct_key = _first_direct_counts(candidates, product_domains, recipes, trace=evidence,
+                                      cost_groups=getattr(launch, "cost_groups", None))
     direct_domain = product_domains.get(direct_key)
     # Local archive capture owns the complete directory on the destination
     # filesystem. External probes cannot promise that all rank files survive.
@@ -6430,7 +6452,7 @@ def _next_cold_comparison(order, index, reusable, controls):
     return tuple(k for k in pending if k in needed)
 
 
-def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="balanced"):
+def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="balanced", cost_groups=None):
     """Reserve one ordinary Push before trying multiple storage geometries."""
     eligible = []
     for key in candidates:
@@ -6440,7 +6462,7 @@ def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="
             continue
         if (recipes.get(key) or {}).get("generation", plan.generation) == "direct":
             eligible.append(key)
-    return _coordinate_opening(eligible, candidates, domains, recipes)
+    return _coordinate_opening(eligible, candidates, domains, recipes, cost_groups=cost_groups)
 
 
 def _owner_control(key):
@@ -7368,7 +7390,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         options["allow_small_completion"] = False
     has_certified_extension = pilot_depth is not None and bool(pilot_layer_sizes) and len(candidates) > 1
     groups = _comparison_controls(candidates, excluded=excluded)
-    speed_probe = (_balanced_coordinate_probe(candidates, dense_domains or {}, dense_recipes or {})
+    speed_probe = (_balanced_coordinate_probe(candidates, dense_domains or {}, dense_recipes or {},
+                                              cost_groups=getattr(launch, "cost_groups", None))
                    if preset == "maxmemory" else None)
     screen_slots = _screen_width(candidates, groups, preset, speed_probe)
     # Reserve a complete comparison even after a direct-first reorder.
@@ -7397,7 +7420,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             if (type(domain) is int and domain > 0 and domain == domain_floor
                     and all(k in candidates for k in priority)
                     and all(domains.get(k) == domain for k in matched)
-                    and _first_direct_counts(candidates, domains, dense_recipes or {}) == _MIXED_PUSH_ARM):
+                    and _first_direct_counts(candidates, domains, dense_recipes or {},
+                                             cost_groups=getattr(launch, "cost_groups", None)) == _MIXED_PUSH_ARM):
                 cohort = dict(evidence_key="mixed_pull_schedule", candidates=priority,
                               reason="DIRECT_FAMILY_OUTSIDE_SCREEN", domain=domain,
                               model_status="SCHEDULING_ONLY")
