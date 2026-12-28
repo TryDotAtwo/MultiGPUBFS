@@ -5718,13 +5718,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         and row.get("layer_sizes", [])[:last + 1] == layers):
                     row["matched_commit_blocks"] = [ts[mid] - ts[0], ts[last] - ts[mid]]
     if (preset == "balanced" and decision.get("scope") == "MATCHED_PREFIX"
-            and decision.get("status") == "MEASURED" and not save_all_states and not admitted_fallback
-            and getattr(launch, "placement_sources", None)):
+            and decision.get("status") == "MEASURED" and not save_all_states and not admitted_fallback):
         keys = decision["compared_candidates"]
         # A paid prefix is not a retained traversal. Switch only between
         # already admitted independent launches on the identical work.
-        if (any(k in launch.placement_sources for k in keys)
-                and all(admission_only_execution_eligible(k) and k in reports for k in keys)):
+        # The same startup-versus-suffix tradeoff exists with pinned
+        # devices. Never relax a dependent treatment's control contract.
+        if all(admission_only_execution_eligible(k) and k in reports for k in keys):
             from .experiment_design import replay_choice
             remaining = deadline - monotonic()
             bounds = [reports[k]["fixed_domain"]["domain"] for k in keys

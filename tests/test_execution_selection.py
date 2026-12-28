@@ -7205,3 +7205,24 @@ def test_exchange_design_guards_against_a_late_change_of_traffic():
     assert evidence["options"][1]["last_reclassified_remote_bytes"] == 1
     last[0][2] = 2  # Impossible for this cumulative counter.
     assert design()[0] == (9, 12)
+
+
+@pytest.mark.parametrize("setup, expected", [(0., "fast"), (30., "current")])
+def test_restart_selection_prices_setup_even_without_placement_alternatives(monkeypatch, setup, expected):
+    from multigpubfs import execution_selection as selection
+
+    clock = [0.]
+    monkeypatch.setattr(selection, "monotonic", lambda: clock[0])
+
+    def launch(key, target, depth, end):
+        duration = 1. if key == "current" else .9
+        clock[0] += duration + (setup if key == "fast" else 0.)
+        row = _prefix_report(depth, duration)
+        row["layer_committed_seconds"] = [duration*i/depth for i in range(depth+1)]
+        return row
+
+    key, report = choose_execution(_binary_graph(), ["current", "fast"], "balanced",
+                                   100., launch, pilot_depth=4)
+    assert report["production_replay"]["prefix_leader"] == "fast"
+    assert key == report["production_replay"]["selected"] == expected
+    assert report["production_replay"]["prefix_wall_seconds"]["fast"] == pytest.approx(.9 + setup)
