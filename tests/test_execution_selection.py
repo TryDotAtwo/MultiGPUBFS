@@ -5072,8 +5072,14 @@ def test_short_maxmemory_screens_the_ordinary_direct_program_and_its_storage_pai
 
     choose_execution(_binary_graph(), ordered, "maxmemory", 25.0, launch,
                      dense_domains={direct: 15625, other: 15625}, dense_recipes={other: {"generation": "direct"}})
-    color = f"{codec.candidate}_sparse_colors_normal_geometry"
-    assert calls == ["balanced_default", direct, DENSE_COLOR_CONTROLS[color], color]
+    # Both direct programs have the same certified domain. No observed
+    # timings distinguish them. The storage pair must isolate the selected
+    # operator, whichever eligible reference the cold design picked.
+    assert len(calls) == 4 and calls[0] == "balanced_default"
+    assert calls[1] in {direct, other}
+    suffix = "_sparse" if calls[1] == direct else ""
+    color = f"{codec.candidate}{suffix}_colors_normal_geometry"
+    assert calls[2:] == [DENSE_COLOR_CONTROLS[color], color]
 
 
 def test_maxmemory_retries_timed_out_direct_control_before_cold_history(monkeypatch):
