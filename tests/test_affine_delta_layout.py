@@ -154,13 +154,28 @@ def test_permutation_hull_is_not_a_full_orbit_certificate():
     assert any(arm.recipe.coordinate_control for arm in _catalog(graph, 2, adapter="permutation").values())
 
 
-def test_delta_search_skips_no_gain_missing_abi_pins_and_unproved_geometry():
+def test_delta_search_respects_missing_abi_pins_and_unproved_geometry():
     graph = _actions(2, 5)
     source = compile_matrix_coordinates(graph, precompress=False)
     with pytest.raises(AffineBudgetExceeded):
         compile_delta_layout(source, AffineLayoutHardware(), program=policy.affine_binary_program, maximum_work=1)
+    # The unmodified local chain is already upper unitriangular. The
+    # dual basis reverses its digit order without changing owner bits.
+    plain = _actions(2, 5, mixed=False)
+    alternatives = _catalog(plain, 2)
+    dual = [arm for key, arm in alternatives.items() if "_dual_flag" in key]
+    assert dual
+    original = compile_matrix_coordinates(plain, precompress=False)
+    from multigpubfs.physical_coordinates import certify_affine_basis
+    for arm in dual:
+        assert arm.recipe.coordinate_control in alternatives
+        matrix = tuple(map(tuple, arm.recipe.certificate["layout"]["transform"]))
+        changed = certify_affine_basis(original, matrix)
+        ranks = [changed.encode(original.decode(i)) for i in range(original.domain)]
+        assert sorted(ranks) == list(range(original.domain))
+        assert any(i != j for i, j in enumerate(ranks))
+        assert all(i % 2 == j % 2 for i, j in enumerate(ranks))
     for arms in (
-        _catalog(_actions(2, 5, mixed=False), 2),
         _catalog(graph, 3),
         _catalog(graph, 2, features={policy.BITMAP_AFFINE_LAYOUT_ABI: False}),
         _catalog(graph, 2, env={policy.DENSE_AFFINE_LAYOUT_ENV: "0"}),
