@@ -2,7 +2,7 @@
 from multigpubfs.experiment_design import experiment_values, factors
 
 
-def request(*, slow=False, overhead=0., mismatch=False, censored=False, required=False):
+def request(*, slow=False, overhead=0., mismatch=False, censored=False, required=False, dependent=False):
     # Change two independent physical choices. One intervention has been
     # measured in a second context. Neither unseen result enters the design.
     choices = {name: factors({"coordinate_codec": "one", "generation": op,
@@ -21,7 +21,10 @@ def request(*, slow=False, overhead=0., mismatch=False, censored=False, required
         report["q"]["admitted_batches"] = [32]
     if censored:
         report["p"]["reason"] = "DEADLINE"
-    return experiment_values(["t", "s"], {"s": ["r"]}, choices, report, stamps,
+    dependencies = {"s": ["r"]}
+    if dependent:
+        dependencies["t"] = ["s"]
+    return experiment_values(["s", "t"], dependencies, choices, report, stamps,
                              dict.fromkeys(choices, 1 << 30), 100., protected={"s"} if required else ())
 
 
@@ -37,6 +40,8 @@ def test_intervention_repriced_on_current_work_and_total_wall():
     assert not request(mismatch=True)
     assert not request(censored=True)
     assert not request(required=True)
+    assert not request(slow=True, dependent=True)
+    assert request(dependent=True)["s"]["probe"]
 
 
 def test_posterior_prices_a_short_probe_when_long_one_wastes_work():

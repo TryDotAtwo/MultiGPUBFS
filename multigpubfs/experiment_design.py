@@ -229,6 +229,10 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
             change = contrast(choices[left], choices[right])
             if change:
                 transitions.setdefault(change, []).append((left, right))
+    # A control can be worth buying on its own. A nonpositive standalone
+    # value cannot defer it behind a dependent whose value is still unknown.
+    pending = tuple(pending)
+    controls = {key for arm in pending for key in dependencies.get(arm, ())}
     out = {}
     for arm in pending:
         if not choices.get(arm) or arm in protected or arm in reports:
@@ -280,6 +284,8 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
                 prices = dict(exchangeable=fsum(values)/len(values), recent=values[-1])
                 r["work_models"][name] = prices
                 net.extend(prices.values())
+        if arm in controls and min(net) <= 0:
+            continue
         out[arm] = dict(model="MATCHED_FACTOR_POSTERIOR_V2", scope="CURRENT_CALL_ONLY",
                         calibration="CONDITIONAL_EXCHANGEABLE_RATIOS", support=scenarios,
                         budget_seconds=cap, available_seconds=budget, net_range_seconds=[min(net), max(net)],
