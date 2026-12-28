@@ -7547,3 +7547,30 @@ def test_orbit_certificate_finds_a_hidden_common_flag():
     # A reflection has no unitriangular flag in characteristic three.
     cert["move_linear"][0] = [[2, 0], [0, 1]]
     assert triangular_orbit_size(cert) is None
+
+
+def test_screening_reachability_survives_a_change_of_final_launcher(monkeypatch):
+    from multigpubfs import execution_selection as selector
+    clock = [0.]
+    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
+    graph = _binary_graph(20)
+    sizes = _layers(20)
+
+    def launch(key, target, depth, end):
+        elapsed = .1 if key == "base" else .12
+        clock[0] += elapsed
+        report = _prefix_report(depth, elapsed)
+        report["layer_committed_seconds"] = [elapsed * i / depth for i in range(depth+1)]
+        if depth == 4 and key == "rival":
+            report.update(graph_digest=graph.digest(), topspin_rank_domain=2**21,
+                          orbit_reachable_states=2**20)
+        return report
+
+    _, evidence = choose_execution(
+        graph, ("base", "rival"), "balanced", 100., launch,
+        reference_prefix=dict(layer_sizes=[1], stop="LIMIT"),
+        pilot_depth=4, pilot_layer_sizes=sizes)
+    final = evidence["final_round"]
+    assert final["reachability_source"] == "SCREENING"
+    assert final["attempts"][0]["certified_reachable_states"] == 2**20
+    assert "certified_reachable_states" not in final["cpu_prefix"]

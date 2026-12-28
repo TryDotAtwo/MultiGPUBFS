@@ -3824,7 +3824,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
                      pressure_screen=None, retained_screen=None, screen_width=None, ready_counts=None, bounded_counts=None,
-                     certified_sizes=None,
+                     certified_sizes=None, inherited_bounds=None,
                      capacity_screen=False, reference_storage=None,
                      hash_stop_supported=False, capacity_direct=None, route_batch=None, owner_screen=None, wave_budgets=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
@@ -4059,7 +4059,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     work_proof = {k: cpu[k] for k in ("certified_reachable_states", "certified_diameter_bound") if k in cpu}
     if cpu_full:
         work_proof.update(certified_reachable_states=sum(known), certified_layer_count=len(known))
-    affine_proof_pending = bool(recipes) and not work_proof
+    # The second round belongs to the same graph and start. Preserve
+    # certified cardinality independently of its physical witness, never
+    # a device price, allocation or extrapolated layer curve.
+    if inherited_bounds and "certified_reachable_states" in inherited_bounds:
+        count = inherited_bounds["certified_reachable_states"]
+        if count != work_proof.get("certified_reachable_states", count):
+            raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
+        work_proof["certified_reachable_states"] = count
+        evidence["graph_bounds"] = dict(work_proof)
+        evidence["reachability_source"] = "SCREENING"
+    affine_proof_pending = bool(recipes) and "certified_reachable_states" not in work_proof
     stamps = {}
     runnable = set()
     baseline_refusal = None
@@ -4709,7 +4719,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     work_proof["certified_reachable_states"] = count
                     for prior in reports.values():
                         prior.update(work_proof)
-            if affine_proof_pending and (reports or resident_rows) and not work_proof and not complete:
+            if (affine_proof_pending and (reports or resident_rows) and not complete
+                    and "certified_reachable_states" not in work_proof):
                 # Spend proof time only once there are measured alternatives.
                 # The canonical and conjugate programs describe one graph.
                 affine_proof_pending = False
@@ -8574,6 +8585,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 options["owner_screen"] = screening
     selected, final = _compare_execution(
         graph, finalists, preset, comparison_deadline, launch, pilot_depth=final_depth,
+        inherited_bounds=screening.get("graph_bounds"),
         **dict(options, fallback=winner),
     )
     if preset == "balanced":
