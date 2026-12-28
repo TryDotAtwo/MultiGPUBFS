@@ -7245,3 +7245,33 @@ def test_cold_observation_uses_proven_work_before_any_gpu_timing():
     assert _cold_horizon(prefix, 10) == (4, 10)
     assert _observation_depth(prefix, 2, degree=3, domain=10) == 2
     assert _cold_horizon(prefix, None) == (_PILOT_DEPTH, None)
+
+
+def test_extension_separates_possible_completion_from_encoding_capacity():
+    from multigpubfs.execution_selection import _priced_prefix_extension
+
+    sizes = [1, 2, 4]
+    rows = [dict(candidate=k, scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                 layer_sizes=sizes, wall_seconds=2., native_seconds=1.,
+                 matched_commit_blocks=[.5, .5]) for k in ("a", "b")]
+    screen = dict(matched_layer_sizes=sizes, attempts=rows)
+
+    def quote(cap):
+        return _priced_prefix_extension(screen, "a", ["a", "b"], 2, 1000, cap,
+                                        10000., can_retain=True)
+
+    # The rank space might be mostly unreachable. No lower bound yet.
+    assert quote(3)["information"]["completion_credit_possible"]
+    # A binary tree through depth four has 31 states. After a single
+    # additional expansion at most 7 + 2*4 distinct states are visible.
+    rows[1].update(certified_reachable_states=31, certified_diameter_bound=4)
+    short = quote(3)
+    assert not short["information"]["completion_credit_possible"]
+    assert short["information"]["remaining_layer_ceiling"] == 3
+    long = quote(64)
+    assert long["depth"] == 5
+    assert long["extra_parents_ceiling"] == 28
+    assert long["information"]["completion_credit_possible"]
+    rows[0]["certified_reachable_states"] = 30
+    with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_REACHABILITY"):
+        quote(3)

@@ -390,7 +390,7 @@ def _challenger_value(count, total, work, replay, incumbent, cap, *, probe_work=
     return max(0., gain) - charge
 
 
-def prefix_information_ceiling(rows, winner, cohort, sizes, domain):
+def prefix_information_ceiling(rows, winner, cohort, sizes, domain, *, max_levels=None):
     """Optimistic perfect-information value under paired_rate_v3.
 
     Conditional on the leader's pace and stable prefix prices, even an
@@ -414,6 +414,8 @@ def prefix_information_ceiling(rows, winner, cohort, sizes, domain):
     first, last = blocks[winner]
     pending = domain - sum(sizes[:-1])
     levels = domain - sum(sizes) + 1
+    if max_levels is not None:
+        levels = min(levels, max_levels)
     mid = d // 2
     try:
         pooled = (first + last) * max(pending / sum(sizes[:-1]), levels / d)
@@ -442,7 +444,7 @@ def prefix_information_ceiling(rows, winner, cohort, sizes, domain):
     values = {mode: prefix + suffix * min(1., fsum(g[mode] for g in gains.values()))
               for mode, suffix in (("pooled", pooled), ("reset", reset))}
     return dict(model="paired_rate_v3", calibration="UNVERIFIED",
-                fractional_gain_ceiling=gains, oracle_seconds=values,
+                fractional_gain_ceiling=gains, oracle_seconds=values, remaining_layer_ceiling=levels,
                 optimistic_seconds=max(values.values()))
 
 

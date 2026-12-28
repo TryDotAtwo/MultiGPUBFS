@@ -6512,7 +6512,29 @@ def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, sec
     if any((_seconds(r.get("native_seconds")) or 0) > r["wall_seconds"] for r in rows.values()):
         return None
     expanded = sum(sizes[:-1])
-    limit = domain if type(domain) is int and domain >= sum(sizes) else None
+    seen = expanded + sizes[-1]
+    limit = domain if type(domain) is int and domain >= seen else None
+    # Only graph-wide certificates transfer between physical launches.
+    # A domain bound alone cannot establish that the traversal must
+    # discover more vertices, even if it is much larger than the prefix.
+    exact = levels = None
+    for row in rows.values():
+        count = row.get("certified_reachable_states")
+        if count is not None:
+            if (type(count) is not int or count < seen or limit is not None and count > limit
+                    or exact is not None and count != exact):
+                raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
+            exact = limit = count
+        for key, offset in (("certified_layer_count", 0), ("certified_diameter_bound", 1)):
+            value = row.get(key)
+            if value is None:
+                continue
+            if type(value) is not int or value + offset <= d:
+                raise RuntimeError("INCONSISTENT_PREFIX_LAYER_BOUND")
+            remaining = value + offset - d
+            levels = min(levels, remaining) if levels is not None else remaining
+    if levels is not None:
+        cap = min(cap, d + levels)
     proxy = max(r["wall_seconds"] for r in rows.values())
 
     def price(key, extra, work):
@@ -6530,7 +6552,10 @@ def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, sec
     decision = dict(model="CONDITIONAL_LINEAR_PREFIX", cohort=list(finalists),
                     production_prefix_seconds=reserve,
                     remaining_seconds=seconds, depth=d, proxy_arms=[k for k in finalists if k not in rows])
+    decision.update(reachable_states=exact, remaining_layer_ceiling=levels)
     wave, work = sizes[-1], 0
+    # Each expanded parent can discover at most degree new states.
+    discovered_ceiling = seen
     for extra in range(1, cap - d + 1):
         work += wave
         cost = sum(price(k, extra, work) for k in finalists)
@@ -6538,6 +6563,7 @@ def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, sec
             decision["next_cohort_seconds"] = cost
             break
         decision.update(depth=d + extra, cohort_seconds=cost, extra_parents_ceiling=work)
+        discovered_ceiling = seen + degree * work
         wave *= degree
         if limit is not None:
             wave = min(wave, limit - expanded - work)
@@ -6546,13 +6572,13 @@ def _priced_prefix_extension(screen, winner, finalists, degree, domain, cap, sec
     # A confirmed nonempty layer at the proposed depth rules out an
     # exhaustion commit there. A rank-domain upper bound cannot do this.
     depth = decision["depth"]
-    productive = can_retain and not (
+    productive = can_retain and (exact is None or discovered_ceiling >= exact) and not (
         len(known_layers) > depth and tuple(known_layers[:d+1]) == tuple(sizes)
         and all(type(n) is int and n > 0 for n in known_layers[d+1:depth+1]))
     if depth > d:
         from .pilot_value import prefix_information_ceiling
 
-        value = prefix_information_ceiling(rows, winner, finalists, sizes, limit)
+        value = prefix_information_ceiling(rows, winner, finalists, sizes, limit, max_levels=levels)
         if value:
             decision["information"] = value
             replay = sum(rows[k]["wall_seconds"] for k in finalists)
