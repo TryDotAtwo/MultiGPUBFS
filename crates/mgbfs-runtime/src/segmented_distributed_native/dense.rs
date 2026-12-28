@@ -1990,7 +1990,7 @@ pub(super) struct DensePullExecution {
 enum PullPolicy {
     Force,
     Density,
-    DensityAndMixedTail,
+    MixedWork,
 }
 
 fn xor_pull_peers(masks: &[u64], world: u32) -> (u32, Vec<u32>) {
@@ -2076,7 +2076,7 @@ impl DensePullPlan {
         let policy = match std::env::var("MGBFS_DENSE_XOR_PULL").as_deref() {
             Ok("mixed") => PullPolicy::Force,
             Ok("mixed-density") => PullPolicy::Density,
-            Ok("mixed-auto") => PullPolicy::DensityAndMixedTail,
+            Ok("mixed-auto") => PullPolicy::MixedWork,
             _ => return Ok(None),
         };
         if !(1..=128).contains(&world) {
@@ -2123,7 +2123,7 @@ impl DensePullPlan {
     }
 
     pub(super) fn uses_tail_policy(&self) -> bool {
-        self.policy == PullPolicy::DensityAndMixedTail
+        self.policy == PullPolicy::MixedWork
     }
 
     pub(super) fn exchange_name(&self) -> &'static str {
@@ -2201,22 +2201,27 @@ impl SegmentedDistributedBfs {
         }
         let words = usize::try_from(bitmap.owner_len.div_ceil(64)).map_err(|_| "XOR_PULL_SIZE")?;
         let global = self.counts.iter().copied().sum::<u64>();
-        let minimum_density_divisor = if plan.mixed() { 4 } else { 8 };
         let forced = plan.policy == PullPolicy::Force;
-        let below_density = global < bitmap.domain.total.div_ceil(minimum_density_divisor);
-        let mut tail_pull = false;
-        if !forced && below_density {
-            if let Some(unseen) = &self.dense_pull_unseen_by_rank {
-                let max_unseen = unseen.iter().copied().max().unwrap_or(0);
-                let max_frontier = self.counts.iter().copied().max().unwrap_or(0);
-                tail_pull = crate::segmented_strategy::dense_mixed_tail_worth_trying(
-                    words as u64,
-                    max_unseen,
-                    max_frontier,
-                    self.base.generators,
-                );
+        let tail_pull = plan.uses_tail_policy();
+        if tail_pull {
+            // Counts and ownership are committed collectively. Rank-local
+            // timing must never decide participation in a collective.
+            let Some(unseen) = &self.dense_pull_unseen_by_rank else {
+                return Ok(None);
+            };
+            if !crate::segmented_strategy::dense_mixed_tail_worth_trying(
+                words as u64,
+                unseen,
+                &self.counts,
+                self.base.generators,
+            ) {
+                return Ok(None);
             }
-            if !tail_pull {
+        } else if !forced {
+            // Legacy density policy and XOR word kernels have no per-rank
+            // unseen counters. Their cost model differs from mixed-auto.
+            let divisor = if plan.mixed() { 4 } else { 8 };
+            if global < bitmap.domain.total.div_ceil(divisor) {
                 return Ok(None);
             }
         }

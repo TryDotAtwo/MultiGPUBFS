@@ -177,6 +177,13 @@ impl SegmentedDistributedBfs {
             {
                 let world = self.plan.world as usize;
                 if let Some(bytes) = pull.exchange_workspace_bytes(bitmap.owner_len, world) {
+                    // Predict only the next request. Admission and a committed
+                    // Pull layer are separate facts verified by the consumer.
+                    if self.packet.is_some() {
+                        if let Ok(request) = self.dense_pull_request() {
+                            out["dense_mixed_next_request"] = request.is_some().into();
+                        }
+                    }
                     out["dense_mixed_tail_policy"] = serde_json::json!({
                         "exchange": pull.exchange_name(),
                         "workspace_bytes_per_rank": bytes,

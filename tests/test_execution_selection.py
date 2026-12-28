@@ -4643,6 +4643,9 @@ def test_balanced_reserves_a_final_slot_for_a_late_mixed_pull(final_pull):
         if candidate in (push, pull):
             ranks = _mixed_pull_ranks(domain, installed=candidate == pull, moves=len(generators),
                                       swapped=not screening and candidate == pull and final_pull == "different-owner")
+            if screening and candidate == pull:
+                for rank in ranks:
+                    rank["dense_mixed_next_request"] = final_pull != "early-cutoff"
             if not screening and candidate == pull and final_pull != "not-exercised":
                 for rank in ranks:
                     rank.update(dense_pull_action="mixed-radix", dense_first_pull_depth=11, dense_pull_layers=1)

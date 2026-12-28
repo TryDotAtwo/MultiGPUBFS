@@ -291,33 +291,46 @@ pub(crate) fn decode_boundary_generation_rate(word: u64, staged: bool) -> u32 {
     }
 }
 
-/// Compare the hottest ranks using operation counts as a heuristic. Mixed
-/// pull reads every bitmap word and can try every move at each unseen bit.
-/// This is a compute gate only; the runtime checks exchange and scratch too.
+/// Compare logical bitmap probes, not seconds. Each Push edge proposes a
+/// destination. Mixed Pull scans the owner words and tests at most one
+/// predecessor per move per unseen state. Require smaller upper counts for
+/// both the busiest rank and the whole group. Wire and scratch are separate.
+/// The paired Push control still measures whether the policy actually wins.
 pub(crate) fn dense_mixed_tail_worth_trying(
     owner_words: u64,
-    max_unseen: u64,
-    max_frontier: u64,
+    unseen: &[u64],
+    frontier: &[u64],
     moves: u32,
 ) -> bool {
+    if unseen.len() != frontier.len() || !unseen.iter().any(|&n| n != 0) {
+        return false;
+    }
     let moves = u128::from(moves);
-    let pull_work = u128::from(owner_words) + u128::from(max_unseen) * moves;
-    let push_work = u128::from(max_frontier) * moves;
-    max_unseen != 0 && 2 * pull_work <= push_work
+    let mut peak_pull = 0;
+    let mut peak_push = 0;
+    let mut total_pull = 0u128;
+    let mut total_push = 0u128;
+    for (&left, &active) in unseen.iter().zip(frontier) {
+        let pull = u128::from(owner_words) + u128::from(left) * moves;
+        let push = u128::from(active) * moves;
+        peak_pull = peak_pull.max(pull);
+        peak_push = peak_push.max(push);
+        total_pull += pull;
+        total_push += push;
+    }
+    peak_pull < peak_push && total_pull < total_push
 }
 
 #[test]
-fn mixed_pull_tail_charges_full_scan_and_the_hottest_ranks() {
-    assert!(dense_mixed_tail_worth_trying(1, 1, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(1, 2, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(10, 1, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(1, 0, 3, 4));
-    assert!(!dense_mixed_tail_worth_trying(
-        u64::MAX,
-        u64::MAX,
-        u64::MAX,
-        u32::MAX
-    ));
+fn mixed_pull_compares_peak_and_aggregate_without_a_speed_multiplier() {
+    let eligible = dense_mixed_tail_worth_trying;
+    assert!(eligible(1, &[2], &[3], 4));
+    assert!(!eligible(4, &[2], &[3], 4));
+    assert!(!eligible(1, &[0], &[3], 4));
+    assert!(!eligible(1, &[4, 4], &[6, 1], 4));
+    assert!(!eligible(1, &[6, 0], &[5, 5], 4));
+    assert!(eligible(1, &[0, 2], &[3, 0], 4));
+    assert!(!eligible(u64::MAX, &[u64::MAX], &[u64::MAX], u32::MAX));
 }
 
 /// Count the current expansion and at most one more per unseen rank, subject

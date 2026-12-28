@@ -1490,37 +1490,25 @@ def _mixed_pull_boundary_probe(preset, selected, screening, final_depth):
     domain = shape[0]["domain"]
     frontier = layers[-1]
     remaining = domain - sum(layers)
-    if remaining <= 0 or 4 * frontier >= domain:
+    if remaining <= 0 or source <= 0 or hybrid.get("dense_mixed_next_request") is not True:
         return None
-
-    world = len(shape)
-    largest_owner = max(rank["rows"] for rank in shape)
-    words = (largest_owner + 63) // 64
-    moves = shape[0]["product_route_generators"]
-    max_unseen = min(remaining, largest_owner)
-    min_hottest = (frontier + world - 1) // world
-    # Even eliminating the rest of the observed-rate work must be able
-    # to pay any excess already seen on the Push-only prefix. Contrast
-    # cost per layer and cost per source. Both are conditional forecasts.
+    # Native ranks already evaluated the committed partition, successor
+    # work and actual peer slices. Do not reconstruct them from uniform
+    # owner assumptions here. This is an ordering hint only. The ordinary
+    # cohort pricing still controls admission and depth.
     push_seconds = pair[0]["commit_seconds"]
-    excess = hybrid["commit_seconds"] - push_seconds
-    if (source <= 0 or excess >= push_seconds * max(
-            (frontier + remaining) / sum(layers[:-1]), (remaining + 1) / source)):
+    replay = _seconds(hybrid.get("wall_seconds"))
+    if replay is None:
         return None
-    # Use bounds in the same direction as the native mixed tail gate.
-    if 2 * (words + max_unseen * moves) > min_hottest * moves:
+    # A fresh hybrid owes at least its observed prefix under unchanged
+    # setup and pace. Even a free suffix cannot recover this if both
+    # per-layer and per-source forecasts fall short. This optimistic
+    # screen is not a claim about the probability of winning.
+    opportunity = push_seconds * max(
+        (frontier + remaining) / sum(layers[:-1]), (remaining + 1) / source)
+    excess = max(0., hybrid["commit_seconds"] - push_seconds)
+    if replay + excess >= opportunity:
         return None
-    policy = hybrid["dense_mixed_tail_policy"]
-    received_bytes = policy["workspace_bytes_per_rank"]
-    if policy["exchange"] == "all_gather":
-        received_bytes -= words * 8  # Gather reserves its own frontier slice too.
-    row_bytes = max(rank["wire_record_bytes_per_row"] for rank in shape)
-    if policy["exchange"] != "local" and (
-        received_bytes <= 0 or frontier * moves * row_bytes <= world * received_bytes
-    ):
-        return None
-    # The actual exchange gate and live workspace admission are checked by
-    # the runtime. Only a committed Pull expansion can win the comparison.
     return {"source_depth": source, "frontier": frontier, "remaining": remaining}
 
 
@@ -5077,6 +5065,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if mixed_shape is not None:
                         attempt["mixed_push_shape"] = mixed_shape
                         attempt["dense_mixed_tail_policy"] = _dense_mixed_tail_policy(rank_memory)
+                        if rank_memory and all(r.get("dense_mixed_next_request") is True for r in rank_memory):
+                            attempt["dense_mixed_next_request"] = True
                 if all(rank.get("dense_owner_adaptation_enabled") is True for rank in rank_memory):
                     attempt["dense_owner_adaptation_enabled"] = True
                 depths = _dense_owner_migration_depths(rank_memory, len(sizes) - 1)
@@ -7276,7 +7266,6 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         required = {k for group in groups.values() for k in group}
         priced.difference_update(required | {candidates[0], winner})
         final_order = [k for k in final_order if k not in priced]
-    late_probe = None
     if _MIXED_PULL_ARM in final_order:
         late_probe = _mixed_pull_boundary_probe(preset, winner, screening, final_depth)
         if late_probe is not None:
@@ -7321,7 +7310,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                                         fresh_slots=slots, reusable=sorted(reusable))
     uneconomic = set()
     if (preset == "balanced" and not save_all_states and not admitted_fallback
-            and pilot_depth is None and late_probe is None and not product_screen
+            and pilot_depth is None and not product_screen
             and not options.get("completed_pilots") and not has_certified_extension
             and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"):
         from .pilot_value import rank_challengers
@@ -7402,7 +7391,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         # Keep both direct controls even when their timestamps were slower.
         finalists = list(product_screen)
     elif (bounded_screen and not reusable and screening.get("scope") == "MATCHED_PREFIX" and ranked
-          and late_probe is None and len(finalists) == slots):
+          and len(finalists) == slots):
         finalists, challenger = _deferred_final_probe(
             final_order, finalists, screening["screening_deferred_candidates"], winner, candidates, excluded=excluded,
         )
@@ -7413,7 +7402,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     # duplicate push recipe and the product arm itself is the control.
     diverse = None
     if (not save_all_states and not admitted_fallback and pilot_depth is None
-            and not options.get("completed_pilots") and late_probe is None):
+            and not options.get("completed_pilots")):
         diverse = _diverse_prefix_finalists(screening, final_order, controls,
                                             dense_domains or {}, final_depth or _PILOT_DEPTH)
     if diverse and slots >= len(diverse):
@@ -7536,14 +7525,14 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             finalists = retry
             options["retry_direct"] = retry[1]
         if (fixed_orbits and not admitted_fallback and pilot_depth is None
-                and not options.get("completed_pilots") and not retry and late_probe is None):
+                and not options.get("completed_pilots") and not retry):
             capacity = _prefer_allocated_history(screening, winner, finalists, fixed_orbits, dense_domains or {})
             if capacity:
                 key, decision = capacity
                 return key, dict(decision, candidates=list(candidates), seconds=monotonic() - started)
     if (preset == "balanced" and retained_counts is not None and not save_all_states
             and not admitted_fallback and pilot_depth is None and not has_certified_extension
-            and late_probe is None and not options.get("retry_direct") and not screening.get("joint_delegation_probe")
+            and not options.get("retry_direct") and not screening.get("joint_delegation_probe")
             and screening.get("scope") == "FULL_BFS" and screening.get("status") == "MEASURED"
             and screening.get("selected") == winner and screening.get("timing_basis") == "native_seconds"):
         # A retained exact result has zero remaining traversal time in all
@@ -7580,7 +7569,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                                 final_round_skipped="NO_POSITIVE_CHALLENGER_VALUE")
     promoted = screening.get("deepen_decision", {})
     if (promoted.get("decision") == "PRODUCTIVE_PROBE" and screening.get("status") == "MEASURED"
-            and not options.get("first_probe") and not options.get("retry_direct") and not late_probe
+            and not options.get("first_probe") and not options.get("retry_direct")
             and not options.get("fixed_trial") and not options.get("completed_pilots")
             and not screening.get("joint_delegation_probe") and final_depth is None):
         # Spend the very next attempt on the same unseen arm. Preserve
