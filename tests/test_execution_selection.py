@@ -3239,9 +3239,11 @@ def test_optional_pilots_allow_late_reversals_and_keep_censored_evidence(monkeyp
     assert "challenger" in screen["compared_seconds"]
     scores = screen["bayesian_challengers"]["scores"]
     if late_ratio < 1:
-        # The common heavy window has a resolved advantage. Keep it with
-        # the reference through the next comparison, without an extra bid.
-        assert screen["selected"] == "challenger" and "challenger" not in scores
+        # A late reversal wins the heavy window but does not pay for
+        # restart in the robust replay model. Still buy the comparison.
+        assert screen["production_replay"]["prefix_leader"] == "challenger"
+        assert screen["selected"] == screen["production_replay"]["selected"] == "reference"
+        assert scores["challenger"]["late_reversal"] and not scores["challenger"]["defer"]
     elif stop == "TIME_LIMIT":
         assert screen["selected"] == "reference" and "challenger" not in scores
     else:
