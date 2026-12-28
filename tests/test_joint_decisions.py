@@ -51,6 +51,15 @@ def test_joint_next_wave_uses_single_known_input_and_prices_the_whole_contrast()
     assert offer["net_seconds"] > 0
     assert all(v["net_seconds"]["collapse"] < 0 for v in offer["scenarios"].values())
     assert quote({"b": ["c"]}) is None
+    # A control can cost more than an equal time share while the
+    # complete experiment still fits. Its measured price is paid once.
+    screen["attempts"][2]["wall_seconds"] = 9.
+    joint = quote({"b": ["c"]})
+    assert joint["challenger"] == "b"
+    assert joint["launch_budgets"]["c"] > 9.
+    from math import fsum, ulp
+    assert abs(fsum(joint["launch_budgets"].values()) - 20.) <= ulp(20.)
+    screen["attempts"][2]["wall_seconds"] = 30.
     assert quote({}, sum(sizes)) is None
     screen["attempts"][1]["reason"] = "DEADLINE"
     assert quote({}) is None

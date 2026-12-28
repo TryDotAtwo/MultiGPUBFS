@@ -3742,7 +3742,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
                      pressure_screen=None, retained_screen=None, screen_width=None, ready_counts=None,
                      capacity_screen=False, reference_storage=None,
-                     hash_stop_supported=False, capacity_direct=None, route_batch=None, owner_screen=None):
+                     hash_stop_supported=False, capacity_direct=None, route_batch=None, owner_screen=None, wave_budgets=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -4261,6 +4261,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 # Give unpriced launches equal opportunity. Recompute from
                 # actual wall time after each return, including failed calls.
                 phase_end = now + (deadline - now) / len(remaining)
+                if wave_budgets and candidate in wave_budgets:
+                    phase_end = min(deadline, now + wave_budgets[candidate])
+                    attempt["budget_seconds"] = max(0., phase_end - now)
                 if offer is not None:
                     phase_end = min(deadline, now + offer)
                     attempt["budget_seconds"] = max(0., phase_end - now)
@@ -7882,6 +7885,26 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         if arm in finalists and controls_due <= set(finalists):
             options["first_probe"] = arm
             promoted["scheduled"] = arm
+    # A slow unrelated placement cannot price every member of the final
+    # round. Try intact measured contrasts before accepting a slot veto.
+    wave_reserve = 0.
+    if (len(finalists) < 2 and preset == "balanced" and not reusable and not save_all_states
+            and not admitted_fallback and not product_screen and final_depth is None
+            and not any(options.get(k) for k in ("retry_direct", "fixed_trial", "first_probe"))
+            and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"
+            and winner in final_order and len(screening["matched_layer_sizes"]) - 1 < cap):
+        anchor = next((r for r in screening["attempts"] if r["candidate"] == winner), {})
+        sizes = screening["matched_layer_sizes"]
+        if _seconds(anchor.get("wall_seconds")) and len(sizes) > 1 and sum(sizes[:-1]) > 0:
+            reserve = anchor["wall_seconds"] + (anchor.get("native_seconds") or anchor["wall_seconds"]) * max(
+                1 / (len(sizes) - 1), sizes[-1] / sum(sizes[:-1]))
+            offer = _joint_next_wave(screening, winner, final_order, controls, domain_floor,
+                                     deadline - monotonic() - reserve)
+            if offer:
+                screening["joint_next_wave"] = offer
+                finalists, final_depth = offer["cohort"], offer["depth"]
+                wave_reserve = reserve
+                options["wave_budgets"] = offer["launch_budgets"]
     # Do not burn the residual budget on a lone replay, or on the
     # same certified work when the price of one extra layer does not fit.
     if (not options.get("retry_direct") and not options.get("fixed_trial")
@@ -7891,7 +7914,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         return _keep_dormant_mixed_pull(preset, winner, dict(
             screening, candidates=list(candidates), seconds=monotonic() - started,
             final_round_skipped="NO_ADDITIONAL_COMPARISON"))
-    comparison_deadline = deadline
+    comparison_deadline = deadline - wave_reserve
     if (preset == "balanced" and final_depth is None and not save_all_states and not admitted_fallback
             and reference_prefix.get("stop") != "EXHAUSTED"
             and not product_screen and not reusable and not options.get("retry_direct")
@@ -7906,20 +7929,22 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             final_depth = extension["depth"]
             if (final_depth <= len(screening["matched_layer_sizes"]) - 1
                     and extension.get("next_cohort_seconds") and winner in finalists
-                    and not fixed_orbits and not screening.get("joint_delegation_probe")
+                    and not screening.get("joint_delegation_probe")
                     and not screening.get("deferred_final_probe") and not extension["proxy_arms"]
                     and screening.get("timing_basis") in ("native_seconds", "commit_seconds")):
-                offer = _joint_next_wave(screening, winner, finalists, controls, domain_floor,
+                offer = _joint_next_wave(screening, winner, final_order, controls, domain_floor,
                                          deadline - monotonic() - extension["production_prefix_seconds"])
                 if offer:
                     screening["joint_next_wave"] = offer
+                    options["wave_budgets"] = offer["launch_budgets"]
                     finalists, final_depth = offer["cohort"], offer["depth"]
             if final_depth <= len(screening["matched_layer_sizes"]) - 1:
                 return _keep_dormant_mixed_pull(preset, winner, dict(
                     screening, candidates=list(candidates), seconds=monotonic() - started,
                     final_round_skipped=extension.get("stop", "EXTENSION_OUTSIDE_REMAINING_WALL")))
             comparison_deadline -= extension["production_prefix_seconds"]
-            options["owner_screen"] = screening
+            if not options.get("wave_budgets"):
+                options["owner_screen"] = screening
     selected, final = _compare_execution(
         graph, finalists, preset, comparison_deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),

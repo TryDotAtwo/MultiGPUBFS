@@ -272,7 +272,6 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
         if domain < sum(sizes):
             return None
         horizon = min(horizon, domain - sum(sizes[:-1]))
-    slot = seconds / len(rows)
     for row in rows.values():
         blocks = row.get("matched_commit_blocks")
         if (row.get("scope") != "MATCHED_PREFIX" or row.get("layer_sizes") != sizes
@@ -281,7 +280,7 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
                                              "reused_full_pilot", "external_trial_failure"))
                 or not blocks or len(blocks) != 2 or not all(isfinite(x) and x > 0 for x in blocks)
                 or not row.get("native_seconds") or not row.get("wall_seconds")
-                or not sum(blocks) <= row["native_seconds"] <= row["wall_seconds"] < slot):
+                or not sum(blocks) <= row["native_seconds"] <= row["wall_seconds"] < seconds):
             return None
     paths = _remaining_work_samples(sizes, horizon)
     anchor, rival = rows[leader], rows[challenger]
@@ -292,13 +291,24 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
     delta = anchor[timing] - rival[timing]
     overhead_delta = anchor["wall_seconds"] - rival["wall_seconds"]
     costs = fsum(r["wall_seconds"] for r in rows.values())
+    # Reserve each mandatory replay once at its own observed price.
+    # One schedule must be feasible under both modeled timing regimes.
+    budgets = {}
+    for k, row in rows.items():
+        if k == challenger:
+            continue
+        first, last = row["matched_commit_blocks"]
+        extension_cost = wave * max((first + last) / sum(sizes[:-1]), last / sum(sizes[depth//2:-1]))
+        budgets[k] = row["wall_seconds"] + extension_cost
+    slot = seconds - fsum(budgets.values())
+    if slot <= rival["wall_seconds"]:
+        return None
+    budgets[challenger] = slot
     scenarios = {}
     for model, n, start in (("pooled", 2, 0), ("reset", 1, depth//2)):
         parents = sum(sizes[start:-1])
         extension = {k: wave * sum(v["matched_commit_blocks"][-n:]) / parents
                      for k, v in rows.items()}
-        if any(rows[k]["wall_seconds"] + t > slot for k, t in extension.items() if k != challenger):
-            return None
         scale = fsum(y/x for x, y in zip(anchor["matched_commit_blocks"][-n:],
                                          rival["matched_commit_blocks"][-n:]))
         w = extension[leader]
@@ -320,7 +330,7 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
         scenarios[model] = dict(net_seconds=net, expected_charge_seconds=charge,
                                 switch_probability=switch)
     return dict(model="ONE_COMMITTED_WAVE", calibration="CONDITIONAL_WINDOW_REPLAY", work_samples=paths,
-                depth=depth+1, timing_basis=timing, projected_remaining_inputs=horizon, scenarios=scenarios,
+                depth=depth+1, launch_budgets=budgets, timing_basis=timing, projected_remaining_inputs=horizon, scenarios=scenarios,
                 net_seconds=min(_work_decision(s, paths) for s in scenarios.values()))
 
 
