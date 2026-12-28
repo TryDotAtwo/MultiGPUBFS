@@ -2020,7 +2020,8 @@ impl SegmentedDistributedBfs {
             };
             let route_stream = Stream::new(d)?;
             let route_errors = [Buffer::new(12, d)?, Buffer::new(12, d)?];
-            let boundary_words = if dense::adaptive_owner_swap() {
+            let staged = generation_parent_format.is_some();
+            let boundary_words = if dense::adaptive_owner_swap() || staged {
                 super::layer::OWNER_BOUNDARY_WORDS
             } else {
                 2

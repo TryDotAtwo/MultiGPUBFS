@@ -831,60 +831,50 @@ fn frontier_transfer_preserves_bounds_and_identity() {
     );
 }
 
-/// Fit a directed startup + rows * slope quote using completed transfers.
-/// The timer spans staging, a rank vote and the send. A startup-dominated
-/// observation alone cannot identify a per-row bandwidth penalty.
+/// Conditional model for one more packet. If packet and byte prices are
+/// nonnegative and N*x+B*y <= T, then x+r*W*y <= T*max(1/N,r*W/B).
+/// The chord over [0,cap] dominates this convex envelope. For extra bytes
+/// in an existing packet only the marginal byte term applies. Concurrent
+/// traffic and different destinations can violate this service model.
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 pub(crate) fn generation_link_quote(
-    startup: u64,
-    row_floor: u64,
-    latest: (u32, u64),
-    previous: Option<(u32, u64)>,
-) -> (u64, u64) {
-    let (mut small, mut large) = (previous.unwrap_or(latest), latest);
-    if small.0 > large.0 {
-        std::mem::swap(&mut small, &mut large);
+    [wall, bytes, packets]: [u64; 3],
+    width: u64,
+    cap: u32,
+) -> Option<(u64, u64, u64)> {
+    if [wall, bytes, packets, width, u64::from(cap)]
+        .iter()
+        .any(|&v| v == 0 || v == u64::MAX)
+    {
+        return None;
     }
-    if small.0 == 0 || small.1 == u64::MAX || large.1 == u64::MAX {
-        return (u64::MAX, u64::MAX);
-    }
-    let gap = u64::from(large.0 - small.0);
-    let variable = |rows: u32| u64::from(rows).saturating_mul(row_floor);
-    let slope = if gap >= u64::from(small.0) && gap.saturating_mul(row_floor) >= startup {
-        // At least a doubling and one startup's worth of expected traffic
-        // separates the observations. Charge only the incremental time.
-        large.1.saturating_sub(small.1).div_ceil(gap)
-    } else if variable(large.0) >= startup {
-        // A substantial payload is informative even without a second size.
-        large.1.saturating_sub(startup).div_ceil(u64::from(large.0))
-    } else {
-        row_floor
-    }
-    .max(row_floor);
-    // The estimate covers both observations, including a slow small send
-    // or two equally sized sends with different transfer times.
-    let base = [small, large].into_iter().fold(startup, |base, (n, ns)| {
-        base.max(ns.saturating_sub(slope.saturating_mul(u64::from(n))))
-    });
-    (base, slope)
+    let startup = wall.div_ceil(packets);
+    let cost = u128::from(wall) * u128::from(width);
+    let capacity = u128::from(cap);
+    let at_cap = cost.checked_mul(capacity)?.div_ceil(u128::from(bytes));
+    let slope = at_cap.saturating_sub(u128::from(startup)).div_ceil(capacity);
+    Some((
+        startup,
+        slope.try_into().ok()?,
+        cost.div_ceil(u128::from(bytes)).try_into().ok()?,
+    ))
 }
 
 #[cfg(test)]
 #[test]
-fn generation_link_separates_launch_delay_from_payload() {
-    let quote = |new, old| generation_link_quote(100_000, 8, new, old);
-    let tiny = (139, 200_000);
-    assert_eq!(quote(tiny, None), (198_888, 8));
-    let (base, slope) = quote(tiny, None);
-    assert!(generation_transfer_rows(50_000, 140, 0, 100, base, slope, 32_768).is_some());
-    assert!(generation_transfer_rows(500, 140, 0, 100, base, slope, 500).is_none());
-    let small = (1_000, 191_000);
-    let large = (32_000, 532_000);
-    assert_eq!(quote(large, Some(small)), (180_000, 11));
-    assert_eq!(quote(small, Some(large)), (180_000, 11));
-    assert_eq!(quote((20_000, 500_000), None), (100_000, 20));
-    assert_eq!(quote((139, 165_000), Some(tiny)), (198_888, 8));
-    assert_eq!(quote((2, u64::MAX), None), (u64::MAX, u64::MAX));
+fn generation_link_envelope_covers_packet_and_payload_extremes() {
+    let quote = generation_link_quote;
+    assert_eq!(quote([0, 80, 1], 8, 64), None);
+    assert_eq!(quote([300, 0, 1], 8, 64), None);
+    assert_eq!(quote([u64::MAX, 80, 1], 8, 64), None);
+    assert_eq!(quote([300, 80, 1], 8, 10), Some((300, 0, 30)));
+    let (base, slope, marginal) = quote([301, 80, 3], 8, 64).unwrap();
+    assert_eq!(marginal, 31);
+    for rows in 0..=64 {
+        let estimate = base + rows * slope;
+        assert!(estimate * 3 >= 301);
+        assert!(estimate * 80 >= 301 * rows * 8);
+    }
 }
 
 /// Estimate a bounded transfer of frontier rows. Both route streams wait for

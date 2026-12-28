@@ -131,7 +131,7 @@ impl SegmentedDistributedBfs {
         let stream = self.base.stream.ptr;
         let packet = self.uses_packet_transport();
         let staged = self.generation_staging.is_some();
-        let pipeline_gather = (packet && self.dense_owner_adaptation_enabled)
+        let pipeline_gather = (packet && (self.dense_owner_adaptation_enabled || staged))
             .then(super::dense::owner_boundary_gather)
             .flatten();
         let boundary = [

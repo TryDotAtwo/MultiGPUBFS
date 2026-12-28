@@ -54,7 +54,6 @@ pub(super) use timing::{PipelineTiming, PipelineWait};
 
 const PACKET_ROUTE_STATUS_WORDS: usize = 2;
 const PACKET_TIMEOUT: Duration = Duration::from_secs(120);
-const GENERATION_LINK_SAMPLE_LAYERS: u64 = 32;
 const GENERATION_SAMPLE_MAX: u16 = (1 << 15) - 1;
 const GENERATION_BOUNDARY_MAX_STOP: u32 = 3;
 const GENERATION_BOUNDARY_LINK_SHIFT: u32 = 16;
@@ -209,22 +208,6 @@ struct GenerationLinkObservation {
     depth: u64,
     rows: u32,
     ns: u64,
-    previous: Option<(u64, u32, u64)>,
-}
-
-impl GenerationLinkObservation {
-    fn apply(&self, depth: u64, startup: u64, prior_ns_per_row: u64) -> (u64, u64) {
-        let earlier = self
-            .previous
-            .filter(|(d, _, _)| depth.saturating_sub(*d) < GENERATION_LINK_SAMPLE_LAYERS)
-            .map(|(_, rows, ns)| (rows, ns));
-        crate::segmented_strategy::generation_link_quote(
-            startup,
-            prior_ns_per_row,
-            (self.rows, self.ns),
-            earlier,
-        )
-    }
 }
 
 #[derive(Default)]
@@ -262,6 +245,7 @@ pub(super) struct GenerationStaging {
     peers: Vec<GenerationPeer>,
     pending_transfers: Vec<GenerationTransfer>,
     decision: GenerationDecision,
+    endpoint_prices: Vec<[u64; 3]>,
     links: BTreeMap<(u32, u32), GenerationLinkObservation>,
     route_samples: Vec<Option<(u64, u16)>>,
     local_route_sample: u16,
@@ -315,6 +299,7 @@ impl GenerationStaging {
             local: GenerationPeer { rows, lanes },
             peers: Vec::new(),
             pending_transfers: Vec::new(),
+            endpoint_prices: Vec::new(),
             links: BTreeMap::new(),
             route_samples: Vec::new(),
             local_route_sample: 0,
@@ -434,11 +419,12 @@ impl GenerationStaging {
     }
 
     fn needs_link_sample(&self, transfer: GenerationTransfer, depth: u64) -> bool {
-        // Keep a gap between timings on the same directed pair, including
-        // when that pair is active on consecutive layers.
+        // Reuse a measurement for an uninterrupted run at identical volume.
         self.links
             .get(&(transfer.source as u32, transfer.helper as u32))
-            .map_or(true, |sample| depth.saturating_sub(sample.depth) >= 2)
+            .map_or(true, |sample| {
+                depth.checked_sub(sample.depth) != Some(1) || sample.rows != transfer.rows
+            })
     }
 
     pub(super) fn boundary_sample(&self, stop: u32, link_ns: u64) -> u64 {
@@ -469,6 +455,15 @@ impl GenerationStaging {
     ) {
         debug_assert!(matches!(stride, 2 | super::layer::OWNER_BOUNDARY_WORDS));
         debug_assert_eq!(boundary.len(), self.peers.len() * stride);
+        self.endpoint_prices.clear();
+        if stride == super::layer::OWNER_BOUNDARY_WORDS {
+            self.endpoint_prices.extend(
+                boundary
+                    .chunks_exact(stride)
+                    .map(|words| [words[3], words[4], words[5]]),
+            );
+        }
+        self.route_samples.fill(None);
         for (rank, words) in boundary.chunks_exact(stride).enumerate() {
             let sample = (words[1] >> GENERATION_BOUNDARY_LOCALITY_SHIFT) as u16;
             if sample != 0 {
@@ -479,8 +474,6 @@ impl GenerationStaging {
             return;
         }
         self.max_pairs_per_layer = self.max_pairs_per_layer.max(self.pending_transfers.len());
-        self.links
-            .retain(|_, sample| depth.saturating_sub(sample.depth) < GENERATION_LINK_SAMPLE_LAYERS);
         for transfer in self.pending_transfers.drain(..) {
             let GenerationTransfer {
                 source,
@@ -509,16 +502,12 @@ impl GenerationStaging {
                     u64::from(micros) * 1_000
                 };
                 let key = (source as u32, helper as u32);
-                let previous = self.links.get(&key).map(|p| (p.depth, p.rows, p.ns));
-                self.links.insert(
-                    key,
-                    GenerationLinkObservation {
-                        depth,
-                        rows,
-                        ns,
-                        previous,
-                    },
-                );
+                self.links
+                    .insert(key, GenerationLinkObservation { depth, rows, ns });
+            } else if let Some(sample) = self.links.get_mut(&(source as u32, helper as u32)) {
+                if sample.rows == rows && depth.checked_sub(sample.depth) == Some(1) {
+                    sample.depth = depth;
+                }
             }
         }
     }
@@ -529,9 +518,9 @@ impl GenerationStaging {
     }
 
     pub(super) fn owner_map_changed(&mut self, depth: u64) {
-        // Parent payload has retired at Commit. Physical link timing remains
-        // valid, but the fraction of children returning to an owner does not.
         debug_assert!(self.owner_cutover_ready());
+        self.endpoint_prices.clear();
+        self.links.clear();
         self.route_samples.fill(None);
         self.local_route_sample = 0;
         self.owner_cutover_depth = Some(depth);
@@ -542,14 +531,18 @@ impl GenerationStaging {
         depth: u64,
         source: usize,
         helper: usize,
-        defaults: (u64, u64),
-    ) -> (u64, u64) {
-        self.links
+        width: u64,
+    ) -> Option<(u64, u64, u64)> {
+        let directed = self
+            .links
             .get(&(source as u32, helper as u32))
-            .filter(|sample| depth.saturating_sub(sample.depth) < GENERATION_LINK_SAMPLE_LAYERS)
-            .map_or(defaults, |sample| {
-                sample.apply(depth, defaults.0, defaults.1)
-            })
+            .filter(|sample| depth.checked_sub(sample.depth) == Some(1));
+        let observation = match directed {
+            Some(sample) => [sample.ns, u64::from(sample.rows).checked_mul(width)?, 1],
+            None => *self.endpoint_prices.get(source)?,
+        };
+        let cap = self.peers[helper].rows;
+        crate::segmented_strategy::generation_link_quote(observation, width, cap)
     }
 
     fn automatic_link_cost(
@@ -561,19 +554,14 @@ impl GenerationStaging {
         candidate_bytes: u64,
     ) -> Option<(u64, u64)> {
         let (sample_depth, sample) = self.route_samples[source]?;
-        // An owner can be idle between two layers where it supplies work.
-        if !depth
-            .checked_sub(sample_depth)
-            .is_some_and(|age| (1..=2).contains(&age))
-            || sample == GENERATION_SAMPLE_MAX
-        {
+        if depth.checked_sub(sample_depth) != Some(1) || sample == GENERATION_SAMPLE_MAX {
             return None;
         }
-        let defaults = (100_000, parent_bytes);
-        let (startup, wire) = self.link_cost(depth, source, helper, defaults);
-        // The extra candidates return to the donor's owner stream, so use
-        // the reverse path's bandwidth estimate when it has been measured.
-        let (_, return_wire) = self.link_cost(depth, helper, source, defaults);
+        let (startup, wire, _) = self.link_cost(depth, source, helper, parent_bytes)?;
+        if sample == 1 {
+            return Some((startup, wire));
+        }
+        let (_, _, return_wire) = self.link_cost(depth, helper, source, parent_bytes)?;
         let candidate_ns = u128::from(return_wire) * u128::from(candidate_bytes);
         let extra = candidate_ns
             .saturating_mul(u128::from(sample - 1))
@@ -642,9 +630,7 @@ fn generation_transfer_forecast(
             if rate == 0 && peer.lanes != 0 {
                 // The rank has no local frontier sample yet. Use pessimistic
                 // measured latency, scaled down only in capacity on smaller GPUs.
-                slowest
-                    .max(slowest_normalized.div_ceil(u64::from(peer.lanes)))
-                    .saturating_mul(2)
+                slowest.max(slowest_normalized.div_ceil(u64::from(peer.lanes)))
             } else {
                 rate
             }
@@ -909,6 +895,7 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
         local: peer,
         peers: vec![peer; 3],
         pending_transfers: Vec::new(),
+        endpoint_prices: Vec::new(),
         links: BTreeMap::new(),
         route_samples: vec![None; 3],
         local_route_sample: 0,
@@ -917,20 +904,19 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
         decision: GenerationDecision::default(),
         owner_cutover_depth: None,
     };
-    let defaults = (100_000, 8);
     let counts = [100, 0, 0];
     let rates = [10_000, 10_000, 10_000];
     let choose = |depth, staging: &GenerationStaging| {
         generation_transfer_plan(&counts, &rates, &staging.peers, |source, helper| {
-            Some(staging.link_cost(depth, source, helper, defaults))
+            staging.automatic_link_cost(depth, source, helper, 8, 8)
         })
         .first()
         .map(|transfer| transfer.helper)
     };
-    assert_eq!(choose(5, &staging), Some(1));
+    assert_eq!(choose(5, &staging), None);
     staging.record_committed_observations(1, 3, &[100, 1 << 48, 0, 0, 0, 0], 2);
     staging.record_committed_observations(1, 4, &[0; 6], 2);
-    assert_eq!(staging.automatic_link_cost(5, 0, 1, 8, 8), Some(defaults));
+    assert_eq!(staging.automatic_link_cost(5, 0, 1, 8, 8), None);
     let transfer = GenerationTransfer {
         source: 0,
         helper: 1,
@@ -956,16 +942,19 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
     assert_eq!(staging.committed.first_received_depth, Some(5));
     assert_eq!(staging.committed.transfers, vec![(5, transfer)]);
     assert_eq!(staging.max_pairs_per_layer(), 1);
-    assert_eq!(staging.link_cost(6, 0, 1, defaults), (299_920, 8));
-    assert_eq!(staging.link_cost(6, 1, 0, defaults), defaults);
     assert_eq!(
-        staging.automatic_link_cost(7, 0, 1, 8, 8),
-        Some((299_920, 16))
+        staging.link_cost(6, 0, 1, 8),
+        Some((300_000, 25_313, 30_000))
+    );
+    assert_eq!(staging.link_cost(6, 1, 0, 8), Some((23, 2, 2)));
+    assert_eq!(
+        staging.automatic_link_cost(6, 0, 1, 8, 8),
+        Some((300_000, 25_315))
     );
     assert!(!staging.needs_link_sample(transfer, 6));
     assert!(staging.needs_link_sample(transfer, 7));
     assert_eq!(choose(6, &staging), Some(2));
-    assert_eq!(choose(37, &staging), Some(1));
+    assert_eq!(choose(37, &staging), None);
     assert!(staging.owner_cutover_ready());
     staging.owner_map_changed(6);
     assert!(staging.route_samples.iter().all(Option::is_none));
@@ -991,6 +980,7 @@ fn raw_generation_witnesses_match_both_endpoints_and_bound_report_size() {
             local: peer,
             peers: vec![peer; 3],
             pending_transfers: vec![transfer],
+            endpoint_prices: Vec::new(),
             links: BTreeMap::new(),
             route_samples: vec![None; 3],
             local_route_sample: 0,
@@ -1034,6 +1024,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         local: peer,
         peers: vec![peer; 2],
         pending_transfers: Vec::new(),
+        endpoint_prices: Vec::new(),
         links: BTreeMap::new(),
         route_samples: vec![None; 2],
         local_route_sample: 0,
@@ -1056,10 +1047,28 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         local: 760,
         remote: 140,
     };
-    staging.record_committed_observations(0, 1, &[0, u64::from(traffic.encode(2)) << 48, 0, 0], 2);
+    staging.record_committed_observations(
+        0,
+        1,
+        &[
+            0,
+            u64::from(traffic.encode(2)) << 48,
+            0,
+            100_000,
+            100_000,
+            100,
+            0,
+            0,
+            0,
+            100_000,
+            100_000,
+            100,
+        ],
+        super::layer::OWNER_BOUNDARY_WORDS,
+    );
     assert_eq!(
         staging.automatic_link_cost(2, 0, 1, 40, 48),
-        Some((100_000, 338))
+        Some((1_000, 338))
     );
     assert!(choose(2, &staging).is_empty());
     staging.links.insert(
@@ -1068,12 +1077,11 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
             depth: 1,
             rows: 3_000,
             ns: 700_000,
-            previous: None,
         },
     );
     assert_eq!(
         staging.automatic_link_cost(2, 0, 1, 40, 48),
-        Some((100_000, 1_529))
+        Some((1_000, 1_782))
     );
 
     let traffic = GenerationRouteSample {
@@ -1081,10 +1089,28 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         remote: 760,
         ..traffic
     };
-    staging.record_committed_observations(0, 2, &[0, u64::from(traffic.encode(2)) << 48, 0, 0], 2);
+    staging.record_committed_observations(
+        0,
+        2,
+        &[
+            0,
+            u64::from(traffic.encode(2)) << 48,
+            0,
+            100_000,
+            100_000,
+            100,
+            0,
+            0,
+            0,
+            100_000,
+            100_000,
+            100,
+        ],
+        super::layer::OWNER_BOUNDARY_WORDS,
+    );
     assert_eq!(
         staging.automatic_link_cost(3, 0, 1, 40, 48),
-        Some((100_000, 40))
+        Some((1_000, 40))
     );
     assert!(!choose(3, &staging).is_empty());
     assert_eq!(staging.automatic_link_cost(3, 1, 0, 40, 48), None);
