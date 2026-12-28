@@ -1301,17 +1301,19 @@ class BfsSession:
                 # The worker inventory is required for native memory admission.
                 inventory = startup_control(self._live_inventory, native, devices, env)
 
-                # Device count is mandatory. Only an unpinned local session
-                # may consult measured placements outside the capacity seed.
+                # A compatible image may cover only a subset of visible GPUs.
+                # A capacity seed is not a user constraint on profile placement.
                 visible_slots = {}
                 checked_groups = {}
-                movable = (self._devices is None and self._gpus is not None
+                movable = (self._devices is None
+                           and (self._gpus is not None or self._prepared_devices is not None)
                            and self._tune == "auto" and preset == "balanced"
                            and not save_all_states and not explicit_frontier_environment(env)
                            and not self._executable and not env.get("MGBFS_EXECUTABLE"))
 
                 def group_inventory(group):
-                    if (not movable or len(group) != self._gpus or len(set(group)) != len(group)
+                    if (not movable or not group or (self._gpus is not None and len(group) != self._gpus)
+                            or len(set(group)) != len(group)
                             or not set(group) <= set(visible_slots.values())):
                         return None
                     try:

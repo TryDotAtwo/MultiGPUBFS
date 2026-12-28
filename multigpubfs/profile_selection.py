@@ -661,8 +661,8 @@ def _other_local_groups(catalog, digest, topology, visible, count, incumbent, na
     costs = {}
     for entry in catalog["entries"]:
         layout = entry.get("local_slots")
-        if (not layout or len(layout) != count or set(layout) <= current
-                or len(set(layout)) != count or not set(layout) <= visible.keys()
+        if (not layout or (count is not None and len(layout) != count) or set(layout) <= current
+                or len(set(layout)) != len(layout) or not set(layout) <= visible.keys()
                 or entry["graph_digest"] != digest or "archive" in entry
                 or not _pressure_matches(entry, namespace)):
             continue
@@ -741,7 +741,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 groups = _local_profile_groups(catalog, graph_digest, devices, topology,
                                                rank_inventory, drivers, baseline_seconds, required_count=required_count,
                                                runtime_for=runtime_for, namespace=namespace)
-                if required_count and visible_slots and group_inventory is not None:
+                if visible_slots and group_inventory is not None:
                     groups.extend(_other_local_groups(catalog, graph_digest, topology, visible_slots,
                                                       required_count, baseline_seconds, namespace))
                     groups.sort(key=lambda item: item[0])

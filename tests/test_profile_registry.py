@@ -910,6 +910,30 @@ def test_profile_clock_includes_publication_without_mixing_legacy_times(tmp_path
     assert calls == [[1, 0]] and status["selected_local_devices"] == [1, 0]
     assert status["placement_reference"] == "NO_ADMITTED_FULL_GROUP_PROFILE"
     assert status["original_group_api_seconds"] is None
+
+    # A compatible-image seed may omit measured slots. Check the real
+    # admission path, including rank order and the explicit count contract.
+    seed = dict(expanded, topology_devices=[7])
+    inspected = []
+
+    def inventory_for(group):
+        inspected.append(group)
+        return [inventory[i] for i in group]
+
+    def external_group(count):
+        return select_registry_recipe(
+            {"source": str(catalog)}, graph, "balanced", "native",
+            {"MGBFS_PROFILE_PRESSURE_NAMESPACE": "fixed-headroom"}, {}, time.monotonic() + 5,
+            hardware=lambda: ([inventory[2]], (2,), seed, "535.14"),
+            inventory=lambda: [inventory[2]], packet_address=None,
+            catalog=json.loads(catalog.read_bytes()), free_placement=True,
+            visible_slots={2: 0, 4: 1, 7: 2}, required_count=count, group_inventory=inventory_for)
+
+    assert external_group(1)[0] is None and not inspected
+    calls.clear()
+    recipe, status = external_group(None)
+    assert inspected == [(1, 0)] and calls == [[1, 0]]
+    assert recipe.evidence["api_seconds"] == 5. and status["selected_local_devices"] == [1, 0]
     inventory[0]["sm_count"] += 1
     assert not groups(6.)
     assert _ordered_profiles([entry], "maxmemory")[1] == "bfs_seconds"
