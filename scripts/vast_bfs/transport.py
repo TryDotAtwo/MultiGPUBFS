@@ -16,7 +16,7 @@ PYTHON = "python3"
 START = r"""
 import json,os,pathlib,subprocess,sys
 root=pathlib.Path(sys.argv[1])
-instance,kill_at,digest,size,mode,end,collect_at=sys.argv[2:]
+instance,kill_at,digest,size,mode,end,collect_at,fetch_end=sys.argv[2:]
 if instance!="fixture":
     owner,deadline,pid=pathlib.Path("/tmp/mgbfs-timer").read_text().split()
     if (owner,deadline)!=(instance,kill_at):raise RuntimeError("timer not armed")
@@ -32,7 +32,7 @@ except FileExistsError:
         sys.exit(0)
     raise RuntimeError("job root belongs to another request")
 with (root/"guest.log").open("wb") as log:
-    p=subprocess.Popen([sys.executable,"-u","-c",request["guest"],digest,size,mode,end,collect_at],cwd=root,
+    p=subprocess.Popen([sys.executable,"-u","-c",request["guest"],digest,size,mode,end,collect_at,fetch_end],cwd=root,
                        stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
     p.stdin.write((request["url"]+"\n").encode("ascii"))
     p.stdin.close()
@@ -220,11 +220,16 @@ class Remote:
         src = (stage / "payload.tgz").read_bytes()
         if hashlib.sha256(src).hexdigest() != binding["payload_sha256"]:
             raise ValueError("payload binding mismatch")
-        provision_end = min(end,time.time()+180)
+        # Use unspent setup time for input delivery, preserving the
+        # requested per-case work, guest cleanup and controller collection.
+        worker_end = int(end) - 10
+        provision_end = (worker_end - binding["seconds"] * len(binding["cases"])
+                         if binding.get("workload") == "portability" else min(worker_end, time.time()+180))
+        seconds(provision_end)
         data = json.dumps({"guest": Path(__file__).with_name("guest.py").read_text(),
                            "url": download(provision_end)}).encode()
         request = [PYTHON, "-c", START, root, str(instance), str(kill_at), binding["payload_sha256"],
-                   str(len(src)), mode, str(int(end)-10), str(int(end))]
+                   str(len(src)), mode, str(worker_end), str(int(end)), str(provision_end)]
         outcome = self.exchange(request, provision_end, data=data)
         if outcome.strip() not in (b"STARTED",b"RESUMED"):
             raise RuntimeError("unrecognized worker start")
@@ -248,9 +253,13 @@ class Remote:
             if last != b"RUNNING" or time.time() < end:
                 raise
         finally:
-            raw = self.exchange([PYTHON, "-c", COLLECT, root], kill_at, max_bytes=MAX_RESULT)
-            status = write_evidence(raw, output, mode, binding)
-            print("RETRIEVED", mode, status["phase"], output.stat().st_size, flush=True)
+            # An unfinished download cannot contain a benchmark receipt.
+            # Preserve the transport failure instead of masking it with a
+            # missing status.json while the downloader is still running.
+            if last != b"FETCHING" or time.time() < provision_end:
+                raw = self.exchange([PYTHON, "-c", COLLECT, root], kill_at, max_bytes=MAX_RESULT)
+                status = write_evidence(raw, output, mode, binding)
+                print("RETRIEVED", mode, status["phase"], output.stat().st_size, flush=True)
         if last != b"FINISHED":
             # Preserve the archive before checking the final exit code.
             if self.exchange([PYTHON, "-c", CHECK, root], kill_at).strip() != b"FINISHED":

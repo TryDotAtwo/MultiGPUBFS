@@ -52,9 +52,9 @@ def unpack(raw):
 
 
 def main():
-    digest, size, mode, end, collect_at = sys.argv[1:]
+    digest, size, mode, end, collect_at, fetch_end = sys.argv[1:]
     deadline = int(end)
-    raw = fetch(sys.stdin.readline().strip(), int(size), digest, min(deadline, time.time()+180))
+    raw = fetch(sys.stdin.readline().strip(), int(size), digest, min(deadline, float(fetch_end)))
     unpack(raw)
     Path("unpacked").touch()
     # The worker stops computation at end. Allow its cleanup and atomic
