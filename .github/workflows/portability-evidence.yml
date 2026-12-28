@@ -1,0 +1,15 @@
+name: Summarize published portability observations
+on:
+  push:
+    branches: [codex/prime-orders-delivery]
+    paths: [.github/workflows/portability-evidence.yml, benchmarks/portability/evidence.py]
+permissions:
+  contents: read
+jobs:
+  summarize:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: python3 benchmarks/portability/evidence.py
