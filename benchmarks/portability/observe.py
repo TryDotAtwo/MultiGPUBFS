@@ -532,7 +532,7 @@ def measure(args):
                         "orbit_storage_layout", "orbit_storage_bits_per_state", "orbit_local_generators",
                         "orbit_crossing_generators", "rotation_shifts", "rotation_direct_steps",
                         "analytic_count_seconds", "rank_domain", "register_selection", "rank_codec", "generator_layout", "observation_horizon",
-                        "rotation_off_ring_generators", "live_decision", "product_launch", "partition") if k in report})
+                        "rotation_off_ring_generators", "width_choice", "live_decision", "product_launch", "partition") if k in report})
                 record(path, observation, checkpoint)
                 require(result.graph_definition.digest() == definition.digest(), "EXECUTED_GRAPH_MISMATCH")
                 # A proved answer can avoid device execution entirely. Audit

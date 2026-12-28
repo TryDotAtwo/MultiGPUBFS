@@ -23,6 +23,10 @@ namespace mgbfs::topspin {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+struct WidthStats {
+    uint64_t sampled = 0, comparisons = 0, promoted = 0, deployed = 0;
+};
+thread_local WidthStats width_stats;
 constexpr Word seal_block_limit = 2048;
 constexpr uint64_t pinned_payload_limit = 512ull << 20;
 constexpr Word active_tile_limit = 1u << 18;
@@ -820,9 +824,15 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
                     expand_range(offset, tile, nullptr, wider);
                     const auto duration = elapsed(begin);
                     const auto total = elapsed(review);
+                    ++width_stats.sampled;
                     choice.observe({duration, result.sent_bytes - bytes, result.sent_messages - messages},
                                    full - index - 1, total - duration);
+                    if (choice.seen == launch::TileChoice::support + launch::TileChoice::trial) {
+                        ++width_stats.comparisons;
+                        width_stats.promoted += choice.promote;
+                    }
                 } else {
+                    if (choice.promote) ++width_stats.deployed;
                     expand_range(offset, tile, nullptr, choice.wider());
                 }
             }
@@ -1005,6 +1015,7 @@ void run(Request request, uint64_t* layers, Word layer_capacity, MgbfsTopspinRes
         }
         result.warmup_ns = elapsed(start);
     }
+    width_stats = {};
     traverse<N, Sparse, layout, TwoBit>(ranks, request, topology, layers, layer_capacity, result);
     for (Word r = 0; r < request.device_count; ++r) {
         ranks[r].sample();
@@ -1337,6 +1348,14 @@ static uint32_t packed_field_bits(uint32_t mode) {
         case MGBFS_TOPSPIN_DIHEDRAL_EIGHT_BIT: return 8;
         default: return 1;
     }
+}
+
+extern "C" void mgbfs_orbit_width_stats_v1(uint64_t out[4]) {
+    const auto& stats = mgbfs::topspin::width_stats;
+    out[0] = stats.sampled;
+    out[1] = stats.comparisons;
+    out[2] = stats.promoted;
+    out[3] = stats.deployed;
 }
 
 extern "C" uint32_t mgbfs_orbit_packed_modes_v1(void) {
