@@ -285,6 +285,42 @@ def certified_input_layer_paths(sizes, remaining_inputs, layer_ceiling):
         yield min(levels, layer_ceiling) if layer_ceiling is not None else levels
 
 
+def _layer_paths(matched, proofs, paths, ceiling):
+    """Use identical graph evidence for queue ordering and wave purchase."""
+    mid = (len(matched) - 1) // 2
+    depth = len(matched) - 1
+    level_cap = exact_levels = None
+    for proof in proofs:
+        diameter = proof.get("certified_diameter_bound")
+        count = proof.get("certified_layer_count")
+        if diameter is not None:
+            if type(diameter) is not int or diameter < depth:
+                return None
+            cap = diameter + 1 - depth
+            level_cap = cap if level_cap is None else min(level_cap, cap)
+        if count is not None:
+            if type(count) is not int or count <= depth or exact_levels not in (None, count-depth):
+                return None
+            exact_levels = count-depth
+    if "path_certified" in paths:
+        ceiling = paths["path_certified"]
+    if isfinite(ceiling):
+        upper = ceiling - matched[-1] + 1
+        level_cap = upper if level_cap is None else min(level_cap, upper)
+    if exact_levels is not None:
+        if (level_cap is not None and exact_levels > level_cap
+                or "path_certified" in paths and (exact_levels == 1) != (ceiling == matched[-1])):
+            return None
+        levels = [exact_levels]
+    elif "path_certified" in paths:
+        if ceiling > matched[-1] and level_cap == 1:
+            return None
+        levels = list(certified_input_layer_paths(matched, ceiling, level_cap))
+    else:
+        levels = [min(mid + 1, n, level_cap or mid + 1) for n in paths.values()]
+    return levels
+
+
 def _work_decision(row, paths):
     values = [row["net_seconds"][k] for k in paths]
     row["work_models"] = dict(exchangeable=fsum(values)/len(values), recent=values[-1])
@@ -331,7 +367,22 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
         return None
     if not all(row.get(timing) and isfinite(row[timing]) and row[timing] > 0 for row in rows.values()):
         return None
-    delta = anchor[timing] - rival[timing]
+    ceiling = domain - sum(sizes[:-1]) if domain is not None else float("inf")
+    levels = _layer_paths(sizes, rows.values(), paths, ceiling)
+    if not levels:
+        return None
+    # A fixed input count can have several possible layer counts, or
+    # vice versa. Otherwise both forecasts use the same window origins.
+    count = max(len(paths), len(levels))
+    inputs = list(paths.values())
+    if len(inputs) == 1:
+        inputs *= count
+    if len(levels) == 1:
+        levels *= count
+    keys = list(paths) if len(paths) == count else [f"trajectory_{i}" for i in range(count)]
+    curve = (0, *accumulate(sizes))
+    basis = {k: _replay_cost_basis(row["matched_commit_blocks"], half, depth, curve)
+             for k, row in rows.items()}
     overhead_delta = anchor["wall_seconds"] - rival["wall_seconds"]
     costs = fsum(r["wall_seconds"] for r in rows.values())
     # Reserve each mandatory replay once at its own observed price.
@@ -342,16 +393,22 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
             continue
         first, last = row["matched_commit_blocks"]
         extension_cost = wave * max((first + last) / sum(sizes[:-1]), last / sum(sizes[depth//2:-1]))
-        budgets[k] = row["wall_seconds"] + extension_cost
+        marginal, barrier = basis[k]
+        budgets[k] = row["wall_seconds"] + max(extension_cost, wave * marginal + barrier)
     slot = seconds - fsum(budgets.values())
     if slot <= rival["wall_seconds"]:
         return None
     budgets[challenger] = slot
     scenarios = {}
-    for model, n, start in (("pooled", 2, 0), ("reset", 1, depth//2)):
-        parents = sum(sizes[start:-1])
-        extension = {k: wave * sum(v["matched_commit_blocks"][-n:]) / parents
-                     for k, v in rows.items()}
+    for model, n, start in (("pooled", 2, 0), ("reset", 1, half), ("barrier_and_input", 2, 0)):
+        if model == "barrier_and_input":
+            extension = {k: wave * slope + fixed for k, (slope, fixed) in basis.items()}
+            marginal, barrier = basis[leader]
+        else:
+            parents = sum(sizes[start:-1])
+            extension = {k: wave * sum(v["matched_commit_blocks"][-n:]) / parents
+                         for k, v in rows.items()}
+            marginal, barrier = extension[leader] / wave, 0.
         scale = fsum(y/x for x, y in zip(anchor["matched_commit_blocks"][-n:],
                                          rival["matched_commit_blocks"][-n:]))
         w = extension[leader]
@@ -359,13 +416,18 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
         # A censored observation pays the slot and cannot replace a result.
         spent, _, _ = _ratio_integrals(n, scale, cap)
         charge = costs + w * spent + fsum(t for k, t in extension.items() if k != challenger)
-        # Model the observed prefix switch with the same timing basis. Conditional on the observed
-        # ratio y, posterior mean future relative duration is (scale+y)/n.
-        cutoff = min(cap, 1 + delta / w)
+        # A fresh pass pays its entire prefix. Conditional on observing
+        # relative duration y the posterior mean is (scale+y)/n. Choose
+        # one switch threshold before learning which trajectory occurs.
+        durations = [marginal * work + barrier * steps
+                     for work, steps in zip(inputs, levels, strict=True)]
+        horizons = (fsum(durations) / len(durations), durations[-1])
+        cutoff = min(cap, *(n * (1 + overhead_delta / tail) - scale for tail in horizons))
         _, switch, moment = _ratio_integrals(n, scale, cutoff)
         net = {}
-        for case, work in dict(collapse=wave, growth=horizon, **paths).items():
-            tail = w * (work / wave)
+        tails = dict(collapse=w, growth=marginal * horizon + barrier * (half + 1))
+        tails.update(zip(keys, durations, strict=True))
+        for case, tail in tails.items():
             gain = switch * (overhead_delta + tail * (1 - scale/n)) - tail * moment/n
             net[case] = gain - charge
         if not all(isfinite(x) for x in net.values()):
@@ -373,8 +435,8 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
         scenarios[model] = dict(net_seconds=net, expected_charge_seconds=charge,
                                 switch_probability=switch)
     return dict(model="ONE_COMMITTED_WAVE", calibration="CONDITIONAL_WINDOW_REPLAY", work_samples=paths,
-                depth=depth+1, launch_budgets=budgets, timing_basis=timing, projected_remaining_inputs=paths.get('path_certified', horizon), scenarios=scenarios,
-                net_seconds=min(_work_decision(s, paths) for s in scenarios.values()))
+                trajectory_keys=keys, remaining_layers=levels, depth=depth+1, launch_budgets=budgets, timing_basis=timing, projected_remaining_inputs=paths.get('path_certified', horizon), scenarios=scenarios,
+                net_seconds=min(_work_decision(s, keys) for s in scenarios.values()))
 
 
 def _challenger_value(count, total, work, replay, incumbent, cap, *, probe_work=None):
@@ -511,36 +573,12 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     paths = production_work_samples(matched, domain, ceiling, proofs)
     if not paths:
         return {}
+    levels = _layer_paths(matched, proofs, paths, ceiling)
+    if not levels:
+        return {}
     depth = len(matched) - 1
-    level_cap = exact_levels = None
-    for proof in proofs:
-        diameter = proof.get("certified_diameter_bound")
-        count = proof.get("certified_layer_count")
-        if diameter is not None:
-            if type(diameter) is not int or diameter < depth:
-                return {}
-            cap = diameter + 1 - depth
-            level_cap = cap if level_cap is None else min(level_cap, cap)
-        if count is not None:
-            if type(count) is not int or count <= depth or exact_levels not in (None, count-depth):
-                return {}
-            exact_levels = count-depth
     if "path_certified" in paths:
         ceiling = paths["path_certified"]
-    if isfinite(ceiling):
-        upper = ceiling - matched[-1] + 1
-        level_cap = upper if level_cap is None else min(level_cap, upper)
-    if exact_levels is not None:
-        if (level_cap is not None and exact_levels > level_cap
-                or "path_certified" in paths and (exact_levels == 1) != (ceiling == matched[-1])):
-            return {}
-        levels = [exact_levels]
-    elif "path_certified" in paths:
-        if ceiling > matched[-1] and level_cap == 1:
-            return {}
-        levels = list(certified_input_layer_paths(matched, ceiling, level_cap))
-    else:
-        levels = [min(mid + 1, n, level_cap or mid + 1) for n in paths.values()]
     layers = dict(exchangeable=fsum(levels) / len(levels), recent=levels[-1])
     inputs = dict(exchangeable=fsum(paths.values()) / len(paths), recent=next(reversed(paths.values())))
     trial = last * matched[-1] / later

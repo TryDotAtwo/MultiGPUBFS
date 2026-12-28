@@ -46,6 +46,14 @@ def test_joint_next_wave_uses_single_known_input_and_prices_the_whole_contrast()
     # A single jump followed by a plateau cannot fund a long suffix.
     assert quote({}) is None
     sizes[:] = [1, 1000, 1000000, 1000000000, 1000000000]
+    # Rising width alone cannot justify a long suffix: the measured
+    # leader actually got faster as work grew, so a constant barrier
+    # still explains the observations without a positive per-input cost.
+    assert quote({}) is None
+    # With the same graph and wall costs, input-sensitive timings
+    # support the trial even after charging the fixed layer component.
+    screen["attempts"][0]["matched_commit_blocks"] = [.001, 1.]
+    screen["attempts"][1]["matched_commit_blocks"] = [.00109, .1]
     offer = quote({})
     assert offer["cohort"] == ["a","b"] and offer["depth"] == len(sizes)
     assert offer["net_seconds"] > 0
