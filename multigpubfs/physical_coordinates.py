@@ -584,6 +584,57 @@ def legacy_layout_work(source):
     return width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
 
 
+def _common_unitriangular(source, local, budget):
+    """Find a common upper unitriangular basis of the local linear blocks.
+
+    V[0] is the local space. V[k+1] = sum_g (M_g - I) V[k] descends.
+    A simultaneous strict upper form for the differences forces this
+    chain to reach zero. Conversely, ordering a basis deepest first
+    makes every difference strictly upper triangular. No commutativity
+    is required. Bias and owner couplings are transformed in full later.
+    """
+    p, n = source.prime, len(local)
+    space = dict(enumerate(_identity(n)))
+    # Pivots of a subspace are a subset of the containing space's
+    # pivots. Keep each pivot's deepest representative, in O(n^2) space.
+    columns = []
+    while space:
+        reduced = {}
+        for matrix in source.M:
+            budget.charge(n * n)
+            delta = tuple(tuple((matrix[i][j] - int(i == j)) % p for j in local) for i in local)
+            if not any(map(any, delta)):
+                continue
+            for vector in space.values():
+                budget.charge(n * (n + len(reduced)))
+                row = _apply(delta, vector, p)
+                for pivot, basis in reduced.items():
+                    if row[pivot]:
+                        row = tuple((a - row[pivot] * b) % p for a, b in zip(row, basis))
+                k = next((i for i, x in enumerate(row) if x), None)
+                if k is None:
+                    continue
+                if len(reduced) + 1 == len(space):
+                    raise ValueError("NO_COMMON_LOCAL_UNITRIANGULAR_FLAG")
+                budget.charge(n * (1 + len(reduced)))
+                scale = pow(row[k], -1, p)
+                row = tuple(x * scale % p for x in row)
+                for pivot, basis in reduced.items():
+                    if basis[k]:
+                        reduced[pivot] = tuple((a - basis[k] * b) % p for a, b in zip(basis, row))
+                reduced[k] = row
+        columns[:0] = [space[k] for k in sorted(space.keys() - reduced.keys())]
+        space = reduced
+    width = len(source.basis)
+    full = list(_identity(width))
+    for axis, vector in zip(local, columns, strict=True):
+        column = [0] * width
+        for i, x in zip(local, vector, strict=True):
+            column[i] = x
+        full[axis] = tuple(column)
+    return _inverse(tuple(zip(*full)), p, budget)
+
+
 def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadline=None, check=None,
                          strategy="image"):
     """Compress the row program of u' = Q M Q^-1 u + Q c.
@@ -597,7 +648,7 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
     these directions. The dual objective instead uses independent rows of D
     as covectors. None of these ordering objectives ranks GPU time.
     """
-    if strategy not in ("image", "bias", "dual"):
+    if strategy not in ("image", "bias", "dual", "flag"):
         raise ValueError("AFFINE_LAYOUT_STRATEGY")
     width, prime = len(source.basis), source.prime
     if not isinstance(hardware, AffineLayoutHardware):
@@ -619,6 +670,16 @@ def compile_delta_layout(source, hardware, *, program, maximum_work=None, deadli
         return AffineProgramCost(value["program_words"], value["mode"])
 
     baseline = cost(source)
+    if strategy == "flag":
+        transform = _common_unitriangular(source, local, budget)
+        if transform == identity:
+            raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
+        changed = certify_affine_basis(source, transform, _budget=budget)
+        if any(matrix[i][j] != int(i == j) for matrix in changed.M for i in local for j in local if i >= j):
+            raise ValueError("AFFINE_LAYOUT_FLAG_PROOF")
+        return AffineLayoutPlan(changed, transform, changed.inverse_transform, hardware.owner_axes,
+                                words, lanes, tiles, baseline, cost(changed), 2,
+                                "COMMON_LOCAL_UNITRIANGULAR", hardware.hardware_key)
     # Count one vote per direction per label. Repeated columns of a single
     # rank-one generator all span the same line, even over an odd field.
     votes = {}

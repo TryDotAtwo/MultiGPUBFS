@@ -454,3 +454,33 @@ def test_old_auto_mode_barrier_preserves_exact_result_without_a_layout_speed_cla
     alias = matched.recipe.candidate + "_standalone"
     forged.update(coordinate_control=None, coordinate_plan=alias, coordinate_proposal=recipe["coordinate_proposal"])
     assert check(_local_receipt(matched, layers), matched.rank_domain, forged, candidate=alias) is None
+
+
+@pytest.mark.parametrize("p", [2, 3])
+def test_common_flag_for_noncommuting_shears_reaches_catalog(p):
+    # Translations span the hull. The two shears form a chain in the
+    # opposite order to the original coordinates. Add a repeated label.
+    edges = [(0, 3), (1, 3), (2, 3), (1, 0), (2, 1), (1, 0)]
+    moves = [([int(i == j) + int((i, j) == edge) for i in range(4) for j in range(4)], p)
+             for edge in edges]
+    graph = GraphDefinition.matrix(4, 1, moves, [0, 0, 0, 1])
+    source = compile_matrix_coordinates(graph, precompress=False)
+    program = policy.affine_binary_program if p == 2 else policy.affine_sparse_program
+    plan = compile_delta_layout(source, AffineLayoutHardware(), program=program, strategy="flag")
+    changed = plan.coordinates
+    assert all(m[i][j] == int(i == j) for m in changed.M for i in range(3) for j in range(i+1))
+    for rank in range(source.domain):
+        state = source.decode(rank)
+        for label in range(len(edges)):
+            assert changed.decode(changed.step(changed.encode(state), label)) == tuple(
+                graph.successor(list(state), label))
+    arms = _catalog(graph, 1)
+    assert any("_flag" in key and arm.recipe.coordinate_control in arms for key, arm in arms.items())
+
+
+def test_common_flag_rejects_nonzero_stable_image():
+    graph = _actions(2, 5)
+    source = compile_matrix_coordinates(graph, precompress=False)
+    with pytest.raises(ValueError, match="NO_COMMON_LOCAL_UNITRIANGULAR_FLAG"):
+        compile_delta_layout(source, AffineLayoutHardware(), program=policy.affine_binary_program,
+                             strategy="flag")
