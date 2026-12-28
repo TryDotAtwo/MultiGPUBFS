@@ -3694,6 +3694,13 @@ def test_arena_placement_uses_required_bytes_instead_of_seed_floor(monkeypatch, 
     monkeypatch.setattr(gpu_memory, "discover_subset",
                         lambda count, constraints: gpu_memory.capacity_subset(3, count, {}, constraints))
     monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: ("native", {}))
+    with open_session(gpus=1, tune="auto", output_root=tmp_path) as session:
+        def singles(required):
+            return session._arena_groups("native", {}, (0,), (required,),
+                                         [{"additional_reserve_bytes": 5}], time.monotonic() + 10)
+
+        assert singles(85) == ((1,), (2,))
+        assert singles(86) == ((1,),)
     with open_session(gpus=2, tune="auto", output_root=tmp_path) as session:
         def propose(first, native="native"):
             return session._arena_alternative(

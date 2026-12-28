@@ -882,7 +882,35 @@ class BfsSession:
             self._observe_local_devices(self._local_devices, env)
         return self._local_devices
 
-    def _arena_alternative(self, native, env, devices, spec, inventory, deadline):
+    def _arena_groups(self, native, env, devices, demand, inventory, deadline):
+        from .gpu_memory import discover_subset
+        from .execution_selection import selection_budget_expired
+        from .process_control import ProfileBudgetExpired, profile_budget
+
+        spec = {"guarded_minimum_bytes_by_rank": demand}
+        if len(devices) != 1:
+            group = self._arena_alternative(native, env, devices, spec, inventory, deadline)
+            return (group,) if group else ()
+        if len(inventory) != 1 or len(demand) != 1:
+            return ()
+        reserve = inventory[0].get("additional_reserve_bytes", 0)
+        if type(reserve) is not int or reserve < 0:
+            return ()
+        try:
+            with profile_budget(deadline):
+                pool = discover_subset(1, dict(singleton_bytes=demand[0] + reserve))
+        except (ProfileBudgetExpired, subprocess.TimeoutExpired, OSError, ValueError):
+            return ()
+        groups = []
+        for ordinal in pool or ():
+            if selection_budget_expired(deadline):
+                break
+            if ordinal not in devices and self._arena_alternative(
+                    native, env, devices, spec, inventory, deadline, proposed=(ordinal,)):
+                groups.append((ordinal,))
+        return tuple(groups)
+
+    def _arena_alternative(self, native, env, devices, spec, inventory, deadline, *, proposed=None):
         from .gpu_memory import discover_subset
         from .execution_selection import selection_budget_expired
         from .process_control import ProfileBudgetExpired, profile_budget
@@ -896,7 +924,7 @@ class BfsSession:
         required = [n + r for n, r in zip(need, reserve)]
         try:
             with profile_budget(deadline):
-                group = discover_subset(len(devices), dict(current=devices, arena_bytes=required))
+                group = proposed or discover_subset(len(devices), dict(current=devices, arena_bytes=required))
                 if (not group or len(set(group)) != len(devices) or set(group) == set(devices)
                         or selection_budget_expired(deadline)):
                     return None
@@ -2531,17 +2559,15 @@ class BfsSession:
                                                 continue
                                             demand = tuple(need)
                                             if demand not in discovered:
-                                                discovered[demand] = self._arena_alternative(
-                                                    native, env, devices, {"guarded_minimum_bytes_by_rank": demand},
-                                                    live, phase_limit)
-                                            placement = discovered[demand]
-                                            if placement is None:
-                                                continue
-                                            alternatives = [(placement, spec)]
+                                                discovered[demand] = self._arena_groups(
+                                                    native, env, devices, demand, live, phase_limit)
+                                            alternatives = ((group, spec) for group in discovered[demand])
                                         for placement, program in alternatives:
                                             if selection_budget_expired(phase_limit):
                                                 break
                                             key = source + f"_placement_{len(placement)}"
+                                            if len(devices) == 1:
+                                                key += f"_device_{placement[0]}"
                                             placement_sources[key] = source
                                             orbit_placements[key] = placement
                                             orbit_requests[key] = program

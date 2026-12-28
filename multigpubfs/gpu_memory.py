@@ -280,6 +280,11 @@ def capacity_subset(available, requested, env, groups=None):
         available = len(free)
     if not free or len(free) != available or not 1 <= requested <= available:
         return None
+    if isinstance(groups, dict) and "singleton_bytes" in groups:
+        need = groups["singleton_bytes"]
+        if requested != 1 or type(need) is not int or need <= 0:
+            return None
+        return tuple(i for i, n in enumerate(free) if n >= need)
     if isinstance(groups, dict) and "arena_bytes" in groups:
         if not discovery or len(groups["current"]) != requested:
             return None
@@ -421,6 +426,8 @@ def discover_subset(requested, groups=None):
     except OSError:
         return None
     group = result.get("devices")
+    if isinstance(groups, dict) and "singleton_bytes" in groups and isinstance(group, list):
+        requested = len(group)  # All feasible ordinals, each a separate one-device proposal.
     if (not isinstance(group, list) or len(group) != requested
             or any(type(i) is not int or i < 0 for i in group) or len(set(group)) != requested):
         return None
