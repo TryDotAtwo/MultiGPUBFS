@@ -604,3 +604,30 @@ def test_losing_sibling_updates_replay_distribution_once():
     assert updated["observed"]["replay_overhead_seconds"] == 2.
     for phase in original["posteriors"]:
         assert updated["posteriors"][phase]["decision_seconds"] < original["posteriors"][phase]["decision_seconds"]
+
+
+def test_resident_restart_pays_wall_once_and_credits_only_supported_work():
+    from multigpubfs.execution_selection import _beats_resident_leader
+
+    def choose(domain, wall, times):
+        base = dict(layer_sizes=[1, 10, 100, 1000, 10000], fixed_domain=dict(domain=domain))
+        leader = dict(base, candidate="a", wall_seconds=1112., native_seconds=1111.)
+        rival = dict(base, candidate="b", wall_seconds=wall, native_seconds=times[-1])
+        return _beats_resident_leader(rival, leader, {"a": [0., 1., 11., 111., 1111.], "b": times}, {})
+
+    faster = [0., .5, 5.5, 55.5, 555.5]
+    # Only the pending frontier remains. Its 5000 seconds of savings
+    # cannot repay 5200 extra seconds of restart cost.
+    assert not choose(11111, 6312., faster)
+    assert choose(2**21, 6312., faster)
+    # A tie in the pooled phase does not establish a robust win.
+    assert not choose(2**21, 1112., [0., 2., 20., 700., 1111.])
+
+
+def test_resident_probe_declines_unrecoverable_production_restart():
+    from multigpubfs.pilot_value import layout_probe_value
+
+    times = [0., 1., 11., 111., 1111.]
+    result = layout_probe_value([1, 10, 100, 1000, 10000], times, 2**21, 20000., 1e6,
+                                incumbent_stamps=times, incumbent_wall=1112.)
+    assert not result["probe"] and result["reason"] == "RESTART_CANNOT_PAY"

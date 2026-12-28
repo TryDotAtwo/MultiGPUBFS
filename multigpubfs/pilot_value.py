@@ -749,7 +749,8 @@ def ownership_probe_value(observations, domain, budget):
                 reason="POSITIVE_OWNER_TRIAL_VALUE" if probe else "NO_ROBUST_OWNER_TRIAL_VALUE")
 
 
-def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=None, pace_floor=0., siblings=()):
+def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=None, pace_floor=0., siblings=(),
+                       incumbent_wall=None):
     """Price one cold replay after a certified resident prefix.
 
     A layout probe keeps the arithmetic and route fixed. A program
@@ -818,6 +819,23 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
                      max(sizes[-1], latest * latest / previous)), full_box=domain - work)
     paths = _remaining_work_samples(sizes, scenarios["growth"])
     scenarios.update(paths)
+    restart = incumbent_wall is not None
+    if restart:
+        if (not incumbent_stamps or not isfinite(incumbent_wall)
+                or not 0 < incumbent_stamps[-1] - incumbent_stamps[0] <= incumbent_wall):
+            return dict(probe=False, reason="INCUMBENT_WALL_UNAVAILABLE")
+        # A fresh production pass pays its prefix once. A single switch
+        # must be justifiable before learning which future path occurs.
+        work_models = (fsum(paths.values()) / len(paths), next(reversed(paths.values())))
+        prefix = incumbent_wall - overhead
+        rates = ((incumbent_stamps[-1] - incumbent_stamps[0]) / work,
+                 (incumbent_stamps[-1] - incumbent_stamps[split]) / data["block_states"][1])
+        cutoff = min(limit, *((prefix + n * rate) / (work + n)
+                              for rate in rates for n in work_models))
+        data.update(incumbent_wall_seconds=incumbent_wall, restart_cutoff=cutoff)
+        if cutoff <= pace_floor:
+            return dict(probe=False, reason="RESTART_CANNOT_PAY", observed=data)
+    posteriors = {}
     posteriors = {}
     for name, count, scale in (("pooled", 2, first + last), ("reset", 1, last)):
         # As for ranked challengers, a positive exponential duration with
@@ -842,9 +860,17 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
         cost = min(budget, overhead + work * spent)
         unit = (0. if pace_floor >= cutoff else
                 max(0., clipped_gain(cutoff) + (incumbent-cutoff)*probability - clipped_gain(pace_floor)))
-        posteriors[name] = dict(expected_trial_seconds=cost,
-            break_even_states=cost / unit if unit > 0 else None,
-            net_seconds={key: n * unit - cost for key, n in scenarios.items()})
+        if restart:
+            # Conditional on persistence of the trial pace, integrate
+            # savings only over completed trials below the common cutoff.
+            moment = truncated(cutoff) - cutoff * probability + clipped_gain(pace_floor)
+            fixed = prefix * probability - work * moment
+            unit = rates[1 if name == "reset" else 0] * probability - moment
+        else:
+            fixed = 0.
+        posteriors[name] = dict(expected_trial_seconds=cost, restart_prefix_gain_seconds=fixed,
+            break_even_states=max(0., cost - fixed) / unit if unit > 0 else None,
+            net_seconds={key: fixed + n * unit - cost for key, n in scenarios.items()})
     probe = min(_work_decision(row, paths) for row in posteriors.values()) > 0
     return dict(probe=probe, reason="PERSISTENT_LAYOUT_EFFECT" if probe else "NO_ROBUST_REPLAY_VALUE",
                 model="exchangeable_layout_pace_v1", observed=data, remaining_states=scenarios,

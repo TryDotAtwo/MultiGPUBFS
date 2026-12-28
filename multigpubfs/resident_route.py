@@ -261,7 +261,7 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
                 siblings.append((stamps.get(other), row["wall_seconds"]))
         price = layout_probe_value(control["layer_sizes"], stamps.get(parent), domain,
                                    control["wall_seconds"], budget, incumbent_stamps=stamps.get(best),
-                                   siblings=siblings)
+                                   siblings=siblings, incumbent_wall=leader["wall_seconds"])
         charge = dict(price, candidate=key, control=parent, incumbent=best)
         exposure = layout_exposure(proposal, charge)
         evidence.setdefault("resident_layout_offer", charge)

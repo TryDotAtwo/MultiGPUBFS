@@ -1066,21 +1066,42 @@ def _layout_control(key, candidates):
 
 def _beats_resident_leader(challenger, leader, stamps, evidence):
     """Compare against the best actual launch even if the parent lost."""
-    from .pilot_value import matched_rate_evidence
+    from math import fsum
+    from .pilot_value import _remaining_work_samples, matched_rate_evidence
 
     key, best = challenger["candidate"], leader["candidate"]
     before, after = stamps.get(best), stamps.get(key)
-    rates = matched_rate_evidence(leader["layer_sizes"], before, after)
-    native, previous = challenger.get("native_seconds"), leader.get("native_seconds")
-    ok = bool(rates and rates["improves"] and native and previous
-              and previous - native > _clock_error(previous, native)
-              and before[-1] - before[1] - (after[-1] - after[1]) > _clock_error(before[-1], after[-1]))
+    sizes = leader["layer_sizes"]
+    rates = matched_rate_evidence(sizes, before, after)
+    domain = leader["fixed_domain"]["domain"]
+    walls = (leader.get("wall_seconds"), challenger.get("wall_seconds"))
+    if (not rates or sizes != challenger.get("layer_sizes") or sum(sizes) > domain
+            or any(not _seconds(w) or w < ts[-1] - ts[0] for w, ts in zip(walls, (before, after)))):
+        return False
+    mid = rates["shared_split"]
+    work = sum(sizes[:-1])
+    half = (len(sizes) - 1) // 2
+    previous = sum(sizes[-1-2*half:-1-half])
+    latest = sum(sizes[-1-half:-1])
+    ceiling = min(domain - work, max(sizes[-1], latest * latest / previous))
+    paths = _remaining_work_samples(sizes, ceiling)
+    future = dict(exchangeable=fsum(paths.values()) / len(paths), recent=next(reversed(paths.values())))
+    prefix = walls[0] - walls[1]
+    scenarios = {}
+    for name, start in (("pooled", 0), ("reset", mid)):
+        inputs = sum(sizes[start:-1])
+        saving = fsum((before[-1], -before[start], -after[-1], after[start])) / inputs
+        error = _clock_error(before[-1], before[start], after[-1], after[start]) / inputs
+        scenarios[name] = {k: prefix + n * saving - _clock_error(*walls) - n * error
+                           for k, n in future.items()}
+    ok = all(min(row.values()) > 0 for row in scenarios.values())
     evidence.setdefault("resident_layout_decisions", {})[key] = dict(
-        incumbent=best, matched_rates=rates, beats_incumbent=ok)
+        incumbent=best, matched_rates=rates, beats_incumbent=ok, prefix_wall_saving=prefix,
+        remaining_inputs=future, conditional_net_after_clock_error=scenarios)
     return ok
 
 
-def _coordinate_layout_comparison(candidate, control, evidence, stamps):
+def _coordinate_layout_comparison(candidate, control, evidence, stamps, *, resident=False):
     """Require actual matched generation and native timing for both layouts."""
     key = candidate["candidate"]
     recipes = evidence.get("dense_plan_recipes", {})
@@ -1149,7 +1170,7 @@ def _coordinate_layout_comparison(candidate, control, evidence, stamps):
     changed_total, canonical_total = _seconds(candidate.get("native_seconds")), _seconds(control.get("native_seconds"))
     if any(value is None for value in (changed_seconds, canonical_seconds, changed_total, canonical_total)):
         return "MATCHED_CANONICAL_TIMING_UNAVAILABLE"
-    if (canonical_seconds - changed_seconds <= _clock_error(left[last], right[last])
+    if not resident and (canonical_seconds - changed_seconds <= _clock_error(left[last], right[last])
             or canonical_total - changed_total <= _clock_error(changed_total, canonical_total)):
         return "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING"
     return dict(control=control["candidate"], generation=recipe["generation"],
@@ -4882,15 +4903,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         resident_control.get("pilot_communicator_reused_by_rank")):
                     attempt["comparison_excluded"] = "PILOT_WORKER_STATE_CHANGED"
                     break
-                comparison = _coordinate_layout_comparison(attempt, resident_control, evidence, stamps)
+                comparison = _coordinate_layout_comparison(attempt, resident_control, evidence, stamps, resident=True)
                 evidence.setdefault("coordinate_layout_comparisons", {})[candidate] = comparison
-                if not isinstance(comparison, dict) and comparison != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
+                if not isinstance(comparison, dict):
                     attempt["comparison_excluded"] = comparison
                     break
                 resident_rows[candidate] = attempt
-                if not isinstance(comparison, dict):
-                    attempt["comparison_excluded"] = comparison
-                elif _beats_resident_leader(attempt, resident_best, stamps, evidence):
+                if _beats_resident_leader(attempt, resident_best, stamps, evidence):
                     resident_best = attempt
                     _bind_selected_pilot(evidence, attempt)
                 if schedule_layout():
