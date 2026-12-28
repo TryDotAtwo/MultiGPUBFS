@@ -571,3 +571,36 @@ def test_replay_cut_prefers_only_dominated_volume_improvements():
     assert _prefer_replay_bounds([a, b, c]) == [a, b]
     c[4]["control"] = "other"
     assert _prefer_replay_bounds([a, c]) == [a, c]
+
+
+def test_resident_basis_probe_uses_matched_timings_without_a_cut_model():
+    from multigpubfs.resident_route import next_layout
+
+    arms = _catalog(_actions(2, 21), 2)
+    recipes = {key: arm.recipe.evidence() for key, arm in arms.items()}
+    key = "ranked_dense_affine_matrix_layout_binary"
+    parent = policy.DENSE_LAYOUT_CONTROLS[key]
+    sizes = [1, 10, 100, 1000, 10000]
+    leader = dict(candidate=parent, fixed_domain=dict(domain=2**21), layer_sizes=sizes,
+                  native_seconds=1111., wall_seconds=1112.)
+    stamps = {parent: [0., 1., 11., 111., 1111.]}
+    evidence = dict(dense_plan_recipes=recipes)
+    choice = next_layout(evidence, [key], {parent: leader}, leader, stamps, 1e6)
+    assert choice == (key, leader)
+    assert evidence["resident_layout_offer"]["observed"]["matched_siblings"] == 0
+
+
+def test_losing_sibling_updates_replay_distribution_once():
+    from multigpubfs.pilot_value import layout_probe_value
+
+    sizes = [1, 10, 100, 1000, 10000]
+    times = [0., 1., 11., 111., 1111.]
+    args = (sizes, times, 2**21, 1112., 1e6)
+    original = layout_probe_value(*args)
+    loser = ([100*t for t in times], 111103.)
+    updated = layout_probe_value(*args, siblings=[loser])
+    assert original["probe"] and not updated["probe"]
+    assert updated["observed"]["matched_siblings"] == 1
+    assert updated["observed"]["replay_overhead_seconds"] == 2.
+    for phase in original["posteriors"]:
+        assert updated["posteriors"][phase]["decision_seconds"] < original["posteriors"][phase]["decision_seconds"]

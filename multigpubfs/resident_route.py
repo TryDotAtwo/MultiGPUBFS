@@ -241,13 +241,27 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
         parent = DENSE_LAYOUT_CONTROLS.get(key)
         control = observed.get(parent)
         proposal = (recipes.get(key) or {}).get("coordinate_proposal") or {}
+        # The control registry certifies the dependency, not a particular
+        # traffic model. A legal basis need not have a full-box cut.
         if (not control or key in observed or not control.get("native_seconds")
-                or not _measured_cut(proposal)):
+                or not proposal or not stamps.get(best)
+                or control.get("layer_sizes") != leader.get("layer_sizes")):
             continue
         if replay:
             return key, control
+        siblings = []
+        for other, row in observed.items():
+            if (DENSE_LAYOUT_CONTROLS.get(other) == parent and row.get("wall_seconds")
+                    and row.get("layer_sizes") == control["layer_sizes"]
+                    and row.get("fixed_domain") == control.get("fixed_domain")
+                    and row.get("comparison_excluded") in (None, "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING")
+                    and all(row.get(k) == control.get(k) for k in (
+                        "pilot_launch_mode", "pilot_communicator_reused_by_rank",
+                        "admitted_batches", "admitted_queue_capacities"))):
+                siblings.append((stamps.get(other), row["wall_seconds"]))
         price = layout_probe_value(control["layer_sizes"], stamps.get(parent), domain,
-                                   control["wall_seconds"], budget, incumbent_stamps=stamps.get(best))
+                                   control["wall_seconds"], budget, incumbent_stamps=stamps.get(best),
+                                   siblings=siblings)
         charge = dict(price, candidate=key, control=parent, incumbent=best)
         exposure = layout_exposure(proposal, charge)
         evidence.setdefault("resident_layout_offer", charge)

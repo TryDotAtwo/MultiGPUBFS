@@ -749,7 +749,7 @@ def ownership_probe_value(observations, domain, budget):
                 reason="POSITIVE_OWNER_TRIAL_VALUE" if probe else "NO_ROBUST_OWNER_TRIAL_VALUE")
 
 
-def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=None, pace_floor=0.):
+def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=None, pace_floor=0., siblings=()):
     """Price one cold replay after a certified resident prefix.
 
     A layout probe keeps the arithmetic and route fixed. A program
@@ -785,6 +785,25 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
                 or any(a > b for a, b in zip(incumbent_stamps, incumbent_stamps[1:]))):
             return dict(probe=False, reason="INCUMBENT_PACE_UNAVAILABLE")
         incumbent = min(incumbent, (incumbent_stamps[-1] - incumbent_stamps[0]) / work)
+    # Each previously tried sibling supplies one replay, not one sample
+    # per layer. Use its matched suffix for reset, whole duration for pooled.
+    # The controls and clock boundaries must agree before sharing evidence.
+    split = data["block_layers"][0]
+    observed = []
+    for times, seconds in siblings:
+        if (not times or len(times) != len(stamps)
+                or not all(type(t) in (int, float) and isfinite(t) for t in times)
+                or any(a > b for a, b in zip(times, times[1:]))
+                or not (0 < times[-1] - times[split] <= times[-1] - times[0] <= seconds)
+                or not isfinite(seconds)):
+            continue
+        duration = times[-1] - times[0]
+        observed.append((duration / work, (times[-1] - times[split]) / data["block_states"][1],
+                         seconds - duration))
+    if observed:
+        overhead = fsum([overhead, *(row[2] for row in observed)]) / (1 + len(observed))
+    data["matched_siblings"] = len(observed)
+    data["replay_overhead_seconds"] = overhead
     limit = (budget - overhead) / work
     cutoff = min(limit, incumbent)
     if cutoff <= 0:
@@ -805,27 +824,24 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
         # prior d(rate)/rate gives predictive survival (s / (s+x))**count.
         # Integrate the wall charge up to cancellation, and savings only
         # on observations that could finish and beat the canonical pass.
-        p = cutoff / (scale + cutoff)
-        if count == 1:
-            spent = scale * log1p(limit / scale)
-            probability = p
-            moment = scale * (log1p(cutoff / scale) - p)
-        else:
-            spent = scale * (limit / (scale + limit))
-            probability = p * (2 - p)
-            moment = scale * p * p
-        # Under a floor f, E[(a-X)+] loses E[(min(f,a)-X)+].
-        # The same term increases the time paid before cancellation.
-        # Integrate the posterior analytically without introducing a grid.
-        def clipped_gain(a):
+        count += len(observed)
+        scale += fsum(row[1 if name == "reset" else 0] for row in observed)
+        # Integrate predictive survival (1+x/scale)^(-count). This
+        # remains valid after any number of comparable completed trials.
+        def truncated(a):
+            log_ratio = log1p(a / scale)
             if count == 1:
-                return max(0., a - scale * log1p(a / scale))
-            return a * (a / (scale + a))
+                return scale * log_ratio
+            return -scale * expm1((1-count) * log_ratio) / (count-1)
 
-        spent += clipped_gain(min(limit, pace_floor))
+        def clipped_gain(a):
+            return max(0., a - truncated(a))
+
+        probability = -expm1(-count * log1p(cutoff / scale))
+        spent = truncated(limit) + clipped_gain(min(limit, pace_floor))
         cost = min(budget, overhead + work * spent)
         unit = (0. if pace_floor >= cutoff else
-                max(0., incumbent * probability - moment - clipped_gain(pace_floor)))
+                max(0., clipped_gain(cutoff) + (incumbent-cutoff)*probability - clipped_gain(pace_floor)))
         posteriors[name] = dict(expected_trial_seconds=cost,
             break_even_states=cost / unit if unit > 0 else None,
             net_seconds={key: n * unit - cost for key, n in scenarios.items()})
