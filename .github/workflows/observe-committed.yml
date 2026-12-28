@@ -1,21 +1,51 @@
-name: Focused remote verification
+name: Branch maintenance
 on:
   push:
     branches: ['validation/stop-owner-52146385253']
 permissions:
-  contents: read
-  actions: write
+  contents: write
+  pull-requests: read
+  actions: read
 jobs:
-  check:
+  cleanup:
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          persist-credentials: false
-      - name: Stop the paused run
-        env:
+          fetch-depth: 0
+      - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git grep -E 'environment:|secrets\..*VAST' -- .github/workflows | head -30
-          gh run cancel 52146385253
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          main=codex/prime-orders-delivery
+          tag=archive/branches-20261227
+          gh api "$repo" --jq .default_branch > /tmp/keep
+          echo "$main" >> /tmp/keep
+          gh api --paginate "$repo/branches?protected=true&per_page=100" --jq '.[].name' >> /tmp/keep
+          gh api --paginate "$repo/pulls?state=open&per_page=100" --jq '.[]|.head.ref,.base.ref' >> /tmp/keep
+          for status in in_progress queued waiting pending requested; do
+           gh api --paginate "$repo/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[].head_branch' >> /tmp/keep
+          done
+          sort -u /tmp/keep -o /tmp/keep
+          echo KEEP
+          cat /tmp/keep
+          git ls-remote --heads origin | sed 's|refs/heads/||' | sort -k2 >/tmp/branches.tsv
+          git rev-parse "origin/$main" >/tmp/base
+          git rev-list --no-walk --stdin < <(cut -f1 /tmp/branches.tsv) >/dev/null
+          git log --format=%H "origin/$main" >/tmp/merged
+          awk 'NR==FNR {m[$1]=1;next} !($1 in m){print $2}' /tmp/merged /tmp/branches.tsv >/tmp/diverged
+          echo TOTAL_DIVERGED
+          wc -l /tmp/branches.tsv /tmp/diverged
+          cut -d/ -f1 /tmp/diverged|sort|uniq -c
+          echo REFERENCES
+          cut -f2 /tmp/branches.tsv |grep -vxF "$main" >/tmp/names
+          git grep -h -F -o -f /tmp/names "origin/$main" -- .github scripts docs README.md | sort -u | head -60 || :
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          idx=$(git hash-object -w /tmp/branches.tsv)
+          tree=$(printf '100644 blob %s\tbranches.tsv\n' "$idx"|git mktree)
+          mapfile -t parents < <(cut -f1 /tmp/branches.tsv|sort -u|sed 's/^/-p /')
+          commit=$(git commit-tree "$tree" ${parents[@]} -m 'Snapshot branch tips before cleanup. Restore any branch by pushing its SHA in branches.tsv to refs/heads/NAME.')
+          git push origin "$commit:refs/tags/$tag"
+          echo ARCHIVED "$commit"
