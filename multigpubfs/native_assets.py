@@ -569,6 +569,20 @@ def _prepared(key):
  value=_roots.get(key)
  if value and (value[0]/'bin/mgbfs').is_file() and value[4]==driver_library_stamp(value[3]):return value
  return None
+def same_prepared_image(native,devices,proposed):
+ """Reject a different cache bundle before any speculative download.
+
+ A monolithic wheel or a PATH executable has no per-architecture
+ asset map. Its ordinary runtime validation remains authoritative.
+ """
+ path=index_path()
+ if not path.is_file():return True
+ entry=_prepared(_key(path,False,tuple(devices)))
+ if not entry or entry[0]/'bin/mgbfs'!=Path(native):
+  return Path(native)==path.parent/'_native'/'bin'/'mgbfs'
+ root,manager,hardware,_,_=entry
+ return manager._bundle(manager.select(hardware,devices=proposed))==root
+
 def prepared_driver_directory(root,path=None,*,universal=False,devices=None):
  value=_prepared(_key(path or index_path(),universal,devices))
  return value[3] if value and value[0]==root else None

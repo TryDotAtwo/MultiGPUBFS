@@ -900,8 +900,11 @@ class BfsSession:
                 if (not group or len(set(group)) != len(devices) or set(group) == set(devices)
                         or selection_budget_expired(deadline)):
                     return None
+                from .native_assets import same_prepared_image
+                if not same_prepared_image(native, devices, group):
+                    return None
                 binary, settings = native_runtime(self._executable, devices=group)
-                if binary != native or settings != env:
+                if binary != native or settings != env or selection_budget_expired(deadline):
                     return None
         except (ProfileBudgetExpired, subprocess.TimeoutExpired, OSError, ValueError):
             return None

@@ -406,12 +406,14 @@ def discover_subset(requested, groups=None):
     import sys
     import json
     from .native_assets import AssetError, run_hardware_probe
+    from .process_control import profile_remaining
 
     if not os.path.exists("/dev/nvidiactl"):
         return None
     try:
-        result = run_hardware_probe([sys.executable, "-I", "-S", os.path.abspath(__file__),
-                                     str(requested), json.dumps(groups)])
+        command = [sys.executable, "-I", "-S", os.path.abspath(__file__), str(requested), json.dumps(groups)]
+        left = profile_remaining() if isinstance(groups, dict) else None
+        result = run_hardware_probe(command) if left is None else run_hardware_probe(command, timeout=left)
     except AssetError as error:
         if "OWNED_DIAGNOSTIC_PROCESS_COULD_NOT_BE_REAPED" in str(error):
             raise

@@ -3683,6 +3683,8 @@ def test_arena_placement_uses_required_bytes_instead_of_seed_floor(monkeypatch, 
             ct.cast(output, ct.POINTER(ct.c_int))[0] = int({source, target} == {1, 2})
             return 0
 
+    monkeypatch.setattr("multigpubfs.native_assets.same_prepared_image", lambda *args: True)
+
     def snapshot(available, env, discovery):
         discovery.update(driver=Driver(), devices=range(3))
         return (120, 110, 90)
@@ -3701,3 +3703,6 @@ def test_arena_placement_uses_required_bytes_instead_of_seed_floor(monkeypatch, 
         assert propose(85) == (2, 1)
         assert propose(86) is None
         assert propose(85, "incompatible") is None
+        monkeypatch.setattr("multigpubfs.native_assets.same_prepared_image", lambda *args: False)
+        monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: pytest.fail("unexpected asset preparation"))
+        assert propose(85) is None
