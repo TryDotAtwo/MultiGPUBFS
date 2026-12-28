@@ -265,6 +265,42 @@ def _arena_peer_group(free, current, required, driver, devices):
     return max(choices)[1] if choices else None
 
 
+def _arena_exchanges(free, current, required, discovery):
+    """Keep a topology proposal and all feasible single-device exchanges.
+
+    An exchange is a controlled change of membership. Keep ranks stable
+    when possible. Otherwise sorted matching is complete for scalar capacities.
+    Peer access is not a lower bound on the time of an exact traversal.
+    """
+    current = tuple(current)
+    if (not current or len(required) != len(current) or min(required) <= 0
+            or not set(current) <= set(range(len(free)))):
+        return ()
+    options = {}
+    if discovery and len(current) > 1:
+        try:
+            peer = _arena_peer_group(free, current, required, **discovery)
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            peer = None
+        if peer:
+            options[peer] = None
+    ranks = sorted(range(len(current)), key=required.__getitem__)
+    for incoming, capacity in enumerate(free):
+        if incoming in current or capacity < required[ranks[0]]:
+            continue
+        for rank in ranks:
+            group = list(current)
+            group[rank] = incoming
+            if any(free[d] < n for d, n in zip(group, required)):
+                ordered = sorted(group, key=free.__getitem__)
+                if any(free[d] < required[r] for r, d in zip(ranks, ordered)):
+                    continue
+                for r, d in zip(ranks, ordered):
+                    group[r] = d
+            options[tuple(group)] = None
+    return tuple(options)
+
+
 def capacity_subset(available, requested, env, groups=None):
     """Maximize minimum free memory, then seek direct peer paths.
 
@@ -280,11 +316,10 @@ def capacity_subset(available, requested, env, groups=None):
         available = len(free)
     if not free or len(free) != available or not 1 <= requested <= available:
         return None
-    if isinstance(groups, dict) and "singleton_bytes" in groups:
-        need = groups["singleton_bytes"]
-        if requested != 1 or type(need) is not int or need <= 0:
+    if isinstance(groups, dict) and "arena_demands" in groups:
+        if len(groups["current"]) != requested:
             return None
-        return tuple(i for i, n in enumerate(free) if n >= need)
+        return _arena_exchanges(free, groups["current"], groups["arena_demands"], discovery)
     if isinstance(groups, dict) and "arena_bytes" in groups:
         if not discovery or len(groups["current"]) != requested:
             return None
@@ -426,8 +461,13 @@ def discover_subset(requested, groups=None):
     except OSError:
         return None
     group = result.get("devices")
-    if isinstance(groups, dict) and "singleton_bytes" in groups and isinstance(group, list):
-        requested = len(group)  # All feasible ordinals, each a separate one-device proposal.
+    if isinstance(groups, dict) and "arena_demands" in groups:
+        if not isinstance(group, list) or any(
+                not isinstance(row, list) or len(row) != requested
+                or any(type(i) is not int or i < 0 for i in row) or len(set(row)) != requested
+                for row in group):
+            return None
+        return tuple(map(tuple, group))
     if (not isinstance(group, list) or len(group) != requested
             or any(type(i) is not int or i < 0 for i in group) or len(set(group)) != requested):
         return None

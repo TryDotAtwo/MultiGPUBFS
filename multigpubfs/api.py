@@ -888,26 +888,23 @@ class BfsSession:
         from .process_control import ProfileBudgetExpired, profile_budget
 
         spec = {"guarded_minimum_bytes_by_rank": demand}
-        if len(devices) != 1:
-            group = self._arena_alternative(native, env, devices, spec, inventory, deadline)
-            return (group,) if group else ()
-        if len(inventory) != 1 or len(demand) != 1:
+        if len(inventory) != len(devices) or len(demand) != len(devices):
             return ()
-        reserve = inventory[0].get("additional_reserve_bytes", 0)
-        if type(reserve) is not int or reserve < 0:
+        reserve = [row.get("additional_reserve_bytes", 0) for row in inventory]
+        if any(type(n) is not int or n < 0 for n in reserve):
             return ()
+        required = [n + r for n, r in zip(demand, reserve)]
         try:
             with profile_budget(deadline):
-                pool = discover_subset(1, dict(singleton_bytes=demand[0] + reserve))
+                pool = discover_subset(len(devices), dict(current=devices, arena_demands=required))
         except (ProfileBudgetExpired, subprocess.TimeoutExpired, OSError, ValueError):
             return ()
         groups = []
-        for ordinal in pool or ():
+        for group in pool or ():
             if selection_budget_expired(deadline):
                 break
-            if ordinal not in devices and self._arena_alternative(
-                    native, env, devices, spec, inventory, deadline, proposed=(ordinal,)):
-                groups.append((ordinal,))
+            if self._arena_alternative(native, env, devices, spec, inventory, deadline, proposed=group):
+                groups.append(group)
         return tuple(groups)
 
     def _arena_alternative(self, native, env, devices, spec, inventory, deadline, *, proposed=None):
@@ -2566,8 +2563,8 @@ class BfsSession:
                                             if selection_budget_expired(phase_limit):
                                                 break
                                             key = source + f"_placement_{len(placement)}"
-                                            if len(devices) == 1:
-                                                key += f"_device_{placement[0]}"
+                                            if self._gpus is not None:
+                                                key += "_device_" + "_".join(map(str, placement))
                                             placement_sources[key] = source
                                             orbit_placements[key] = placement
                                             orbit_requests[key] = program

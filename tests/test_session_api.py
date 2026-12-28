@@ -3707,6 +3707,10 @@ def test_arena_placement_uses_required_bytes_instead_of_seed_floor(monkeypatch, 
                 native, {}, (0, 1), dict(guarded_minimum_bytes_by_rank=[first, 100]),
                 [dict(additional_reserve_bytes=5), {}], time.monotonic() + 10)
 
+        # With no peer improvement possible, both capacity-feasible
+        # replacements of a fully connected incumbent must still compete.
+        assert set(session._arena_groups("native", {}, (1, 2), (85, 85), [{}, {}],
+                                         time.monotonic() + 10)) == {(0, 2), (1, 0)}
         assert propose(85) == (2, 1)
         assert propose(86) is None
         assert propose(85, "incompatible") is None
