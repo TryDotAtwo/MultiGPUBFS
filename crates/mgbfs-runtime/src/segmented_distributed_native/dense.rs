@@ -143,7 +143,8 @@ impl OwnerMigrations {
                 serde_json::json!(self.joint_delegation_saving_ns);
         }
         if enabled {
-            report["dense_owner_migration_pricing"] = "same-geometry-or-endpoint-envelope-v1".into();
+            report["dense_owner_migration_pricing"] =
+                "same-geometry-or-endpoint-envelope-v1".into();
             report["dense_owner_adaptation_enabled"] = true.into();
             report["dense_owner_adaptation_cost_model"] = if owner_pipeline_policy() {
                 "exposed-source-tail-v1"
@@ -2633,9 +2634,12 @@ impl SegmentedDistributedBfs {
                         let words = u128::from(geometry.1) + u128::from(geometry.2);
                         planes * (2 * u128::from(startup) + words * u128::from(word))
                     } else {
-                        migrations.pipeline_times.cold_owner_cost(pair, &words_by_rank, indexed)?
+                        migrations
+                            .pipeline_times
+                            .cold_owner_cost(pair, &words_by_rank, indexed)?
                     };
-                    let forecast = owner_swap_generation_forecast(saving, 1, unseen_ranks, rate_difference);
+                    let forecast =
+                        owner_swap_generation_forecast(saving, 1, unseen_ranks, rate_difference);
                     let gain = forecast.checked_sub(cost)?;
                     (gain != 0).then_some((gain, rank, saving, cost))
                 })

@@ -489,12 +489,24 @@ fn owner_price_needs_both_endpoints_and_reprices_the_actual_planes() {
 fn dense_owner_pipeline_rejects_drain_dominated_and_unobserved_payoff() {
     let mut times = DenseOwnerPipelineTimes::default();
     assert_eq!(times.saving_cap((0, 1)), 0);
-    times.record(vec![[8_000_000, 40_000_000, 0, 0], [2_000_000, 40_000_000, 0, 0]]);
-    times.record(vec![[9_000_000, 40_000_000, 0, 0], [2_000_000, 40_000_000, 0, 0]]);
+    times.record(vec![
+        [8_000_000, 40_000_000, 0, 0],
+        [2_000_000, 40_000_000, 0, 0],
+    ]);
+    times.record(vec![
+        [9_000_000, 40_000_000, 0, 0],
+        [2_000_000, 40_000_000, 0, 0],
+    ]);
     assert_eq!(times.saving_cap((0, 1)), 0);
-    times.record(vec![[20_000_000, 21_000_000, 0, 0], [2_000_000, 21_000_000, 0, 0]]);
+    times.record(vec![
+        [20_000_000, 21_000_000, 0, 0],
+        [2_000_000, 21_000_000, 0, 0],
+    ]);
     assert_eq!(times.saving_cap((0, 1)), 0);
-    times.record(vec![[18_000_000, 20_000_000, 0, 0], [3_000_000, 20_000_000, 0, 0]]);
+    times.record(vec![
+        [18_000_000, 20_000_000, 0, 0],
+        [3_000_000, 20_000_000, 0, 0],
+    ]);
     assert_eq!(times.saving_cap((0, 1)), 13_000_000);
     assert_eq!(times.saving_cap((0, 2)), 0);
     times.invalidate();

@@ -166,7 +166,11 @@ impl SegmentedDistributedBfs {
             1
         };
         // Keep input at byte 32 disjoint from all gather destinations.
-        let output_offset = if pipeline_gather.is_some() { 32 + OWNER_BOUNDARY_WORDS * 8 } else { 64 };
+        let output_offset = if pipeline_gather.is_some() {
+            32 + OWNER_BOUNDARY_WORDS * 8
+        } else {
+            64
+        };
         let mut counts = vec![0u64; world * words];
         let submitted = (|| -> Result<()> {
             crate::generic_native::checked!(cudaMemcpyAsync, unsafe {

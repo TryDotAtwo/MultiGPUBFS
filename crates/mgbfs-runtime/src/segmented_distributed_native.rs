@@ -2520,9 +2520,13 @@ impl SegmentedDistributedBfs {
         next_stop: &mut u32,
     ) -> Result<DistributedAdvance> {
         *next_stop = 0;
-        let owner_pipeline_started = self.dense_owner_adaptation_enabled.then(std::time::Instant::now);
+        let owner_pipeline_started = self
+            .dense_owner_adaptation_enabled
+            .then(std::time::Instant::now);
         self.connect_packet_control()?;
-        let owner_transport_start = self.dense_owner_adaptation_enabled.then(|| self.transport_totals());
+        let owner_transport_start = self
+            .dense_owner_adaptation_enabled
+            .then(|| self.transport_totals());
         let transport_start = self.layer_stats_active().then(|| self.transport_totals());
         // Exact payload exchange and padded exchange have different NCCL message
         // contracts. Agree once before the first chunk so a per-rank environment

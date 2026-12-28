@@ -946,7 +946,9 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
     staging.record_committed_observations(
         1,
         5,
-        &[100, boundary, 987, 654, 3000, 30, 0, 0, 321, 456, 2000, 20, 0, 0, 99, 88, 1000, 10],
+        &[
+            100, boundary, 987, 654, 3000, 30, 0, 0, 321, 456, 2000, 20, 0, 0, 99, 88, 1000, 10,
+        ],
         super::layer::OWNER_BOUNDARY_WORDS,
     );
     assert_eq!(staging.committed.received, 10);
