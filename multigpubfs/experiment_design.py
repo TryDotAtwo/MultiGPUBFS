@@ -188,8 +188,11 @@ def _forecasts(anchor, left, right, reports, stamps, domain, budget):
     prev, curr = sum(sizes[-1-2*half:-1-half]), sum(sizes[-1-half:-1])
     bounds = dict(frontier=sizes[-1], growth=min(domain-expanded, max(sizes[-1], curr*curr/prev)),
                   domain=domain-expanded)
-    from .pilot_value import _remaining_work_samples
-    bounds.update(_remaining_work_samples(sizes, domain-expanded))
+    from .pilot_value import production_work_samples
+    paths = production_work_samples(sizes, domain, domain-expanded, (reports[k] for k in keys))
+    if not paths:
+        return None
+    bounds.update(paths)
     cases = {}
     for name, sample, work in (("stationary", (early, late), expanded),
                                ("new_phase", (late,), expanded-prior)):

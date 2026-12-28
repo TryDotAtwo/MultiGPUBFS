@@ -6593,7 +6593,7 @@ def _owner_replay_value(candidate, control, rows, stamps, domains, budget):
                 return None
             continue
         samples.append((key, trial.get("layer_sizes"), stamps[key], trial.get("wall_seconds")))
-    return ownership_probe_value(samples, min(domain, target), budget)
+    return ownership_probe_value(samples, min(domain, target), budget, proofs=(rows[k] for k, *_ in samples))
 
 
 def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget):
@@ -6618,7 +6618,7 @@ def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget):
     from .pilot_value import layout_probe_value
 
     price = layout_probe_value(anchor.get("layer_sizes"), stamps[control], domain,
-                               anchor["wall_seconds"], budget)
+                               anchor["wall_seconds"], budget, proofs=(anchor,))
     if not price.get("posteriors"):
         return None
     return dict(price, control=control, construction=proposal["construction"],

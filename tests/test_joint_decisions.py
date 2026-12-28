@@ -50,6 +50,16 @@ def test_joint_next_wave_uses_single_known_input_and_prices_the_whole_contrast()
     assert offer["cohort"] == ["a","b"] and offer["depth"] == len(sizes)
     assert offer["net_seconds"] > 0
     assert all(v["net_seconds"]["collapse"] < 0 for v in offer["scenarios"].values())
+    # With the same clocks and allocation, a proof that the current
+    # frontier covers the remaining states removes the speculative gain.
+    anchor = screen["attempts"][0]
+    anchor["certified_reachable_states"] = sum(sizes)
+    assert quote({}) is None
+    anchor["certified_reachable_states"] = sum(sizes[:-1]) + 10**13
+    exact = quote({})
+    assert exact["work_samples"] == {"path_certified": 10**13}
+    assert exact["launch_budgets"] == offer["launch_budgets"]
+    del anchor["certified_reachable_states"]
     assert quote({"b": ["c"]}) is None
     # A control can cost more than an equal time share while the
     # complete experiment still fits. Its measured price is paid once.

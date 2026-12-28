@@ -244,6 +244,28 @@ def _remaining_work_samples(sizes, ceiling):
     return paths
 
 
+def production_work_samples(sizes, domain, ceiling, rows):
+    """Remaining inputs for a full replay, separate from the trial length.
+
+    A reachable-size proof applies to the graph, including a different
+    physical layout. Never clip a proof to a speculative growth scenario.
+    Incompatible evidence cannot justify a purchase.
+    """
+    exact = None
+    for row in rows:
+        count = row.get("certified_reachable_states")
+        if count is None:
+            continue
+        if (type(count) is not int or count < sum(sizes)
+                or domain is not None and count > domain
+                or exact is not None and exact != count):
+            return {}
+        exact = count
+    if exact is not None:
+        return {"path_certified": exact - sum(sizes[:-1])}
+    return _remaining_work_samples(sizes, ceiling)
+
+
 def _work_decision(row, paths):
     values = [row["net_seconds"][k] for k in paths]
     row["work_models"] = dict(exchangeable=fsum(values)/len(values), recent=values[-1])
@@ -282,7 +304,9 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
                 or not row.get("native_seconds") or not row.get("wall_seconds")
                 or not sum(blocks) <= row["native_seconds"] <= row["wall_seconds"] < seconds):
             return None
-    paths = _remaining_work_samples(sizes, horizon)
+    paths = production_work_samples(sizes, domain, horizon, rows.values())
+    if not paths:
+        return None
     anchor, rival = rows[leader], rows[challenger]
     if timing not in ("native_seconds", "commit_seconds"):
         return None
@@ -330,7 +354,7 @@ def next_wave_value(rows, leader, challenger, sizes, domain, seconds, timing):
         scenarios[model] = dict(net_seconds=net, expected_charge_seconds=charge,
                                 switch_probability=switch)
     return dict(model="ONE_COMMITTED_WAVE", calibration="CONDITIONAL_WINDOW_REPLAY", work_samples=paths,
-                depth=depth+1, launch_budgets=budgets, timing_basis=timing, projected_remaining_inputs=horizon, scenarios=scenarios,
+                depth=depth+1, launch_budgets=budgets, timing_basis=timing, projected_remaining_inputs=paths.get('path_certified', horizon), scenarios=scenarios,
                 net_seconds=min(_work_decision(s, paths) for s in scenarios.values()))
 
 
@@ -459,10 +483,14 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     if type(domain) is int and domain < sum(matched):
         return {}
     ceiling = domain - sum(matched[:-1]) if type(domain) is int else float("inf")
-    paths = _remaining_work_samples(matched, ceiling)
+    paths = production_work_samples(matched, domain, ceiling, arms.values())
+    if not paths:
+        return {}
+    if 'path_certified' in paths:
+        ceiling = paths['path_certified']
     inputs = dict(exchangeable=fsum(paths.values()) / len(paths), recent=next(reversed(paths.values())))
     trial = last * matched[-1] / later
-    blocks = ceiling / later if type(domain) is int else None
+    blocks = ceiling / later if isfinite(ceiling) else None
     scores = {}
     for key in ordered:
         row = arms.get(key)
@@ -668,7 +696,7 @@ def matched_rate_evidence(sizes, before, after):
                 improves=all(b[k] < a[k] for k in a))
 
 
-def ownership_probe_value(observations, domain, budget):
+def ownership_probe_value(observations, domain, budget, *, proofs=()):
     """Value a previously unmeasured owner map on the current execution.
 
     Each entry is (key, sizes, commit stamps, wall) from this hardware and
@@ -708,7 +736,9 @@ def ownership_probe_value(observations, domain, budget):
     later = sum(sizes[-1-half:-1])
     horizons = dict(frontier=sizes[-1], growth=min(domain - expanded,
                     max(sizes[-1], later * later / earlier)), full_box=domain - expanded)
-    paths = _remaining_work_samples(sizes, horizons["growth"])
+    paths = production_work_samples(sizes, domain, horizons["growth"], proofs)
+    if not paths:
+        return None
     horizons.update(paths)
     # Use the largest observed setup/return overhead. Actual complete
     # launch costs include native admission and returning the committed data.
@@ -779,7 +809,7 @@ def ownership_probe_value(observations, domain, budget):
 
 
 def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=None, pace_floor=0., siblings=(),
-                       incumbent_wall=None):
+                       incumbent_wall=None, proofs=()):
     """Price one cold replay after a certified resident prefix.
 
     A layout probe keeps the arithmetic and route fixed. A program
@@ -846,7 +876,9 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
     latest = sum(sizes[-1-half:-1])
     scenarios = dict(frontier=sizes[-1], growth=min(domain - work,
                      max(sizes[-1], latest * latest / previous)), full_box=domain - work)
-    paths = _remaining_work_samples(sizes, scenarios["growth"])
+    paths = production_work_samples(sizes, domain, scenarios["growth"], proofs)
+    if not paths:
+        return dict(probe=False, reason="INCONSISTENT_WORK_EVIDENCE")
     scenarios.update(paths)
     restart = incumbent_wall is not None
     if restart:

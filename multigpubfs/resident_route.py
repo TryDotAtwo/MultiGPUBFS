@@ -261,7 +261,7 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
                 siblings.append((stamps.get(other), row["wall_seconds"]))
         price = layout_probe_value(control["layer_sizes"], stamps.get(parent), domain,
                                    control["wall_seconds"], budget, incumbent_stamps=stamps.get(best),
-                                   siblings=siblings, incumbent_wall=leader["wall_seconds"])
+                                   siblings=siblings, incumbent_wall=leader["wall_seconds"], proofs=(control, leader))
         charge = dict(price, candidate=key, control=parent, incumbent=best)
         exposure = layout_exposure(proposal, charge)
         evidence.setdefault("resident_layout_offer", charge)
@@ -573,11 +573,13 @@ def _price_width_response(common, alternatives, trials, selected, layers, domain
         fraction = min(r["live_batch"] / r["projected_live_batch"] for r in ranks)
         floors[key] = fraction * (stamps[-1] - stamps[0]) / work
         constrained[key] = layout_probe_value(
-            layers, stamps, domain, row["wall_seconds"], budget, pace_floor=floors[key])
+            layers, stamps, domain, row["wall_seconds"], budget, pace_floor=floors[key], proofs=trials)
+        if "posteriors" not in constrained[key]:
+            return None
     best = min(floors.values())
     leader = next(r for r in trials if r["candidate"] == selected)
     value = layout_probe_value(layers, leader["committed_route"]["stamps"], domain,
-                               leader["wall_seconds"], budget, pace_floor=best)
+                               leader["wall_seconds"], budget, pace_floor=best, proofs=trials)
     scenarios = {}
     for name, old in common["scenarios"].items():
         result = value["posteriors"][name]
@@ -626,7 +628,7 @@ def resident_offers(evidence, inventory, budget):
                 or not all(_positive(p.get("batch")) for p in plans)):
             return
         batches.update(p["batch"] for p in plans)
-        price = layout_probe_value(layers, active["stamps"], domain, row["wall_seconds"], budget)
+        price = layout_probe_value(layers, active["stamps"], domain, row["wall_seconds"], budget, proofs=(row,))
         if "posteriors" not in price:
             return
         prices[key] = price
@@ -669,6 +671,8 @@ def resident_offers(evidence, inventory, budget):
         offers[key] = dict(batch=current, limit=limit, by_rank=ranks, price=prices[key],
                            observed_wave_floor=before, projected_wave_floor=after, replacement=key)
     route = _price_width_response(common, offers, trials, selected, layers, domain, budget)
+    if route is None:
+        return
     yield dict(route, kind="route", proposed_batch=size, alternatives=offers,
                projected_extra_bytes_per_rank=extra)
 
