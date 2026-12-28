@@ -324,8 +324,10 @@ def _cpu_prefix(graph, deadline):
     sizes = [1]
     edges = 0
 
+    bounds = {}
+
     def receipt(reason):
-        return {"layer_sizes": sizes, "checked_edges": edges, "stop": reason}
+        return {"layer_sizes": sizes, "checked_edges": edges, "stop": reason, **bounds}
 
     width = graph.state_elements
     # Algebraic certificates validate every layer. The caller's live
@@ -342,10 +344,18 @@ def _cpu_prefix(graph, deadline):
             if plan is not None and plan.has_analytic_distance:
                 return {"layer_sizes": list(plan.layer_sizes()), "checked_edges": 0,
                         "stop": "EXHAUSTED", "method": "CERTIFIED_XOR_WEIGHT"}
+            if plan is not None:
+                # A basis of the generator span can be chosen among the
+                # generators. Every displacement uses each at most once.
+                bounds.update(certified_reachable_states=plan.domain,
+                              certified_diameter_bound=len(plan.basis))
             if monotonic() < deadline and plan is None:
                 from .workload_geometry import transposition_geometry
 
                 geometry = transposition_geometry(graph, include_layers=True, check=check_analysis)
+                if geometry is not None:
+                    bounds.update(certified_reachable_states=geometry["rank_domain"],
+                                  certified_diameter_bound=geometry["diameter_upper_bound"])
                 if geometry is not None and "layer_sizes" in geometry:
                     return {"layer_sizes": list(geometry["layer_sizes"]), "checked_edges": 0,
                             "stop": "EXHAUSTED", "method": "CERTIFIED_TRANSPOSITION_PATHS"}
@@ -4003,7 +4013,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     reports = {}
     # Reachability belongs to this graph and start, never to the
     # representation's allocation. Keep it across changes of layout.
-    work_proof = {}
+    work_proof = {k: cpu[k] for k in ("certified_reachable_states", "certified_diameter_bound") if k in cpu}
     if cpu_full:
         work_proof.update(certified_reachable_states=sum(known), certified_layer_count=len(known))
     stamps = {}
@@ -4602,7 +4612,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         or count != work_proof.get("certified_reachable_states", count)
                         or complete and sum(sizes) != count):
                     raise RuntimeError("ORBIT_REACHABILITY_MISMATCH")
-                if not work_proof:
+                if "certified_reachable_states" not in work_proof:
                     work_proof["certified_reachable_states"] = count
                     for prior in reports.values():
                         prior.update(work_proof)

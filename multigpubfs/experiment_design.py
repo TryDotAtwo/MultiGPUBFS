@@ -331,7 +331,7 @@ def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
     return dict(selected=selected, prefix_leader=incumbent, replay_regret_seconds=regrets,
                 replay_ranges_seconds=result["replay_ranges_seconds"],
                 remaining_inputs=result["remaining_inputs"], remaining_layers=result["remaining_layers"],
-                layer_model=result["layer_model"],
+                layer_model=result["layer_model"], remaining_layer_ceiling=result["remaining_layer_ceiling"],
                 budget_seconds=budget, calibration="CONDITIONAL_WINDOW_REPLAY",
                 model="MINIMAX_POSTERIOR_REPLAY_REGRET",
                 prefix_wall_seconds={k: reports[k]["wall_seconds"] for k in eligible},
@@ -362,6 +362,7 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
     # for themselves on their own shorter observation horizon.
     exact = None
     remaining_layers = None
+    layer_ceiling = None
     if not fresh:
         for _, row, _ in rows:
             count = row.get("certified_reachable_states")
@@ -372,6 +373,12 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
                     or exact is not None and count != exact):
                 return None
             exact = count
+            diameter = row.get("certified_diameter_bound")
+            if diameter is not None:
+                if type(diameter) is not int or diameter < depth + int(count > expanded+frontier):
+                    return None
+                limit = diameter + 1 - depth
+                layer_ceiling = limit if layer_ceiling is None else min(layer_ceiling, limit)
             layers = row.get("certified_layer_count")
             if layers is not None:
                 if (type(layers) is not int or not 1 <= layers-depth <= count-expanded-frontier+1
@@ -379,6 +386,8 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
                         or remaining_layers is not None and layers-depth != remaining_layers):
                     return None
                 remaining_layers = layers-depth
+    if remaining_layers is not None and layer_ceiling is not None and remaining_layers > layer_ceiling:
+        return None
     remaining_inputs = None if exact is None else exact - expanded
     # Contrasts need two disjoint durations. Split each clock at its
     # closest observable exposure midpoint, shared by all alternatives.
@@ -490,7 +499,10 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
                     return None
                 denominator = frontier * width_sum
                 tail = (unseen * half * sizes[i] + denominator - 1) // denominator
-                trajectories.append(forecast(remaining_inputs, 1 + min(unseen, tail), detailed=True))
+                levels = 1 + min(unseen, tail)
+                if layer_ceiling is not None:
+                    levels = min(levels, layer_ceiling)
+                trajectories.append(forecast(remaining_inputs, levels, detailed=True))
         if not trajectories or any(sample is None for sample in trajectories):
             return None
         # Minimax regret over alternative conditional posterior means:
@@ -513,6 +525,6 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
                 launch_prices=prices, launch_paths={k: paths.get(k) for k in fresh},
                 budget_seconds=budget, forecasts=estimates, replay_regret_seconds=replay_regret,
                 replay_ranges_seconds=replay_ranges, remaining_inputs=remaining_inputs,
-                remaining_layers=remaining_layers,
+                remaining_layers=remaining_layers, remaining_layer_ceiling=layer_ceiling,
                 layer_model=("CERTIFIED_LAYERS" if remaining_layers is not None else
                              "WINDOW_RELATIVE_WIDTH" if exact is not None else "OBSERVED_WINDOW"))

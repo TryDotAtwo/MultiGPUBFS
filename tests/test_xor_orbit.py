@@ -120,6 +120,10 @@ def test_nonmultipartite_xor_cycle_uses_exact_fallback():
     graph = swap_graph(5, [a ^ b for a, b in zip(axes, axes[1:] + axes[:1])])
     orbit = graph.xor_orbit()
     assert not orbit.has_analytic_distance
+    from multigpubfs.execution_selection import startup_prefix
+    prefix = startup_prefix(graph, float("inf"))
+    assert prefix["certified_reachable_states"] == 16
+    assert prefix["certified_diameter_bound"] == 4
     assert graph.exact_layer_sizes(16) == tuple(map(len, graph.exact_layers(16)))
 
 
