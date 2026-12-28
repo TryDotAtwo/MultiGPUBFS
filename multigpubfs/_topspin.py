@@ -437,9 +437,8 @@ def _admit_widths(request, inventory, widths, abi, dihedral_modes):
 
 
 def admitted_live_domains(candidates, requests):
-    """Order certified arenas by off-orbit work; preserve ties in catalog order."""
+    """Certify eligibility for live continuation without scheduling a probe."""
     domains = {}
-    costs = {}
     for key in candidates:
         spec = requests.get(key, {})
         domain = spec.get("rank_domain")
@@ -448,8 +447,7 @@ def admitted_live_domains(candidates, requests):
                 and spec.get("allocated_rank_domain") == domain and spec.get("dihedral_abi") == 2
                 and spec.get("owner_ends") and spec.get("guarded_minimum_bytes_by_rank")):
             domains[key] = reachable
-            costs[key] = reachable * (len(spec["rotation_moves"]) - spec["orbit_local_generators"])
-    return {key: domains[key] for key in sorted(domains, key=costs.get)}
+    return domains
 
 
 def prioritize_dihedral_capacity(candidates, requests, preset, env):
