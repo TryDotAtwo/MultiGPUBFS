@@ -14,3 +14,5 @@ def test_group_outside_capacity_seed_uses_current_physical_slot_mapping():
     choices = _other_local_groups(catalog, "input", topology, visible, 2, 3., "ambient")
     assert choices == [(2., (2, 0), dict(topology, topology_devices=[8, 1]), None)]
     assert not _other_local_groups(catalog, "other", topology, visible, 2, 3., "ambient")
+    single = _other_local_groups(catalog, "input", dict(topology_devices=[1]), visible, 1, 3., "ambient")
+    assert single == [(1., (2,), dict(topology_devices=[8]), None)]

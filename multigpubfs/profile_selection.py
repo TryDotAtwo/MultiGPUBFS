@@ -728,7 +728,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 # A missing or rejected full-group profile gives no timing
                 # reference. Still allow a verified subset to compete with
                 # other admitted subsets. Never infer a full-group speed.
-                if (not free_placement or not local_multigpu or save_all_states or preset != "balanced"
+                if (not free_placement or not local_layout or save_all_states or preset != "balanced"
                         or recipe is not None and status.get("historical_selection_clock") != "api_seconds"):
                     profile_remaining()
                     return recipe, status
@@ -759,10 +759,14 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                         if not rows:
                             checks.append(time.monotonic() - admission_started)
                             continue
+                    # Alternative placements require an actual slot witness, even
+                    # for a single device. Exclude slotless legacy profiles.
+                    placed = dict(catalog, entries=[entry for entry in catalog["entries"]
+                                                   if entry.get("local_slots") == shape["topology_devices"]])
                     candidate, decision = select_registry_recipe(
                         spec, graph, preset, native, env, capabilities, deadline,
                         hardware=lambda: (rows, group, shape, drivers), inventory=lambda: rows,
-                        packet_address=packet_address, catalog=catalog)
+                        packet_address=packet_address, catalog=placed)
                     checks.append(time.monotonic() - admission_started)
                     if candidate is None or decision.get("historical_selection_clock") != "api_seconds":
                         continue
