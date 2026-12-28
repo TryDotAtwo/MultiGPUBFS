@@ -3804,6 +3804,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
                      pressure_screen=None, retained_screen=None, screen_width=None, ready_counts=None, bounded_counts=None,
+                     certified_sizes=None,
                      capacity_screen=False, reference_storage=None,
                      hash_stop_supported=False, capacity_direct=None, route_batch=None, owner_screen=None, wave_budgets=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
@@ -4648,6 +4649,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if not sizes or sizes[0] != 1 or any(type(size) is not int or size <= 0 for size in sizes):
                 raise RuntimeError("EXECUTION_PILOT_INVALID_LAYERS")
             _check_prefix(sizes, complete, known, cpu_full)
+            if certified_sizes:
+                _check_prefix(sizes, complete, tuple(certified_sizes), False)
             for prior_sizes, previous_complete in observed:
                 _check_prefix(sizes, complete, prior_sizes, previous_complete)
             observed.append((sizes, complete))
@@ -7705,16 +7708,11 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     # A benchmark callback with measurements alone is not a result holder.
     if (preset == "balanced" and not save_all_states and not admitted_fallback
             and capture_counts is not None and retained_counts is not None):
-        def publishable_counts(decision):
-            # A depth bound limits the experiment, not the validity of
-            # exhaustion. Never discard a longer certified prefix.
-            if pilot_layer_sizes:
-                _check_prefix(tuple(decision["matched_layer_sizes"]), True, tuple(pilot_layer_sizes), False)
-            return retained_counts(decision)
-
         # An explicit bound permits consumption, not an invitation to
         # purchase deeper probes using the unconstrained horizon.
-        options["ready_counts" if pilot_depth is None else "bounded_counts"] = publishable_counts
+        options["ready_counts" if pilot_depth is None else "bounded_counts"] = retained_counts
+    if pilot_layer_sizes:
+        options["certified_sizes"] = pilot_layer_sizes
     # An explicit capacity comparison must retain the other measured
     # arms even if the first launch happens to exhaust the graph.
     if preset == "maxmemory" and not save_all_states and pilot_depth is not None and len(candidates) > 1:
