@@ -1,0 +1,23 @@
+name: BFS lease accounting
+on:
+  push:
+    branches: [codex/prime-orders-delivery]
+    paths: [.github/workflows/bfs-accounting.yml, scripts/bfs_accounting.py]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  reconcile:
+    if: github.repository == 'TryDotAtwo/MultiGPUBFS'
+    runs-on: ubuntu-22.04
+    environment: bfs-remote
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Read posted charges for repository runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
+        run: python3 scripts/bfs_accounting.py
