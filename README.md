@@ -4,6 +4,10 @@ Exact breadth-first traversal on NVIDIA GPUs for implicit Cayley graphs and supp
 
 ## Run
 
+The install command below pins dev91. For the newer source selector, see
+[automatic device selection](docs/bfs-session.md#automatic-device-selection)
+and the [installed dev105 experiment](docs/results/2026-12-28-exchange-contrast.md).
+
 The [dev91 wheel](docs/install-native-package.md#dev91-universal-package)
 uses one native runtime for all supported targets. The selector prices
 optional storage and decoding experiments from comparable observations

@@ -56,7 +56,36 @@ Call `paths.verify_paths(cayley_graph)` to replay each saved word with the origi
 
 Large path results use numbered Parquet files in `path-parts/`, with up to 1,024 row groups per file. The report records `path_parts`, the combined Parquet byte count, and the SHA-256 of the ordered binary part digests. Small results retain `paths.parquet`. `iter_paths()` and Atlas read both layouts in order.
 
-Omit `gpus` to use all visible devices, or pass `devices=[0, 3]` for explicit local CUDA ordinals. Traversals write exact counts for completed distance layers and bounded samples of terminal states. `layers` contains the retained layers with the full expected row count. `layer_samples` also contains partial samples. `solve()` writes `graph.json`, a receipt and the committed Parquet output. Output paths are unique unless supplied explicitly. `session.bfs()` is an alias for `session.traverse()`. Defaults go to the user state directory outside the source checkout. Pass `output_root`, set `MGBFS_ARTIFACT_ROOT`, or give a query an explicit `output` path.
+### Automatic device selection
+
+In the current source, `open_session(tune="auto")` makes visible GPUs
+available to the selector. For eligible local balanced counts traversals,
+it can test smaller groups for fixed orbit programs. A trial can use
+different devices from the final traversal. Read `result.report["devices"]`
+for the final placement where reported. A proved analytic count can avoid
+GPU work entirely.
+
+- `open_session(gpus=2)` fixes the GPU count for a GPU traversal. The selector
+  can still choose the ordinals.
+- `open_session(devices=[3, 0])` fixes both local ordinals and their order.
+- With external ranks, the launcher owns placement. A supplied count must
+  match the allocated world. A session cannot replace the launcher's devices.
+
+[The dev105 experiment](results/2026-12-28-exchange-contrast.md) measured
+the same representation on four GPUs and one GPU. The later source also
+considers merging ownership intervals when multiple GPUs remain necessary.
+An old local transition stays local under a strict merge. The effect on
+elapsed time depends on compute, memory and exchange. Only observed
+placements contribute measured rates. The selector can stop before
+testing every feasible group.
+
+These changes postdate the [pinned dev91 install](../README.md#run).
+The placement search described here does not cover every storage backend,
+archive request, CSR traversal or path query.
+
+### Results and output paths
+
+Traversals write exact counts for completed distance layers and bounded samples of terminal states. `layers` contains the retained layers with the full expected row count. `layer_samples` also contains partial samples. `solve()` writes `graph.json`, a receipt and the committed Parquet output. Output paths are unique unless supplied explicitly. `session.bfs()` is an alias for `session.traverse()`. Defaults go to the user state directory outside the source checkout. Pass `output_root`, set `MGBFS_ARTIFACT_ROOT`, or give a query an explicit `output` path.
 
 `nearest` returns one shortest path to the closest reachable target. `window` emits each distinct sequence of original generator IDs through length `d_min + extra_steps` whose final state is a target. Duplicate generators remain distinct labels. Walks may revisit states and continue through a target. The empty sequence is included when the start is a target. Target indexes refer to the deduplicated target list in the receipt. `INCOMPLETE` means the configured time, output, or memory limit stopped the job. Use `completed_through_length` to identify which lengths are exhaustive. An `UNREACHABLE` result certifies that no target was reached. Bidirectional search needs exact inverse edges. Directed permutation generators provide those edges through inverse permutations. Matrix actions need a supported common domain and invertible generators for the backward search. Forward search also accepts non-invertible actions.
 
