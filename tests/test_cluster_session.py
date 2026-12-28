@@ -630,7 +630,7 @@ def test_cluster_preseed_refusal_preserves_evidence_without_another_launch(
 
     def profile(*_args, candidates, **_kwargs):
         if adaptive_available:
-            assert candidates == [selected, memory_admission.DENSE_OWNER_ARM, fallback]
+            assert candidates == [selected, fallback, memory_admission.DENSE_OWNER_ARM]
             assert _kwargs["geometry_by_arm"][fallback] == (1, None)
         return {
             "selected": selected, "geometry": {"admission": refused_plan},
