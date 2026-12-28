@@ -808,6 +808,60 @@ def ownership_probe_value(observations, domain, budget, *, proofs=()):
                 reason="POSITIVE_OWNER_TRIAL_VALUE" if probe else "NO_ROBUST_OWNER_TRIAL_VALUE")
 
 
+def _paired_restart(profiles, work, budget, rates, incumbent_wall, work_models,
+                    paths, scenarios, data, floor):
+    """One replay duration and one switch event across both phase forecasts.
+
+    Model whole-prefix pace X by the exponential scale posterior predictive
+    (one observation per launch, prior d lambda / lambda). Independently
+    resample a joint (suffix/whole pace, overhead) profile using Bayesian
+    bootstrap predictive weights, one per matched launch. Independence of
+    scale and profile is a scheduling hypothesis, not a speed certificate.
+    """
+    count = len(profiles)
+    scale = fsum(row[0] for row in profiles)
+
+    def truncated(x):
+        # E[min(X,x)] by integrating predictive survival.
+        z = log1p(x / scale)
+        return scale * z if count == 1 else -scale * expm1((1-count)*z) / (count-1)
+
+    costs, fixed, moments, chances, cutoffs = [], [], [], [], []
+    for whole, suffix, overhead in profiles:
+        shape = suffix / whole
+        prefix = incumbent_wall - overhead
+        limit = max(0., (budget - overhead) / work)
+        costs.append(min(budget, overhead + work * (
+            truncated(limit) + floor - truncated(floor))))
+        # Production replays the entire prefix even in the reset model.
+        # Only subsequent inputs run at the projected suffix pace.
+        cutoff = min(limit, *((prefix + n * rate) / (work + n * factor)
+                              for rate, factor in zip(rates, (1., shape)) for n in work_models))
+        cutoffs.append(cutoff)
+        if cutoff <= floor:
+            continue
+        probability = -expm1(-count * log1p(cutoff / scale))
+        moment = truncated(cutoff) - cutoff * probability + floor - truncated(floor)
+        chances.append(probability)
+        fixed.append(prefix * probability - work * moment)
+        moments.append((moment, shape * moment))
+    data.update(incumbent_wall_seconds=incumbent_wall, restart_cutoffs=cutoffs)
+    if not chances:
+        return dict(probe=False, reason="RESTART_CANNOT_PAY", observed=data)
+    cost = fsum(costs) / count
+    gain = fsum(fixed) / count
+    posteriors = {}
+    for i, name in enumerate(("pooled", "reset")):
+        unit = (rates[i] * fsum(chances) - fsum(row[i] for row in moments)) / count
+        posteriors[name] = dict(expected_trial_seconds=cost, restart_prefix_gain_seconds=gain,
+            break_even_states=max(0., cost - gain) / unit if unit > 0 else None,
+            net_seconds={key: gain + n * unit - cost for key, n in scenarios.items()})
+    probe = min(_work_decision(row, paths) for row in posteriors.values()) > 0
+    return dict(probe=probe, reason="PERSISTENT_LAYOUT_EFFECT" if probe else "NO_ROBUST_REPLAY_VALUE",
+                model="paired_restart_profile_v2", observed=data, remaining_states=scenarios,
+                posteriors=posteriors, hard_seconds=budget, conditional_pace_floor=floor)
+
+
 def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=None, pace_floor=0., siblings=(),
                        incumbent_wall=None, proofs=()):
     """Price one cold replay after a certified resident prefix.
@@ -888,14 +942,11 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
         # A fresh production pass pays its prefix once. A single switch
         # must be justifiable before learning which future path occurs.
         work_models = (fsum(paths.values()) / len(paths), next(reversed(paths.values())))
-        prefix = incumbent_wall - overhead
         rates = ((incumbent_stamps[-1] - incumbent_stamps[0]) / work,
                  (incumbent_stamps[-1] - incumbent_stamps[split]) / data["block_states"][1])
-        cutoff = min(limit, *((prefix + n * rate) / (work + n)
-                              for rate in rates for n in work_models))
-        data.update(incumbent_wall_seconds=incumbent_wall, restart_cutoff=cutoff)
-        if cutoff <= pace_floor:
-            return dict(probe=False, reason="RESTART_CANNOT_PAY", observed=data)
+        profiles = [(elapsed / work, last, wall - elapsed), *observed]
+        return _paired_restart(profiles, work, budget, rates, incumbent_wall, work_models,
+                               paths, scenarios, data, pace_floor)
     posteriors = {}
     for name, count, scale in (("pooled", 2, first + last), ("reset", 1, last)):
         # As for ranked challengers, a positive exponential duration with
@@ -920,15 +971,7 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
         cost = min(budget, overhead + work * spent)
         unit = (0. if pace_floor >= cutoff else
                 max(0., clipped_gain(cutoff) + (incumbent-cutoff)*probability - clipped_gain(pace_floor)))
-        if restart:
-            # Conditional on persistence of the trial pace, integrate
-            # savings only over completed trials below the common cutoff.
-            moment = truncated(cutoff) - cutoff * probability + clipped_gain(pace_floor)
-            fixed = prefix * probability - work * moment
-            unit = rates[1 if name == "reset" else 0] * probability - moment
-        else:
-            fixed = 0.
-        posteriors[name] = dict(expected_trial_seconds=cost, restart_prefix_gain_seconds=fixed,
+        fixed = 0.\n        posteriors[name] = dict(expected_trial_seconds=cost, restart_prefix_gain_seconds=fixed,
             break_even_states=max(0., cost - fixed) / unit if unit > 0 else None,
             net_seconds={key: fixed + n * unit - cost for key, n in scenarios.items()})
     probe = min(_work_decision(row, paths) for row in posteriors.values()) > 0

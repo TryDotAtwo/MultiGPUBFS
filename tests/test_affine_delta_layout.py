@@ -749,3 +749,19 @@ def test_cyclic_full_box_and_next_probe():
     unknown = affine_owner_bounds(dict(cert, move_linear=[m], move_deltas=[[0]*4]), world)
     assert unknown["cyclic_crossings_lower"] == 0
     assert unknown["cyclic_crossings_upper"] == q**4
+
+
+def test_restart_uses_one_full_launch_for_both_phase_forecasts():
+    from math import log
+    from multigpubfs.pilot_value import layout_probe_value
+
+    # Equal input blocks, suffix ten times slower. Only the suffix
+    # changes pace after reset. Both forecasts buy the same prefix.
+    stamps = [0., 1., 11.]
+    result = layout_probe_value([1, 1, 8], stamps, 100, 12., 111.,
+                                incumbent_stamps=stamps, incumbent_wall=12.)
+    pooled, reset = (result["posteriors"][name] for name in ("pooled", "reset"))
+    assert pooled["expected_trial_seconds"] == pytest.approx(1 + 11 * log(11))
+    assert reset["expected_trial_seconds"] == pooled["expected_trial_seconds"]
+    assert reset["restart_prefix_gain_seconds"] == pooled["restart_prefix_gain_seconds"]
+    assert result["observed"]["restart_cutoffs"] == pytest.approx([5.5])
