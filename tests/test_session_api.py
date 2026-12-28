@@ -3515,3 +3515,42 @@ def test_count_only_prepares_the_selected_image_before_native_discovery(monkeypa
     with open_session(gpus=2, output_root=tmp_path) as session:
         with pytest.raises(ValueError, match="NATIVE_ASSET_DEVICE_NOT_VISIBLE"):
             session._native_devices(*session._native_runtime())
+
+
+def test_incompatible_first_group_recovers_by_published_image(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from multigpubfs import gpu_memory, native_assets
+
+    for name in ("CUDA_FORCE_PTX_JIT", "CUDA_FORCE_JIT", "MGBFS_EXECUTABLE"):
+        monkeypatch.delenv(name, raising=False)
+    manager = SimpleNamespace(index=dict(production={"80": "native", "universal": "all"},
+                                         components={"all": {"build": {"architectures": [90]}}},
+                                         native_metadata={}))
+    hardware = dict(driver_api=12000, devices=[
+        dict(logical_id=i, compute_capability=[major, 0])
+        for i, major in enumerate((7, 8, 9, 8, 9))])
+    pools = native_assets.AssetManager.compatible_groups(manager, hardware, 2)
+    assert pools == ((1, 3), (2, 4))
+    assert not native_assets.AssetManager.compatible_groups(manager, hardware, 3)
+    monkeypatch.setattr(gpu_memory, "_visible_free_bytes", lambda *args: (100, 7, 9, 5, 8))
+    monkeypatch.setattr(gpu_memory, "discover_subset",
+                        lambda n, groups=None: gpu_memory.capacity_subset(None, n, {}, groups))
+    calls = []
+
+    def runtime(executable, *, devices):
+        calls.append(tuple(devices))
+        if tuple(devices) == (0, 2):
+            error = native_assets.AssetError("NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED: mixed")
+            error.compatible_groups = pools
+            raise error
+        return "native", {}
+
+    monkeypatch.setattr(api, "native_runtime", runtime)
+    monkeypatch.setattr(api, "native_query", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="5"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        assert session._native_devices(*session._native_runtime()) == (2, 4)
+    assert calls == [(0, 2), (2, 4)]
+    with open_session(devices=(0, 2), output_root=tmp_path) as session:
+        with pytest.raises(native_assets.AssetError, match="ARCHITECTURE_UNSUPPORTED"):
+            session._native_runtime()
+    assert calls[-1] == (0, 2)

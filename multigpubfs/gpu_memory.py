@@ -152,7 +152,7 @@ def _peer_subset(free, requested, eligible, baseline, driver, devices):
     return best
 
 
-def capacity_subset(available, requested, env):
+def capacity_subset(available, requested, env, groups=None):
     """Maximize minimum free memory, then seek direct peer paths.
 
     The session verifies the proposed subset against the installed
@@ -167,7 +167,17 @@ def capacity_subset(available, requested, env):
         available = len(free)
     if not free or len(free) != available or not 1 <= requested <= available:
         return None
-    ranked = sorted(range(available), key=free.__getitem__, reverse=True)
+    pools = groups if groups is not None else (range(available),)
+    choices = []
+    for pool in pools:
+        if len(pool) < requested or any(i not in range(available) for i in pool):
+            continue
+        ranked = sorted(pool, key=free.__getitem__, reverse=True)
+        choices.append(_capacity_group(free, requested, ranked, discovery))
+    return max(choices, key=lambda group: sorted(free[i] for i in group), default=None)
+
+
+def _capacity_group(free, requested, ranked, discovery):
     baseline = tuple(sorted(ranked[:requested]))
     floor = free[ranked[requested - 1]]
     eligible = [i for i in ranked if free[i] >= floor]
@@ -267,15 +277,17 @@ def sample_local_peak(devices, env, *, interval=0.01):
         yield result
 
 
-def discover_subset(requested):
+def discover_subset(requested, groups=None):
     """Choose before CUDA image preparation without loading a driver into the caller."""
     import sys
+    import json
     from .native_assets import AssetError, run_hardware_probe
 
     if not os.path.exists("/dev/nvidiactl"):
         return None
     try:
-        result = run_hardware_probe([sys.executable, "-I", "-S", os.path.abspath(__file__), str(requested)])
+        result = run_hardware_probe([sys.executable, "-I", "-S", os.path.abspath(__file__),
+                                     str(requested), json.dumps(groups)])
     except AssetError as error:
         if "OWNED_DIAGNOSTIC_PROCESS_COULD_NOT_BE_REAPED" in str(error):
             raise
@@ -293,4 +305,4 @@ if __name__ == "__main__":
     import json
     import sys
 
-    print(json.dumps({"devices": capacity_subset(None, int(sys.argv[1]), os.environ)}))
+    print(json.dumps({"devices": capacity_subset(None, int(sys.argv[1]), os.environ, json.loads(sys.argv[2]))}))

@@ -284,6 +284,29 @@ class AssetManager:
     except BlockingIOError:self._remaining(deadline);time.sleep(.05)
    try:yield
    finally:fcntl.flock(f,fcntl.LOCK_UN)
+ def compatible_groups(self,hardware,requested):
+  """Maximal ordinal pools sharing a published image, without any download."""
+  driver=_driver_api(hardware,self.index.get('driver_minimum',12000))
+  caps=[_device_architectures(hardware,(i,))[0] for i in range(len(hardware['devices']))]
+  force,_=_jit_policy(os.environ)
+  groups=set()
+  for key,name in self.index['production'].items():
+   if key=='universal':
+    build=self.index['components'][name]['build']
+    visible=[]
+    for i,cc in enumerate(caps):
+     try:check_cuda_images(build,[cc],driver,self.index['native_metadata'].get('cuda_toolkit'),os.environ)
+     except AssetError as error:
+      if not str(error).startswith(('NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED:', 'NATIVE_ASSET_PTX_DRIVER_UNSUPPORTED:')):raise
+     else:visible.append(i)
+    group=tuple(visible)
+   elif not force:
+    target=int(key)
+    group=tuple(i for i,cc in enumerate(caps) if target//10==cc//10 and target<=cc)
+   else:continue
+   if len(group)>=requested:groups.add(group)
+  return tuple(sorted(g for g in groups if not any(set(g)<set(h) for h in groups)))
+
  def select(self,hardware,*,universal=False,devices=None):
   driver=_driver_api(hardware,self.index.get('driver_minimum',12000))
   caps=_device_architectures(hardware,devices)
@@ -558,7 +581,13 @@ def ensure_runtime(path=None,*,universal=False,devices=None):
  index=json.loads(path.read_text());manager=AssetManager(index,cache_path())
  toolkit=index['native_metadata'].get('cuda_toolkit')
  driver_env=loader_with_driver(os.environ,_SYSTEM_DRIVER_DIR if _SYSTEM_DRIVER_DIR.is_dir() else None)
- hardware,driver=compatible_driver(lambda data:manager.select(data,universal=universal,devices=devices),driver_env,toolkit)
+ def validate(data):
+  try:manager.select(data,universal=universal,devices=devices)
+  except AssetError as error:
+   if not universal and devices and str(error).startswith('NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED:'):
+    error.compatible_groups=manager.compatible_groups(data,len(devices))
+   raise
+ hardware,driver=compatible_driver(validate,driver_env,toolkit)
  root=manager.prepare(hardware,universal=universal,devices=devices);_roots[key]=(root,manager,hardware,driver,driver_library_stamp(driver));return root
 
 def prepare_cluster_runtime(path,device,agree):

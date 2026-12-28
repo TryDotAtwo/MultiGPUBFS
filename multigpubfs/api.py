@@ -816,19 +816,26 @@ class BfsSession:
                 from .gpu_memory import discover_subset
 
                 proposed = discover_subset(self._gpus)
-                if proposed:
-                    try:
-                        runtime = native_runtime(self._executable, devices=proposed)
-                    except RuntimeError as error:
-                        # Only an incompatible device set warrants a second
-                        # choice. Preserve integrity and driver failures.
-                        if (not str(error).startswith("NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED:")
-                                or proposed == tuple(requested)):
+                try:
+                    runtime = native_runtime(self._executable, devices=proposed or requested)
+                except RuntimeError as error:
+                    pools = getattr(error, "compatible_groups", ())
+                    if pools:
+                        # Never drop a requested rank. Only image-compatible
+                        # sets may enter the live placement comparison.
+                        group = discover_subset(self._gpus, pools) or pools[0][:self._gpus]
+                        if not any(set(group) <= set(pool) for pool in pools):
                             raise
-                        self._prepared_devices = tuple(requested)
+                    elif (proposed and proposed != tuple(requested)
+                          and str(error).startswith("NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED:")
+                          and not hasattr(error, "compatible_groups")):
+                        group = tuple(requested)
                     else:
-                        self._prepared_devices = proposed
-                        return runtime
+                        raise
+                    runtime = native_runtime(self._executable, devices=group)
+                    proposed = group
+                self._prepared_devices = proposed
+                return runtime
         return native_runtime(self._executable, devices=requested)
 
     def _native_devices(self, native, env):
