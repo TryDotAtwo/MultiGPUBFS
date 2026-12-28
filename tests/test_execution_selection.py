@@ -6906,3 +6906,20 @@ def test_internal_resident_opener_keeps_adaptive_screen_and_retained_result(monk
         assert options["first_probe"] == (pinned or "a")
         assert options["adaptive_cold_screen"] is (pinned is None)
         assert options["ready_counts"] is not None
+
+
+def test_fresh_completion_after_prior_layers_is_not_a_reused_pilot():
+    from multigpubfs.execution_selection import _compare_execution
+
+    calls = []
+    def launch(key, target, depth, end):
+        calls.append(key)
+        return dict(_prefix_report(2, 0.5), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    chosen, proof = _compare_execution(
+        _binary_graph(2), ("current", "ready", "extra"), "balanced", monotonic()+30, launch,
+        allow_small_completion=False,
+        ready_counts=lambda receipt: receipt["completed_candidate"] == "ready")
+    assert calls == ["current", "ready"]
+    assert chosen == "ready"
+    assert proof["final_round_skipped"] == "RETAINED_EXACT_COUNTS"

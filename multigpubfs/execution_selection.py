@@ -4434,8 +4434,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if not sizes or sizes[0] != 1 or any(type(size) is not int or size <= 0 for size in sizes):
                 raise RuntimeError("EXECUTION_PILOT_INVALID_LAYERS")
             _check_prefix(sizes, complete, known, cpu_full)
-            for previous, previous_complete in observed:
-                _check_prefix(sizes, complete, previous, previous_complete)
+            for prior_sizes, previous_complete in observed:
+                _check_prefix(sizes, complete, prior_sizes, previous_complete)
             observed.append((sizes, complete))
             allocation = report.get("orbit_full_domain_allocation")
             if (isinstance(allocation, dict) and allocation.get("scope") == "FIXED_DEVICE_ARENAS"
@@ -5149,7 +5149,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # speed ordering. Preserve separate control requirements for
             # adapting, archiving, caching or rating a recipe.
             if (ready_counts is not None and complete and not held_contract
-                    and not attempt.get("comparison_excluded") and not previous
+                    and not attempt.get("comparison_excluded") and previous is None
                     and "external_trial" not in report and report.get("state_archive") is None
                     and _seconds(attempt.get("native_seconds"))
                     and (admission_only_execution_eligible(candidate) or candidate in DENSE_LAYOUT_CONTROLS)):
