@@ -963,7 +963,8 @@ def _native_call(request):
                     decision = completion_retry(
                         layers[:count], [t / 1e9 for t in committed[:count]], config["domain"],
                         last_wall, hard_end - now, config["screening_cost"], live=True,
-                        diagnostics=diagnostics, observe=bool(fresh))
+                        diagnostics=diagnostics, observe=bool(fresh),
+                        diameter_bound=config.get("diameter_bound"))
                     if decision:
                         pilot_end = min(hard_end, now + decision["seconds"])
                         if decision["decision"] == "CHECK_NEXT_LAYER":

@@ -1234,7 +1234,7 @@ def _live_policy(paces, budget, saving, *, observe=True):
 
 
 def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, live=False,
-                     diagnostics=None, observe=True):
+                     diagnostics=None, observe=True, diameter_bound=None):
     """An existing process can reuse its prefix. A new process cannot."""
     if diagnostics is not None:
         diagnostics.update(decision="INSUFFICIENT_EVIDENCE")
@@ -1245,6 +1245,34 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, 
     if not observed:
         return None
     paces, evidence = observed
+    if live:
+        # The worker has independently verified reachable cardinality.
+        # Current frontier expansion consumes one commit. At most one
+        # subsequent nonempty layer per unseen vertex can remain.
+        depth = len(sizes) - 1
+        unseen = domain - sum(sizes)
+        ceiling = unseen + 1
+        if diameter_bound is not None:
+            if type(diameter_bound) is not int or diameter_bound <= depth:
+                return None
+            ceiling = min(ceiling, diameter_bound + 1 - depth)
+        plateau = (unseen + sizes[-1] - 1) // sizes[-1]
+        paths = list(certified_input_layer_paths(sizes, domain - evidence["expanded"], ceiling))
+        paths.append(min(ceiling, 1 + plateau))
+        # For any fixed next-layer stopping interval, increasing the
+        # suffix scale reduces success conditional on every observation.
+        # Thus the extrema suffice for both ends of the gain range.
+        endpoints = sorted({min(paths), max(paths)})
+        fitted = [pace for pace in paces if pace.basis != "layer_plateau"]
+        for pace in paces:
+            if pace.basis == "layer_plateau":
+                for levels in endpoints:
+                    scale = pace.a * (levels - 1)
+                    if not isfinite(scale):
+                        return None
+                    fitted.append(_Pace(pace.k, pace.a, scale, "layer_window"))
+        paces = fitted
+        evidence.update(remaining_layer_ceiling=ceiling, layer_scenarios=endpoints)
     # The worker receives time net of the parent's cancellation reserve.
     # A separate launch has to protect the pending screen itself. Its
     # measured wall is a conservative replay estimate, not an uncensored
@@ -1265,6 +1293,6 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, 
         if diagnostics is not None:
             diagnostics.update(decision="NO_ROBUST_GAIN", seconds=cap, **evidence)
         return None
-    return dict(policy, model="live_committed_pace_v4" if live else "restart_committed_pace_v2",
+    return dict(policy, model="live_committed_pace_v5" if live else "restart_committed_pace_v2",
                 calibration="UNVERIFIED", replay_seconds=wall if live else 0.,
                 prefix_replay_seconds=replay, assumed_screen_seconds=screening_cost, **evidence)

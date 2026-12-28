@@ -7514,3 +7514,19 @@ def test_live_checkpoint_does_not_require_an_alternate_device_group(placements):
                            launch, first_probe="fixed", pilot_depth=4, early_arenas=("fixed",),
                            adaptive_cold_screen=True, capture_counts=lambda *args: False,
                            ready_counts=lambda *args: False, reference_prefix=dict(layer_sizes=[1], stop="LIMIT"))
+
+
+def test_live_pace_uses_width_changes_and_certified_diameter():
+    from multigpubfs.pilot_value import completion_retry
+
+    def estimate(bound):
+        details = {}
+        decision = completion_retry([1, 8, 2, 1, 4], [0., 1., 2., 3., 4.],
+                                    32, 5., 100., 0., live=True, diagnostics=details,
+                                    diameter_bound=bound)
+        return decision or details
+
+    paths = estimate(None)["layer_scenarios"]
+    assert min(paths) < 5 < max(paths)
+    assert estimate(5)["layer_scenarios"] == [2]
+    assert estimate(4)["decision"] == "INSUFFICIENT_EVIDENCE"
