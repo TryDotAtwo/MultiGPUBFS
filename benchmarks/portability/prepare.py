@@ -38,6 +38,9 @@ def authorize(env, event, req, parent, changes):
     if not all(env.get(key) == "true" for key in ("HF_AVAILABLE", "VAST_AVAILABLE")):
         raise RuntimeError("remote integrations unavailable")
     cases = req["cases"]
+    run = req.get("package_run")
+    if run is not None and (type(run) is not int or run <= 0 or req["tag"] != f"native-runtime-actions-{run}"):
+        raise ValueError("invalid package run")
     if (not isinstance(cases, list) or not cases or len(cases) != len(set(cases))
             or not set(cases) <= PROBLEMS.keys()
             or any(type(req[k]) is not int or req[k] <= 0 for k in ("gpus", "seconds", "lease_seconds"))
@@ -46,7 +49,8 @@ def authorize(env, event, req, parent, changes):
             or not re.fullmatch(r"[0-9a-f]{40}", req["source"])
             or not re.fullmatch(r"native-runtime-[a-z0-9-]+", req["tag"])
             or not re.fullmatch(r"multigpubfs-[0-9a-z.]+-py3-none-any\.whl", req["wheel"])
-            or not re.fullmatch(r"[0-9a-f]{64}", req["wheel_sha256"])):
+            or ((run is None or "wheel_sha256" in req)
+                and not re.fullmatch(r"[0-9a-f]{64}", req["wheel_sha256"]))):
         raise ValueError("invalid workload or budget")
 
 
@@ -59,12 +63,40 @@ def prepare(dest):
     authorize(env, event, req, parent, changes.splitlines())
     dest.mkdir(parents=True, exist_ok=True)
     tag, wheel = req["tag"], req["wheel"]
-    with urlopen(f"https://github.com/{REPO}/releases/download/{tag}/{wheel}", timeout=90) as r:
-        raw = r.read()
+    if req.get("package_run") is not None:
+        run = str(req["package_run"])
+        record = json.loads(subprocess.check_output(["gh", "api", f"repos/{REPO}/actions/runs/{run}"]))
+        if (record["path"] != ".github/workflows/package-native.yml" or record["conclusion"] != "success"
+                or record["head_repository"]["full_name"] != REPO or record["head_sha"] != req["source"]):
+            raise ValueError("unverified package source")
+        directory = dest / "package"
+        subprocess.run(["gh", "run", "download", run, "--repo", REPO, "--name", "native-pip-wheel",
+                        "--dir", str(directory)], check=True)
+        receipt = json.loads((directory / "manifest.json").read_text())
+        raw = (directory / wheel).read_bytes()
+        if receipt["wheel"] != wheel or receipt["size"] != len(raw):
+            raise ValueError("package receipt")
+        req.setdefault("wheel_sha256", receipt["sha256"])
+    else:
+        with urlopen(f"https://github.com/{REPO}/releases/download/{tag}/{wheel}", timeout=90) as r:
+            raw = r.read()
     if sha256(raw).hexdigest() != req["wheel_sha256"]:
         raise ValueError("wheel digest")
     with ZipFile(BytesIO(raw)) as z:
-        index = json.loads(z.read("multigpubfs/native_assets.json"))
+        if req.get("package_run") is None:
+            index = json.loads(z.read("multigpubfs/native_assets.json"))
+        else:
+            from multigpubfs.architecture_support import NATIVE_ARCHITECTURES, PTX_ARCHITECTURES
+            build = json.loads(z.read("multigpubfs/_native/manifest.json"))
+            if (build != receipt["manifest"] or not build["bundled_runtime"]
+                    or build["package_source_commit"] != req["source"]
+                    or build["architectures"] != NATIVE_ARCHITECTURES
+                    or build["ptx_architectures"] != PTX_ARCHITECTURES):
+                raise ValueError("universal runtime mismatch")
+            index = dict(id=tag, production={"universal": "bundled"},
+                         components={"bundled": {"build": build}},
+                         driver_minimum=toolkit_driver_api(build["cuda_toolkit"]))
+            print("VERIFIED_BUNDLED_WHEEL", wheel, req["wheel_sha256"], req["source"])
     if index["id"] != tag:
         raise ValueError("mismatched release")
     build = index["components"][index["production"]["universal"]]["build"]
