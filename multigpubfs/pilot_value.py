@@ -145,6 +145,8 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
                 or not all(type(v) in (float, int) and isfinite(v) and v > 0 for v in (native, wall))
                 or native > wall or wall >= seconds):
             return None
+    if fsum(r["wall_seconds"] for r in rows.values()) >= seconds:
+        return None
     blocks = {k: r.get("matched_commit_blocks") for k, r in rows.items()}
     split = depth // 2
     if not all(t and len(t) == 2 and all(isfinite(x) and x > 0 for x in t)

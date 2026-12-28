@@ -24,10 +24,10 @@ def test_unaffordable_full_group_can_still_buy_a_useful_pair():
     assert price({"b": ["c"]}) is None
     # A necessary control exceeds one third of the available wall even
     # before expansion, but the entire decision still fits.
-    attempts[2] = trial("c", [.1, .1], 4.)
+    attempts[2] = trial("c", [.75, .75], 1.9)
     joint = price({"b": ["c"]})
     assert joint["cohort"] == ["a", "b", "c"]
-    assert joint["launch_budgets"]["c"] > 4.2
+    assert joint["launch_budgets"]["c"] > 10. / len(order)
     assert joint["net_seconds"] > 0
 
 
