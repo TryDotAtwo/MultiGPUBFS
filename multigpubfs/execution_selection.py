@@ -4388,7 +4388,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         and not any(done for _, done in observed)):
                     live_domain = getattr(launch, "live_domains", {}).get(candidate)
                     rotation = rotations.get(candidate) or getattr(launch, "live_rotations", {}).get(candidate) or {}
-                    matched_domain = live_domain and getattr(launch, "cost_groups", {}).get(candidate)
+                    matched_domain = live_domain and getattr(launch, "placement_sources", None)
                     if (ready_counts is not None and adaptive_cold_screen
                             and trial_depth == depth and not launch_options
                             and (matched_domain or (rotation.get("rotation_full_domain") is True
@@ -4403,7 +4403,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         checkpoint = dict(candidate=candidate, commit_layers=depth+1, hard_seconds=phase_end-now)
                         evidence.setdefault("live_screen", checkpoint)
                         evidence.setdefault("placement_checkpoints", []).append(checkpoint)
-                    elif live_domain and not getattr(launch, "cost_groups", {}).get(candidate):
+                    elif live_domain and not matched_domain:
                         from ._topspin import _LAYER_CAPACITY
 
                         # Reserve a share for this observation, another

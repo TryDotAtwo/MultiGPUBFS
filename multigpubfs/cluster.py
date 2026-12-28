@@ -1238,7 +1238,7 @@ class Cluster:
                         from .gpu_memory import sample_local_peak
                         from .production_selection import LocalPilotResult
 
-                        if rank == 0 and live_domains and not save_all_states and not job["max_seconds"]:
+                        if rank == 0 and live_domains and not save_all_states:
                             orbit_result = LocalPilotResult(pilots, output)
 
                         def local_probe(key, target, depth, end, *, live_budget=None):
@@ -1260,7 +1260,7 @@ class Cluster:
                                 orbit_result.capture_capacity(graph, key, target, report, fixed_completion=True)
                             return report
                         local_probe.live_domains = live_domains
-                        local_probe.retain_live = bool(live_domains and not save_all_states and not job["max_seconds"])
+                        local_probe.retain_live = bool(live_domains and not save_all_states)
                     else:
                         local_probe = None
                     can_profile = (pilot_refusal is None and len(candidates) > 1 and may_profile

@@ -1236,6 +1236,16 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 return bool(plan and backend and all(
                     r.get('backend') == backend and r.get('_execution_counts') for r in reports))
 
+            if local_probe is not None:
+                # Same-host orbit trials run inside the coordinator's library.
+                # The remaining arms start an external rank group. No startup
+                # price from one path is evidence about the other.
+                collect.launch_paths = {
+                    key: "rank_workers" if key in environments else "library" for key in candidates}
+                # One fixed allocation per external call, including rank order.
+                collect.cost_groups = {key: (path, tuple(range(world)))
+                                       for key, path in collect.launch_paths.items()}
+
             # The cohort path returns unused budget to the rest of the catalog
             # instead of splitting a cold startup into short screening rounds.
             compare = _compare_execution if schedule else choose_execution
