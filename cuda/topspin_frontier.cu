@@ -1,6 +1,7 @@
 #define MGBFS_TOPSPIN_BUILD
 #include "topspin_frontier.h"
 #include "launch_resources.cuh"
+#include "tile_choice.hpp"
 
 #include <cuda_runtime.h>
 
@@ -99,9 +100,10 @@ struct Rank {
     int device = 0;
     // Each rank executes one expansion specialization for this traversal.
     launch::EndpointResources expansion;
+    bool use_wide = false, distinct_widths = false;
     struct ExpansionShape {
         Word compact = 0, compact_active = 0, wide = 0, wide_active = 0;
-        Word blocks = 0;
+        Word blocks = 0, threads = 0;
     };
     template<class Kernel>
     ExpansionShape expansion_shape(Kernel kernel, Word amount) {
@@ -109,7 +111,9 @@ struct Rank {
         ExpansionShape shape{};
         launch::resident_shapes(expansion, amount, shape, false, word_bits);
         if (!shape.compact) throw std::runtime_error("no legal full-warp expansion grid");
-        shape.blocks = 1 + (amount - 1) / shape.compact;
+        distinct_widths = shape.wide != shape.compact;
+        shape.threads = use_wide ? shape.wide : shape.compact;
+        shape.blocks = 1 + (amount - 1) / shape.threads;
         return shape;
     }
     Index begin = 0, end = 0;
@@ -330,31 +334,31 @@ struct Rank {
                 static_assert(!Sparse, "dihedral traversal uses a Dense frontier");
                 if (request.blocks.stride) {
                     const auto shape = expansion_shape(expand_dihedral<N, false, TwoBit, true>, amount);
-                    expand_dihedral<N, false, TwoBit, true><<<shape.blocks, shape.compact, 0, stream>>>(
+                    expand_dihedral<N, false, TwoBit, true><<<shape.blocks, shape.threads, 0, stream>>>(
                         owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, request.blocks);
                 } else if (request.multiset.suffix_count) {
                     if constexpr (N >= 5) {
                         const auto shape = expansion_shape(expand_dihedral<N, true, TwoBit>, amount);
-                        expand_dihedral<N, true, TwoBit><<<shape.blocks, shape.compact, 0, stream>>>(
+                        expand_dihedral<N, true, TwoBit><<<shape.blocks, shape.threads, 0, stream>>>(
                             owner(), bitmaps[current_bank], offset, amount, *request.rotation, request.multiset, {});
                     }
                 } else {
                     const auto shape = expansion_shape(expand_dihedral<N, false, TwoBit>, amount);
-                    expand_dihedral<N, false, TwoBit><<<shape.blocks, shape.compact, 0, stream>>>(
+                    expand_dihedral<N, false, TwoBit><<<shape.blocks, shape.threads, 0, stream>>>(
                         owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, {});
                 }
             } else if (request.rotation) {
                 if constexpr (!Sparse && N >= 3 && N <= rotation_degree_limit
                               && !alternating_layout<layout>) {
                     const auto shape = expansion_shape(expand_rotations<N, layout, TwoBit>, amount);
-                    expand_rotations<N, layout, TwoBit><<<shape.blocks, shape.compact, 0, stream>>>(
+                    expand_rotations<N, layout, TwoBit><<<shape.blocks, shape.threads, 0, stream>>>(
                         owner(), bitmaps[current_bank], offset, amount, *request.rotation);
                 } else {
                     throw std::logic_error("rotation traversal requires a supported Dense rank");
                 }
             } else {
                 const auto shape = expansion_shape(expand<N, Sparse, layout, TwoBit>, amount);
-                expand<N, Sparse, layout, TwoBit><<<shape.blocks, shape.compact, 0, stream>>>(
+                expand<N, Sparse, layout, TwoBit><<<shape.blocks, shape.threads, 0, stream>>>(
                     owner(), bitmaps[current_bank], queues[current_bank], offset, amount, request.k);
             }
             TOPSPIN_CUDA(cudaGetLastError());
@@ -736,9 +740,11 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
             (devices == 1
                 ? Word(std::min<Index>(work, Rank<N, layout, TwoBit>::wide ? transport_capacity : UINT32_MAX))
                 : request.slot_capacity / (phases * request.edges_per_state()));
-        auto expand_range = [&](Index offset, Word width, const Word* counts = nullptr) {
-            for (Word r = 0; r < devices; ++r)
+        auto expand_range = [&](Index offset, Word width, const Word* counts = nullptr, bool wider = false) {
+            for (Word r = 0; r < devices; ++r) {
+                ranks[r].use_wide = wider;
                 ranks[r].template expand_tile<Sparse>(offset, !counts || counts[r] ? width : 0, request);
+            }
             if (devices == 2) exchange_tiles<N, Sparse, layout, TwoBit>(ranks, topology.two_direct, result);
             if (devices > 2) exchange_many<N, Sparse, layout, TwoBit>(ranks, topology, result);
         };
@@ -786,12 +792,39 @@ void traverse(std::vector<Rank<N, layout, TwoBit>>& ranks, const Request& reques
                 expand_range(Index(uint64_t(first) * tile), (next - first) * tile, counts.data());
             }
         } else {
-            for (Index offset = 0; offset < work; offset += tile) {
+            launch::TileChoice choice;
+            uint64_t full = devices > 1 && tile ? uint64_t(work) / tile : 0;
+            if (full) {
+                for (auto& rank : ranks)
+                    full = std::min(full, uint64_t(rank.template work<Sparse>()) / tile);
+            }
+            uint64_t index = 0;
+            for (Index offset = 0; offset < work; offset += tile, ++index) {
                 if (offset && cancelled()) {
                     result.status = MGBFS_TOPSPIN_CANCELLED;
                     break;
                 }
-                expand_range(offset, tile);
+                // First tile includes resource discovery and layer setup.
+                // Every compared tile then crosses the existing exchange fence.
+                if (!index || index >= full) {
+                    expand_range(offset, tile);
+                    if (!index && full && std::none_of(ranks.begin(), ranks.end(),
+                            [](const auto& rank) { return rank.distinct_widths; }))
+                        full = 0;
+                } else if (choice.measure(full - index)) {
+                    const auto review = Clock::now();
+                    const auto bytes = result.sent_bytes;
+                    const auto messages = result.sent_messages;
+                    const bool wider = choice.wider();
+                    const auto begin = Clock::now();
+                    expand_range(offset, tile, nullptr, wider);
+                    const auto duration = elapsed(begin);
+                    const auto total = elapsed(review);
+                    choice.observe({duration, result.sent_bytes - bytes, result.sent_messages - messages},
+                                   full - index - 1, total - duration);
+                } else {
+                    expand_range(offset, tile, nullptr, choice.wider());
+                }
             }
         }
         if (result.status != MGBFS_TOPSPIN_COMPLETE) break;

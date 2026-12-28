@@ -1,4 +1,5 @@
 #include "allocation_shape.h"
+#include "tile_choice.hpp"
 #include <cassert>
 #include <cstdio>
 #include <climits>
@@ -10,6 +11,21 @@
 #undef assert
 #define assert(condition) do { if (!(condition)) { std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#condition); return 1; } } while (0)
 int main() {
+  using mgbfs::launch::TileChoice;
+  TileChoice short_run{};
+  short_run.observe({100, 4, 1}, 6, 1);
+  short_run.observe({200, 4, 1}, 5, 1);
+  assert(short_run.stopped && !short_run.wider());
+  for (bool lighter : {false, true}) {
+    TileChoice choice{};
+    const uint64_t durations[] = {100, 200, 180, 110, 120, 160};
+    for (unsigned i = 0; i < 6; ++i) {
+      assert(choice.measure(100 - i));
+      assert(choice.wider() == (i == 3 || i == 4));
+      choice.observe({durations[i], lighter && i == 4 ? 0u : 4u, 1}, 99 - i, 1);
+    }
+    assert(!choice.measure(94) && choice.wider() == !lighter);
+  }
   MgbfsGenerateBytes g{};
   for(unsigned variant=0;variant<5;++variant) {
     assert(generation_shape(4,6,256,2,variant,&g)==0);
