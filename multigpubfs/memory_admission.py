@@ -4107,7 +4107,11 @@ def _bound_ordinary_queues(arms, graph, dense_geometry):
     if rows is None:
         return
     edges = rows * graph.generator_count
-    if not 0 < edges < (1 << 20):
+    # GenericDistributedMemory bounds batch * generators below 2**31
+    # and every queue by that product. Arena admission takes min(native,
+    # cap), so a smaller certified ceiling cannot grow the chosen queue.
+    # At INT_MAX the cap is redundant for all legal producer shapes.
+    if not 0 < edges < (1 << 31) - 1:
         return
     for key, arm in arms.items():
         memory = arm.memory
