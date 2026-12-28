@@ -1,9 +1,0 @@
-[workspace]
-members = ["crates/mgbfs-core", "crates/mgbfs-runtime", "crates/mgbfs-cuda", "crates/mgbfs-cli"]
-default-members = ["crates/mgbfs-core", "crates/mgbfs-runtime", "crates/mgbfs-cli"]
-resolver = "2"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-panic = "abort"

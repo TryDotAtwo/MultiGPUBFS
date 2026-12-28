@@ -1,4 +1,0 @@
-numpy==2.5.3
-pyarrow==21.0.0
-huggingface_hub==1.30.0
-requests==2.34.2

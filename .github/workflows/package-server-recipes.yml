@@ -1,8 +1,0 @@
-name: Package verified server recipes
-on:
-  workflow_dispatch:
-permissions:
-  contents: read
-jobs:
-  package:
-    uses: ./.github/workflows/package-lazy-native.yml
