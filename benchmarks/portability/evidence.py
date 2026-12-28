@@ -13,6 +13,19 @@ def summarize(row):
     out = {k: row[k] for k in keys if k in row}
     out["cardinality_verified"] = (row.get("verification") or {}).get("cardinality_verified")
     out["peak_bytes"] = (row.get("peak") or {}).get("peak_bytes_by_rank")
+    # Segmented reports count submissions at the NCCL boundary. Metadata
+    # is already included. Never impute missing ranks or add payload again.
+    ranks = row.get("segment_memory_by_rank")
+    if isinstance(ranks, list) and ranks and len(ranks) == row.get("gpus") and all(
+            isinstance(rank, dict) for rank in ranks):
+        out["transfer_scope"] = [rank.get("remote_payload_transfers_scope") for rank in ranks]
+        for field in ("remote_submitted_nccl_bytes", "remote_submitted_nccl_metadata_bytes",
+                      "remote_candidate_payload_bytes", "remote_nccl_send_calls", "peak_live_rows"):
+            values = [rank.get(field) for rank in ranks]
+            if all(type(n) is int and n >= 0 for n in values):
+                out[field + "_by_rank"] = values
+        if "remote_submitted_nccl_bytes_by_rank" in out:
+            out["nccl_submitted_bytes"] = sum(out["remote_submitted_nccl_bytes_by_rank"])
     if all(row.get(k) is not None for k in ("observe_started_unix_ns", "bfs_start_s", "bfs_end_s")):
         counters = {}
         for stamp, device, utilization, *_ in row.get("monitor", []):
