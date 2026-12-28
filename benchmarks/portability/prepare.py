@@ -48,7 +48,7 @@ def authorize(env, event, req, parent, changes):
             or not 0 < number(req["allocation_usd"]) <= number(req["available_usd"]) <= 30
             or not re.fullmatch(r"[0-9a-f]{40}", req["source"])
             or not re.fullmatch(r"native-runtime-[a-z0-9-]+", req["tag"])
-            or not re.fullmatch(r"multigpubfs-[0-9a-z.]+-py3-none-any\.whl", req["wheel"])
+            or not re.fullmatch(r"multigpubfs-[0-9a-z.]+-py3-none-" + (r"linux_x86_64\.whl" if run else r"any\.whl"), req["wheel"])
             or ((run is None or "wheel_sha256" in req)
                 and not re.fullmatch(r"[0-9a-f]{64}", req["wheel_sha256"]))):
         raise ValueError("invalid workload or budget")
