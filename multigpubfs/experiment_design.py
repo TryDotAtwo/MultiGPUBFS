@@ -389,6 +389,12 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
                         or remaining_layers is not None and layers-depth != remaining_layers):
                     return None
                 remaining_layers = layers-depth
+    # A fully occupied certified rank space leaves no unseen vertex.
+    # Collapse repeated, identical window forecasts to that exact case.
+    if not fresh and domain == expanded + frontier:
+        if remaining_layers not in (None, 1):
+            return None
+        exact, remaining_layers = domain, 1
     if remaining_layers is not None and layer_ceiling is not None and remaining_layers > layer_ceiling:
         return None
     remaining_inputs = None if exact is None else exact - expanded

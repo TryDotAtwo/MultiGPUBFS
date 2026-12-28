@@ -7057,11 +7057,11 @@ def test_exchange_contrast_prices_only_measured_work_and_requires_real_traffic()
         return _exchange_contrast(["one", "other"], {"one": "source", "other": "source"},
                                   {"one": ("library", (7,)), "other": ("library", (2,))},
                                   attempts, reports, {"source": [0., 1., 4.]}, {}, None, 20.)
-    # Two past layer durations sum to 4s. Two future layers give
-    # predictive scale 8s, censored at 20 - 5 seconds after startup.
+    # Two past layer durations sum to 4s. All ten states are known.
+    # The last frontier needs one expansion with predictive scale 4s, censored at 20 - 5 seconds after startup.
     offer = quote([row])
     low, high = offer["replay_range_seconds"]
-    assert low == pytest.approx(5. + 15. * 8. / (15. + 8.))
+    assert low == pytest.approx(5. + 15. * 4. / (15. + 4.))
     assert offer["budget_seconds"] == low / 2 < high / 2
     assert quote([row, {"candidate": "one"}])["candidate"] == "other"
     reports["one"] = dict(row, candidate="one", fixed_domain={"domain": 10, "owner_ends": [10]})
@@ -7123,7 +7123,7 @@ def test_unobserved_device_group_cannot_spend_the_entire_post_reserve_budget():
                                  stamps=stamps, domain=10, cost_groups=paths)
     result = window()
     assert result["target_rate"] == "UNOBSERVED"
-    assert result["available_seconds"] == pytest.approx((5. + 15. * 8. / 23.) / 2)
+    assert result["available_seconds"] == pytest.approx((5. + 15. * 4. / 19.) / 2)
     paths["new"] = paths["base"]
     assert window()["available_seconds"] == 10.
 
