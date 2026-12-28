@@ -2548,7 +2548,8 @@ class BfsSession:
                                             break
                                         spec = orbit_requests[source]
                                         if self._gpus is None:
-                                            alternatives = arena_count_proposals(spec, devices, live)
+                                            alternatives = arena_count_proposals(
+                                                spec, devices, live, expired=lambda: selection_budget_expired(phase_limit))
                                         else:
                                             need = (spec["guarded_minimum_bytes_by_rank"] if source in live_domains
                                                     else rotation_placement_bytes(spec, len(devices)))
@@ -2563,7 +2564,7 @@ class BfsSession:
                                             if selection_budget_expired(phase_limit):
                                                 break
                                             key = source + f"_placement_{len(placement)}"
-                                            if self._gpus is not None:
+                                            if self._gpus is not None or key in orbit_placements:
                                                 key += "_device_" + "_".join(map(str, placement))
                                             placement_sources[key] = source
                                             orbit_placements[key] = placement

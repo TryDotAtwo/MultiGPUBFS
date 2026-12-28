@@ -370,8 +370,8 @@ def rotation_placement_bytes(spec, world):
     return tuple(need((rank + 1) * rings // world - rank * rings // world) for rank in range(world))
 
 
-def arena_count_proposals(spec, devices, inventory):
-    """One capacity witness per smaller cardinality in the admitted image.
+def arena_count_proposals(spec, devices, inventory, *, expired=None):
+    """Propose smaller groups and controlled membership changes in the admitted image.
 
     Keep the exact action and storage program. Uniform intervals need a
     sorted matching of capacity to rank demand. Weighted dihedral intervals
@@ -393,10 +393,20 @@ def arena_count_proposals(spec, devices, inventory):
     dihedral = spec.get("orbit_kind") == "dihedral"
     if dihedral and spec.get("dihedral_abi") != 2:
         return
-    # Return the no-exchange endpoint first when feasible. The original
-    # placement is retained separately; every intermediate count competes.
-    for world in range(1, len(devices)):
-        group = ranked[:world]
+    def memberships():
+        # Expose every count before adding contrasts at fixed cardinality.
+        # A slack-maximizing witness is not a throughput prediction.
+        for width in range(1, len(ranked)):
+            yield ranked[:width]
+        for width in range(1, len(ranked)):
+            for incoming in ranked[width:]:
+                for index in range(width):
+                    yield ranked[:index] + [incoming] + ranked[index + 1:width]
+
+    for group in memberships():
+        if expired is not None and expired():
+            return
+        world = len(group)
         if dihedral:
             rows = [dict(free_bytes=budgets[d]) for d in group]
             try:
