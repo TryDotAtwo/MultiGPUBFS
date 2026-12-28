@@ -2504,55 +2504,56 @@ class BfsSession:
                                 # fixed-arena program. Discovery is inside the caller deadline.
                                 # Keep the old plan and the ordinary exact fallback available.
                                 if ((live_domains or rotations) and retain_counts and preset == "balanced"
-                                        and self._devices is None and len(devices) > 1
+                                        and self._devices is None
                                         and (self._gpus is None or self._gpus == len(devices)
                                              < getattr(self, "_visible_count", 0))
                                         and not self._executable and not env.get("MGBFS_EXECUTABLE")
                                         and not explicit_frontier_environment(env)
                                         and not selection_budget_expired(phase_limit)):
-                                    reference = next(iter(live_domains), None)
-                                    if reference:
-                                        need = orbit_requests[reference]["guarded_minimum_bytes_by_rank"]
-                                    else:
-                                        from ._topspin import rotation_placement_bytes
-                                        from .execution_selection import _resident_probe, _comparison_controls
+                                    from ._topspin import arena_count_proposals, rotation_placement_bytes
 
-                                        opening = _resident_probe(
-                                            [k for k in candidates if k in rotations], rotations, live,
-                                            reference_storage, _comparison_controls(candidates, excluded=excluded))
-                                        reference = opening["candidate"] if opening else None
-                                        need = rotation_placement_bytes(rotations[reference], len(devices)) if reference else None
-                                    alternatives = []
-                                    if self._gpus is None and reference:
-                                        from ._topspin import arena_count_proposals
-
-                                        # Subsets use the already loaded image on the same ordinals.
-                                        alternatives = arena_count_proposals(orbit_requests[reference], devices, live)
-                                    elif need:
-                                        placement = self._arena_alternative(
-                                            native, env, devices, {"guarded_minimum_bytes_by_rank": need},
-                                            live, phase_limit)
-                                        if placement is not None:
-                                            alternatives = [(placement, orbit_requests[reference])]
-                                    for placement, program in alternatives:
+                                    # Placement is an independent choice for every admitted program.
+                                    # Reuse discovery only for identical ordered capacity demands.
+                                    discovered = {}
+                                    placement_sources = {}
+                                    for source in tuple(candidates):
+                                        if source not in live_domains and source not in rotations:
+                                            continue
                                         if selection_budget_expired(phase_limit):
                                             break
-                                        key = reference + f"_placement_{len(placement)}"
-                                        orbit_placements[key] = placement
-                                        orbit_requests[key] = program
-                                        if reference in live_domains:
-                                            live_domains[key] = live_domains[reference]
-                                        probe.launch_paths[key] = "library"
-                                        admitted[key] = True
+                                        spec = orbit_requests[source]
+                                        if self._gpus is None:
+                                            alternatives = arena_count_proposals(spec, devices, live)
+                                        else:
+                                            need = (spec["guarded_minimum_bytes_by_rank"] if source in live_domains
+                                                    else rotation_placement_bytes(spec, len(devices)))
+                                            if not need:
+                                                continue
+                                            demand = tuple(need)
+                                            if demand not in discovered:
+                                                discovered[demand] = self._arena_alternative(
+                                                    native, env, devices, {"guarded_minimum_bytes_by_rank": demand},
+                                                    live, phase_limit)
+                                            placement = discovered[demand]
+                                            if placement is None:
+                                                continue
+                                            alternatives = [(placement, spec)]
+                                        for placement, program in alternatives:
+                                            if selection_budget_expired(phase_limit):
+                                                break
+                                            key = source + f"_placement_{len(placement)}"
+                                            placement_sources[key] = source
+                                            orbit_placements[key] = placement
+                                            orbit_requests[key] = program
+                                            if source in live_domains:
+                                                live_domains[key] = live_domains[source]
+                                            probe.launch_paths[key] = "library"
+                                            admitted[key] = True
                                     if orbit_placements:
-                                        candidates = list(candidates)
-                                        position = candidates.index(reference) + 1
-                                        candidates[position:position] = orbit_placements
-                                        # Share observed start costs only for identical launchers
-                                        # and ordered devices. Keep ABI classification separate.
-                                        # Continuation eligibility does not imply comparable rates.
-                                        probe.live_rotations = {k: orbit_requests[k] for k in orbit_placements
-                                                                if reference in rotations}
+                                        candidates = [*candidates, *orbit_placements]
+                                        # No rate transfer across devices, even for identical programs.
+                                        probe.live_rotations = {k: orbit_requests[k] for k, source in placement_sources.items()
+                                                                if source in rotations}
                                         probe.cost_groups = {
                                             name: (path, orbit_placements.get(name, devices))
                                             for name, path in probe.launch_paths.items()
@@ -2579,7 +2580,9 @@ class BfsSession:
                                 )
                                 if orbit_placements:
                                     execution_selection["arena_placements"] = {
-                                        reference: list(devices), **{k: list(v) for k, v in orbit_placements.items()}}
+                                        **{k: list(devices) for k in placement_sources.values()},
+                                        **{k: list(v) for k, v in orbit_placements.items()}}
+                                    execution_selection["placement_sources"] = placement_sources
                                 if pilot_timing:
                                     execution_selection["pilot_timing"] = pilot_timing
                                 if single_export:
