@@ -3671,3 +3671,33 @@ def test_cold_placement_combines_peer_components_before_breaking_memory_ties():
     pool = tuple(range(5))
     edges = {(i, j): int((i, j) in links) for i in pool for j in pool if i != j}
     assert _connected_placement((12, 10, 10, 10, 10), 4, pool, edges) == (1, 2, 3, 4)
+
+
+def test_arena_placement_uses_required_bytes_instead_of_seed_floor(monkeypatch, tmp_path):
+    import ctypes as ct
+    import time
+    from multigpubfs import gpu_memory
+
+    class Driver:
+        def cuDeviceCanAccessPeer(self, output, source, target):
+            ct.cast(output, ct.POINTER(ct.c_int))[0] = int({source, target} == {1, 2})
+            return 0
+
+    def snapshot(available, env, discovery):
+        discovery.update(driver=Driver(), devices=range(3))
+        return (120, 110, 90)
+
+    monkeypatch.setattr(gpu_memory, "_visible_free_bytes", snapshot)
+    assert gpu_memory.capacity_subset(3, 2, {}) == (0, 1)
+    monkeypatch.setattr(gpu_memory, "discover_subset",
+                        lambda count, constraints: gpu_memory.capacity_subset(3, count, {}, constraints))
+    monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: ("native", {}))
+    with open_session(gpus=2, tune="auto", output_root=tmp_path) as session:
+        def propose(first, native="native"):
+            return session._arena_alternative(
+                native, {}, (0, 1), dict(guarded_minimum_bytes_by_rank=[first, 100]),
+                [dict(additional_reserve_bytes=5), {}], time.monotonic() + 10)
+
+        assert propose(85) == (2, 1)
+        assert propose(86) is None
+        assert propose(85, "incompatible") is None

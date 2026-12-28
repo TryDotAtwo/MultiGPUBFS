@@ -212,6 +212,59 @@ def _connected_placement(free, requested, pool, edges):
     return best[requested]
 
 
+def _arena_peer_group(free, current, required, driver, devices):
+    """Propose a peer-connected alternative, without assuming its speed.
+
+    The per-rank budgets include the existing context and reserve. A
+    matching exists iff sorted requirements fit sorted capacities.
+    Query directed reachability once, including the incumbent, and
+    retain its rank order unless a different set improves connectivity.
+    """
+    current = tuple(current)
+    world = len(current)
+    if (world < 2 or len(free) <= world or len(required) != world
+            or not set(current) <= set(range(len(free))) or min(required) <= 0):
+        return None
+    pool = tuple(i for i, n in enumerate(free) if n >= min(required))
+    if len(pool) < world or not set(pool).difference(current):
+        return None
+    # Keep the seed available even if free memory changed during planning.
+    peers = tuple(sorted(set(pool).union(current)))
+    edges = {}
+    for i in peers:
+        for j in peers:
+            if i == j:
+                continue
+            access = ct.c_int()
+            _call(driver, "cuDeviceCanAccessPeer", ct.byref(access), devices[i], devices[j])
+            if access.value not in (0, 1):
+                return None
+            edges[i, j] = access.value
+    incumbent = _placement_score(free, current, edges)[0]
+    if incumbent == world * (world - 1):
+        return None
+    # A topology optimum on the broadest pool may fail a large owner's
+    # constraint. Also consider each stricter capacity breakpoint.
+    choices = []
+    for floor in sorted(set(required)):
+        eligible = tuple(i for i in pool if free[i] >= floor)
+        if len(eligible) < world:
+            break
+        group = _connected_placement(free, world, eligible, edges)
+        score = _placement_score(free, group, edges)
+        if score[0] <= incumbent:
+            continue
+        assignment = [None] * world
+        for rank, device in zip(sorted(range(world), key=required.__getitem__),
+                                sorted(group, key=free.__getitem__)):
+            if free[device] < required[rank]:
+                break
+            assignment[rank] = device
+        else:
+            choices.append((score, tuple(assignment)))
+    return max(choices)[1] if choices else None
+
+
 def capacity_subset(available, requested, env, groups=None):
     """Maximize minimum free memory, then seek direct peer paths.
 
@@ -227,6 +280,13 @@ def capacity_subset(available, requested, env, groups=None):
         available = len(free)
     if not free or len(free) != available or not 1 <= requested <= available:
         return None
+    if isinstance(groups, dict) and "arena_bytes" in groups:
+        if not discovery or len(groups["current"]) != requested:
+            return None
+        try:
+            return _arena_peer_group(free, groups["current"], groups["arena_bytes"], **discovery)
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            return None
     pools = groups if groups is not None else (range(available),)
     ranked = []
     for pool in pools:

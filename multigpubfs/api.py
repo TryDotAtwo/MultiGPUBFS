@@ -856,6 +856,7 @@ class BfsSession:
             if count.returncode:
                 raise RuntimeError("NATIVE_GPU_DISCOVERY_FAILED: " + count.stderr[-4000:])
             available = int(count.stdout.strip())
+            self._visible_count = available
             requested = available if self._gpus is None else self._gpus
             if not 1 <= requested <= available:
                 raise ValueError(f"CUDA_GPU_COUNT_UNAVAILABLE: requested {requested}, visible {available}")
@@ -880,6 +881,35 @@ class BfsSession:
         if self._observe_local_devices is not None:
             self._observe_local_devices(self._local_devices, env)
         return self._local_devices
+
+    def _arena_alternative(self, native, env, devices, spec, inventory, deadline):
+        from .gpu_memory import discover_subset
+        from .execution_selection import selection_budget_expired
+        from .process_control import ProfileBudgetExpired, profile_budget
+
+        need = spec["guarded_minimum_bytes_by_rank"]
+        if len(need) != len(devices) or len(inventory) != len(devices):
+            return None
+        reserve = [row.get("additional_reserve_bytes", 0) for row in inventory]
+        if any(type(n) is not int or n < 0 for n in reserve):
+            return None
+        required = [n + r for n, r in zip(need, reserve)]
+        try:
+            with profile_budget(deadline):
+                group = discover_subset(len(devices), dict(current=devices, arena_bytes=required))
+                if (not group or len(set(group)) != len(devices) or set(group) == set(devices)
+                        or selection_budget_expired(deadline)):
+                    return None
+                binary, settings = native_runtime(self._executable, devices=group)
+                if binary != native or settings != env:
+                    return None
+        except (ProfileBudgetExpired, subprocess.TimeoutExpired, OSError, ValueError):
+            return None
+        except RuntimeError as error:
+            if "OWNED_DIAGNOSTIC_PROCESS_COULD_NOT_BE_REAPED" in str(error):
+                raise
+            return None
+        return tuple(group)
 
     def _local_packet_address(self):
         if self._packet_address is None:
@@ -1905,6 +1935,7 @@ class BfsSession:
 
                         candidates = [key for key in configurations if admitted.get(key)]
                         orbit_requests = {}
+                        orbit_placements = {}
                         if orbit is not None:
                             orbit_requests["dihedral_dense"] = orbit
                             if capabilities.get("dihedral_frontier_v2") is True:
@@ -2139,7 +2170,7 @@ class BfsSession:
                                 with sampler as measured:
                                     if key in orbit_requests:
                                         first_probe_pending = False
-                                        actual = orbit_traverse(graph, target, native, env, devices,
+                                        actual = orbit_traverse(graph, target, native, env, orbit_placements.get(key, devices),
                                                                 dict(orbit_requests[key], max_seconds=None,
                                                                      pilot_layers=depth + 1, live_budget=live_budget),
                                                                 pilot_deadline=end)
@@ -2464,6 +2495,30 @@ class BfsSession:
                                     if preset == "maxmemory":
                                         execution_selection["public_balanced_slowdown_status"] = "UNVERIFIED"
                             elif saved is None:
+                                # Compare placement as an intervention on the same admitted
+                                # fixed-arena program. Discovery is inside the caller deadline.
+                                # Keep the old plan and the ordinary exact fallback available.
+                                if (live_domains and retain_counts and preset == "balanced"
+                                        and self._devices is None and self._gpus == len(devices)
+                                        and 1 < len(devices) < getattr(self, "_visible_count", 0)
+                                        and not self._executable and not env.get("MGBFS_EXECUTABLE")
+                                        and not explicit_frontier_environment(env)
+                                        and not selection_budget_expired(phase_limit)):
+                                    reference = next(iter(live_domains))
+                                    spec = orbit_requests[reference]
+                                    placement = self._arena_alternative(
+                                        native, env, devices, spec, live, phase_limit)
+                                    if placement is not None:
+                                        key = reference + "_peer_placement"
+                                        orbit_placements[key] = placement
+                                        orbit_requests[key] = spec
+                                        live_domains[key] = live_domains[reference]
+                                        probe.launch_paths[key] = "library"
+                                        admitted[key] = True
+                                        candidates = list(candidates)
+                                        candidates.insert(candidates.index(reference) + 1, key)
+                                        # The existing cache binds the original worker group.
+                                        execution_cache_key = None
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
                                     dense_domains=dense_domains, dense_recipes=dense_recipes,
@@ -2482,6 +2537,9 @@ class BfsSession:
                                     adaptive_layout_screen=self._tune == "auto",
                                     save_all_states=save_all_states,
                                 )
+                                if orbit_placements:
+                                    execution_selection["arena_placements"] = {
+                                        reference: list(devices), **{k: list(v) for k, v in orbit_placements.items()}}
                                 if pilot_timing:
                                     execution_selection["pilot_timing"] = pilot_timing
                                 if single_export:
@@ -2515,6 +2573,10 @@ class BfsSession:
                                 warm_proposal=warm_proposal,
                             )
                         if selected in orbit_requests:
+                            if selected in orbit_placements:
+                                devices = orbit_placements[selected]
+                                if self._observe_local_devices is not None:
+                                    self._observe_local_devices(devices, env)
                             self._pool.release_memory()
                             report = local_pilot.publish(execution_selection)
                             if report is None:
