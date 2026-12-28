@@ -5009,29 +5009,19 @@ def test_maxmemory_reuses_finished_reference_while_retrying_a_timeout():
             if row.get("reused_full_pilot")] == ["base", "packed", "other"]
 
 
-def test_maxmemory_prioritizes_storage_before_generation_delegation():
+@pytest.mark.parametrize("preset", ["balanced", "maxmemory"])
+def test_catalogue_only_moves_required_controls_ahead_of_dependents(preset):
     from multigpubfs.execution_selection import order_execution_candidates
-    from multigpubfs.memory_admission import (
-        DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_GENERATION_ARM,
-        DENSE_INTERVAL_GENERATION_ARM, DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL,
-    )
 
-    candidates = ("balanced_default", "hash_generation_adaptive", "hash_generation_control",
-                  "capacity_default", "hash_dedup_alternate")
-    memory_order = order_execution_candidates(candidates, {}, preset="maxmemory")
-    assert memory_order == [candidates[0], *candidates[3:], *candidates[1:3]]
-    assert order_execution_candidates(candidates, {}, preset="balanced") == [
-        "balanced_default", "hash_generation_control", "hash_generation_adaptive",
-        "capacity_default", "hash_dedup_alternate",
-    ]
-    tail = (*candidates[1:3], DENSE_GENERATION_ARM, DENSE_DIRECT_OWNER_ARM,
-            DENSE_DIRECT_OWNER_CONTROL, DENSE_INTERVAL_GENERATION_ARM)
-    with_composite = (candidates[0], *reversed(tail), *candidates[3:], "ranked_dense_product",
-                      DENSE_MIXED_INTERVAL_ARM, DENSE_MIXED_INTERVAL_CONTROL)
-    assert order_execution_candidates(with_composite, {}, preset="maxmemory")[-len(tail):] == list(tail)
+    pair = ("hash_generation_adaptive", "hash_generation_control")
+    rotations = {"second": {"coordinates": "b"}, "first": {"coordinates": "a"}}
+    for independent in (("first", "second"), ("second", "first")):
+        candidates = ("current", *independent, *pair, "capacity_default")
+        expected = ["current", *independent, *reversed(pair), "capacity_default"]
+        assert order_execution_candidates(candidates, rotations, preset=preset) == expected
 
 
-def test_maxmemory_screens_normal_coordinate_color_cohort_before_capacity_routes():
+def test_maxmemory_catalogue_preserves_both_coordinate_color_comparisons():
     from multigpubfs.execution_selection import order_execution_candidates
     from multigpubfs.memory_admission import AFFINE_COORDINATES, DENSE_COLOR_CONTROLS
 
@@ -5041,7 +5031,8 @@ def test_maxmemory_screens_normal_coordinate_color_cohort_before_capacity_routes
     control, normal_control = DENSE_COLOR_CONTROLS[color], DENSE_COLOR_CONTROLS[normal]
     candidates = ("current", control, color, normal_control, normal, "capacity_default")
     ordered = order_execution_candidates(candidates, {}, preset="maxmemory")
-    assert ordered[:3] == ["current", normal_control, normal]
+    assert ordered[0] == "current"
+    assert ordered.index(normal_control) < ordered.index(normal)
     assert ordered.index(control) < ordered.index(color)
     assert set(ordered) == set(candidates)
     # Balanced's existing available candidates retain their previous ordering.

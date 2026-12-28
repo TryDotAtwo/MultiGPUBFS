@@ -5630,75 +5630,18 @@ def order_execution_candidates(candidates, rotations, *, preset="balanced", live
         candidates.remove(DENSE_MIXED_INTERVAL_ARM)
         if DENSE_INTERVAL_GENERATION_ARM in candidates:
             candidates.remove(DENSE_INTERVAL_GENERATION_ARM)
-    rotations = {key: request for key, request in rotations.items() if key in candidates}
-    first_rotation = next(iter(rotations), None)
-    action_variants = []
-    if first_rotation is not None:
-        coordinates = rotations[first_rotation].get("coordinates")
-        action_variants = [
-            key for key, request in rotations.items()
-            if key.endswith("_decoded") or request.get("coordinates") != coordinates
-        ]
-    leading_arena = next((k for k in live_domains or () if k in candidates), None)
-    structural = [leading_arena, DENSE_WEIGHTED_ROTATION_ARM, *DENSE_COORDINATE_RECIPES,
-                  *sorted(PACKED_AFFINE_ARMS), "ranked_dense",
-                  DENSE_WEIGHTED_INTERVAL_ARM, CYCLIC_ADJACENT_PREFILTER_ARM,
-                  "ranked_dense_product", LOCAL_DIRECT_RANK_ARM, LOCAL_XOR_PULL_ARM, LOCAL_MIXED_PULL_ARM,
-                  DENSE_GENERATION_ARM, "ranked_dense_grouped",
-                  DENSE_MIXED_INTERVAL_CONTROL, DENSE_MIXED_INTERVAL_ARM, DENSE_INTERVAL_GENERATION_ARM,
-                  "ranked_dense_product_prefilter", "ranked_dense_xor_push",
-                  "ranked_dense_xor_pull", "ranked_dense_mixed_push", "ranked_dense_mixed_pull",
-                  DENSE_OWNER_ARM, DENSE_OWNER_CONTROL,
-                  DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_OWNER_ARM,
-                  DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_JOINT_ARM,
-                  "ranked_dense_owner_adjacent", "ranked_dense_owner", "segmented_exchange_compact",
-                  f"{HASH_DEDUP_ALTERNATE}_compact",
-                  LOOP_FREE_HASH_ARM, "hash_generator_reduced",
-                  HASH_DEDUP_REDUCED,
-                  *(name for name, recipe in HASH_TRAVERSAL_RECIPES.items()
-                    if recipe.dedup == "alternate" and recipe.generators == "reduced"
-                    and recipe.transport is not None),
-                  "hash_generator_reduced_compact", "hash_generator_reduced_exact",
-                  *WIDE_SENDER_FILTER_CONTROLS.values(),
-                  *WIDE_SENDER_FILTER_CONTROLS, "hash_generation_adaptive"]
-    priority = ([first_rotation] if first_rotation is not None else []) + structural
-    if carousel_control is not None and carousel_control != BALANCED_COMPACT_CONTROL_ARM:
-        priority.insert(priority.index(carousel_control) + 1, COMPACT_CAROUSEL_ARM)
-    if preset == "maxmemory":
-        # Try storage and index plans before changes to the generation or
-        # packet processing schedule.
-        generation_arms = (
-            "hash_generation_adaptive", *WIDE_SENDER_FILTER_CONTROLS.values(), *WIDE_SENDER_FILTER_CONTROLS,
-            DENSE_GENERATION_ARM,
-            DENSE_DIRECT_OWNER_ARM, DENSE_DIRECT_OWNER_CONTROL, DENSE_INTERVAL_GENERATION_ARM,
-            DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL,
-        )
-        colors = [key for arm, control in DENSE_COLOR_CONTROLS.items() for key in (control, arm)]
-        # Give storage comparisons with ordinary route throughput a bounded
-        # pilot before their capacity-queue variants. Each color keeps its own
-        # same-geometry control, and native admission still gates every arm.
-        def normal_coordinate_route(key):
-            recipe = DENSE_COORDINATE_RECIPES.get(key)
-            return recipe is not None and recipe.route_geometry == "balanced"
+    # Keep catalogue construction independent of the cost of an experiment.
+    # Only precedence implied by an actual comparison belongs here. The
+    # screen knows the available slots, live admission and measured costs.
+    controls = _comparison_controls(candidates)
+    available = set(candidates)
+    ordered = dict.fromkeys(candidates[:1])
+    for arm in candidates:
+        for key in _comparison_group(arm, controls):
+            if key in available:
+                ordered.setdefault(key, None)
+    return list(ordered)
 
-        colors.sort(key=lambda key: not normal_coordinate_route(key))
-        normal_coordinates = [key for key in priority if normal_coordinate_route(key)]
-        priority = [*normal_coordinates, *priority]
-        priority = [*colors, *(key for key in priority if key not in generation_arms)]
-        priority.extend(("capacity_default", "segmented_exchange_exact", HASH_DEDUP_ALTERNATE,
-                         f"{HASH_DEDUP_ALTERNATE}_exact",
-                         *COLD_HISTORY_MEDIA, "hash_full_history", "hash_index_mapped", "hash_index_hybrid"))
-        if carousel_control == BALANCED_COMPACT_CONTROL_ARM:
-            index = priority.index("capacity_default") + 1
-            priority[index:index] = [carousel_control, COMPACT_CAROUSEL_ARM]
-        return list(dict.fromkeys([
-            *candidates[:1], *(key for key in priority if key in candidates), *action_variants,
-            *(key for key in candidates if key not in generation_arms),
-            *(key for key in generation_arms if key in candidates),
-        ]))
-    return list(dict.fromkeys([
-        *candidates[:1], *(key for key in priority if key in candidates), *action_variants, *candidates,
-    ]))
 
 
 def execution_trial_bound(candidates, preset, external_candidates, *, certified_pilot_depth=None, may_certify=False):
