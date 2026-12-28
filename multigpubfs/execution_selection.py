@@ -4065,7 +4065,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if pressure_screen:
         # Compare one admitted orbit with the reference and the bitmap
         # before spending a launch on another width of the same arena.
-        first_orbit = next(k for k in order if k in pressure_screen["orbits"])
+        first_orbit = (pressure_screen.get("proposal") or {}).get("candidate")
+        if first_orbit not in order or first_orbit not in pressure_screen["orbits"]:
+            first_orbit = next(k for k in order if k in pressure_screen["orbits"])
         priority = [k for k in order if k in (base, first_orbit)]
         order = list(dict.fromkeys((*priority, "ranked_dense", *order)))
         evidence["orbit_pressure_screen"] = pressure_screen
@@ -7550,7 +7552,7 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
                           seconds=initial_seconds + (monotonic() - start))
 
 
-def _resident_probe(candidates, requests, inventory, storage, controls, *, placements=None):
+def _resident_probe(candidates, requests, inventory, storage, controls, *, placements=None, bitmap_pressure=False):
     """Price a first *measurement*, never certify an allocation or reject HASH.
 
     A full append-only history cannot fit above optimistic_rows. Rolling
@@ -7559,7 +7561,10 @@ def _resident_probe(candidates, requests, inventory, storage, controls, *, place
     """
     from ._topspin import _resident_floor, _ORBIT_MODES
 
-    if not inventory or not storage or type(storage.get("optimistic_rows")) is not int:
+    # A separately established bitmap shortfall also warrants comparing
+    # arenas. It says nothing about the capacity of an append-only log.
+    ceiling = (storage or {}).get("optimistic_rows")
+    if not inventory or (not bitmap_pressure and type(ceiling) is not int):
         return None
     budgets = []
     for row in inventory:
@@ -7580,7 +7585,7 @@ def _resident_probe(candidates, requests, inventory, storage, controls, *, place
         if (controls.get(key) or spec.get("mode") != "dense" or spec.get("rotation_full_domain") is not True
                 or "owner_ends" in spec or "arena" in spec or spec.get("orbit_kind") == "dihedral"
                 or type(period) is not int or period <= 0 or type(domain) is not int or domain % period
-                or domain <= storage["optimistic_rows"] or bits not in _ORBIT_MODES
+                or domain <= 0 or (not bitmap_pressure and domain <= ceiling) or bits not in _ORBIT_MODES
                 or not moves or type(local) is not int or not 0 < local <= len(moves)):
             continue
         devices = tuple((placements or {}).get(key, initial))
@@ -7600,7 +7605,7 @@ def _resident_probe(candidates, requests, inventory, storage, controls, *, place
             placement_by_key[key] = devices
             proposals.append(dict(candidate=key, domain=domain, arena_floor_bytes_by_rank=floors,
                                   off_ring_edges=domain * (len(moves) - local),
-                                  append_only_row_ceiling=storage["optimistic_rows"]))
+                                  append_only_row_ceiling=ceiling))
     if not proposals:
         return None
     from fractions import Fraction
@@ -7637,6 +7642,14 @@ def _resident_probe(candidates, requests, inventory, storage, controls, *, place
     return min(proposals, key=cold_design)
 
 
+def _resident_inputs(launch):
+    placements = {k: group[1] for k, group in getattr(launch, "cost_groups", {}).items()
+                  if k in getattr(launch, "placement_sources", {})}
+    requests = dict(launch.rotation_choices)
+    requests.update({k: spec for k, spec in getattr(launch, "live_rotations", {}).items() if k in placements})
+    return requests, placements
+
+
 def choose_execution(graph, candidates, preset, deadline, launch, *, allow_route_batch=False, **options):
     proposal = None
     if (preset == "balanced" and not options.get("save_all_states") and not options.get("admitted_fallback")
@@ -7644,10 +7657,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, allow_route
             and options.get("capture_counts") is not None and options.get("retained_counts") is not None
             and options.get("fixed_orbits") and getattr(launch, "rotation_choices", None)):
         candidates = tuple(candidates)
-        placements = {k: group[1] for k, group in getattr(launch, "cost_groups", {}).items()
-                      if k in getattr(launch, "placement_sources", {})}
-        requests = dict(launch.rotation_choices)
-        requests.update({k: spec for k, spec in getattr(launch, "live_rotations", {}).items() if k in placements})
+        requests, placements = _resident_inputs(launch)
         proposal = _resident_probe(
             [k for k in candidates if k in options["fixed_orbits"]], requests,
             options.get("capacity_inventory"), options.get("reference_storage"),
@@ -7801,6 +7811,12 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and not product_screen and domain_floor == (dense_domains or {}).get("ranked_dense")
             and (first_probe is None or first_probe in pressure_orbits) and pressure_orbits):
         pressure = _orbit_pressure_order(screen_candidates, pressure_orbits, dense_domains or {}, capacity_inventory)
+    if pressure and first_probe is None and getattr(launch, "rotation_choices", None):
+        requests, placements = _resident_inputs(launch)
+        design = _resident_probe(pressure_orbits, requests, capacity_inventory, reference_storage,
+                                 groups, placements=placements, bitmap_pressure=True)
+        if design:
+            pressure["proposal"] = design
     winner, screening = _compare_execution(
         graph, screen_candidates, preset, deadline, launch,
         capacity_screen=(pilot_depth is None and not save_all_states

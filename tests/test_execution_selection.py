@@ -7339,3 +7339,18 @@ def test_remote_schedule_reprices_optional_fourth_corner(monkeypatch, second_cos
     assert calls[:3] == ["p", "q", "r"]
     assert ("s" in calls) == purchase
     assert evidence["probe_decisions"][0]["offers"]["s"]["probe"] == purchase
+
+
+
+def test_bitmap_shortfall_can_price_arenas_without_hash_ceiling():
+    from multigpubfs.execution_selection import _resident_probe
+    spec = dict(mode="dense", rotation_full_domain=True, rank_domain=120, n=5,
+                rotation_moves=[(), ()], rotation_shifts=1, rank_layout="layout",
+                coordinates=[0, 1])
+    choices = {"wide": dict(spec, orbit_storage_bits=8), "compact": dict(spec, orbit_storage_bits=2)}
+    live = [dict(free_bytes=10000)]
+    assert _resident_probe(choices, choices, live, None, {}) is None
+    for order in (list(choices), list(reversed(choices))):
+        proposal = _resident_probe(order, choices, live, None, {}, bitmap_pressure=True)
+        assert proposal["candidate"] == "compact"
+        assert proposal["append_only_row_ceiling"] is None
