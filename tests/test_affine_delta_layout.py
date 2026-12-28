@@ -524,7 +524,8 @@ def test_triangular_stabilizer_words_distinguish_span_from_reachability(p):
     # translating y supplies an independent x direction by commutation.
     proof = dict(domain_kind="invariant-affine-hull", prime=p, domain=p**2,
                  move_linear=[[[1, 1], [0, 1]]], move_deltas=[[0, 1]])
-    assert triangular_orbit_size(proof) is None
+    # In characteristic two its square translates x.
+    assert triangular_orbit_size(proof) == (4 if p == 2 else None)
     proof["move_linear"].append([[1, 0], [0, 1]])
     proof["move_deltas"].append([0, 1])
     assert triangular_orbit_size(proof) == p**2

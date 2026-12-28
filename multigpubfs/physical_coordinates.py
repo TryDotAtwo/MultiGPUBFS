@@ -624,6 +624,15 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None):
     def mul(a, b):
         return _product(a, b, p, budget)
 
+    def prepend(base, power, word):
+        while power:
+            if power & 1:
+                word = mul(base, word)
+            power >>= 1
+            if power:
+                base = mul(base, base)
+        return word
+
     words = {}
     queue = []
     def insert(word):
@@ -639,12 +648,7 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None):
             # Both words fix the previous zero digits.
             base = words[axis]
             power = (-x * pow(base[axis][-1], -1, p)) % p
-            while power:
-                if power & 1:
-                    word = mul(base, word)
-                power >>= 1
-                if power:
-                    base = mul(base, base)
+            word = prepend(base, power, word)
 
     def generators():
         for m, c in zip(maps, shifts, strict=True):
@@ -658,6 +662,12 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None):
     # At most n successful insertions. Commute each new pivot with
     # each generator. Finite invertible actions have positive-word inverses.
     for h in queue:
+        # A p-th power fixes its pivot but can move a later digit.
+        # (I+N)^p = I+N^p, and N^(n+1) = 0 on homogeneous coordinates.
+        if p <= n:
+            insert(prepend(h, p-1, h))
+            if len(words) == n:
+                return certificate["domain"]
         for g in generators():
             gh, hg = mul(g, h), mul(h, g)
             if gh != hg:
