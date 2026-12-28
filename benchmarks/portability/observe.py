@@ -477,8 +477,11 @@ def measure(args):
                     def sample(selected, env):
                         nonlocal peak
                         if not sampled_devices:
-                            sampled_devices.extend(selected)
-                            peak = monitoring.enter_context(sample_local_peak(tuple(selected), env))
+                            # A fixed count can also migrate to a different subset.
+                            # Use visible CUDA ordinals, not nvidia-smi indices.
+                            visible = getattr(session, "_visible_count", None)
+                            sampled_devices.extend(range(visible) if visible else selected)
+                            peak = monitoring.enter_context(sample_local_peak(tuple(sampled_devices), env))
                         observed[:] = selected
 
                     if hasattr(session, "_observe_local_devices"):
