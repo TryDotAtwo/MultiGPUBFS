@@ -4520,7 +4520,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         and not any(done for _, done in observed)):
                     live_domain = getattr(launch, "live_domains", {}).get(candidate)
                     rotation = rotations.get(candidate) or getattr(launch, "live_rotations", {}).get(candidate) or {}
-                    matched_domain = live_domain and getattr(launch, "placement_sources", None)
+                    # Checkpoint capability belongs to the current worker.
+                    matched_domain = (live_domain and ready_counts is not None and adaptive_cold_screen
+                                      and (getattr(launch, "launch_paths", None) or {}).get(candidate) == "library")
                     if (ready_counts is not None and adaptive_cold_screen
                             and trial_depth == depth and not launch_options
                             and (matched_domain or (rotation.get("rotation_full_domain") is True

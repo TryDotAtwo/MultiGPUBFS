@@ -7490,3 +7490,27 @@ def test_isolated_timeout_records_committed_depth_without_buying_a_speed_sample(
     assert row["pilot_last_event"] == "LAYER" and row["pilot_observed_depth"] == 3
     assert row["pilot_first_commit_seconds"] == .4 and row["pilot_layer_seconds"] == .7
     assert "scope" not in row and "native_seconds" not in row
+
+
+@pytest.mark.parametrize("placements", [{}, {"unrelated": "other"}])
+def test_live_checkpoint_does_not_require_an_alternate_device_group(placements):
+    from multigpubfs.execution_selection import _compare_execution
+
+    class Observed(Exception):
+        pass
+
+    def launch(key, target, depth, end, *, live_budget=None):
+        assert key == "fixed" and depth == 4
+        assert live_budget["commit_layers"] == depth + 1
+        assert live_budget["domain"] == 1024
+        assert live_budget["observe"] == end
+        raise Observed
+
+    launch.live_domains = {"fixed": 1024}
+    launch.launch_paths = {"fixed": "library"}
+    launch.placement_sources = placements
+    with pytest.raises(Observed):
+        _compare_execution(_binary_graph(10), ["current", "fixed"], "balanced", monotonic()+100,
+                           launch, first_probe="fixed", pilot_depth=4, early_arenas=("fixed",),
+                           adaptive_cold_screen=True, capture_counts=lambda *args: False,
+                           ready_counts=lambda *args: False, reference_prefix=dict(layer_sizes=[1], stop="LIMIT"))

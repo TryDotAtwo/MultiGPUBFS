@@ -68,6 +68,9 @@ def summarize(path):
                             emit("CATALOGUE", dict(case=name, scope=scope, branch=branch,
                                                    candidates=data["candidates"]))
                         for trial in data.get("attempts") or ():
+                            if isinstance(trial, dict) and trial.get("live_decision"):
+                                emit("LIVE_DECISION", dict(case=name, scope=scope, branch=branch,
+                                     candidate=trial.get("candidate"), decision=trial["live_decision"]))
                             if not isinstance(trial, dict) or trial.get("peer_bytes") is None:
                                 continue
                             emit("PAIR_PAYLOAD", dict(case=name, scope=scope, branch=branch,
