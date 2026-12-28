@@ -738,7 +738,7 @@ class BfsSession:
         self._executable = executable
         self._profile_registry = profile_registry
         self._profile_registry_sha256 = profile_registry_sha256
-        self._local_devices = None
+        self._local_devices = self._prepared_devices = None
         self._packet_address = None
         self._lock = threading.RLock()
         self._scope = None
@@ -772,7 +772,7 @@ class BfsSession:
         with self._lock, _session_lock:
             scope, self._scope = self._scope, None
             self._pool = None
-            self._local_devices = None
+            self._local_devices = self._prepared_devices = None
             self._packet_address = None
             self._csr_resident_active = False
             self._execution_profiles.clear()
@@ -808,9 +808,27 @@ class BfsSession:
         return Path(tempfile.mkdtemp(prefix="run-", dir=self._output_root)).absolute() / "result"
 
     def _native_runtime(self):
-        requested = self._devices or self._local_devices
+        requested = self._devices or self._local_devices or self._prepared_devices
         if requested is None and self._gpus is not None:
             requested = range(self._gpus)
+            if (self._tune == "auto" and self._session_cluster is None
+                    and not self._executable and not os.environ.get("MGBFS_EXECUTABLE")):
+                from .gpu_memory import discover_subset
+
+                proposed = discover_subset(self._gpus)
+                if proposed:
+                    try:
+                        runtime = native_runtime(self._executable, devices=proposed)
+                    except RuntimeError as error:
+                        # Only an incompatible device set warrants a second
+                        # choice. Preserve integrity and driver failures.
+                        if (not str(error).startswith("NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED:")
+                                or proposed == tuple(requested)):
+                            raise
+                        self._prepared_devices = tuple(requested)
+                    else:
+                        self._prepared_devices = proposed
+                        return runtime
         return native_runtime(self._executable, devices=requested)
 
     def _native_devices(self, native, env):
@@ -826,8 +844,11 @@ class BfsSession:
             requested = available if self._gpus is None else self._gpus
             if not 1 <= requested <= available:
                 raise ValueError(f"CUDA_GPU_COUNT_UNAVAILABLE: requested {requested}, visible {available}")
-            chosen = tuple(range(requested))
-            if (requested < available and self._tune == "auto" and self._session_cluster is None
+            chosen = self._prepared_devices or tuple(range(requested))
+            if max(chosen) >= available:
+                raise ValueError("NATIVE_ASSET_DEVICE_NOT_VISIBLE: prepared GPU ordinal unavailable")
+            if (self._prepared_devices is None and requested < available
+                    and self._tune == "auto" and self._session_cluster is None
                     and not self._executable and not env.get("MGBFS_EXECUTABLE")):
                 from .gpu_memory import capacity_subset
 

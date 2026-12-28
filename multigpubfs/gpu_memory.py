@@ -79,7 +79,9 @@ def _visible_free_bytes(available, env, discovery=None):
     _call(driver, "cuInit", 0)
     count = ct.c_int()
     _call(driver, "cuDeviceGetCount", ct.byref(count))
-    if count.value != available:
+    if available is None:
+        available = count.value
+    if count.value != available or available <= 0:
         return None
     pci_ids, devices = [], []
     for ordinal in range(available):
@@ -161,6 +163,8 @@ def capacity_subset(available, requested, env):
         free = _visible_free_bytes(available, env, discovery)
     except (AttributeError, OSError, RuntimeError, ValueError):
         return None
+    if available is None and free:
+        available = len(free)
     if not free or len(free) != available or not 1 <= requested <= available:
         return None
     ranked = sorted(range(available), key=free.__getitem__, reverse=True)
@@ -261,3 +265,32 @@ def sample_local_peak(devices, env, *, interval=0.01):
         return
     with _sample_physical_peak(pci_ids, interval=interval) as result:
         yield result
+
+
+def discover_subset(requested):
+    """Choose before CUDA image preparation without loading a driver into the caller."""
+    import sys
+    from .native_assets import AssetError, run_hardware_probe
+
+    if not os.path.exists("/dev/nvidiactl"):
+        return None
+    try:
+        result = run_hardware_probe([sys.executable, "-I", "-S", os.path.abspath(__file__), str(requested)])
+    except AssetError as error:
+        if "OWNED_DIAGNOSTIC_PROCESS_COULD_NOT_BE_REAPED" in str(error):
+            raise
+        return None
+    except OSError:
+        return None
+    group = result.get("devices")
+    if (not isinstance(group, list) or len(group) != requested
+            or any(type(i) is not int or i < 0 for i in group) or len(set(group)) != requested):
+        return None
+    return tuple(group)
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    print(json.dumps({"devices": capacity_subset(None, int(sys.argv[1]), os.environ)}))

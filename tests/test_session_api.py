@@ -3437,6 +3437,7 @@ def test_count_only_auto_pins_compatible_capacity_subset(monkeypatch, tmp_path):
     monkeypatch.delenv("MGBFS_EXECUTABLE", raising=False)
     monkeypatch.setattr(api, "native_query", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="3"))
     monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: ("native", {}))
+    monkeypatch.setattr(gpu_memory, "discover_subset", lambda requested: None)
     monkeypatch.setattr(gpu_memory, "_visible_free_bytes", lambda *a: (1, 2, 3))
     with open_session(gpus=2, tune="auto", output_root=tmp_path) as session:
         observed = []
@@ -3447,6 +3448,7 @@ def test_count_only_auto_pins_compatible_capacity_subset(monkeypatch, tmp_path):
         assert session._native_devices(*session._native_runtime()) == (1, 2)
     with open_session(gpus=2, output_root=tmp_path) as session:
         assert session._native_devices(*session._native_runtime()) == (0, 1)
+    monkeypatch.setattr(gpu_memory, "discover_subset", lambda requested: None)
     monkeypatch.setattr(gpu_memory, "_visible_free_bytes", lambda *a: (1, 2, 3))
     with open_session(devices=(2, 0), output_root=tmp_path) as session:
         assert session._native_devices(*session._native_runtime()) == (2, 0)
@@ -3474,6 +3476,7 @@ def test_auto_count_prefers_direct_peers_within_capacity_floor(monkeypatch, tmp_
         return (12, 10, 10, 8)
 
     monkeypatch.delenv("MGBFS_EXECUTABLE", raising=False)
+    monkeypatch.setattr(gpu_memory, "discover_subset", lambda requested: None)
     monkeypatch.setattr(gpu_memory, "_visible_free_bytes", snapshot)
     monkeypatch.setattr(api, "native_query", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="4"))
     monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: ("native", {}))
@@ -3483,3 +3486,32 @@ def test_auto_count_prefers_direct_peers_within_capacity_floor(monkeypatch, tmp_
         assert session._native_devices(*session._native_runtime()) == (3, 0)
     monkeypatch.setattr(Driver, "cuDeviceCanAccessPeer", lambda *args: 1)
     assert gpu_memory.capacity_subset(4, 2, {}) == (0, 1)
+
+
+def test_count_only_prepares_the_selected_image_before_native_discovery(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from multigpubfs import gpu_memory
+
+    calls = []
+
+    def runtime(executable, *, devices):
+        calls.append(tuple(devices))
+        if 0 in devices:
+            raise RuntimeError("NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED: first device")
+        return "compatible", {}
+
+    monkeypatch.delenv("MGBFS_EXECUTABLE", raising=False)
+    monkeypatch.setattr(api, "native_runtime", runtime)
+    monkeypatch.setattr(api, "native_query", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="3"))
+    monkeypatch.setattr(gpu_memory, "discover_subset", lambda requested: (1, 2))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        assert session._native_devices(*session._native_runtime()) == (1, 2)
+    assert calls == [(1, 2)]
+    with open_session(devices=(2, 1), output_root=tmp_path) as session:
+        assert session._native_devices(*session._native_runtime()) == (2, 1)
+    assert calls[-1] == (2, 1)
+
+    monkeypatch.setattr(api, "native_query", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="2"))
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        with pytest.raises(ValueError, match="NATIVE_ASSET_DEVICE_NOT_VISIBLE"):
+            session._native_devices(*session._native_runtime())
