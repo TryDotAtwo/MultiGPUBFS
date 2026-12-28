@@ -4306,7 +4306,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         if offer <= 0:
                             stop = dict(reason="RESERVE_MATCHED_REPLAY", **window)
                 if stop is not None:
-                    evidence["screen_plan"]["stop"] = stop
+                    evidence.setdefault("screen_plan", {})["stop"] = stop
                     evidence["screening_stop"] = stop["reason"]
                     evidence["screening_deferred_candidates"] = list(order[index:])
                     break
@@ -6655,41 +6655,43 @@ def _joint_certified_replay(sizes, depth, leader, order, controls, attempts, sec
     return best
 
 
-def _certified_final_depth(sizes, depth, finalists, attempts, seconds):
-    """Estimate a common layer cap, including launch time, from completed pilots."""
+def _certified_final_depth(sizes, depth, finalists, attempts, seconds, *, schedule=None):
+    """Find the deepest shared prefix whose combined replay fits.
+
+    For each launch charge its own wall and the more expensive of
+    input-linear and barrier-linear extension. Equal fractional slack
+    maximizes the common slowdown all predicted launches can tolerate.
+    """
+    from math import fsum
+    from itertools import accumulate
+
     measured = {row["candidate"]: row for row in attempts if row.get("scope") == "MATCHED_PREFIX"
                 and "layer_sizes" in row}
-    share = seconds / len(finalists)
-    work_limits = []
-    layer_limits = []
-    for candidate in finalists:
-        arm = measured.get(candidate)
+    curve = (0, *accumulate(sizes))
+    prices = {}
+    for key in finalists:
+        arm = measured.get(key)
         if arm is None:
             return depth
-        expanded_depth = len(arm["layer_sizes"]) - 1
-        if expanded_depth < 1 or tuple(arm["layer_sizes"]) != tuple(sizes[:expanded_depth + 1]):
+        observed = len(arm["layer_sizes"]) - 1
+        if observed < 1 or tuple(arm["layer_sizes"]) != tuple(sizes[:observed + 1]):
             return depth
-        native = _seconds(arm.get("native_seconds"))
-        wall = _seconds(arm.get("wall_seconds"))
-        if native is None or wall is None:
+        native, wall = _seconds(arm.get("native_seconds")), _seconds(arm.get("wall_seconds"))
+        if native is None or wall is None or native > wall or curve[observed] <= 0:
             return depth
-        # Replaying the same prefix consumes its observed wall. Price
-        # extra work both per input state and per committed expansion.
-        # A faster extrapolation cannot override the more expensive one.
-        if native > wall:
-            return depth
-        extra = max(0., share - wall)
-        expanded = sum(sizes[:expanded_depth])
-        work_limits.append(expanded + expanded * extra / native)
-        layer_limits.append(expanded_depth + int(expanded_depth * extra / native))
-    work_limit = min(work_limits)
-    layer_limit = min(_PILOT_DEPTH, *layer_limits)
-    expanded = 0
-    for source, parents in enumerate(sizes[:layer_limit]):
-        expanded += parents
-        if expanded > work_limit:
-            return max(depth, source)
-    return max(depth, min(len(sizes), layer_limit))
+        prices[key] = (wall, native, observed)
+    best = depth
+    for target in range(depth + 1, min(_PILOT_DEPTH, len(sizes)) + 1):
+        cost = {key: wall + native * max(0., target / observed - 1,
+                                          curve[target] / curve[observed] - 1)
+                for key, (wall, native, observed) in prices.items()}
+        total = fsum(cost.values())
+        if not total or total > seconds:
+            break
+        best = target
+        if schedule is not None:
+            schedule.update({key: seconds * (value / total) for key, value in cost.items()})
+    return best
 
 
 def _cold_price(attempts):
@@ -8232,8 +8234,10 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                                                       max_seconds_per_new_trial=limit)
     if (has_certified_extension and len(finalists) > 1 and final_depth == pilot_depth
             and screening.get("scope") == "MATCHED_PREFIX"):
+        scheduled = {}
         final_depth = _certified_final_depth(
             pilot_layer_sizes, final_depth, finalists, screening["attempts"], deadline - monotonic(),
+            schedule=scheduled,
         )
         screening["certified_screen_depth"] = screen_depth
         screening["certified_coverage_ceiling"] = final_depth
@@ -8257,6 +8261,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 screening["certified_coverage_ceiling"] = price["coverage_ceiling"]
             screening["certified_replay"] = price or dict(probe=False, reason="NO_MATCHED_REPLAY_PRICE")
             final_depth = price["depth"] if price and price["probe"] else screen_depth
+            scheduled = price["launch_budgets"] if price and price["probe"] else {}
+        if scheduled and final_depth > screen_depth:
+            options["wave_budgets"] = scheduled
         screening["certified_final_depth"] = final_depth
     # A short screening slot can expire before any alternate finishes.
     # Preserve the original external stop as the comparison anchor. Only
