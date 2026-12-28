@@ -3,7 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
-from math import factorial, isfinite, prod
+from math import factorial, gcd, isfinite, prod
 from random import Random
 from time import monotonic
 
@@ -79,6 +79,61 @@ def _balanced_interval_owner(rank, domain, world):
     return larger + (rank - boundary) // rows
 
 
+def _cyclic_differences(matrix, shift, linear, q, world, check):
+    """Full-box multiplicities of (rank(child)-rank(parent)) mod world.
+
+    Condition on every input digit whose own rank summand can change.
+    Other digits cancel from the difference. If their linear map onto
+    dependent outputs is surjective, those outputs are jointly uniform,
+    independently of the conditioned digits. Unit pivots suffice even
+    without assuming a prime radix. Return None when the proof fails.
+    """
+    places = [pow(q, i, world) for i in range(len(matrix))]
+    active = {i for i, weight in enumerate(places) if weight and (linear[i] or shift[i])}
+    free = [j for j in range(len(matrix)) if j not in active]
+    dependent = [i for i in sorted(active) if linear[i]]
+    if len(dependent) > len(free):
+        return None
+    basis = {}
+    for i in dependent:
+        if check:
+            check()
+        row = [matrix[i][j] for j in free]
+        for pivot, v in basis.items():
+            if row[pivot]:
+                row = [(a-row[pivot]*b) % q for a, b in zip(row, v)]
+        k = next((j for j, x in enumerate(row) if gcd(x, q) == 1), None)
+        if k is None:
+            return None
+        inverse = pow(row[k], -1, q)
+        basis[k] = [(x*inverse) % q for x in row]
+
+    # Count the free fibers once. An independent output consumes one
+    # factor q of multiplicity. Never iterate over a large field.
+    residues = {0: q ** (len(free)-len(dependent))}
+    def add(distribution):
+        updated = Counter()
+        for before, count in residues.items():
+            if check:
+                check()
+            for delta, weight in distribution:
+                updated[(before + delta) % world] += count * weight
+        return updated
+
+    for i in sorted(active):
+        place = places[i]
+        if linear[i]:
+            period = world // gcd(world, place)
+            count, extra = divmod(q, period)
+            for direction in (-1, 1):
+                residues = add([(direction * place * j, count + (j < extra))
+                                for j in range(min(q, period))])
+        else:
+            change = shift[i]
+            residues = add(((place * change, q-change), (place * (change-q), change)))
+    return residues
+
+
 def affine_owner_bounds(certificate, world, *, rank_nodes=None, check=None):
     """Bound logical crossings over one expansion of the certified address space.
 
@@ -105,7 +160,7 @@ def affine_owner_bounds(certificate, world, *, rank_nodes=None, check=None):
                 and None not in rank_nodes else ())
     remote = bool(topology and len(set(topology)) > 1)
     same_node = {}
-    cyclic_lower = node_lower = interval_upper = 0
+    cyclic_lower = cyclic_upper = node_lower = interval_upper = 0
     for matrix, delta in zip(maps, shifts, strict=True):
         if check:
             check()
@@ -136,23 +191,11 @@ def affine_owner_bounds(certificate, world, *, rank_nodes=None, check=None):
         split = len({cut // width for cut in cuts if cut % width}) if residual else 0
         interval_upper += min(domain, shifted + split * width)
 
-        # A pure digit translation has two possible integer differences
-        # per digit (wrap or no wrap). Convolve their exact multiplicities
-        # modulo the number of owners. A dependent row with zero weight
-        # modulo world cannot affect the cyclic owner. For other dependent
-        # rows use zero as the safe lower bound for this whole generator.
-        residues = {0: 1}
-        place = 1
-        for dependent, shift in zip(linear, delta, strict=True):
-            if dependent and place:
-                residues = {}
-                break
-            next_counts = Counter()
-            for before, count in residues.items():
-                next_counts[(before + place * shift) % world] += count * (q - shift)
-                if shift:
-                    next_counts[(before + place * (shift - q)) % world] += count * shift
-            residues, place = next_counts, place * q % world
+        residues = _cyclic_differences(matrix, delta, linear, q, world, check)
+        if residues is None:
+            cyclic_upper += domain
+            continue
+        cyclic_upper += domain - residues.get(0, 0)
         for displacement, count in residues.items():
             if not displacement:
                 continue
@@ -166,7 +209,7 @@ def affine_owner_bounds(certificate, world, *, rank_nodes=None, check=None):
                         if node == topology[(src + displacement) % world])
                 node_lower += max(0, count - same_node[displacement])
     return dict(scope="FULL_COORDINATE_DOMAIN", domain=domain, world=world,
-                labelled_arcs=domain * len(maps), cyclic_crossings_lower=cyclic_lower,
+                labelled_arcs=domain * len(maps), cyclic_crossings_lower=cyclic_lower, cyclic_crossings_upper=cyclic_upper,
                 interval_crossings_upper=interval_upper, cyclic_node_crossings_lower=node_lower if remote else None,
                 topology_checked=bool(topology), qualifies=interval_upper < cyclic_lower
                 and (not remote or interval_upper <= node_lower))

@@ -224,6 +224,45 @@ def _prefer_replay_bounds(tied):
             if not any(other != cost and all(a <= b for a, b in zip(other, cost)) for other in costs)]
 
 
+def _prefer_cyclic_volume(tied, recipes, deadline):
+    """Break an equal-value tie only on proved full-replay edge volume.
+
+    The cyclic owner is the rank residue. Replaying a complete certified
+    box expands every input once. No throughput or link price is implied.
+    Keep overlapping bounds and all candidates in the next decision.
+    """
+    from time import monotonic
+    from .owner_layout_evidence import affine_owner_bounds
+
+    if len(tied) < 2 or len({item[4]["control"] for item in tied}) != 1:
+        return tied
+
+    def check():
+        if monotonic() >= deadline:
+            raise TimeoutError
+
+    bounds = []
+    for _, _, key, parent, charge in tied:
+        cert = recipes[key].get("coordinate_certificate") or {}
+        owners = recipes[key].get("logical_owners") or ()
+        if (not owners or cert.get("domain") != parent.get("certified_reachable_states")
+                or not parent.get("certified_reachable_states")
+                or (cert.get("layout") or {}).get("schema") not in (1, 2)
+                or tuple(owners) != tuple((recipes.get(charge["control"]) or {}).get("logical_owners") or ())):
+            return tied
+        try:
+            proof = affine_owner_bounds(cert, len(owners), check=check)
+        except TimeoutError:
+            return tied
+        if not proof:
+            return tied
+        low, high = proof["cyclic_crossings_lower"], proof["cyclic_crossings_upper"]
+        charge["full_replay_cyclic_crossings"] = [low, high]
+        bounds.append((low, high))
+    best_upper = min(high for _, high in bounds)
+    return [item for item, (low, _) in zip(tied, bounds) if low <= best_upper]
+
+
 def next_layout(evidence, candidates, observed, leader, stamps, budget, *, replay=False):
     """Reprice every ready branch of the actual layout dependency graph.
 
@@ -231,8 +270,10 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
     Losing to a parent does not invalidate the prefix as a control. A timed
     cohort replay has already paid for its entire dependency chain.
     """
+    from time import monotonic
     from .memory_admission import DENSE_LAYOUT_CONTROLS
 
+    started = monotonic()
     recipes = evidence["dense_plan_recipes"]
     best = leader["candidate"]
     domain = leader["fixed_domain"]["domain"]
@@ -281,6 +322,10 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
     if finite:
         tied = finite
     tied = _prefer_replay_bounds(tied)
+    # Do not spend more on ordering than the modeled value of this probe.
+    tied = _prefer_cyclic_volume(tied, recipes, min(started + budget, monotonic() + margin))
+    if monotonic() - started >= budget:
+        return None
     chosen = min(tied, key=lambda x: x[1]) if all(x[1] is not None for x in tied) else tied[0]
     chosen[4]["purchased"] = True
     return chosen[2], chosen[3]

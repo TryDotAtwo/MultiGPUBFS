@@ -708,3 +708,44 @@ def test_resident_probe_declines_unrecoverable_production_restart():
     result = layout_probe_value(sizes, times, sum(sizes) + 1, 20000., 1e6,
                                 incumbent_stamps=times, incumbent_wall=1112.)
     assert not result["probe"] and result["reason"] == "RESTART_CANNOT_PAY"
+
+
+
+def test_cyclic_full_box_and_next_probe():
+    from itertools import product
+    from multigpubfs.owner_layout_evidence import affine_owner_bounds
+    from multigpubfs.resident_route import _prefer_cyclic_volume
+
+    q, world = 3, 5
+    unit = [[int(i == j) for j in range(4)] for i in range(4)]
+    m = [row[:] for row in unit]
+    m[0][2] = m[1][2] = m[1][3] = 1
+    cert = dict(prime=q, domain=q**4, layout={"schema": 2},
+                move_linear=[m, unit, m],
+                move_deltas=[[1, 2, 0, 0], [0, 1, 0, 2], [1, 2, 0, 0]])
+
+    def owner(x):
+        return sum(a*q**i for i, a in enumerate(x)) % world
+
+    expected = 0
+    for x in product(range(q), repeat=4):
+        for matrix, bias in zip(cert["move_linear"], cert["move_deltas"]):
+            y = [(sum(a*b for a, b in zip(row, x)) + c) % q
+                 for row, c in zip(matrix, bias)]
+            expected += owner(x) != owner(y)
+    proof = affine_owner_bounds(cert, world)
+    assert proof["cyclic_crossings_lower"] == proof["cyclic_crossings_upper"] == expected
+
+    parent = {}
+    ties = [(1, 1, k, parent, {"control": "base"}) for k in ("a", "b")]
+    recipes = {k: dict(logical_owners=list(range(world))) for k in ("base", "a", "b")}
+    recipes["a"]["coordinate_certificate"] = cert
+    recipes["b"]["coordinate_certificate"] = dict(cert, move_linear=[unit]*3,
+                                                    move_deltas=[[0]*4]*3)
+    assert _prefer_cyclic_volume(ties, recipes, float("inf")) == ties
+    parent["certified_reachable_states"] = q**4
+    assert _prefer_cyclic_volume(ties, recipes, float("inf")) == [ties[1]]
+    m[1][3] = 0
+    unknown = affine_owner_bounds(dict(cert, move_linear=[m], move_deltas=[[0]*4]), world)
+    assert unknown["cyclic_crossings_lower"] == 0
+    assert unknown["cyclic_crossings_upper"] == q**4
