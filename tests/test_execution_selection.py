@@ -587,6 +587,14 @@ def test_resident_coordinate_planes_require_full_allocation_on_every_rank():
     report = dict(world=2, segment_memory_by_rank=ranks)
     proof = _fixed_coordinate_planes(report, phase)
     assert proof["owners"] == [1, 0]
+    for layout in (dict(schema=1, owner_axes=[0], execution_status="NATIVE_EXPLICIT_LAYOUT_V1"),
+                   dict(schema=2, owner_axes=[], owner_world=2, owner_mode="cyclic_rank",
+                        execution_status="NATIVE_CYCLIC_LAYOUT_V2")):
+        transformed = dict(phase, layout_request_digest="verified", shape=[{}, {}],
+                           certificate=dict(domain=domain, prime=2, layout=layout))
+        assert _fixed_coordinate_planes(report, transformed) == proof
+        layout["owner_axes"] = [1]
+        assert _fixed_coordinate_planes(report, transformed) is None
     trial = dict(candidate="dense", fixed_domain=proof, scope="MATCHED_PREFIX", layer_sizes=[1, 28])
     choice, selection = _retain_fixed_capacity("current", dict(attempts=[trial]), {"dense": domain})
     assert choice == "dense" and selection["speed_status"] == "UNVERIFIED"

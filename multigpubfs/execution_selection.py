@@ -1307,8 +1307,28 @@ def _fixed_coordinate_planes(report, phase):
     layout = shape[0].get("layout", "cyclic") if shape else "cyclic"
     if phase.get("layout_request_digest"):
         proof = phase["certificate"].get("layout") or {}
-        if (layout != "mixed-rank-interval" or proof.get("schema") != 3
-                or proof.get("owner_world") != len(ranks) or proof.get("owner_mode") != "interval_rank"):
+        # The phase binds each native rank to the requested algebra.
+        # Match the ownership ABI independently of the actual plane sizes.
+        schema = proof.get("schema")
+        if type(schema) is not int or len(shape) != len(ranks):
+            return None
+        if schema == 1:
+            prime = phase["certificate"].get("prime")
+            axes = proof.get("owner_axes")
+            if (layout != "cyclic" or proof.get("execution_status") != "NATIVE_EXPLICIT_LAYOUT_V1"
+                    or type(prime) is not int or prime < 2 or not isinstance(axes, list)
+                    or axes != list(range(len(axes))) or prime ** len(axes) != len(ranks)):
+                return None
+        elif schema in (2, 3):
+            interval = schema == 3
+            if (layout != ("mixed-rank-interval" if interval else "cyclic")
+                    or proof.get("owner_mode") != ("interval_rank" if interval else "cyclic_rank")
+                    or proof.get("execution_status") != ("NATIVE_INTERVAL_LAYOUT_V3" if interval
+                                                         else "NATIVE_CYCLIC_LAYOUT_V2")
+                    or proof.get("owner_axes") != [] or type(proof.get("owner_world")) is not int
+                    or proof["owner_world"] != len(ranks)):
+                return None
+        else:
             return None
     if layout != "cyclic" and (layout != "mixed-rank-interval"
                                or phase["generation"] != "compact-mixed" or len(shape) != len(ranks)):
@@ -4617,7 +4637,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     work_proof["certified_reachable_states"] = count
                     for prior in reports.values():
                         prior.update(work_proof)
-            if affine_proof_pending and reports and not work_proof and not complete:
+            if affine_proof_pending and (reports or resident_rows) and not work_proof and not complete:
                 # Spend proof time only once there are measured alternatives.
                 # The canonical and conjugate programs describe one graph.
                 affine_proof_pending = False
@@ -4643,8 +4663,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     evidence["affine_reachability"] = dict(candidate=key, states=exact,
                                                            proof="TRIANGULAR_STABILIZER_TRANSLATIONS")
                     work_proof["certified_reachable_states"] = exact
-                    for prior in reports.values():
-                        prior.update(work_proof)
+                    for measured in (reports, resident_rows):
+                        for prior in measured.values():
+                            prior.update(work_proof)
                     break
             attempt.update(work_proof)
             allocation = report.get("orbit_full_domain_allocation")
