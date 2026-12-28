@@ -6858,3 +6858,30 @@ def test_resident_probe_needs_reachability_and_each_rank_floor():
     assert propose()["candidate"] == "a"
     live[1]["free_bytes"] = winner["arena_floor_bytes_by_rank"][1] - 1
     assert propose() is None
+
+
+def test_internal_resident_opener_keeps_adaptive_screen_and_retained_result(monkeypatch):
+    from multigpubfs import execution_selection as selection
+
+    graph = _binary_graph()
+    def launch(*args, **kwargs):
+        raise AssertionError("unexpected native launch")
+    launch.rotation_choices = {"a": dict(mode="dense", rotation_full_domain=True, rank_domain=120,
+        n=5, rotation_moves=[(), ()], rotation_shifts=1)}
+    class Screen(Exception):
+        pass
+    def compare(*args, **kw):
+        raise Screen(kw)
+    monkeypatch.setattr(selection, "_compare_execution", compare)
+    for pinned in (None, "b"):
+        with pytest.raises(Screen) as caught:
+            choose_execution(graph, ("current", "a", "b", "c", "d"), "balanced",
+                             monotonic()+30, launch, first_probe=pinned, fixed_orbits=("a",),
+                             reference_prefix=dict(layer_sizes=[1, 1, 2, 4], stop="LIMIT"),
+                             reference_storage={"optimistic_rows": 100},
+                             capacity_inventory=[dict(free_bytes=10000)],
+                             dense_domains={"b": 120}, capture_counts=object(), retained_counts=object())
+        options = caught.value.args[0]
+        assert options["first_probe"] == (pinned or "a")
+        assert options["adaptive_cold_screen"] is (pinned is None)
+        assert options["ready_counts"] is not None

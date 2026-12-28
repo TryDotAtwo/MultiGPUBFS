@@ -3979,6 +3979,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     basis_leaves = {}
     owner_leaves = {}
     followups = {}
+    # The opener has already been ordered. A cold screen must still price
+    # optional controls, changes of depth and the remaining launch budget.
+    # Pinned comparisons never enable adaptive_cold_screen.
+    if adaptive_cold_screen:
+        first_probe = None
     if (preset == "balanced" and not save_all_states and not admitted_fallback and not first_probe
             and not pressure_screen and not product_screen and not route_batch and not fixed_trial):
         dependencies = _comparison_controls(candidates, excluded=excluded)
@@ -6998,7 +7003,7 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, allow_route
             options.get("capacity_inventory"), options.get("reference_storage"),
             _comparison_controls(candidates, excluded=options.get("excluded")))
         if proposal:
-            options["first_probe"] = proposal["candidate"]
+            options["opening_probe"] = proposal["candidate"]
     selected, evidence = _choose_execution_rounds(graph, candidates, preset, deadline, launch, **options)
     if proposal:
         evidence["resident_probe_proposal"] = proposal
@@ -7016,13 +7021,19 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
                      capture_archive=None, capture_counts=None, direct_enumerated=False, reference_prefix=None,
                      fixed_orbits=(), capacity_inventory=None, local_orbits=(), retained_counts=None,
-                     reference_storage=None, hash_stop_supported=False):
+                     reference_storage=None, hash_stop_supported=False, opening_probe=None):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     # Screening can defer a smaller certified representation. Only
     # admitted candidates in the original portfolio veto the shortcut.
     domain_floor = min((n for k, n in (dense_domains or {}).items()
                         if k in candidates and type(n) is int and n > 0), default=None)
+    # The internally proposed opener is a scheduling suggestion only.
+    # Keep the ordinary comparison controls and a caller's pinned probe.
+    if first_probe is None and opening_probe in candidates:
+        first_probe = opening_probe
+    else:
+        opening_probe = None
     options = dict(first_probe=first_probe, dense_domains=dense_domains, dense_recipes=dense_recipes,
                    portfolio_domain_floor=domain_floor,
                    fallback=fallback, excluded=excluded, admitted_fallback=admitted_fallback,
@@ -7148,11 +7159,15 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         retained_screen=retained_screen,
         early_arenas=() if product_screen else early_arenas,
         adaptive_cold_screen=(preset == "balanced" and not save_all_states and not has_certified_extension
-                              and not product_screen and first_probe not in candidates),
+                              and not product_screen and (opening_probe is not None or first_probe not in candidates)),
         pilot_depth=screen_depth, product_screen=product_screen, adaptive_layout_screen=(
             adaptive_layout_screen and not has_certified_extension and first_probe not in candidates
         ), **options,
     )
+    if opening_probe is not None:
+        # A preferred first sample cannot dictate the production replay.
+        first_probe = options["first_probe"] = None
+        screening["opening_probe"] = opening_probe
     if screening.get("screen_plan") is not None:
         screening["screen_plan"].update(
             depth_basis=("CALLER_CERTIFIED" if has_certified_extension else
