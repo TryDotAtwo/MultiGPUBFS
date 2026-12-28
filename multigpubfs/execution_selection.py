@@ -7099,7 +7099,7 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
                           seconds=initial_seconds + (monotonic() - start))
 
 
-def _resident_probe(candidates, requests, inventory, storage, controls):
+def _resident_probe(candidates, requests, inventory, storage, controls, *, placements=None):
     """Price a first *measurement*, never certify an allocation or reject HASH.
 
     A full append-only history cannot fit above optimistic_rows. Rolling
@@ -7116,6 +7116,10 @@ def _resident_probe(candidates, requests, inventory, storage, controls):
         if type(free) is not int or type(reserve) is not int or not 0 <= reserve < free:
             return None
         budgets.append(free - reserve)
+    initial = tuple(row.get("device") for row in inventory)
+    by_device = dict(zip(initial, budgets))
+    pressure_by_key = {}
+    placement_by_key = {}
     proposals = []
     for key in candidates:
         spec = requests.get(key) or {}
@@ -7128,13 +7132,21 @@ def _resident_probe(candidates, requests, inventory, storage, controls):
                 or domain <= storage["optimistic_rows"] or bits not in _ORBIT_MODES
                 or not moves or type(local) is not int or not 0 < local <= len(moves)):
             continue
-        rings, world = domain // period, len(budgets)
+        devices = tuple((placements or {}).get(key, initial))
+        if devices != initial and (not devices or None in initial or len(by_device) != len(initial)
+                                   or not set(devices) <= by_device.keys()):
+            # No headroom inference for GPUs absent from this inventory.
+            continue
+        capacity = budgets if devices == initial else [by_device[d] for d in devices]
+        rings, world = domain // period, len(capacity)
         planes, slots = (3, 32) if bits == 3 else (1, 32 // (3 if bits == "packed3" else bits))
         floors = []
         for rank in range(world):
             states = ((rank + 1) * rings // world - rank * rings // world) * period
             floors.append(_resident_floor(4 * planes * ((states + slots - 1) // slots), states))
-        if all(n <= budget for n, budget in zip(floors, budgets)):
+        if all(n <= budget for n, budget in zip(floors, capacity)):
+            pressure_by_key[key] = capacity
+            placement_by_key[key] = devices
             proposals.append(dict(candidate=key, domain=domain, arena_floor_bytes_by_rank=floors,
                                   off_ring_edges=domain * (len(moves) - local),
                                   append_only_row_ceiling=storage["optimistic_rows"]))
@@ -7152,6 +7164,8 @@ def _resident_probe(candidates, requests, inventory, storage, controls):
         k = row["candidate"]
         spec = requests[k]
         features = rotation_factors(spec) or {}
+        if features and placements:
+            features["devices"] = placement_by_key[k]
         axes = keys[k] = {}
         for name, value in features.items():
             fixed = tuple((axis, repr(v)) for axis, v in features.items() if axis != name)
@@ -7163,7 +7177,7 @@ def _resident_probe(candidates, requests, inventory, storage, controls):
         axes = keys[row["candidate"]]
         isolated = sorted(name for name, group in axes.items() if len(buckets[group]) > 1)
         pressure = max(Fraction(size, available) for size, available in
-                       zip(row["arena_floor_bytes_by_rank"], budgets))
+                       zip(row["arena_floor_bytes_by_rank"], pressure_by_key[row["candidate"]]))
         row.update(isolatable_axes=isolated, peak_floor_fraction=float(pressure),
                    design="COLD_MATCHED_AXES_THEN_MEMORY_HEADROOM")
         # No timing prior. Equal designs retain catalogue order.
@@ -7179,10 +7193,14 @@ def choose_execution(graph, candidates, preset, deadline, launch, *, allow_route
             and options.get("capture_counts") is not None and options.get("retained_counts") is not None
             and options.get("fixed_orbits") and getattr(launch, "rotation_choices", None)):
         candidates = tuple(candidates)
+        placements = {k: group[1] for k, group in getattr(launch, "cost_groups", {}).items()
+                      if k in getattr(launch, "placement_sources", {})}
+        requests = dict(launch.rotation_choices)
+        requests.update({k: spec for k, spec in getattr(launch, "live_rotations", {}).items() if k in placements})
         proposal = _resident_probe(
-            [k for k in candidates if k in options["fixed_orbits"]], launch.rotation_choices,
+            [k for k in candidates if k in options["fixed_orbits"]], requests,
             options.get("capacity_inventory"), options.get("reference_storage"),
-            _comparison_controls(candidates, excluded=options.get("excluded")))
+            _comparison_controls(candidates, excluded=options.get("excluded")), placements=placements)
         if proposal:
             options["opening_probe"] = proposal["candidate"]
     selected, evidence = _choose_execution_rounds(graph, candidates, preset, deadline, launch, **options)

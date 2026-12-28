@@ -7009,3 +7009,17 @@ def test_optional_placement_preserves_measured_control_complete_replay():
     assert window["replay_candidates"] == ["base", "control"]
     assert window["available_seconds"] == 3.
     assert _placement_window("base", "new", list(rows), controls, rows, 5.)["available_seconds"] == 0.
+
+
+def test_cold_probe_uses_each_placement_inventory_in_rank_order():
+    from multigpubfs.execution_selection import _resident_probe
+
+    spec = dict(mode="dense", rotation_full_domain=True, rank_domain=120, n=5,
+                rotation_moves=[(), (), ()], rotation_shifts=1, rank_layout="layout",
+                coordinates=[0, 1], orbit_storage_bits=3)
+    live = [dict(device=7, free_bytes=1), dict(device=4, free_bytes=10000)]
+    requests = dict.fromkeys(("initial", "unknown", "fitting"), spec)
+    proposal = _resident_probe(requests, requests, live, {"optimistic_rows": 100}, {},
+                               placements={"unknown": (3,), "fitting": (4,)})
+    assert proposal["candidate"] == "fitting"
+    assert len(proposal["arena_floor_bytes_by_rank"]) == 1
