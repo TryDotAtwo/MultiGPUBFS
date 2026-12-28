@@ -343,11 +343,9 @@ def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, lau
     horizons = {"frontier": frontier, "growth": growth}
     if domain is not None:
         horizons.update(growth=min(growth, domain-expanded), box=domain-expanded)
-    estimates = {}
-    for name, states in horizons.items():
+    def forecast(states, levels, *, detailed=False):
         # A serial layer clock and an input-rate clock bracket nonnegative
         # mixtures at unchanged pace. Refit both after the phase boundary.
-        levels = (states+frontier-1)//frontier
         cases = {}
         for unit, cut, exposure, upcoming in (("input", input_cut, work, states),
                 ("layer", time_cut, (time_cut, depth-time_cut), levels)):
@@ -373,18 +371,51 @@ def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, lau
                     if not isfinite(expected):
                         return None
                     losses.append((min(budget, replay+expected), key))
+                if detailed:
+                    cases[unit+"_"+policy] = {key: loss for loss, key in losses}
+                    continue
                 best, key = min(losses, key=lambda x: x[0])
                 cases[unit+"_"+policy] = dict(anchor=key, expected_seconds=best,
                     net_if_free_kernel=best-startup-charge, net_if_free_run=best-charge)
+        return cases
+
+    estimates = {}
+    for name, states in horizons.items():
+        cases = forecast(states, (states+frontier-1)//frontier)
+        if cases is None:
+            return None
         estimates[name] = cases
     # A breadth-only experiment has to repay its own wall. Even the
     # largest optimistic gain for the known work fails this test. If a
     # longer phase would reverse it, seek deeper evidence in the next
     # trial instead of assuming the unobserved tail is either full or empty.
     productive = max(v["net_if_free_kernel"] for v in estimates["frontier"].values()) <= 0
+    replay_regret = {}
+    if productive:
+        from .pilot_value import _remaining_work_samples
+
+        # Compare only observed production routes. Unknown programs have
+        # no inferred speed. Normalize prior windows to today's frontier.
+        # Each window has half+1 input layers, possibly shortened by the
+        # domain ceiling. A layer cannot consume more inputs than remain.
+        paths_work = _remaining_work_samples(sizes, domain-expanded if domain else float("inf"))
+        trajectories = [forecast(states, min(half+1, states), detailed=True)
+                        for states in paths_work.values()]
+        if not trajectories or any(sample is None for sample in trajectories):
+            return None
+        # Minimax regret over alternative conditional posterior means:
+        # no invented odds for clock choice, change point or window reuse.
+        replay_regret = dict.fromkeys(eligible, 0.)
+        for model in trajectories[-1]:
+            mean = {key: fsum(sample[model][key] for sample in trajectories)/len(trajectories)
+                    for key in eligible}
+            for losses in (mean, trajectories[-1][model]):
+                best = min(losses.values())
+                for key, loss in losses.items():
+                    replay_regret[key] = max(replay_regret[key], loss-best)
     return dict(model="frontier_option_v1", calibration="UNVERIFIED", decision=(
                     "PRODUCTIVE_PROBE" if productive else "KEEP_SCREEN"),
                 controls=list(eligible), fresh=list(fresh), input_cut=input_cut, time_cut=time_cut, block_work=list(work),
                 input_scenarios=horizons, observed_setup_seconds=startup, price_seconds=charge,
                 launch_prices=prices, launch_paths={k: paths.get(k) for k in fresh},
-                budget_seconds=budget, forecasts=estimates)
+                budget_seconds=budget, forecasts=estimates, replay_regret_seconds=replay_regret)

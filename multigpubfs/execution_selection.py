@@ -7719,10 +7719,18 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and not options.get("first_probe") and not options.get("retry_direct")
             and not options.get("fixed_trial") and not options.get("completed_pilots")
             and not screening.get("joint_delegation_probe") and final_depth is None):
-        # Spend the very next attempt on the same unseen arm. Preserve
-        # every prerequisite, caller limit, and the cold-slot calculation.
-        # A later speed decision still has to match work and controls.
-        arm = promoted["fresh"][0]
+        # Once breadth is uneconomic, price a productive replay instead
+        # of inheriting the next unmeasured catalogue entry. This changes
+        # only launch order, never eligibility or the control obligations.
+        regrets = promoted.get("replay_regret_seconds", {})
+        offered = [k for k in finalists if k in regrets and k in measured
+                   and admission_only_execution_eligible(k) and not controls.get(k)]
+        if offered:
+            arm = min(offered, key=regrets.get)
+            promoted["choice_basis"] = "MINIMAX_POSTERIOR_REPLAY_REGRET"
+        else:
+            arm = promoted["fresh"][0]
+            promoted["choice_basis"] = "NO_INDEPENDENT_MEASURED_REPLAY"
         controls_due = set(_comparison_group(arm, controls))
         if arm in finalists and controls_due <= set(finalists):
             options["first_probe"] = arm

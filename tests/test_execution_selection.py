@@ -6772,7 +6772,7 @@ def test_delta_request_is_bound_to_key_and_every_rank_even_for_tagged_legacy(suf
             _check_affine_delta_receipt(changed, env, 1)
 
 
-def test_one_shot_prices_depth_from_committed_work_and_keeps_the_unseen_arm(tmp_path, monkeypatch):
+def test_one_shot_prices_replay_from_committed_work_without_pricing_unseen_speed(tmp_path, monkeypatch):
     from contextlib import ExitStack
     from hashlib import sha256
     from multigpubfs import execution_selection as selector
@@ -6808,9 +6808,11 @@ def test_one_shot_prices_depth_from_committed_work_and_keeps_the_unseen_arm(tmp_
             capture_counts=pilot.confirm_direct_counts, retained_counts=pilot.can_publish_counts)
         depth = calls[0][1]
         assert depth < cap
-        assert calls == [("current", depth), ("control", depth), ("unknown", cap)]
+        assert calls == [("current", depth), ("control", depth), ("control", cap)]
         purchase = evidence["screening"]["deepen_decision"]
-        assert key == purchase["scheduled"] == "unknown" and purchase["price_seconds"] == pytest.approx(4.02)
+        assert key == purchase["scheduled"] == "control" and purchase["price_seconds"] == pytest.approx(4.02)
+        assert purchase["replay_regret_seconds"]["control"] < purchase["replay_regret_seconds"]["current"]
+        assert "unknown" not in purchase["replay_regret_seconds"]
         assert purchase["input_scenarios"]["frontier"] == _layers(depth)[-1]
         assert pilot.can_publish_counts(evidence)
         assert evidence["status"] == "COMPLETION_FALLBACK_UNVERIFIED"
