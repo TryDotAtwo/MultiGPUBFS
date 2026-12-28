@@ -7303,3 +7303,39 @@ def test_challenger_uses_proof_from_unpriced_arm_and_layer_clock():
     # Same cardinality, only one more newly discovered layer.
     rows[-1]["certified_layer_count"] = 4
     assert quote()["defer"]
+
+
+@pytest.mark.parametrize("second_cost, purchase", [(.25, True), (32., False)])
+def test_remote_schedule_reprices_optional_fourth_corner(monkeypatch, second_cost, purchase):
+    from multigpubfs import execution_selection as selector
+
+    # Isolate the scheduler from the native certificate decoder. The
+    # ordinary intervention model still consumes the measured prefix.
+    recipes = {key: dict(coordinate_codec="one", generation=op, frontier_bits=bits,
+                         route_geometry="requested")
+               for key, op, bits in (("p", "scalar", 3), ("q", "scalar", 2),
+                                     ("r", "packed", 3), ("s", "packed", 2))}
+    template = selector.DENSE_COORDINATE_RECIPES["ranked_dense_affine_cyclic_sparse"]
+    monkeypatch.setattr(selector, "DENSE_COORDINATE_RECIPES", dict.fromkeys(recipes, template))
+    monkeypatch.setattr(selector, "_coordinate_recipe_evidence", lambda *a, **kw: {"domain": 1 << 30})
+    monkeypatch.setattr(selector, "_fixed_coordinate_planes", lambda *a: None)
+    monkeypatch.setattr(selector, "_dense_xor_allocation", lambda *a: None)
+    monkeypatch.setattr(selector, "_rank_geometry", lambda report: [{"rank": 0}, {"rank": 1}])
+    clock, calls = [0.], []
+    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
+
+    def launch(key, target, depth, end):
+        calls.append(key)
+        cost = dict(p=1., q=second_cost, r=.25, s=.01)[key]
+        clock[0] += 4 * cost
+        return dict(_prefix_report(depth, 4 * cost), layer_sizes=[1, 4, 16, 64, 256],
+                    external_trial=len(calls)-1, layer_committed_seconds=[cost*i for i in range(5)])
+
+    _, evidence = selector._compare_execution(
+        _binary_graph(), list(recipes), "balanced", 1000., launch, pilot_depth=4,
+        dense_domains=dict.fromkeys(recipes, 1 << 30), dense_recipes=recipes,
+        reference_prefix=dict(layer_sizes=[1], stop="LIMIT"),
+        pull_cohort=dict(evidence_key="external_launch_schedule", candidates=["p", "q"]))
+    assert calls[:3] == ["p", "q", "r"]
+    assert ("s" in calls) == purchase
+    assert evidence["probe_decisions"][0]["offers"]["s"]["probe"] == purchase

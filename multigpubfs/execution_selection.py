@@ -4069,7 +4069,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         priority = [k for k in order if k in (base, first_orbit)]
         order = list(dict.fromkeys((*priority, "ranked_dense", *order)))
         evidence["orbit_pressure_screen"] = pressure_screen
-    if screen_width or early_arenas:
+    remote_schedule = bool(pull_cohort and not external_admission
+                           and pull_cohort.get("evidence_key") == "external_launch_schedule")
+    if screen_width or early_arenas or remote_schedule:
         screen_controls = _comparison_controls(candidates, excluded=excluded)
     if screen_width:
         evidence["screen_plan"] = dict(first_comparison=screen_width, pilot_depth=depth,
@@ -4139,9 +4141,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     rotations = dict(getattr(launch, "rotation_choices", {}))
     if rotations:
         rotations.update(getattr(launch, "live_rotations", {}))
-    if (screen_width and (recipes or rotations) and preset == "balanced" and not save_all_states
+    if ((screen_width or remote_schedule) and (recipes or rotations) and preset == "balanced" and not save_all_states
             and not admitted_fallback and not first_probe and not pressure_screen
-            and not product_screen and not route_batch and not fixed_trial and not pull_cohort):
+            and not product_screen and not route_batch and not fixed_trial and (not pull_cohort or remote_schedule)):
         from .experiment_design import experiment_values, factors
         factors_by_arm = {k: factors(dict(r, color_control=DENSE_COORDINATE_RECIPES[k].color_control))
                           for k, r in recipes.items()}
@@ -4164,20 +4166,31 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 return finish()
             now = monotonic()
             offer = None
-            if screen_width and not pressure_screen and resident_control is None:
+            # A remote opening reserves its controls, not the ordering of
+            # the optional tail. An intervention needs three measured
+            # corners of a matched rectangle before pricing the fourth.
+            remote_tail = (remote_schedule and factors_by_arm and len(reports) >= 3
+                           and set(priority) <= set(order[:index]))
+            if (screen_width or remote_tail) and not pressure_screen and resident_control is None:
                 # The catalogue bound protects startup before measurements.
                 # A larger unrelated control group cannot force another call
                 # once the actual prefix contains a matched experiment.
-                if (adaptive_cold_screen and index < screen_width and not leading and not pull_cohort
+                if (adaptive_cold_screen and not pull_cohort and index < screen_width and not leading
                         and not fixed_trial and not completed_pilots
                         and _matched_opening(base, order[:index], screen_controls, reports)):
                     evidence["screen_plan"].update(catalogue_width=screen_width, first_comparison=index)
                     screen_width = index
-                offer, stop = _screen_offer(order, index, evidence["attempts"], screen_controls,
-                                            screen_width, deadline - now, set(completed_pilots or ()), preset,
-                                            domains=dense_domains if adaptive_cold_screen else None, stamps=stamps,
-                                            cost_groups=getattr(launch, "cost_groups", None))
-                if (factors_by_arm and index >= screen_width and len(reports) >= 3
+                if remote_tail:
+                    # No separate local final round on this path. Price
+                    # against live time, keeping the ordinary cold schedule
+                    # for arms that lack a matched intervention.
+                    offer, stop = deadline - now, None
+                else:
+                    offer, stop = _screen_offer(order, index, evidence["attempts"], screen_controls,
+                                                screen_width, deadline - now, set(completed_pilots or ()), preset,
+                                                domains=dense_domains if adaptive_cold_screen else None, stamps=stamps,
+                                                cost_groups=getattr(launch, "cost_groups", None))
+                if (factors_by_arm and (remote_tail or index >= screen_width) and len(reports) >= 3
                         and not completed_pilots and not any(r.get("capacity_stop") for r in evidence["attempts"])):
                     # Re-evaluate the optional queue after each new observation.
                     # Never split a pending control group or replace the reference.
@@ -4229,6 +4242,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             # Include model evaluation time in the same deadline.
                             now = monotonic()
                             offer = min(offer, max(0., deadline-now))
+                if remote_tail and forecast is None:
+                    offer = None
                 if (stop is None and forecast is None and adaptive_cold_screen
                         and ready_counts is not None and depth < _PILOT_DEPTH and not cpu_full
                         and not first_probe and not fixed_trial and not product_screen and not pull_cohort
@@ -4280,7 +4295,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 # Unknown cold cost does not make the measured fallback free.
                 if (stop is None and adaptive_cold_screen and not completed_pilots
                         and getattr(launch, "placement_sources", None)
-                        and index >= screen_width and not fixed_trial and not pull_cohort):
+                        and not pull_cohort and index >= screen_width and not fixed_trial):
                     window = _placement_window(base, candidate, order[:index], screen_controls,
                                                reports, deadline - monotonic(), stamps=stamps,
                                                domain=portfolio_domain_floor,
@@ -4346,7 +4361,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     # full share. Return unused time to the remaining plans.
                     if candidate in priority:
                         remaining = [key for key in remaining if key in priority]
-                    else:
+                    elif forecast is None:
                         slots = _cold_pilot_slots(deadline - now, evidence["attempts"])
                         if not slots:
                             attempt["reason"] = "STARTUP_BUDGET"
@@ -6640,43 +6655,41 @@ def _joint_certified_replay(sizes, depth, leader, order, controls, attempts, sec
     return best
 
 
-def _certified_final_depth(sizes, depth, finalists, attempts, seconds, *, schedule=None):
-    """Find the deepest shared prefix whose combined replay fits.
-
-    For each launch charge its own wall and the more expensive of
-    input-linear and barrier-linear extension. Equal fractional slack
-    maximizes the common slowdown all predicted launches can tolerate.
-    """
-    from math import fsum
-    from itertools import accumulate
-
+def _certified_final_depth(sizes, depth, finalists, attempts, seconds):
+    """Estimate a common layer cap, including launch time, from completed pilots."""
     measured = {row["candidate"]: row for row in attempts if row.get("scope") == "MATCHED_PREFIX"
                 and "layer_sizes" in row}
-    curve = (0, *accumulate(sizes))
-    prices = {}
-    for key in finalists:
-        arm = measured.get(key)
+    share = seconds / len(finalists)
+    work_limits = []
+    layer_limits = []
+    for candidate in finalists:
+        arm = measured.get(candidate)
         if arm is None:
             return depth
-        observed = len(arm["layer_sizes"]) - 1
-        if observed < 1 or tuple(arm["layer_sizes"]) != tuple(sizes[:observed + 1]):
+        expanded_depth = len(arm["layer_sizes"]) - 1
+        if expanded_depth < 1 or tuple(arm["layer_sizes"]) != tuple(sizes[:expanded_depth + 1]):
             return depth
-        native, wall = _seconds(arm.get("native_seconds")), _seconds(arm.get("wall_seconds"))
-        if native is None or wall is None or native > wall or curve[observed] <= 0:
+        native = _seconds(arm.get("native_seconds"))
+        wall = _seconds(arm.get("wall_seconds"))
+        if native is None or wall is None:
             return depth
-        prices[key] = (wall, native, observed)
-    best = depth
-    for target in range(depth + 1, min(_PILOT_DEPTH, len(sizes)) + 1):
-        cost = {key: wall + native * max(0., target / observed - 1,
-                                          curve[target] / curve[observed] - 1)
-                for key, (wall, native, observed) in prices.items()}
-        total = fsum(cost.values())
-        if not total or total > seconds:
-            break
-        best = target
-        if schedule is not None:
-            schedule.update({key: seconds * (value / total) for key, value in cost.items()})
-    return best
+        # Replaying the same prefix consumes its observed wall. Price
+        # extra work both per input state and per committed expansion.
+        # A faster extrapolation cannot override the more expensive one.
+        if native > wall:
+            return depth
+        extra = max(0., share - wall)
+        expanded = sum(sizes[:expanded_depth])
+        work_limits.append(expanded + expanded * extra / native)
+        layer_limits.append(expanded_depth + int(expanded_depth * extra / native))
+    work_limit = min(work_limits)
+    layer_limit = min(_PILOT_DEPTH, *layer_limits)
+    expanded = 0
+    for source, parents in enumerate(sizes[:layer_limit]):
+        expanded += parents
+        if expanded > work_limit:
+            return max(depth, source)
+    return max(depth, min(len(sizes), layer_limit))
 
 
 def _cold_price(attempts):
@@ -8212,10 +8225,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                                                       max_seconds_per_new_trial=limit)
     if (has_certified_extension and len(finalists) > 1 and final_depth == pilot_depth
             and screening.get("scope") == "MATCHED_PREFIX"):
-        scheduled = {}
         final_depth = _certified_final_depth(
             pilot_layer_sizes, final_depth, finalists, screening["attempts"], deadline - monotonic(),
-            schedule=scheduled,
         )
         screening["certified_screen_depth"] = screen_depth
         screening["certified_coverage_ceiling"] = final_depth
@@ -8239,9 +8250,6 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 screening["certified_coverage_ceiling"] = price["coverage_ceiling"]
             screening["certified_replay"] = price or dict(probe=False, reason="NO_MATCHED_REPLAY_PRICE")
             final_depth = price["depth"] if price and price["probe"] else screen_depth
-            scheduled = price["launch_budgets"] if price and price["probe"] else {}
-        if scheduled and final_depth > screen_depth:
-            options["wave_budgets"] = scheduled
         screening["certified_final_depth"] = final_depth
     # A short screening slot can expire before any alternate finishes.
     # Preserve the original external stop as the comparison anchor. Only
