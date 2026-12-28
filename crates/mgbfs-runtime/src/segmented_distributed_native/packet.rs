@@ -636,48 +636,44 @@ fn generation_transfer_forecast(
             }
         })
         .collect();
+    let quote = |source: usize, helper: usize| {
+        let cap = peers[source].rows.min(peers[helper].rows);
+        let cap = u64::from(cap).min(counts[source].saturating_sub(1));
+        if cap == 0 || helper_rate[helper] == 0 || rank_time[helper] >= rank_time[source] {
+            return None;
+        }
+        let (startup, wire_row) = link_cost(source, helper)?;
+        let (time, wire, rows) = crate::segmented_strategy::generation_transfer_rows(
+            counts[source],
+            u64::from(measured_rates[source]),
+            rank_time[helper],
+            helper_rate[helper],
+            startup,
+            wire_row,
+            cap,
+        )?;
+        Some((time, wire, rows as u32))
+    };
     let mut by_time: Vec<_> = (0..counts.len()).collect();
     by_time.sort_unstable_by_key(|&rank| (std::cmp::Reverse(rank_time[rank]), rank));
     let mut paired = vec![false; counts.len()];
     let mut transfers = Vec::new();
     let mut pair_peak = 0u128;
     let mut total_wire = 0u128;
-    let mut minimum_wire = u128::MAX;
     let mut best_time = baseline;
     let mut best_count = 0;
     for &source in &by_time {
         if paired[source] {
             continue;
         }
-        let donor_row = u64::from(measured_rates[source]);
-        let source_cap = u64::from(peers[source].rows).min(counts[source].saturating_sub(1));
-        // Future pairs cannot reduce the peak of a pair already selected.
-        if source_cap == 0 || pair_peak >= best_time {
+        if pair_peak.saturating_add(total_wire) >= best_time {
             break;
         }
-        let best = peers
-            .iter()
-            .enumerate()
-            .filter_map(|(helper, peer)| {
-                let cap = source_cap.min(u64::from(peer.rows));
-                if paired[helper]
-                    || rank_time[helper] >= rank_time[source]
-                    || cap == 0
-                    || helper_rate[helper] == 0
-                {
-                    return None;
-                }
-                let (startup, wire_row) = link_cost(source, helper)?;
-                let (time, wire, rows) = crate::segmented_strategy::generation_transfer_rows(
-                    counts[source],
-                    donor_row,
-                    rank_time[helper],
-                    helper_rate[helper],
-                    startup,
-                    wire_row,
-                    cap,
-                )?;
-                Some((time, wire, helper, rows as u32))
+        let best = (0..peers.len())
+            .filter(|&helper| !paired[helper])
+            .filter_map(|helper| {
+                let (time, wire, rows) = quote(source, helper)?;
+                Some((time, wire, helper, rows))
             })
             .min();
         let Some((time, wire, helper, rows)) = best else {
@@ -690,22 +686,34 @@ fn generation_transfer_forecast(
             helper,
             rows,
         });
-        pair_peak = pair_peak.max(time);
+        pair_peak = pair_peak.max(time - wire);
         total_wire += wire;
-        minimum_wire = minimum_wire.min(wire);
         let untouched = by_time
             .iter()
             .find(|&&rank| !paired[rank])
             .map_or(0, |&rank| rank_time[rank]);
         // A pair already pays its own transfer. Charge the other transfers
         // as serialized on a shared link before crediting any overlap.
-        let estimated = untouched.max(pair_peak.saturating_add(total_wire - minimum_wire));
+        let estimated = untouched.max(pair_peak.saturating_add(total_wire));
         if estimated < best_time {
             best_time = estimated;
             best_count = transfers.len();
         }
     }
     transfers.truncate(best_count);
+    if let Some((estimate, pairs)) =
+        crate::segmented_strategy::generation_matching(&rank_time, best_time, quote)
+    {
+        best_time = estimate;
+        transfers = pairs
+            .into_iter()
+            .map(|(source, helper, rows)| GenerationTransfer {
+                source,
+                helper,
+                rows,
+            })
+            .collect();
+    }
     Some(GenerationTransferPlan {
         transfers,
         baseline,

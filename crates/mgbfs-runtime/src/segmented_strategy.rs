@@ -879,6 +879,122 @@ fn generation_link_envelope_covers_packet_and_payload_extremes() {
     }
 }
 
+/// Find the least possible peak ignoring interference between transfers.
+/// At a given peak, every rank above it must donate, and only ranks below
+/// it can help (a helper gains work). This gives a bipartite matching.
+/// Serialization is charged afterwards, before replacing the incumbent.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn generation_matching(
+    times: &[u128],
+    incumbent: u128,
+    quote: impl Fn(usize, usize) -> Option<(u128, u128, u32)>,
+) -> Option<(u128, Vec<(usize, usize, u32)>)> {
+    let n = times.len();
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(times[i]), i));
+    let mut edges = vec![Vec::new(); n];
+    let mut levels = Vec::new();
+    let mut lower = 0;
+    for &i in &order {
+        if times[i] <= lower {
+            break;
+        }
+        for j in 0..n {
+            if times[j] >= incumbent.min(times[i]) {
+                continue;
+            }
+            if let Some((time, wire, rows)) = quote(i, j) {
+                if time < incumbent {
+                    edges[i].push((time, wire, j, rows));
+                    levels.push(time);
+                }
+            }
+        }
+        edges[i].sort_unstable();
+        lower = lower.max(edges[i].first().map_or(times[i], |e| e.0));
+        if lower >= incumbent {
+            return None;
+        }
+        if times[i] < incumbent {
+            levels.push(times[i]);
+        }
+    }
+    levels.retain(|&v| v >= lower);
+    levels.sort_unstable();
+    levels.dedup();
+    let assign = |limit| {
+        let mut owner = vec![None::<usize>; n];
+        let mut selected = vec![None; n];
+        for &root in &order {
+            if times[root] <= limit {
+                break;
+            }
+            let mut queue = std::collections::VecDeque::from([root]);
+            let mut via = vec![None; n];
+            let mut free = 'search: loop {
+                let i = queue.pop_front()?;
+                for &edge in &edges[i] {
+                    let (time, _, j, _) = edge;
+                    if time > limit {
+                        break;
+                    }
+                    if via[j].is_some() {
+                        continue;
+                    }
+                    via[j] = Some((i, edge));
+                    match owner[j] {
+                        Some(next) => queue.push_back(next),
+                        None => break 'search j,
+                    }
+                }
+            };
+            loop {
+                let (i, edge) = via[free]?;
+                owner[free] = Some(i);
+                let Some((_, _, old, _)) = selected[i].replace(edge) else {
+                    break;
+                };
+                free = old;
+            }
+        }
+        Some(selected)
+    };
+    let index = levels.partition_point(|&limit| assign(limit).is_none());
+    let limit = *levels.get(index)?;
+    let selected = assign(limit)?;
+    let mut transfers = Vec::new();
+    let mut total = 0u128;
+    let mut peak = 0;
+    let mut untouched = 0;
+    let mut busy = vec![false; n];
+    for i in order {
+        if let Some((time, wire, j, rows)) = selected[i] {
+            transfers.push((i, j, rows));
+            busy[j] = true;
+            total = total.checked_add(wire)?;
+            peak = peak.max(time.checked_sub(wire)?);
+        } else if !busy[i] {
+            untouched = untouched.max(times[i]);
+        }
+    }
+    let estimate = untouched.max(peak.checked_add(total)?);
+    (estimate < incumbent).then_some((estimate, transfers))
+}
+
+#[cfg(test)]
+#[test]
+fn matching_reassigns_a_shared_helper_and_charges_serial_traffic() {
+    let solve = |wire| {
+        generation_matching(&[100, 100, 0, 0], 100, |i, j| match (i, j) {
+            (0, 2) | (1, 2) => Some((50 + wire, wire, 5)),
+            (0, 3) => Some((60 + wire, wire, 4)),
+            _ => None,
+        })
+    };
+    assert_eq!(solve(5), Some((70, vec![(0, 3, 4), (1, 2, 5)])));
+    assert_eq!(solve(20), None);
+}
+
 /// Estimate a bounded transfer of frontier rows. Both route streams wait for
 /// the parent transfer before generation. Returns pair time, transfer time
 /// and row count in minimization order.
