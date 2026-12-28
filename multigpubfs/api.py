@@ -2548,6 +2548,12 @@ class BfsSession:
                                         candidates = list(candidates)
                                         position = candidates.index(reference) + 1
                                         candidates[position:position] = orbit_placements
+                                        # Share observed start costs only for identical launchers
+                                        # and ordered devices. Keep ABI classification separate.
+                                        probe.cost_groups = {
+                                            name: (path, orbit_placements.get(name, devices))
+                                            for name, path in probe.launch_paths.items()
+                                        }
                                         # The existing cache binds the original worker group.
                                         execution_cache_key = None
                                 selected, execution_selection = choose_execution(

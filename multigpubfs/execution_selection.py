@@ -4096,7 +4096,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     screen_width = index
                 offer, stop = _screen_offer(order, index, evidence["attempts"], screen_controls,
                                             screen_width, deadline - now, set(completed_pilots or ()), preset,
-                                            domains=dense_domains if adaptive_cold_screen else None, stamps=stamps)
+                                            domains=dense_domains if adaptive_cold_screen else None, stamps=stamps,
+                                            cost_groups=getattr(launch, "cost_groups", None))
                 if (factors_by_arm and index >= screen_width and len(reports) >= 3
                         and not completed_pilots and not any(r.get("capacity_stop") for r in evidence["attempts"])):
                     # Re-evaluate the optional queue after each new observation.
@@ -4160,7 +4161,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
 
                         buy = depth_purchase(reports, stamps, anchors, fresh, deadline-now,
                                              domain=portfolio_domain_floor,
-                                             launch_paths=getattr(launch, "launch_paths", None))
+                                             launch_paths=(getattr(launch, "cost_groups", None)
+                                                           or getattr(launch, "launch_paths", None)))
                         now = monotonic()
                         offer = min(offer, max(0., deadline-now))
                         if buy is not None:
@@ -5861,7 +5863,7 @@ def _replay_opportunity(rows, domains, *, winner=None, matched=None, stamps=None
 
 
 def _screen_offer(order, index, attempts, controls, width, seconds, completed, preset, *,
-                  domains=None, stamps=None):
+                  domains=None, stamps=None, cost_groups=None):
     """Charge fresh wall and reserve whole dependent comparisons.
 
     With no price, cover one control-complete comparison symmetrically.
@@ -5870,10 +5872,15 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
     lower bound on that probe's cost, never a measured production rate.
     """
     pending = len(order) - index
-    observed = _cold_price(attempts)
+    comparable = attempts
+    if cost_groups and order[index] in cost_groups:
+        path = cost_groups[order[index]]
+        comparable = [row for row in attempts if cost_groups.get(row["candidate"]) == path]
+    observed = _cold_price(comparable)
     if seconds <= 0.:
         return 0., dict(reason="DEADLINE")
     if index and not observed:
+        # An unobserved placement also reaches this branch.
         # Refusals consume wall time but supply neither a timing witness
         # nor a launch price. Rebuild the next contrast from the live tail.
         # A control and its treatment already form a pair. With a standalone
@@ -5918,8 +5925,18 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
         if opportunity:
             # If even the cheapest fresh cohort cannot pay for itself,
             # reprice individual groups in the ordinary finalist decision.
-            if opportunity["low_wall_seconds"] * len(cohort) >= opportunity["avoidable_seconds"]:
-                return 0., dict(reason="REPRICE_OPTIONAL_GROUPS", group=sorted(cohort), **opportunity)
+            price = opportunity["low_wall_seconds"] * len(cohort)
+            if cost_groups:
+                # An unseen placement has no observed opportunity cost.
+                # Keep the deadline and replay reserve, but do not reject
+                # this cohort using another worker group's launch time.
+                prices = [min((r["wall_seconds"] for r in attempts
+                               if cost_groups.get(r["candidate"]) == cost_groups[k]), default=None)
+                          for k in cohort if k in cost_groups]
+                price = (sum(prices) if len(prices) == len(cohort) and None not in prices else None)
+            if price is not None and price >= opportunity["avoidable_seconds"]:
+                return 0., dict(reason="REPRICE_OPTIONAL_GROUPS", group=sorted(cohort),
+                                cohort_price_seconds=price, **opportunity)
     if not required and (pending > slots or paid_scope):
         return 0., dict(reason="RESERVE_MEASURED_FINAL_ROUND", price_seconds=observed,
                         slots=available, reserve=reserve, group=sorted(cohort))

@@ -6981,3 +6981,17 @@ def test_coordinate_opening_uses_independent_contrasts_not_catalogue_votes(monke
         assert trace["opening_contrasts"]["middle"] == ["bits", "placement"]
     controls["end"] = ["unavailable"]
     assert selection._coordinate_opening(["start", "middle"], list(recipes), domains, recipes) == "start"
+
+
+def test_cold_price_does_not_cross_ordered_gpu_groups():
+    from multigpubfs.execution_selection import _screen_offer
+
+    row = dict(candidate="first", scope="MATCHED_PREFIX", wall_seconds=12.)
+    first = ("library", (0, 1))
+    for path in (("library", (1,)), ("library", (1, 0)), ("rank_workers", (0, 1)), first):
+        offer, stop = _screen_offer(["first", "next"], 1, [row], {}, 1, 10., set(), "balanced",
+                                    cost_groups={"first": first, "next": path})
+        if path == first:
+            assert not offer and stop["reason"] == "RESERVE_MEASURED_FINAL_ROUND"
+        else:
+            assert offer == 10. and stop is None
