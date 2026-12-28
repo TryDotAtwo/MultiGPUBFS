@@ -326,9 +326,7 @@ def _proposal(attempt, inventory, layers, domain):
         bounds.append(dict(available_bytes=available, observed_workspace_bytes=charge,
                            memory_batch=memory, producer_batch=abi, live_batch=rank["queue_batch_ceiling"],
                            active_batch=active))
-    # More parents than all observed rank tiles together proves that
-    # some source needed multiple waves, independently of the owner skew.
-    if limit <= current or max(layers[:-1]) <= sum(b["live_batch"] for b in bounds):
+    if limit <= current:
         return None
     return current, limit, bounds
 
@@ -423,6 +421,18 @@ def _program_choices(evidence):
             for key, other in group.items()
         )
         yield group, delta
+
+
+def _can_reduce_source_waves(layers, live, projected):
+    """Necessary opportunity, not evidence of actual rank imbalance.
+
+    A source can own at most the whole expanded layer. If it could own
+    old + 1 parents, a wider queue could avoid a second wave. Equal
+    aggregate lower bounds cannot rule that out. The terminal layer is
+    not expanded in this comparison.
+    """
+    largest = max(layers[:-1], default=0)
+    return any(old < largest and new > old for old, new in zip(live, projected))
 
 
 def _wave_count(layers, limits):
@@ -651,7 +661,7 @@ def resident_offers(evidence, inventory, budget):
         projected = [r["live_batch"] * size // r["active_batch"] for r in ranks]
         before = _wave_count(layers, live)
         after = _wave_count(layers, projected)
-        if after >= before:
+        if not _can_reduce_source_waves(layers, live, projected):
             return
         ranks = [dict(r, projected_live_batch=b) for r, b in zip(ranks, projected)]
         extra = max(extra, *(r["observed_workspace_bytes"] * (size - r["active_batch"])

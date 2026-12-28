@@ -6942,3 +6942,15 @@ def test_matched_opening_uses_only_actual_comparison_obligations():
     assert not _matched_opening("base", tuple(reports), controls, reports)
     reports["y"] = row
     assert _matched_opening("base", tuple(reports), controls, reports)
+
+
+def test_route_width_opportunity_preserves_skew_at_equal_wave_floors():
+    from multigpubfs.resident_route import _can_reduce_source_waves, _wave_count
+
+    layers = [1, 7, 19]
+    live, wider = [4, 8], [8, 16]
+    assert _wave_count(layers, live) == _wave_count(layers, wider)
+    # A split of 5 + 2 needs two waves before widening and one after.
+    assert _can_reduce_source_waves(layers, live, wider)
+    assert not _can_reduce_source_waves(layers, live, [4, 16])
+    assert not _can_reduce_source_waves([1, 4, 19], live, wider)
