@@ -2463,7 +2463,6 @@ class BfsSession:
                             elif saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
-                                    first_probe=next(iter(probe.live_domains), None) if preset == "balanced" else None,
                                     dense_domains=dense_domains, dense_recipes=dense_recipes,
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,
