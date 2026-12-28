@@ -303,7 +303,34 @@ def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, lau
     It still competes, can provide deeper observations and can finish this
     very call. Never remove it, declare a winner or shorten the caller cap.
     """
-    if (not fresh or not isfinite(budget) or budget <= 0 or len(eligible) < 2
+    if not fresh:
+        return None
+    return _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths)
+
+
+def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
+    """Price execution from scratch after a matched, non-retained prefix.
+
+    The prefix wall includes its own dispatch and setup. Sunk experimental
+    time is already absent from the remaining deadline. Preserve the
+    incumbent on ties and when any required evidence is missing.
+    """
+    if incumbent not in eligible:
+        return None
+    result = _depth_decision(reports, stamps, eligible, (), budget, domain, None)
+    if not result:
+        return None
+    regrets = result["replay_regret_seconds"]
+    selected = min(eligible, key=lambda key: (regrets[key], key != incumbent))
+    return dict(selected=selected, prefix_leader=incumbent, replay_regret_seconds=regrets,
+                budget_seconds=budget, calibration="CONDITIONAL_WINDOW_REPLAY",
+                model="MINIMAX_POSTERIOR_REPLAY_REGRET",
+                prefix_wall_seconds={k: reports[k]["wall_seconds"] for k in eligible},
+                input_cut=result["input_cut"], time_cut=result["time_cut"])
+
+
+def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths):
+    if (not isfinite(budget) or budget <= 0 or len(eligible) < 2
             or len(set(eligible)) != len(eligible)):
         return None
     rows = []
@@ -343,7 +370,7 @@ def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, lau
             return None
         prices[arm] = min(peers) if peers else wall
     charge = fsum(prices.values())
-    if not (0 < charge < budget and 0 <= startup <= wall):
+    if fresh and not (0 < charge < budget and 0 <= startup <= wall):
         return None
     # Over an equal number of next commits, repeat the measured work
     # ratio. It is a scenario, not a claim that depth predicts progress.
@@ -401,7 +428,7 @@ def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, lau
     # trial instead of assuming the unobserved tail is either full or empty.
     productive = max(v["net_if_free_kernel"] for v in estimates["frontier"].values()) <= 0
     replay_regret = {}
-    if productive:
+    if productive or not fresh:
         from .pilot_value import _remaining_work_samples
 
         # Compare only observed production routes. Unknown programs have

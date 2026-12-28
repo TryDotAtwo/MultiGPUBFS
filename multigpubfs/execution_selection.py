@@ -5569,6 +5569,20 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if (key in decision.get("compared_seconds", {}) and ts and len(ts) > last
                         and row.get("layer_sizes", [])[:last + 1] == layers):
                     row["matched_commit_blocks"] = [ts[mid] - ts[0], ts[last] - ts[mid]]
+    if (preset == "balanced" and decision.get("scope") == "MATCHED_PREFIX"
+            and decision.get("status") == "MEASURED" and not save_all_states and not admitted_fallback
+            and getattr(launch, "placement_sources", None)):
+        keys = decision["compared_candidates"]
+        # A paid prefix is not a retained traversal. Switch only between
+        # already admitted independent launches on the identical work.
+        if (any(k in launch.placement_sources for k in keys)
+                and all(admission_only_execution_eligible(k) and k in reports for k in keys)):
+            from .experiment_design import replay_choice
+            replay = replay_choice(reports, stamps, keys, selected, deadline - monotonic(),
+                                   domain=portfolio_domain_floor)
+            if replay:
+                decision["production_replay"] = replay
+                selected = decision["balanced_reference"] = replay["selected"]
     if admitted_fallback and decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE"}:
         decision.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
     if decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE", "ADMISSION_ONLY_UNVERIFIED"}:

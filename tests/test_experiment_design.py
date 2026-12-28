@@ -115,3 +115,20 @@ def test_depth_purchase_prices_only_the_pending_dispatch_path():
     assert price()["price_seconds"] == 1.
     paths["new"] = "unseen"
     assert price() is None
+
+
+def test_replay_prices_setup_and_can_switch_with_remaining_work():
+    from multigpubfs.experiment_design import replay_choice
+
+    times = {"quick_start": [0., 1., 2.], "quick_kernel": [0., .01, .02]}
+    rows = {k: dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                    layer_sizes=[1, 1, 1], wall_seconds=wall)
+            for k, wall in (("quick_start", 2.), ("quick_kernel", 20.))}
+    def choose():
+        return replay_choice(rows, times, list(rows), "quick_kernel", 1000.)
+    assert choose()["selected"] == "quick_start"
+    for row in rows.values():
+        row["layer_sizes"] = [1, 100, 10000]
+    assert choose()["selected"] == "quick_kernel"
+    rows["quick_kernel"]["reason"] = "TIME_LIMIT"
+    assert choose() is None
