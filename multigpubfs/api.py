@@ -1315,7 +1315,7 @@ class BfsSession:
                     catalog=catalog, save_all_states=save_all_states, archive_volumes=archive_volumes,
                     required_count=self._gpus,
                     free_placement=(self._devices is None and self._tune == "auto"
-                                    and self._observe_local_devices is None and not explicit_frontier_environment(env)),
+                                    and not explicit_frontier_environment(env)),
                 )
                 if recipe is not None and (profile_status or {}).get("selected_local_devices"):
                     devices = tuple(profile_status["selected_local_devices"])
@@ -1327,6 +1327,8 @@ class BfsSession:
                         raise RuntimeError("INVALID_REGISTRY_SUBGROUP")
                     by_device = {row["device"]: row for row in inventory}
                     inventory = [by_device[d] for d in devices]
+                    if self._observe_local_devices is not None:
+                        self._observe_local_devices(devices, env)
 
             from .execution_selection import automatic_selection_seconds, portfolio_response_deadline
 
@@ -1604,6 +1606,8 @@ class BfsSession:
                                           refused_devices=list(devices), restored_devices=list(original_devices),
                                           evidence_sha256=profile_status.get("evidence_sha256"))
                     devices = original_devices
+                    if self._observe_local_devices is not None:
+                        self._observe_local_devices(devices, env)
                     inventory = startup_control(self._live_inventory, native, devices, env)
                     recipe = None
                 else:

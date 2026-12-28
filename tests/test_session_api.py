@@ -3654,6 +3654,9 @@ def test_subgroup_refusal_restores_original_devices_and_fresh_inventory(tmp_path
     monkeypatch.setattr(api.BfsSession, "_memory_policy", policy)
     monkeypatch.setattr(api, "run_graph", refuse)
     with open_session(output_root=tmp_path, profile_registry="fixture", gpus=count) as session:
+        placements = []
+        session._observe_local_devices = lambda devices, env: placements.append(tuple(devices))
         with pytest.raises(Restored):
             session.bfs(graph, max_seconds=60)
+    assert placements == [(0, 1, 2), placement, (0, 1, 2)]
     assert snapshots == [(0, 1, 2), (0, 1, 2)]

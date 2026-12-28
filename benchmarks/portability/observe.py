@@ -467,14 +467,16 @@ def measure(args):
                 record(path, observation, checkpoint)
                 from contextlib import ExitStack
                 observed = []
+                sampled_devices = []
                 with ExitStack() as monitoring:
                     peak = {}
 
                     def sample(selected, env):
                         nonlocal peak
-                        if not observed:
-                            observed.extend(selected)
+                        if not sampled_devices:
+                            sampled_devices.extend(selected)
                             peak = monitoring.enter_context(sample_local_peak(tuple(selected), env))
+                        observed[:] = selected
 
                     if hasattr(session, "_observe_local_devices"):
                         session._observe_local_devices = sample
@@ -496,6 +498,15 @@ def measure(args):
                         observation.update(bfs_start_s=launch-started, bfs_end_s=ready-started,
                                            api_s=ready-launch, total_s=ready-started, before_bfs_s=launch-started)
                 record(path, observation, checkpoint)
+                # Keep a single continuous physical sample across admission,
+                # attempts and rollback. Only reorder rank fields after polling stops.
+                if observed != sampled_devices and peak:
+                    require(len(observed) == len(sampled_devices) and set(observed) == set(sampled_devices),
+                            "UNSAMPLED_DEVICE_PLACEMENT")
+                    order = [sampled_devices.index(device) for device in observed]
+                    peak = {k: [v[i] for i in order] if k.endswith("_by_rank") else v
+                            for k, v in peak.items()}
+                observation["peak_devices"] = list(observed)
                 report = result.report
                 sizes = list(result.layer_sizes)
                 choice = report.get("execution_selection") or {}
