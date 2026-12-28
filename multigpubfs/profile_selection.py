@@ -587,7 +587,7 @@ def _ordered_profiles(matches, preset, *, predictions=None):
     return sorted(rows, key=lambda item: item[2][clock]), clock
 
 
-def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers, incumbent):
+def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers, incumbent, *, required_count=None):
     """Map historical physical slots onto current ordinals. Admission still
     checks runtime, pressure, graph, network, shape and actual memory.
     """
@@ -606,7 +606,8 @@ def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers
                                       for arm, profile in entry["profiles"].items()])
     for entry in entries:
         layout = entry.get("local_slots")
-        if (not layout or len(layout) >= len(devices) or entry["graph_digest"] != digest
+        if (not layout or layout == list(slots)
+                or (required_count is not None and len(layout) != required_count) or entry["graph_digest"] != digest
                 or "archive" in entry or not set(layout) <= mapping.keys()
                 or not all("api_seconds" in profile for profile in entry["profiles"].values())):
             continue
@@ -625,7 +626,7 @@ def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers
 
 def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadline, *,
                            hardware, inventory, packet_address, catalog=None, save_all_states=False,
-                           archive_volumes=None, free_placement=False):
+                           archive_volumes=None, free_placement=False, required_count=None):
     from .native_distribution import runtime_identity
     from .profile_registry import (_GEOMETRY_SCHEMA, _NCCL_RUNTIME, _canonical, _guarded_profile_peak, _hash_full_history_graph,
                                    _hash_full_history_shape, _sha256, hardware_key, matching_profiles)
@@ -678,7 +679,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 original = status.get("historical_selection_seconds") if recipe is not None else None
                 baseline_seconds = original if original is not None else float("inf")
                 groups = _local_profile_groups(catalog, graph_digest, devices, topology,
-                                               rank_inventory, drivers, baseline_seconds)
+                                               rank_inventory, drivers, baseline_seconds, required_count=required_count)
                 for lower, group, shape, rows in groups:
                     # Past admission time is sunk for both alternatives.
                     # Charge the next check before ordering it. The best

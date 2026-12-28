@@ -861,6 +861,14 @@ def test_profile_clock_includes_publication_without_mixing_legacy_times(tmp_path
     assert [row[1] for row in groups(6.)] == [(1, 0)]
     assert not groups(5.)
 
+    assert not _local_profile_groups({"entries": [entry]}, graph.digest(), (0, 1, 2),
+                                     expanded, inventory, "535.14", 6., required_count=3)
+    # Rank order is free even when cardinality is fixed.
+    reordered = _local_profile_groups({"entries": [entry]}, graph.digest(), (0, 1),
+                                      dict(topology, topology_devices=[2, 4]),
+                                      inventory[:2], "535.14", 6., required_count=2)
+    assert [row[1] for row in reordered] == [(1, 0)]
+
     # The catalog contains no run on the entire three-device host. Verify
     # real registry matching and the exact order reaching live admission.
     from multigpubfs import profile_selection as selection

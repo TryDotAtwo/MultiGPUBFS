@@ -1313,15 +1313,17 @@ class BfsSession:
                     registry, graph, preset, native, env, capabilities, registry_deadline,
                     hardware=hardware, inventory=lambda: inventory, packet_address=self._local_packet_address,
                     catalog=catalog, save_all_states=save_all_states, archive_volumes=archive_volumes,
-                    free_placement=(self._devices is None and self._gpus is None and self._tune == "auto"
+                    required_count=self._gpus,
+                    free_placement=(self._devices is None and self._tune == "auto"
                                     and self._observe_local_devices is None and not explicit_frontier_environment(env)),
                 )
                 if recipe is not None and (profile_status or {}).get("selected_local_devices"):
                     devices = tuple(profile_status["selected_local_devices"])
-                    if (self._devices is not None or self._gpus is not None or preset != "balanced"
+                    if (self._devices is not None or preset != "balanced"
+                            or (self._gpus is not None and len(devices) != self._gpus)
                             or save_all_states or self._tune != "auto" or manual
                             or any(type(d) is not int for d in devices) or len(set(devices)) != len(devices)
-                            or not set(devices) < set(original_devices)):
+                            or devices == original_devices or not set(devices) <= set(original_devices)):
                         raise RuntimeError("INVALID_REGISTRY_SUBGROUP")
                     by_device = {row["device"]: row for row in inventory}
                     inventory = [by_device[d] for d in devices]

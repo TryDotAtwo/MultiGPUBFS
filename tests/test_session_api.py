@@ -3613,7 +3613,8 @@ def test_unconstrained_auto_recovers_largest_common_image_only(monkeypatch, tmp_
                 session._native_runtime()
 
 
-def test_subgroup_refusal_restores_original_devices_and_fresh_inventory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("count, placement", [(None, (2, 0)), (3, (2, 0, 1))])
+def test_subgroup_refusal_restores_original_devices_and_fresh_inventory(tmp_path, monkeypatch, count, placement):
     from types import SimpleNamespace
     from multigpubfs import memory_admission, profile_selection
     from multigpubfs.process_control import NativeGraphAdmissionError
@@ -3628,15 +3629,15 @@ def test_subgroup_refusal_restores_original_devices_and_fresh_inventory(tmp_path
     snapshots = []
 
     def select(*args, **kwargs):
-        assert kwargs["free_placement"]
-        return recipe, dict(status="LIVE_ADMITTED_REGISTRY_PROFILE", selected_local_devices=[2, 0])
+        assert kwargs["free_placement"] and kwargs["required_count"] == count
+        return recipe, dict(status="LIVE_ADMITTED_REGISTRY_PROFILE", selected_local_devices=list(placement))
 
     def inventory(self, native, devices, env):
         snapshots.append(tuple(devices))
         return [dict(device=d, free_bytes=len(snapshots)) for d in devices]
 
     def refuse(graph, target, **options):
-        assert options["devices"] == (2, 0)
+        assert options["devices"] == placement
         assert options["_registry_recipe"] is recipe
         raise NativeGraphAdmissionError("live pressure changed", "SEGMENTED_NO_CAPACITY")
 
@@ -3652,7 +3653,7 @@ def test_subgroup_refusal_restores_original_devices_and_fresh_inventory(tmp_path
     monkeypatch.setattr(api.BfsSession, "_live_inventory", inventory)
     monkeypatch.setattr(api.BfsSession, "_memory_policy", policy)
     monkeypatch.setattr(api, "run_graph", refuse)
-    with open_session(output_root=tmp_path, profile_registry="fixture") as session:
+    with open_session(output_root=tmp_path, profile_registry="fixture", gpus=count) as session:
         with pytest.raises(Restored):
             session.bfs(graph, max_seconds=60)
     assert snapshots == [(0, 1, 2), (0, 1, 2)]
