@@ -4400,8 +4400,8 @@ def test_wide_balanced_prefix_gives_a_deferred_plan_a_final_slot(monkeypatch):
 
     baseline, winner, challenger = "current", "early_winner", "untried"
     pull, push = "ranked_dense_xor_pull", "ranked_dense_xor_push"
-    # The next proposal costs two launches. Only the independent candidate
-    # can accompany the reference and the winner under this budget.
+    # The opening pair already supports repricing. The two independent
+    # challengers fit at full depth. A dependent pair must stay intact.
     candidates = (baseline, winner, "early_runner_up", pull, challenger, push, "last")
     clock, calls = [0.0], []
     monkeypatch.setattr(execution_selection, "monotonic", lambda: clock[0])
@@ -4416,11 +4416,13 @@ def test_wide_balanced_prefix_gives_a_deferred_plan_a_final_slot(monkeypatch):
     selected, evidence = choose_execution(
         _binary_graph(None), candidates, "balanced", 6 * 4.3 + .5, launch, pilot_depth=39,
     )
-    assert calls == [*candidates[:3], baseline, winner, challenger]
-    assert selected == evidence["screening"]["deferred_final_probe"] == challenger
+    assert calls == [baseline, winner, baseline, winner, "early_runner_up", challenger]
+    assert evidence["screening"]["screen_plan"]["first_comparison"] == 2
+    assert evidence["screening"]["deferred_final_probes"] == ["early_runner_up", challenger]
+    assert selected == challenger
     assert evidence["screening"]["selected"] == winner
     assert evidence["scope"] == "MATCHED_PREFIX" and evidence["matched_depth"] == 39
-    assert evidence["compared_seconds"] == {baseline: 4.0, winner: 2.0, challenger: 1.0}
+    assert evidence["compared_seconds"] == {baseline: 4.0, winner: 2.0, "early_runner_up": 3.0, challenger: 1.0}
 
 
 @pytest.mark.parametrize("budget,full,challenger_peak", [
