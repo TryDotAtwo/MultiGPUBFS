@@ -45,7 +45,7 @@ def install(end):
 
 
 def hardware(end):
-    fields = ["name", "memory.total", "compute_cap", "driver_version", "power.limit"]
+    fields = ["index", "pci.bus_id", "name", "memory.total", "compute_cap", "driver_version", "power.limit"]
     raw = run(["nvidia-smi", "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"], end)
     devices = [dict(zip(fields, (v.strip() for v in row), strict=True))
                for row in csv.reader(raw.splitlines())]

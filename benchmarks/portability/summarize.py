@@ -12,10 +12,12 @@ def emit(key, record):
 def counters(row):
     start = (row.get("observe_started_unix_ns") or 0) / 1e9
     out = []
-    for i in range(row["gpus"]):
+    # CUDA ordinals may be remapped. Report the physical inventory,
+    # including idle devices, without inferring rank identity from index.
+    for i in sorted({sample[1] for sample in row["monitor"] if sample[1] is not None}):
         selected = [s for s in row["monitor"] if s[1] == i
                     and row.get("bfs_start_s", 0) <= s[0]/1e9-start <= row.get("bfs_end_s", float("inf"))]
-        entry = {"device": i, "samples": len(selected)}
+        entry = {"device": i, "scope": "NVIDIA_SMI_INDEX", "samples": len(selected)}
         for field, col in (("gpu_pct", 2), ("memory_pct", 3), ("used_mib", 4), ("power_w", 6)):
             values = [s[col] for s in selected if s[col] is not None]
             if values:
@@ -56,7 +58,7 @@ def summarize(path):
                             continue
                         emit("SELECTION", dict(scope=scope, branch=branch,
                              decision={k: v for k, v in data.items() if not isinstance(v, (dict, list))},
-                             evidence={k: data.get(k) for k in ("compared_seconds", "screening_deferred_candidates",
+                             evidence={k: data.get(k) for k in ("resident_probe_proposal", "compared_seconds", "screening_deferred_candidates",
                              "experiment_value", "probe_decisions", "certified_replay", "capacity_replans",
                              "screen_plan", "pilot_value", "deepen_decision", "hash_storage_proof") if k in data},
                              attempts=[{k: v for k, v in a.items() if not isinstance(v, (dict, list))}
