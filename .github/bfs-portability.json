@@ -1,7 +1,7 @@
 {
   "mode": "portability",
-  "parent": "9bb862d3c4801bb3707cc1570036a20bab0ddbd0",
-  "expires": 1798477518,
+  "parent": "ed9f6118db00b49ba49555964847ce1184c8b1c2",
+  "expires": 1798478309,
   "source": "668285550d52c407b72cd9e1fe04aa952a29fc95",
   "package_run": 52339698355,
   "tag": "native-runtime-actions-52339698355",
@@ -12,7 +12,7 @@
   ],
   "seconds": 1800,
   "allocation_usd": "1",
-  "available_usd": "15.858",
+  "available_usd": "14.858",
   "lease_seconds": 2580,
   "full_runtime_api": true,
   "allow_subset": true,
@@ -20,7 +20,8 @@
     52299700109,
     52300474029,
     52306082247,
-    52308499672
+    52308499672,
+    52340363566
   ],
   "auto_count": true
 }
