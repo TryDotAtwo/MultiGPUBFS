@@ -559,6 +559,17 @@ def _native_call(request):
     profiled = getattr(library, "mgbfs_orbit_traverse_profile_v1", None)
     committed = rank_storage = permutations = start_tokens = owner_ends = None
     stop_at_commit = profiled is not None and "pilot_layers" in request
+    # Only the profiled ABI exposes committed counts, clocks and placement.
+    # Retain the original stop for older libraries and explicit depth calls.
+    checkpoint = (request.get("live_budget") or {}).get("commit_layers")
+    if checkpoint is not None:
+        if (not stop_at_commit or request.get("pilot_soft_deadline") is None
+                or checkpoint != request["pilot_layers"] or not 0 < checkpoint < _LAYER_CAPACITY):
+            request = dict(request, live_budget=None)
+            checkpoint = None
+        else:
+            request = dict(request, pilot_layers=_LAYER_CAPACITY)
+    stopped_at_checkpoint = False
     if moves is None:
         function = getattr(library, "mgbfs_topspin_traverse_v3", None)
         action_types.append(u32)
@@ -680,7 +691,7 @@ def _native_call(request):
 
     @_Cancel
     def cancel(_):
-        nonlocal deadline, pilot_end, live, decision, pending_layer, last_commit, last_wall
+        nonlocal deadline, pilot_end, live, decision, pending_layer, last_commit, last_wall, stopped_at_checkpoint
         now = time.monotonic()
         # The native loop polls both on commit and inside a tile. Work in
         # an unfinished layer cannot be credited as a saved prefix.
@@ -699,7 +710,8 @@ def _native_call(request):
                 decision["followup"] = "STOP"
                 return 1
             decision["followup"] = "EXTEND" if now < pilot_end else "DEADLINE"
-        if live and now >= pilot_end:
+        at_checkpoint = checkpoint is not None and fresh and result.layer_count == checkpoint
+        if live and (now >= pilot_end or at_checkpoint):
             # The native callback runs synchronously after a committed
             # layer. Never let a Python exception cross the ctypes ABI.
             config, live = live, None
@@ -726,6 +738,9 @@ def _native_call(request):
                     decision = dict(decision="INVALID_COMMIT_EVIDENCE", layer_count=count)
             except Exception as error:
                 decision = {"error": type(error).__name__}
+                return 1
+            if at_checkpoint and decision.get("decision") not in ("CHECK_NEXT_LAYER", "EXTEND"):
+                stopped_at_checkpoint = True
                 return 1
             now = time.monotonic()
         if pilot_end is not None and now >= pilot_end:
@@ -760,7 +775,7 @@ def _native_call(request):
     return {"layers": layers[:result.layer_count], "status": result.status, "states": result.states,
             "live_decision": decision,
             "layer_committed_seconds": None if committed is None else [value / 1e9 for value in committed[:result.layer_count]],
-            "layer_limit_at_commit": stop_at_commit,
+            "layer_limit_at_commit": stop_at_commit, "stopped_at_checkpoint": stopped_at_checkpoint,
             "rank_storage": None if rank_storage is None else [
                 {name: getattr(entry, name) for name, _ in _OrbitRank._fields_} for entry in rank_storage],
             "wall_ns": result.wall_ns, "frontier_peak_bytes": result.frontier_peak_bytes,
@@ -1054,8 +1069,13 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     if committed is not None:
         report["layer_committed_seconds"] = committed
         report["layer_commit_clock"] = "NATIVE_STEADY_EXCLUDING_ID_EXTRACTION"
-    if native_result.get("layer_limit_at_commit") and reason == "LAYER_CAPACITY_LIMIT":
-        if committed is None or request.get("pilot_layers") != len(sizes):
+    if native_result.get("stopped_at_checkpoint"):
+        if reason != "TIME_LIMIT" or committed is None or request.get("pilot_layers") != len(sizes):
+            raise RuntimeError("ORBIT_INVALID_COMMIT_STOP")
+        report.update(native_stop_reason="CALLBACK_STOP", reason="PROFILE_LAYER_LIMIT", layer_limit_at_commit=True)
+    elif native_result.get("layer_limit_at_commit") and reason == "LAYER_CAPACITY_LIMIT":
+        if committed is None or (request.get("pilot_layers") != len(sizes) and not (
+                (request.get("live_budget") or {}).get("commit_layers") and len(sizes) == _LAYER_CAPACITY)):
             raise RuntimeError("ORBIT_INVALID_COMMIT_LIMIT")
         report.update(native_stop_reason=reason, reason="PROFILE_LAYER_LIMIT", layer_limit_at_commit=True)
     report["orbit_full_domain_certified"] = reachable == rank_domain

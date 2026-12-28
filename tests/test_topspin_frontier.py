@@ -491,3 +491,39 @@ def test_reversal_does_not_hide_other_certified_expansion_programs():
         assert plan["rank_domain"] == special[0]["rank_domain"]
         translated = {tuple(order[i] for i in row) for row in plan["rotation_moves"]}
         assert translated == {tuple(move[i] for i in order) for move in graph.action["generators"]}
+
+
+@pytest.mark.parametrize("extend", [True, False])
+def test_profiled_rotation_reprices_at_requested_commit(monkeypatch, extend):
+    from multigpubfs import pilot_value
+    observed = []
+    def price(sizes, stamps, domain, wall, remaining, cost, **kw):
+        observed.append((list(sizes), domain, cost))
+        if extend:
+            return dict(decision="EXTEND", seconds=remaining)
+        kw["diagnostics"].update(decision="NO_ROBUST_GAIN")
+
+    def native(*args):
+        layers, result, cancel, stamps = args[7], args[12]._obj, args[13], args[-3]
+        assert args[8] == _topspin._LAYER_CAPACITY
+        for i in range(4):
+            layers[i] = 1
+            stamps[i] = i * 1000
+            result.states = result.layer_count = i + 1
+            if cancel(None):
+                result.status = 1
+                break
+            assert cancel(None) == 0
+        return 0
+
+    monkeypatch.setattr(pilot_value, "completion_retry", price)
+    monkeypatch.setattr(_topspin.ct, "CDLL", lambda _: SimpleNamespace(mgbfs_orbit_traverse_profile_v1=native))
+    monkeypatch.setattr(_topspin, "time", SimpleNamespace(monotonic=lambda: 1.))
+    request = dict(library="mock", n=3, mode="dense", devices=[0], ring_capacity=1,
+                   rotation_moves=[[1, 2, 0], [1, 0, 2]], max_seconds=None, pilot_layers=3,
+                   rank_domain=6, rotation_full_domain=True, pilot_soft_deadline=20., pilot_dispatch=0.,
+                   live_budget=dict(start=0., domain=6, screening_cost=0., observe=20., commit_layers=3))
+    receipt = _topspin._native_call(request)
+    assert observed == [([1, 1, 1], 6, 0.)]
+    assert receipt["stopped_at_checkpoint"] == (not extend)
+    assert receipt["layers"] == [1] * (4 if extend else 3)

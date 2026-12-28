@@ -4292,6 +4292,20 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         and not save_all_states and capture_counts is not None and not cpu_full
                         and "live_screen" not in evidence and not any(done for _, done in observed)):
                     live_domain = getattr(launch, "live_domains", {}).get(candidate)
+                    rotation = rotations.get(candidate) or {}
+                    if (not live_domain and ready_counts is not None and adaptive_cold_screen
+                            and trial_depth == depth and not launch_options
+                            and rotation.get("rotation_full_domain") is True
+                            and rotation.get("mode") == "dense" and rotation.get("rotation_moves")
+                            and rotation.get("orbit_kind", "rotation") == "rotation"
+                            and (getattr(launch, "launch_paths", None) or {}).get(candidate) == "library"):
+                        # Ask at the original screen boundary, never by charging
+                        # another launcher's price or treating spare time as gain.
+                        launch_options["live_budget"] = dict(
+                            start=now, observe=phase_end, screening_cost=0.,
+                            domain=rotation["rank_domain"], commit_layers=depth+1)
+                        evidence["live_screen"] = dict(candidate=candidate, commit_layers=depth+1,
+                                                       hard_seconds=phase_end-now)
                     if live_domain:
                         from ._topspin import _LAYER_CAPACITY
 
@@ -4454,9 +4468,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     and type(allocation.get("domain")) is int and allocation["domain"] >= sum(sizes)
                     and allocation.get("allocated_bytes_by_rank") and allocation.get("owner_ends")):
                 attempt["fixed_domain"] = allocation
+            if report.get("live_decision"):
+                attempt["live_decision"] = report["live_decision"]
             if live_domain:
-                if report.get("live_decision"):
-                    attempt["live_decision"] = report["live_decision"]
                 if complete:
                     expected = (allocation["domain"] if attempt.get("fixed_domain")
                                 and report.get("orbit_full_domain_certified") is True
