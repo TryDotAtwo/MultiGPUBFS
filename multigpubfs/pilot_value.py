@@ -130,11 +130,12 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
     if not (leader in finalists and len(finalists) > 1 and 0 < depth < ceiling <= len(sizes)
             and isfinite(seconds) and seconds > 0):
         return None
+    if any(type(size) is not int or size <= 0 for size in sizes):
+        return None
     curve = (0, *accumulate(sizes))
     rows = {r["candidate"]: r for r in attempts if r["candidate"] in finalists}
     if set(rows) != set(finalists):
         return None
-    slot = seconds / len(finalists)
     for r in rows.values():
         native, wall = r.get("native_seconds"), r.get("wall_seconds")
         if (r.get("scope") != "MATCHED_PREFIX" or r.get("reason") != "PROFILE_LAYER_LIMIT"
@@ -142,7 +143,7 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
                                           "external_trial_failure", "capacity_stop"))
                 or tuple(r.get("layer_sizes") or ()) != tuple(sizes[:depth+1])
                 or not all(type(v) in (float, int) and isfinite(v) and v > 0 for v in (native, wall))
-                or native > wall or wall > slot):
+                or native > wall or wall >= seconds):
             return None
     blocks = {k: r.get("matched_commit_blocks") for k, r in rows.items()}
     split = depth // 2
@@ -168,6 +169,19 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
         more = curve[target] - curve[depth]
         if more <= 0:
             continue
+        # Buy one complete comparison, using the same launch caps in
+        # all scenarios. A relatively costly control can take more than
+        # an equal share. Preserve the largest common slowdown factor.
+        projected = {}
+        for key, (slope, fixed) in basis.items():
+            extensions = [more * slope + (target-depth) * fixed]
+            extensions.extend(more * sum(blocks[key][-count:]) / (curve[depth]-curve[start])
+                              for name, count, start in scenarios if name != "barrier_and_input")
+            projected[key] = rows[key]["wall_seconds"] + max(extensions)
+        total = fsum(projected.values())
+        if total > seconds:
+            break
+        budgets = {key: seconds * (cost / total) for key, cost in projected.items()}
         for challenger in finalists:
             if leader == challenger or (only is not None and challenger != only):
                 continue
@@ -184,22 +198,20 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
                     pace = {k: sum(t[-count:]) / measured for k, t in blocks.items()}
                     extension = {k: more * rate for k, rate in pace.items()}
                     tail = future * pace[leader]
-                if any(rows[k]["wall_seconds"] + extension[k] > slot for k in rows if k != challenger):
-                    break
                 # Jeffreys scale prior over the positive relative duration,
                 # exactly as for rank_challengers. Integrate time up to
-                # cancellation. Credit a switch only when the entire new
-                # common prefix could actually beat the measured leader.
+                # cancellation. A switch must pay for production setup
+                # over the certified suffix, not just win the added tile.
                 scale = sum(b / a for b, a in zip(blocks[challenger][-count:], blocks[leader][-count:]))
                 trial = extension[leader]
-                delta = base["native_seconds"] - rows[challenger]["native_seconds"]
+                delta = base["wall_seconds"] - rows[challenger]["wall_seconds"]
                 if not all(isfinite(x) and x > 0 for x in (trial, tail, scale)):
                     return None
-                cap = (slot - rows[challenger]["wall_seconds"]) / trial
+                cap = (budgets[challenger] - rows[challenger]["wall_seconds"]) / trial
                 spent, _, _ = _ratio_integrals(count, scale, cap)
                 # Charge the whole replay even when an aligned heavy
                 # window would distinguish only the new expansions.
-                _, wins, moment = _ratio_integrals(count, scale, min(cap, 1., 1 + delta / trial))
+                _, wins, moment = _ratio_integrals(count, scale, min(cap, 1 + delta / tail))
                 # Value one named challenger without assuming independence
                 # between alternatives. The rest of the cohort, including
                 # the leader, is charged at the scenario's own observed pace.
@@ -214,12 +226,13 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
             # Equal value keeps the earlier (smaller) depth.
             if best is None or score > best["net_seconds"]:
                 best = dict(depth=target, expanded_inputs=more, challenger=challenger, net_seconds=score,
-                            scenarios=values, remaining_inputs=future, replay_wall_seconds=charges)
+                            scenarios=values, remaining_inputs=future, replay_wall_seconds=charges,
+                            launch_budgets=budgets, projected_wall_seconds=projected)
     if best is None:
         return dict(probe=False, reason="CONTROL_REPLAY_OUTSIDE_BUDGET")
     return dict(best, probe=best["net_seconds"] > 0,
                 reason="POSITIVE_REPLAY_VALUE" if best["net_seconds"] > 0 else "REPLAY_NOT_ECONOMIC",
-                model="certified_suffix_ratio_v1", calibration="UNVERIFIED")
+                model="certified_suffix_ratio_v2", calibration="UNVERIFIED")
 
 
 def _remaining_work_samples(sizes, ceiling):

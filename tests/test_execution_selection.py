@@ -843,14 +843,17 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypat
     assert calls[:2] == [("plain", screen), ("challenger", screen)]
     deeper = calls[2][1]
     assert deeper > screen and calls[2:] == [("plain", deeper), ("challenger", deeper)]
-    # Replaying either arm owes its measured prefix. The slower arm
-    # limits both extensions. No forecast sees future trial prices.
-    share = (seconds - 0.13 - 0.15) / 2
+    # Both launches owe their own measured prefix. Only the sum must
+    # fit the remaining window. No forecast sees future trial prices.
+    available = seconds - 0.13 - 0.15
     affordable = [d for d in range(screen, hi+1)
-                  if 0.15 * max(d/screen, cost[d]/cost[screen]) <= share]
+                  if (0.13 + 0.15) * max(d/screen, cost[d]/cost[screen]) <= available]
     assert evidence["screening"]["certified_coverage_ceiling"] == max(affordable)
     price = evidence["screening"]["certified_replay"]
     assert price["probe"] and price["depth"] == deeper <= max(affordable)
+    assert sum(price["launch_budgets"].values()) == pytest.approx(available)
+    assert {r["candidate"]: r["budget_seconds"] for r in evidence["final_round"]["attempts"]} == (
+        pytest.approx(price["launch_budgets"]))
     assert price["net_seconds"] > 0
     assert winner == "challenger" and evidence["matched_depth"] == deeper
     assert evidence["matched_layer_sizes"] == list(certified[:deeper + 1])

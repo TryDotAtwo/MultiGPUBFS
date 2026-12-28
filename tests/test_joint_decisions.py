@@ -22,6 +22,13 @@ def test_unaffordable_full_group_can_still_buy_a_useful_pair():
     assert offer["cohort"] == ["a", "b"] and offer["depth"] == 5
     assert offer["net_seconds"] > 0
     assert price({"b": ["c"]}) is None
+    # A necessary control exceeds one third of the available wall even
+    # before expansion, but the entire decision still fits.
+    attempts[2] = trial("c", [.1, .1], 4.)
+    joint = price({"b": ["c"]})
+    assert joint["cohort"] == ["a", "b", "c"]
+    assert joint["launch_budgets"]["c"] > 4.2
+    assert joint["net_seconds"] > 0
 
 
 def test_joint_next_wave_uses_single_known_input_and_prices_the_whole_contrast():
