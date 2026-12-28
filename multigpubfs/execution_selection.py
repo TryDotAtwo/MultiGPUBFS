@@ -7768,6 +7768,13 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         graph, finalists, preset, comparison_deadline, launch, pilot_depth=final_depth,
         **dict(options, fallback=winner),
     )
+    if preset == "balanced":
+        deferred_set = set(screening.get("screening_deferred_candidates", ()))
+        measured_deferred = [row["candidate"] for row in final.get("attempts", ())
+                             if row["candidate"] in deferred_set and row.get("scope")
+                             and not row.get("comparison_excluded") and not row.get("reused_full_pilot")]
+        if measured_deferred:
+            screening["deferred_final_probes"] = measured_deferred
     if final.get("final_round_skipped") == "RETAINED_EXACT_COUNTS":
         for trial in screening["attempts"]:
             prior = trial.get("layer_sizes") or trial.get("checkpoint_layer_sizes")
