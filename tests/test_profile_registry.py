@@ -825,7 +825,7 @@ def test_full_terminal_witness_must_be_bound_when_either_layer_exceeds_sample(tm
         export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, full, full, catalog, evidence)
 
 
-def test_profile_clock_includes_publication_without_mixing_legacy_times(tmp_path):
+def test_profile_clock_includes_publication_without_mixing_legacy_times(tmp_path, monkeypatch):
     from multigpubfs.api import TraversalResult
     from multigpubfs.profile_selection import _ordered_profiles
 
@@ -860,6 +860,35 @@ def test_profile_clock_includes_publication_without_mixing_legacy_times(tmp_path
 
     assert [row[1] for row in groups(6.)] == [(1, 0)]
     assert not groups(5.)
+
+    # The catalog contains no run on the entire three-device host. Verify
+    # real registry matching and the exact order reaching live admission.
+    from multigpubfs import profile_selection as selection
+    calls = []
+    monkeypatch.setattr("multigpubfs.native_distribution.runtime_identity", lambda *a, **kw: RUNTIME)
+    monkeypatch.setattr(selection, "_compatible_recipe", lambda *a, **kw: (None, {}))
+    monkeypatch.setattr(selection, "_live_admission_environment", lambda *a, **kw: ({}, None))
+
+    def admit(graph, native, planning, ranks, profile, **kwargs):
+        calls.append([row["device"] for row in ranks])
+        return {}, None
+
+    monkeypatch.setattr(selection, "_live_admit", admit)
+
+    def select(free):
+        return select_registry_recipe(
+            {"source": str(catalog)}, graph, "balanced", "native",
+            {"MGBFS_PROFILE_PRESSURE_NAMESPACE": "fixed-headroom"}, {}, time.monotonic() + 5,
+            hardware=lambda: (inventory, (0, 1, 2), expanded, "535.14"),
+            inventory=lambda: inventory, packet_address=None,
+            catalog=json.loads(catalog.read_bytes()), free_placement=free)
+
+    assert select(False)[0] is None and not calls
+    recipe, status = select(True)
+    assert recipe.evidence["api_seconds"] == 5.
+    assert calls == [[1, 0]] and status["selected_local_devices"] == [1, 0]
+    assert status["placement_reference"] == "NO_ADMITTED_FULL_GROUP_PROFILE"
+    assert status["original_group_api_seconds"] is None
     inventory[0]["sm_count"] += 1
     assert not groups(6.)
     assert _ordered_profiles([entry], "maxmemory")[1] == "bfs_seconds"

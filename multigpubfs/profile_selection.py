@@ -662,6 +662,52 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             if key is None:
                 return None, status
             graph_digest = graph.digest()
+
+            def compare_groups(recipe, status, admission_cost=0.):
+                # A missing or rejected full-group profile gives no timing
+                # reference. Still allow a verified subset to compete with
+                # other admitted subsets. Never infer a full-group speed.
+                if (not free_placement or not local_multigpu or save_all_states or preset != "balanced"
+                        or recipe is not None and status.get("historical_selection_clock") != "api_seconds"):
+                    profile_remaining()
+                    return recipe, status
+                started = time.monotonic()
+                # Cold estimate from the admission just made. Replace it
+                # with comparable subgroup checks once available.
+                checks = []
+                original = status.get("historical_selection_seconds") if recipe is not None else None
+                baseline_seconds = original if original is not None else float("inf")
+                groups = _local_profile_groups(catalog, graph_digest, devices, topology,
+                                               rank_inventory, drivers, baseline_seconds)
+                for lower, group, shape, rows in groups:
+                    # Past admission time is sunk for both alternatives.
+                    # Charge the next check before ordering it. The best
+                    # matching mean is optimistic until live validation.
+                    expected_cost = sum(checks)/len(checks) if checks else admission_cost
+                    if lower + expected_cost >= baseline_seconds:
+                        break
+                    admission_started = time.monotonic()
+                    candidate, decision = select_registry_recipe(
+                        spec, graph, preset, native, env, capabilities, deadline,
+                        hardware=lambda: (rows, group, shape, drivers), inventory=lambda: rows,
+                        packet_address=packet_address, catalog=catalog)
+                    checks.append(time.monotonic() - admission_started)
+                    if candidate is None or decision.get("historical_selection_clock") != "api_seconds":
+                        continue
+                    elapsed = time.monotonic() - started
+                    if decision["historical_selection_seconds"] < baseline_seconds:
+                        decision.update(selected_local_devices=list(group), placement_seconds=elapsed,
+                                        admission_seconds=checks[-1],
+                                        original_group_api_seconds=original)
+                        recipe, status = candidate, decision
+                        baseline_seconds = decision["historical_selection_seconds"]
+                if groups:
+                    status.update(placement_seconds=time.monotonic() - started, subgroup_check_seconds=checks,
+                                  placement_reference=("ADMITTED_FULL_GROUP" if original is not None
+                                                       else "NO_ADMITTED_FULL_GROUP_PROFILE"))
+                profile_remaining()
+                return recipe, status
+
             verify_nccl = local_multigpu and any(
                 entry["graph_digest"] == graph_digest and ("archive" in entry) == save_all_states
                 and entry["hardware"] == key and _NCCL_RUNTIME in entry["runtime"]
@@ -670,7 +716,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             identity = runtime_identity(native, env, profile_nccl=True) if verify_nccl else runtime_identity(native, env)
             profile_remaining()
             if verify_nccl and not identity.get(_NCCL_RUNTIME):
-                return None, status
+                return compare_groups(None, status)
             matches = matching_profiles(catalog, graph_digest, key, identity, save_all_states=save_all_states)
             historical_network = None
             if matches and local_layout:
@@ -694,7 +740,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                            for arm in entry["profiles"].values())
                        and entry["profiles"]["balanced"]["pressure_namespace"] in acceptable]
             if not matches:
-                return None, status
+                return compare_groups(None, status)
             predictions = {}
             candidates, selection_clock = _ordered_profiles(matches, preset, predictions=predictions)
             if preset == "maxmemory" and not any(
@@ -768,7 +814,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 if recipe is not None:
                     break
             else:
-                return None, status
+                return compare_groups(None, status, admission_cost)
 
             fastest = recipe.evidence["bfs_seconds"]
             if preset == "maxmemory":
@@ -848,40 +894,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
             if predictions:
                 prediction = predictions[entry["evidence_sha256"], item[1]]
                 status.update(timing_prediction=prediction, historical_selection_seconds=prediction["expected_seconds"])
-            if (free_placement and local_multigpu and not save_all_states
-                    and preset == "balanced" and selection_clock == "api_seconds"):
-                started = time.monotonic()
-                # Cold estimate from the admission just made. Replace it
-                # with comparable subgroup checks once available.
-                checks = []
-                original = baseline_seconds = status["historical_selection_seconds"]
-                groups = _local_profile_groups(catalog, graph_digest, devices, topology,
-                                               rank_inventory, drivers, baseline_seconds)
-                for lower, group, shape, rows in groups:
-                    # Past admission time is sunk for both alternatives.
-                    # Charge the next check before ordering it. The best
-                    # matching mean is optimistic until live validation.
-                    expected_cost = sum(checks)/len(checks) if checks else admission_cost
-                    if lower + expected_cost >= baseline_seconds:
-                        break
-                    admission_started = time.monotonic()
-                    candidate, decision = select_registry_recipe(
-                        spec, graph, preset, native, env, capabilities, deadline,
-                        hardware=lambda: (rows, group, shape, drivers), inventory=lambda: rows,
-                        packet_address=packet_address, catalog=catalog)
-                    checks.append(time.monotonic() - admission_started)
-                    if candidate is None or decision.get("historical_selection_clock") != "api_seconds":
-                        continue
-                    elapsed = time.monotonic() - started
-                    if decision["historical_selection_seconds"] < baseline_seconds:
-                        decision.update(selected_local_devices=list(group), placement_seconds=elapsed,
-                                        admission_seconds=checks[-1],
-                                        original_group_api_seconds=original)
-                        recipe, status = candidate, decision
-                        baseline_seconds = decision["historical_selection_seconds"]
-                status.update(placement_seconds=time.monotonic() - started, subgroup_check_seconds=checks)
-            profile_remaining()
-            return recipe, status
+            return compare_groups(recipe, status, admission_cost)
     except ProfileBudgetExpired:
         return None, {"status": "REGISTRY_STARTUP_DEADLINE"}
     except (OSError, ValueError, TypeError) as error:
