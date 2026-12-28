@@ -136,7 +136,7 @@ class PreliminaryTraversal:
             dense=self.dense, dense_geometry=self.dense_geometry, dense_inventory=request.inventory,
             host_budget=host_budget, cold_budget=cold_budget, tmpfs_budget=tmpfs_budget,
             same_host=request.same_host, rank_nodes=request.rank_nodes, rotation_arm=self.rotation_arm,
-            coordinate_arms=self.coordinate_arms, excluded=excluded,
+            coordinate_arms=self.coordinate_arms, excluded=excluded, deadline=request.deadline,
         )
 
 
@@ -4022,20 +4022,15 @@ def cold_history_coordinate_bytes(graph, capabilities):
     ) else 8
 
 
-def _cold_history_arm(graph, preset, budget, capabilities):
+def _cold_history_arm(graph, preset, budget, capabilities, *, reversible=None):
     if budget.tmpfs_cgroup_identity is not None and capabilities.get(COLD_HISTORY_TMPFS_CGROUP_ABI) is not True:
         return None
     if budget.tmpfs_group_manifest is not None and capabilities.get(COLD_HISTORY_TMPFS_GROUPS_ABI) is not True:
         return None
-    # A reversible walk already retains just three GPU layer banks without
-    # an SSD index. For very large matrix action sets, let bounded profiling
-    # decide rather than proving inverse closure quadratically at startup.
-    action = graph.action
-    generators = graph.generator_count
-    closure_work = generators * graph.state_elements if action["kind"] == "permutation" else (
-        generators * generators * action["rows"] ** 3
-    )
-    if closure_work <= 262_144 and graph.inverse_closed():
+    # An unfinished proof cannot exclude exact external history.
+    if reversible is None:
+        reversible = graph.inverse_closed
+    if reversible() is True:
         return None
     options = {"transport": "exact"}
     if _resident_alphabet8_supported(graph, capabilities):
@@ -4081,13 +4076,25 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                            balanced_key, automatic, compact_allowed, save_all_states, world,
                            dense=None, dense_geometry=None, dense_inventory=None, host_budget=None, cold_budget=None,
                            tmpfs_budget=None, same_host=False, rank_nodes=None, rotation_arm=None,
-                           cyclic_phase_arm=None, coordinate_arms=(), excluded=None):
+                           cyclic_phase_arm=None, coordinate_arms=(), excluded=None, deadline=None):
     """Form compatible full-traversal recipes before rank admission or timing."""
     balanced = baseline if preset == "balanced" else resolve("balanced")
     arms = {balanced_key: TraversalArm(balanced, "balanced")}
     if preset == "maxmemory" or (automatic and baseline.backend != "legacy"):
         capacity = baseline if preset == "maxmemory" else resolve("maxmemory")
         arms["capacity_default"] = TraversalArm(capacity, "maxmemory")
+
+    closure = []
+
+    def reversible():
+        if not closure:
+            check = _coordinate_analysis_check(deadline, "HISTORY_CLOSURE_DEADLINE")
+            try:
+                closed = graph.inverse_closed(check=check) if check else graph.inverse_closed()
+            except (_CoordinateAnalysisExpired, MemoryError):
+                closed = None
+            closure.append(closed)
+        return closure[0]
 
     alternate = None
     if automatic:
@@ -4111,8 +4118,7 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
         if (baseline.backend == "segmented24" and baseline.strategy == "batch"
                 and not save_all_states and not explicit_frontier_environment(env)
                 and capabilities.get("segmented_hash_history_retention_v1") is True
-                and graph.state_elements * graph.generator_count <= 262_144
-                and graph.action["kind"] == "permutation" and graph.inverse_closed()):
+                and graph.action_kind == "permutation" and reversible() is True):
             # Keep the requested strategy, exchange and output. Native
             # admission sizes each retention policy against the live ranks.
             workers = replace(baseline.workers, hash_full_history="1")
@@ -4220,7 +4226,7 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
         for key, budget in budgets.items():
             if budget is None or (save_all_states and budget.archive_disk_bytes is None):
                 continue
-            cold = _cold_history_arm(graph, preset, budget, capabilities)
+            cold = _cold_history_arm(graph, preset, budget, capabilities, reversible=reversible)
             if cold is None:
                 continue
             arms[key] = cold

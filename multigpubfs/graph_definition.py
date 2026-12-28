@@ -16,6 +16,33 @@ def _vector(v):
  if not isinstance(v,list):raise ValueError('GRAPH_VECTOR')
  return [_integer(x) for x in v]
 
+def _inverse_action_key(key, n, ring, check):
+    """Invert over Z/mZ, including composite m and native wrapping arithmetic."""
+    rows = [list(key[i*n:(i+1)*n]) + [int(i == j) for j in range(n)]
+            for i in range(n)]
+    for col in range(n):
+        check()
+        # A column may generate the unit ideal without any entry being
+        # a unit. Reversible Euclidean row steps produce a gcd pivot.
+        for i in range(col + 1, n):
+            while rows[i][col]:
+                check()
+                q = rows[col][col] // rows[i][col]
+                rows[col], rows[i] = rows[i], [
+                    (a - q*b) % ring for a, b in zip(rows[col], rows[i])]
+        try:
+            unit = pow(rows[col][col], -1, ring)
+        except ValueError:
+            return None
+        rows[col] = [v * unit % ring for v in rows[col]]
+        for i in range(col):
+            factor = rows[i][col]
+            if factor:
+                check()
+                rows[i] = [(a - factor*b) % ring for a, b in zip(rows[i], rows[col])]
+    return tuple(x for row in rows for x in row[n:])
+
+
 class GraphDefinition:
  def __init__(self,value):
   self._data=copy.deepcopy(value);self.validate()
@@ -85,30 +112,43 @@ class GraphDefinition:
     total=wrap_i64(sum(mx[i*n+k]*state[k*m+j] for k in range(n)))
     result.append(total%mod if mod else total)
   return result
- def inverse_closed(self):
+ def inverse_closed(self, *, check=None):
+  """Exact action-set closure. Never cache an interrupted proof."""
+  if check is None:check=lambda:None
+  check()
   a=self._data['action'];gs=a['generators']
   if a['kind']=='permutation':
-   available={tuple(g) for g in gs}
+   available=set()
    for g in gs:
+    check()
+    available.add(tuple(g))
+   for g in available:
+    check()
     inv=[0]*len(g)
     for i,x in enumerate(g):inv[x]=i
     if tuple(inv) not in available:return False
    return True
-  n=a['rows']
-  if len({g['modulo'] for g in gs})!=1:return False
-  mod=gs[0]['modulo']
-  if mod and mod&(mod-1):
-   if any(sum(abs(v)*(mod-1) for v in g['matrix'][i*n:(i+1)*n])>I64_MAX for g in gs for i in range(n)):return False
-  eye=[int(i==j) for i in range(n) for j in range(n)]
-  def compose(g,h):
-   right=[v%mod for v in h['matrix']] if mod else h['matrix']
-   return self._multiply(g['matrix'],right,n,n,mod)
+  n=a['rows'];mod=gs[0]['modulo']
+  if mod and any(not 0<=x<mod for x in self._data['start']):return False
+  # Signed wrapping commutes with reduction only for divisors of 2**64.
+  # Otherwise prove no overflow on any canonical input before indexing.
+  ring=mod or (1<<64)
+  keys=set()
   for g in gs:
-   if not any(compose(g,h)==eye and compose(h,g)==eye for h in gs):return False
-  # A modular inverse is an inverse only on canonical values. Noncanonical
-  # starts may enter the canonical orbit irreversibly on the first edge.
-  for g in gs:
-   if g['modulo'] and any(not 0<=x<g['modulo'] for x in self._data['start']):return False
+   check()
+   if g['modulo']!=mod:return False
+   matrix=g['matrix']
+   if mod and mod&(mod-1):
+    for i in range(n):
+     check()
+     if sum(abs(v)*(mod-1) for v in matrix[i*n:(i+1)*n])>I64_MAX:return False
+   keys.add(tuple(v%ring for v in matrix))
+  paired=set()
+  for key in keys:
+   if key in paired:continue
+   inverse=_inverse_action_key(key,n,ring,check)
+   if inverse not in keys:return False
+   paired.add(inverse)
   return True
  def xor_orbit(self, *, check=None):
   """Compile exact swap coordinates; cache only a completed analysis."""

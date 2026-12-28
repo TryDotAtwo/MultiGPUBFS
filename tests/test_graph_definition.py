@@ -60,6 +60,46 @@ class GraphDefinitionTests(unittest.TestCase):
   self.assertEqual(list(map(len,g.exact_layers(6))),[1,2,2,1])
 if __name__=='__main__':unittest.main()
 
+class IndexedInverseClosure(unittest.TestCase):
+    def test_composite_ring_and_wrapping_with_label_duplicates(self):
+        # Neither first-column entry is a unit mod 6, but A*A = I.
+        a = [2, 3, 3, 2]
+        self.assertTrue(GraphDefinition.matrix(2, 1, [(a, 6)], [1, 0]).inverse_closed())
+        for mod in (0, 6, 7):
+            forward = ([1, 1, 0, 1], mod)
+            backward = ([1, -1, 0, 1], mod)
+            graph = GraphDefinition.matrix(2, 1, [forward, forward, backward], [0, 1])
+            self.assertTrue(graph.inverse_closed())
+            self.assertFalse(GraphDefinition.matrix(2, 1, [forward], [0, 1]).inverse_closed())
+            self.assertFalse(GraphDefinition.matrix(2, 1, [([1, 0, 0, 0], mod)], [0, 1]).inverse_closed())
+
+    def test_large_label_set_admits_history_only_after_closure_proof(self):
+        from multigpubfs.memory_admission import TraversalMemory, compile_traversal_arms
+        # Repeated labels preserve the action set across the former size cutoff.
+        graph = GraphDefinition.permutation([list(range(1024))] * 257, list(range(1024)))
+        base = TraversalMemory("segmented24", "batch", "DEFAULT", {"shards": 1})
+        def arms(deadline):
+            return compile_traversal_arms(
+                graph, "balanced", base, lambda _: base,
+                {"segmented_hash_history_retention_v1": True}, {}, balanced_key="current",
+                automatic=True, compact_allowed=False, save_all_states=False, world=1,
+                deadline=deadline)
+        self.assertIn("hash_full_history", arms(None))
+        expired = arms(0)
+        self.assertNotIn("hash_full_history", expired)
+        self.assertIn("current", expired)
+
+    def test_cancelled_analysis_has_no_cached_verdict(self):
+        graph = GraphDefinition.permutation([[1, 0]], [0, 1])
+        with self.assertRaises(TimeoutError):
+            graph.inverse_closed(check=self.fail_deadline)
+        self.assertTrue(graph.inverse_closed())
+
+    @staticmethod
+    def fail_deadline():
+        raise TimeoutError
+
+
 class OverflowInverseGuard(unittest.TestCase):
  def test_wrapping_can_fake_modular_inverse(self):
   g=GraphDefinition.matrix(1,1,[([(1<<63)-1],3)],[2]);self.assertEqual(g.successor([2],0),[1]);self.assertFalse(g.inverse_closed())
