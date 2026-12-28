@@ -89,6 +89,22 @@ class IndexedInverseClosure(unittest.TestCase):
         self.assertNotIn("hash_full_history", expired)
         self.assertIn("current", expired)
 
+    def test_action_reduction_is_not_gated_by_state_width(self):
+        from multigpubfs.memory_admission import TraversalMemory, reduced_hash_generators
+        base = TraversalMemory("segmented24", "batch", "DEFAULT", {})
+        caps = dict(segmented_generator_reduction_v1=True,
+                    segmented_matrix_generator_reduction_v1=True)
+        width = 131073
+        move = list(range(1, width)) + [0]
+        graphs = (GraphDefinition.permutation([move, move], list(range(width))),
+                  GraphDefinition.matrix(1, width, [([2], 3), ([2], 3)], [1]*width))
+        for graph in graphs:
+            def offer(deadline):
+                return reduced_hash_generators(graph, base, caps, {}, save_all_states=False, deadline=deadline)
+            self.assertIsNone(offer(0))
+            self.assertEqual(offer(None).workers.reduce_generators, "1")
+            self.assertEqual(graph.generator_count, 2)
+
     def test_cancelled_analysis_has_no_cached_verdict(self):
         graph = GraphDefinition.permutation([[1, 0]], [0, 1])
         with self.assertRaises(TimeoutError):

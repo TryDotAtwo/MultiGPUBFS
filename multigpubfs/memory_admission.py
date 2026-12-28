@@ -3622,28 +3622,48 @@ def _wide_sender_filter_arms(graph, memory, capabilities, env, *, world, compact
     }
 
 
-def reduced_hash_generators(graph, memory, capabilities, env, *, save_all_states):
+def reduced_hash_generators(graph, memory, capabilities, env, *, save_all_states, deadline=None, proof=None):
     """Compile a traversal-only alternate for equal successor actions."""
     if (memory.backend != "segmented24" or TraversalOutput.requested(save_all_states).pilot_refusal(capabilities)
             or capabilities.get("segmented_generator_reduction_v1") is not True
             or "MGBFS_SEGMENT_REDUCE_GENERATORS" in env
-            or graph.generator_count < 2
-            or graph.state_elements * graph.generator_count > 262_144):
+            or graph.generator_count < 2):
         return None
+    if proof is None:
+        check = _coordinate_analysis_check(deadline, "GENERATOR_REDUCTION_DEADLINE")
+        try:
+            available = _has_redundant_actions(graph, capabilities, check)
+        except (_CoordinateAnalysisExpired, MemoryError):
+            available = False
+    else:
+        available = proof()
+    if available:
+        return replace(memory, workers=replace(memory.workers, reduce_generators="1"))
+    return None
+
+
+def _has_redundant_actions(graph, capabilities, check):
+    # Only offer an alternate. The original labelled graph is never edited.
+    if check:
+        check()
     action = graph.action
     generators = action["generators"]
     if action["kind"] == "matrix":
         n = action["rows"]
-        if (capabilities.get("segmented_matrix_generator_reduction_v1") is not True
-                or n * n * len(generators) > 262_144):
-            return None
+        if capabilities.get("segmented_matrix_generator_reduction_v1") is not True:
+            return False
         shifts = None
         if (capabilities.get("segmented_binary_orbit_generator_reduction_v1") is True
                 and (graph.state_elements <= 64 or capabilities.get(BITMAP_BINARY_MATRIX_WIDE_ABI) is True)):
             from .permutation_coordinates import binary_matrix_traversal_shifts
 
             shifts = binary_matrix_traversal_shifts(graph)
-        unique = _distinct_matrix_actions(graph, n, generators) if shifts is None else set(shifts) - {0}
+        if check:
+            check()
+        unique = _distinct_matrix_actions(graph, n, generators, check=check) if shifts is None else set(shifts) - {0}
+        if check:
+            check()
+        return len(unique) < len(generators)
     else:
         positions = tuple(range(graph.state_elements))
         if capabilities.get("segmented_generator_constant_components_v1") is True:
@@ -3653,18 +3673,22 @@ def reduced_hash_generators(graph, memory, capabilities, env, *, save_all_states
             # remain unchanged on every walk from this start.
             start = graph.start
             positions = tuple(
-                position for component in position_components(graph.state_elements, generators)
+                position for component in position_components(graph.state_elements, generators, check=check)
                 if any(start[i] != start[component[0]] for i in component[1:])
                 for position in component
             )
-        unique = {tuple(move[i] for i in positions) for move in generators}
-        unique.discard(positions)
-    if max(1, len(unique)) == graph.generator_count:
-        return None
-    return replace(memory, workers=replace(memory.workers, reduce_generators="1"))
+        seen = set()
+        for move in generators:
+            if check:
+                check()
+            key = tuple(move[i] for i in positions)
+            if key == positions or key in seen:
+                return True
+            seen.add(key)
+        return False
 
 
-def _distinct_matrix_actions(graph, rows, generators):
+def _distinct_matrix_actions(graph, rows, generators, *, check=None):
     modulus = generators[0]["modulo"]
     canonical_modulus = None
     if (modulus and all(g["modulo"] == modulus for g in generators)
@@ -3673,6 +3697,8 @@ def _distinct_matrix_actions(graph, rows, generators):
     identity = tuple(int(i % (rows + 1) == 0) for i in range(rows * rows))
     unique = set()
     for generator in generators:
+        if check:
+            check()
         mod = generator["modulo"]
         matrix = generator["matrix"]
         # Only a divisor of 2^64 can ignore the signed wrap before modular
@@ -4084,6 +4110,17 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
         capacity = baseline if preset == "maxmemory" else resolve("maxmemory")
         arms["capacity_default"] = TraversalArm(capacity, "maxmemory")
 
+    reduction = []
+
+    def reduction_proof():
+        if not reduction:
+            check = _coordinate_analysis_check(deadline, "GENERATOR_REDUCTION_DEADLINE")
+            try:
+                reduction.append(_has_redundant_actions(graph, capabilities, check))
+            except (_CoordinateAnalysisExpired, MemoryError):
+                reduction.append(False)
+        return reduction[0]
+
     closure = []
 
     def reversible():
@@ -4126,7 +4163,7 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
         hash_reference, hash_preset = ((baseline, preset) if baseline.backend == "segmented24"
                                        else (balanced, "balanced"))
         reduced = reduced_hash_generators(graph, hash_reference, capabilities, env,
-                                          save_all_states=save_all_states)
+                                          save_all_states=save_all_states, proof=reduction_proof)
         generation, exchange = _segmented_traversal_routes(
             graph, baseline, preset, capabilities, env, world=world, compact_allowed=compact_allowed,
             save_all_states=save_all_states, reduced=reduced,
@@ -4164,7 +4201,7 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
             # Keep Balanced's actual launch preset and representation. Its
             # one-slot recipe can share a name with a different MaxMemory arm.
             balanced_reduced = reduced_hash_generators(
-                graph, balanced, capabilities, env, save_all_states=save_all_states,
+                graph, balanced, capabilities, env, save_all_states=save_all_states, proof=reduction_proof,
             )
             routes, exchange = _segmented_traversal_routes(
                 graph, balanced, "balanced", capabilities, env, world=world, compact_allowed=compact_allowed,
@@ -4234,7 +4271,7 @@ def compile_traversal_arms(graph, preset, baseline, resolve, capabilities, env, 
                 # A bitmap or legacy reference does not certify the segmented
                 # action even if a cold Batch recipe can execute it.
                 cold_reduction = reduced_hash_generators(
-                    graph, cold.memory, capabilities, env, save_all_states=save_all_states,
+                    graph, cold.memory, capabilities, env, save_all_states=save_all_states, proof=reduction_proof,
                 ) is not None
             if cold_reduction:
                 workers = replace(cold.memory.workers, reduce_generators="1")
