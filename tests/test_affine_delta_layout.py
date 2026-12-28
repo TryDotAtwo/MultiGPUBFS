@@ -478,12 +478,33 @@ def test_common_flag_for_noncommuting_shears_reaches_catalog(p):
     assert any("_flag" in key and arm.recipe.coordinate_control in arms for key, arm in arms.items())
 
 
-def test_common_flag_rejects_nonzero_stable_image():
+def test_common_flag_rejects_whole_space_stable_image():
     graph = _actions(2, 5)
     source = compile_matrix_coordinates(graph, precompress=False)
     with pytest.raises(ValueError, match="NO_COMMON_LOCAL_UNITRIANGULAR_FLAG"):
         compile_delta_layout(source, AffineLayoutHardware(), program=policy.affine_binary_program,
                              strategy="flag")
+
+
+@pytest.mark.parametrize("p", [2, 3])
+def test_local_flag_preserves_irreducible_block_and_triangularizes_quotient(p):
+    # Opposing shears span a stable plane. Outside it a shear runs
+    # against the input order. The remaining coupling goes into the plane.
+    edges = [(i, 4) for i in range(4)] + [(0, 1), (1, 0), (3, 2), (0, 3), (3, 2)]
+    moves = [([int(i == j) + int((i, j) == edge) for i in range(5) for j in range(5)], p)
+             for edge in edges]
+    graph = GraphDefinition.matrix(5, 1, moves, [0, 0, 0, 0, 1])
+    source = compile_matrix_coordinates(graph, precompress=False)
+    program = policy.affine_binary_program if p == 2 else policy.affine_sparse_program
+    plan = compile_delta_layout(source, AffineLayoutHardware(), program=program, strategy="flag")
+    assert plan.search_stop_reason == "UNITRIANGULAR_QUOTIENT_STABLE_DIM_2"
+    changed = plan.coordinates
+    assert all(m[i][j] == int(i == j) for m in changed.M for i in range(2, 4) for j in range(i+1))
+    for rank in range(source.domain):
+        state = source.decode(rank)
+        for label in range(len(edges)):
+            assert changed.decode(changed.step(changed.encode(state), label)) == tuple(
+                graph.successor(list(state), label))
 
 
 @pytest.mark.parametrize("p", [2, 3])
