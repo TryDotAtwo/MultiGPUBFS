@@ -178,3 +178,69 @@ def compile_owner_layout(source, hardware, world, *, maximum_work=None, deadline
         _crossings(source, places, exact, budget), _crossings(changed, places, exact, budget),
         2, "UNITRIANGULAR_OWNER_QUOTIENT" if quotient else "CYCLIC_DISPLACEMENT_SPACES", hardware.hardware_key,
     )
+
+
+def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
+    """Exact labeled cuts for low base-p digits, including singular maps.
+
+    At a fixed source rank, free high digits map uniformly onto one
+    coset of the high-to-low block image. Group destinations by their
+    canonical residual modulo this image. Counting ranks in a coset per
+    node avoids both vertex enumeration and a rank-pair table.
+    """
+    from .affine_interval_measure import _node_runs
+
+    p = source.prime
+    if type(world) is not int or not 1 < world <= source.domain or source.domain % world:
+        raise ValueError("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED")
+    budget = _Budget(None, deadline, None)
+    k, power = 0, 1
+    while power < world:
+        k += 1
+        power *= p
+    runs = _node_runs(rank_nodes, world)
+    nodes = [None] * world
+    for node, spans in enumerate(runs):
+        for start, end in spans:
+            nodes[start:end] = [node] * (end - start)
+    digits = [tuple(rank // p**i % p for i in range(k)) for rank in range(world)]
+    sent, received = [0]*world, [0]*world
+    outgoing, incoming = [0]*len(runs), [0]*len(runs)
+    labels = []
+    for matrix, bias in zip(source.M, source.c, strict=True):
+        budget.charge(k * len(source.basis))
+        rows, pivots = _rref(tuple(zip(*(row[k:] for row in matrix[:k]))), k, p, budget)
+
+        def residual(vector):
+            for row, pivot in zip(rows, pivots, strict=True):
+                if vector[pivot]:
+                    vector = tuple((x - vector[pivot]*y) % p for x, y in zip(vector, row))
+            return vector
+
+        budget.charge(world * k * (k + 2*len(rows)))
+        targets = [residual(v) for v in digits]
+        origins = [residual(tuple((bias[i] + sum(a*b for a, b in zip(matrix[i], v))) % p
+                                  for i in range(k))) for v in digits]
+        sources = Counter(origins)
+        local_sources = Counter(zip(origins, nodes))
+        local_targets = Counter(zip(targets, nodes))
+        fiber = source.domain // world
+        multiplicity = fiber // p**len(rows)
+        cut = 0
+        for rank, (src, dst, node) in enumerate(zip(origins, targets, nodes, strict=True)):
+            stay = multiplicity if src == dst else 0
+            sent[rank] += fiber - stay
+            received[rank] += sources[dst]*multiplicity - stay
+            cut += fiber - stay
+            if runs:
+                outgoing[node] += fiber - local_targets[src, node]*multiplicity
+                incoming[node] += (sources[dst] - local_sources[dst, node])*multiplicity
+        labels.append(cut)
+    result = dict(total=sum(sent), by_source=tuple(sent), by_destination=tuple(received),
+                  by_label=tuple(labels), guaranteed_local_labels=labels.count(0),
+                  scope="FULL_COORDINATE_DOMAIN", exact=True)
+    if runs:
+        result["inter_node"] = dict(total=sum(outgoing), by_source=tuple(outgoing),
+                                    by_destination=tuple(incoming), rank_runs=runs,
+                                    scope="FULL_COORDINATE_DOMAIN", exact=True)
+    return result

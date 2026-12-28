@@ -129,6 +129,11 @@ def layout_exposure(proposal, charge):
     return exposure
 
 
+def _measured_cut(proposal):
+    return (proposal.get("model_target") == "AFFINE_INTERVAL_CROSSINGS"
+            or (proposal.get("model_target") == "AFFINE_CYCLIC_OWNER_CUT" and proposal.get("basis_proof")))
+
+
 def order_interval_leaves(order, leaves, recipes, dependencies, evidence):
     """Order interchangeable optional probes within their existing slots.
 
@@ -143,7 +148,7 @@ def order_interval_leaves(order, leaves, recipes, dependencies, evidence):
             continue
         recipe = recipes.get(key) or {}
         proposal = recipe.get("coordinate_proposal") or {}
-        if proposal.get("model_target") != "AFFINE_INTERVAL_CROSSINGS":
+        if not _measured_cut(proposal):
             continue
         charge = dict(candidate=key, control=parent)
         exposure = layout_exposure(proposal, charge)
@@ -184,7 +189,7 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
         control = observed.get(parent)
         proposal = (recipes.get(key) or {}).get("coordinate_proposal") or {}
         if (not control or key in observed or not control.get("native_seconds")
-                or proposal.get("model_target") != "AFFINE_INTERVAL_CROSSINGS"):
+                or not _measured_cut(proposal)):
             continue
         if replay:
             return key, control
@@ -195,7 +200,7 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
         evidence.setdefault("resident_layout_offer", charge)
         evidence.setdefault("resident_layout_offers", []).append(charge)
         if price["probe"]:
-            margin = min(m["net_seconds"]["growth"] for m in price["posteriors"].values())
+            margin = min(m["decision_seconds"] for m in price["posteriors"].values())
             options.append((margin, exposure, key, control, charge))
     if not options:
         return None

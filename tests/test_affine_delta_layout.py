@@ -514,3 +514,32 @@ def test_owner_quotient_survives_a_nontriangular_local_action(p):
         assert len({routes[i, label] for i in range(world)}) == world
     arms = _catalog(graph, world, features={policy.BITMAP_AFFINE_CYCLIC_LAYOUT_ABI: True})
     assert any("_quotient" in key and arm.recipe.coordinate_control in arms for key, arm in arms.items())
+
+
+@pytest.mark.parametrize("prime,width", [(2, 5), (3, 4)])
+def test_cyclic_cosets_match_every_labeled_edge_on_interleaved_nodes(prime, width):
+    from multigpubfs.affine_owner_coordinates import cyclic_measure
+
+    source = compile_matrix_coordinates(_actions(prime, width, extra_labels=True), precompress=False)
+    world = prime**2
+    nodes = tuple(i % 2 for i in range(world))
+    measure = cyclic_measure(source, world, rank_nodes=nodes)
+    send, recv = [0]*world, [0]*world
+    outgoing, incoming = [0, 0], [0, 0]
+    labels = [0]*len(source.M)
+    for rank in range(source.domain):
+        a = rank % world
+        for label in range(len(labels)):
+            b = source.step(rank, label) % world
+            if a != b:
+                send[a] += 1
+                recv[b] += 1
+                labels[label] += 1
+            if nodes[a] != nodes[b]:
+                outgoing[nodes[a]] += 1
+                incoming[nodes[b]] += 1
+    assert measure["by_label"] == tuple(labels)
+    assert measure["by_source"] == tuple(send)
+    assert measure["by_destination"] == tuple(recv)
+    assert measure["inter_node"]["by_source"] == tuple(outgoing)
+    assert measure["inter_node"]["by_destination"] == tuple(incoming)

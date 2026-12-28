@@ -2028,6 +2028,16 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
                                                  rank_nodes=topology[1] if topology else None)
             basis_proof.update(canonical_measure=counts[identity], proposed_measure=counts[layout.transform],
                                canonical_bound=layout.baseline_cost.total, proposed_bound=layout.selected_cost.total)
+        if owner_program and coordinates.domain % world == 0:
+            from .affine_owner_coordinates import cyclic_measure
+            counts = interval_counts if interval_counts is not None else {}
+            for q, chart in ((identity, coordinates), (layout.transform, layout.coordinates)):
+                key = ("cyclic", q)
+                if key not in counts:
+                    counts[key] = cyclic_measure(chart, world, deadline=deadline,
+                                                 rank_nodes=topology[1] if topology else None)
+            basis_proof = dict(canonical_measure=counts["cyclic", identity],
+                               proposed_measure=counts["cyclic", layout.transform])
     except (AffineBudgetExceeded, _CoordinateAnalysisExpired) as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED")
     except ValueError as error:
@@ -2059,6 +2069,8 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
                         crossing_count="EXACT", baseline_model_cost=cost(basis_proof["canonical_measure"]),
                         proposed_model_cost=cost(basis_proof["proposed_measure"]))
     elif owner_program:
+        if coordinates.domain % world == 0:
+            proposal["basis_proof"] = basis_proof
         proposal.update(model_target="AFFINE_CYCLIC_OWNER_CUT", scope="FULL_COORDINATE_DOMAIN",
                         labelled_arcs=coordinates.domain * len(coordinates.M),
                         crossing_count="EXACT" if layout.selected_cost.exact else "UPPER_BOUND",
