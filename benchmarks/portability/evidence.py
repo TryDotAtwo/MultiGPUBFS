@@ -21,6 +21,26 @@ def summarize(row):
                 counters.setdefault(int(device), []).append(utilization)
         out["physical_api_window"] = {i: dict(samples=len(v), mean_util_percent=sum(v)/len(v),
                                                  peak_util_percent=max(v)) for i, v in counters.items()}
+    selection = row.get("execution_selection") or {}
+    out["selected"] = selection.get("selected")
+    # Separate shortlisting from final trials. Nested records can include
+    # the same attempt more than once, so never total their clocks here.
+    def stages(node, path):
+        if not isinstance(node, dict):
+            return
+        if isinstance(node.get("attempts"), list):
+            attempts = node["attempts"]
+            yield dict(path=path, status=node.get("status"), scope=node.get("scope"),
+                       seconds=node.get("seconds"), count=len(attempts),
+                       trials=[{k: a[k] for k in ("key", "arm", "candidate", "reason", "status",
+                               "commit_seconds", "wall_seconds", "seconds", "depth", "completed_depth")
+                               if k in a and isinstance(a[k], (str, int, float))}
+                               for a in attempts if isinstance(a, dict)])
+        for name, child in node.items():
+            if isinstance(child, dict):
+                yield from stages(child, path + "." + name)
+    out["stages"] = list(stages(selection, "selection"))
+    out["policy_fields"] = sorted(selection)
     return out
 
 
