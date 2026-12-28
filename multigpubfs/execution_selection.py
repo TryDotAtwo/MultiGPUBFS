@@ -6132,6 +6132,7 @@ def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None, las
     A retained boundary missing in a competing cut gives regret one:
     concentrate all mass on its two adjacent old owners. Otherwise every
     crossing retained here is retained by every competitor, giving zero.
+    With measured pairs also consider the busiest sender and receiver.
     For any nonnegative mixture normalized at the source, worst regret
     occurs at an endpoint. No prior on bottlenecks or link rates is used.
     """
@@ -6143,6 +6144,8 @@ def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None, las
     minimum = min(spans.values())
     common = set.intersection(*(set(ends) for ends in spans))
     payload, recent = {}, {}
+    from fractions import Fraction
+    port_models = {}
     world = len(before)
     last_total = 0
     if (type(sent_bytes) is int and sent_bytes > 0
@@ -6159,26 +6162,41 @@ def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None, las
                         and all(type(x) is int and 0 <= x <= peer_bytes[i][j] for j, x in enumerate(row))
                         for i, row in enumerate(last_peer_bytes))):
             last_total = sum(map(sum, last_peer_bytes))
-        for ends in spans:
-            owner = [bisect_left(ends, end) for end in before]
-            payload[ends] = sum(value for i, row in enumerate(peer_bytes)
-                                for j, value in enumerate(row) if owner[i] != owner[j])
-            if last_total:
-                recent[ends] = sum(value for i, row in enumerate(last_peer_bytes)
-                                   for j, value in enumerate(row) if owner[i] != owner[j])
-    # Use exact common denominators. Evaluate both persistence of the
-    # whole prefix and a reset to the last completed expansion. A silent
-    # layer has no conditional distribution of remote payload.
-    scale = (sent_bytes if payload else 1) * (last_total or 1)
-    least = min(payload.values(), default=0)
-    least_recent = min(recent.values(), default=0)
+        # A shared bus, independent injection ports and independent
+        # receive ports are distinct limiting cases. Normalize each by
+        # the measured source load in that same model and time window.
+        def project(matrix, totals, window):
+            tx, rx = {}, {}
+            for ends in spans:
+                owner = [bisect_left(ends, end) for end in before]
+                sent, received = [0]*len(ends), [0]*len(ends)
+                for i, row in enumerate(matrix):
+                    for j, value in enumerate(row):
+                        if owner[i] != owner[j]:
+                            sent[owner[i]] += value
+                            received[owner[j]] += value
+                totals[ends] = sum(sent)
+                tx[ends], rx[ends] = max(sent), max(received)
+            port_models[window + "_tx"] = max(map(sum, matrix)), tx
+            port_models[window + "_rx"] = max(map(sum, zip(*matrix))), rx
+
+        project(peer_bytes, payload, "prefix")
+        if last_total:
+            project(last_peer_bytes, recent, "last")
+
+    models = dict(port_models)
+    if payload:
+        models["prefix_total"] = sent_bytes, payload
+    if recent:
+        models["last_total"] = last_total, recent
+    minima = {name: min(loads.values()) for name, (_, loads) in models.items()}
 
     def regret(ends):
-        crossing = ((payload[ends] - least) * (last_total or 1) if payload
-                    else int(not common.issuperset(ends)))
-        if recent:
-            crossing = max(crossing, (recent[ends] - least_recent) * sent_bytes)
-        return max((spans[ends] - minimum) * scale, baseline * crossing)
+        worst = Fraction(spans[ends] - minimum, baseline)
+        if not models:
+            return max(worst, int(not common.issuperset(ends)))
+        return max(worst, *(Fraction(loads[ends] - minima[name], reference)
+                            for name, (reference, loads) in models.items()))
 
     chosen = min(spans, key=lambda ends: (regret(ends), -alternatives[ends][0]))
     return chosen, dict(model="CONDITIONAL_MERGE_MINIMAX", source_peak=baseline,
@@ -6187,7 +6205,8 @@ def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None, las
                         options=[dict(ends=list(ends), peak=span, retained_span=alternatives[ends][0],
                                       reclassified_remote_bytes=payload.get(ends),
                                       last_reclassified_remote_bytes=recent.get(ends),
-                                      worst_relative_regret=regret(ends) / (baseline * scale),
+                                      peak_port_bytes={k: loads[ends] for k, (_, loads) in port_models.items()},
+                                      worst_relative_regret=float(regret(ends)),
                                       exposed_cut=not common.issuperset(ends))
                                  for ends, span in spans.items()])
 

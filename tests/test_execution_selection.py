@@ -7391,3 +7391,18 @@ def test_capped_exact_counts_stop_only_with_consistent_certificate(tmp_path, ext
             assert calls == [key]
             assert proof["speed_status"] == "UNVERIFIED"
             assert pilot.publish(proof)["layer_sizes"] == _layers(3)
+
+
+def test_equal_crossing_bytes_distinguish_concentrated_ports():
+    from multigpubfs.execution_selection import _merge_design
+
+    before = (1, 2, 3, 4, 5)
+    options = {(2, 3, 5): (4, "joined"), (1, 3, 5): (3, "split")}
+    matrix = [[0]*5 for _ in before]
+    matrix[0][3] = matrix[1][3] = 1
+    for traffic, port in ((matrix, "prefix_tx"), (list(map(list, zip(*matrix))), "prefix_rx")):
+        chosen, design = _merge_design(before, options, peer_bytes=traffic, sent_bytes=2)
+        assert chosen == (1, 3, 5)
+        rows = design["options"]
+        assert [r["reclassified_remote_bytes"] for r in rows] == [2, 2]
+        assert [r["peak_port_bytes"][port] for r in rows] == [2, 1]
