@@ -1,4 +1,7 @@
-//! The completed-layer boundary after either candidate transport has drained.
+// Source time, wall time, submitted bytes and packet count accompany
+// the two existing count/status words in one collective.
+pub(super) const OWNER_BOUNDARY_WORDS: usize = 6;
+// The completed-layer boundary after either candidate transport has drained.
 
 use super::{packet::GenerationStaging, Range, SegmentedDistributedBfs};
 use crate::generic_distributed_native::DistributedAdvance;
@@ -14,7 +17,7 @@ pub(super) struct CompletedLayer {
     current: Vec<Range>,
     counts: Vec<u64>,
     owner_generation_rates: Option<Vec<u32>>,
-    owner_pipeline_times: Option<Vec<[u64; 2]>>,
+    owner_pipeline_times: Option<Vec<[u64; 4]>>,
     pub(super) local: u64,
     pub(super) global: u64,
 }
@@ -35,7 +38,7 @@ impl SegmentedDistributedBfs {
         next_stop: &mut u32,
         generation_rate: u32,
         generation_transfer_ns: u64,
-        owner_pipeline_times: [u64; 2],
+        owner_pipeline_times: [u64; 4],
     ) -> Result<Option<CompletedLayer>> {
         let mut current = Vec::new();
         let mut local = 0u64;
@@ -122,17 +125,15 @@ impl SegmentedDistributedBfs {
         next_stop: &mut u32,
         generation_rate: u32,
         generation_transfer_ns: u64,
-        owner_pipeline_times: [u64; 2],
-    ) -> Result<Option<(Vec<u64>, Option<Vec<u32>>, Option<Vec<[u64; 2]>>)>> {
+        owner_pipeline_times: [u64; 4],
+    ) -> Result<Option<(Vec<u64>, Option<Vec<u32>>, Option<Vec<[u64; 4]>>)>> {
         let world = self.plan.world as usize;
         let stream = self.base.stream.ptr;
         let packet = self.uses_packet_transport();
         let staged = self.generation_staging.is_some();
-        let pipeline_gather = (packet
-            && self.dense_owner_adaptation_enabled
-            && super::dense::owner_pipeline_policy())
-        .then(super::dense::owner_boundary_gather)
-        .flatten();
+        let pipeline_gather = (packet && self.dense_owner_adaptation_enabled)
+            .then(super::dense::owner_boundary_gather)
+            .flatten();
         let boundary = [
             local,
             if packet {
@@ -154,14 +155,18 @@ impl SegmentedDistributedBfs {
             },
             owner_pipeline_times[0],
             owner_pipeline_times[1],
+            owner_pipeline_times[2],
+            owner_pipeline_times[3],
         ];
         let words = if pipeline_gather.is_some() {
-            4
+            OWNER_BOUNDARY_WORDS
         } else if packet {
             2
         } else {
             1
         };
+        // Keep input at byte 32 disjoint from all gather destinations.
+        let output_offset = if pipeline_gather.is_some() { 32 + OWNER_BOUNDARY_WORDS * 8 } else { 64 };
         let mut counts = vec![0u64; world * words];
         let submitted = (|| -> Result<()> {
             crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
@@ -179,7 +184,7 @@ impl SegmentedDistributedBfs {
                     gather(
                         self.comm.ptr,
                         self.control.at(32),
-                        self.control.at(64),
+                        self.control.at(output_offset),
                         words,
                         stream,
                     )
@@ -189,7 +194,7 @@ impl SegmentedDistributedBfs {
                     mgbfs_nccl_all_gather_pair_u64(
                         self.comm.ptr,
                         self.control.at(32),
-                        self.control.at(64),
+                        self.control.at(output_offset),
                         stream,
                     )
                 })?;
@@ -198,7 +203,7 @@ impl SegmentedDistributedBfs {
                     mgbfs_nccl_all_gather_u64(
                         self.comm.ptr,
                         self.control.at(32),
-                        self.control.at(64),
+                        self.control.at(output_offset),
                         stream,
                     )
                 })?;
@@ -206,7 +211,7 @@ impl SegmentedDistributedBfs {
             crate::generic_native::checked!(cudaMemcpyAsync, unsafe {
                 cudaMemcpyAsync(
                     counts.as_mut_ptr().cast(),
-                    self.control.at::<c_void>(64),
+                    self.control.at::<c_void>(output_offset),
                     counts.len() * 8,
                     2,
                     stream,
@@ -225,7 +230,7 @@ impl SegmentedDistributedBfs {
         let mut owner_rates = self.dense_owner_adaptation_enabled.then(|| vec![0; world]);
         let owner_pipeline_times = pipeline_gather.map(|_| {
             (0..world)
-                .map(|rank| [counts[words * rank + 2], counts[words * rank + 3]])
+                .map(|rank| std::array::from_fn(|i| counts[words * rank + 2 + i]))
                 .collect()
         });
         if packet {

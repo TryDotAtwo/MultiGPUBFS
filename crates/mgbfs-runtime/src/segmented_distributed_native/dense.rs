@@ -58,14 +58,13 @@ pub(super) fn active_index_requested() -> bool {
 }
 
 /// Startup nanoseconds and nanoseconds per transferred bitmap word.
-pub(super) fn owner_swap_link_cost() -> (u64, u64) {
+pub(super) fn owner_swap_link_cost() -> Option<(u64, u64)> {
     std::env::var("MGBFS_SEGMENT_DENSE_OWNER_LINK_NS")
         .ok()
         .and_then(|value| {
             let (startup, word) = value.split_once(',')?;
-            Some((startup.parse().ok()?, word.parse::<u64>().ok()?.max(1)))
+            Some((startup.parse().ok()?, word.parse::<u64>().ok()?))
         })
-        .unwrap_or((100_000, 8))
 }
 
 #[derive(Default)]
@@ -79,7 +78,7 @@ pub(super) struct OwnerMigrations {
     forced_depths: Vec<u64>,
     forced_preparations: Vec<ForcedOwnerPreparation>,
     next_decision_depth: u64,
-    observed_cost_ns: BTreeMap<(usize, usize), u64>,
+    observed_cost_ns: BTreeMap<((usize, usize), u64, u64, bool), u64>,
     rejected_pairs: BTreeSet<(usize, usize)>,
     memory_rejections: u64,
     depths: Vec<u64>,
@@ -144,11 +143,12 @@ impl OwnerMigrations {
                 serde_json::json!(self.joint_delegation_saving_ns);
         }
         if enabled {
+            report["dense_owner_migration_pricing"] = "same-geometry-or-endpoint-envelope-v1".into();
             report["dense_owner_adaptation_enabled"] = true.into();
             report["dense_owner_adaptation_cost_model"] = if owner_pipeline_policy() {
                 "exposed-source-tail-v1"
             } else {
-                "producer-eight-layer-v1"
+                "producer-current-frontier-v2"
             }
             .into();
             if owner_pipeline_policy() && owner_boundary_gather().is_none() {
@@ -2598,13 +2598,12 @@ impl SegmentedDistributedBfs {
                 })
                 .max_by_key(|&(_, time)| time)
                 .unwrap();
-            let (startup_ns, word_ns) = owner_swap_link_cost();
-            let horizon = crate::segmented_strategy::dense_owner_swap_horizon(
-                bitmap.domain.total,
-                visited_count,
-                self.depth,
-                profile_max_layers,
-            );
+            // Only the pending expansion is committed. Domain size is
+            // an upper bound, not a forecast of future paying layers.
+            if profile_max_layers.is_some_and(|limit| self.depth >= u64::from(limit)) {
+                return Ok(0);
+            }
+            let link = owner_swap_link_cost();
             let unseen_ranks = bitmap.domain.total.saturating_sub(visited_count);
             let best = (0..world)
                 .filter(|&rank| rank != critical)
@@ -2624,32 +2623,19 @@ impl SegmentedDistributedBfs {
                         producer_saving
                     }
                     .saturating_sub(delegation_saving);
-                    // Each direction copies visited and both frontier banks. Use
-                    // serialized cost as a conservative estimate even when links overlap.
-                    let words =
-                        u128::from(words_by_rank[critical]) + u128::from(words_by_rank[rank]);
-                    let rebuild = if indexed {
-                        // Two read-only local plane scans per rank at 4 GB/s,
-                        // plus one kernel startup per nonempty bank (at most four).
-                        4 * 20_000 + 2 * words * 2
+                    let geometry = (pair, words_by_rank[pair.0], words_by_rank[pair.1], indexed);
+                    let cost = if let Some(measured) = migrations.observed_cost_ns.get(&geometry) {
+                        u128::from(*measured)
+                    } else if let Some((startup, word)) = link {
+                        // Explicit cost per launch and bitmap word. Include
+                        // the two frontier scans when rebuilding the index.
+                        let planes = if indexed { 5u128 } else { 3 };
+                        let words = u128::from(geometry.1) + u128::from(geometry.2);
+                        planes * (2 * u128::from(startup) + words * u128::from(word))
                     } else {
-                        0
+                        migrations.pipeline_times.cold_owner_cost(pair, &words_by_rank, indexed)?
                     };
-                    let model_cost =
-                        6 * u128::from(startup_ns) + 3 * words * u128::from(word_ns) + rebuild;
-                    let observed_cost =
-                        migrations.observed_cost_ns.get(&pair).copied().unwrap_or(0);
-                    let cost = model_cost.max(u128::from(observed_cost));
-                    let forecast = owner_swap_generation_forecast(
-                        saving,
-                        if owner_pipeline_policy() || joint {
-                            horizon.min(1)
-                        } else {
-                            horizon
-                        },
-                        unseen_ranks,
-                        rate_difference,
-                    );
+                    let forecast = owner_swap_generation_forecast(saving, 1, unseen_ranks, rate_difference);
                     let gain = forecast.checked_sub(cost)?;
                     (gain != 0).then_some((gain, rank, saving, cost))
                 })
@@ -2903,7 +2889,7 @@ impl SegmentedDistributedBfs {
         // A failure can leave some devices with the updated map or counters.
         // Abort the job on any upload error, without publishing host ownership.
         // On success the same vote reports the critical transfer time.
-        let elapsed_micros = migration_started
+        let elapsed_micros = boundary_started
             .elapsed()
             .as_nanos()
             .div_ceil(1_000)
@@ -3036,7 +3022,8 @@ impl SegmentedDistributedBfs {
         migrations.seconds += migration_started.elapsed().as_secs_f64();
         migrations.critical_ns = migrations.critical_ns.saturating_add(observed_ns);
         migrations.rejected_pairs.clear();
-        let pair_cost = migrations.observed_cost_ns.entry(pair).or_default();
+        let geometry = (pair, words_by_rank[pair.0], words_by_rank[pair.1], indexed);
+        let pair_cost = migrations.observed_cost_ns.entry(geometry).or_default();
         *pair_cost = (*pair_cost).max(observed_ns);
         if let Some((saving, cost)) = estimate {
             migrations.first_estimate.get_or_insert((

@@ -2520,10 +2520,9 @@ impl SegmentedDistributedBfs {
         next_stop: &mut u32,
     ) -> Result<DistributedAdvance> {
         *next_stop = 0;
-        let owner_pipeline_started = (self.dense_owner_adaptation_enabled
-            && dense::owner_pipeline_policy())
-        .then(std::time::Instant::now);
+        let owner_pipeline_started = self.dense_owner_adaptation_enabled.then(std::time::Instant::now);
         self.connect_packet_control()?;
+        let owner_transport_start = self.dense_owner_adaptation_enabled.then(|| self.transport_totals());
         let transport_start = self.layer_stats_active().then(|| self.transport_totals());
         // Exact payload exchange and padded exchange have different NCCL message
         // contracts. Agree once before the first chunk so a per-rank environment
@@ -2697,7 +2696,7 @@ impl SegmentedDistributedBfs {
             let mut generation_rate = 0u32;
             let mut generation_sample_parents = 0u64;
             let mut generation_transfer_ns = 0u64;
-            let mut owner_pipeline_times = [0; 2];
+            let mut owner_pipeline_times = [0; 4];
             let mut packet_pipeline_timing = None;
             let mut rank_prefilter_layer = None;
             let mut dense_pull = None;
@@ -2737,7 +2736,15 @@ impl SegmentedDistributedBfs {
                 packet_pipeline_timing = layer.pipeline_timing;
                 generation_sample_parents = layer.route_sample_parents;
                 generation_rate = layer.generation_rate;
-                owner_pipeline_times = [layer.pipeline_source_ns, layer.pipeline_wall_ns];
+                if let Some((_, first_bytes, _, first_packets)) = owner_transport_start {
+                    let (_, bytes, _, packets) = self.transport_totals();
+                    owner_pipeline_times = [
+                        layer.pipeline_source_ns,
+                        layer.pipeline_wall_ns,
+                        bytes.saturating_sub(first_bytes),
+                        packets.saturating_sub(first_packets),
+                    ];
+                }
                 layer_peak_queue = layer.max_bucket;
                 if stats {
                     sent_counts = layer.sent;

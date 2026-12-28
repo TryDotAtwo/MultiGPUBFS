@@ -333,29 +333,6 @@ fn mixed_pull_compares_peak_and_aggregate_without_a_speed_multiplier() {
     assert!(!eligible(u64::MAX, &[u64::MAX], &[u64::MAX], u32::MAX));
 }
 
-/// Count the current expansion and at most one more per unseen rank, subject
-/// to the pilot cutoff and the forecast horizon of eight layers.
-pub(crate) fn dense_owner_swap_horizon(
-    domain: u64,
-    visited_count: u64,
-    depth: u64,
-    profile_max_layers: Option<u32>,
-) -> u64 {
-    let max_expansions = domain.saturating_sub(visited_count).min(7) + 1;
-    profile_max_layers.map_or(max_expansions, |limit| {
-        u64::from(limit).saturating_sub(depth).min(max_expansions)
-    })
-}
-
-#[test]
-fn dense_owner_swap_horizon_respects_both_bounds() {
-    assert_eq!(dense_owner_swap_horizon(100, 10, 6, None), 8);
-    assert_eq!(dense_owner_swap_horizon(100, 98, 6, None), 3);
-    assert_eq!(dense_owner_swap_horizon(100, 100, 6, None), 1);
-    assert_eq!(dense_owner_swap_horizon(100, 98, 6, Some(8)), 2);
-    assert_eq!(dense_owner_swap_horizon(100, 98, 6, Some(6)), 0);
-}
-
 /// Require both recent frontiers to favor the same physical owner permutation.
 /// Returns the conservative estimated saving per layer, before migration.
 pub fn dense_owner_swap_saving(
@@ -410,18 +387,18 @@ pub(crate) struct DenseOwnerGenerationRates {
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 #[derive(Default)]
 pub(crate) struct DenseOwnerPipelineTimes {
-    latest: Vec<[u64; 2]>,
-    previous: Vec<[u64; 2]>,
+    latest: Vec<[u64; 4]>,
+    previous: Vec<[u64; 4]>,
 }
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 impl DenseOwnerPipelineTimes {
-    pub(crate) fn record(&mut self, times: Vec<[u64; 2]>) {
+    pub(crate) fn record(&mut self, times: Vec<[u64; 4]>) {
         self.previous = std::mem::replace(&mut self.latest, times);
     }
 
     pub(crate) fn saving_cap(&self, pair: (usize, usize)) -> u128 {
-        let exposure = |times: &[[u64; 2]]| {
+        let exposure = |times: &[[u64; 4]]| {
             let (left, right) = pair;
             if times.len() < 2
                 || left >= times.len()
@@ -429,7 +406,7 @@ impl DenseOwnerPipelineTimes {
                 || left == right
                 || times
                     .iter()
-                    .any(|&[source, committed]| source == 0 || committed < source)
+                    .any(|&[source, committed, ..]| source == 0 || committed < source)
             {
                 return 0;
             }
@@ -456,6 +433,38 @@ impl DenseOwnerPipelineTimes {
         u128::from(exposure(&self.latest).min(exposure(&self.previous)))
     }
 
+    /// Cold quote in ns. Conditional on a stationary nonnegative cost per
+    /// submitted byte and per message, either extreme can explain a layer.
+    /// Use the larger forecast over both extremes and both committed layers.
+    /// Wall includes computation. This is an endpoint proxy, not a physical
+    /// link measurement. Conservatively price the optional local rebuild
+    /// scans like additional transfers until a matching cutover is observed.
+    pub(crate) fn cold_owner_cost(
+        &self,
+        pair: (usize, usize),
+        words: &[u64],
+        indexed: bool,
+    ) -> Option<u128> {
+        let planes = if indexed { 3u128 + 2 } else { 3 };
+        let mut worst = 0;
+        for layer in [&self.latest, &self.previous] {
+            let mut serial = 0u128;
+            for rank in [pair.0, pair.1] {
+                let [_, wall, bytes, messages] = *layer.get(rank)?;
+                if wall == 0 || bytes == 0 || messages == 0 {
+                    return None;
+                }
+                let volume = planes * u128::from(*words.get(rank)?) * 8;
+                let time = u128::from(wall);
+                let by_volume = time.saturating_mul(volume).div_ceil(u128::from(bytes));
+                let by_launch = (time * planes).div_ceil(u128::from(messages));
+                serial = serial.saturating_add(by_volume.max(by_launch));
+            }
+            worst = worst.max(serial);
+        }
+        Some(worst)
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.latest.clear();
         self.previous.clear();
@@ -463,15 +472,29 @@ impl DenseOwnerPipelineTimes {
 }
 
 #[test]
+fn owner_price_needs_both_endpoints_and_reprices_the_actual_planes() {
+    let mut times = DenseOwnerPipelineTimes::default();
+    let pair = (0, 1);
+    let words = [10, 10];
+    times.record(vec![[80, 100, 800, 100], [80, 100, 8000, 10]]);
+    assert_eq!(times.cold_owner_cost(pair, &words, false), None);
+    times.record(vec![[60, 80, 800, 100], [60, 80, 8000, 10]]);
+    assert_eq!(times.cold_owner_cost(pair, &words, false), Some(60));
+    assert_eq!(times.cold_owner_cost(pair, &words, true), Some(100));
+    times.record(vec![[30, 50, 800, 100], [30, 50, 0, 0]]);
+    assert_eq!(times.cold_owner_cost(pair, &words, false), None);
+}
+
+#[test]
 fn dense_owner_pipeline_rejects_drain_dominated_and_unobserved_payoff() {
     let mut times = DenseOwnerPipelineTimes::default();
     assert_eq!(times.saving_cap((0, 1)), 0);
-    times.record(vec![[8_000_000, 40_000_000], [2_000_000, 40_000_000]]);
-    times.record(vec![[9_000_000, 40_000_000], [2_000_000, 40_000_000]]);
+    times.record(vec![[8_000_000, 40_000_000, 0, 0], [2_000_000, 40_000_000, 0, 0]]);
+    times.record(vec![[9_000_000, 40_000_000, 0, 0], [2_000_000, 40_000_000, 0, 0]]);
     assert_eq!(times.saving_cap((0, 1)), 0);
-    times.record(vec![[20_000_000, 21_000_000], [2_000_000, 21_000_000]]);
+    times.record(vec![[20_000_000, 21_000_000, 0, 0], [2_000_000, 21_000_000, 0, 0]]);
     assert_eq!(times.saving_cap((0, 1)), 0);
-    times.record(vec![[18_000_000, 20_000_000], [3_000_000, 20_000_000]]);
+    times.record(vec![[18_000_000, 20_000_000, 0, 0], [3_000_000, 20_000_000, 0, 0]]);
     assert_eq!(times.saving_cap((0, 1)), 13_000_000);
     assert_eq!(times.saving_cap((0, 2)), 0);
     times.invalidate();
@@ -481,14 +504,14 @@ fn dense_owner_pipeline_rejects_drain_dominated_and_unobserved_payoff() {
 #[test]
 fn dense_owner_pipeline_does_not_credit_an_unmoved_or_equal_source() {
     let mut times = DenseOwnerPipelineTimes::default();
-    times.record(vec![[10, 21], [10, 21], [20, 21]]);
-    times.record(vec![[10, 21], [10, 21], [20, 21]]);
+    times.record(vec![[10, 21, 0, 0], [10, 21, 0, 0], [20, 21, 0, 0]]);
+    times.record(vec![[10, 21, 0, 0], [10, 21, 0, 0], [20, 21, 0, 0]]);
     assert_eq!(times.saving_cap((0, 1)), 0);
     assert_eq!(times.saving_cap((0, 2)), 0);
     assert_eq!(times.saving_cap((2, 0)), 9);
-    times.record(vec![[10, 10], [10, 10], [10, 10]]);
+    times.record(vec![[10, 10, 0, 0], [10, 10, 0, 0], [10, 10, 0, 0]]);
     assert_eq!(times.saving_cap((0, 2)), 0);
-    times.record(vec![[20, 19], [10, 21], [10, 21]]);
+    times.record(vec![[20, 19, 0, 0], [10, 21, 0, 0], [10, 21, 0, 0]]);
     assert_eq!(times.saving_cap((0, 2)), 0);
 }
 
