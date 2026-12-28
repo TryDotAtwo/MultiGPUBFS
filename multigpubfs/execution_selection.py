@@ -3803,7 +3803,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      direct_enumerated=False, reference_prefix=None, portfolio_domain_floor=None,
                      finalist_seconds=None, product_screen=(), recovery_reference=None,
                      adaptive_cold_screen=False, retry_direct=None, fixed_trial=None, early_arenas=(),
-                     pressure_screen=None, retained_screen=None, screen_width=None, ready_counts=None,
+                     pressure_screen=None, retained_screen=None, screen_width=None, ready_counts=None, bounded_counts=None,
                      capacity_screen=False, reference_storage=None,
                      hash_stop_supported=False, capacity_direct=None, route_batch=None, owner_screen=None, wave_budgets=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
@@ -5442,7 +5442,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             # once a publishable exact answer exists. It need not prove a
             # speed ordering. Preserve separate control requirements for
             # adapting, archiving, caching or rating a recipe.
-            if (ready_counts is not None and complete and not held_contract
+            accept_counts = ready_counts if bounded_counts is None else bounded_counts
+            if (accept_counts is not None and complete and not held_contract
                     and not attempt.get("comparison_excluded") and previous is None
                     and "external_trial" not in report and report.get("state_archive") is None
                     and _seconds(attempt.get("native_seconds"))
@@ -5458,7 +5459,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 pilot_value=dict(reason="ZERO_REMAINING_TRAVERSAL", selected=candidate,
                                                  remaining_bfs_seconds=0., avoided_round=pending))
                 chosen, ready = finish(candidate, proposed)
-                if chosen == candidate and ready_counts(ready):
+                if chosen == candidate and accept_counts(ready):
                     return chosen, ready
             if (retained_screen is not None and complete and index + 1 < len(order)
                     and base in reports and len(reports) >= 2 and not leading
@@ -7711,7 +7712,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 _check_prefix(tuple(decision["matched_layer_sizes"]), True, tuple(pilot_layer_sizes), False)
             return retained_counts(decision)
 
-        options["ready_counts"] = publishable_counts
+        # An explicit bound permits consumption, not an invitation to
+        # purchase deeper probes using the unconstrained horizon.
+        options["ready_counts" if pilot_depth is None else "bounded_counts"] = publishable_counts
     # An explicit capacity comparison must retain the other measured
     # arms even if the first launch happens to exhaust the graph.
     if preset == "maxmemory" and not save_all_states and pilot_depth is not None and len(candidates) > 1:
