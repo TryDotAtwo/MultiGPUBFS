@@ -569,3 +569,20 @@ def test_rotation_placement_charges_uniform_owner_and_exchange_storage():
     routes = 3 * _topspin._MAX_DEVICES * 4
     assert size == (fixed + 3 * 6 * 2 * 4 + routes + _topspin._DENSE_CONTEXT_GUARD,) * 3
     assert _topspin.rotation_placement_bytes(dict(spec, rotation_full_domain=False), 3) is None
+
+
+def test_arena_counts_rebuild_intervals_and_respect_live_reserve():
+    devices = (4, 1, 7)
+    rows = [dict(device=d, free_bytes=(1 << 30) + d) for d in devices]
+    spec = dict(n=6, orbit_kind="dihedral", dihedral_abi=2, allocated_rank_domain=360,
+                rotation_moves=(0, 1, 2), orbit_local_generators=2, owner_ends=(10, 20, 30))
+    plans = list(_topspin.arena_count_proposals(spec, devices, rows))
+    assert [(group, plan["owner_ends"]) for group, plan in plans] == [
+        ((7,), (30,)), ((7, 4), (15, 30))]
+    assert spec["owner_ends"] == (10, 20, 30)
+    rotation = dict(n=6, rank_layout="permutations", rank_domain=720, rotation_full_domain=True,
+                    mode="dense", rotation_moves=(0, 1, 2), rotation_shifts=1)
+    single = _topspin.rotation_placement_bytes(rotation, 1)[0]
+    for row in rows:
+        row["additional_reserve_bytes"] = row["free_bytes"] - single + 1
+    assert [len(group) for group, _ in _topspin.arena_count_proposals(rotation, devices, rows)] == [2]

@@ -2926,6 +2926,9 @@ def confirms_execution(selection, report):
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
     selected = selection.get("selected")
+    placement = selection.get("arena_placements", {}).get(selected)
+    if placement is not None and tuple(report.get("devices", ())) != tuple(placement):
+        return False
     completion_pull = _uncompared_coordinate_pull(selection, selected)
     if selected in DENSE_COORDINATE_PULL_CONTROLS and not completion_pull:
         comparison = selection.get("coordinate_pull_comparisons", {}).get(selected)

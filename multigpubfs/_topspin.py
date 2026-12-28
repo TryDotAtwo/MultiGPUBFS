@@ -355,7 +355,7 @@ def _arena_requirement(phases, rings, edges, payload_bytes, world, bits):
 
 def rotation_placement_bytes(spec, world):
     """A placement proposal for the native uniform full rotation domain."""
-    if (world < 2 or spec.get("mode") != "dense" or not spec.get("rotation_full_domain")
+    if (world < 1 or spec.get("mode") != "dense" or not spec.get("rotation_full_domain")
             or spec.get("rank_layout") not in ("permutations", "even_permutations")
             or "owner_ends" in spec or "arena" in spec):
         return None
@@ -368,6 +368,56 @@ def rotation_placement_bytes(spec, world):
     need = _arena_requirement(phases, rings, edges, 8 if domain > _ABSENT else 4,
                               world, spec.get("orbit_storage_bits", 3))
     return tuple(need((rank + 1) * rings // world - rank * rings // world) for rank in range(world))
+
+
+def arena_count_proposals(spec, devices, inventory):
+    """One capacity witness per smaller cardinality in the admitted image.
+
+    Keep the exact action and storage program. Uniform intervals need a
+    sorted matching of capacity to rank demand. Weighted dihedral intervals
+    are rebuilt from scratch. These are cold proposals, never timing priors.
+    """
+    if len(devices) < 2 or len(inventory) != len(devices):
+        return
+    budgets = {}
+    for row in inventory:
+        device = row.get("device")
+        free, reserve = row.get("free_bytes"), row.get("additional_reserve_bytes", 0)
+        if (type(device) is not int or type(free) is not int or type(reserve) is not int
+                or reserve < 0 or free < 0):
+            return
+        budgets[device] = max(0, free - reserve)
+    if set(budgets) != set(devices):
+        return
+    ranked = sorted(devices, key=budgets.get, reverse=True)
+    dihedral = spec.get("orbit_kind") == "dihedral"
+    if dihedral and spec.get("dihedral_abi") != 2:
+        return
+    # Return the no-exchange endpoint first when feasible. The original
+    # placement is retained separately; every intermediate count competes.
+    for world in range(1, len(devices)):
+        group = ranked[:world]
+        if dihedral:
+            rows = [dict(free_bytes=budgets[d]) for d in group]
+            try:
+                ends, need = _dihedral_owner_plan(spec, rows, weighted=True)
+            except FrontierUnavailable:
+                continue
+            if any(end <= start for start, end in zip((0, *ends), ends)):
+                continue  # This placement would have idle ranks.
+            plan = dict(spec, owner_ends=ends, guarded_minimum_bytes_by_rank=need)
+        else:
+            need = rotation_placement_bytes(spec, world)
+            if not need:
+                continue
+            assignment = [None] * world
+            for rank, device in zip(sorted(range(world), key=need.__getitem__, reverse=True), group):
+                assignment[rank] = device
+            group = assignment
+            if any(budgets[d] < n for d, n in zip(group, need)):
+                continue
+            plan = spec
+        yield tuple(group), plan
 
 
 def _dihedral_owner_plan(request, inventory, *, weighted):

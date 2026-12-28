@@ -2177,6 +2177,8 @@ class BfsSession:
                                                                 dict(orbit_requests[key], max_seconds=None,
                                                                      pilot_layers=depth + 1, live_budget=live_budget),
                                                                 pilot_deadline=end)
+                                        if key in orbit_placements and tuple(actual.get("devices", ())) != orbit_placements[key]:
+                                            raise RuntimeError("ORBIT_PILOT_PLACEMENT_MISMATCH")
                                         # Legacy dihedral V2 stops on commit. The profiled
                                         # orbit ABI already reports PROFILE_LAYER_LIMIT.
                                         if (actual.get("backend") == "dihedral_dense_frontier"
@@ -2502,8 +2504,9 @@ class BfsSession:
                                 # fixed-arena program. Discovery is inside the caller deadline.
                                 # Keep the old plan and the ordinary exact fallback available.
                                 if ((live_domains or rotations) and retain_counts and preset == "balanced"
-                                        and self._devices is None and self._gpus == len(devices)
-                                        and 1 < len(devices) < getattr(self, "_visible_count", 0)
+                                        and self._devices is None and len(devices) > 1
+                                        and (self._gpus is None or self._gpus == len(devices)
+                                             < getattr(self, "_visible_count", 0))
                                         and not self._executable and not env.get("MGBFS_EXECUTABLE")
                                         and not explicit_frontier_environment(env)
                                         and not selection_budget_expired(phase_limit)):
@@ -2519,19 +2522,32 @@ class BfsSession:
                                             reference_storage, _comparison_controls(candidates, excluded=excluded))
                                         reference = opening["candidate"] if opening else None
                                         need = rotation_placement_bytes(rotations[reference], len(devices)) if reference else None
-                                    placement = self._arena_alternative(
-                                        native, env, devices, {"guarded_minimum_bytes_by_rank": need},
-                                        live, phase_limit) if need else None
-                                    if placement is not None:
-                                        key = reference + "_peer_placement"
+                                    alternatives = []
+                                    if self._gpus is None and reference:
+                                        from ._topspin import arena_count_proposals
+
+                                        # Subsets use the already loaded image on the same ordinals.
+                                        alternatives = arena_count_proposals(orbit_requests[reference], devices, live)
+                                    elif need:
+                                        placement = self._arena_alternative(
+                                            native, env, devices, {"guarded_minimum_bytes_by_rank": need},
+                                            live, phase_limit)
+                                        if placement is not None:
+                                            alternatives = [(placement, orbit_requests[reference])]
+                                    for placement, program in alternatives:
+                                        if selection_budget_expired(phase_limit):
+                                            break
+                                        key = reference + f"_placement_{len(placement)}"
                                         orbit_placements[key] = placement
-                                        orbit_requests[key] = orbit_requests[reference]
+                                        orbit_requests[key] = program
                                         if reference in live_domains:
                                             live_domains[key] = live_domains[reference]
                                         probe.launch_paths[key] = "library"
                                         admitted[key] = True
+                                    if orbit_placements:
                                         candidates = list(candidates)
-                                        candidates.insert(candidates.index(reference) + 1, key)
+                                        position = candidates.index(reference) + 1
+                                        candidates[position:position] = orbit_placements
                                         # The existing cache binds the original worker group.
                                         execution_cache_key = None
                                 selected, execution_selection = choose_execution(
@@ -2599,6 +2615,8 @@ class BfsSession:
                                 if selection_deadline is not None:
                                     request = dict(request, max_seconds=launch_seconds(max_seconds, selection_deadline))
                                 report = orbit_traverse(graph, output, native, env, devices, request)
+                            if selected in orbit_placements and tuple(report.get("devices", ())) != devices:
+                                raise RuntimeError("ORBIT_PRODUCTION_PLACEMENT_MISMATCH")
                             record_execution(report)
                             policy = dict(preset=preset, memory_backend=report["backend"],
                                           selection_reason="EXACT_EXECUTION_SELECTION")
