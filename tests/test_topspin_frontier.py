@@ -527,3 +527,21 @@ def test_profiled_rotation_reprices_at_requested_commit(monkeypatch, extend):
     assert observed == [([1, 1, 1], 6, 0.)]
     assert receipt["stopped_at_checkpoint"] == (not extend)
     assert receipt["layers"] == [1] * (4 if extend else 3)
+
+
+def test_owner_capacity_can_recover_at_full_ownership():
+    phases = 20
+    rings = 1000
+    request = dict(n=phases // 2, allocated_rank_domain=rings * phases,
+                   rotation_moves=[None], orbit_local_generators=0)
+    # At this size the terminal buffer is saturated. Removing the last
+    # receive slot saves more than adding one ring to the bitmap costs.
+    guard = _topspin._DENSE_CONTEXT_GUARD
+    full = _topspin._resident_floor(12 * ((rings * phases + 31) // 32), rings * phases)
+    budgets = [guard + 40, guard + full + phases * 4]
+    inventory = [dict(free_bytes=b) for b in budgets]
+    ends, needs = _topspin._dihedral_owner_plan(request, inventory, weighted=True)
+    assert ends == (0, rings) and list(needs) == budgets
+    inventory[1]["free_bytes"] -= 1
+    with pytest.raises(_topspin.FrontierUnavailable):
+        _topspin._dihedral_owner_plan(request, inventory, weighted=True)

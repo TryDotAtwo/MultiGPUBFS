@@ -365,7 +365,9 @@ def _dihedral_owner_plan(request, inventory, *, weighted):
         for budget in budgets:
             if budget < guarded_bytes(0):
                 raise FrontierUnavailable("DIHEDRAL_FRONTIER_VRAM: a rank cannot reserve the CUDA context guard")
-            low, high = 0, rings
+            # A partial owner needs a receive slot. The unique full
+            # owner needs none, so feasibility may jump at the endpoint.
+            low, high = 0, rings - 1
             while low < high:
                 middle = (low + high + 1) // 2
                 if guarded_bytes(middle) <= budget:
@@ -374,7 +376,11 @@ def _dihedral_owner_plan(request, inventory, *, weighted):
                     high = middle - 1
             capacities.append(low)
         if sum(capacities) < rings:
-            raise FrontierUnavailable("DIHEDRAL_FRONTIER_VRAM: insufficient aggregate capacity for all exact orbit intervals")
+            # No split works. Only the all-on-one endpoint remains.
+            owner = max(range(world), key=budgets.__getitem__)
+            if guarded_bytes(rings) > budgets[owner]:
+                raise FrontierUnavailable("DIHEDRAL_FRONTIER_VRAM: insufficient aggregate capacity for all exact orbit intervals")
+            capacities = [rings if rank == owner else 0 for rank in range(world)]
         low, high = 0, max(capacities)
         while low < high:
             middle = (low + high) // 2
@@ -382,9 +388,16 @@ def _dihedral_owner_plan(request, inventory, *, weighted):
                 high = middle
             else:
                 low = middle + 1
+        # Fill up to the preceding water level, then give one more
+        # ring to each eligible rank until the exact remainder is gone.
+        # Minimality of low guarantees enough such ranks.
+        base = [min(capacity, low - 1) for capacity in capacities]
+        remaining = rings - sum(base)
         ends = [0]
-        for capacity in capacities:
-            ends.append(min(rings, ends[-1] + min(capacity, low)))
+        for count, capacity in zip(base, capacities):
+            extra = int(remaining > 0 and count < capacity)
+            ends.append(ends[-1] + count + extra)
+            remaining -= extra
         counts = tuple(end - begin for begin, end in zip(ends, ends[1:]))
         boundaries = tuple(ends)
     return boundaries[1:], tuple(guarded_bytes(count) for count in counts)
