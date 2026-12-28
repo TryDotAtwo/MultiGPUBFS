@@ -655,10 +655,12 @@ def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers
     return sorted(choices)
 
 
-def _other_local_groups(catalog, digest, topology, visible, count, incumbent, namespace):
+def _other_local_groups(catalog, digest, topology, visible, count, incumbent, namespace, *, runtime_for=None):
     """Order potential checks only. Never transfer a speed before hardware admission."""
+    from .profile_registry import _NCCL_RUNTIME, _runtime_projection
+
     current = set(topology.get("topology_devices", ()))
-    costs = {}
+    grouped = {}
     for entry in catalog["entries"]:
         layout = entry.get("local_slots")
         if (not layout or (count is not None and len(layout) != count) or set(layout) <= current
@@ -666,10 +668,22 @@ def _other_local_groups(catalog, digest, topology, visible, count, incumbent, na
                 or entry["graph_digest"] != digest or "archive" in entry
                 or not _pressure_matches(entry, namespace)):
             continue
-        times = [p["api_seconds"] for p in entry["profiles"].values() if "api_seconds" in p]
-        if times and min(times) < incumbent:
-            key = tuple(layout)
-            costs[key] = min(costs.get(key, incumbent), min(times))
+        if runtime_for is not None:
+            verify = len(layout) > 1 and _NCCL_RUNTIME in entry["runtime"]
+            identity = runtime_for(verify)
+            if (verify and not identity.get(_NCCL_RUNTIME)) or _runtime_projection(identity) != entry["runtime"]:
+                continue
+        grouped.setdefault(tuple(layout), []).extend(
+            (entry, arm, profile) for arm, profile in entry["profiles"].items() if "api_seconds" in profile)
+    costs = {}
+    for slots, records in grouped.items():
+        # The hardware is not admitted yet. Use the most optimistic plan
+        # mean, never the fastest individual observation. Keep unlike
+        # machines, runtimes and geometries in separate bootstrap groups.
+        predictions = _profile_predictions(records)
+        cost = min((v["expected_seconds"] for v in predictions.values()), default=float("inf"))
+        if cost < incumbent:
+            costs[slots] = cost
     return [(price, tuple(visible[i] for i in slots), dict(topology, topology_devices=list(slots)), None)
             for slots, price in costs.items()]
 
@@ -743,7 +757,7 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                                                runtime_for=runtime_for, namespace=namespace)
                 if visible_slots and group_inventory is not None:
                     groups.extend(_other_local_groups(catalog, graph_digest, topology, visible_slots,
-                                                      required_count, baseline_seconds, namespace))
+                                                      required_count, baseline_seconds, namespace, runtime_for=runtime_for))
                     groups.sort(key=lambda item: item[0])
                 for lower, group, shape, rows in groups:
                     # Past admission time is sunk for both alternatives.

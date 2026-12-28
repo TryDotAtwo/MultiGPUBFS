@@ -964,6 +964,18 @@ def test_repeated_profile_clock_uses_exchangeable_records_not_the_fastest_pair()
     assert paired["mean_sd_seconds"] == pytest.approx(5/3**.5)
     assert estimates["d", "balanced"]["mean_sd_seconds"] is None
 
+    # A placement outside the seed must not buy a live check on the
+    # strength of one lucky observation or a duplicate export.
+    from multigpubfs.profile_selection import _other_local_groups
+    history = [entry("a", 1.), entry("b", 11.), entry("c", 1.)]
+    for record in history:
+        record["local_slots"] = [7]
+        for profile in record["profiles"].values():
+            profile["pressure_namespace"] = "ambient"
+    args = ({"entries": history}, "graph", {"topology_devices": [2]}, {7: 0}, None)
+    assert not _other_local_groups(*args, 3., "ambient")
+    assert _other_local_groups(*args, 5., "ambient")[0][:2] == (4., (0,))
+
     # A legacy export forces a common native clock. Re-exporting the
     # fastest observation without API time must not give it another vote.
     mixed = [entry("fast", 2.), entry("slow", 10.), entry("legacy", 2.)]
