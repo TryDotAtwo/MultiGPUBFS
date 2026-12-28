@@ -124,7 +124,9 @@ class Contracts(unittest.TestCase):
             API(VAST, "fixture", opener).call("v0/asks/7/", time.time()+30, "PUT", {})
         self.assertEqual(opener.count, 1)
         with patch("provider.time.sleep") as sleep:
-            API(VAST, "fixture", Limit()).call("v1/instances/", time.time()+30)
+            client = API(VAST, "fixture", Limit())
+            client.call("v1/instances/", time.time()+30)
+            self.assertEqual(client.inventory_retries["HTTP_429"]["count"], 1)
             sleep.assert_called_once_with(9)
 
     def test_release_on_lost_reply_and_on_worker_error(self):

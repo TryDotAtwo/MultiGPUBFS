@@ -116,12 +116,14 @@ def retry_exclusions(request, gh):
 def connect(api, label, contract, offer, key, started, kill_at, limit, trace):
     end = min(kill_at - FETCH, started + PROVISION)
     while True:
+        trace["connect_stage"] = "inventory"
         row = owned(api, label, end, contract)
         status = row.get("actual_status") if row else "not_listed"
         if status not in ("not_listed", "creating", "created", "starting", "scheduling", "loading",
                           "downloading", "running", "offline", "exited", "stopped", "error"):
             status = "pending"
         if trace.get("provider_phase") != status:
+            trace.setdefault("phase_history", []).append([status, time.time() - started])
             trace["provider_phase"] = status
             print("PROVISION", status, int(time.time()) - started, flush=True)
         if row and row.get("actual_status") in ("offline", "exited", "stopped", "error"):
@@ -130,11 +132,17 @@ def connect(api, label, contract, offer, key, started, kill_at, limit, trace):
             check_live(row, offer, kill_at + RESERVE - started, limit)
             trace["live_hourly_usd"] = str(number(row["dph_total"]))
             try:
+                trace["connect_stage"] = "endpoint"
                 client = Remote("root", endpoint(row), key)
+                trace["connect_stage"] = "ssh"
+                trace["ssh_attempts"] = trace.get("ssh_attempts", 0) + 1
                 if client.ready(min(end, time.time() + POLL)):
+                    trace["connect_stage"] = "ready"
                     return client
-            except (TimeoutError, RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError, IndexError):
-                pass
+                trace["last_connect_error"] = "unexpected_readiness_response"
+            except (TimeoutError, RuntimeError, subprocess.TimeoutExpired, KeyError, TypeError, IndexError) as error:
+                trace["last_connect_error"] = type(error).__name__
+        trace["connect_stage"] = "poll"
         time.sleep(min(POLL, seconds(end)))
 
 
@@ -169,7 +177,13 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
         contract = value
         trace["contract"] = contract
         atomic(output, "lease.json", trace)
-        client = connect(api, label, contract, offer, key, begin, kill_at, limit, trace)
+        try:
+            client = connect(api, label, contract, offer, key, begin, kill_at, limit, trace)
+        finally:
+            trace["inventory_retries"] = {k: dict(v) for k, v in getattr(api, "inventory_retries", {}).items()}
+            print("PROVISION_REPORT", json.dumps({k: trace[k] for k in (
+                "phase_history", "connect_stage", "ssh_attempts", "last_connect_error",
+                "inventory_retries") if k in trace}), flush=True)
         print("BOUND", label, contract, trace["live_hourly_usd"], flush=True)
         live = owned(api, label, min(kill_at - FETCH, time.time() + 45), contract)
         if not live or live["actual_status"] != "running":

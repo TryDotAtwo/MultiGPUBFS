@@ -61,6 +61,7 @@ class API:
             raise RuntimeError("missing credentials for " + root)
         self.root, self.token = root, token
         self.opener = opener or build_opener(NoRedirect)
+        self.inventory_retries = {}
 
     def call(self, path, end, method="GET", data=None):
         request = Request(self.root + path, method=method, headers={
@@ -82,12 +83,22 @@ class API:
                 if method == "PUT" or e.code not in (429, 500, 502, 503, 504):
                     raise RuntimeError(f"{method} {path.split('?')[0]} HTTP {e.code}") from None
                 minimum = retry_seconds(e.headers.get("Retry-After"))
-            except (URLError, OSError, json.JSONDecodeError):
+                reason = f"HTTP_{e.code}"
+            except (URLError, OSError, json.JSONDecodeError) as error:
                 # Never retry a charge after a lost reply. The owner and
                 # independent guard recover by the original label.
                 if method == "PUT":
                     raise RuntimeError("create response uncertain") from None
-            time.sleep(min(max(delay, minimum), seconds(end)))
+                reason = type(error).__name__
+            wait = min(max(delay, minimum), seconds(end))
+            if method == "GET" and path.split("?")[0] == "v1/instances/":
+                stats = self.inventory_retries.setdefault(reason, dict(count=0, waited_s=0.0))
+                stats["count"] += 1
+                before = time.monotonic()
+                time.sleep(wait)
+                stats["waited_s"] += time.monotonic() - before
+            else:
+                time.sleep(wait)
             delay = min(60, delay * 2)
 
 
