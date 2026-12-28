@@ -145,7 +145,16 @@ def check_auto_manifest(git, manifest, target, auto_target):
         source = manifest.get(field, manifest.get("source_commit"))
         if not isinstance(source, str) or not re.fullmatch("[0-9a-f]{40}", source):
             raise ValueError("Auto reuse needs immutable native source revisions")
-        check_auto_source(git, source, target)
+        if field == "native_binary_source_commit":
+            check_auto_source(git, source, target)
+        else:
+            # The CUDA library is compiled by cmake -S cuda. A later
+            # independently rebuilt Rust executable has its own source
+            # proof above. Retain the binding crate and shared build tools.
+            inputs = ("crates/mgbfs-cuda", *(p for p in NATIVE_BUILD_INPUTS if p != "crates"))
+            if git("diff", "--no-ext-diff", "--no-renames", "--name-only", source, target,
+                   "--", *inputs):
+                raise ValueError("CUDA build inputs changed since the library build")
 
 
 def update_wheel_version(tree, version):
