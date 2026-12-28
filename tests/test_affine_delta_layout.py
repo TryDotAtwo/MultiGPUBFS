@@ -628,6 +628,7 @@ def test_resident_probe_declines_unrecoverable_production_restart():
     from multigpubfs.pilot_value import layout_probe_value
 
     times = [0., 1., 11., 111., 1111.]
-    result = layout_probe_value([1, 10, 100, 1000, 10000], times, 2**21, 20000., 1e6,
+    sizes = [1, 10, 100, 1000, 10000]
+    result = layout_probe_value(sizes, times, sum(sizes) + 1, 20000., 1e6,
                                 incumbent_stamps=times, incumbent_wall=1112.)
     assert not result["probe"] and result["reason"] == "RESTART_CANNOT_PAY"
