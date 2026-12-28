@@ -4077,6 +4077,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 factors_by_arm[k] = features
                 priced_domains[k] = request["rank_domain"]
         order = list(order)
+    if getattr(launch, "placement_sources", None):
+        order = list(order)
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
             forecast = None
@@ -5932,11 +5934,13 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
     if not sources or not groups or seconds <= 0:
         return None
     attempted = {row["candidate"] for row in attempts}
-    covered = {sources[k] for k in attempted if k in sources and len(groups[k][1]) == 1}
+    covered = {sources[k] for k in attempted if k in sources and len(groups[k][1]) == 1
+               and k in reports and reports[k].get("scope") == "MATCHED_PREFIX"
+               and not reports[k].get("comparison_excluded")}
     choices = {}
     for k in pending:
         source = sources.get(k)
-        if (source is None or source in covered or source not in reports or controls.get(k)
+        if (source is None or source in covered or k in attempted or source not in reports or controls.get(k)
                 or k not in groups or len(groups[k][1]) != 1):
             continue
         row = reports[source]

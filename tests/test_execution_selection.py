@@ -7019,11 +7019,14 @@ def test_exchange_contrast_prices_only_measured_work_and_requires_real_traffic()
     row = dict(candidate="source", scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
                layer_sizes=[1, 3, 6], wall_seconds=5., orbit_execution={"devices": [7, 2]},
                fixed_domain={"domain": 10}, sent_bytes=12)
+    reports = {"source": row}
     def quote(attempts):
         return _exchange_contrast(["one", "other"], {"one": "source", "other": "source"},
                                   {"one": ("library", (7,)), "other": ("library", (2,))},
-                                  attempts, {"source": row}, {"source": [0., 1., 4.]}, {}, None, 20.)
+                                  attempts, reports, {"source": [0., 1., 4.]}, {}, None, 20.)
     assert quote([row])["budget_seconds"] == (5. + 6.) / 2
-    assert quote([row, {"candidate": "one"}]) is None
+    assert quote([row, {"candidate": "one"}])["candidate"] == "other"
+    reports["one"] = dict(row, candidate="one")
+    assert quote([row, reports["one"]]) is None
     row["sent_bytes"] = 0
     assert quote([row]) is None
