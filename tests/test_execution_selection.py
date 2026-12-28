@@ -7103,3 +7103,38 @@ def test_measured_subset_can_anchor_a_further_owner_merge():
         programs={"pair": {"owner_ends": [6, 12]}}, matched=sizes)
     assert offer["source"] == "subset"
     assert offer["proposed_owner_ends"] == [6, 12]
+
+
+def test_unobserved_device_group_cannot_spend_the_entire_post_reserve_budget():
+    from multigpubfs.execution_selection import _placement_window
+
+    rows = {k: dict(candidate=k, scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                    layer_sizes=[1, 3, 6], wall_seconds=5.) for k in ("base", "other")}
+    stamps = {k: [0., 1., 4.] for k in rows}
+    paths = {k: ("library", (7, 2)) for k in rows}
+    paths["new"] = ("library", (2, 7))
+    def window():
+        return _placement_window("base", "new", list(rows), {}, rows, 20.,
+                                 stamps=stamps, domain=10, cost_groups=paths)
+    result = window()
+    assert result["target_rate"] == "UNOBSERVED"
+    assert result["available_seconds"] == pytest.approx((5. + 15. * 8. / 23.) / 2)
+    paths["new"] = paths["base"]
+    assert window()["available_seconds"] == 10.
+
+
+def test_measured_merge_does_not_hide_other_logical_cuts():
+    from multigpubfs.execution_selection import _exchange_contrast
+
+    source = dict(candidate="source", scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                  layer_sizes=[1, 3, 6], wall_seconds=5., orbit_execution={"devices": [9, 7, 2, 1]},
+                  fixed_domain={"domain": 12, "owner_ends": [3, 6, 9, 12]}, sent_bytes=12)
+    seen = dict(source, candidate="one", fixed_domain={"domain": 12, "owner_ends": [12]},
+                orbit_execution={"devices": [9]}, sent_bytes=0, wall_seconds=10.)
+    offer = _exchange_contrast(
+        ["other_one", "pair"], dict(one="source", other_one="source", pair="source"),
+        {"other_one": ("library", (7,)), "pair": ("library", (7, 2))},
+        [source, seen], {"source": source, "one": seen},
+        {"source": [0., 1., 4.], "one": [0., 2., 8.]}, {}, None, 30.,
+        programs={"pair": {"owner_ends": [6, 12]}})
+    assert offer["candidate"] == "pair"

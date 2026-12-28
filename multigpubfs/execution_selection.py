@@ -4282,7 +4282,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         and getattr(launch, "placement_sources", None)
                         and index >= screen_width and not fixed_trial and not pull_cohort):
                     window = _placement_window(base, candidate, order[:index], screen_controls,
-                                               reports, deadline - monotonic())
+                                               reports, deadline - monotonic(), stamps=stamps,
+                                               domain=portfolio_domain_floor,
+                                               cost_groups=getattr(launch, "cost_groups", None))
                     if window is not None:
                         evidence.setdefault("placement_windows", []).append(dict(candidate=candidate, **window))
                         offer = min(offer, window["available_seconds"])
@@ -6101,12 +6103,12 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
             if not set(devices) <= observed:
                 continue
             ends = _coarser_owners(before, len(devices), programs.get(k))
-            if not ends:
+            # Skip an already observed logical merge before comparing
+            # other cuts. This experiment tests locality, not device speed.
+            if not ends or (family, ends) in measured_cuts:
                 continue
             if source not in targets or len(ends) < len(targets[source]):
                 choices[source], targets[source] = k, ends
-    choices = {source: k for source, k in choices.items()
-               if (sources[k], targets[source]) not in measured_cuts}
     if not choices:
         return None
     # Use the same conditional posterior as the execution choice. A
@@ -6142,7 +6144,8 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
                 model="CONDITIONAL_TWO_PREFIX_BREAK_EVEN", target_rate="UNOBSERVED")
 
 
-def _placement_window(base, candidate, attempted, controls, reports, seconds):
+def _placement_window(base, candidate, attempted, controls, reports, seconds, *,
+                      stamps=None, domain=None, cost_groups=None):
     """Leave room for one intact measured comparison after an optional launch.
 
     This is a conditional replay estimate at the observed depth, never
@@ -6166,8 +6169,28 @@ def _placement_window(base, candidate, attempted, controls, reports, seconds):
     if not choices:
         return None
     reserve, group = min(choices)
-    return dict(replay_candidates=list(group), measured_prefix_seconds=reserve,
-                available_seconds=max(0., seconds - reserve))
+    window = dict(replay_candidates=list(group), measured_prefix_seconds=reserve,
+                  available_seconds=max(0., seconds - reserve))
+    target = (cost_groups or {}).get(candidate)
+    if not target or not stamps or not window["available_seconds"]:
+        return window
+    from .experiment_design import _timed, replay_choice
+
+    eligible = [k for k in prices if _timed(reports[k], stamps.get(k))
+                and prices.keys() >= set(_comparison_group(k, controls))]
+    if base not in eligible or any(cost_groups.get(k) == target for k in eligible):
+        return window
+    # A new device set has no measured price. Estimate only the time
+    # avoidable on the incumbent. A matched probe must pay its prefix
+    # again in production even if all subsequent work were free.
+    replay = replay_choice(reports, stamps, eligible, base, seconds, domain=domain)
+    if replay:
+        incumbent = replay["selected"]
+        low, high = replay["replay_ranges_seconds"][incumbent]
+        window.update(incumbent=incumbent, replay_range_seconds=[low, high],
+                      target_rate="UNOBSERVED", model="CONDITIONAL_TWO_PREFIX_BREAK_EVEN",
+                      available_seconds=min(window["available_seconds"], low / 2))
+    return window
 
 
 def _screen_offer(order, index, attempts, controls, width, seconds, completed, preset, *,
