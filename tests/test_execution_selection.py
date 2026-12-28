@@ -7030,3 +7030,17 @@ def test_exchange_contrast_prices_only_measured_work_and_requires_real_traffic()
     assert quote([row, reports["one"]]) is None
     row["sent_bytes"] = 0
     assert quote([row]) is None
+
+
+def test_capacity_replay_preserves_own_posterior_until_measurement_changes():
+    from multigpubfs.execution_selection import _retain_fixed_capacity
+    sizes = [1, 2, 3]
+    attempts = [dict(candidate=k, wall_seconds=w, layer_sizes=sizes, scope="MATCHED_PREFIX",
+                     fixed_domain={"domain": 32}) for k, w in (("slow_start", 7.), ("fast_start", 3.))]
+    replay = dict(selected="fast_start", replay_regret_seconds={"fast_start": 0., "slow_start": 2.},
+                  prefix_wall_seconds={"slow_start": 7., "fast_start": 3.})
+    screen = dict(attempts=attempts, matched_layer_sizes=sizes, allocated_replay=replay,
+                  compared_seconds={"fast_start": 2., "slow_start": 1.})
+    assert _retain_fixed_capacity("growing", screen, {})[0] == "fast_start"
+    attempts[1]["admission"] = "DENSE_BITMAP_NO_VRAM"
+    assert _retain_fixed_capacity("growing", screen, {})[0] == "slow_start"

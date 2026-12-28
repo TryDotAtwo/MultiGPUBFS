@@ -56,21 +56,11 @@ def summarize(path):
                         data = selection if branch is None else selection.get(branch)
                         if not isinstance(data, dict):
                             continue
-                        attempts = [a for a in data.get("attempts") or () if isinstance(a, dict)]
-                        placements = data.get("arena_placements") or {}
-                        for a in attempts:
-                            if a.get("orbit_execution") or a.get("matched_commit_blocks"):
-                                emit("PILOT", dict(scope=scope, branch=branch, candidate=a.get("candidate"),
-                                     placement=placements.get(a.get("candidate")),
-                                     actual_devices=(a.get("orbit_execution") or {}).get("devices"),
-                                     matched_commit_blocks=a.get("matched_commit_blocks"),
-                                     sent_bytes=a.get("sent_bytes"), sent_messages=a.get("sent_messages"),
-                                     domain=(a.get("fixed_domain") or {}).get("domain")))
-                        emit("SELECTION", dict(scope=scope, branch=branch, placement_count=len(placements),
+                        emit("SELECTION", dict(scope=scope, branch=branch,
                              decision={k: v for k, v in data.items() if not isinstance(v, (dict, list))},
                              evidence={k: data.get(k) for k in ("resident_probe_proposal", "compared_seconds", "screening_deferred_candidates",
                              "experiment_value", "probe_decisions", "certified_replay", "capacity_replans",
-                             "screen_plan", "placement_windows", "joint_next_wave",
+                             "screen_plan", "arena_placements", "placement_sources", "placement_windows",
                              "placement_checkpoints", "exchange_contrasts", "pilot_value", "deepen_decision", "hash_storage_proof") if k in data},
                              attempts=[{k: v for k, v in a.items() if not isinstance(v, (dict, list))}
                                        for a in data.get("attempts") or () if isinstance(a, dict)]))

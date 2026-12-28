@@ -5578,11 +5578,23 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         if (any(k in launch.placement_sources for k in keys)
                 and all(admission_only_execution_eligible(k) and k in reports for k in keys)):
             from .experiment_design import replay_choice
-            replay = replay_choice(reports, stamps, keys, selected, deadline - monotonic(),
-                                   domain=portfolio_domain_floor)
+            remaining = deadline - monotonic()
+            bounds = [reports[k]["fixed_domain"]["domain"] for k in keys
+                      if type((reports[k].get("fixed_domain") or {}).get("domain")) is int]
+            if portfolio_domain_floor is not None:
+                bounds.append(portfolio_domain_floor)
+            bound = min(bounds, default=None)
+            replay = replay_choice(reports, stamps, keys, selected, remaining, domain=bound)
             if replay:
                 decision["production_replay"] = replay
                 selected = decision["balanced_reference"] = replay["selected"]
+                # The later capacity fallback may require a fully allocated
+                # domain. Recompute regret over that feasible set alone.
+                fixed = [k for k in keys if reports[k].get("fixed_domain")]
+                if selected not in fixed and len(fixed) > 1:
+                    incumbent = min(fixed, key=decision["compared_seconds"].get)
+                    decision["allocated_replay"] = replay_choice(
+                        reports, stamps, fixed, incumbent, remaining, domain=bound)
     if admitted_fallback and decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE"}:
         decision.update(status="ADMISSION_ONLY_UNVERIFIED", speed_status="UNVERIFIED")
     if decision["status"] in {"INCONCLUSIVE", "PHYSICAL_PEAK_UNAVAILABLE", "ADMISSION_ONLY_UNVERIFIED"}:
@@ -6922,6 +6934,12 @@ def _retain_fixed_capacity(selected, evidence, domains):
     # Use only matched measurements to distinguish equally feasible arenas.
     times = evidence.get("compared_seconds", {})
     best = min(eligible, key=lambda r: times.get(r["candidate"]) or float("inf"))
+    replay = evidence.get("allocated_replay") or {}
+    if (replay.get("selected") and set(replay.get("replay_regret_seconds", {})) ==
+            {r["candidate"] for r in eligible} and all(
+                r["layer_sizes"] == evidence.get("matched_layer_sizes")
+                and r.get("wall_seconds") == replay["prefix_wall_seconds"][r["candidate"]] for r in eligible)):
+        best = next(r for r in eligible if r["candidate"] == replay["selected"])
     key = best["candidate"]
     decision = dict(evidence, selected=key, status="FIXED_DOMAIN_CAPACITY",
                     selected_fixed_domain=best["fixed_domain"], scope="MATCHED_PREFIX",
