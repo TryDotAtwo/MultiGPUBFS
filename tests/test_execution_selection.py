@@ -7150,10 +7150,11 @@ def test_exchange_probe_uses_load_and_crossing_uncertainty(order):
     def propose(cut):
         row["fixed_domain"]["owner_ends"] = cut
         return _exchange_contrast(
-            order, {"single": "source", "pair": "source"},
-            {"single": ("library", (9,)), "pair": ("library", (7, 2))}, [row],
+            ("reversed_pair", *order), dict(single="source", pair="source", reversed_pair="source"),
+            {"single": ("library", (9,)), "pair": ("library", (7, 2)),
+             "reversed_pair": ("library", (2, 7))}, [row],
             {"source": row}, {"source": [0., 1., 4.]}, {}, None, 30.,
-            programs={"pair": {"owner_ends": [cut[1], 12]}})
+            programs={key: {"owner_ends": [cut[1], 12]} for key in ("pair", "reversed_pair")})
 
     # Equal source spans. Giving up the pair costs two original peak
     # spans, while retaining a cut can cost at most all original crossings.

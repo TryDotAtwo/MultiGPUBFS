@@ -6060,6 +6060,17 @@ def _coarser_owners(before, width, program):
     return ends
 
 
+def _retained_span(before, original, ends, devices):
+    """Domain rows assigned to the same physical device in both plans.
+
+    This is a control for the placement intervention. A cold replay does
+    not transfer the previous frontier and has no implied migration cost.
+    """
+    previous = {d: (start, end) for d, start, end in zip(original, (0, *before), before)}
+    return sum(max(0, min(end, previous[d][1]) - max(start, previous[d][0]))
+               for d, start, end in zip(devices, (0, *ends), ends))
+
+
 def _merge_design(before, alternatives):
     """Minimax regret among candidate experiments, never a speed ranking.
 
@@ -6084,9 +6095,9 @@ def _merge_design(before, alternatives):
         # Compare integer numerators to preserve exact ties.
         return max(spans[ends] - minimum, baseline if not common.issuperset(ends) else 0)
 
-    chosen = min(spans, key=regret)
+    chosen = min(spans, key=lambda ends: (regret(ends), -alternatives[ends][0]))
     return chosen, dict(model="CONDITIONAL_MERGE_MINIMAX", source_peak=baseline,
-                        options=[dict(ends=list(ends), peak=span,
+                        options=[dict(ends=list(ends), peak=span, retained_span=alternatives[ends][0],
                                       worst_relative_regret=regret(ends) / baseline,
                                       exposed_cut=not common.issuperset(ends))
                                  for ends, span in spans.items()])
@@ -6140,7 +6151,11 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
                 continue
             # Identical logical partitions share this contrast only.
             # Device-specific observations remain separate in replay_choice.
-            choices.setdefault(source, {}).setdefault(ends, k)
+            original = reports[source]["orbit_execution"]["devices"]
+            retained = _retained_span(before, original, ends, devices)
+            options = choices.setdefault(source, {})
+            if ends not in options or retained > options[ends][0]:
+                options[ends] = (retained, k)
     if not choices:
         return None
     # Use the same conditional posterior as the execution choice. A
@@ -6170,7 +6185,7 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
         return None
     before = tuple(reports[leader]["fixed_domain"]["owner_ends"])
     ends, design = _merge_design(before, choices[leader])
-    return dict(candidate=choices[leader][ends], source=leader, budget_seconds=cap,
+    return dict(candidate=choices[leader][ends][1], source=leader, budget_seconds=cap,
                 source_sent_bytes=reports[leader]["sent_bytes"], proposed_owner_ends=list(ends),
                 merge_design=design,
                 replay_seconds=low, remaining_inputs=replay.get("remaining_inputs"),
