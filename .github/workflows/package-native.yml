@@ -1,7 +1,7 @@
 name: Package native pip wheel
 on:
   push:
-    branches: ['codex/package-native/**']
+    branches: ['codex/package-native/**', 'codex/prime-orders-delivery']
   workflow_dispatch:
     inputs:
       release_tag:
@@ -30,6 +30,7 @@ permissions:
   actions: read
 jobs:
   package:
+    if: github.event_name != 'push' || github.ref_name != 'codex/prime-orders-delivery' || startsWith(github.event.head_commit.message, '[package-native] ')
     runs-on: ubuntu-22.04
     # The full set of cubins plus PTX can take over 100 minutes, including
     # more than an hour for the sorted and segmented hash translation units.
@@ -59,7 +60,10 @@ jobs:
             exit 1
           fi
           automatic=false
-          if [[ "$EVENT_NAME" == push ]]; then
+          if [[ "$EVENT_NAME" == push && "$GITHUB_REF_NAME" == codex/prime-orders-delivery ]]; then
+            REUSE_RUN="$(jq -er '.reuse_package_run | tostring | select(test("^[0-9]+$"))' .github/native-package.json)"
+            REBUILD_CLI=true
+          elif [[ "$EVENT_NAME" == push ]]; then
             # Manual run inputs do not expose their target through the runs API.
             # Skip older push workflows with a single-device default. Verify actual cubins and PTX again during repack.
             candidates="$RUNNER_TEMP/mgbfs-package-candidates.json"
@@ -225,6 +229,9 @@ jobs:
             fi
             if git diff --quiet "$cuda_source" HEAD -- cuda crates/mgbfs-cuda; then
               echo "REUSE_MATCHING_CUDA=1" >> "$GITHUB_ENV"
+            elif [[ "$GITHUB_REF_NAME" == codex/prime-orders-delivery ]]; then
+              echo "Delivery requires matching CUDA sources."
+              exit 1
             fi
             flags+=(--rebuild-cli)
           fi
