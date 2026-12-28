@@ -499,13 +499,20 @@ def validate_registry(value):
     seen = set()
     for entry in value["entries"]:
         archive = schema == _ARCHIVE_SCHEMA and isinstance(entry, dict) and "archive" in entry
-        if not _mapping(entry, fields + (" archive" if archive else "")):
+        slots = isinstance(entry, dict) and "local_slots" in entry
+        if not _mapping(entry, fields + (" archive" if archive else "") + (" local_slots" if slots else "")):
             raise ValueError("PROFILE_REGISTRY_ENTRY")
         if (not _digest(entry["graph_digest"]) or not _digest(entry["evidence_sha256"])
                 or entry["evidence_sha256"] in seen or entry["verification"] != _VERIFICATION):
             raise ValueError("PROFILE_REGISTRY_IDENTITY")
         seen.add(entry["evidence_sha256"])
         hardware = entry["hardware"]
+        if slots and (not isinstance(entry["local_slots"], list) or not isinstance(hardware, dict)
+                      or not isinstance(hardware.get("ranks"), list)
+                      or len(entry["local_slots"]) != len(hardware["ranks"])
+                      or any(not _int(i, 0, 4095) for i in entry["local_slots"])
+                      or len(set(entry["local_slots"])) != len(entry["local_slots"])):
+            raise ValueError("PROFILE_REGISTRY_LOCAL_SLOTS")
         hardware_fields = "ranks topology_sha256" + (" driver_versions" if schema >= _GEOMETRY_SCHEMA else "")
         if (not _mapping(hardware, hardware_fields) or not _digest(hardware["topology_sha256"])
                 or not isinstance(hardware["ranks"], list) or not 1 <= len(hardware["ranks"]) <= 128
@@ -1165,6 +1172,10 @@ def verify_evidence(data):
         profiles[preset] = _case_profile(report, devices, schema, graph=graph)
     entry = {"graph_digest": graph.digest(), "hardware": key, "runtime": runtime,
              "profiles": profiles, "evidence_sha256": _sha256(data), "verification": _VERIFICATION}
+    topology = evidence["topology"]
+    if (isinstance(topology, dict) and "local_topology" in topology
+            and all("api_seconds" in profile for profile in profiles.values())):
+        entry["local_slots"] = topology["topology_devices"]
     if schema >= _GEOMETRY_SCHEMA:
         entry["capacity_verification"] = _capacity_verification(profiles)
     if schema == _ARCHIVE_SCHEMA:

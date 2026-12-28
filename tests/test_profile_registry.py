@@ -840,10 +840,28 @@ def test_profile_clock_includes_publication_without_mixing_legacy_times(tmp_path
     baseline = measured("baseline", 1., 9., False)
     capacity = measured("capacity", 4., 5., True)
     catalog, evidence = tmp_path / "catalog.json", tmp_path / "evidence"
-    entry = export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline, capacity, catalog, evidence)
+    topology = local_profile_topology("GPU4 GPU2 GPU7\nGPU4 X PHB PHB\nGPU2 PHB X PHB\nGPU7 PHB PHB X\n", [4, 2], {})
+    entry = export_profiles(graph.to_dict(), INVENTORY, topology, baseline, capacity, catalog, evidence)
     verify_publication(catalog, evidence)
     rows, clock = _ordered_profiles([entry], "balanced")
     assert clock == "api_seconds" and rows[0][1] == "max_capacity"
+    assert entry["local_slots"] == [4, 2]
+    from multigpubfs.profile_selection import _local_profile_groups
+
+    # Visible ordinals differ from physical slots. A third ordinal
+    # belongs to the current allocation but not the measured subgroup.
+    expanded = dict(topology, topology_devices=[2, 4, 7])
+    inventory = [dict(row, device=i) for i, row in enumerate(INVENTORY["inventory"])]
+    inventory.append(dict(inventory[0], device=2))
+
+    def groups(limit):
+        return _local_profile_groups({"entries": [entry]}, graph.digest(), (0, 1, 2),
+                                     expanded, inventory, "535.14", limit)
+
+    assert [row[1] for row in groups(6.)] == [(1, 0)]
+    assert not groups(5.)
+    inventory[0]["sm_count"] += 1
+    assert not groups(6.)
     assert _ordered_profiles([entry], "maxmemory")[1] == "bfs_seconds"
     legacy = export_profiles(graph.to_dict(), INVENTORY, TOPOLOGY, baseline.output, capacity.output,
                              catalog, evidence)

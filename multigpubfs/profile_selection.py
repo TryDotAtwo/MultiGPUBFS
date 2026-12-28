@@ -543,9 +543,40 @@ def _ordered_profiles(matches, preset):
     return sorted(rows, key=lambda item: item[2][clock]), clock
 
 
+def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers, incumbent):
+    """Map historical physical slots onto current ordinals. Admission still
+    checks runtime, pressure, graph, network, shape and actual memory.
+    """
+    from .profile_registry import hardware_key
+
+    slots = topology.get("topology_devices", ()) if isinstance(topology, dict) else ()
+    if len(slots) != len(devices) or len(set(slots)) != len(slots) or not isinstance(drivers, str):
+        return []
+    mapping = dict(zip(slots, devices))
+    by_device = {row["device"]: row for row in inventory}
+    choices = {}
+    for entry in catalog["entries"]:
+        layout = entry.get("local_slots")
+        if (not layout or len(layout) >= len(devices) or entry["graph_digest"] != digest
+                or "archive" in entry or not set(layout) <= mapping.keys()
+                or not all("api_seconds" in profile for profile in entry["profiles"].values())):
+            continue
+        group = tuple(mapping[i] for i in layout)
+        if not set(group) <= by_device.keys():
+            continue
+        rows = [by_device[i] for i in group]
+        shape = dict(topology, topology_devices=layout)
+        if hardware_key(rows, group, shape, driver_versions=drivers, require_rank_slots=True) != entry["hardware"]:
+            continue
+        cost = min(profile["api_seconds"] for profile in entry["profiles"].values())
+        if cost < incumbent and (group not in choices or cost < choices[group][0]):
+            choices[group] = (cost, group, shape, rows)
+    return sorted(choices.values())
+
+
 def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadline, *,
                            hardware, inventory, packet_address, catalog=None, save_all_states=False,
-                           archive_volumes=None):
+                           archive_volumes=None, free_placement=False):
     from .native_distribution import runtime_identity
     from .profile_registry import (_GEOMETRY_SCHEMA, _NCCL_RUNTIME, _canonical, _guarded_profile_peak, _hash_full_history_graph,
                                    _hash_full_history_shape, _sha256, hardware_key, matching_profiles)
@@ -762,6 +793,30 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     "slowdown_limit": None,
                 }
                 status["historical_network_by_rank"] = historical_network
+            if (free_placement and local_multigpu and not save_all_states
+                    and preset == "balanced" and selection_clock == "api_seconds"):
+                import time
+
+                started = time.monotonic()
+                baseline_seconds = recipe.evidence["api_seconds"]
+                groups = _local_profile_groups(catalog, graph_digest, devices, topology,
+                                               rank_inventory, drivers, baseline_seconds)
+                for lower, group, shape, rows in groups:
+                    elapsed = time.monotonic() - started
+                    if lower + elapsed >= baseline_seconds:
+                        break
+                    candidate, decision = select_registry_recipe(
+                        spec, graph, preset, native, env, capabilities, deadline,
+                        hardware=lambda: (rows, group, shape, drivers), inventory=lambda: rows,
+                        packet_address=packet_address, catalog=catalog)
+                    if candidate is None or decision.get("historical_selection_clock") != "api_seconds":
+                        continue
+                    elapsed = time.monotonic() - started
+                    if candidate.evidence["api_seconds"] + elapsed < baseline_seconds:
+                        decision.update(selected_local_devices=list(group), placement_seconds=elapsed,
+                                        original_group_api_seconds=baseline_seconds)
+                        recipe, status = candidate, decision
+                        baseline_seconds = candidate.evidence["api_seconds"]
             profile_remaining()
             return recipe, status
     except ProfileBudgetExpired:
