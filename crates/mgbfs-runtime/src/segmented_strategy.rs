@@ -852,7 +852,9 @@ pub(crate) fn generation_link_quote(
     let cost = u128::from(wall) * u128::from(width);
     let capacity = u128::from(cap);
     let at_cap = cost.checked_mul(capacity)?.div_ceil(u128::from(bytes));
-    let slope = at_cap.saturating_sub(u128::from(startup)).div_ceil(capacity);
+    let slope = at_cap
+        .saturating_sub(u128::from(startup))
+        .div_ceil(capacity);
     Some((
         startup,
         slope.try_into().ok()?,
