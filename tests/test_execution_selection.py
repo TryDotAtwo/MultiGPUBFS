@@ -6923,3 +6923,18 @@ def test_fresh_completion_after_prior_layers_is_not_a_reused_pilot():
     assert calls == ["current", "ready"]
     assert chosen == "ready"
     assert proof["final_round_skipped"] == "RETAINED_EXACT_COUNTS"
+
+
+def test_matched_opening_uses_only_actual_comparison_obligations():
+    from multigpubfs.execution_selection import _matched_opening
+    controls = {"later": ("x", "y"), "y": ("x",)}
+    row = dict(scope="MATCHED_PREFIX", layer_sizes=[1, 2, 4])
+    reports = {"base": row, "probe": row}
+    assert _matched_opening("base", tuple(reports), controls, reports)
+    reports["later"] = row
+    assert not _matched_opening("base", tuple(reports), controls, reports)
+    reports["x"] = row
+    reports["y"] = dict(row, layer_sizes=[1, 2])
+    assert not _matched_opening("base", tuple(reports), controls, reports)
+    reports["y"] = row
+    assert _matched_opening("base", tuple(reports), controls, reports)

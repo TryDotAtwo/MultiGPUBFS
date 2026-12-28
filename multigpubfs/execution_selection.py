@@ -4039,6 +4039,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             now = monotonic()
             offer = None
             if screen_width and not pressure_screen and resident_control is None:
+                # The catalogue bound protects startup before measurements.
+                # A larger unrelated control group cannot force another call
+                # once the actual prefix contains a matched experiment.
+                if (adaptive_cold_screen and index < screen_width and not leading and not pull_cohort
+                        and not fixed_trial and not completed_pilots
+                        and _matched_opening(base, order[:index], screen_controls, reports)):
+                    evidence["screen_plan"].update(catalogue_width=screen_width, first_comparison=index)
+                    screen_width = index
                 offer, stop = _screen_offer(order, index, evidence["attempts"], screen_controls,
                                             screen_width, deadline - now, set(completed_pilots or ()), preset,
                                             domains=dense_domains if adaptive_cold_screen else None, stamps=stamps)
@@ -5685,6 +5693,20 @@ def _observation_depth(prefix, cap, *, degree=None, domain=None):
             if left >= total - left:
                 return min(len(sizes), cap, max(minimum, depth))
     return min(cap, max(minimum, 2 * (len(sizes) - 1)))
+
+
+def _matched_opening(base, attempted, controls, reports):
+    """Has the actual prefix paid for a complete comparison yet?"""
+    reference = reports.get(base)
+    if not reference or reference.get("scope") != "MATCHED_PREFIX" or not reference.get("layer_sizes"):
+        return False
+    matched = {key for key, row in reports.items()
+               if row.get("scope") == "MATCHED_PREFIX" and row.get("layer_sizes") == reference["layer_sizes"]
+               and not any(row.get(k) for k in ("capacity_stop", "comparison_excluded", "admission",
+                                                "external_trial_failure", "reused_full_pilot"))}
+    required = {control for key in attempted for control in _comparison_group(key, controls)
+                if control != key}
+    return base in matched and len(matched) > 1 and required <= matched
 
 
 def _screen_width(candidates, controls, preset, speed_probe=None):
