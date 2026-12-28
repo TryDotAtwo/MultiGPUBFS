@@ -24,15 +24,16 @@ def main():
     gh = API(GITHUB, os.environ.pop("GH_TOKEN"))
     vast = API(VAST, os.environ.pop("VAST_API_KEY"))
     labels = {}
+    paths = {}
     starts = []
     for workflow in pages(gh, "workflows", "workflows", end):
         path = workflow["path"]
-        print("WORKFLOW", path, flush=True)
         if "vast" not in path.lower():
             continue
         for run in pages(gh, f"workflows/{workflow['id']}/runs", "workflow_runs", end):
             label = f"mgbfs-{run['id']}-{run['head_sha'][:12]}"
             labels[label] = run["id"]
+            paths[run["id"]] = path
             starts.append(int(datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).timestamp()))
     print("CONTROLLER_RUNS", len(labels), flush=True)
     if not starts:
@@ -66,6 +67,34 @@ def main():
     for run, amount in sorted(totals.items()):
         print("POSTED", run, amount)
     print("MATCHED_RUNS", len(totals), "POSTED_TO_DATE_USD", sum(totals.values()))
+    from collections import Counter
+    counts = Counter()
+    for run in sorted(set(paths) - totals.keys()):
+        jobs = []
+        # Inspect every attempt, including jobs superseded by reruns.
+        page = 1
+        while True:
+            batch = gh.call(f"runs/{run}/jobs?filter=all&per_page=100&page={page}", end)["jobs"]
+            jobs.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        owners = [j for j in jobs if j["name"] == "owner"]
+        state = "UNKNOWN"
+        if owners and all(j["conclusion"] == "skipped" for j in owners):
+            state = "OWNER_SKIPPED"
+        elif owners:
+            steps = [(j["id"], step["conclusion"]) for j in owners
+                     for step in j.get("steps", []) if "owner-scoped lease" in step["name"]]
+            if steps and all(result == "skipped" for _, result in steps) and len(steps) == len(owners):
+                state = "LEASE_SKIPPED"
+            else:
+                state = "REVIEW"
+                print("OWNER_JOBS", run, [(j["id"], j["conclusion"]) for j in owners], steps)
+        if state == "UNKNOWN":
+            print("OTHER", run, paths[run], [(j["name"], j["conclusion"]) for j in jobs])
+        counts[state] += 1
+    print("UNMATCHED", dict(counts))
     print("Partial snapshot only. Keep reservations for unverified contracts.")
 
 
