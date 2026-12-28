@@ -171,6 +171,59 @@ def order_interval_leaves(order, leaves, recipes, dependencies, evidence):
     return result
 
 
+def _subset_cut(measure, work):
+    """Logical labeled crossings only. No density, wire or timing assumption."""
+    slopes = measure.get("cut_envelope")
+    if not slopes or measure.get("exact") is not True:
+        return None
+    domain = sum(n for _, n in slopes)
+    if not 0 <= work <= domain:
+        return None
+
+    def upper(count):
+        value = 0
+        for degree, size in slopes:
+            take = min(count, size)
+            value += degree * take
+            count -= take
+            if not count:
+                break
+        return value
+
+    return measure["total"] - upper(domain - work), upper(work)
+
+
+def _replay_bounds(proposal, work):
+    measure = (proposal.get("basis_proof") or {}).get("proposed_measure") or {}
+    bounds = _subset_cut(measure, work)
+    if bounds is None:
+        return None
+    result = dict(expanded=work, rank_cut=bounds)
+    if measure.get("inter_node"):
+        result["node_cut"] = _subset_cut(measure["inter_node"], work)
+    return result
+
+
+def _prefer_replay_bounds(tied):
+    # Compare only siblings on identical work and topology. This is a
+    # minimax volume tie-break, never a veto on a legal representation.
+    if len(tied) < 2:
+        return tied
+    rows = [item[4] for item in tied]
+    bounds = [row.get("replay_cut_bounds") for row in rows]
+    if not all(bounds) or any(
+            row["control"] != rows[0]["control"]
+            or row.get("network_rank_runs") != rows[0].get("network_rank_runs")
+            or b["expanded"] != bounds[0]["expanded"] for row, b in zip(rows, bounds)):
+        return tied
+    keys = ["rank_cut"]
+    if all(b.get("node_cut") for b in bounds):
+        keys.append("node_cut")
+    costs = [tuple(b[k][1] for k in keys) for b in bounds]
+    return [item for item, cost in zip(tied, costs)
+            if not any(other != cost and all(a <= b for a, b in zip(other, cost)) for other in costs)]
+
+
 def next_layout(evidence, candidates, observed, leader, stamps, budget, *, replay=False):
     """Reprice every ready branch of the actual layout dependency graph.
 
@@ -200,6 +253,9 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
         evidence.setdefault("resident_layout_offer", charge)
         evidence.setdefault("resident_layout_offers", []).append(charge)
         if price["probe"]:
+            bounds = _replay_bounds(proposal, sum(control["layer_sizes"][:-1]))
+            if bounds:
+                charge["replay_cut_bounds"] = bounds
             margin = min(m["decision_seconds"] for m in price["posteriors"].values())
             options.append((margin, exposure, key, control, charge))
     if not options:
@@ -210,6 +266,7 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
     finite = [x for x in tied if not x[4].get("network_load_unbounded")]
     if finite:
         tied = finite
+    tied = _prefer_replay_bounds(tied)
     chosen = min(tied, key=lambda x: x[1]) if all(x[1] is not None for x in tied) else tied[0]
     chosen[4]["purchased"] = True
     return chosen[2], chosen[3]

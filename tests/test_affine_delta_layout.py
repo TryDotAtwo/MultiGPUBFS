@@ -527,15 +527,20 @@ def test_cyclic_cosets_match_every_labeled_edge_on_interleaved_nodes(prime, widt
     send, recv = [0]*world, [0]*world
     outgoing, incoming = [0, 0], [0, 0]
     labels = [0]*len(source.M)
+    degrees, external = [], []
     for rank in range(source.domain):
         a = rank % world
+        degrees.append(0)
+        external.append(0)
         for label in range(len(labels)):
             b = source.step(rank, label) % world
             if a != b:
                 send[a] += 1
                 recv[b] += 1
                 labels[label] += 1
+                degrees[-1] += 1
             if nodes[a] != nodes[b]:
+                external[-1] += 1
                 outgoing[nodes[a]] += 1
                 incoming[nodes[b]] += 1
     assert measure["by_label"] == tuple(labels)
@@ -543,3 +548,26 @@ def test_cyclic_cosets_match_every_labeled_edge_on_interleaved_nodes(prime, widt
     assert measure["by_destination"] == tuple(recv)
     assert measure["inter_node"]["by_source"] == tuple(outgoing)
     assert measure["inter_node"]["by_destination"] == tuple(incoming)
+
+    from itertools import accumulate
+    from multigpubfs.resident_route import _subset_cut
+
+    for report, counts in ((measure, degrees), (measure["inter_node"], external)):
+        low = accumulate(sorted(counts), initial=0)
+        high = accumulate(sorted(counts, reverse=True), initial=0)
+        for work, (small, large) in enumerate(zip(low, high)):
+            lower, upper = _subset_cut(report, work)
+            assert 0 <= lower <= small <= large <= upper <= sum(counts)
+
+
+def test_replay_cut_prefers_only_dominated_volume_improvements():
+    from multigpubfs.resident_route import _prefer_replay_bounds
+
+    def offer(rank, node):
+        bounds = dict(expanded=10, rank_cut=(0, rank), node_cut=(0, node))
+        return (1, None, "layout", None, dict(control="canonical", replay_cut_bounds=bounds))
+
+    a, b, c = offer(10, 5), offer(11, 3), offer(11, 5)
+    assert _prefer_replay_bounds([a, b, c]) == [a, b]
+    c[4]["control"] = "other"
+    assert _prefer_replay_bounds([a, c]) == [a, c]

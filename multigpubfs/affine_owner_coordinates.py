@@ -180,6 +180,28 @@ def compile_owner_layout(source, hardware, world, *, maximum_work=None, deadline
     )
 
 
+def _cut_envelope(histograms, fiber):
+    """Compress the upper cut for any subset of distinct input states.
+
+    With x parents in one owner fiber, a label with c crossing parents
+    contributes at most min(c,x). The sum is concave. Merge decreasing
+    marginal slopes across owners to maximize it at fixed global work.
+    A lower bound follows by pricing the complement. Both extrema are
+    attained over arbitrary subsets when each label routes whole fibers.
+    """
+    slopes = Counter()
+    for counts in histograms:
+        degree = sum(counts.values())
+        previous = 0
+        for cut, labels in sorted(counts.items()):
+            if cut > previous:
+                slopes[degree] += cut - previous
+            degree -= labels
+            previous = cut
+        slopes[0] += fiber - previous
+    return tuple((d, n) for d, n in sorted(slopes.items(), reverse=True) if n)
+
+
 def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
     """Exact labeled cuts for low base-p digits, including singular maps.
 
@@ -207,6 +229,9 @@ def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
     sent, received = [0]*world, [0]*world
     outgoing, incoming = [0]*len(runs), [0]*len(runs)
     labels = []
+    cuts = [Counter() for _ in digits]
+    network = [Counter() for _ in digits] if runs else []
+    fiber = source.domain // world
     for matrix, bias in zip(source.M, source.c, strict=True):
         budget.charge(k * len(matrix))
         rows, pivots = _rref(tuple(zip(*(row[k:] for row in matrix[:k]))), k, p, budget)
@@ -224,23 +249,26 @@ def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
         sources = Counter(origins)
         local_sources = Counter(zip(origins, nodes))
         local_targets = Counter(zip(targets, nodes))
-        fiber = source.domain // world
         multiplicity = fiber // p**len(rows)
         cut = 0
         for rank, (src, dst, node) in enumerate(zip(origins, targets, nodes, strict=True)):
             stay = multiplicity if src == dst else 0
+            cuts[rank][fiber - stay] += 1
             sent[rank] += fiber - stay
             received[rank] += sources[dst]*multiplicity - stay
             cut += fiber - stay
             if runs:
-                outgoing[node] += fiber - local_targets[src, node]*multiplicity
+                remote = fiber - local_targets[src, node]*multiplicity
+                network[rank][remote] += 1
+                outgoing[node] += remote
                 incoming[node] += (sources[dst] - local_sources[dst, node])*multiplicity
         labels.append(cut)
-    result = dict(total=sum(sent), by_source=tuple(sent), by_destination=tuple(received),
+    result = dict(cut_envelope=_cut_envelope(cuts, fiber), total=sum(sent), by_source=tuple(sent), by_destination=tuple(received),
                   by_label=tuple(labels), guaranteed_local_labels=labels.count(0),
                   scope="FULL_COORDINATE_DOMAIN", exact=True)
     if runs:
-        result["inter_node"] = dict(total=sum(outgoing), by_source=tuple(outgoing),
+        result["inter_node"] = dict(cut_envelope=_cut_envelope(network, fiber),
+                                    total=sum(outgoing), by_source=tuple(outgoing),
                                     by_destination=tuple(incoming), rank_runs=runs,
                                     scope="FULL_COORDINATE_DOMAIN", exact=True)
     return result
