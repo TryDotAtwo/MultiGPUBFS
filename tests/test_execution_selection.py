@@ -7406,3 +7406,21 @@ def test_equal_crossing_bytes_distinguish_concentrated_ports():
         rows = design["options"]
         assert [r["reclassified_remote_bytes"] for r in rows] == [2, 2]
         assert [r["peak_port_bytes"][port] for r in rows] == [2, 1]
+
+
+def test_graph_proof_constrains_other_launchers_and_final_output():
+    from multigpubfs.execution_selection import _compare_execution, confirms_execution
+    proof = dict(certified_reachable_states=8, certified_diameter_bound=3)
+    oracle = dict(proof, layer_sizes=[1], stop="LIMIT")
+
+    def launch(*args):
+        return dict(_prefix_report(2, .01), status="COMPLETE", reason="FRONTIER_EXHAUSTED")
+
+    with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_REACHABILITY"):
+        _compare_execution(_binary_graph(3), ["current", "other"], "balanced", monotonic()+100,
+                           launch, reference_prefix=oracle, pilot_depth=4)
+    selection = dict(selected="other", screening=dict(graph_bounds=proof))
+    with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_REACHABILITY"):
+        confirms_execution(selection, launch())
+    with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_LAYER_BOUND"):
+        confirms_execution(selection, dict(_prefix_report(3, .01), layer_sizes=[1, 1, 2, 3]))

@@ -432,6 +432,22 @@ def _check_prefix(sizes, complete, known, known_complete):
         raise RuntimeError("EXECUTION_PILOT_PREFIX_MISMATCH")
 
 
+def _check_graph_bounds(sizes, complete, proof):
+    """A capacity estimate cannot certify the cardinality of a component."""
+    count = proof.get("certified_reachable_states")
+    diameter = proof.get("certified_diameter_bound")
+    if count is not None:
+        seen = sum(sizes)
+        if seen > count or (complete and seen != count):
+            raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
+    if diameter is not None:
+        # At the diameter bound the pending frontier can still require
+        # expansion, but no further vertex can remain undiscovered.
+        depth = len(sizes) - 1
+        if depth > diameter or (depth == diameter and count is not None and seen < count):
+            raise RuntimeError("INCONSISTENT_PREFIX_LAYER_BOUND")
+
+
 def _clock_error(*values):
     """Representational error for elapsed intervals, not device noise.
 
@@ -2988,6 +3004,10 @@ def confirms_execution(selection, report):
     """Check a production result against the recorded pilot before reuse."""
     actual = tuple(report["layer_sizes"])
     complete = report["status"] == "COMPLETE"
+    for phase in (selection, selection.get("screening"), selection.get("final_round")):
+        if phase:
+            _check_graph_bounds(actual, complete, phase.get("cpu_prefix") or {})
+            _check_graph_bounds(actual, complete, phase.get("graph_bounds") or {})
     selected = selection.get("selected")
     placement = selection.get("arena_placements", {}).get(selected)
     if placement is not None and tuple(report.get("devices", ())) != tuple(placement):
@@ -4653,6 +4673,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 _check_prefix(sizes, complete, tuple(certified_sizes), False)
             for prior_sizes, previous_complete in observed:
                 _check_prefix(sizes, complete, prior_sizes, previous_complete)
+            previous_count = work_proof.get("certified_reachable_states")
             observed.append((sizes, complete))
             count = report.get("orbit_reachable_states")
             if count is not None and report.get("graph_digest") == graph.digest():
@@ -4695,6 +4716,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         for prior in measured.values():
                             prior.update(work_proof)
                     break
+            if work_proof:
+                if previous_count != work_proof.get("certified_reachable_states"):
+                    for prefix, exhausted in observed[:-1]:
+                        _check_graph_bounds(prefix, exhausted, work_proof)
+                _check_graph_bounds(sizes, complete, work_proof)
+                evidence["graph_bounds"] = dict(work_proof)
             attempt.update(work_proof)
             allocation = report.get("orbit_full_domain_allocation")
             if (isinstance(allocation, dict) and allocation.get("scope") == "FIXED_DEVICE_ARENAS"
@@ -4807,6 +4834,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 or full.get("orbit_full_domain_allocation") != allocation):
                             raise RuntimeError("FIXED_DOMAIN_COMPLETION_MISMATCH")
                         _check_prefix(layers, True, known, cpu_full)
+                        _check_graph_bounds(layers, True, work_proof)
+                        if certified_sizes:
+                            _check_prefix(layers, True, tuple(certified_sizes), False)
                         for prefix, exhausted in observed:
                             _check_prefix(layers, True, prefix, exhausted)
                         fixed_trial = dict(selected=candidate, matched_layer_sizes=sizes,
