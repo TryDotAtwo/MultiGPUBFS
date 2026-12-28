@@ -7530,3 +7530,20 @@ def test_live_pace_uses_width_changes_and_certified_diameter():
     assert min(paths) < 5 < max(paths)
     assert estimate(5)["layer_scenarios"] == [2]
     assert estimate(4)["decision"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_orbit_certificate_finds_a_hidden_common_flag():
+    from multigpubfs.physical_coordinates import triangular_orbit_size
+
+    # N has equal rows (1,-1), hence N^2=0. Neither diagonal
+    # entry of I+N is one. Translates of e0 span both dimensions.
+    cert = dict(domain_kind="invariant-affine-hull", prime=3, domain=9,
+                move_linear=[[[2, 2], [1, 0]], [[1, 0], [0, 1]]],
+                move_deltas=[[0, 0], [1, 0]])
+    assert triangular_orbit_size(cert) == 9
+    # Translation along ker N stays on a line despite the same flag.
+    cert["move_deltas"][1] = [1, 1]
+    assert triangular_orbit_size(cert) is None
+    # A reflection has no unitriangular flag in characteristic three.
+    cert["move_linear"][0] = [[2, 0], [0, 1]]
+    assert triangular_orbit_size(cert) is None

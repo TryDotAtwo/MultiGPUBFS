@@ -604,22 +604,45 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None):
     if certificate.get("full_reachable_orbit_certified") is True:
         return certificate["domain"]
     budget = _Budget(None, deadline, check)
-    # A common permutation is sufficient. Include already conjugated
-    # bases, including lower triangular ones. Dependency cycles abstain.
-    needed = [set() for _ in range(n)]
-    for matrix in maps:
-        budget.charge(n*n)
-        for i, row in enumerate(matrix):
-            if row[i] != 1:
+    # Prefer the cheap permutation proof when the flag is visible.
+    # A dependency cycle in this basis does not rule out a common flag.
+    def visible_order():
+        needed = [set() for _ in range(n)]
+        for matrix in maps:
+            budget.charge(n*n)
+            for i, row in enumerate(matrix):
+                if row[i] != 1:
+                    return None
+                needed[i].update(j for j, x in enumerate(row) if x and j != i)
+        order = []
+        while len(order) < n:
+            budget.charge(n*n)
+            layer = [i for i in range(n) if i not in order and not needed[i].difference(order)]
+            if not layer:
                 return None
-            needed[i].update(j for j, x in enumerate(row) if x and j != i)
-    order = []
-    while len(order) < n:
-        budget.charge(n*n)
-        layer = [i for i in range(n) if i not in order and not needed[i].difference(order)]
-        if not layer:
+            order.extend(layer)
+        return order
+
+    order = visible_order()
+    if order is None:
+        from types import SimpleNamespace
+
+        action = SimpleNamespace(prime=p, M=maps, basis=range(n))
+        try:
+            change = _common_unitriangular(action, range(n), budget)
+        except ValueError as error:
+            if str(error) != "NO_COMMON_LOCAL_UNITRIANGULAR_FLAG":
+                raise
             return None
-        order.extend(layer)
+        inverse = _inverse(change, p, budget)
+        # y=Qx fixes zero. Each labelled affine generator becomes
+        # (Q M Q^-1, Q c), preserving every word and orbit cardinality.
+        maps = tuple(_product(_product(change, m, p, budget), inverse, p, budget) for m in maps)
+        budget.charge(len(shifts)*n*n)
+        shifts = tuple(_apply(change, c, p) for c in shifts)
+        order = visible_order()
+        if order is None:
+            return None
 
     def mul(a, b):
         return _product(a, b, p, budget)
