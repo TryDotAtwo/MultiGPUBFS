@@ -74,7 +74,8 @@ def summarize(path):
                                  candidate=trial.get("candidate"),
                                  devices=(trial.get("orbit_execution") or {}).get("devices"),
                                  owner_ends=(trial.get("fixed_domain") or {}).get("owner_ends"),
-                                 sent_bytes=trial.get("sent_bytes"), peer_bytes=trial["peer_bytes"]))
+                                 sent_bytes=trial.get("sent_bytes"), peer_bytes=trial["peer_bytes"],
+                                 last_peer_bytes=trial.get("last_peer_bytes")))
                         for offer in data.get("resident_layout_offers") or ():
                             if not isinstance(offer, dict):
                                 continue

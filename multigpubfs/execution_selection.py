@@ -5111,6 +5111,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                                "rotation_direct_steps", "frontier_mode")}
                 if report.get("peer_bytes") is not None:
                     attempt["peer_bytes"] = report["peer_bytes"]
+                    if report.get("last_peer_bytes") is not None:
+                        attempt["last_peer_bytes"] = report["last_peer_bytes"]
                 for field in ("sent_bytes", "sent_messages"):
                     if type(report.get(field)) is int:
                         attempt[field] = report[field]
@@ -6073,7 +6075,7 @@ def _retained_span(before, original, ends, devices):
                for d, start, end in zip(devices, (0, *ends), ends))
 
 
-def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None):
+def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None, last_peer_bytes=None):
     """Minimax regret among candidate experiments, never a speed ranking.
 
     Express both losses relative to the measured partition. Under a
@@ -6094,8 +6096,9 @@ def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None):
     spans = {ends: peak(ends) for ends in alternatives}
     minimum = min(spans.values())
     common = set.intersection(*(set(ends) for ends in spans))
-    payload = {}
+    payload, recent = {}, {}
     world = len(before)
+    last_total = 0
     if (type(sent_bytes) is int and sent_bytes > 0
             and isinstance(peer_bytes, list) and len(peer_bytes) == world
             and all(isinstance(row, list) and len(row) == world and row[i] == 0
@@ -6105,22 +6108,39 @@ def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None):
         # Exact reclassification of observed payload endpoints only.
         # Changed batching and different future frontiers can change traffic.
         from bisect import bisect_left
+        if (isinstance(last_peer_bytes, list) and len(last_peer_bytes) == world
+                and all(isinstance(row, list) and len(row) == world
+                        and all(type(x) is int and 0 <= x <= peer_bytes[i][j] for j, x in enumerate(row))
+                        for i, row in enumerate(last_peer_bytes))):
+            last_total = sum(map(sum, last_peer_bytes))
         for ends in spans:
             owner = [bisect_left(ends, end) for end in before]
             payload[ends] = sum(value for i, row in enumerate(peer_bytes)
                                 for j, value in enumerate(row) if owner[i] != owner[j])
-    scale = sent_bytes if payload else 1
+            if last_total:
+                recent[ends] = sum(value for i, row in enumerate(last_peer_bytes)
+                                   for j, value in enumerate(row) if owner[i] != owner[j])
+    # Use exact common denominators. Evaluate both persistence of the
+    # whole prefix and a reset to the last completed expansion. A silent
+    # layer has no conditional distribution of remote payload.
+    scale = (sent_bytes if payload else 1) * (last_total or 1)
     least = min(payload.values(), default=0)
+    least_recent = min(recent.values(), default=0)
 
     def regret(ends):
-        crossing = payload[ends] - least if payload else int(not common.issuperset(ends))
+        crossing = ((payload[ends] - least) * (last_total or 1) if payload
+                    else int(not common.issuperset(ends)))
+        if recent:
+            crossing = max(crossing, (recent[ends] - least_recent) * sent_bytes)
         return max((spans[ends] - minimum) * scale, baseline * crossing)
 
     chosen = min(spans, key=lambda ends: (regret(ends), -alternatives[ends][0]))
     return chosen, dict(model="CONDITIONAL_MERGE_MINIMAX", source_peak=baseline,
                         crossing_model="OBSERVED_PAIR_MIX" if payload else "UNKNOWN_PAIR_MIX",
+                        last_expansion_bytes=last_total if recent else None,
                         options=[dict(ends=list(ends), peak=span, retained_span=alternatives[ends][0],
                                       reclassified_remote_bytes=payload.get(ends),
+                                      last_reclassified_remote_bytes=recent.get(ends),
                                       worst_relative_regret=regret(ends) / (baseline * scale),
                                       exposed_cut=not common.issuperset(ends))
                                  for ends, span in spans.items()])
@@ -6208,7 +6228,8 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
         return None
     before = tuple(reports[leader]["fixed_domain"]["owner_ends"])
     ends, design = _merge_design(before, choices[leader], peer_bytes=reports[leader].get("peer_bytes"),
-                                 sent_bytes=reports[leader]["sent_bytes"])
+                                 sent_bytes=reports[leader]["sent_bytes"],
+                                 last_peer_bytes=reports[leader].get("last_peer_bytes"))
     return dict(candidate=choices[leader][ends][1], source=leader, budget_seconds=cap,
                 source_sent_bytes=reports[leader]["sent_bytes"], proposed_owner_ends=list(ends),
                 merge_design=design,

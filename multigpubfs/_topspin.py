@@ -862,8 +862,35 @@ def _native_call(request):
         else:
             from pilot_value import completion_retry
 
+    read_peers = getattr(library, "mgbfs_orbit_peer_bytes_v1", None)
+    world = len(devices)
+    if read_peers is not None:
+        read_peers.argtypes = [ct.POINTER(ct.c_uint64), ct.c_uint32]
+        read_peers.restype = ct.c_uint32
+
+    def snapshot():
+        if read_peers is None:
+            return None
+        payload = (ct.c_uint64 * (world * world))()
+        if (read_peers(payload, world) == world and sum(payload) == result.sent_bytes
+                and not any(payload[i * world + i] for i in range(world))):
+            return [payload[i:i+world] for i in range(0, len(payload), world)]
+        return None
+
+    previous_payload = None
+    sample_at = (checkpoint or len(layers)) - 1
+    capture = stop_at_commit and world > 1 and read_peers is not None
+
     @_Cancel
     def cancel(_):
+        nonlocal capture, previous_payload
+        # Only the first callback at this depth precedes all tile work.
+        if capture and result.layer_count == sample_at:
+            capture = False
+            try:
+                previous_payload = snapshot()
+            except Exception:
+                previous_payload = None
         nonlocal deadline, pilot_end, live, decision, pending_layer, last_commit, last_wall, stopped_at_checkpoint
         now = time.monotonic()
         # The native loop polls both on commit and inside a tile. Work in
@@ -945,16 +972,14 @@ def _native_call(request):
             raise RuntimeError("TOPSPIN_FRONTIER_INVALID_EVIDENCE_COUNT")
         return values[:count]
 
-    peer_bytes = None
-    read_peers = getattr(library, "mgbfs_orbit_peer_bytes_v1", None)
-    if read_peers is not None:
-        world = len(devices)
-        payload = (ct.c_uint64 * (world * world))()
-        read_peers.argtypes = [ct.POINTER(ct.c_uint64), ct.c_uint32]
-        read_peers.restype = ct.c_uint32
-        if (read_peers(payload, world) == world and sum(payload) == result.sent_bytes
-                and not any(payload[i * world + i] for i in range(world))):
-            peer_bytes = [payload[i:i+world] for i in range(0, len(payload), world)]
+    peer_bytes = snapshot()
+    last_peer_bytes = None
+    if (previous_payload is not None and peer_bytes is not None
+            and result.layer_count == sample_at + 1):
+        last_peer_bytes = [[x-y for x, y in zip(row, old)]
+                           for row, old in zip(peer_bytes, previous_payload)]
+        if any(x < 0 for row in last_peer_bytes for x in row):
+            last_peer_bytes = None
 
     width_choice = None
     read_width = getattr(library, "mgbfs_orbit_width_stats_v1", None)
@@ -966,7 +991,7 @@ def _native_call(request):
         width_choice = dict(zip(("sampled_tiles", "completed_comparisons", "promoted_layers",
                                  "deployed_wide_tiles"), counters))
 
-    return {"peer_bytes": peer_bytes, "width_choice": width_choice, "layers": layers[:result.layer_count], "status": result.status, "states": result.states,
+    return {"last_peer_bytes": last_peer_bytes, "peer_bytes": peer_bytes, "width_choice": width_choice, "layers": layers[:result.layer_count], "status": result.status, "states": result.states,
             "live_decision": decision,
             "layer_committed_seconds": None if committed is None else [value / 1e9 for value in committed[:result.layer_count]],
             "layer_limit_at_commit": stop_at_commit, "stopped_at_checkpoint": stopped_at_checkpoint,
@@ -1278,6 +1303,8 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
                 (request.get("live_budget") or {}).get("commit_layers") and len(sizes) == _LAYER_CAPACITY)):
             raise RuntimeError("ORBIT_INVALID_COMMIT_LIMIT")
         report.update(native_stop_reason=reason, reason="PROFILE_LAYER_LIMIT", layer_limit_at_commit=True)
+    if report.get("layer_limit_at_commit") and native_result.get("last_peer_bytes") is not None:
+        report["last_peer_bytes"] = native_result["last_peer_bytes"]
     report["orbit_full_domain_certified"] = reachable == rank_domain
     report["orbit_reachable_states"] = reachable
     if allocation is not None:

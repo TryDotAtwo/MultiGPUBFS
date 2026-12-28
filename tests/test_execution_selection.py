@@ -7186,3 +7186,22 @@ def test_exchange_design_uses_directed_payload_only_when_reconciled():
     assert choose(13)[0] == (12,)
     matrix[0][1], matrix[0][2] = 1, 7
     assert choose(12)[0] == (12,)
+
+
+def test_exchange_design_guards_against_a_late_change_of_traffic():
+    from multigpubfs.execution_selection import _merge_design
+
+    before = (8, 9, 10, 12)
+    options = {(12,): (8, "single"), (9, 12): (10, "pair")}
+    matrix = [[0, 7, 1, 0], [3, 0, 0, 0], [0, 0, 0, 1], [0, 0, 0, 0]]
+    last = [[0]*4 for _ in before]
+    def design():
+        return _merge_design(before, options, peer_bytes=matrix, sent_bytes=12, last_peer_bytes=last)
+    assert design()[0] == (9, 12)
+    last[0][2] = 1
+    ends, evidence = design()
+    assert ends == (12,)
+    assert evidence["last_expansion_bytes"] == 1
+    assert evidence["options"][1]["last_reclassified_remote_bytes"] == 1
+    last[0][2] = 2  # Impossible for this cumulative counter.
+    assert design()[0] == (9, 12)
