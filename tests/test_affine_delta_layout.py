@@ -484,3 +484,33 @@ def test_common_flag_rejects_nonzero_stable_image():
     with pytest.raises(ValueError, match="NO_COMMON_LOCAL_UNITRIANGULAR_FLAG"):
         compile_delta_layout(source, AffineLayoutHardware(), program=policy.affine_binary_program,
                              strategy="flag")
+
+
+@pytest.mark.parametrize("p", [2, 3])
+def test_owner_quotient_survives_a_nontriangular_local_action(p):
+    from multigpubfs.affine_owner_coordinates import compile_owner_layout
+
+    # Two opposing shears have a nonzero stable image. A separate shear
+    # acts on the quotient. Translations and a repeated move retain labels.
+    edges = [(i, 4) for i in range(4)] + [(0, 1), (1, 0), (2, 3), (2, 3)]
+    moves = [([int(i == j) + int((i, j) == edge) for i in range(5) for j in range(5)], p)
+             for edge in edges]
+    graph = GraphDefinition.matrix(5, 1, moves, [0, 0, 0, 0, 1])
+    source = compile_matrix_coordinates(graph, precompress=False)
+    world = p**2
+    plan = compile_owner_layout(source, AffineLayoutHardware(), world, quotient=True)
+    changed = plan.coordinates
+    cut, routes = 0, {}
+    for rank in range(source.domain):
+        state = changed.decode(rank)
+        for label in range(len(edges)):
+            child = changed.step(rank, label)
+            assert changed.decode(child) == tuple(graph.successor(list(state), label))
+            owner = rank % world
+            assert routes.setdefault((owner, label), child % world) == child % world
+            cut += owner != child % world
+    assert plan.selected_cost.exact and plan.selected_cost.total == cut
+    for label in range(len(edges)):
+        assert len({routes[i, label] for i in range(world)}) == world
+    arms = _catalog(graph, world, features={policy.BITMAP_AFFINE_CYCLIC_LAYOUT_ABI: True})
+    assert any("_quotient" in key and arm.recipe.coordinate_control in arms for key, arm in arms.items())

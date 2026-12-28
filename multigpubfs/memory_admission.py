@@ -426,8 +426,8 @@ _AFFINE_BASIS_ALTERNATIVES = {
     (codec.canonical_candidate, objective): replace(codec, candidate=codec.candidate + "_" + objective)
     for codec in AFFINE_LAYOUT_COORDINATES
     # The original structural layout identifier belongs to the central extension.
-    for objective in (("image", "sources", "moves", "bias", "dual", "flag", "owner")
-                      if codec.worker_value == "matrix-structural" else ("moves", "bias", "dual", "flag", "owner"))
+    for objective in (("image", "sources", "moves", "bias", "dual", "flag", "owner", "quotient")
+                      if codec.worker_value == "matrix-structural" else ("moves", "bias", "dual", "flag", "owner", "quotient"))
 }
 
 # A distinct control graph for the joint action: compare Q to the
@@ -1860,6 +1860,8 @@ def _automatic_affine_layout(graph, preset, canonical_codec, coordinates, canoni
     if (1 < world <= 128 and world < coordinates.domain
             and capabilities.get(BITMAP_AFFINE_CYCLIC_LAYOUT_ABI) is True):
         objectives.append("owner")
+        if delta and coordinates.domain % world == 0:
+            objectives.append("quotient")
     if (capabilities.get(BITMAP_AFFINE_INTERVAL_LAYOUT_ABI) is True
             and _affine_interval_available(coordinates, graph, capabilities, env, world, save_all_states)):
         objectives.extend(_INTERVAL_OBJECTIVES)
@@ -1946,15 +1948,15 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
     width = len(coordinates.basis)
     identity = tuple(tuple(int(i == j) for j in range(width)) for i in range(width))
     delta_program = objective in ("image", "bias", "dual", "flag")
-    owner_program = objective == "owner" and (remaining != 1 or coordinates.prime != 2
-                                              or any(matrix != identity for matrix in coordinates.M))
+    owner_program = objective == "quotient" or (objective == "owner" and (
+        remaining != 1 or coordinates.prime != 2 or any(matrix != identity for matrix in coordinates.M)))
     cyclic_world = None
     if interval:
         if (capabilities.get(BITMAP_AFFINE_INTERVAL_LAYOUT_ABI) is not True
                 or not _affine_interval_available(coordinates, graph, capabilities, env, world, save_all_states)):
             return reject("AFFINE_INTERVAL_LAYOUT_UNAVAILABLE")
         owner_count = 0
-    elif objective == "owner":
+    elif objective in ("owner", "quotient"):
         cyclic_world, owner_count = world, 0
     elif remaining != 1 or owner_count > width:
         # No fixed subset of low base-p digits identifies a rank here. A
@@ -1987,7 +1989,8 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
                 _space_cache=interval_spaces)
         elif owner_program:
             from .affine_owner_coordinates import compile_owner_layout
-            layout = compile_owner_layout(coordinates, hardware, world, deadline=deadline)
+            layout = compile_owner_layout(coordinates, hardware, world, deadline=deadline,
+                                          quotient=objective == "quotient")
         elif delta_program:
             # A Q is an algebraic proposal, independent of which code fits.
             # Record the descriptor length as an unbounded cost model.

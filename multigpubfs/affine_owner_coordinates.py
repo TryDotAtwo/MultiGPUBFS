@@ -142,7 +142,8 @@ def _crossings(coordinates, places, exact, budget):
     return AffineOwnerCost(total, exact, always_local)
 
 
-def compile_owner_layout(source, hardware, world, *, maximum_work=None, deadline=None, check=None):
+def compile_owner_layout(source, hardware, world, *, maximum_work=None, deadline=None, check=None,
+                         quotient=False):
     """Construct one owner proposal using no state or owner-pair enumeration."""
     width, p = len(source.basis), source.prime
     if (hardware.owner_axes or type(world) is not int or not 2 <= world <= min(128, source.domain)):
@@ -152,13 +153,28 @@ def compile_owner_layout(source, hardware, world, *, maximum_work=None, deadline
     # Symmetric representatives expose opposite weights over arbitrary
     # cyclic rank counts. A zero residue is an unconditionally local digit.
     places = tuple((pow(p, i, world) + world // 2) % world - world // 2 for i in range(width))
-    transform = _change(source, places, budget)
+    if quotient:
+        from .physical_coordinates import _common_unitriangular
+
+        if source.domain % world:
+            raise ValueError("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED")
+        digits = sum(bool(x) for x in places)
+        transform = _common_unitriangular(source, tuple(range(width)), budget, quotient_digits=digits)
+    else:
+        transform = _change(source, places, budget)
     if transform is None or transform == _identity(width):
         raise ValueError("NO_NONIDENTITY_MODEL_PROPOSAL")
     changed = certify_affine_basis(source, transform, _budget=budget)
+    if quotient:
+        # In this chart every label induces a permutation of owners.
+        # The bias may move a complete fiber but cannot split it.
+        for matrix in changed.M:
+            budget.charge(digits * width)
+            if any(matrix[i][j] != int(i == j) for i in range(digits) for j in range(i, width)):
+                raise ValueError("AFFINE_OWNER_QUOTIENT_PROOF")
     exact = source.domain % world == 0
     return AffineLayoutPlan(
         changed, transform, changed.inverse_transform, (), words, lanes, tiles,
         _crossings(source, places, exact, budget), _crossings(changed, places, exact, budget),
-        2, "CYCLIC_DISPLACEMENT_SPACES", hardware.hardware_key,
+        2, "UNITRIANGULAR_OWNER_QUOTIENT" if quotient else "CYCLIC_DISPLACEMENT_SPACES", hardware.hardware_key,
     )

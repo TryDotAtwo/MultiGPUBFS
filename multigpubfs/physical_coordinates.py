@@ -584,7 +584,7 @@ def legacy_layout_work(source):
     return width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
 
 
-def _common_unitriangular(source, local, budget):
+def _common_unitriangular(source, local, budget, *, quotient_digits=0):
     """Find a common upper unitriangular basis of the local linear blocks.
 
     V[0] is the local space. V[k+1] = sum_g (M_g - I) V[k] descends.
@@ -592,6 +592,11 @@ def _common_unitriangular(source, local, budget):
     chain to reach zero. Conversely, ordering a basis deepest first
     makes every difference strictly upper triangular. No commutativity
     is required. Bias and owner couplings are transformed in full later.
+
+    For a quotient, take shallow layers first instead. Each difference
+    sends a vector strictly deeper, so every prefix of these coordinates
+    evolves independently of the suffix. Stop once the requested prefix
+    is available, even if a nonzero stable subspace remains.
     """
     p, n = source.prime, len(local)
     space = dict(enumerate(_identity(n)))
@@ -623,7 +628,14 @@ def _common_unitriangular(source, local, budget):
                     if basis[k]:
                         reduced[pivot] = tuple((a - basis[k] * b) % p for a, b in zip(basis, row))
                 reduced[k] = row
-        columns[:0] = [space[k] for k in sorted(space.keys() - reduced.keys())]
+        layer = [space[k] for k in sorted(space.keys() - reduced.keys())]
+        if quotient_digits:
+            columns.extend(layer)
+            if len(columns) >= quotient_digits:
+                columns.extend(reduced[k] for k in sorted(reduced))
+                break
+        else:
+            columns[:0] = layer
         space = reduced
     width = len(source.basis)
     full = list(_identity(width))
