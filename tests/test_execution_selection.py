@@ -6581,7 +6581,18 @@ def test_unknown_work_exposure_follows_reachable_work_and_receipt_cap():
     # A chain has exactly one new state per unexhausted layer. With no
     # rank ceiling, the two multiplicative cost ratios meet at sqrt(lo*hi).
     lo = _PAIRED_OBSERVATIONS
-    assert _uncertain_work_depth([1]*lo, 1, lo*9) == lo*3
+    # Even a one-state prefix constrains the numerator and denominator
+    # together. Knowing more of the same chain must not change the choice.
+    for prefix in range(1, lo + 2):
+        assert _uncertain_work_depth([1]*prefix, 1, lo*9) == lo*3
+        assert _uncertain_work_depth([1]*prefix, 1, lo*2, horizon=lo*9) == lo*2
+    # With no binding domain ceiling, the largest ratio occurs on the
+    # fully branching tree for both subintervals of the observation.
+    for degree in (2, 3):
+        curve = [degree**i for i in range(lo*4)]
+        expected = _uncertain_work_depth(curve, degree, len(curve))
+        for prefix in range(1, lo + 1):
+            assert _uncertain_work_depth(curve[:prefix], degree, len(curve)) == expected
     assert _uncertain_work_depth([1], 2, lo-1) == lo-1
     # The same prefix permits radically different scheduling exposure.
     sizes = [1, 2, 4, 8, 16]

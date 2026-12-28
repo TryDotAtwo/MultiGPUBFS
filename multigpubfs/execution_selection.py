@@ -5609,28 +5609,31 @@ def _uncertain_work_depth(sizes, degree, cap, domain=None, *, horizon=None):
         wave *= degree
         nxt = high[-1] + wave
         high.append(nxt if limit is None else min(nxt, limit))
-    floor = work[min(lo, len(known))]
+    def work_ratio(start, end):
+        """Upper envelope of W(end)/W(start) on the SAME continuation."""
+        if start == end:
+            return Fraction(1)
+        if start <= len(known):
+            return Fraction(high[end], work[start])
+        # x is the unknown part of W(start). A last frontier of y
+        # requires at least a*y parents in that part and permits at most
+        # b*y later parents. The ratio is therefore bounded by both
+        # high[end]/(known_work+x) and 1+(b/a)*x/(known_work+x).
+        # The first decreases and the second increases. Their crossing,
+        # clipped to the feasible interval, gives an upper bound even
+        # when the crossing is not an integer.
+        missing = start - len(known)
+        if degree == 1:
+            a, b = missing, end - start
+        else:
+            a = Fraction(degree**missing-1, (degree-1)*degree**(missing-1))
+            b = degree * (degree**(end-start)-1)//(degree-1)
+        slope = Fraction(b, a)
+        x = min(high[start]-work[-1], (high[end]-work[-1]) / (1+slope))
+        return 1 + slope*x / (work[-1]+x)
 
     def exposure(d):
-        if d <= len(known):
-            later = Fraction(high[cap], work[d])
-        else:
-            # x is the *unknown* part of W(d). If the last frontier
-            # is y, its ancestors in these layers contribute at least
-            # a*y, while later expansions add at most b*y. Thus
-            # W(cap) / W(d) <= min(high[cap], W(d) + (b/a)*x) / W(d).
-            # The two terms have opposite slopes. Maximize their minimum
-            # at the crossing or the feasible endpoint.
-            missing = d - len(known)
-            if degree == 1:
-                a, b = missing, cap-d
-            else:
-                a = Fraction(degree**missing-1, (degree-1)*degree**(missing-1))
-                b = degree * (degree**(cap-d)-1)//(degree-1)
-            slope = Fraction(b, a)
-            x = min(high[d]-work[-1], (high[cap]-work[-1]) / (1+slope))
-            later = 1 + slope*x / (work[-1]+x)
-        return max(Fraction(d, lo), Fraction(cap, d), Fraction(high[d], floor), later)
+        return max(Fraction(d, lo), Fraction(cap, d), work_ratio(lo, d), work_ratio(d, cap))
 
     return min(range(lo, permitted+1), key=exposure)
 
