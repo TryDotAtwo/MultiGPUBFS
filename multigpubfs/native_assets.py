@@ -584,8 +584,8 @@ def ensure_runtime(path=None,*,universal=False,devices=None):
  def validate(data):
   try:manager.select(data,universal=universal,devices=devices)
   except AssetError as error:
-   if not universal and devices and str(error).startswith('NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED:'):
-    error.compatible_groups=manager.compatible_groups(data,len(devices))
+   if not universal and str(error).startswith('NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED:'):
+    error.compatible_groups=manager.compatible_groups(data,1 if devices is None else len(devices))
    raise
  hardware,driver=compatible_driver(validate,driver_env,toolkit)
  root=manager.prepare(hardware,universal=universal,devices=devices);_roots[key]=(root,manager,hardware,driver,driver_library_stamp(driver));return root

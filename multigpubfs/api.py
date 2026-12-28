@@ -809,34 +809,42 @@ class BfsSession:
 
     def _native_runtime(self):
         requested = self._devices or self._local_devices or self._prepared_devices
-        if requested is None and self._gpus is not None:
-            requested = range(self._gpus)
-            if (self._tune == "auto" and self._session_cluster is None
-                    and not self._executable and not os.environ.get("MGBFS_EXECUTABLE")):
-                from .gpu_memory import discover_subset
+        if (requested is not None or self._tune != "auto" or self._session_cluster is not None
+                or self._executable or os.environ.get("MGBFS_EXECUTABLE")):
+            if requested is None and self._gpus is not None:
+                requested = range(self._gpus)
+            return native_runtime(self._executable, devices=requested)
 
-                proposed = discover_subset(self._gpus)
-                try:
-                    runtime = native_runtime(self._executable, devices=proposed or requested)
-                except RuntimeError as error:
-                    pools = getattr(error, "compatible_groups", ())
-                    if pools:
-                        # Never drop a requested rank. Only image-compatible
-                        # sets may enter the live placement comparison.
-                        group = discover_subset(self._gpus, pools) or pools[0][:self._gpus]
-                        if not any(set(group) <= set(pool) for pool in pools):
-                            raise
-                    elif (proposed and proposed != tuple(requested)
-                          and str(error).startswith("NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED:")
-                          and not hasattr(error, "compatible_groups")):
-                        group = tuple(requested)
-                    else:
-                        raise
-                    runtime = native_runtime(self._executable, devices=group)
-                    proposed = group
-                self._prepared_devices = proposed
-                return runtime
-        return native_runtime(self._executable, devices=requested)
+        from .gpu_memory import discover_subset
+
+        count = self._gpus
+        requested = range(count) if count is not None else None
+        proposed = discover_subset(count) if count is not None else None
+        try:
+            runtime = native_runtime(self._executable, devices=proposed or requested)
+        except RuntimeError as error:
+            pools = getattr(error, "compatible_groups", ())
+            if pools:
+                # Preserve all visible ranks whenever possible. Only an
+                # unconstrained session may recover with fewer devices.
+                if count is None:
+                    count = max(map(len, pools))
+                feasible = tuple(pool for pool in pools if len(pool) >= count)
+                if not feasible:
+                    raise
+                group = discover_subset(count, feasible) or feasible[0][:count]
+                if len(set(group)) != count or not any(set(group) <= set(pool) for pool in feasible):
+                    raise
+            elif (proposed and proposed != tuple(requested)
+                  and str(error).startswith("NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED:")
+                  and not hasattr(error, "compatible_groups")):
+                group = tuple(requested)
+            else:
+                raise
+            runtime = native_runtime(self._executable, devices=group)
+            proposed = group
+        self._prepared_devices = proposed
+        return runtime
 
     def _native_devices(self, native, env):
         if self._devices is not None:
@@ -2738,7 +2746,11 @@ class BfsSession:
 
 def open_session(*, gpus=None, devices=None, output_root=None, tune="auto",
                  executable=None, profile_registry=None, profile_registry_sha256=None):
-    """Open a session with all visible GPUs, a count, or explicit device IDs."""
+    """Use visible GPUs, an exact count, or explicit ordered device IDs.
+
+    Without a device constraint, auto can recover from an incompatible
+    CUDA image by using a largest compatible group.
+    """
     return BfsSession(gpus=gpus, devices=devices, output_root=output_root, tune=tune,
                       executable=executable, profile_registry=profile_registry,
                       profile_registry_sha256=profile_registry_sha256)

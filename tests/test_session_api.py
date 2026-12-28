@@ -3579,3 +3579,35 @@ def test_image_pools_share_a_directed_peer_comparison(monkeypatch):
         expected = {(i, j) for pool in pools if 4 not in pool for i in pool for j in pool if i != j}
         assert set(queried) == expected and len(queried) == len(expected)
     assert gpu_memory.capacity_subset(5, 2, {}, ((0, 0),)) is None
+
+
+def test_unconstrained_auto_recovers_largest_common_image_only(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from multigpubfs import gpu_memory, native_assets
+
+    calls = []
+    pools = ((0,), (1, 3), (2, 4))
+
+    def runtime(executable, *, devices):
+        group = None if devices is None else tuple(devices)
+        calls.append(group)
+        if group != (2, 4):
+            error = native_assets.AssetError("NATIVE_ASSET_ARCHITECTURE_UNSUPPORTED: mixed")
+            error.compatible_groups = pools
+            raise error
+        return "compatible", {}
+
+    monkeypatch.delenv("MGBFS_EXECUTABLE", raising=False)
+    monkeypatch.setattr(api, "native_runtime", runtime)
+    monkeypatch.setattr(api, "native_query", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="5"))
+    monkeypatch.setattr(gpu_memory, "_visible_free_bytes", lambda *args: (100, 6, 9, 5, 8))
+    monkeypatch.setattr(gpu_memory, "discover_subset",
+                        lambda n, groups=None: gpu_memory.capacity_subset(None, n, {}, groups))
+    with open_session(output_root=tmp_path) as session:
+        assert session._native_devices(*session._native_runtime()) == (2, 4)
+        assert session._native_devices(*session._native_runtime()) == (2, 4)
+    assert calls == [None, (2, 4), (2, 4)]
+    for options in (dict(gpus=3), dict(devices=(2, 4, 0)), dict(tune="off")):
+        with open_session(output_root=tmp_path, **options) as session:
+            with pytest.raises(native_assets.AssetError, match="ARCHITECTURE_UNSUPPORTED"):
+                session._native_runtime()
