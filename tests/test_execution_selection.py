@@ -6918,7 +6918,7 @@ def test_fresh_completion_after_prior_layers_is_not_a_reused_pilot():
 
     chosen, proof = _compare_execution(
         _binary_graph(2), ("current", "ready", "extra"), "balanced", monotonic()+30, launch,
-        allow_small_completion=False,
+        reference_prefix=dict(layer_sizes=[1, 1], stop="LIMIT"), allow_small_completion=False,
         ready_counts=lambda receipt: receipt["completed_candidate"] == "ready")
     assert calls == ["current", "ready"]
     assert chosen == "ready"
