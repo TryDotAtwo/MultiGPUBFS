@@ -9,8 +9,66 @@ import sys
 import tarfile
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+from concurrent.futures import ThreadPoolExecutor
+from http.client import IncompleteRead
 import zipfile
+
+
+def download(link, bound, end):
+    # Only the signed redirect is passed to the worker. Probe range
+    # support in-band so a server returning 200 still needs one GET.
+    def request(start, stop):
+        remaining = end-time.time()
+        if remaining <= 0:
+            raise TimeoutError("input deadline")
+        req = Request(link, headers={"Range": f"bytes={start}-{stop-1}"})
+        return urlopen(req, timeout=min(45, remaining))
+
+    with request(0, 1) as response:
+        if response.status == 200:
+            return response.read(bound+1)
+        interval, sep, length = response.headers.get("Content-Range", "").partition("/")
+        if response.status != 206 or interval != "bytes 0-0" or not sep:
+            raise ValueError("invalid artifact range")
+        size = int(length)
+        if not 0 < size <= bound or len(response.read(2)) != 1:
+            raise ValueError("invalid artifact size")
+
+    # Disjoint writes into one bounded buffer. A connection failure
+    # reopens only the unfinished suffix. Verify the whole digest below.
+    data = bytearray(size)
+    def part(bounds):
+        start, stop = bounds
+        delay = 1
+        while start < stop:
+            try:
+                with request(start, stop) as r:
+                    expected = f"bytes {start}-{stop-1}/{size}"
+                    if r.status != 206 or r.headers.get("Content-Range") != expected:
+                        raise ValueError("mismatched artifact range")
+                    while start < stop:
+                        if time.time() >= end:
+                            raise TimeoutError("input deadline")
+                        chunk = r.read1(min(io.DEFAULT_BUFFER_SIZE, stop-start))
+                        n = len(chunk)
+                        if not n:
+                            raise OSError("short artifact range")
+                        data[start:start+n] = chunk
+                        start += n
+                        delay = 1
+            except (URLError, OSError, IncompleteRead) as error:
+                if isinstance(error, HTTPError) and error.code < 500 and error.code != 429:
+                    raise
+                if time.time()+delay >= end:
+                    raise
+                time.sleep(delay)
+                delay *= 2
+
+    lanes = min(size, len(os.sched_getaffinity(0)) or 1)
+    with ThreadPoolExecutor() as pool:
+        list(pool.map(part, ((i*size//lanes, (i+1)*size//lanes) for i in range(lanes))))
+    return data
 
 
 def fetch(link, size, digest, end):
@@ -20,8 +78,7 @@ def fetch(link, size, digest, end):
     bound = size + (1 << 20)
     for delay in (1, 2, 4):
         try:
-            with urlopen(link, timeout=max(.1, min(45, end-time.time()))) as r:
-                body = r.read(bound+1)
+            body = download(link, bound, end)
             if len(body)>bound:
                 raise ValueError("oversized input artifact")
             with zipfile.ZipFile(io.BytesIO(body)) as archive:
@@ -32,7 +89,7 @@ def fetch(link, size, digest, end):
             if hashlib.sha256(raw).hexdigest() != digest:
                 raise ValueError("wrong compressed bundle digest")
             return raw
-        except (HTTPError, URLError, OSError, zipfile.BadZipFile) as error:
+        except (HTTPError, URLError, OSError, IncompleteRead, zipfile.BadZipFile) as error:
             print("GITHUB_DOWNLOAD", type(error).__name__, getattr(error,"code",None), flush=True)
             if time.time()+delay >= end:
                 break
