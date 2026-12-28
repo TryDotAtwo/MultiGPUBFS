@@ -99,6 +99,16 @@ class IntegrationTests(unittest.TestCase):
                     self.graph.bfs()
             self.assertEqual(calls.call_count, 2)
 
+    def test_count_session_preserves_first_explicit_ordinal_order(self):
+        from multigpubfs import open_session
+
+        api.enable_native(recovery=False)
+        with open_session(gpus=2) as session, patch.object(session, "bfs", side_effect=self.traversal):
+            self.graph.bfs(session=session, gpus=2, native_options=api.NativeOptions(devices=(2, 0)))
+            self.assertEqual(session._local_devices, (2, 0))
+            with self.assertRaisesRegex(ValueError, "DEVICE_ORDER_MISMATCH"):
+                self.graph.bfs(session=session, native_options=api.NativeOptions(devices=(0, 1)))
+
     def test_implicit_session_does_not_cross_threads(self):
         from concurrent.futures import ThreadPoolExecutor
         from multigpubfs import open_session

@@ -177,8 +177,8 @@ def _search_session(graph, definition, options, output, session_options):
             raise ValueError("CAYLEYPY_SESSION_NOT_OPEN")
         if borrowed._session_thread is not threading.current_thread() or borrowed._session_cluster is not cluster:
             raise ValueError("CAYLEYPY_SESSION_CONTEXT_MISMATCH")
-        # A count selects visible ordinals 0..count-1, while explicit
-        # devices preserve their order. A cluster count is never a list
+        # A count alone permits local placement. An explicit request
+        # pins an unresolved local session. A cluster count is never a list
         # of local ordinals, even when a recovery profile has that length.
         order = borrowed._devices or borrowed._local_devices
         count = borrowed._gpus
@@ -189,7 +189,9 @@ def _search_session(graph, definition, options, output, session_options):
             count = len(order)
         elif count is not None:
             if devices is not None and len(devices) == count:
-                order = tuple(range(count))
+                order = tuple(devices)
+                if (len(set(order)) != count or any(type(d) is not int or d < 0 for d in order)):
+                    raise ValueError("INVALID_DEVICES")
         elif devices is not None or gpus is not None:
             order = borrowed._native_devices(*borrowed._native_runtime())
             count = len(order)
@@ -201,6 +203,8 @@ def _search_session(graph, definition, options, output, session_options):
             raise ValueError("CAYLEYPY_SESSION_TUNING_MISMATCH")
         if options.output_root is not None and Path(options.output_root).absolute() != borrowed._output_root.absolute():
             raise ValueError("CAYLEYPY_SESSION_OUTPUT_ROOT_MISMATCH")
+        if devices is not None and borrowed._devices is None and borrowed._local_devices is None:
+            borrowed._local_devices = order
         scope = nullcontext(borrowed)
     with scope as session:
         result = session.bfs(definition, output=output, max_seconds=options.max_seconds, **session_options)

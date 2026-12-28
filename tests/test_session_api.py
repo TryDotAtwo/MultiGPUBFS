@@ -3428,3 +3428,30 @@ def test_native_launch_rechecks_same_absolute_budget(monkeypatch):
     assert launch_seconds(None, None) is None
     with pytest.raises(TimeoutError, match="WORK_DEADLINE"):
         launch_seconds(20, 19.)
+
+
+def test_count_only_auto_pins_compatible_capacity_subset(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from multigpubfs import gpu_memory
+
+    monkeypatch.delenv("MGBFS_EXECUTABLE", raising=False)
+    monkeypatch.setattr(api, "native_query", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="3"))
+    monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: ("native", {}))
+    monkeypatch.setattr(gpu_memory, "_visible_free_bytes", lambda *a: (1, 2, 3))
+    with open_session(gpus=2, tune="auto", output_root=tmp_path) as session:
+        observed = []
+        session._observe_local_devices = lambda selected, env: observed.append(selected)
+        assert session._native_devices(*session._native_runtime()) == (1, 2)
+        assert observed == [(1, 2)]
+        monkeypatch.setattr(gpu_memory, "_visible_free_bytes", lambda *a: None)
+        assert session._native_devices(*session._native_runtime()) == (1, 2)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        assert session._native_devices(*session._native_runtime()) == (0, 1)
+    monkeypatch.setattr(gpu_memory, "_visible_free_bytes", lambda *a: (1, 2, 3))
+    with open_session(devices=(2, 0), output_root=tmp_path) as session:
+        assert session._native_devices(*session._native_runtime()) == (2, 0)
+    with open_session(gpus=2, tune="off", output_root=tmp_path) as session:
+        assert session._native_devices(*session._native_runtime()) == (0, 1)
+    with open_session(gpus=2, output_root=tmp_path) as session:
+        monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: ("other", {}))
+        assert session._native_devices("native", {}) == (0, 1)

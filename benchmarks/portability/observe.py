@@ -465,7 +465,22 @@ def measure(args):
             with open_session(gpus=args.devices, output_root=Path(work), tune="auto") as session:
                 observation.update(stage="bfs", bfs_stage_s=perf_counter()-started)
                 record(path, observation, checkpoint)
-                with sample_local_peak(tuple(range(args.devices)), os.environ) as peak:
+                from contextlib import ExitStack
+                observed = []
+                with ExitStack() as monitoring:
+                    peak = {}
+
+                    def sample(selected, env):
+                        nonlocal peak
+                        if not observed:
+                            observed.extend(selected)
+                            peak = monitoring.enter_context(sample_local_peak(tuple(selected), env))
+
+                    if hasattr(session, "_observe_local_devices"):
+                        session._observe_local_devices = sample
+                        monitoring.callback(setattr, session, "_observe_local_devices", None)
+                    else:
+                        sample(range(args.devices), os.environ)
                     import threading
                     timer = threading.Timer(args.seconds, deadline_snapshot,
                                             (threading.get_ident(), path, observation, checkpoint))
@@ -518,7 +533,8 @@ def measure(args):
                             and report.get("reason") == "GRAPH_EXHAUSTED"
                             and report.get("analytic_count_seconds", -1) >= 0)
                 if not analytic:
-                    require(devices == list(range(args.devices)), "REQUESTED_DEVICES_UNCONFIRMED")
+                    require(len(set(observed)) == args.devices and devices == observed,
+                            "REQUESTED_DEVICES_UNCONFIRMED")
                 require(report["status"] in ("COMPLETE", "INCOMPLETE"), "INVALID_STATUS")
                 samples = {depth: data.reshape(-1, definition.state_elements).tolist()
                            for depth, data in result.layer_samples.items()}

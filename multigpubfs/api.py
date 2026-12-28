@@ -731,6 +731,8 @@ class BfsSession:
             raise ValueError("INVALID_TUNING_POLICY")
         self._gpus = gpus
         self._devices = devices
+        self._session_cluster = None
+        self._observe_local_devices = None
         self._output_root = Path(output_root) if output_root is not None else artifact_path("bfs-results")
         self._tune = tune
         self._executable = executable
@@ -806,11 +808,15 @@ class BfsSession:
         return Path(tempfile.mkdtemp(prefix="run-", dir=self._output_root)).absolute() / "result"
 
     def _native_runtime(self):
-        requested = self._devices if self._gpus is None else range(self._gpus)
+        requested = self._devices or self._local_devices
+        if requested is None and self._gpus is not None:
+            requested = range(self._gpus)
         return native_runtime(self._executable, devices=requested)
 
     def _native_devices(self, native, env):
         if self._devices is not None:
+            if self._observe_local_devices is not None:
+                self._observe_local_devices(self._devices, env)
             return self._devices
         if self._local_devices is None:
             count = native_query([native, "graph-count"], env=env, capture_output=True, text=True)
@@ -820,7 +826,23 @@ class BfsSession:
             requested = available if self._gpus is None else self._gpus
             if not 1 <= requested <= available:
                 raise ValueError(f"CUDA_GPU_COUNT_UNAVAILABLE: requested {requested}, visible {available}")
-            self._local_devices = tuple(range(requested))
+            chosen = tuple(range(requested))
+            if (requested < available and self._tune == "auto" and self._session_cluster is None
+                    and not self._executable and not env.get("MGBFS_EXECUTABLE")):
+                from .gpu_memory import capacity_subset
+
+                proposed = capacity_subset(available, requested, env)
+                if proposed and proposed != chosen:
+                    try:
+                        binary, settings = native_runtime(self._executable, devices=proposed)
+                    except (RuntimeError, OSError, ValueError):
+                        pass
+                    else:
+                        if binary == native and settings == env:
+                            chosen = proposed
+            self._local_devices = chosen
+        if self._observe_local_devices is not None:
+            self._observe_local_devices(self._local_devices, env)
         return self._local_devices
 
     def _local_packet_address(self):

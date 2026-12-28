@@ -53,23 +53,79 @@ def _shutdown(nvml, result):
         result.setdefault("error", str(error))
 
 
+def _physical_handles(nvml, pci_ids):
+    handles = []
+    for pci in pci_ids:
+        device = ct.c_void_p()
+        _call(nvml, "nvmlDeviceGetHandleByPciBusId_v2", ct.c_char_p(pci.encode("ascii")), ct.byref(device))
+        current, pending = ct.c_uint(), ct.c_uint()
+        status = nvml.nvmlDeviceGetMigMode(device, ct.byref(current), ct.byref(pending))
+        if status not in (0, _NVML_NOT_SUPPORTED) or current.value:
+            raise RuntimeError("no physical memory sample for an enabled or indeterminate MIG mode")
+        handles.append(device)
+    handle_ids = {handle.value for handle in handles}
+    if None in handle_ids or len(handle_ids) != len(pci_ids):
+        raise RuntimeError("CUDA devices must resolve to distinct physical NVML handles")
+
+    return handles
+
+
+def _visible_free_bytes(available, env):
+    """A single CUDA-ordinal snapshot, only for interchangeable CUDA images."""
+    if (any(env.get(k) != os.environ.get(k) for k in _VISIBILITY)
+            or os.environ.get("NVML_MPS_DEVICE_ENUMERATION") == "1"):
+        return None
+    driver = ct.CDLL("libcuda.so.1")
+    _call(driver, "cuInit", 0)
+    count = ct.c_int()
+    _call(driver, "cuDeviceGetCount", ct.byref(count))
+    if count.value != available:
+        return None
+    pci_ids, capabilities = [], set()
+    for ordinal in range(available):
+        device, pci = _cuda_device_pci(driver, ordinal)
+        major, minor = ct.c_int(), ct.c_int()
+        _call(driver, "cuDeviceComputeCapability", ct.byref(major), ct.byref(minor), device)
+        capabilities.add((major.value, minor.value))
+        pci_ids.append(pci)
+    if len(capabilities) != 1 or major.value <= 0 or len(set(pci_ids)) != available:
+        return None
+    nvml = ct.CDLL("libnvidia-ml.so.1")
+    _call(nvml, "nvmlInit_v2")
+    try:
+        free = []
+        for handle in _physical_handles(nvml, pci_ids):
+            info = _NvmlMemory()
+            _call(nvml, "nvmlDeviceGetMemoryInfo", handle, ct.byref(info))
+            if not info.total or info.free > info.total or info.used > info.total - info.free:
+                return None
+            free.append(info.free)
+        return tuple(free)
+    finally:
+        _call(nvml, "nvmlShutdown")
+
+
+def capacity_subset(available, requested, env):
+    """Maximize the minimum observed free capacity, preserving ordinal order.
+
+    Taking the largest values also maximizes each remaining order statistic.
+    A tie stays in CUDA order. Native admission still owns feasibility.
+    """
+    try:
+        free = _visible_free_bytes(available, env)
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return None
+    if not free or len(free) != available:
+        return None
+    return tuple(sorted(sorted(range(available), key=free.__getitem__, reverse=True)[:requested]))
+
+
 def _start_sampling(pci_ids, interval):
     nvml = ct.CDLL("libnvidia-ml.so.1")
     _call(nvml, "nvmlInit_v2")
     result = {}
     try:
-        handles = []
-        for pci in pci_ids:
-            device = ct.c_void_p()
-            _call(nvml, "nvmlDeviceGetHandleByPciBusId_v2", ct.c_char_p(pci.encode("ascii")), ct.byref(device))
-            current, pending = ct.c_uint(), ct.c_uint()
-            status = nvml.nvmlDeviceGetMigMode(device, ct.byref(current), ct.byref(pending))
-            if status not in (0, _NVML_NOT_SUPPORTED) or current.value:
-                raise RuntimeError("no physical memory sample for an enabled or indeterminate MIG mode")
-            handles.append(device)
-        handle_ids = {handle.value for handle in handles}
-        if None in handle_ids or len(handle_ids) != len(pci_ids):
-            raise RuntimeError("CUDA devices must resolve to distinct physical NVML handles")
+        handles = _physical_handles(nvml, pci_ids)
 
         def read():
             used = []
