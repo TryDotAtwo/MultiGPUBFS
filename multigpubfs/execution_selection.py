@@ -1557,7 +1557,7 @@ def _direct_counts_arm(key):
     plan = DENSE_COORDINATE_RECIPES.get(key)
     return bool(plan and plan.coordinates.certificate_field and plan.route_geometry == "requested"
                 and plan.expansion == "push" and plan.generation != "materialized"
-                and plan.frontier_bits == 3 and not plan.color_control
+                and not plan.color_control
                 and not (plan.control or plan.coordinate_control or plan.execution_control)
                 and admission_only_execution_eligible(key))
 
@@ -1832,10 +1832,11 @@ def _completed_reference_result(selection, expected):
                 trial.get("external_trial"), evidence=trial))
 
 
-def _first_layout_pair(candidates, recipes, domains, floor, *, reference=None):
+def _first_layout_pair(candidates, recipes, domains, floor, *, reference=None, cost_groups=None):
     """Prefer an admitted direct comparison on the smallest certified domain."""
     if type(floor) is not int or floor < 1:
         return None
+    controls = _comparison_controls(candidates)
     for key in candidates:
         control = DENSE_LAYOUT_CONTROLS.get(key)
         proposal = (recipes.get(key) or {}).get("coordinate_proposal")
@@ -1844,8 +1845,17 @@ def _first_layout_pair(candidates, recipes, domains, floor, *, reference=None):
         if (control not in candidates or not proposal or not admission_only_execution_eligible(control)
                 or key in DENSE_COORDINATE_PULL_CONTROLS):
             continue
+        # The two-launch comparison must isolate the layout. A storage
+        # change with a third required control stays in the full catalogue.
+        if _comparison_group(key, controls) != (control, key):
+            continue
+        if cost_groups and (control not in cost_groups or cost_groups[control] != cost_groups.get(key)):
+            continue
+        width = recipes.get(control, {}).get("frontier_bits")
+        if type(width) is not int or width < 1:
+            continue
         if all(domains.get(k) == floor and recipes.get(k, {}).get("generation") == "direct"
-               and recipes[k].get("frontier_bits") == 3
+               and recipes[k].get("frontier_bits") == width == DENSE_COORDINATE_RECIPES[k].frontier_bits
                and DENSE_COORDINATE_RECIPES[k].expansion == "push"
                and not DENSE_COORDINATE_RECIPES[k].color_control for k in (control, key)):
             return control, key
@@ -3969,7 +3979,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             and not admitted_fallback and not pull_cohort and first_probe not in candidates
             and allow_small_completion and base in ("balanced_default", "current")):
         pair = _first_layout_pair(candidates, recipes, product_domains, portfolio_domain_floor,
-                                  reference=direct_key if direct_first else None)
+                                  reference=direct_key if direct_first else None,
+                                  cost_groups=getattr(launch, "cost_groups", None))
         storage_first = (pair and capacity_screen and reference_storage and hash_stop_supported
                          and base == fallback == "current" and direct_first
                          and _hash_bound_probe(pair[0], product_domains, recipes, reference_storage,
@@ -6458,7 +6469,7 @@ def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="
     for key in candidates:
         plan = DENSE_COORDINATE_RECIPES.get(key)
         if (plan is None or plan.route_geometry != route_geometry or plan.expansion != "push"
-                or plan.coordinate_control or plan.color_control or plan.frontier_bits != 3):
+                or plan.coordinate_control or plan.color_control or plan.control or plan.execution_control):
             continue
         if (recipes.get(key) or {}).get("generation", plan.generation) == "direct":
             eligible.append(key)

@@ -4103,6 +4103,9 @@ def test_phase_interval_matches_only_the_installed_owner_pair(monkeypatch):
     assert bounded["unmeasured_baseline"]["reason"] == "DEFERRED_BY_LAYOUT_COST"
     assert bounded["screening_deferred_candidates"] == ["balanced_default", "other"]
     assert es._first_layout_pair(tuple(plans), plans, {k:domain for k in plans}, domain // 2) is None
+    paths = {control: ("worker", (0, 1)), interval: ("worker", (1, 0))}
+    assert es._first_layout_pair(tuple(plans), plans, dict.fromkeys(plans, domain), domain,
+                                 cost_groups=paths, reference=control) is None
 
     # The standalone control takes longer than the committed lower bound.
     # Only its measured dependent can resolve the reference comparison.
