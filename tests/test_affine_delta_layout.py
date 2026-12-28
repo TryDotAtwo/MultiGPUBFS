@@ -683,8 +683,8 @@ def test_losing_sibling_updates_replay_distribution_once():
 def test_resident_restart_pays_wall_once_and_credits_only_supported_work():
     from multigpubfs.execution_selection import _beats_resident_leader
 
-    def choose(domain, wall, times):
-        base = dict(layer_sizes=[1, 10, 100, 1000, 10000], fixed_domain=dict(domain=domain))
+    def choose(domain, wall, times, *, reachable=None):
+        base = dict(certified_reachable_states=reachable, layer_sizes=[1, 10, 100, 1000, 10000], fixed_domain=dict(domain=domain))
         leader = dict(base, candidate="a", wall_seconds=1112., native_seconds=1111.)
         rival = dict(base, candidate="b", wall_seconds=wall, native_seconds=times[-1])
         return _beats_resident_leader(rival, leader, {"a": [0., 1., 11., 111., 1111.], "b": times}, {})
@@ -694,6 +694,8 @@ def test_resident_restart_pays_wall_once_and_credits_only_supported_work():
     # cannot repay 5200 extra seconds of restart cost.
     assert not choose(11111, 6312., faster)
     assert choose(2**21, 6312., faster)
+    assert not choose(2**21, 6312., faster, reachable=11111)
+    assert choose(2**21, 6312., faster, reachable=2**21)
     # A tie in the pooled phase does not establish a robust win.
     assert not choose(2**21, 1112., [0., 2., 20., 700., 1111.])
 

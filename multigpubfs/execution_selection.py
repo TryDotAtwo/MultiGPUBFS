@@ -1077,7 +1077,7 @@ def _layout_control(key, candidates):
 def _beats_resident_leader(challenger, leader, stamps, evidence):
     """Compare against the best actual launch even if the parent lost."""
     from math import fsum
-    from .pilot_value import _remaining_work_samples, matched_rate_evidence
+    from .pilot_value import production_work_samples, matched_rate_evidence
 
     key, best = challenger["candidate"], leader["candidate"]
     before, after = stamps.get(best), stamps.get(key)
@@ -1094,7 +1094,9 @@ def _beats_resident_leader(challenger, leader, stamps, evidence):
     previous = sum(sizes[-1-2*half:-1-half])
     latest = sum(sizes[-1-half:-1])
     ceiling = min(domain - work, max(sizes[-1], latest * latest / previous))
-    paths = _remaining_work_samples(sizes, ceiling)
+    paths = production_work_samples(sizes, domain, ceiling, (leader, challenger))
+    if not paths:
+        return False
     future = dict(exchangeable=fsum(paths.values()) / len(paths), recent=next(reversed(paths.values())))
     prefix = walls[0] - walls[1]
     scenarios = {}
@@ -4082,7 +4084,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         nonlocal resident_control
         from .resident_route import next_layout
 
-        choice = next_layout(evidence, layout_pool, resident_rows, resident_best, stamps,
+        # A failed comparison is neither a new control nor evidence
+        # against unrelated transforms. Never pay for the same trial twice.
+        tried = {row["candidate"] for row in evidence["attempts"]}
+        pending = (key for key in layout_pool if key not in tried)
+        choice = next_layout(evidence, pending, resident_rows, resident_best, stamps,
                              deadline - monotonic(), replay=route_batch is not None)
         if choice is None:
             return False
@@ -5154,6 +5160,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if failures:
                     attempt["resident_failure_reasons"] = "+".join(failures)
                     attempt["comparison_excluded"] = "RESIDENT_LAYOUT_PREFIX_UNVERIFIED"
+                    # Only a local geometry or storage rejection leaves the
+                    # matched prefix and its execution context intact.
+                    if (route_batch is None and set(failures) <= {
+                            "UNCONFIRMED_PLANES", "DIFFERENT_PLANES", "LAUNCH_GEOMETRY"}
+                            and schedule_layout()):
+                        continue
                     break
                 attempt.update(scope="COMMITTED_PREFIX", layer_sizes=list(sizes), fixed_domain=planes,
                                checkpoint_layer_sizes=list(sizes), native_seconds=_seconds(report.get("bfs_seconds")))
@@ -5169,6 +5181,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 evidence.setdefault("coordinate_layout_comparisons", {})[candidate] = comparison
                 if not isinstance(comparison, dict):
                     attempt["comparison_excluded"] = comparison
+                    if route_batch is None and schedule_layout():
+                        continue
                     break
                 resident_rows[candidate] = attempt
                 if _beats_resident_leader(attempt, resident_best, stamps, evidence):
