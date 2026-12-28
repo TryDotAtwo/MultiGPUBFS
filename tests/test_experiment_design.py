@@ -94,3 +94,19 @@ def test_work_distribution_changes_cancellation_even_with_same_speed_evidence():
     from math import isclose
     assert isclose(_purchase_window(None, 10., mixtures=[(short, long)]), .5)
     assert _purchase_window([long], 10.) > .5
+
+
+def test_depth_purchase_prices_only_the_pending_dispatch_path():
+    from multigpubfs.experiment_design import depth_purchase
+    times = {"a": [0., .1, .2], "b": [0., .1, .2]}
+    rows = {k: dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                    layer_sizes=[1, 2, 4], wall_seconds=cost)
+            for k, cost in (("a", 1.), ("b", 9.))}
+    paths = dict(a="one", b="other", new="other")
+    def price():
+        return depth_purchase(rows, times, list(rows), ["new"], 100., launch_paths=paths)
+    assert price()["price_seconds"] == 9.
+    paths["new"] = "one"
+    assert price()["price_seconds"] == 1.
+    paths["new"] = "unseen"
+    assert price() is None

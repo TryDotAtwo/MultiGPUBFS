@@ -4112,7 +4112,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         from .experiment_design import depth_purchase
 
                         buy = depth_purchase(reports, stamps, anchors, fresh, deadline-now,
-                                             domain=portfolio_domain_floor)
+                                             domain=portfolio_domain_floor,
+                                             launch_paths=getattr(launch, "launch_paths", None))
                         now = monotonic()
                         offer = min(offer, max(0., deadline-now))
                         if buy is not None:

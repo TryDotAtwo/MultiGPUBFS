@@ -2251,6 +2251,10 @@ class BfsSession:
                                     ))
                                 return actual
 
+                            # Actual dispatch boundary. A library call has no
+                            # external rank launcher to amortize or pay for.
+                            probe.launch_paths = {k: ("library" if k in orbit_requests else "rank_workers")
+                                                  for k in candidates}
                             probe.live_domains = live_domains
                             # Optional pricing only. No live admission or capacity proof.
                             if "MGBFS_ORBIT_BITS" not in env and "MGBFS_ORBIT_DIRECT_STEPS" not in env:

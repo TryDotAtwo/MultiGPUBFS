@@ -277,7 +277,7 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
     return out
 
 
-def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None):
+def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, launch_paths=None):
     """Can another nonproductive prefix pay before the next decision?
 
     All arms see the same labelled graph. A committed, nonempty input
@@ -321,7 +321,18 @@ def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None):
     work = cumulative[input_cut-1], expanded-cumulative[input_cut-1]
     wall = min(row["wall_seconds"] for _, row, _ in rows)
     startup = min(row["wall_seconds"] - (t[-1]-t[0]) for _, row, t in rows)
-    charge = len(fresh)*wall
+    paths = launch_paths or {}
+    prices = {}
+    for arm in fresh:
+        path = paths.get(arm)
+        peers = [row["wall_seconds"] for key, row, _ in rows
+                 if path is not None and paths.get(key) == path]
+        # No measured price for this launcher means no identified
+        # opportunity cost. Do not transfer another launcher\'s rate.
+        if paths and not peers:
+            return None
+        prices[arm] = min(peers) if peers else wall
+    charge = fsum(prices.values())
     if not (0 < charge < budget and 0 <= startup <= wall):
         return None
     # Over an equal number of next commits, repeat the measured work
@@ -375,4 +386,5 @@ def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None):
                     "PRODUCTIVE_PROBE" if productive else "KEEP_SCREEN"),
                 controls=list(eligible), fresh=list(fresh), input_cut=input_cut, time_cut=time_cut, block_work=list(work),
                 input_scenarios=horizons, observed_setup_seconds=startup, price_seconds=charge,
+                launch_prices=prices, launch_paths={k: paths.get(k) for k in fresh},
                 budget_seconds=budget, forecasts=estimates)
