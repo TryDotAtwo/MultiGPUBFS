@@ -7354,3 +7354,39 @@ def test_bitmap_shortfall_can_price_arenas_without_hash_ceiling():
         proposal = _resident_probe(order, choices, live, None, {}, bitmap_pressure=True)
         assert proposal["candidate"] == "compact"
         assert proposal["append_only_row_ceiling"] is None
+
+
+@pytest.mark.parametrize("extra_layer", [False, True])
+def test_capped_exact_counts_stop_only_with_consistent_certificate(tmp_path, extra_layer):
+    from contextlib import ExitStack
+    from hashlib import sha256
+    from multigpubfs.production_selection import LocalPilotResult
+
+    graph = _binary_graph(3)
+    calls = []
+    with ExitStack() as stack:
+        pilot = LocalPilotResult(stack, tmp_path / "out")
+
+        def launch(key, target, depth, end):
+            calls.append(key)
+            target.mkdir()
+            data = b'{"terminal":[]}'
+            (target / "states.json").write_bytes(data)
+            report = dict(_prefix_report(3, .25), status="COMPLETE", reason="FRONTIER_EXHAUSTED",
+                          graph_digest=graph.digest(), states_sha256=sha256(data).hexdigest())
+            pilot.capture(key, target, report, layout_graph=graph)
+            return report
+
+        def run():
+            return choose_execution(graph, ("current", "other"), "balanced", monotonic()+100, launch,
+                                    pilot_depth=4, pilot_layer_sizes=_layers(3 + extra_layer),
+                                    capture_counts=pilot.confirm_direct_counts,
+                                    retained_counts=pilot.can_publish_counts)
+        if extra_layer:
+            with pytest.raises(RuntimeError, match="EXECUTION_PILOT_PREFIX_MISMATCH"):
+                run()
+        else:
+            key, proof = run()
+            assert calls == [key]
+            assert proof["speed_status"] == "UNVERIFIED"
+            assert pilot.publish(proof)["layer_sizes"] == _layers(3)

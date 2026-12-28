@@ -7703,9 +7703,15 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     # Only the caller owning the immutable output may close the decision.
     # A benchmark callback with measurements alone is not a result holder.
     if (preset == "balanced" and not save_all_states and not admitted_fallback
-            and capture_counts is not None and retained_counts is not None
-            and pilot_depth is None):
-        options["ready_counts"] = retained_counts
+            and capture_counts is not None and retained_counts is not None):
+        def publishable_counts(decision):
+            # A depth bound limits the experiment, not the validity of
+            # exhaustion. Never discard a longer certified prefix.
+            if pilot_layer_sizes:
+                _check_prefix(tuple(decision["matched_layer_sizes"]), True, tuple(pilot_layer_sizes), False)
+            return retained_counts(decision)
+
+        options["ready_counts"] = publishable_counts
     # An explicit capacity comparison must retain the other measured
     # arms even if the first launch happens to exhaust the graph.
     if preset == "maxmemory" and not save_all_states and pilot_depth is not None and len(candidates) > 1:
