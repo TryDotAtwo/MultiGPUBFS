@@ -2154,8 +2154,7 @@ class Cluster:
                       and execution.get("final_round_skipped") == "COMPLETE_FIXED_DOMAIN" else None)
             if report is None:
                 if work_deadline is not None:
-                    from .work_limits import launch_seconds
-                    orbit = dict(orbit, max_seconds=launch_seconds(orbit.get("max_seconds"), work_deadline))
+                    orbit = dict(orbit, work_deadline=work_deadline)
                 report = traverse(graph, output, native, env, devices, orbit)
         except FrontierUnavailable as error:
             self.store.put(label, {"complete": False, "reason": str(error)})

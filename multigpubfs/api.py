@@ -2651,7 +2651,7 @@ class BfsSession:
                             if report is None:
                                 request = orbit_requests[selected]
                                 if selection_deadline is not None:
-                                    request = dict(request, max_seconds=launch_seconds(max_seconds, selection_deadline))
+                                    request = dict(request, work_deadline=selection_deadline)
                                 report = orbit_traverse(graph, output, native, env, devices, request)
                             if selected in orbit_placements and tuple(report.get("devices", ())) != devices:
                                 raise RuntimeError("ORBIT_PRODUCTION_PLACEMENT_MISMATCH")

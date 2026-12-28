@@ -794,7 +794,9 @@ def _native_call(request):
     result = _Result()
     error = ct.create_string_buffer(4096)
     seconds = request["max_seconds"]
-    deadline = None
+    # The isolated worker shares the coordinator's host monotonic clock.
+    # Keep startup and selection inside the original work window.
+    deadline = request.get("work_deadline")
     pilot_end = request.get("pilot_soft_deadline")
     reserve = None
     if pilot_end is not None and "pilot_dispatch" in request:
@@ -873,9 +875,9 @@ def _native_call(request):
             now = time.monotonic()
         if pilot_end is not None and now >= pilot_end:
             return 1
-        if seconds is None:
-            return 0
         if deadline is None:
+            if seconds is None:
+                return 0
             deadline = now + seconds
         return int(now >= deadline)
 
@@ -937,6 +939,10 @@ def _invoke(request, env, pilot_deadline=None):
             request = dict(request, pilot_soft_deadline=pilot_deadline, pilot_dispatch=time.monotonic())
         kwargs = {"env": env, "input": json.dumps(request), "text": True, "capture_output": True}
         if pilot_deadline is None:
+            if request.get("work_deadline") is not None:
+                seconds = request["work_deadline"] - time.monotonic()
+                if seconds <= 0:
+                    raise TimeoutError("WORK_DEADLINE")
             process = run(command, timeout=None if seconds is None else seconds + 180, **kwargs)
         else:
             remaining = pilot_deadline - time.monotonic()
