@@ -3660,3 +3660,14 @@ def test_subgroup_refusal_restores_original_devices_and_fresh_inventory(tmp_path
             session.bfs(graph, max_seconds=60)
     assert placements == [(0, 1, 2), placement, (0, 1, 2)]
     assert snapshots == [(0, 1, 2), (0, 1, 2)]
+
+
+def test_cold_placement_combines_peer_components_before_breaking_memory_ties():
+    from multigpubfs.gpu_memory import _connected_placement
+
+    # Starting from either pair, greedy growth picks the isolated rank
+    # before reaching the second pair. Include a one-way peer connection.
+    links = {(1, 2), (2, 1), (3, 4)}
+    pool = tuple(range(5))
+    edges = {(i, j): int((i, j) in links) for i in pool for j in pool if i != j}
+    assert _connected_placement((12, 10, 10, 10, 10), 4, pool, edges) == (1, 2, 3, 4)

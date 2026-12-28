@@ -138,30 +138,78 @@ def _peer_subset(free, requested, pools, baseline, driver, devices):
     if len(set(edges.values())) == 1:
         return baseline
 
-    # Keep the capacity incumbent. Grow a proposal from every seed.
-    # Exact for a pair, approximate for larger subsets.
-    best = baseline
-    score = _placement_score(free, best, edges)
-    for eligible in pools:
-        for seed in eligible:
-            if len(eligible) == requested:
-                proposal = eligible
-            else:
-                group = [seed]
-                connected = dict.fromkeys(eligible, 0)
-                while len(group) < requested:
-                    i = group[-1]
+    choices = [baseline]
+    for pool in pools:
+        if len(pool) == requested:
+            choices.append(pool)
+        else:
+            choices.append(_connected_placement(free, requested, pool, edges))
+    return max(choices, key=lambda group: _placement_score(free, group, edges))
+
+
+def _connected_placement(free, requested, pool, edges):
+    """Combine peer components without assuming that connectivity is speed.
+
+    There are no direct edges in either direction between components.
+    Their directed link counts add. The sorted memory and ordinal tie
+    breaks are preserved by merging the same suffix into equal-size sets.
+    Thus a single best prefix per cardinality suffices for the merge.
+    Within an irregular component the seeded proposals remain approximate.
+    """
+    def score(group):
+        return _placement_score(free, group, edges)
+
+    unseen = set(pool)
+    best = {0: ()}
+    while unseen:
+        pending = [unseen.pop()]
+        component = []
+        while pending:
+            i = pending.pop()
+            component.append(i)
+            neighbors = {j for j in unseen if edges[i, j] or edges[j, i]}
+            unseen.difference_update(neighbors)
+            pending.extend(neighbors)
+
+        # Every decomposition of the requested count must satisfy both
+        # the residual pool size and the number of already available GPUs.
+        low = max(0, requested - len(pool) + len(component))
+        high = min(requested, len(component))
+        local = {0: ()} if not low else {}
+        weights = {edges[i, j] + edges[j, i] for i in component for j in component if i < j}
+        if len(weights) <= 1:
+            # All subsets of a given size have the same directed count.
+            order = sorted(component, key=lambda i: (-free[i], i))
+            for n in range(max(1, low), high + 1):
+                local[n] = tuple(sorted(order[:n]))
+        else:
+            for seed in component:
+                group = []
+                connected = dict.fromkeys(component, 0)
+                i = seed
+                while True:
+                    group.append(i)
+                    n = len(group)
+                    if n >= low:
+                        proposal = tuple(sorted(group))
+                        if n not in local or score(proposal) > score(local[n]):
+                            local[n] = proposal
+                    if n == high:
+                        break
                     del connected[i]
                     for j in connected:
                         connected[j] += edges[i, j] + edges[j, i]
-                    group.append(max(connected, key=lambda j: (connected[j], free[j], -j)))
-                proposal = tuple(sorted(group))
-            value = _placement_score(free, proposal, edges)
-            if value > score:
-                score, best = value, proposal
-            if len(eligible) == requested:
-                break
-    return best
+                    i = max(connected, key=lambda j: (connected[j], free[j], -j))
+        merged = {}
+        for used, prefix in best.items():
+            for count, suffix in local.items():
+                total = used + count
+                if total <= requested <= total + len(unseen):
+                    candidate = tuple(sorted(prefix + suffix))
+                    if total not in merged or score(candidate) > score(merged[total]):
+                        merged[total] = candidate
+        best = merged
+    return best[requested]
 
 
 def capacity_subset(available, requested, env, groups=None):
