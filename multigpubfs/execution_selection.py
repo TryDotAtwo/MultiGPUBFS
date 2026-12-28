@@ -4061,7 +4061,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             from .resident_route import order_interval_leaves
             order = order_interval_leaves(order, basis_leaves, recipes, dependencies, evidence)
     factors_by_arm = {}
-    rotations = getattr(launch, "rotation_choices", {})
+    rotations = dict(getattr(launch, "rotation_choices", {}))
+    if rotations:
+        rotations.update(getattr(launch, "live_rotations", {}))
     if (screen_width and (recipes or rotations) and preset == "balanced" and not save_all_states
             and not admitted_fallback and not first_probe and not pressure_screen
             and not product_screen and not route_batch and not fixed_trial and not pull_cohort):
@@ -4112,7 +4114,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                 offer = available / stop["slots"]
                         if offer > 0:
                             values = experiment_values(order[index:], screen_controls, factors_by_arm,
-                                                       reports, stamps, priced_domains, offer, protected=protected)
+                                                       reports, stamps, priced_domains, offer, protected=protected,
+                                                       cost_groups=getattr(launch, "cost_groups", None))
                             if values:
                                 worthwhile = [k for k, value in values.items() if value["probe"]]
                                 decision = dict(after=len(reports), offers=values)

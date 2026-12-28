@@ -208,7 +208,7 @@ def _forecasts(anchor, left, right, reports, stamps, domain, budget):
                 future_inputs=bounds, posteriors=cases)
 
 
-def experiment_values(pending, dependencies, choices, reports, stamps, domains, budget, *, protected=()):
+def experiment_values(pending, dependencies, choices, reports, stamps, domains, budget, *, protected=(), cost_groups=None):
     """No priors for unseen contrasts, no pooling across calls or machines.
 
     A -> A' observed, B measured, B' optional. Every changed field and its
@@ -238,6 +238,16 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
             continue
         scenarios = []
         for anchor in support:
+            # The unlaunched arm has no observed geometry. Bind its planned
+            # launcher and ordered devices to the actual measured anchor.
+            # The other witnesses still have to match its observed geometry.
+            if cost_groups:
+                target = cost_groups.get(arm)
+                if target is None or cost_groups.get(anchor) != target:
+                    continue
+                local = reports[anchor].get("local_geometry")
+                if local and tuple(local["devices"]) != tuple(target[1]):
+                    continue
             change = contrast(choices[anchor], choices[arm])
             if not change or not transitions.get(change):
                 continue

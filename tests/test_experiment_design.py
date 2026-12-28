@@ -75,10 +75,15 @@ def test_orbit_intervention_requires_observed_placement_and_matching_prefix():
         reports[k] = dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
                           layer_sizes=[1, 4, 16, 64, 256], wall_seconds=4*cost, local_geometry=geometry)
 
-    def price():
-        return experiment_values(["d"], {}, choices, reports, stamps, dict.fromkeys(choices, 1 << 30), 100.)
+    def price(groups=None):
+        return experiment_values(["d"], {}, choices, reports, stamps, dict.fromkeys(choices, 1 << 30), 100.,
+                                 cost_groups=groups)
 
     assert price()["d"]["probe"]
+    groups = dict.fromkeys(choices, ("library", (0,)))
+    assert price(groups)["d"]["probe"]
+    assert not price(dict(groups, d=("library", (1,))))
+    assert not price(dict.fromkeys(choices, ("library", (1,))))
     reports["b"]["local_geometry"]["devices"] = [1]
     assert not price()
     reports["b"]["local_geometry"]["devices"] = [0]
