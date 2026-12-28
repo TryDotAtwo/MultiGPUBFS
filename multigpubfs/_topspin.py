@@ -258,18 +258,21 @@ def automatic_requests(graph, max_seconds, env, *, explore_coordinates=False):
     if explicit_frontier_environment(env):
         return ()
     relation = _rotation_reversal(graph)
-    if relation is None:
-        general = tuple(plan for plan in _rotation_coordinate_plans(graph, normalize(max_seconds))
-                        if plan["rotation_full_domain"] and plan["rank_layout"] != "cyclic")
-        return general if explore_coordinates else general[:1]
-    coordinates, k = relation
-    n = len(coordinates)
-    if n > _MAX_DEGREE:
-        return ()
-    layout, _ = _rank_layout(n, k)
-    if n > _MAX_ROTATION_DEGREE and layout in {"permutations", "even_permutations"}:
-        return ()
-    return (prepare(graph, max_seconds, {"topspin_frontier": "dense"}),)
+    specific = ()
+    if relation is not None:
+        coordinates, k = relation
+        n = len(coordinates)
+        if n <= _MAX_DEGREE:
+            layout, _ = _rank_layout(n, k)
+            if n <= _MAX_ROTATION_DEGREE or layout not in {"permutations", "even_permutations"}:
+                specific = (prepare(graph, max_seconds, {"topspin_frontier": "dense"}),)
+                if not explore_coordinates:
+                    return specific
+    # A reversal certificate qualifies its own implementation. It says
+    # nothing about the cost of the independent permutation-move kernel.
+    general = tuple(plan for plan in _rotation_coordinate_plans(graph, normalize(max_seconds))
+                    if plan["rotation_full_domain"] and plan["rank_layout"] != "cyclic")
+    return specific + general if explore_coordinates else general[:1]
 
 
 class _Result(ct.Structure):

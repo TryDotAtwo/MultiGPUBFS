@@ -477,3 +477,17 @@ def test_live_worker_observes_only_new_commits(monkeypatch, next_seconds, expect
     assert result["followup"] == expected
     assert not any(polls[:-1])
     assert polls[-1] == int(expected == "STOP")
+
+
+def test_reversal_does_not_hide_other_certified_expansion_programs():
+    graph = definition(7, 2)
+    plans = _topspin.automatic_requests(graph, None, {}, explore_coordinates=True)
+    special = [p for p in plans if "k" in p]
+    general = [p for p in plans if "rotation_moves" in p]
+    assert special and general
+    for plan in general:
+        order = plan["coordinates"]
+        assert plan["rotation_full_domain"]
+        assert plan["rank_domain"] == special[0]["rank_domain"]
+        translated = {tuple(order[i] for i in row) for row in plan["rotation_moves"]}
+        assert translated == {tuple(move[i] for i in order) for move in graph.action["generators"]}
