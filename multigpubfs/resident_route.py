@@ -500,7 +500,7 @@ def _price_width_response(common, alternatives, trials, selected, layers, domain
     scenarios = {}
     for name, old in common["scenarios"].items():
         result = value["posteriors"][name]
-        gain = result["net_seconds"]["growth"] + result["expected_trial_seconds"]
+        gain = result["decision_seconds"] + result["expected_trial_seconds"]
         cost = sum(max(row["wall_seconds"], constrained[row["candidate"]]["posteriors"][name][
             "expected_trial_seconds"]) for row in trials)
         scenarios[name] = dict(exchangeable_saving_seconds=old["projected_saving_seconds"],
@@ -560,7 +560,7 @@ def resident_offers(evidence, inventory, budget):
         spend = sum(max(row["wall_seconds"],
                         prices[row["candidate"]]["posteriors"][model]["expected_trial_seconds"])
                     for row in trials)
-        gain = winner["net_seconds"]["growth"] + winner["expected_trial_seconds"]
+        gain = winner["decision_seconds"] + winner["expected_trial_seconds"]
         margins[model] = dict(projected_saving_seconds=gain, charged_seconds=spend,
                               net_seconds=gain - spend)
     buy = all(row["net_seconds"] > 0 and row["charged_seconds"] <= budget for row in margins.values())

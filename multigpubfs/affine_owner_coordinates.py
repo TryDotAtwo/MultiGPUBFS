@@ -208,7 +208,7 @@ def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
     outgoing, incoming = [0]*len(runs), [0]*len(runs)
     labels = []
     for matrix, bias in zip(source.M, source.c, strict=True):
-        budget.charge(k * len(source.basis))
+        budget.charge(k * len(matrix))
         rows, pivots = _rref(tuple(zip(*(row[k:] for row in matrix[:k]))), k, p, budget)
 
         def residual(vector):
