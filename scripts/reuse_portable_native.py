@@ -68,7 +68,8 @@ def changed_package(git, source, target, *, rebuild_cli=False):
         # a list that breaks whenever an independent check is added.
         if (len(path.parts) > 1 and path.parts[0] in {"docs", "kaggle", "tests"}) or path.parts[:2] in {
             (".github", "workflows"), ("scripts", "validation"),
-            ("benchmarks", "preset-capacity"),
+            ("benchmarks", "preset-capacity"), ("benchmarks", "portability"),
+            ("scripts", "vast_bfs"),
         } or path.as_posix() in {
             # Run requests and the remote observation consumer do not
             # contribute Python modules, the Rust CLI or CUDA sources.
@@ -76,7 +77,6 @@ def changed_package(git, source, target, *, rebuild_cli=False):
             "scripts/bfs_accounting.py",
             ".github/bfs-ledger.json",
             ".github/bfs-portability.json",
-            "benchmarks/portability/observe.py",
             "README.md",
             "scripts/benchmark_segmented_presets.py",
             "scripts/segmented_benchmark_gpu.py",
