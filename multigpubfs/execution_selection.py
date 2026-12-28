@@ -6755,11 +6755,18 @@ def _next_cold_comparison(order, index, reusable, controls):
     return tuple(k for k in pending if k in needed)
 
 
-def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="balanced", cost_groups=None):
-    """Reserve one ordinary Push before trying multiple storage geometries."""
+def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="balanced", cost_groups=None,
+                               include_independent=False):
+    """Compare cold Push anchors without assigning a speed to their domain."""
+    # The external caller has already removed arms with prerequisites.
+    # A plain ranker needs no coordinate receipt to enter the same design.
+    contingent = _contingent_arms() if include_independent else set()
     eligible = []
     for key in candidates:
         plan = DENSE_COORDINATE_RECIPES.get(key)
+        if plan is None and include_independent and key not in contingent:
+            eligible.append(key)
+            continue
         if (plan is None or plan.route_geometry != route_geometry or plan.expansion != "push"
                 or plan.coordinate_control or plan.color_control or plan.control or plan.execution_control):
             continue

@@ -288,3 +288,14 @@ def test_reaped_child_preserves_rank_phase_without_promoting_missing_receipt(tmp
     row = report[external_pilots._OBSERVATION]
     assert row["phase_entered_seconds"] == {"nccl": 1, "bfs": 4}
     assert row["last_reported_completed_depth"] == 7 and "layer_sizes" not in report
+
+
+def test_remote_opening_tracks_domain_instead_of_ranker_name():
+    inventory = [{"hostname": host} for host in ("a", "b")]
+    plain, product, sparse = "ranked_dense", "ranked_dense_product", "ranked_dense_affine_cyclic_sparse"
+    for smallest in (plain, product, sparse):
+        domains = dict.fromkeys((product, sparse, plain), 64)
+        domains[smallest] = 32
+        schedule = distributed_launch._external_launch_schedule(
+            inventory, ("balanced_default", *domains), domains, {}, None)
+        assert schedule["candidates"] == ["balanced_default", smallest]

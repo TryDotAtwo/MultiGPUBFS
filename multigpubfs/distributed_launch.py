@@ -630,9 +630,8 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
     controls = _comparison_controls(candidates, excluded=excluded)
     eligible = [key for key in candidates if key != reference and key not in controls
                 and type(dense_domains.get(key)) is int and dense_domains[key] > 0]
-    challenger = _balanced_coordinate_probe(eligible, dense_domains, dense_recipes, route_geometry="requested")
-    if challenger is None:
-        challenger = next((key for key in ("ranked_dense_product", "ranked_dense") if key in eligible), None)
+    challenger = _balanced_coordinate_probe(
+        eligible, dense_domains, dense_recipes, route_geometry="requested", include_independent=True)
     # Remote control latency alone cannot price the traversal. A ranked
     # challenger can finish much earlier than its segmented reference.
     budget = _remote_control_budget(control_seconds, remaining)
