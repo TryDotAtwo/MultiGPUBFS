@@ -132,11 +132,16 @@ def _topology_text(value):
     return "\n".join(" ".join(line.split()) for line in plain.splitlines() if line.strip())
 
 
+# CUDA device ordinals and multiprocessor counts come through signed
+# C int fields. Physical slots additionally require a topology witness.
+_CUDA_INT_MAX = (1 << 31) - 1
+
+
 def local_profile_topology(topology, slots, network):
     text = _topology_text(topology)
     labels = set(text.split("\n", 1)[0].split())
     if (not labels or not isinstance(slots, list) or not slots
-            or any(not _int(slot, 0, 4095) or f"GPU{slot}" not in labels for slot in slots)
+            or any(not _int(slot, 0, _CUDA_INT_MAX) or f"GPU{slot}" not in labels for slot in slots)
             or len(set(slots)) != len(slots) or not isinstance(network, dict)
             or any(not isinstance(key, str) or not key.startswith("NCCL_") or not _digest(value)
                    for key, value in network.items())):
@@ -158,7 +163,7 @@ def _cluster_topology(topology, devices, *, require_rank_slots=False):
         host, text, settings = rank.get("host"), _topology_text(rank.get("topology")), rank.get("network")
         slot = rank.get("topology_device", device)
         if (not isinstance(host, str) or not host.strip() or not text
-                or not _int(slot, 0, 4095) or f"GPU{slot}" not in text.splitlines()[0].split()
+                or not _int(slot, 0, _CUDA_INT_MAX) or f"GPU{slot}" not in text.splitlines()[0].split()
                 or not isinstance(settings, dict)
                 or any(not isinstance(key, str) or not isinstance(value, str) for key, value in settings.items())):
             return None
@@ -187,7 +192,7 @@ def _cluster_topology(topology, devices, *, require_rank_slots=False):
 def hardware_key(inventory, devices, topology, *, driver_versions=None, legacy_cluster=False, require_rank_slots=False):
     """Fingerprint ordered ranks, the whole selected topology and driver versions."""
     if (not isinstance(devices, (list, tuple)) or not 1 <= len(devices) <= 128
-            or any(not _int(device, 0, 4095) for device in devices)
+            or any(not _int(device, 0, _CUDA_INT_MAX) for device in devices)
             or not isinstance(inventory, (list, tuple))):
         return None
     require_rank_slots = require_rank_slots and len(devices) > 1
@@ -240,7 +245,7 @@ def hardware_key(inventory, devices, topology, *, driver_versions=None, legacy_c
     for item in selected:
         major, minor = item.get("compute_major"), item.get("compute_minor")
         sm_count, total = item.get("sm_count"), item.get("total_bytes")
-        if not (_int(major, 1, 99) and _int(minor, 0, 9) and _int(sm_count, 1, 4096) and _int(total)):
+        if not (_int(major, 1, 99) and _int(minor, 0, 9) and _int(sm_count, 1, _CUDA_INT_MAX) and _int(total)):
             return None
         ranks.append({"sm": 10 * major + minor, "sm_count": sm_count, "vram_bytes": total})
     result = {"ranks": ranks, "topology_sha256": _sha256(topology_bytes)}
@@ -510,7 +515,7 @@ def validate_registry(value):
         if slots and (not isinstance(entry["local_slots"], list) or not isinstance(hardware, dict)
                       or not isinstance(hardware.get("ranks"), list)
                       or len(entry["local_slots"]) != len(hardware["ranks"])
-                      or any(not _int(i, 0, 4095) for i in entry["local_slots"])
+                      or any(not _int(i, 0, _CUDA_INT_MAX) for i in entry["local_slots"])
                       or len(set(entry["local_slots"])) != len(entry["local_slots"])):
             raise ValueError("PROFILE_REGISTRY_LOCAL_SLOTS")
         hardware_fields = "ranks topology_sha256" + (" driver_versions" if schema >= _GEOMETRY_SCHEMA else "")
@@ -521,7 +526,7 @@ def validate_registry(value):
             raise ValueError("PROFILE_REGISTRY_HARDWARE")
         for rank in hardware["ranks"]:
             if (not _mapping(rank, "sm sm_count vram_bytes") or not _int(rank["sm"], 10, 999)
-                    or not _int(rank["sm_count"], 1, 4096) or not _int(rank["vram_bytes"])):
+                    or not _int(rank["sm_count"], 1, _CUDA_INT_MAX) or not _int(rank["vram_bytes"])):
                 raise ValueError("PROFILE_REGISTRY_HARDWARE")
         runtime = entry["runtime"]
         keys = " ".join(_RUNTIME)
@@ -1131,7 +1136,7 @@ def verify_evidence(data):
     topology = evidence["topology"]
     cluster = isinstance(topology, dict) and "rank_metadata" in topology
     if (not isinstance(devices, list) or not 1 <= len(devices) <= 128
-            or any(not _int(x, 0, 4095) for x in devices)
+            or any(not _int(x, 0, _CUDA_INT_MAX) for x in devices)
             or (len(set(devices)) != len(devices) and not cluster)):
         raise ValueError("PROFILE_EVIDENCE_DEVICE_SET")
     if rank_slots and (not cluster or len(devices) == 1):
