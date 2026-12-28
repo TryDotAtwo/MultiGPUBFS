@@ -1301,8 +1301,34 @@ class BfsSession:
                 # The worker inventory is required for native memory admission.
                 inventory = startup_control(self._live_inventory, native, devices, env)
 
+                # Device count is mandatory. Only an unpinned local session
+                # may consult measured placements outside the capacity seed.
+                visible_slots = {}
+                checked_groups = {}
+                movable = (self._devices is None and self._gpus is not None
+                           and self._tune == "auto" and preset == "balanced"
+                           and not save_all_states and not explicit_frontier_environment(env)
+                           and not self._executable and not env.get("MGBFS_EXECUTABLE"))
+
+                def group_inventory(group):
+                    if (not movable or len(group) != self._gpus or len(set(group)) != len(group)
+                            or not set(group) <= set(visible_slots.values())):
+                        return None
+                    try:
+                        binary, settings = native_runtime(self._executable, devices=group)
+                    except (RuntimeError, OSError, ValueError):
+                        return None
+                    if binary != native or settings != env:
+                        return None
+                    rows = startup_control(self._live_inventory, native, group, env)
+                    if tuple(row["device"] for row in rows) != group:
+                        return None
+                    checked_groups[group] = rows
+                    return rows
+
                 def hardware():
-                    identity = local_profile_hardware(devices, env)
+                    identity = (local_profile_hardware(devices, env, visible=visible_slots)
+                                if movable else local_profile_hardware(devices, env))
                     return (inventory, devices, *identity) if identity is not None else None
 
                 def archive_volumes():
@@ -1313,7 +1339,7 @@ class BfsSession:
                     registry, graph, preset, native, env, capabilities, registry_deadline,
                     hardware=hardware, inventory=lambda: inventory, packet_address=self._local_packet_address,
                     catalog=catalog, save_all_states=save_all_states, archive_volumes=archive_volumes,
-                    required_count=self._gpus,
+                    required_count=self._gpus, visible_slots=visible_slots, group_inventory=group_inventory,
                     free_placement=(self._devices is None and self._tune == "auto"
                                     and not explicit_frontier_environment(env)),
                 )
@@ -1323,9 +1349,10 @@ class BfsSession:
                             or (self._gpus is not None and len(devices) != self._gpus)
                             or save_all_states or self._tune != "auto" or manual
                             or any(type(d) is not int for d in devices) or len(set(devices)) != len(devices)
-                            or devices == original_devices or not set(devices) <= set(original_devices)):
+                            or devices == original_devices or (devices not in checked_groups
+                                and not set(devices) <= set(original_devices))):
                         raise RuntimeError("INVALID_REGISTRY_SUBGROUP")
-                    by_device = {row["device"]: row for row in inventory}
+                    by_device = {row["device"]: row for row in checked_groups.get(devices, inventory)}
                     inventory = [by_device[d] for d in devices]
                     if self._observe_local_devices is not None:
                         self._observe_local_devices(devices, env)
@@ -2432,7 +2459,7 @@ class BfsSession:
                             elif saved is None:
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
-
+                                    first_probe=next(iter(probe.live_domains), None) if preset == "balanced" else None,
                                     dense_domains=dense_domains, dense_recipes=dense_recipes,
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,

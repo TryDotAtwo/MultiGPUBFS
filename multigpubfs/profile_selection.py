@@ -74,7 +74,7 @@ def nccl_profile_network(env):
             for key, value in env.items() if key.startswith("NCCL_")}
 
 
-def _physical_gpu_slots(devices, env):
+def _physical_gpu_slots(devices, env, *, visible=None):
     from .autotune import _system_info
     from .native_assets import AssetError, run_hardware_probe
 
@@ -99,19 +99,26 @@ def _physical_gpu_slots(devices, env):
                 if key in by_bus:
                     return None
                 by_bus[key] = int(index)
-        return [by_bus[bus_key(by_device[device])] for device in devices]
+        selected = [by_bus[bus_key(by_device[device])] for device in devices]
+        if visible is not None:
+            mapping = {by_bus[bus_key(pci)]: ordinal for ordinal, pci in by_device.items()
+                       if bus_key(pci) in by_bus}
+            if len(mapping) == len(by_device):
+                visible.update(mapping)
+        return selected
     except (AssetError, AttributeError, OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def local_profile_hardware(devices, env):
+def local_profile_hardware(devices, env, *, visible=None):
     from .profile_registry import local_profile_topology
 
     result = local_hardware()
     if result is None:
         return None
     topology, driver = result
-    slots = _physical_gpu_slots(devices, env)
+    slots = (_physical_gpu_slots(devices, env) if visible is None else
+             _physical_gpu_slots(devices, env, visible=visible))
     layout = local_profile_topology(topology, slots, nccl_profile_network(env))
     if layout is not None:
         return layout, driver
@@ -648,9 +655,29 @@ def _local_profile_groups(catalog, digest, devices, topology, inventory, drivers
     return sorted(choices)
 
 
+def _other_local_groups(catalog, digest, topology, visible, count, incumbent, namespace):
+    """Order potential checks only. Never transfer a speed before hardware admission."""
+    current = set(topology.get("topology_devices", ()))
+    costs = {}
+    for entry in catalog["entries"]:
+        layout = entry.get("local_slots")
+        if (not layout or len(layout) != count or set(layout) <= current
+                or len(set(layout)) != count or not set(layout) <= visible.keys()
+                or entry["graph_digest"] != digest or "archive" in entry
+                or not _pressure_matches(entry, namespace)):
+            continue
+        times = [p["api_seconds"] for p in entry["profiles"].values() if "api_seconds" in p]
+        if times and min(times) < incumbent:
+            key = tuple(layout)
+            costs[key] = min(costs.get(key, incumbent), min(times))
+    return [(price, tuple(visible[i] for i in slots), dict(topology, topology_devices=list(slots)), None)
+            for slots, price in costs.items()]
+
+
 def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadline, *,
                            hardware, inventory, packet_address, catalog=None, save_all_states=False,
-                           archive_volumes=None, free_placement=False, required_count=None):
+                           archive_volumes=None, free_placement=False, required_count=None,
+                           visible_slots=None, group_inventory=None):
     from .native_distribution import runtime_identity
     from .profile_registry import (_GEOMETRY_SCHEMA, _NCCL_RUNTIME, _canonical, _guarded_profile_peak, _hash_full_history_graph,
                                    _hash_full_history_shape, _sha256, hardware_key, matching_profiles)
@@ -714,6 +741,10 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                 groups = _local_profile_groups(catalog, graph_digest, devices, topology,
                                                rank_inventory, drivers, baseline_seconds, required_count=required_count,
                                                runtime_for=runtime_for, namespace=namespace)
+                if required_count and visible_slots and group_inventory is not None:
+                    groups.extend(_other_local_groups(catalog, graph_digest, topology, visible_slots,
+                                                      required_count, baseline_seconds, namespace))
+                    groups.sort(key=lambda item: item[0])
                 for lower, group, shape, rows in groups:
                     # Past admission time is sunk for both alternatives.
                     # Charge the next check before ordering it. The best
@@ -722,6 +753,12 @@ def select_registry_recipe(spec, graph, preset, native, env, capabilities, deadl
                     if lower + expected_cost >= baseline_seconds:
                         break
                     admission_started = time.monotonic()
+                    if rows is None:
+                        rows = group_inventory(group)
+                        profile_remaining()
+                        if not rows:
+                            checks.append(time.monotonic() - admission_started)
+                            continue
                     candidate, decision = select_registry_recipe(
                         spec, graph, preset, native, env, capabilities, deadline,
                         hardware=lambda: (rows, group, shape, drivers), inventory=lambda: rows,
