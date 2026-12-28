@@ -971,7 +971,8 @@ def layout_probe_value(sizes, stamps, domain, wall, budget, *, incumbent_stamps=
         cost = min(budget, overhead + work * spent)
         unit = (0. if pace_floor >= cutoff else
                 max(0., clipped_gain(cutoff) + (incumbent-cutoff)*probability - clipped_gain(pace_floor)))
-        fixed = 0.\n        posteriors[name] = dict(expected_trial_seconds=cost, restart_prefix_gain_seconds=fixed,
+        fixed = 0.
+        posteriors[name] = dict(expected_trial_seconds=cost, restart_prefix_gain_seconds=fixed,
             break_even_states=max(0., cost - fixed) / unit if unit > 0 else None,
             net_seconds={key: fixed + n * unit - cost for key, n in scenarios.items()})
     probe = min(_work_decision(row, paths) for row in posteriors.values()) > 0
