@@ -7018,7 +7018,7 @@ def test_exchange_contrast_prices_only_measured_work_and_requires_real_traffic()
 
     row = dict(candidate="source", scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
                layer_sizes=[1, 3, 6], wall_seconds=5., orbit_execution={"devices": [7, 2]},
-               fixed_domain={"domain": 10}, sent_bytes=12)
+               fixed_domain={"domain": 10, "owner_ends": [5, 10]}, sent_bytes=12)
     reports = {"source": row}
     def quote(attempts):
         return _exchange_contrast(["one", "other"], {"one": "source", "other": "source"},
@@ -7031,7 +7031,7 @@ def test_exchange_contrast_prices_only_measured_work_and_requires_real_traffic()
     assert low == pytest.approx(5. + 15. * 8. / (15. + 8.))
     assert offer["budget_seconds"] == low / 2 < high / 2
     assert quote([row, {"candidate": "one"}])["candidate"] == "other"
-    reports["one"] = dict(row, candidate="one")
+    reports["one"] = dict(row, candidate="one", fixed_domain={"domain": 10, "owner_ends": [10]})
     assert quote([row, reports["one"]]) is None
     row["sent_bytes"] = 0
     assert quote([row]) is None
@@ -7049,3 +7049,14 @@ def test_capacity_replay_preserves_own_posterior_until_measurement_changes():
     assert _retain_fixed_capacity("growing", screen, {})[0] == "fast_start"
     attempts[1]["admission"] = "DENSE_BITMAP_NO_VRAM"
     assert _retain_fixed_capacity("growing", screen, {})[0] == "slow_start"
+
+
+def test_exchange_coarsening_keeps_every_local_transition_local():
+    from multigpubfs.execution_selection import _coarser_owners
+
+    owners = (3, 6, 9, 12)
+    spec = dict(rotation_full_domain=True, rank_domain=60, n=5)
+    assert _coarser_owners(owners, 2, spec) == (6, 12)
+    assert _coarser_owners(owners, 3, spec) is None
+    assert _coarser_owners(owners, 2, {"owner_ends": [9, 12]}) == (9, 12)
+    assert _coarser_owners(owners, 2, {"owner_ends": [7, 12]}) is None

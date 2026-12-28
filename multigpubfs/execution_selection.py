@@ -4192,7 +4192,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         and _matched_opening(base, order[:index], screen_controls, reports)):
                     contrast_offer = _exchange_contrast(
                         order[index:], launch.placement_sources, launch.cost_groups, evidence["attempts"],
-                        reports, stamps, screen_controls, portfolio_domain_floor, deadline - monotonic())
+                        reports, stamps, screen_controls, portfolio_domain_floor, deadline - monotonic(),
+                        programs=getattr(launch, "placement_programs", None))
                     if contrast_offer:
                         candidate = contrast_offer["candidate"]
                         order.insert(index, order.pop(order.index(candidate, index)))
@@ -5945,8 +5946,37 @@ def _replay_opportunity(rows, domains, *, winner=None, matched=None, stamps=None
                 suffix_seconds=[pooled, reset], avoidable_seconds=forecast, low_wall_seconds=price)
 
 
-def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, controls, domain, seconds):
-    """Price the first observed crossing from positive traffic to no inter-device traffic.
+def _coarser_owners(before, width, program):
+    """A coarsening preserves every formerly local transition in rank space.
+
+    This concerns logical crossings only. Batching, link traffic and time
+    still require measurements. Never move a boundary to claim a merge.
+    """
+    if not before or not 0 < width < len(before):
+        return None
+    if any(type(v) is not int or v <= u for u, v in zip((0, *before), before)):
+        return None
+    if width == 1:
+        return (before[-1],)
+    if not program:
+        return None
+    if "owner_ends" in program:
+        ends = tuple(program["owner_ends"])
+    elif (program.get("orbit_kind", "rotation") == "rotation"
+          and program.get("rotation_full_domain") is True
+          and program.get("rank_domain") == before[-1] * program.get("n", 0)):
+        ends = tuple(i * before[-1] // width for i in range(1, width + 1))
+    else:
+        return None
+    if (len(ends) != width or ends[-1] != before[-1] or not set(ends) < set(before)
+            or any(v <= u for u, v in zip((0, *ends), ends))):
+        return None
+    return ends
+
+
+def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, controls, domain, seconds,
+                       *, programs=None):
+    """Price a strict coarsening of a measured placement with positive traffic.
 
     No timing distribution is identified for a new worker set. Estimate only
     the incumbent's remaining replay from its own committed intervals. For
@@ -5959,21 +5989,39 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
     if not sources or not groups or seconds <= 0:
         return None
     attempted = {row["candidate"] for row in attempts}
-    covered = {sources[k] for k in attempted if k in sources and len(groups[k][1]) == 1
-               and k in reports and reports[k].get("scope") == "MATCHED_PREFIX"
-               and not reports[k].get("comparison_excluded")}
+    programs = programs or {}
     choices = {}
+    targets = {}
     for k in pending:
         source = sources.get(k)
-        if (source is None or source in covered or k in attempted or source not in reports or controls.get(k)
-                or k not in groups or len(groups[k][1]) != 1):
+        if (source is None or k in attempted or source not in reports or controls.get(k)
+                or k not in groups):
             continue
         row = reports[source]
         observed = (row.get("orbit_execution") or {}).get("devices") or ()
-        if (len(observed) <= 1 or groups[k][1][0] not in observed or not row.get("sent_bytes")
+        devices = groups[k][1]
+        if (not set(devices) <= set(observed) or not row.get("sent_bytes")
                 or row["sent_bytes"] <= 0 or not row.get("fixed_domain")):
             continue
-        choices.setdefault(source, k)
+        before = row["fixed_domain"].get("owner_ends", ())
+        if len(before) != len(observed):
+            continue
+        ends = _coarser_owners(before, len(devices), programs.get(k))
+        if not ends:
+            continue
+        # Prefer the largest change of partition for the initial contrast.
+        # Count neither duplicate programs nor device names as extra axes.
+        if source not in targets or len(ends) < len(targets[source]):
+            choices[source], targets[source] = k, ends
+    for k in attempted:
+        source = sources.get(k)
+        if source not in choices or k not in reports:
+            continue
+        row = reports[k]
+        actual = (row.get("fixed_domain") or {}).get("owner_ends") or ()
+        if (row.get("scope") == "MATCHED_PREFIX" and not row.get("comparison_excluded")
+                and tuple(actual) == targets[source]):
+            del choices[source]
     if not choices:
         return None
     # Use the same conditional posterior as the execution choice. A
@@ -6002,7 +6050,8 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
     if cap <= 0 or not isfinite(cap):
         return None
     return dict(candidate=choices[leader], source=leader, budget_seconds=cap,
-                source_sent_bytes=reports[leader]["sent_bytes"], replay_seconds=low,
+                source_sent_bytes=reports[leader]["sent_bytes"], proposed_owner_ends=list(targets[leader]),
+                replay_seconds=low,
                 replay_range_seconds=[low, high], replay_model=replay["model"],
                 model="CONDITIONAL_TWO_PREFIX_BREAK_EVEN", target_rate="UNOBSERVED")
 
