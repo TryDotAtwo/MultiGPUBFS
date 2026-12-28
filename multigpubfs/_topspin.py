@@ -466,6 +466,39 @@ def admitted_live_domains(candidates, requests):
     return domains
 
 
+def order_live_arenas(domains, requests):
+    """Stable Pareto opening for alternative encodings on the same ranks.
+
+    A smaller guarded footprint does not imply a faster kernel. Keep every
+    admitted choice for measurement, including dominated storage points.
+    Compare only starts with the same rank space and owner units.
+    """
+    if len(domains) < 2:
+        return domains
+    costs = {}
+    reference = requests[next(iter(domains))]
+    for key in domains:
+        spec = requests[key]
+        if any(spec.get(field) != reference.get(field) for field in (
+                "rank_domain", "rank_layout", "coordinates", "n", "orbit_kind")):
+            return domains
+        ends = spec["owner_ends"]
+        need = spec["guarded_minimum_bytes_by_rank"]
+        if not ends or len(ends) != len(need) or len(ends) != len(reference["owner_ends"]):
+            return domains
+        sizes = [end - begin for begin, end in zip((0, *ends), ends)]
+        if min(sizes) < 0 or ends[-1] != reference["owner_ends"][-1]:
+            return domains
+        costs[key] = (max(sizes), *need)
+
+    def dominated(key):
+        current = costs[key]
+        return any(other != current and all(a <= b for a, b in zip(other, current))
+                   for other in costs.values())
+
+    return {key: domains[key] for key in sorted(domains, key=dominated)}
+
+
 def prioritize_dihedral_capacity(candidates, requests, preset, env):
     """Screen the admitted packed arena and its ordinary peer before tuning variants."""
     if preset != "maxmemory" or _DIHEDRAL_BITS_ENV in env or _ORBIT_BITS_ENV in env:

@@ -1921,8 +1921,9 @@ class BfsSession:
                             configurations, admitted, candidates, rotations, default=default, balanced_key="current",
                             certified_dense=certified, excluded=excluded,
                         )
-                        from ._topspin import admitted_live_domains
-                        live_domains = admitted_live_domains(candidates, orbit_requests)
+                        from ._topspin import admitted_live_domains, order_live_arenas
+                        live_domains = order_live_arenas(admitted_live_domains(candidates, orbit_requests),
+                                                         orbit_requests)
                         candidates = order_execution_candidates(candidates, rotations, preset=preset,
                                                                 live_domains=live_domains)
                         candidates = prioritize_dihedral_capacity(candidates, orbit_requests, preset, env)

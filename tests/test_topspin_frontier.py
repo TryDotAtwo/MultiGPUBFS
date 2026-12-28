@@ -545,3 +545,17 @@ def test_owner_capacity_can_recover_at_full_ownership():
     inventory[1]["free_bytes"] -= 1
     with pytest.raises(_topspin.FrontierUnavailable):
         _topspin._dihedral_owner_plan(request, inventory, weighted=True)
+
+
+def test_live_arena_opening_respects_memory_and_owner_work_without_exclusion():
+    def spec(ends, sizes):
+        return dict(owner_ends=ends, guarded_minimum_bytes_by_rank=sizes, rank_domain=100)
+
+    plans = {"original": spec([3, 10], [20, 40]), "balanced": spec([5, 10], [20, 30]),
+             "skewed": spec([1, 10], [10, 28])}
+    domains = dict.fromkeys(plans, 100)
+    ordered = _topspin.order_live_arenas(domains, plans)
+    assert ordered == domains
+    assert list(ordered) == ["balanced", "skewed", "original"]
+    plans["balanced"]["guarded_minimum_bytes_by_rank"][0] += 1
+    assert list(_topspin.order_live_arenas(domains, plans)) == list(domains)
