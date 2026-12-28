@@ -62,7 +62,14 @@ jobs:
           automatic=false
           if [[ "$EVENT_NAME" == push && "$GITHUB_REF_NAME" == codex/prime-orders-delivery ]]; then
             REUSE_RUN="$(jq -er '.reuse_package_run | tostring | select(test("^[0-9]+$"))' .github/native-package.json)"
-            REBUILD_CLI=true
+            source="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REUSE_RUN" --jq '.head_sha')"
+            [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+            git -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin "$source"
+            if git diff --quiet "$source" HEAD -- Cargo.toml Cargo.lock crates cuda; then
+              automatic=true
+            else
+              REBUILD_CLI=true
+            fi
           elif [[ "$EVENT_NAME" == push ]]; then
             # Manual run inputs do not expose their target through the runs API.
             # Skip older push workflows with a single-device default. Verify actual cubins and PTX again during repack.
