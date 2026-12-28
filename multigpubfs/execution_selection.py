@@ -4334,12 +4334,17 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     window = _placement_window(base, candidate, order[:index], screen_controls,
                                                reports, deadline - monotonic(), stamps=stamps,
                                                domain=portfolio_domain_floor,
-                                               cost_groups=getattr(launch, "cost_groups", None))
+                                               cost_groups=getattr(launch, "cost_groups", None),
+                                               search_elapsed=0. if exchange_started is None else now - exchange_started)
                     if window is not None:
+                        if window.get("target_rate") == "UNOBSERVED" and exchange_started is None:
+                            exchange_started = now
                         evidence.setdefault("placement_windows", []).append(dict(candidate=candidate, **window))
                         offer = min(offer, window["available_seconds"])
                         if offer <= 0:
-                            stop = dict(reason="RESERVE_MATCHED_REPLAY", **window)
+                            exhausted = window.get("budget_seconds") == 0
+                            stop = dict(reason="PLACEMENT_SEARCH_BUDGET_SPENT" if exhausted
+                                        else "RESERVE_MATCHED_REPLAY", **window)
                 if stop is not None:
                     evidence.setdefault("screen_plan", {})["stop"] = stop
                     evidence["screening_stop"] = stop["reason"]
@@ -6421,7 +6426,7 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
 
 
 def _placement_window(base, candidate, attempted, controls, reports, seconds, *,
-                      stamps=None, domain=None, cost_groups=None):
+                      stamps=None, domain=None, cost_groups=None, search_elapsed=0.):
     """Leave room for one intact measured comparison after an optional launch.
 
     This is a conditional replay estimate at the observed depth, never
@@ -6465,7 +6470,11 @@ def _placement_window(base, candidate, attempted, controls, reports, seconds, *,
         low, high = replay["replay_ranges_seconds"][incumbent]
         window.update(incumbent=incumbent, replay_range_seconds=[low, high],
                       target_rate="UNOBSERVED", model="CONDITIONAL_TWO_PREFIX_BREAK_EVEN",
-                      available_seconds=min(window["available_seconds"], low / 2))
+                      budget_seconds=low / 2)
+        # Reordering the catalogue can reach this path without ever
+        # entering the coarsening branch. Both spend one replay saving.
+        _charge_merge_search(window, search_elapsed)
+        window["available_seconds"] = min(window["available_seconds"], window["budget_seconds"])
     return window
 
 

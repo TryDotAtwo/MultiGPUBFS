@@ -7118,14 +7118,17 @@ def test_unobserved_device_group_cannot_spend_the_entire_post_reserve_budget():
     stamps = {k: [0., 1., 4.] for k in rows}
     paths = {k: ("library", (7, 2)) for k in rows}
     paths["new"] = ("library", (2, 7))
-    def window():
+    def window(elapsed=0.):
         return _placement_window("base", "new", list(rows), {}, rows, 20.,
-                                 stamps=stamps, domain=10, cost_groups=paths)
+                                 stamps=stamps, domain=10, cost_groups=paths, search_elapsed=elapsed)
     result = window()
     assert result["target_rate"] == "UNOBSERVED"
     assert result["available_seconds"] == pytest.approx((5. + 15. * 4. / 19.) / 2)
+    spent = result["available_seconds"]
+    assert window(spent)["available_seconds"] == 0.
+    assert window(spent/2)["available_seconds"] == pytest.approx(spent/2)
     paths["new"] = paths["base"]
-    assert window()["available_seconds"] == 10.
+    assert window(spent)["available_seconds"] == 10.
 
 
 def test_measured_merge_does_not_hide_other_logical_cuts():
