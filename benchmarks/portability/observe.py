@@ -532,7 +532,7 @@ def measure(args):
                         "reason", "setup_seconds", "bfs_seconds", "execution_selection", "launch_wall_seconds",
                         "capacity_recovery", "rank_plans", "plan", "world", "owner_layout_selection",
                         "rank_layout", "owner_cuts", "segment_memory_by_rank", "segment_memory", "autotune",
-                        "sent_bytes", "sent_messages", "layer_committed_seconds", "layer_seconds",
+                        "sent_bytes", "sent_messages", "peer_bytes", "layer_committed_seconds", "layer_seconds",
                         "session_policy", "terminal_states_sha256", "states_sha256", "memory_selection", "transport_selection",
                         "allocated_bytes_by_device", "sampled_used_bytes_by_device", "frontier_peak_bytes",
                         "orbit_storage_layout", "orbit_storage_bits_per_state", "orbit_local_generators",

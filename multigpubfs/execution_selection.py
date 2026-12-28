@@ -5109,6 +5109,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     k: report.get(k) for k in ("devices", "cuda_library_sha256", "topspin_rank_layout",
                                                "topspin_coordinates", "orbit_owner_ends", "orbit_storage_bits_per_state",
                                                "rotation_direct_steps", "frontier_mode")}
+                if report.get("peer_bytes") is not None:
+                    attempt["peer_bytes"] = report["peer_bytes"]
                 for field in ("sent_bytes", "sent_messages"):
                     if type(report.get(field)) is int:
                         attempt[field] = report[field]
@@ -6071,13 +6073,14 @@ def _retained_span(before, original, ends, devices):
                for d, start, end in zip(devices, (0, *ends), ends))
 
 
-def _merge_design(before, alternatives):
+def _merge_design(before, alternatives, *, peer_bytes=None, sent_bytes=None):
     """Minimax regret among candidate experiments, never a speed ranking.
 
     Express both losses relative to the measured partition. Under a
     uniform full-domain scan the parallel load is the largest owner span
     divided by the previous peak. In a purely crossing-limited model,
-    allow any distribution of the original crossing mass over rank pairs.
+    consider the observed payload mix if it is available and consistent.
+    Otherwise allow any distribution over the old rank pairs.
     A retained boundary missing in a competing cut gives regret one:
     concentrate all mass on its two adjacent old owners. Otherwise every
     crossing retained here is retained by every competitor, giving zero.
@@ -6091,14 +6094,34 @@ def _merge_design(before, alternatives):
     spans = {ends: peak(ends) for ends in alternatives}
     minimum = min(spans.values())
     common = set.intersection(*(set(ends) for ends in spans))
+    payload = {}
+    world = len(before)
+    if (type(sent_bytes) is int and sent_bytes > 0
+            and isinstance(peer_bytes, list) and len(peer_bytes) == world
+            and all(isinstance(row, list) and len(row) == world and row[i] == 0
+                    and all(type(x) is int and x >= 0 for x in row)
+                    for i, row in enumerate(peer_bytes))
+            and sum(map(sum, peer_bytes)) == sent_bytes):
+        # Exact reclassification of observed payload endpoints only.
+        # Changed batching and different future frontiers can change traffic.
+        from bisect import bisect_left
+        for ends in spans:
+            owner = [bisect_left(ends, end) for end in before]
+            payload[ends] = sum(value for i, row in enumerate(peer_bytes)
+                                for j, value in enumerate(row) if owner[i] != owner[j])
+    scale = sent_bytes if payload else 1
+    least = min(payload.values(), default=0)
+
     def regret(ends):
-        # Compare integer numerators to preserve exact ties.
-        return max(spans[ends] - minimum, baseline if not common.issuperset(ends) else 0)
+        crossing = payload[ends] - least if payload else int(not common.issuperset(ends))
+        return max((spans[ends] - minimum) * scale, baseline * crossing)
 
     chosen = min(spans, key=lambda ends: (regret(ends), -alternatives[ends][0]))
     return chosen, dict(model="CONDITIONAL_MERGE_MINIMAX", source_peak=baseline,
+                        crossing_model="OBSERVED_PAIR_MIX" if payload else "UNKNOWN_PAIR_MIX",
                         options=[dict(ends=list(ends), peak=span, retained_span=alternatives[ends][0],
-                                      worst_relative_regret=regret(ends) / baseline,
+                                      reclassified_remote_bytes=payload.get(ends),
+                                      worst_relative_regret=regret(ends) / (baseline * scale),
                                       exposed_cut=not common.issuperset(ends))
                                  for ends, span in spans.items()])
 
@@ -6184,7 +6207,8 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
     if cap <= 0 or not isfinite(cap):
         return None
     before = tuple(reports[leader]["fixed_domain"]["owner_ends"])
-    ends, design = _merge_design(before, choices[leader])
+    ends, design = _merge_design(before, choices[leader], peer_bytes=reports[leader].get("peer_bytes"),
+                                 sent_bytes=reports[leader]["sent_bytes"])
     return dict(candidate=choices[leader][ends][1], source=leader, budget_seconds=cap,
                 source_sent_bytes=reports[leader]["sent_bytes"], proposed_owner_ends=list(ends),
                 merge_design=design,

@@ -7168,3 +7168,21 @@ def test_exchange_probe_uses_load_and_crossing_uncertainty(order):
     skewed = propose([8, 9, 10, 12])
     assert skewed["candidate"] == "single"
     assert skewed["budget_seconds"] == balanced["budget_seconds"]
+
+
+def test_exchange_design_uses_directed_payload_only_when_reconciled():
+    from multigpubfs.execution_selection import _merge_design
+
+    before = (8, 9, 10, 12)
+    options = {(12,): (8, "single"), (9, 12): (10, "pair")}
+    matrix = [[0, 7, 1, 0], [3, 0, 0, 0], [0, 0, 0, 1], [0, 0, 0, 0]]
+    def choose(total):
+        return _merge_design(before, options, peer_bytes=matrix, sent_bytes=total)
+
+    ends, evidence = choose(12)
+    assert ends == (9, 12)
+    assert evidence["crossing_model"] == "OBSERVED_PAIR_MIX"
+    assert evidence["options"][1]["reclassified_remote_bytes"] == 1
+    assert choose(13)[0] == (12,)
+    matrix[0][1], matrix[0][2] = 1, 7
+    assert choose(12)[0] == (12,)

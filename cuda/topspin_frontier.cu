@@ -27,6 +27,10 @@ struct WidthStats {
     uint64_t sampled = 0, comparisons = 0, promoted = 0, deployed = 0;
 };
 thread_local WidthStats width_stats;
+// Same calling thread and reset boundary as width_stats. Count each
+// submitted payload once, including host-staged transfers.
+thread_local uint64_t peer_bytes[max_devices][max_devices]{};
+thread_local Word peer_world = 0;
 constexpr Word seal_block_limit = 2048;
 constexpr uint64_t pinned_payload_limit = 512ull << 20;
 constexpr Word active_tile_limit = 1u << 18;
@@ -554,6 +558,7 @@ void exchange_tiles(std::vector<Rank<N, layout, TwoBit>>& ranks, bool peer, Mgbf
             target.owner(), target.receive, count);
         TOPSPIN_CUDA(cudaGetLastError());
         result.sent_bytes += bytes;
+        peer_bytes[r ^ 1][r] += bytes;
         ++result.sent_messages;
     }
     // Each source owns one reusable slot. Both receivers must release their
@@ -633,6 +638,7 @@ void exchange_many(std::vector<Rank<N, layout, TwoBit>>& ranks, const PeerTopolo
                 target.owner(), target.receive, count);
             TOPSPIN_CUDA(cudaGetLastError());
             result.sent_bytes += bytes;
+            peer_bytes[source_id][target_id] += bytes;
             ++result.sent_messages;
         }
     }
@@ -1016,6 +1022,9 @@ void run(Request request, uint64_t* layers, Word layer_capacity, MgbfsTopspinRes
         result.warmup_ns = elapsed(start);
     }
     width_stats = {};
+    peer_world = request.device_count;
+    for (Word i = 0; i < peer_world; ++i)
+        for (Word j = 0; j < peer_world; ++j) peer_bytes[i][j] = 0;
     traverse<N, Sparse, layout, TwoBit>(ranks, request, topology, layers, layer_capacity, result);
     for (Word r = 0; r < request.device_count; ++r) {
         ranks[r].sample();
@@ -1348,6 +1357,14 @@ static uint32_t packed_field_bits(uint32_t mode) {
         case MGBFS_TOPSPIN_DIHEDRAL_EIGHT_BIT: return 8;
         default: return 1;
     }
+}
+
+extern "C" uint32_t mgbfs_orbit_peer_bytes_v1(uint64_t* out, uint32_t world) {
+    using namespace mgbfs::topspin;
+    if (!out || !world || world != peer_world) return 0;
+    for (Word i = 0; i < world; ++i)
+        for (Word j = 0; j < world; ++j) out[i * world + j] = peer_bytes[i][j];
+    return world;
 }
 
 extern "C" void mgbfs_orbit_width_stats_v1(uint64_t out[4]) {

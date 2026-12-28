@@ -63,6 +63,10 @@ typedef struct MgbfsTopspinResultV1 {
 // the last committed layer. The callback is invoked on the calling CPU thread.
 // The capability reports supported opt-in arena bits without starting CUDA.
 // Last traversal on the calling thread, excluding warmups.
+// After a successful traversal on the same thread, write world*world
+// payload bytes in source-major rank order. Returns world or zero on mismatch.
+MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_orbit_peer_bytes_v1(uint64_t* out, uint32_t world);
+
 MGBFS_TOPSPIN_EXPORT void mgbfs_orbit_width_stats_v1(uint64_t out[4]);
 MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_orbit_packed_modes_v1(void);
 MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_topspin_arena_modes_v1(void);
