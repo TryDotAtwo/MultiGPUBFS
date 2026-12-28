@@ -111,44 +111,56 @@ def _visible_free_bytes(available, env, discovery=None):
         _call(nvml, "nvmlShutdown")
 
 
-def _peer_subset(free, requested, eligible, baseline, driver, devices):
-    """Compare directed peer reachability without assuming a bandwidth.
+def _placement_score(free, group, edges):
+    # The capacity floor is fixed across all surviving pools. Compare
+    # directed reachability, then remaining headroom, then CUDA order.
+    links = sum(edges[i, j] for i in group for j in group if i != j) if edges else 0
+    return links, sorted(free[i] for i in group), tuple(-i for i in group)
 
-    Include the capacity incumbent. Grow one group from every eligible
-    seed by adding the most connected remaining rank. This is exact for
-    a pair, a polynomial proposal for larger groups. No probe enables
-    peer access or allocates device storage.
+
+def _peer_subset(free, requested, pools, baseline, driver, devices):
+    """Compare every viable image pool under one directed peer snapshot.
+
+    No cross-pool link is needed unless both endpoints can run the same
+    image. Cache overlap by ordered pair. No peer access is enabled.
     """
     edges = {}
-    for i in eligible:
-        for j in eligible:
-            if i == j:
-                continue
-            access = ct.c_int()
-            _call(driver, "cuDeviceCanAccessPeer", ct.byref(access), devices[i], devices[j])
-            if access.value not in (0, 1):
-                return baseline
-            edges[i, j] = access.value
+    for eligible in pools:
+        for i in eligible:
+            for j in eligible:
+                if i == j or (i, j) in edges:
+                    continue
+                access = ct.c_int()
+                _call(driver, "cuDeviceCanAccessPeer", ct.byref(access), devices[i], devices[j])
+                if access.value not in (0, 1):
+                    return baseline
+                edges[i, j] = access.value
     if len(set(edges.values())) == 1:
         return baseline
 
-    def score(group):
-        links = sum(edges[i, j] for i in group for j in group if i != j)
-        return links, sorted(free[i] for i in group), tuple(-i for i in group)
-
+    # Keep the capacity incumbent. Grow a proposal from every seed.
+    # Exact for a pair, approximate for larger subsets.
     best = baseline
-    for seed in eligible:
-        group = [seed]
-        connected = dict.fromkeys(eligible, 0)
-        while len(group) < requested:
-            i = group[-1]
-            del connected[i]
-            for j in connected:
-                connected[j] += edges[i, j] + edges[j, i]
-            group.append(max(connected, key=lambda j: (connected[j], free[j], -j)))
-        proposal = tuple(sorted(group))
-        if score(proposal) > score(best):
-            best = proposal
+    score = _placement_score(free, best, edges)
+    for eligible in pools:
+        for seed in eligible:
+            if len(eligible) == requested:
+                proposal = eligible
+            else:
+                group = [seed]
+                connected = dict.fromkeys(eligible, 0)
+                while len(group) < requested:
+                    i = group[-1]
+                    del connected[i]
+                    for j in connected:
+                        connected[j] += edges[i, j] + edges[j, i]
+                    group.append(max(connected, key=lambda j: (connected[j], free[j], -j)))
+                proposal = tuple(sorted(group))
+            value = _placement_score(free, proposal, edges)
+            if value > score:
+                score, best = value, proposal
+            if len(eligible) == requested:
+                break
     return best
 
 
@@ -168,25 +180,29 @@ def capacity_subset(available, requested, env, groups=None):
     if not free or len(free) != available or not 1 <= requested <= available:
         return None
     pools = groups if groups is not None else (range(available),)
-    choices = []
+    ranked = []
     for pool in pools:
-        if len(pool) < requested or any(i not in range(available) for i in pool):
+        if any(type(i) is not int or i not in range(available) for i in pool):
             continue
-        ranked = sorted(pool, key=free.__getitem__, reverse=True)
-        choices.append(_capacity_group(free, requested, ranked, discovery))
-    return max(choices, key=lambda group: sorted(free[i] for i in group), default=None)
-
-
-def _capacity_group(free, requested, ranked, discovery):
-    baseline = tuple(sorted(ranked[:requested]))
-    floor = free[ranked[requested - 1]]
-    eligible = [i for i in ranked if free[i] >= floor]
-    if requested == 1 or len(eligible) == requested or not discovery:
+        order = sorted(set(pool), key=lambda i: (-free[i], i))
+        if len(order) >= requested:
+            ranked.append(order)
+    if not ranked:
+        return None
+    floor = max(free[order[requested - 1]] for order in ranked)
+    eligible = set()
+    choices = []
+    for order in ranked:
+        if free[order[requested - 1]] == floor:
+            eligible.add(tuple(sorted(i for i in order if free[i] >= floor)))
+            choices.append(tuple(sorted(order[:requested])))
+    baseline = max(choices, key=lambda group: _placement_score(free, group, None))
+    if requested == 1 or not discovery or eligible == {baseline}:
         return baseline
     try:
-        return _peer_subset(free, requested, eligible, baseline, **discovery)
+        return _peer_subset(free, requested, sorted(eligible), baseline, **discovery)
     except (AttributeError, OSError, RuntimeError, ValueError):
-        # A partial peer matrix cannot distinguish absent and unknown links.
+        # Never compare a partially observed pool with a fully observed one.
         return baseline
 
 

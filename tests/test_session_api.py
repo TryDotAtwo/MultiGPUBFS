@@ -3554,3 +3554,28 @@ def test_incompatible_first_group_recovers_by_published_image(monkeypatch, tmp_p
         with pytest.raises(native_assets.AssetError, match="ARCHITECTURE_UNSUPPORTED"):
             session._native_runtime()
     assert calls[-1] == (0, 2)
+
+
+def test_image_pools_share_a_directed_peer_comparison(monkeypatch):
+    import ctypes as ct
+    from multigpubfs import gpu_memory
+
+    queried = []
+
+    class Driver:
+        def cuDeviceCanAccessPeer(self, output, source, target):
+            queried.append((source, target))
+            ct.cast(output, ct.POINTER(ct.c_int))[0] = int({source, target} == {2, 3})
+            return 0
+
+    def snapshot(available, env, discovery):
+        discovery.update(driver=Driver(), devices=range(5))
+        return (12, 10, 10, 10, 8)
+
+    monkeypatch.setattr(gpu_memory, "_visible_free_bytes", snapshot)
+    for pools in (((0, 1), (2, 3)), ((2, 3), (0, 1)), ((0, 1, 2), (1, 2, 3), (3, 4))):
+        queried.clear()
+        assert gpu_memory.capacity_subset(5, 2, {}, pools) == (2, 3)
+        expected = {(i, j) for pool in pools if 4 not in pool for i in pool for j in pool if i != j}
+        assert set(queried) == expected and len(queried) == len(expected)
+    assert gpu_memory.capacity_subset(5, 2, {}, ((0, 0),)) is None
