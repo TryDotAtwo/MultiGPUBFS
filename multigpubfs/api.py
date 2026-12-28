@@ -2541,6 +2541,13 @@ class BfsSession:
                                     # Reuse discovery only for identical ordered capacity demands.
                                     discovered = {}
                                     placement_sources = {}
+
+                                    def peer_snapshot():
+                                        from .gpu_memory import discover_arena_peers
+                                        if "peers" not in discovered:
+                                            discovered["peers"] = discover_arena_peers(devices, env, phase_limit)
+                                        return discovered["peers"]
+
                                     for source in tuple(candidates):
                                         if source not in live_domains and source not in rotations:
                                             continue
@@ -2549,7 +2556,8 @@ class BfsSession:
                                         spec = orbit_requests[source]
                                         if self._gpus is None:
                                             alternatives = arena_count_proposals(
-                                                spec, devices, live, expired=lambda: selection_budget_expired(phase_limit))
+                                                spec, devices, live, peer_snapshot=peer_snapshot,
+                                                expired=lambda: selection_budget_expired(phase_limit))
                                         else:
                                             need = (spec["guarded_minimum_bytes_by_rank"] if source in live_domains
                                                     else rotation_placement_bytes(spec, len(devices)))

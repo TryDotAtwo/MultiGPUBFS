@@ -370,7 +370,7 @@ def rotation_placement_bytes(spec, world):
     return tuple(need((rank + 1) * rings // world - rank * rings // world) for rank in range(world))
 
 
-def arena_count_proposals(spec, devices, inventory, *, expired=None):
+def arena_count_proposals(spec, devices, inventory, *, expired=None, peer_snapshot=None):
     """Propose smaller groups and controlled membership changes in the admitted image.
 
     Keep the exact action and storage program. Uniform intervals need a
@@ -403,6 +403,40 @@ def arena_count_proposals(spec, devices, inventory, *, expired=None):
                 for index in range(width):
                     yield ranked[:index] + [incoming] + ranked[index + 1:width]
 
+        if peer_snapshot is None:
+            return
+        from .gpu_memory import _connected_placement
+        # A new membership requires at least two retained slots and two
+        # possible replacements. Every other subset was already offered.
+        edges = None
+        seen = set()
+        for width in range(2, len(ranked) - 1):
+            if expired is not None and expired():
+                return
+            pool = ranked
+            if not dihedral:
+                demand = rotation_placement_bytes(spec, width)
+                if not demand:
+                    continue
+                pool = [d for d in ranked if budgets[d] >= min(demand)]
+                if len(pool) < width + 2:
+                    continue
+            if edges is None:
+                edges = peer_snapshot()
+                if not edges or len(set(edges.values())) == 1:
+                    return
+            # Include successively stricter capacity pools. Connectivity
+            # supplies proposals only. Measured launches decide speed.
+            for end in range(len(pool), width + 1, -1):
+                if end < len(pool) and budgets[pool[end]] == budgets[pool[end-1]]:
+                    continue
+                if expired is not None and expired():
+                    return
+                group = _connected_placement(budgets, width, pool[:end], edges)
+                if group not in seen and len(set(group).difference(ranked[:width])) >= 2:
+                    seen.add(group)
+                    yield sorted(group, key=budgets.get, reverse=True)
+
     for group in memberships():
         if expired is not None and expired():
             return
@@ -425,7 +459,13 @@ def arena_count_proposals(spec, devices, inventory, *, expired=None):
                 assignment[rank] = device
             group = assignment
             if any(budgets[d] < n for d, n in zip(group, need)):
-                continue
+                # A replacement can displace a high-demand rank. Match
+                # sorted capacities before rejecting the membership.
+                ranks = sorted(range(world), key=need.__getitem__)
+                for rank, d in zip(ranks, sorted(group, key=budgets.get)):
+                    group[rank] = d
+                if any(budgets[d] < n for d, n in zip(group, need)):
+                    continue
             plan = spec
         yield tuple(group), plan
 

@@ -212,6 +212,34 @@ def _connected_placement(free, requested, pool, edges):
     return best[requested]
 
 
+def _arena_edges(peers, driver, devices):
+    edges = {}
+    for i in peers:
+        for j in peers:
+            if i == j:
+                continue
+            access = ct.c_int()
+            _call(driver, "cuDeviceCanAccessPeer", ct.byref(access), devices[i], devices[j])
+            if access.value not in (0, 1):
+                return None
+            edges[i, j] = access.value
+    return edges
+
+
+def discover_arena_peers(current, env, deadline):
+    """Read directed access once, without opening a CUDA context in the caller."""
+    from .process_control import ProfileBudgetExpired, profile_budget
+    import subprocess
+
+    if any(env.get(k) != os.environ.get(k) for k in _VISIBILITY):
+        return None
+    try:
+        with profile_budget(deadline):
+            return discover_subset(len(current), dict(arena_peers=current))
+    except (ProfileBudgetExpired, subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+
+
 def _arena_peer_group(free, current, required, driver, devices):
     """Propose a peer-connected alternative, without assuming its speed.
 
@@ -230,16 +258,9 @@ def _arena_peer_group(free, current, required, driver, devices):
         return None
     # Keep the seed available even if free memory changed during planning.
     peers = tuple(sorted(set(pool).union(current)))
-    edges = {}
-    for i in peers:
-        for j in peers:
-            if i == j:
-                continue
-            access = ct.c_int()
-            _call(driver, "cuDeviceCanAccessPeer", ct.byref(access), devices[i], devices[j])
-            if access.value not in (0, 1):
-                return None
-            edges[i, j] = access.value
+    edges = _arena_edges(peers, driver, devices)
+    if edges is None:
+        return None
     incumbent = _placement_score(free, current, edges)[0]
     if incumbent == world * (world - 1):
         return None
@@ -316,6 +337,16 @@ def capacity_subset(available, requested, env, groups=None):
         available = len(free)
     if not free or len(free) != available or not 1 <= requested <= available:
         return None
+    if isinstance(groups, dict) and "arena_peers" in groups:
+        peers = groups["arena_peers"]
+        if (not discovery or len(peers) != requested or len(set(peers)) != requested
+                or any(type(d) is not int or not 0 <= d < available for d in peers)):
+            return None
+        try:
+            edges = _arena_edges(peers, **discovery)
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            return None
+        return list(edges.values()) if edges else None
     if isinstance(groups, dict) and "arena_demands" in groups:
         if len(groups["current"]) != requested:
             return None
@@ -461,6 +492,12 @@ def discover_subset(requested, groups=None):
     except OSError:
         return None
     group = result.get("devices")
+    if isinstance(groups, dict) and "arena_peers" in groups:
+        peers = groups["arena_peers"]
+        if (not isinstance(group, list) or len(group) != requested * (requested - 1)
+                or any(type(bit) is not int or bit not in (0, 1) for bit in group)):
+            return None
+        return dict(zip(((i, j) for i in peers for j in peers if i != j), group, strict=True))
     if isinstance(groups, dict) and "arena_demands" in groups:
         if not isinstance(group, list) or any(
                 not isinstance(row, list) or len(row) != requested

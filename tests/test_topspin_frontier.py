@@ -589,3 +589,33 @@ def test_arena_counts_rebuild_intervals_and_respect_live_reserve():
         row["additional_reserve_bytes"] = row["free_bytes"] - single + 1
     assert {frozenset(group) for group, _ in _topspin.arena_count_proposals(rotation, devices, rows)} == {
         frozenset((4, 1)), frozenset((4, 7)), frozenset((1, 7))}
+
+
+def test_free_width_peer_group_beyond_one_exchange(monkeypatch):
+    from multigpubfs import gpu_memory
+
+    devices = (6, 1, 5, 3)
+    rows = [dict(device=d, free_bytes=capacity) for d, capacity in zip(devices, (10, 9, 8, 7))]
+    monkeypatch.setattr(_topspin, "rotation_placement_bytes", lambda spec, n: (spec["large"], 7) if n == 2 else None)
+    # Only the last two cards have a path. Preserve CUDA ordinals in
+    # both directions across the isolated discovery interface.
+    monkeypatch.setattr(gpu_memory.os.path, "exists", lambda path: True)
+    from multigpubfs import native_assets
+    bits = [int((i, j) == (3, 5)) for i in devices for j in devices if i != j]
+    monkeypatch.setattr(native_assets, "run_hardware_probe", lambda *a, **kw: {"devices": bits})
+
+    def snapshot():
+        return gpu_memory.discover_subset(len(devices), dict(arena_peers=devices))
+
+    assert snapshot()[3, 5] and not snapshot()[5, 3]
+    def options(large):
+        return {group for group, _ in _topspin.arena_count_proposals(
+            dict(large=large), devices, rows, peer_snapshot=snapshot)}
+
+    assert (5, 3) in options(8)
+    # Replacing the largest GPU leaves a feasible group only after rematching.
+    assert (1, 3) in options(9)
+    assert (5, 3) not in options(9)
+    bits.pop()
+    assert snapshot() is None
+    assert (6, 1) in options(8)
