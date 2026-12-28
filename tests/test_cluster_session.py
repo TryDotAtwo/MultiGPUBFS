@@ -3067,3 +3067,20 @@ def test_local_distributed_path_override_uses_live_native_admission(tmp_path, mo
     else:
         assert "native" not in result
         assert result["_analytic_xor"].has_analytic_distance
+
+
+def test_production_limit_uses_only_coordinator_clock_and_never_sends_zero(monkeypatch):
+    from multigpubfs.cluster import _production_seconds
+    import time
+
+    class Store(dict):
+        put = dict.__setitem__
+
+    store = Store()
+    monkeypatch.setattr(time, "monotonic", lambda: 21.25)
+    assert _production_seconds(store, "work/", 0, 20, 30.) == 8
+    assert _production_seconds(store, "work/", 1, 20, 99.) == 8
+    for rank in (0, 1):
+        with pytest.raises(TimeoutError, match="WORK_DEADLINE"):
+            _production_seconds(store, "expired/", rank, 20, 22.)
+    assert _production_seconds(store, "unlimited/", 0, None, None) is None

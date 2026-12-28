@@ -35,6 +35,25 @@ def _local_cuda_device(local_rank, env):
     return 0 if visible is not None and len(visible.split(",")) == 1 else local_rank
 
 
+def _production_seconds(store, prefix, rank, requested, deadline):
+    """Broadcast one remaining native budget, never the coordinator clock."""
+    if not requested or deadline is None:
+        return requested
+    key = prefix + "production-seconds"
+    if rank == 0:
+        from .work_limits import launch_seconds
+        try:
+            remaining = launch_seconds(requested, deadline)
+        except TimeoutError:
+            # Publish refusal to all ranks. Zero at the native ABI means unlimited.
+            remaining = None
+        store.put(key, {"remaining": remaining})
+    remaining = store.get(key)["remaining"]
+    if not remaining:
+        raise TimeoutError("WORK_DEADLINE")
+    return remaining
+
+
 def _execution_hardware_key(inventory):
     fields = ("hostname", "device", "uuid", "pci_bus_id", "total_bytes", "compute_major", "compute_minor",
               "sm_count", "l2_bytes", "cold_additional_reserve_bytes")
@@ -1500,7 +1519,7 @@ class Cluster:
                     if selected in orbit_requests:
                         return self._dispatch_same_host_orbit(
                             graph, output, native, env, orbit_devices, orbit_requests[selected], prefix, execution,
-                            retained=orbit_result,
+                            retained=orbit_result, work_deadline=selection_deadline if job["max_seconds"] else None,
                         )
                     geometry = choice.get("geometry") if selected == choice["selected"] else None
                     if geometry is None and selected in geometry_challengers:
@@ -1610,6 +1629,9 @@ class Cluster:
             if save_all_states:
                 settings["_external_attempt_token"] = job["state_archive_id"]
         preseed_error = None
+        if completed_counts is None:
+            settings["max_seconds"] = _production_seconds(
+                self.store, prefix, rank, job["max_seconds"], selection_deadline)
         started = time.perf_counter()
         try:
             if completed_counts is not None and save_all_states:
@@ -1683,7 +1705,7 @@ class Cluster:
                 if execution_cache_key is not None:
                     self._execution_profiles.pop(execution_cache_key, None)
                 report, execution = self._recover_capacity(
-                    output, prefix, report, execution, configs, admitted, started, job["max_seconds"],
+                    output, prefix, report, execution, configs, admitted, started, settings["max_seconds"],
                     load_inventory, admit_retry, run_retry, archive=archive,
                     archive_capable=capabilities.get("graph_state_archive_rank_budget_v1") is True,
                     generators=graph.generator_count, env=env, preseed_error=preseed_error,
@@ -2105,7 +2127,7 @@ class Cluster:
         self._csr_resident_artifacts = None
 
     def _dispatch_same_host_orbit(self, graph, output, native, env, devices, orbit, prefix, execution=None, *,
-                                  admit=None, retained=None):
+                                  admit=None, retained=None, work_deadline=None):
         from ._topspin import FrontierUnavailable, traverse
         from .execution_selection import confirms_execution
 
@@ -2131,6 +2153,9 @@ class Cluster:
             report = (retained.publish(execution) if retained is not None and execution is not None
                       and execution.get("final_round_skipped") == "COMPLETE_FIXED_DOMAIN" else None)
             if report is None:
+                if work_deadline is not None:
+                    from .work_limits import launch_seconds
+                    orbit = dict(orbit, max_seconds=launch_seconds(orbit.get("max_seconds"), work_deadline))
                 report = traverse(graph, output, native, env, devices, orbit)
         except FrontierUnavailable as error:
             self.store.put(label, {"complete": False, "reason": str(error)})
