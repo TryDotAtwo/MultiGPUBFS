@@ -228,7 +228,7 @@ jobs:
           tests/test_profile_registry.py tests/test_profile_selection.py tests/test_atlas.py
           tests/test_execution_selection.py tests/test_frontier_selection.py tests/test_xor_orbit.py tests/test_orbit_actions.py
           tests/test_topspin_frontier.py
-          tests/test_affine_sparse_selection.py tests/test_affine_packed.py tests/test_affine_phase_product.py
+          tests/test_affine_sparse_selection.py tests/test_affine_delta_layout.py tests/test_affine_packed.py tests/test_affine_phase_product.py
           tests/test_matrix_residue.py
           tests/test_central_layers.py tests/test_central_traversal.py
           tests/test_central_prime.py tests/test_central_layout.py
