@@ -7275,3 +7275,28 @@ def test_extension_separates_possible_completion_from_encoding_capacity():
     rows[0]["certified_reachable_states"] = 30
     with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_REACHABILITY"):
         quote(3)
+
+
+def test_challenger_uses_proof_from_unpriced_arm_and_layer_clock():
+    from multigpubfs.pilot_value import rank_challengers
+
+    sizes = [1, 1000, 1]
+    rows = [dict(candidate=key, scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                 layer_sizes=sizes, matched_commit_blocks=[time, time], wall_seconds=2.)
+            for key, time in (("leader", 1.), ("rival", .1))]
+    # The preceding launch cannot be bought in the slot. It still
+    # supplied a graph proof. The last hundred states form a chain.
+    rows.append(dict(candidate="proof", layer_sizes=sizes, wall_seconds=100.,
+                     certified_reachable_states=1101, certified_layer_count=102))
+
+    def quote():
+        return rank_challengers(rows, "leader", ["rival"], sizes, 10., domain=10000)["rival"]
+
+    score = quote()
+    assert set(score["remaining_inputs"].values()) == {100}
+    assert set(score["remaining_layers"].values()) == {100}
+    assert max(score["net_seconds"][:4]) < 0 < min(score["net_seconds"][4:])
+    assert not score["defer"]
+    # Same cardinality, only one more newly discovered layer.
+    rows[-1]["certified_layer_count"] = 4
+    assert quote()["defer"]

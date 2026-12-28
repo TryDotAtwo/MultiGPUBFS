@@ -488,24 +488,9 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
             trajectories = [forecast(states, min(half+1, states), detailed=True)
                             for states in paths_work.values()]
         else:
-            # One known frontier followed by unknown positive layers.
-            # Conditional on repeating each observed window's mean relative
-            # width AFTER its first layer, forecast how many commits remain.
-            # The input count is exact. Layer durations and widths are not.
-            unseen = remaining_inputs - frontier
-            trajectories = []
-            width_sum = sum(sizes[1:half+1])
-            for i in range(len(sizes)-half):
-                if i:
-                    width_sum += sizes[i+half] - sizes[i]
-                if sizes[i] <= 0 or width_sum <= 0 or frontier <= 0:
-                    return None
-                denominator = frontier * width_sum
-                tail = (unseen * half * sizes[i] + denominator - 1) // denominator
-                levels = 1 + min(unseen, tail)
-                if layer_ceiling is not None:
-                    levels = min(levels, layer_ceiling)
-                trajectories.append(forecast(remaining_inputs, levels, detailed=True))
+            from .pilot_value import certified_input_layer_paths
+            trajectories = [forecast(remaining_inputs, levels, detailed=True)
+                            for levels in certified_input_layer_paths(sizes, remaining_inputs, layer_ceiling)]
         if not trajectories or any(sample is None for sample in trajectories):
             return None
         # Minimax regret over alternative conditional posterior means:

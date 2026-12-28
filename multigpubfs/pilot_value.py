@@ -266,6 +266,25 @@ def production_work_samples(sizes, domain, ceiling, rows):
     return _remaining_work_samples(sizes, ceiling)
 
 
+def certified_input_layer_paths(sizes, remaining_inputs, layer_ceiling):
+    """Project commits from certified inputs using observed relative widths.
+
+    The pending layer is known. Each window estimates the mean width
+    after that layer relative to its first width. No timing transfer.
+    """
+    half = (len(sizes)-1) // 2
+    frontier = sizes[-1]
+    unseen = remaining_inputs - frontier
+    width_sum = sum(sizes[1:half+1])
+    for i in range(len(sizes)-half):
+        if i:
+            width_sum += sizes[i+half] - sizes[i]
+        denominator = frontier * width_sum
+        tail = (unseen * half * sizes[i] + denominator - 1) // denominator
+        levels = 1 + min(unseen, tail)
+        yield min(levels, layer_ceiling) if layer_ceiling is not None else levels
+
+
 def _work_decision(row, paths):
     values = [row["net_seconds"][k] for k in paths]
     row["work_models"] = dict(exchangeable=fsum(values)/len(values), recent=values[-1])
@@ -467,6 +486,7 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
                 and blocks and len(blocks) == 2 and all(isfinite(t) and t > 0 for t in blocks)
                 and wall and isfinite(wall) and sum(blocks) <= wall < budget)
 
+    rows = tuple(rows)
     arms = {row["candidate"]: row for row in rows if usable(row)}
     anchor = arms.get(winner)
     if not anchor:
@@ -485,11 +505,43 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
     if type(domain) is int and domain < sum(matched):
         return {}
     ceiling = domain - sum(matched[:-1]) if type(domain) is int else float("inf")
-    paths = production_work_samples(matched, domain, ceiling, arms.values())
+    # A timed-out or unaffordable arm cannot supply a price. A graph
+    # certificate from the same committed prefix remains valid.
+    proofs = [row for row in rows if row.get("layer_sizes") == matched]
+    paths = production_work_samples(matched, domain, ceiling, proofs)
     if not paths:
         return {}
-    if 'path_certified' in paths:
-        ceiling = paths['path_certified']
+    depth = len(matched) - 1
+    level_cap = exact_levels = None
+    for proof in proofs:
+        diameter = proof.get("certified_diameter_bound")
+        count = proof.get("certified_layer_count")
+        if diameter is not None:
+            if type(diameter) is not int or diameter < depth:
+                return {}
+            cap = diameter + 1 - depth
+            level_cap = cap if level_cap is None else min(level_cap, cap)
+        if count is not None:
+            if type(count) is not int or count <= depth or exact_levels not in (None, count-depth):
+                return {}
+            exact_levels = count-depth
+    if "path_certified" in paths:
+        ceiling = paths["path_certified"]
+    if isfinite(ceiling):
+        upper = ceiling - matched[-1] + 1
+        level_cap = upper if level_cap is None else min(level_cap, upper)
+    if exact_levels is not None:
+        if (level_cap is not None and exact_levels > level_cap
+                or "path_certified" in paths and (exact_levels == 1) != (ceiling == matched[-1])):
+            return {}
+        levels = [exact_levels]
+    elif "path_certified" in paths:
+        if ceiling > matched[-1] and level_cap == 1:
+            return {}
+        levels = list(certified_input_layer_paths(matched, ceiling, level_cap))
+    else:
+        levels = [min(mid + 1, n, level_cap or mid + 1) for n in paths.values()]
+    layers = dict(exchangeable=fsum(levels) / len(levels), recent=levels[-1])
     inputs = dict(exchangeable=fsum(paths.values()) / len(paths), recent=next(reversed(paths.values())))
     trial = last * matched[-1] / later
     blocks = ceiling / later if isfinite(ceiling) else None
@@ -509,6 +561,12 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
         net = [_challenger_value(count, total, last * work / later, wall,
                                  anchor["wall_seconds"], budget, probe_work=trial)
                for count, total in scenarios for work in inputs.values()]
+        # Compare the same observed ratios when elapsed time is driven
+        # by barriers. A trial buys one expansion, independently of width.
+        per_layer = last / (depth - mid)
+        net.extend(_challenger_value(count, total, per_layer * steps, wall,
+                                     anchor["wall_seconds"], budget, probe_work=per_layer)
+                   for count, total in scenarios for steps in layers.values())
         if not all(isfinite(value) for value in net):
             continue
         # Even a free suffix and a separate choice for the prefix must
@@ -523,6 +581,8 @@ def rank_challengers(rows, winner, ordered, matched, budget, *, domain=None):
                 for count, total in scenarios]
         scores[key] = dict(launch_seconds=wall, net_seconds=net, full_domain_net_seconds=optimistic,
                            probe_inputs=matched[-1], probe_anchor_seconds=trial, remaining_inputs=inputs,
+                           remaining_layers=layers, probe_barrier_seconds=per_layer,
+                           clock_order=["input", "layer"],
                            late_reversal=reversal, win_probability=wins, block_ratios=[before, now],
                            defer=not reversal and optimistic is not None and max(*net, optimistic) <= 0)
     return scores
