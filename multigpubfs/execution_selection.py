@@ -4965,6 +4965,16 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             if report.get("status") == "INCOMPLETE" and (capped or reason in _TIME_REASONS):
                 # A committed prefix can prove coverage even without comparable timing.
                 attempt["checkpoint_layer_sizes"] = list(sizes)
+            if report.get("topspin_rank_layout") and report.get("devices"):
+                # Bind comparisons to actual placement even when factor pricing
+                # is disabled or the measured program is a dihedral arena.
+                attempt["orbit_execution"] = {
+                    k: report.get(k) for k in ("devices", "cuda_library_sha256", "topspin_rank_layout",
+                                               "topspin_coordinates", "orbit_owner_ends", "orbit_storage_bits_per_state",
+                                               "rotation_direct_steps", "frontier_mode")}
+                for field in ("sent_bytes", "sent_messages"):
+                    if type(report.get(field)) is int:
+                        attempt[field] = report[field]
             if candidate in factors_by_arm and candidate in rotations:
                 actual_layout = rotation_geometry(report, rotations[candidate])
                 if actual_layout:
@@ -6671,7 +6681,7 @@ def _priced_final_cohort(order, anchors, deferred, controls, reusable, cold_slot
 
 
 def _same_trial_context(earlier, later):
-    fields = ("pilot_launch_mode", "pilot_communicator_reused_by_rank",
+    fields = ("pilot_launch_mode", "pilot_communicator_reused_by_rank", "orbit_execution",
               "rank_geometry", "admitted_batches", "admitted_queue_capacities", "admitted_hash_owner_cuts",
               "dense_generation_shape", "dense_mixed_interval_shape",
               "dense_weighted_interval_geometry", "dense_weighted_interval_workspace", "cyclic_phase_rank",
