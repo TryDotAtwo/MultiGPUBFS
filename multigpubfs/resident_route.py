@@ -6,7 +6,7 @@ actual queues and observed direct producers. The native loader has the
 last word on every attempt, including production.
 """
 import json
-from math import isfinite
+from math import fsum, isfinite
 
 from .pilot_value import layout_probe_value
 
@@ -515,7 +515,15 @@ def price_repeated_axis(evidence, offer, accepted):
     if split is None:
         return offer
     _, mid, first = split
-    remaining = offer["alternatives"][leader]["price"]["remaining_states"]["growth"]
+    work = offer["alternatives"][leader]["price"]["remaining_states"]
+    paths = [v for name, v in work.items() if name.startswith("path_")]
+    # Savings scale linearly with work. Require the repeat to pay for
+    # itself under both the exchangeable and recent work forecasts.
+    # A reachability proof leaves a single path. Legacy receipts without
+    # paths cannot establish a repeat's value from growth alone.
+    if not paths:
+        return dict(offer, probe=False, reason="MISSING_REPEAT_WORK_EVIDENCE")
+    remaining = min(fsum(paths) / len(paths), paths[-1])
     opportunities = []
     for left, right, inputs in ((0, mid, first), (mid, -1, total - first)):
         def elapsed(row):
@@ -544,7 +552,7 @@ def price_repeated_axis(evidence, offer, accepted):
     buy = offer["probe"] and all(s["net_seconds"] > 0 for s in scenarios.values())
     return dict(offer, probe=buy, scenarios=scenarios,
                 reason=offer["reason"] if buy else "NO_ROBUST_REPEAT_VALUE",
-                paired_response=dict(kind=offer["kind"], split=mid, expanded_inputs=[first, total-first],
+                paired_response=dict(kind=offer["kind"], remaining_inputs=remaining, split=mid, expanded_inputs=[first, total-first],
                                      previous_batch=old_offer["current_batch"],
                                      accepted_batch=old_offer["proposed_batch"],
                                      block_opportunity_seconds=opportunities,
