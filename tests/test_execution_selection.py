@@ -7138,3 +7138,32 @@ def test_measured_merge_does_not_hide_other_logical_cuts():
         {"source": [0., 1., 4.], "one": [0., 2., 8.]}, {}, None, 30.,
         programs={"pair": {"owner_ends": [6, 12]}})
     assert offer["candidate"] == "pair"
+
+
+@pytest.mark.parametrize("order", [("single", "pair"), ("pair", "single")])
+def test_exchange_probe_uses_load_and_crossing_uncertainty(order):
+    from multigpubfs.execution_selection import _exchange_contrast
+
+    row = dict(candidate="source", scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+               layer_sizes=[1, 3, 6], wall_seconds=5., orbit_execution={"devices": [9, 7, 2, 1]},
+               fixed_domain={"domain": 12, "owner_ends": [3, 6, 9, 12]}, sent_bytes=12)
+    def propose(cut):
+        row["fixed_domain"]["owner_ends"] = cut
+        return _exchange_contrast(
+            order, {"single": "source", "pair": "source"},
+            {"single": ("library", (9,)), "pair": ("library", (7, 2))}, [row],
+            {"source": row}, {"source": [0., 1., 4.]}, {}, None, 30.,
+            programs={"pair": {"owner_ends": [cut[1], 12]}})
+
+    # Equal source spans. Giving up the pair costs two original peak
+    # spans, while retaining a cut can cost at most all original crossings.
+    balanced = propose([3, 6, 9, 12])
+    assert balanced["candidate"] == "pair"
+    assert balanced["proposed_owner_ends"] == [6, 12]
+    assert {tuple(x["ends"]): x["worst_relative_regret"]
+            for x in balanced["merge_design"]["options"]} == {(6, 12): 1., (12,): 2.}
+    # Same devices and candidate widths. Concentrated work reverses the
+    # ordering without using any trial time from the new worker sets.
+    skewed = propose([8, 9, 10, 12])
+    assert skewed["candidate"] == "single"
+    assert skewed["budget_seconds"] == balanced["budget_seconds"]

@@ -6060,6 +6060,38 @@ def _coarser_owners(before, width, program):
     return ends
 
 
+def _merge_design(before, alternatives):
+    """Minimax regret among candidate experiments, never a speed ranking.
+
+    Express both losses relative to the measured partition. Under a
+    uniform full-domain scan the parallel load is the largest owner span
+    divided by the previous peak. In a purely crossing-limited model,
+    allow any distribution of the original crossing mass over rank pairs.
+    A retained boundary missing in a competing cut gives regret one:
+    concentrate all mass on its two adjacent old owners. Otherwise every
+    crossing retained here is retained by every competitor, giving zero.
+    For any nonnegative mixture normalized at the source, worst regret
+    occurs at an endpoint. No prior on bottlenecks or link rates is used.
+    """
+    def peak(ends):
+        return max(b-a for a, b in zip((0, *ends), ends))
+
+    baseline = peak(before)
+    spans = {ends: peak(ends) for ends in alternatives}
+    minimum = min(spans.values())
+    common = set.intersection(*(set(ends) for ends in spans))
+    def regret(ends):
+        # Compare integer numerators to preserve exact ties.
+        return max(spans[ends] - minimum, baseline if not common.issuperset(ends) else 0)
+
+    chosen = min(spans, key=regret)
+    return chosen, dict(model="CONDITIONAL_MERGE_MINIMAX", source_peak=baseline,
+                        options=[dict(ends=list(ends), peak=span,
+                                      worst_relative_regret=regret(ends) / baseline,
+                                      exposed_cut=not common.issuperset(ends))
+                                 for ends, span in spans.items()])
+
+
 def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, controls, domain, seconds,
                        *, programs=None, matched=None):
     """Price a strict coarsening of a measured placement with positive traffic.
@@ -6093,7 +6125,6 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
                 and _timed(row, stamps.get(key))):
             observations.setdefault(family, []).append((key, before, set(devices)))
     choices = {}
-    targets = {}
     for k in pending:
         family = sources.get(k)
         if family not in observations or k in attempted or controls.get(k) or k not in groups:
@@ -6107,8 +6138,9 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
             # other cuts. This experiment tests locality, not device speed.
             if not ends or (family, ends) in measured_cuts:
                 continue
-            if source not in targets or len(ends) < len(targets[source]):
-                choices[source], targets[source] = k, ends
+            # Identical logical partitions share this contrast only.
+            # Device-specific observations remain separate in replay_choice.
+            choices.setdefault(source, {}).setdefault(ends, k)
     if not choices:
         return None
     # Use the same conditional posterior as the execution choice. A
@@ -6136,8 +6168,11 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
     cap = low / 2
     if cap <= 0 or not isfinite(cap):
         return None
-    return dict(candidate=choices[leader], source=leader, budget_seconds=cap,
-                source_sent_bytes=reports[leader]["sent_bytes"], proposed_owner_ends=list(targets[leader]),
+    before = tuple(reports[leader]["fixed_domain"]["owner_ends"])
+    ends, design = _merge_design(before, choices[leader])
+    return dict(candidate=choices[leader][ends], source=leader, budget_seconds=cap,
+                source_sent_bytes=reports[leader]["sent_bytes"], proposed_owner_ends=list(ends),
+                merge_design=design,
                 replay_seconds=low, remaining_inputs=replay.get("remaining_inputs"),
                 layer_model=replay.get("layer_model"),
                 replay_range_seconds=[low, high], replay_model=replay["model"],
