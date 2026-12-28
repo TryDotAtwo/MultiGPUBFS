@@ -534,8 +534,8 @@ def registry_output_refusal(save_all_states, catalog=None):
     return None
 
 
-def _profile_predictions(rows):
-    """Conditional Bayesian bootstrap of the API clock for the same plan.
+def _profile_predictions(rows, clock="api_seconds"):
+    """Conditional Bayesian bootstrap of the selected clock for the same plan.
 
     A complete recorded profile reused in several pairs is one observation.
     With no independent run ID, identical records cannot establish repeats.
@@ -557,7 +557,9 @@ def _profile_predictions(rows):
         key = _canonical([entry["graph_digest"], entry["hardware"], entry["runtime"],
                           entry.get("archive"), arm, plan])
         observations, members = groups.setdefault(key, ({}, []))
-        observations[_canonical(profile)] = profile["api_seconds"]
+        # A legacy export can omit the outer clock of the same traversal.
+        record = profile if clock == "api_seconds" else {k: v for k, v in profile.items() if k != "api_seconds"}
+        observations[_canonical(record)] = profile[clock]
         members.append((entry["evidence_sha256"], arm))
     results = {}
     for observations, members in groups.values():
@@ -565,7 +567,8 @@ def _profile_predictions(rows):
         n = len(values)
         mean = fsum(x/n for x in values)
         spread = hypot(*((x-mean)/sqrt(n*(n+1)) for x in values)) if n > 1 else None
-        prediction = dict(model="exchangeable_api_bootstrap", observations=n, expected_seconds=mean,
+        model = "exchangeable_api_bootstrap" if clock == "api_seconds" else "exchangeable_bfs_bootstrap"
+        prediction = dict(model=model, observations=n, expected_seconds=mean,
                           mean_sd_seconds=spread, observed_range_seconds=[min(values), max(values)])
         for member in members:
             results[member] = prediction
@@ -579,8 +582,8 @@ def _ordered_profiles(matches, preset, *, predictions=None):
     rows = [(entry, arm, profile) for entry in matches for arm, profile in entry["profiles"].items()]
     clock = ("api_seconds" if preset == "balanced" and rows and all("api_seconds" in p for _, _, p in rows)
              else "bfs_seconds")
-    if clock == "api_seconds":
-        estimates = _profile_predictions(rows)
+    if preset == "balanced":
+        estimates = _profile_predictions(rows, clock)
         if predictions is not None:
             predictions.update(estimates)
         return sorted(rows, key=lambda item: estimates[item[0]["evidence_sha256"], item[1]]["expected_seconds"]), clock

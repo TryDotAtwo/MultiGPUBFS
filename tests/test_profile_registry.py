@@ -926,3 +926,16 @@ def test_repeated_profile_clock_uses_exchangeable_records_not_the_fastest_pair()
     assert paired["observations"] == 2 and paired["expected_seconds"] == 6.
     assert paired["mean_sd_seconds"] == pytest.approx(5/3**.5)
     assert estimates["d", "balanced"]["mean_sd_seconds"] is None
+
+    # A legacy export forces a common native clock. Re-exporting the
+    # fastest observation without API time must not give it another vote.
+    mixed = [entry("fast", 2.), entry("slow", 10.), entry("legacy", 2.)]
+    mixed[1]["profiles"]["balanced"]["bfs_seconds"] = 3.
+    for profile in mixed[-1]["profiles"].values():
+        del profile["api_seconds"]
+    estimates = {}
+    rows, clock = _ordered_profiles(mixed, "balanced", predictions=estimates)
+    assert clock == "bfs_seconds" and rows[0][1] == "max_capacity"
+    prediction = estimates["legacy", "balanced"]
+    assert prediction["observations"] == 2 and prediction["expected_seconds"] == 1.75
+    assert prediction["model"] == "exchangeable_bfs_bootstrap"
