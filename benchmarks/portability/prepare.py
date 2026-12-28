@@ -106,7 +106,9 @@ def prepare(dest):
                  jit_minimum=toolkit_driver_api(build["cuda_toolkit"]), allowed_sm=req.get("allowed_sm"))
     if req.get("allow_subset") is True:
         stand["allow_subset"] = True
-    manifest = dict(source=req["source"], wheel_sha256=req["wheel_sha256"], tag=tag,
+    if type(req.get("auto_count", False)) is not bool:
+        raise ValueError("invalid GPU count selection mode")
+    manifest = dict(auto_count=req.get("auto_count", False), source=req["source"], wheel_sha256=req["wheel_sha256"], tag=tag,
                     observer=env["GITHUB_SHA"], cases=req["cases"], stand=stand,
                     seconds=req["seconds"], image=image(), workload="portability",
                     driver_minimum=index["driver_minimum"])

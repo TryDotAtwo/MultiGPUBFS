@@ -445,7 +445,10 @@ def measure(args):
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoint = getattr(args, "checkpoint", None)
     path = args.output / "observation.json"
+    requested = None if getattr(args, "auto_count", False) else args.devices
+    session_args = {} if requested is None else {"gpus": requested}
     observation = dict(status="INTERRUPTED", stage="activation", case=args.case, gpus=args.devices,
+                       requested_gpus=requested,
                        seconds=args.seconds, preset="balanced", tune="auto", entry_point="CayleyGraph.bfs",
                        observe_started_unix_ns=epoch)
     record(path, observation, checkpoint)
@@ -462,7 +465,7 @@ def measure(args):
         observation.update(graph=definition.digest(), stage="open_session")
         record(path, observation, checkpoint)
         with TemporaryDirectory() as work:
-            with open_session(gpus=args.devices, output_root=Path(work), tune="auto") as session:
+            with open_session(**session_args, output_root=Path(work), tune="auto") as session:
                 observation.update(stage="bfs", bfs_stage_s=perf_counter()-started)
                 record(path, observation, checkpoint)
                 from contextlib import ExitStack
@@ -490,7 +493,7 @@ def measure(args):
                     timer.start()
                     launch = perf_counter()
                     try:
-                        result = graph.bfs(session=session, gpus=args.devices, preset="balanced", save_all_states=False)
+                        result = graph.bfs(session=session, **session_args, preset="balanced", save_all_states=False)
                     finally:
                         ready = perf_counter()
                         timer.cancel()
@@ -501,11 +504,11 @@ def measure(args):
                 # Keep a single continuous physical sample across admission,
                 # attempts and rollback. Only reorder rank fields after polling stops.
                 if observed != sampled_devices and peak:
-                    require(len(observed) == len(sampled_devices) and set(observed) == set(sampled_devices),
-                            "UNSAMPLED_DEVICE_PLACEMENT")
+                    require(set(observed) <= set(sampled_devices), "UNSAMPLED_DEVICE_PLACEMENT")
+                    observation.update(pool_peak=peak, pool_peak_devices=list(sampled_devices))
                     order = [sampled_devices.index(device) for device in observed]
                     peak = {k: [v[i] for i in order] if k.endswith("_by_rank") else v
-                            for k, v in peak.items()}
+                            for k, v in peak.items() if k != "peak_sum_bytes_in_one_poll" or len(order) == len(sampled_devices)}
                 observation["peak_devices"] = list(observed)
                 report = result.report
                 sizes = list(result.layer_sizes)
@@ -544,8 +547,10 @@ def measure(args):
                             and report.get("reason") == "GRAPH_EXHAUSTED"
                             and report.get("analytic_count_seconds", -1) >= 0)
                 if not analytic:
-                    require(len(set(observed)) == args.devices and devices == observed,
+                    require(observed and len(set(observed)) == len(observed) and devices == observed
+                            and (requested is None or len(observed) == requested),
                             "REQUESTED_DEVICES_UNCONFIRMED")
+                observation["selected_gpus"] = len(devices)
                 require(report["status"] in ("COMPLETE", "INCOMPLETE"), "INVALID_STATUS")
                 samples = {depth: data.reshape(-1, definition.state_elements).tolist()
                            for depth, data in result.layer_samples.items()}
@@ -553,15 +558,15 @@ def measure(args):
                 observation["device_execution"] = not analytic
                 if analytic:
                     observation["allocation_evidence"] = "analytic_no_devices"
-                elif args.devices > 1:
+                elif len(devices) > 1:
                     # The resident orbit backend allocates by device and has
                     # no segmented rank plans. Validate the actual contract.
                     if report.get("rank_plans") is not None:
-                        require(len(report["rank_plans"]) == args.devices, "MISSING_DISTRIBUTED_PLAN")
+                        require(len(report["rank_plans"]) == len(devices), "MISSING_DISTRIBUTED_PLAN")
                         observation["allocation_evidence"] = "rank_plans"
                     else:
                         allocated = report.get("allocated_bytes_by_device") or ()
-                        require(len(allocated) == args.devices and all(
+                        require(len(allocated) == len(devices) and all(
                             type(n) is int and n > 0 for n in allocated), "MISSING_DEVICE_ALLOCATION")
                         observation["allocation_evidence"] = "allocated_bytes_by_device"
                 observation.update(stage="close_session")
@@ -602,6 +607,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     parser = ArgumentParser()
     parser.add_argument("--case", choices=PROBLEMS, required=True)
+    parser.add_argument("--auto-count", action="store_true")
     parser.add_argument("--devices", type=int, required=True)
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)

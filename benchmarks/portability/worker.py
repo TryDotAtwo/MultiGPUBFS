@@ -49,8 +49,7 @@ def hardware(end):
     raw = run(["nvidia-smi", "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"], end)
     devices = [dict(zip(fields, (v.strip() for v in row), strict=True))
                for row in csv.reader(raw.splitlines())]
-    # Keep the full hardware inventory. open_session receives only the
-    # requested count and observe verifies every participating rank.
+    # Preserve the physical inventory independently of the requested session count.
     required = CONFIG["stand"]["gpus"]
     if len(devices) < required or (len(devices) != required and not CONFIG["stand"].get("allow_subset")):
         raise ValueError("physical device count")
@@ -83,6 +82,8 @@ def experiment(name, row, end):
         target = Path(tmp) / "observation.json"
         args = [sys.executable, "observe.py", "--case", name, "--devices", str(row["gpus"]),
                 "--seconds", str(CONFIG["seconds"]), "--output", tmp, "--checkpoint", str(OUT / "comparison.json")]
+        if CONFIG.get("auto_count"):
+            args.append("--auto-count")
         samples = []
         row["external_budget_s"] = max(0, end - time.time())
         process = subprocess.Popen(["nvidia-smi", "--query-gpu=" + ",".join(FIELDS),
