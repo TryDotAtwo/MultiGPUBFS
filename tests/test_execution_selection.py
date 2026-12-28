@@ -6995,3 +6995,17 @@ def test_cold_price_does_not_cross_ordered_gpu_groups():
             assert not offer and stop["reason"] == "RESERVE_MEASURED_FINAL_ROUND"
         else:
             assert offer == 10. and stop is None
+
+
+def test_optional_placement_preserves_measured_control_complete_replay():
+    from multigpubfs.execution_selection import _placement_window
+
+    rows = {k: dict(scope="MATCHED_PREFIX", layer_sizes=[1, 5], wall_seconds=w)
+            for k, w in (("base", 3.), ("control", 2.), ("treatment", 7.))}
+    controls = {"treatment": ("control",)}
+    assert _placement_window("base", "control", ["base", "treatment"], controls,
+                             {k: rows[k] for k in ("base", "treatment")}, 4.) is None
+    window = _placement_window("base", "new", list(rows), controls, rows, 8.)
+    assert window["replay_candidates"] == ["base", "control"]
+    assert window["available_seconds"] == 3.
+    assert _placement_window("base", "new", list(rows), controls, rows, 5.)["available_seconds"] == 0.

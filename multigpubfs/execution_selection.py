@@ -4170,6 +4170,18 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             if buy["decision"] == "PRODUCTIVE_PROBE":
                                 stop = dict(reason="BUY_DEEPER_OBSERVATION", group=list(group),
                                             next=fresh[0], after=index)
+                # Check the actual next arm after all forecast-driven reordering.
+                # Unknown cold cost does not make the measured fallback free.
+                if (stop is None and adaptive_cold_screen and not completed_pilots
+                        and candidate in getattr(launch, "placement_sources", {})
+                        and index >= screen_width and not fixed_trial and not pull_cohort):
+                    window = _placement_window(base, candidate, order[:index], screen_controls,
+                                               reports, deadline - monotonic())
+                    if window is not None:
+                        evidence.setdefault("placement_windows", []).append(dict(candidate=candidate, **window))
+                        offer = min(offer, window["available_seconds"])
+                        if offer <= 0:
+                            stop = dict(reason="RESERVE_MATCHED_REPLAY", **window)
                 if stop is not None:
                     evidence["screen_plan"]["stop"] = stop
                     evidence["screening_stop"] = stop["reason"]
@@ -5863,6 +5875,34 @@ def _replay_opportunity(rows, domains, *, winner=None, matched=None, stamps=None
     price = min(r["wall_seconds"] for r in rows)
     return dict(model="CONDITIONAL_FULL_DOMAIN", anchor=key, expanded=expanded, domain=domain,
                 suffix_seconds=[pooled, reset], avoidable_seconds=forecast, low_wall_seconds=price)
+
+
+def _placement_window(base, candidate, attempted, controls, reports, seconds):
+    """Leave room for one intact measured comparison after an optional launch.
+
+    This is a conditional replay estimate at the observed depth, never
+    a forecast of the new placement or a guarantee about a deeper run.
+    Use the cheapest intact comparison because requiring all possible
+    finalists to fit would let one slow outlier veto further exploration.
+    """
+    if not _matched_opening(base, attempted, controls, reports):
+        return None
+    if any(candidate in _comparison_group(k, controls) for k in attempted):
+        return None
+    sizes = reports[base]["layer_sizes"]
+    prices = {k: row["wall_seconds"] for k, row in reports.items()
+              if row.get("scope") == "MATCHED_PREFIX" and row.get("layer_sizes") == sizes
+              and _seconds(row.get("wall_seconds"))
+              and not any(row.get(tag) for tag in ("capacity_stop", "comparison_excluded", "admission",
+                                                   "external_trial_failure", "reused_full_pilot"))}
+    groups = [tuple(dict.fromkeys((*_comparison_group(base, controls), *_comparison_group(k, controls))))
+              for k in prices if k != base]
+    choices = [(sum(prices[k] for k in group), group) for group in groups if prices.keys() >= set(group)]
+    if not choices:
+        return None
+    reserve, group = min(choices)
+    return dict(replay_candidates=list(group), measured_prefix_seconds=reserve,
+                available_seconds=max(0., seconds - reserve))
 
 
 def _screen_offer(order, index, attempts, controls, width, seconds, completed, preset, *,
