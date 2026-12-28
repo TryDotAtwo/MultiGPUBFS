@@ -5908,6 +5908,29 @@ def _uncertain_work_depth(sizes, degree, cap, domain=None, *, horizon=None):
     return min(range(lo, permitted+1), key=exposure)
 
 
+def _cold_horizon(prefix, domain):
+    """Bound expansion count, including the last nonempty frontier.
+
+    A nonempty unseen layer consumes at least one not-yet-seen state.
+    A diameter bound D permits source layers 0 through D inclusive.
+    The checkpoint ABI is a record limit, not an estimate of either.
+    """
+    sizes = prefix.get("layer_sizes") or ()
+    seen = sum(sizes)
+    horizon = _PILOT_DEPTH
+    if prefix.get("stop") == "EXHAUSTED" and sizes:
+        return min(horizon, len(sizes)), seen
+    states = prefix.get("certified_reachable_states")
+    bounds = [n for n in (states, domain) if type(n) is int and n >= max(1, seen)]
+    ceiling = min(bounds, default=None)
+    if ceiling is not None:
+        horizon = min(horizon, len(sizes) + ceiling - seen)
+    diameter = prefix.get("certified_diameter_bound")
+    if type(diameter) is int and diameter >= max(0, len(sizes)-1):
+        horizon = min(horizon, diameter + 1)
+    return horizon, ceiling
+
+
 def _observation_depth(prefix, cap, *, degree=None, domain=None):
     """Set a cold observation boundary without assuming a rate per vertex.
 
@@ -5918,8 +5941,10 @@ def _observation_depth(prefix, cap, *, degree=None, domain=None):
     reserve a second equally long block to estimate a change in pace.
     """
     sizes = prefix.get("layer_sizes") or ()
+    horizon, ceiling = _cold_horizon(prefix, domain)
+    cap = min(cap, horizon)
     if sizes and prefix.get("stop") != "EXHAUSTED" and degree is not None:
-        return _uncertain_work_depth(sizes, degree, cap, domain, horizon=_PILOT_DEPTH)
+        return _uncertain_work_depth(sizes, degree, cap, ceiling, horizon=horizon)
     if not sizes or len(sizes) == 1 and prefix.get("stop") != "EXHAUSTED":
         return cap
     minimum = _PAIRED_OBSERVATIONS
@@ -7752,7 +7777,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                          "COLD_COST_RATIO_ENVELOPE" if reference_prefix.get("layer_sizes") else "NO_PREFIX"),
             degree=graph.generator_count, rank_domain_ceiling=domain_floor,
             reference_layers=len(reference_prefix.get("layer_sizes", [])), allowed_expansions=cap,
-            observation_horizon=_PILOT_DEPTH, measurable_candidates=comparable)
+            observation_horizon=(cap if has_certified_extension else _cold_horizon(reference_prefix, domain_floor)[0]),
+            measurable_candidates=comparable)
     tried = {row["candidate"] for row in screening["attempts"]}
     deferred = [k for k in candidates if k not in tried]
     bounded_screen = bool(deferred) or bool(product_screen)

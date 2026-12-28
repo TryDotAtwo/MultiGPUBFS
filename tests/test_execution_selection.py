@@ -7228,3 +7228,20 @@ def test_restart_selection_prices_setup_even_without_placement_alternatives(monk
     assert report["production_replay"]["prefix_leader"] == "fast"
     assert key == report["production_replay"]["selected"] == expected
     assert report["production_replay"]["prefix_wall_seconds"]["fast"] == pytest.approx(.9 + setup)
+
+
+def test_cold_observation_uses_proven_work_before_any_gpu_timing():
+    from multigpubfs.execution_selection import _cold_horizon, _observation_depth, _uncertain_work_depth
+    from multigpubfs.transport_evidence import _PILOT_DEPTH
+
+    prefix = dict(layer_sizes=[1, 3, 5], stop="LIMIT", certified_reachable_states=20,
+                  certified_diameter_bound=6)
+    assert _cold_horizon(prefix, 1000) == (7, 20)
+    assert _observation_depth(prefix, _PILOT_DEPTH, degree=3, domain=1000) == (
+        _uncertain_work_depth([1, 3, 5], 3, 7, 20, horizon=7))
+    del prefix["certified_diameter_bound"]
+    assert _cold_horizon(prefix, 1000) == (14, 20)
+    del prefix["certified_reachable_states"]
+    assert _cold_horizon(prefix, 10) == (4, 10)
+    assert _observation_depth(prefix, 2, degree=3, domain=10) == 2
+    assert _cold_horizon(prefix, None) == (_PILOT_DEPTH, None)
