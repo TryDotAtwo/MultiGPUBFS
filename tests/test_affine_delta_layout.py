@@ -591,12 +591,11 @@ def test_owner_quotient_survives_a_nontriangular_local_action(p):
     assert any("_quotient" in key and arm.recipe.coordinate_control in arms for key, arm in arms.items())
 
 
-@pytest.mark.parametrize("prime,width", [(2, 5), (3, 4)])
-def test_cyclic_cosets_match_every_labeled_edge_on_interleaved_nodes(prime, width):
+@pytest.mark.parametrize("prime,width,world", [(2, 5, 4), (3, 4, 9), (2, 5, 7), (3, 4, 10)])
+def test_cyclic_cosets_match_every_labeled_edge_on_interleaved_nodes(prime, width, world):
     from multigpubfs.affine_owner_coordinates import cyclic_measure
 
     source = compile_matrix_coordinates(_actions(prime, width, extra_labels=True), precompress=False)
-    world = prime**2
     nodes = tuple(i % 2 for i in range(world))
     measure = cyclic_measure(source, world, rank_nodes=nodes)
     send, recv = [0]*world, [0]*world

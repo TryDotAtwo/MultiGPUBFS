@@ -247,23 +247,83 @@ def _translation_routes(bias, p, world, budget):
     return rows
 
 
-def _translation_measure(source, world, runs, nodes, budget):
+def _coupled_routes(matrix, bias, p, world, budget):
+    """Eliminate input digits, retaining only unresolved output equations.
+
+    The result uses the same source/displacement table as translations.
+    Reuse its world**2 logical slots for each intermediate table. If a
+    frontier needs more slots, decline the proof, never the layout.
+    """
+    width = len(matrix)
+    weights = [pow(p, i, world) for i in range(width)]
+    support = [{j for j, value in enumerate(row) if value} for row in matrix]
+    constant = sum(weights[i]*bias[i] for i in range(width) if not support[i]) % world
+    # For a coupled row the first input produces p distinct partial
+    # sums. Separable actions do not have this lower bound.
+    if any(len(cols) > 1 for cols in support) and p > world**2:
+        return None
+    remaining = set(range(width))
+    active = ()
+    states = {(0, constant, ()): 1}
+    while remaining:
+        budget.charge()
+        # Minimize the number of unresolved equations after this step. Only the cost depends on this order.
+        def score(j):
+            return (sum(j in cols and len(cols) > 1 and i not in active
+                        for i, cols in enumerate(support))
+                    - sum(cols == {j} and i in active for i, cols in enumerate(support)), j)
+
+        j = min(remaining, key=score)
+        remaining.remove(j)
+        touched = {i for i, cols in enumerate(support) if j in cols}
+        for i in touched:
+            support[i].remove(j)
+        closed = tuple(i for i in touched if not support[i])
+        live = tuple(sorted((set(active) | touched) - set(closed)))
+        updated = Counter()
+        for (src, dst, partial), count in states.items():
+            offsets = dict(zip(active, partial))
+            for x in range(p):
+                budget.charge()
+                target = dst + sum(weights[i]*((offsets.get(i, bias[i]) + matrix[i][j]*x) % p)
+                                   for i in closed)
+                carry = tuple((offsets.get(i, bias[i]) + matrix[i][j]*x) % p for i in live)
+                key = ((src + weights[j]*x) % world, target % world, carry)
+                if key not in updated and len(updated) == world**2:
+                    return None
+                updated[key] += count
+        active, states = live, updated
+    rows = {}
+    for (src, dst, _), count in states.items():
+        rows.setdefault((dst-src) % world, [0]*world)[src] += count
+    return rows
+
+
+def _uneven_measure(source, world, runs, nodes, budget):
     whole, extra = divmod(source.domain, world)
     sizes = [whole + (rank < extra) for rank in range(world)]
-    sent = [0]*world
-    outgoing = [0]*len(runs)
+    sent, received = [0]*world, [0]*world
+    outgoing, incoming = [0]*len(runs), [0]*len(runs)
     cuts = [Counter() for _ in sizes]
     network = [Counter() for _ in sizes] if runs else []
     labels = []
-    for bias in source.c:
-        rows = _translation_routes(bias, source.prime, world, budget)
+    identity = _identity(len(source.M[0])) if source.M else ()
+    for matrix, bias in zip(source.M, source.c, strict=True):
+        rows = (_translation_routes(bias, source.prime, world, budget) if matrix == identity else
+                _coupled_routes(matrix, bias, source.prime, world, budget))
+        if rows is None:
+            return None
         cut = 0
         for rank, count in enumerate(rows.get(0, [0]*world)):
             budget.charge(len(rows))
             crossing = sizes[rank] - count
-            # A translation is bijective. Arrivals and departures at a
-            # rank (or node) balance even for unequal fiber sizes.
             sent[rank] += crossing
+            for delta, row in rows.items():
+                dst = (rank + delta) % world
+                if delta:
+                    received[dst] += row[rank]
+                if runs and nodes[dst] != nodes[rank]:
+                    incoming[nodes[dst]] += row[rank]
             cuts[rank][crossing] += 1
             cut += crossing
             if runs:
@@ -273,11 +333,11 @@ def _translation_measure(source, world, runs, nodes, budget):
                 network[rank][remote] += 1
         labels.append(cut)
     result = dict(cut_envelope=_cut_envelope(cuts, sizes), total=sum(sent),
-                  by_source=tuple(sent), by_destination=tuple(sent), by_label=tuple(labels),
+                  by_source=tuple(sent), by_destination=tuple(received), by_label=tuple(labels),
                   guaranteed_local_labels=labels.count(0), scope="FULL_COORDINATE_DOMAIN", exact=True)
     if runs:
         result["inter_node"] = dict(cut_envelope=_cut_envelope(network, sizes), total=sum(outgoing),
-                                    by_source=tuple(outgoing), by_destination=tuple(outgoing),
+                                    by_source=tuple(outgoing), by_destination=tuple(incoming),
                                     rank_runs=runs, scope="FULL_COORDINATE_DOMAIN", exact=True)
     return result
 
@@ -285,7 +345,8 @@ def _translation_measure(source, world, runs, nodes, budget):
 def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
     """Exact labeled cuts for low base-p digits, including singular maps.
 
-    For unequal owner sizes only translations are supported. For equal
+    Unequal fibers use residue elimination, returning None if the partial
+    sums outgrow the route table. For equal
     sizes at a fixed source rank, free high digits map uniformly onto one
     coset of the high-to-low block image. Group destinations by their
     canonical residual modulo this image. Counting ranks in a coset per
@@ -307,10 +368,7 @@ def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
         for start, end in spans:
             nodes[start:end] = [node] * (end - start)
     if source.domain % world:
-        identity = _identity(len(source.M[0])) if source.M else ()
-        if any(matrix != identity for matrix in source.M):
-            raise ValueError("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED")
-        return _translation_measure(source, world, runs, nodes, budget)
+        return _uneven_measure(source, world, runs, nodes, budget)
     digits = [tuple(rank // p**i % p for i in range(k)) for rank in range(world)]
     sent, received = [0]*world, [0]*world
     outgoing, incoming = [0]*len(runs), [0]*len(runs)

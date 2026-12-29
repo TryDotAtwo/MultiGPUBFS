@@ -2035,11 +2035,8 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
                                                  rank_nodes=topology[1] if topology else None)
             basis_proof.update(canonical_measure=counts[identity], proposed_measure=counts[layout.transform],
                                canonical_bound=layout.baseline_cost.total, proposed_bound=layout.selected_cost.total)
-        # An invertible linear basis change preserves translations. With
-        # unequal owners the actual wrap pattern determines network load.
-        cyclic_proof = owner_program and (
-            coordinates.domain % world == 0 or all(matrix == identity for matrix in coordinates.M))
-        if cyclic_proof:
+        cyclic_proof = False
+        if owner_program:
             from .affine_owner_coordinates import cyclic_measure
             counts = interval_counts if interval_counts is not None else {}
             for q, chart in ((identity, coordinates), (layout.transform, layout.coordinates)):
@@ -2047,8 +2044,12 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
                 if key not in counts:
                     counts[key] = cyclic_measure(chart, world, deadline=deadline,
                                                  rank_nodes=topology[1] if topology else None)
-            basis_proof = dict(canonical_measure=counts["cyclic", identity],
-                               proposed_measure=counts["cyclic", layout.transform])
+                if counts[key] is None:
+                    break
+            else:
+                cyclic_proof = True
+                basis_proof = dict(canonical_measure=counts["cyclic", identity],
+                                   proposed_measure=counts["cyclic", layout.transform])
     except (AffineBudgetExceeded, _CoordinateAnalysisExpired) as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED")
     except ValueError as error:
