@@ -46,7 +46,7 @@ def bind(binding, request, lease):
         k: item[k] for k in ("wheel", "wheel_sha256", "package_run", "source")})
 
 
-def follow(gh, client, stage, output, label, binding, end):
+def follow(gh, client, stage, output, label, binding, end, *, live=None):
     lease = int(os.environ["GITHUB_RUN_ID"])
     name = f"bfs-update-{lease}"
     latest = end - binding["seconds"]
@@ -84,4 +84,8 @@ def follow(gh, client, stage, output, label, binding, end):
         fresh.replace(output / "paired.tgz")
         fresh.with_suffix(".json").replace(output / "paired.json")
         return dict(status="UPDATED", run=run, bytes=len(delta))
+    if live is not None:
+        from retention import wait_ready
+        if wait_ready(gh, binding, output, live, end):
+            return follow(gh, client, stage, output, label, binding, end)
     return dict(status="NO_READY_JOB")

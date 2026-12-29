@@ -255,6 +255,19 @@ def exercise(role):
         print("SIMULATED_LEASE_REMOVED_AFTER_OWNER_EXIT")
 
 
+class Retention(unittest.TestCase):
+    def test_wait_depends_on_live_build_age_and_cancellation(self):
+        from retention import decide
+        from provider import POLL
+        def choice(history, age=0):
+            return decide(history, age, 4*POLL, 3*POLL, 1., .1)
+        history = [(POLL, True), (4*POLL, False), (POLL, True)]
+        self.assertEqual(choice(history)["action"], "keep")
+        self.assertEqual(choice(history, POLL)["action"], "release")
+        self.assertEqual(choice([])["action"], "release")
+        self.assertEqual(choice([(POLL, False)])["action"], "release")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         exercise(sys.argv[1])

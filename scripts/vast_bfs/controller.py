@@ -194,7 +194,7 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
         if binding.get("accept_update") and updates is not None:
             from warm import follow
             try:
-                trace["followup"] = follow(updates, client, stage, output, label, binding, kill_at - FETCH)
+                trace["followup"] = follow(updates, client, stage, output, label, binding, kill_at - FETCH, live=live)
             except Exception as exc:
                 trace["followup"] = dict(status="BASE_PRESERVED", error=type(exc).__name__)
             print("FOLLOWUP", json.dumps(trace["followup"]), flush=True)
