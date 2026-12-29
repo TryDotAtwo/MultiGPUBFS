@@ -45,24 +45,23 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             or "MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH" in env
             or deadline is not None and monotonic() >= deadline):
         return graph, None
+    native, proof = graph, None
     if graph.action_kind == "permutation":
         native, proof = compile_synchronized(graph, deadline=deadline)
-    elif graph.action_kind == "matrix" and (preset == "maxmemory" or certify_projection is not None):
-        native, proof = graph, None
-        if preset == "maxmemory":
-            native, _, proof = compile_path_coordinates(graph, (), deadline=deadline)
-        if proof is None and (deadline is None or monotonic() < deadline):
-            from .physical_coordinates import compile_projected_orbit_graph
-            from .affine_coordinates import AffineBudgetExceeded
+    elif graph.action_kind == "matrix" and preset == "maxmemory":
+        native, _, proof = compile_path_coordinates(graph, (), deadline=deadline)
+    if (graph.action_kind in ("permutation", "matrix") and proof is None
+            and (preset == "maxmemory" or certify_projection is not None)
+            and (deadline is None or monotonic() < deadline)):
+        from .physical_coordinates import compile_projected_orbit_graph
+        from .affine_coordinates import AffineBudgetExceeded
 
-            try:
-                plan = compile_projected_orbit_graph(graph, deadline=deadline)
-            except AffineBudgetExceeded:
-                plan = None
-            if plan is not None and plan.graph.state_elements < graph.state_elements:
-                native, proof = plan.graph, _OrbitProof(plan)
-    else:
-        return graph, None
+        try:
+            plan = compile_projected_orbit_graph(graph, deadline=deadline)
+        except AffineBudgetExceeded:
+            plan = None
+        if plan is not None and plan.graph.state_elements < graph.state_elements:
+            native, proof = plan.graph, _OrbitProof(plan)
     if proof is None or deadline is not None and monotonic() >= deadline:
         return graph, None
     if output is not None:

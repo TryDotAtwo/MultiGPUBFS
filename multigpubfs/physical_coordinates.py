@@ -1244,6 +1244,57 @@ class ProjectedOrbitGraph:
         return list(self.coordinates.decode_digits(self.orbit.decode(rank)))
 
 
+def _permutation_orbit_prime(graph, budget):
+    """Necessary characteristic for a nontrivial unitriangular orbit.
+
+    A homogeneous unitriangular matrix in characteristic p has p-power
+    order. Every cycle of every label must therefore rotate its seed
+    word with p-power period. The first nonconstant word fixes p.
+    This rejects only this representation, never the original action.
+    """
+    seed = graph.start
+    prime = None
+    for move in graph.action["generators"]:
+        budget.charge(len(move))
+        seen = bytearray(len(move))
+        for i in range(len(move)):
+            if seen[i]:
+                continue
+            word = []
+            while not seen[i]:
+                seen[i] = 1
+                word.append(seed[i])
+                i = move[i]
+            n = len(word)
+            if n == 1:
+                continue
+            if prime is None:
+                # The prefix function gives the least cyclic period,
+                # including words with a proper repeated motif.
+                border = [0] * n
+                for j in range(1, n):
+                    k = border[j-1]
+                    while k and word[j] != word[k]:
+                        k = border[k-1]
+                    border[j] = k + int(word[j] == word[k])
+                period = n - border[-1]
+                if n % period:
+                    period = n
+                if period == 1:
+                    continue
+                prime = 2
+                while prime * prime <= period and period % prime:
+                    prime += 1
+                if period % prime:
+                    prime = period
+            step = 1
+            while n % (step * prime) == 0:
+                step *= prime
+            if step < n and any(x != word[(j+step) % n] for j, x in enumerate(word)):
+                return None
+    return prime
+
+
 def compile_projected_orbit_graph(graph, *, deadline=None, check=None):
     """Lower a complete set of induced labelled actions to the matrix ABI."""
     from .affine_coordinates import compile_matrix_coordinates, compile_permutation_coordinates
@@ -1255,7 +1306,10 @@ def compile_projected_orbit_graph(graph, *, deadline=None, check=None):
     if graph.action_kind == "matrix":
         source = compile_matrix_coordinates(graph, precompress=False, **limits)
     elif graph.action_kind == "permutation":
-        source = compile_permutation_coordinates(graph, **limits)
+        prime = _permutation_orbit_prime(graph, _Budget(None, deadline, check))
+        if prime is None or prime < len(set(graph.start)):
+            return None
+        source = compile_permutation_coordinates(graph, prime=prime, **limits)
     else:
         return None
     if source is None or source.full_orbit:

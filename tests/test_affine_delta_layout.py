@@ -1122,3 +1122,37 @@ def test_partial_orbit_invariant_projection_cancels_hidden_shear(p, free_axis):
         translated = tuple((v + (i == free_axis)) % p for i, v in enumerate(state))
         assert [codec.decode(codec.step(rank, j)) for j in range(3)] == [
             moved, translated, moved]
+
+
+def test_permutation_projection_through_balanced_traversal():
+    from multigpubfs.traversal_coordinates import compile_traversal_coordinates
+
+    # A single marked symbol rotates on four positions. Each copy of
+    # the generator is a separate label, including the inverse move.
+    move = [1, 2, 3, 0]
+    graph = GraphDefinition.permutation([move, [3, 0, 1, 2], move], [1, 0, 0, 0])
+    deferred, bounds = [], {}
+    original, proof = compile_traversal_coordinates(
+        graph, preset="balanced", env={}, certify_projection=lambda _: False,
+        deferred_projection=deferred, orbit_bounds=bounds)
+    assert original is graph and proof is None and bounds["certified_reachable_states"] == 4
+    (native, receipt), = deferred
+    assert native.action_kind == "matrix" and receipt["hull_states"] == 8
+    assert native.generator_names == graph.generator_names
+    for k in range(4):
+        row = [k % 2, k // 2, 1]
+        state = receipt.plan.decode(row)
+        assert receipt.plan.encode(state) == row
+        for label in range(graph.generator_count):
+            assert receipt.plan.decode(native.successor(row, label)) == graph.successor(state, label)
+
+
+def test_permutation_characteristic_uses_seed_period_and_every_label():
+    from multigpubfs.physical_coordinates import _permutation_orbit_prime, _Budget
+    cycle = [1, 2, 3, 4, 5, 0]
+    seed = [1, 0, 0] * 2
+    def characteristic(moves):
+        graph = GraphDefinition.permutation(moves, seed)
+        return _permutation_orbit_prime(graph, _Budget(None, None, None))
+    assert characteristic([cycle]) == 3
+    assert characteristic([cycle, [1, 0, 2, 3, 4, 5]]) is None
