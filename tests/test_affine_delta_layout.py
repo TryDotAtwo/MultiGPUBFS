@@ -1277,3 +1277,24 @@ def test_permutation_compiler_and_basis_proof_do_not_expand_unit_rows(monkeypatc
     assert source.linear_maps[0].gather(seed) == tuple(graph.successor(seed, 0))
     with pytest.raises(ValueError, match="AFFINE_GENERATOR_SHAPE"):
         AffineCoordinates.compile(prime, [_PermutationMap((0, 0))], [(0, 0)], (0, 1))
+
+
+def test_affine_storage_admission_counts_outstanding_slots_together(monkeypatch):
+    import sys
+    from struct import calcsize
+    from multigpubfs import host_memory
+
+    if sys.implementation.name != "cpython":
+        pytest.skip("pointer lower bound is CPython-specific")
+    seed = [0, 1] * 12
+    move = [i ^ 1 for i in range(len(seed))]
+    graph = GraphDefinition.permutation([move], seed)
+    # With a one-dimensional binary hull, the newly decoded basis and
+    # the one restricted operator coexist. The physical map is already live.
+    required = (len(seed) + 1) * calcsize("P")
+    monkeypatch.setattr(host_memory, "inventory", lambda: {"available_bytes": required - 1})
+    with pytest.raises(AffineBudgetExceeded) as error:
+        compile_permutation_coordinates(graph)
+    assert error.value.required_bytes == required
+    monkeypatch.setattr(host_memory, "inventory", lambda: {"available_bytes": required})
+    assert compile_permutation_coordinates(graph).domain == 2

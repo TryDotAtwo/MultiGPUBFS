@@ -1385,7 +1385,7 @@ def _symbol_plane_chart(graph, prime, deadline, check):
     ABIs never receive an expanded action. Every label permutes all
     digit planes identically, so digit concatenation commutes with it.
     """
-    from .affine_coordinates import _check_map_storage
+    from .affine_coordinates import _check_slots
 
     budget = _Budget(None, deadline, check)
     alphabet = sorted(set(graph.start))
@@ -1396,7 +1396,7 @@ def _symbol_plane_chart(graph, prime, deadline, check):
     n = graph.state_elements
     width = n * len(powers)
     moves = graph.action["generators"]
-    _check_map_storage(1, width * len(moves), budget)
+    _check_slots(width * len(moves), budget)
 
     def encode(state):
         if len(state) != n or any(type(x) is not int or x not in codes for x in state):

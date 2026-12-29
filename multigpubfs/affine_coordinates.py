@@ -41,6 +41,10 @@ class _Budget:
 
 
 def _check_map_storage(width, count, budget):
+    _check_slots(width * width * count, budget)
+
+
+def _check_slots(slots, budget):
     """Screen the next dense tuple allocation against live host headroom.
 
     Each retained row has one pointer per coefficient even if all its
@@ -52,9 +56,9 @@ def _check_map_storage(width, count, budget):
     from .host_memory import inventory
 
     budget.charge(0)
-    if implementation.name != "cpython" or not width or not count:
+    if implementation.name != "cpython" or not slots:
         return
-    required = width * width * count * calcsize("P")
+    required = slots * calcsize("P")
     available = inventory()["available_bytes"]
     budget.charge(0)
     if available is not None and required > available:
@@ -192,7 +196,7 @@ class AffineCoordinates:
             raise ValueError("AFFINE_GENERATOR_SHAPE")
         if all(type(m) is _PermutationMap for m in linear_maps):
             matrices = operators = tuple(linear_maps)
-            _check_map_storage(1, width * len(matrices), budget)
+            _check_slots(width * len(matrices), budget)
             for matrix in matrices:
                 budget.charge(width)
                 if (type(matrix.sources) is not tuple or len(matrix) != width
@@ -279,47 +283,68 @@ class AffineCoordinates:
                 insert(_matvec(matrix, vector, prime, budget))
 
         rank = len(binary_rows) if prime == 2 else len(rows)
-        # The images are rectangular even when the reduced maps are tiny.
-        _check_map_storage(1, rank * width, budget)
-        _check_map_storage(rank, len(matrices), budget)
+        # Count allocations still ahead, not the nonbinary basis already
+        # resident in rows. Both the decoded binary basis and all restricted
+        # maps survive in the certificate. No ambient image table is kept.
+        _check_slots(rank * rank * len(matrices) + (rank * width if prime == 2 else 0), budget)
         if prime == 2:
             rows = {pivot: _binary_unpack(row, width, budget) for pivot, row in binary_rows.items()}
         pivots = tuple(sorted(rows))
         basis = tuple(rows[pivot] for pivot in pivots)
         packed_basis = tuple(binary_rows[pivot] for pivot in pivots) if prime == 2 else ()
         budget.charge(len(basis) ** 2)
-        identity = _identity(len(basis))
         for column, pivot in enumerate(pivots):
-            if tuple(vector[pivot] for vector in basis) != identity[column]:
+            if any(vector[pivot] != (row == column) for row, vector in enumerate(basis)):
                 raise ValueError("AFFINE_LEFT_INVERSE_PROOF")
+
+        def verified_column(target):
+            coefficients = tuple(target[pivot] for pivot in pivots)
+            if prime == 2:
+                budget.charge(len(basis))
+                recovered = 0
+                for coefficient, vector in zip(coefficients, packed_basis):
+                    if coefficient:
+                        budget.charge(binary_words)
+                        recovered ^= vector
+                valid = recovered == _binary_pack(target, budget)
+            else:
+                budget.charge(width * len(basis))
+                recovered = tuple(sum(value * vector[column] for value, vector in zip(coefficients, basis)) % prime
+                                  for column in range(width))
+                valid = recovered == target
+            if not valid:
+                raise ValueError("AFFINE_INVARIANCE_PROOF")
+            return coefficients
+
         reduced_maps, reduced_deltas = [], []
+        full_orbit = True
         for matrix, displacement in zip(operators, displacements):
-            images = tuple(_matvec(matrix, vector, prime, budget) for vector in basis)
-            reduced = tuple(tuple(image[pivot] for image in images) for pivot in pivots)
-            delta = tuple(displacement[pivot] for pivot in pivots)
-            for target, coefficients in ((displacement, delta), *zip(images, zip(*reduced))):
-                if prime == 2:
-                    budget.charge(len(basis))
-                    recovered = 0
-                    for coefficient, vector in zip(coefficients, packed_basis):
-                        if coefficient:
-                            budget.charge(binary_words)
-                            recovered ^= vector
-                    valid = recovered == _binary_pack(target, budget)
-                else:
-                    budget.charge(width * len(basis))
-                    recovered = tuple(sum(value * vector[column] for value, vector in zip(coefficients, basis)) % prime
-                                      for column in range(width))
-                    valid = recovered == target
-                if not valid:
-                    raise ValueError("AFFINE_INVARIANCE_PROOF")
+            delta = verified_column(displacement)
+            if type(matrix) is _PermutationMap:
+                # The reduced row at pivot i is B[move[i], :]. Stream
+                # the full images solely for the independent closure proof.
+                def reduced_row(i):
+                    budget.charge(rank)
+                    return tuple(v[matrix.sources[i]] for v in basis)
+
+                reduced = tuple(reduced_row(i) for i in pivots)
+                for j, vector in enumerate(basis):
+                    column = verified_column(_matvec(matrix, vector, prime, budget))
+                    if any(row[j] != c for row, c in zip(reduced, column)):
+                        raise ValueError("AFFINE_INVARIANCE_PROOF")
+            else:
+                columns = tuple(verified_column(_matvec(matrix, v, prime, budget)) for v in basis)
+                reduced = tuple(zip(*columns))
+                del columns
+            if full_orbit:
+                full_orbit = all(value == (i == j) for i, row in enumerate(reduced)
+                                 for j, value in enumerate(row))
             reduced_maps.append(reduced)
             reduced_deltas.append(delta)
         budget.charge()
         # Closure starts with all displacements. If every restricted linear
         # map is identity, their translations span W and positive powers give
         # every field coefficient. General affine hulls receive no orbit claim.
-        full_orbit = all(matrix == identity for matrix in reduced_maps)
         return cls(prime, origin, labels, matrices, translations, pivots, basis,
                    tuple(reduced_maps), tuple(reduced_deltas), prime ** len(basis), full_orbit,
                    adapter_kind, local_phase_tables=tuple(local_phase_tables), local_verification=local_verification,
@@ -509,7 +534,7 @@ def compile_permutation_coordinates(graph, *, prime=None, **limits):
             raise ValueError("UNUSED_AFFINE_HULL_SLOT")
         return tuple(alphabet[value] for value in values)
 
-    _check_map_storage(1, width * len(action["generators"]), budget)
+    _check_slots(width * len(action["generators"]), budget)
     matrices = [_PermutationMap(tuple(move)) for move in action["generators"]]
     return AffineCoordinates.compile(prime, matrices, [(0,) * width] * len(matrices), encode(start),
                                      labels=graph.generator_names, encode=encode, decode=decode, _budget=budget,
