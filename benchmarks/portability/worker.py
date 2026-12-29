@@ -191,7 +191,7 @@ def main(mode, end):
         machine = hardware(end)
         record("hardware", machine)
         stage = "install"
-        machine["input_seconds"] = float(os.environ.get("MGBFS_INPUT_SECONDS", "0"))
+        machine["input_seconds"] = float(os.environ.pop("MGBFS_INPUT_SECONDS", "0"))
         machine["dependency_seconds"] = install(end)
         machine["installation_seconds"] = time.time() - started
         record("hardware", machine)
