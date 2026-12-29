@@ -1219,7 +1219,7 @@ def test_joint_position_obstruction_before_dense_maps():
     assert _permutation_orbit_prime(graph, _Budget(None, None, None)) == 2
 
 
-def test_synchronized_orbit_composes_and_restores_from_json():
+def test_synchronized_orbit_composes_and_restores_from_json(tmp_path):
     import json
     from multigpubfs.traversal_coordinates import compile_traversal_coordinates
     from multigpubfs.traversal_receipt import _restore_orbit_plan
@@ -1231,6 +1231,15 @@ def test_synchronized_orbit_composes_and_restores_from_json():
     native, proof = compile_traversal_coordinates(graph, preset="balanced", env={},
                                                   certify_projection=lambda _: True)
     assert native.state_elements == 3 and proof["synchronized"] == sync
+    from multigpubfs.traversal_coordinates import projection_publisher
+    output = tmp_path / "published"
+    with projection_publisher(graph, output, save_all_states=True) as select:
+        old, _ = select(base, sync)
+        pending, release = select(native, proof)
+        assert not old.parent.exists() and not output.exists()
+        pending.mkdir()
+        release()
+    assert output.is_dir()
     receipt = json.loads(json.dumps(proof))
     plan = _restore_orbit_plan(graph, receipt)
     assert plan.graph.digest() == native.digest()

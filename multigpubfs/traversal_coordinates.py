@@ -1,6 +1,6 @@
 """Lossless coordinates for native traversals, archives and retained prefixes."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 from hashlib import sha256
 import json
@@ -88,6 +88,8 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
         if not certify_projection(native):
             if deferred_projection is not None and proof["reachable_states"] < proof["hull_states"]:
                 deferred_projection.append((native, proof))
+            if orbit_bounds is not None:
+                orbit_bounds["graph_digest"] = fallback[0].digest()
             return fallback
     return native, proof
 
@@ -339,7 +341,30 @@ def _publication_space(root, original, native, proof, archive):
 
 
 @contextmanager
-def projected_output(original, native, output, proof, *, save_all_states):
+def projection_publisher(original, output, *, save_all_states):
+    """Replace an unstarted plan without publishing or retaining its reserve."""
+    with ExitStack() as active:
+        pending = None
+        replacing = False
+
+        def select(native, proof):
+            nonlocal pending, replacing
+            if pending is not None:
+                if pending.exists():
+                    raise RuntimeError("PROJECTION_ALREADY_STARTED")
+                replacing = True
+                active.close()
+                replacing = False
+            pending, release = active.enter_context(projected_output(
+                original, native, output, proof, save_all_states=save_all_states,
+                superseded=lambda: replacing))
+            return pending, release
+
+        yield select
+
+
+@contextmanager
+def projected_output(original, native, output, proof, *, save_all_states, superseded=lambda: False):
     """Publish only original-coordinate snapshots, including retained stops."""
     output.parent.mkdir(parents=True, exist_ok=True)
     root = Path(mkdtemp(prefix=".mgbfs-columns-", dir=output.parent))
@@ -355,7 +380,8 @@ def projected_output(original, native, output, proof, *, save_all_states):
     try:
         with _publication_space(root, original, native, proof, save_all_states) as release:
             yield pending, release
-        publish()
+        if not superseded():
+            publish()
     except BaseException as error:
         if getattr(error, "capacity_best_prefix", None) is not None:
             try:

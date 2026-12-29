@@ -1239,9 +1239,11 @@ class BfsSession:
             # Only the coordinator lowers the request. External ranks receive
             # the same graph through the normal launch and identity exchange.
             from .traversal_coordinates import (
-                compile_traversal_coordinates, projected_output, restore_traversal_result,
+                compile_traversal_coordinates, projection_publisher, restore_traversal_result,
             )
             public_graph, public_output = graph, output
+            select_output = pilot_scope.enter_context(projection_publisher(
+                public_graph, public_output, save_all_states=save_all_states))
             projected_plan = None
             orbit_bounds = {}
             deferred_projection = []
@@ -1259,9 +1261,7 @@ class BfsSession:
                 orbit_bounds=orbit_bounds, deferred_projection=deferred_projection,
             )
             if coordinates is not None:
-                output, release_publication_reserve = pilot_scope.enter_context(projected_output(
-                    public_graph, graph, public_output, coordinates, save_all_states=save_all_states,
-                ))
+                output, release_publication_reserve = select_output(graph, coordinates)
 
                 # Compression can turn a simultaneous move into one elementary
                 # action. The new graph gets the same certification procedure
@@ -1313,9 +1313,7 @@ class BfsSession:
                                        cutoff, save_all_states, topology=topology):
                     graph, coordinates = deferred_projection[0]
                     orbit_bounds["graph_digest"] = graph.digest()
-                    output, release_publication_reserve = pilot_scope.enter_context(projected_output(
-                        public_graph, graph, public_output, coordinates, save_all_states=save_all_states,
-                    ))
+                    output, release_publication_reserve = select_output(graph, coordinates)
                     return graph, output
                 return None
 
