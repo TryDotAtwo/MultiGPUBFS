@@ -734,7 +734,7 @@ def _pivot_shear(codec, order, budget, *, triangular):
                     eq = [(a-factor*b) % p for a, b in zip(eq, system[col])]
                 else:
                     if eq[-1]:
-                        return codec
+                        return None
         row = list(identity[i])
         for col in sorted(system, reverse=True):
             eq = system[col]
