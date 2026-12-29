@@ -21,6 +21,32 @@ pub(crate) fn offer(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> (f64, f64
     (gain, cost)
 }
 
+pub(crate) fn delivery_offer(
+    pair: [u64; SUPPORT],
+    downside: u64,
+    deploy: u64,
+    charge: u64,
+    review: u64,
+) -> (f64, f64) {
+    let (gain, base) = offer(pair, deploy, charge);
+    // Each B trial has a one-in-four adverse mixed outcome under
+    // this empirical model. Replace the symmetric gap by the measured
+    // downside when the two metrics or row counts differ.
+    let extra = downside.saturating_sub(pair[0].abs_diff(pair[1])) as f64 / SUPPORT as f64;
+    // In the same two-endpoint sensitivity model, only the strict
+    // win in both orders deploys the new monitoring work.
+    let outcomes = (SUPPORT + 1) as f64;
+    (
+        gain,
+        base + extra + deploy as f64 * review as f64 / (outcomes * outcomes),
+    )
+}
+
+pub(crate) fn profile_worthwhile(query: (f64, f64), direct: Option<(f64, f64)>) -> bool {
+    let alternative = direct.map_or(0.0, |(gain, charge)| (gain - charge).max(0.0));
+    query.0 - query.1 > alternative
+}
+
 pub(crate) fn passes(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> bool {
     let (gain, cost) = offer(pair, deploy, charge);
     pair.iter().all(|&t| t != 0) && gain > cost
@@ -94,6 +120,18 @@ impl WidthRisk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_competes_with_current_delivery_and_stopping() {
+        let direct = delivery_offer([100, 118], 18, 100, 0, 0);
+        let query = delivery_offer([100, 118], 18, 99, 50, 0);
+        assert!(profile_worthwhile(query, None));
+        assert!(!profile_worthwhile(query, Some(direct)));
+        assert!(!profile_worthwhile(query, Some(query)));
+        let costly = delivery_offer([100, 118], 18, 100, 100, 0);
+        assert!(profile_worthwhile(query, Some(costly)));
+        assert!(!profile_worthwhile(costly, None));
+    }
 
     #[test]
     fn legal_widths_and_downside_follow_the_current_incumbent() {

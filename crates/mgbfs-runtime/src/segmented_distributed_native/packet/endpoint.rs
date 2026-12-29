@@ -3,7 +3,7 @@
 //! No performance evidence crosses a range, retry or sender-filter trial.
 use super::{c_void, DenseProductRankArgs, Instant, Result, RouteTiming, Stream};
 use crate::segmented_strategy::endpoint_choice::{
-    choose_challenger, offer, passes, widths, WidthRisk, CROSS, SUPPORT,
+    choose_challenger, delivery_offer, passes, profile_worthwhile, widths, WidthRisk, CROSS, SUPPORT,
 };
 use crate::segmented_strategy::source_timing::{
     PacketId, Sample, SourcePhase, Stamp, Traffic, Window,
@@ -653,40 +653,43 @@ impl Delivery {
         let join = r.latency_ns.max(r.span[0]).max(r.span[1]);
         let candidate = r.candidate(interior, join);
         let review = r.monitoring_cost();
-        if r.inspectable && candidate.is_none() {
-            let unseen = r.unseen(interior, join);
-            if unseen.is_empty() {
-                return;
-            }
-            // The first deployment alone has to pay for collecting the
-            // ranking data. If a complete table is too costly, collect only
-            // affordable entries. Every deferred mode can be priced again
-            // after the current comparison changes the evidence and horizon.
+        // A legal profiled arm can be timed immediately. Its value is
+        // the opportunity cost of delaying it to inspect a new kernel.
+        let direct = candidate.map(|(_, extra)| {
+            delivery_offer(
+                r.span,
+                r.downside_ns,
+                deploy,
+                clocks.saturating_add(extra),
+                review,
+            )
+        });
+        let unseen = if r.inspectable {
+            r.unseen(interior, join)
+        } else {
+            Vec::new()
+        };
+        if let Some(&(mode, publication)) = unseen.first() {
+            // All unseen modes share the same timing support. The cheapest
+            // publication maximizes net value. There is no observation yet
+            // to credit a second comparison with the same future tiles.
             let after_inspect = deploy.saturating_sub(1u64.saturating_add(lag));
-            let fixed = clocks
+            let cost = clocks
                 .saturating_add(per_observation)
-                .saturating_add(unseen[0].1);
-            let mut mask = 0;
-            let mut cost = fixed.saturating_add(r.submit_ns);
-            for (mode, _) in &unseen {
-                let next = mask | mode.bit();
-                let quotation =
-                    fixed.saturating_add(r.submit_ns.saturating_mul(u64::from(next.count_ones())));
-                let (benefit, price) =
-                    delivery_offer(r.span, r.downside_ns, after_inspect, quotation, review);
-                if r.submit_ns == 0 || r.span.contains(&0) || benefit <= price {
-                    break;
-                }
-                mask = next;
-                cost = quotation;
-            }
+                .saturating_add(publication)
+                .saturating_add(r.submit_ns);
             let (gain, charge) = delivery_offer(r.span, r.downside_ns, after_inspect, cost, review);
+            let approved = r.submit_ns != 0
+                && !r.span.contains(&0)
+                && profile_worthwhile((gain, charge), direct);
+            let mask = if approved { mode.bit() } else { 0 };
             self.registers.setup_offer = Some(serde_json::json!({
                 "scope":"profile_then_compare", "control_ns":r.span,
                 "source":r.source, "deployment_review_ns":review,"downside_ns":r.downside_ns,
                 "completion_lag_tiles":lag, "observation_ns":per_observation,
                 "max_submission_per_kernel_ns":r.submit_ns,
                 "unseen_kernels":unseen.len(), "requested_mask":mask,
+                "publication_ns":publication, "immediate_offer_ns":direct,
                 "additional_kernels":mask.count_ones(),
                 "deployable_full_tiles":after_inspect,"expected_gain_ns":gain,
                 "expected_charge_ns":charge,"approved":mask != 0,
@@ -694,14 +697,12 @@ impl Delivery {
             if mask != 0 {
                 r.inspect_mask = mask;
                 r.phase = Phase::Control;
+                return;
             }
-            return;
         }
-        let Some((candidate, extra)) = candidate else {
+        let (Some((candidate, _)), Some((gain, charge))) = (candidate, direct) else {
             return;
         };
-        let cost = clocks.saturating_add(extra);
-        let (gain, charge) = delivery_offer(r.span, r.downside_ns, deploy, cost, review);
         let approved = !r.span.contains(&0) && gain > charge;
         self.offer = Some(serde_json::json!({
             "model": "empirical_service_endpoints", "control_ns": r.span,
@@ -851,27 +852,6 @@ pub(super) struct Dispatch {
 
 fn elapsed(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
-fn delivery_offer(
-    pair: [u64; SUPPORT],
-    downside: u64,
-    deploy: u64,
-    charge: u64,
-    review: u64,
-) -> (f64, f64) {
-    let (gain, base) = offer(pair, deploy, charge);
-    // Each B trial has a one-in-four adverse mixed outcome under
-    // this empirical model. Replace the symmetric gap by the measured
-    // downside when the two metrics or row counts differ.
-    let extra = downside.saturating_sub(pair[0].abs_diff(pair[1])) as f64 / SUPPORT as f64;
-    // In the same two-endpoint sensitivity model, only the strict
-    // win in both orders deploys the new monitoring work.
-    let outcomes = (SUPPORT + 1) as f64;
-    (
-        gain,
-        base + extra + deploy as f64 * review as f64 / (outcomes * outcomes),
-    )
 }
 
 impl Geometry {
@@ -1489,11 +1469,11 @@ mod tests {
         d.round.inspect(profiles, 50);
         d.propose(99, true);
         assert!(d.round.phase == Phase::Cross && d.round.challenger == first);
-        // New unissued work and timings can pay for both deferred profiles.
+        // Reprice the best remaining query without spending its benefit twice.
         d.round.span = [100, 154];
         d.propose(95, true);
         assert!(d.round.phase == Phase::Control);
-        assert_eq!(d.round.inspect_mask.count_ones(), 2);
+        assert_eq!(d.round.inspect_mask.count_ones(), 1);
         assert_eq!(d.round.inspect_mask & first.bit(), 0);
 
         // Legacy launchers must price a cold submission too.
