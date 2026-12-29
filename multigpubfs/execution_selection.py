@@ -7607,6 +7607,11 @@ def _final_replay_prices(order, attempts, reusable, groups, matched):
     never a price sample for another arm. Unknowns require residual time.
     """
     direct, shared, censored = {}, {}, {}
+    # A launcher without placement/path overrides has one session-wide
+    # startup context. Never pool missing keys in a partitioned session.
+    if not groups:
+        groups = dict.fromkeys(order, "session")
+        groups.update(dict.fromkeys((row["candidate"] for row in attempts), "session"))
     groups = {k: (v[0], tuple(v[1])) if isinstance(v, (tuple, list)) and len(v) == 2
               and isinstance(v[1], (tuple, list)) else v for k, v in (groups or {}).items()}
     for row in attempts:
@@ -8692,7 +8697,8 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 if key in final_order and len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
     available = max(0., deadline - monotonic())
     prices = _final_replay_prices(final_order, screening["attempts"], reusable,
-                                  getattr(launch, "cost_groups", None), screening.get("matched_layer_sizes"))
+                                  getattr(launch, "cost_groups", None) or getattr(launch, "launch_paths", None),
+                                  screening.get("matched_layer_sizes"))
     slots = _replay_slots(final_order, reusable, prices, available)
 
     def fits(group):
@@ -8731,7 +8737,11 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                     and not any(k in group for group in dependencies.values())]
         # Score the complete optional queue before allocating measured slots.
         # _compare_execution still enforces the actual remaining deadline.
-        slot = available / slots if slots else 0.
+        # A single optional intervention competes with doing nothing
+        # after the reference and its controls, not all other challengers
+        # launched simultaneously.
+        reserved = fsum(prices.get(k, 0.) for k in protected - reusable)
+        slot = max(0., available - reserved) if slots else 0.
         scores = rank_challengers(screening["attempts"], winner, optional,
                                   screening.get("matched_layer_sizes"), slot,
                                   domain=domain_floor)
