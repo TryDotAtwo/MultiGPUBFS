@@ -835,7 +835,10 @@ class Cluster:
             inventory = self.store.get(label, **wait)
             return inventory
 
-        if job.get("consider_projection") and network and automatic_execution:
+        discovery = preflight.get("profile_discovery")
+        if discovery is not None and not discovery["matched"]:
+            registry = None
+        if job.get("consider_projection") and registry is None and network and automatic_execution:
             # The original matrix width conservatively covers archive storage.
             # Reuse the ordinary collective and keep the decoder on rank zero.
             load_inventory()
@@ -880,9 +883,6 @@ class Cluster:
             )
 
         recipe = expected = None
-        discovery = preflight.get("profile_discovery")
-        if discovery is not None and not discovery["matched"]:
-            registry = None
         if registry is not None and network:
             from .process_control import ProfileBudgetExpired, profile_budget, profile_response_timeout
             from .profile_selection import (RegistryCatalogError, RegistryRecipe, cluster_hardware, cluster_rank_hardware,
@@ -2412,7 +2412,7 @@ class Cluster:
             registry = registry_source(session._profile_registry, session._profile_registry_sha256, os.environ)
             if registry is not None:
                 job["profile_registry"] = registry
-        if (_choose_projection is not None and "profile_registry" not in job
+        if (_choose_projection is not None
                 and (self.placement.world == 1 or self.placement.packet_port is not None)):
             job["consider_projection"] = True
             report = self._dispatch(job, output, choose_projection=_choose_projection)
