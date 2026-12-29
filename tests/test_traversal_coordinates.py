@@ -309,3 +309,18 @@ def test_session_certifies_projected_matrix_once(tmp_path, monkeypatch):
         assert result.report["graph_digest"] == graph.digest()
         assert result.report["devices"] == []
         assert list(result.get_layer(result.completed_depth)[0]) == list(layers[-1][0])
+
+
+def test_large_lift_orbit_proof_without_enumeration():
+    from pathlib import Path
+    from runpy import run_path
+    fixture = run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/portability/observe.py"))
+    graph, facts = fixture["lifted_flag_problem"]()
+    bounds = {}
+    native, proof = compile_traversal_coordinates(
+        graph, preset="balanced", env={}, certify_projection=lambda _: False, orbit_bounds=bounds)
+    assert native is graph and proof is None
+    _, _, canonical, order, _ = fixture["independent_oracle"]("lifted", facts)
+    assert bounds["certified_reachable_states"] == order
+    layers = graph.exact_layers(4)
+    fixture["verify"]("lifted", facts, list(map(len, layers)), False, dict(enumerate(layers)))

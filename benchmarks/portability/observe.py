@@ -62,6 +62,25 @@ def flag_problem(d=5, p=11):
     return graph, (d, p, forward, back)
 
 
+def lifted_flag_problem(d=4, p=41):
+    """Faithful graph lift with a dependent quadratic entry."""
+    from multigpubfs import GraphDefinition
+
+    n = d + 3
+    moves = []
+    for k in range(d - 1):
+        for sign in (1, -1):
+            g = identity(n)
+            g[k][k + 1] = sign % p
+            if k == 0:
+                # Represent addition of t on (x^2, x, 1).
+                g[d][d + 1] = 2 * sign % p
+                g[d][d + 2] = sign ** 2 % p
+                g[d + 1][d + 2] = sign % p
+            moves.append((flatten(g), p))
+    return GraphDefinition.matrix(n, n, moves, flatten(identity(n))), (d, p)
+
+
 def perm_problem(n):
     """A full rotation in both directions, a swap and a directed three-cycle."""
     from multigpubfs import GraphDefinition
@@ -96,7 +115,7 @@ def product_problem():
     return GraphDefinition.permutation(moves, root), widths
 
 
-PROBLEMS = {"flag": flag_problem, "flag6": lambda: flag_problem(6, 5), "perm": lambda: perm_problem(13),
+PROBLEMS = {"lifted": lifted_flag_problem, "flag": flag_problem, "flag6": lambda: flag_problem(6, 5), "perm": lambda: perm_problem(13),
             "wide": lambda: perm_problem(14), "product": product_problem}
 
 
@@ -123,6 +142,28 @@ def cayley_graph(definition):
 
 def independent_oracle(name, facts):
     """Independent elementary actions and orbit-size proofs, in original coordinates."""
+    if name == "lifted":
+        d, p = facts
+        # The first superdiagonal entry adds under multiplication. Its
+        # translation representation is a homomorphism, so projection
+        # onto the leading block preserves each individual labelled edge.
+        root, children, _, order, _ = independent_oracle("flag", (d, p, identity(d), identity(d)))
+
+        def canonical(x):
+            n = d + 3
+            require(len(x) == n*n and all(0 <= e < p for e in x), "BAD_LIFT_SAMPLE")
+            expected = identity(n)
+            for i in range(d):
+                for j in range(i + 1, d):
+                    expected[i][j] = x[i*n + j]
+            t = x[1]
+            expected[d][d+1:] = [(t + t) % p, t*t % p]
+            expected[d+1][d+2] = t
+            require(tuple(flatten(expected)) == tuple(x), "INVALID_DEPENDENT_BLOCK")
+            return tuple(v for row in expected[:d] for v in row[:d])
+
+        return root, children, canonical, order, "FAITHFUL_QUADRATIC_LIFT"
+
     if name in ("flag", "flag6"):
         d, p, forward, back = facts
 
