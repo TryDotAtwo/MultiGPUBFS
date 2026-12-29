@@ -1434,3 +1434,27 @@ def test_owner_continuation_reprices_after_matched_collective():
     assert result["owner_continuation"][-1]["value"]["observations"] == [0, 1, 2]
     assert not result["owner_continuation"][-1]["value"]["probe"]
     assert [a["layout"] for a in result["pilot_attempts"]] == ["cyclic", next_map]
+
+
+def test_owner_switch_charges_measured_startup_at_the_purchased_horizons():
+    from multigpubfs.owner_layout import owner_replay_value, select_measured_owner
+
+    def rows(scale):
+        return [dict(layer_sizes=[1, 10, 100, 1000, 10000], reason="PROFILE_LAYER_LIMIT",
+                     layer_seconds=[scale*x for x in (1, 10, 100, 1000)])]
+
+    base, trial = rows(1), rows(0.5)
+    receipt = dict(pilot_attempts=[dict(layout="cyclic", wall_seconds=1112)],
+                   forecasts=[dict(generator_support_bound=dict(reachable_states_upper_bound=1000000))])
+    price = receipt["owner_replay_value"] = owner_replay_value(base, receipt, 100000)
+    assert price["probe"]
+    # Slower on the prefix, faster on every forecast available at purchase.
+    option = "lex-rank-interval"
+    receipt["pilot_attempts"].append(dict(layout=option, wall_seconds=1200))
+    winner, evidence = select_measured_owner(base, trial, option, receipt)
+    assert winner == option and evidence["status"] == "OWNER_LAYOUT_REPLAY_FORECAST"
+    assert min(evidence["replay_margins_seconds"]) > 0
+    # An observed setup overrun can exhaust the entire predicted gain.
+    receipt["pilot_attempts"][1]["wall_seconds"] = max(
+        row["incumbent_seconds"] for row in price["replay_comparisons"])
+    assert select_measured_owner(base, trial, option, receipt)[0] == "cyclic"

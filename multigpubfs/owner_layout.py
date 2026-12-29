@@ -242,10 +242,34 @@ def select_measured_owner(baseline_reports, candidate_reports, option, receipt):
         wall = [row.get("wall_seconds") for row in attempts]
         if all(type(t) in (int, float) and isfinite(t) and t >= v for v, t in zip(totals, wall)):
             report["pilot_wall_seconds"] = totals = wall
-    if rates["improves"] and trial[-1] < base[-1] and totals[1] < totals[0]:
+    prefix_win = rates["improves"] and trial[-1] < base[-1] and totals[1] < totals[0]
+    baseline_win = (all(rates["before"][k] < rates["after"][k] for k in ("pooled", "reset"))
+                    and base[-1] < trial[-1] and totals[0] < totals[1])
+    price = receipt.get("owner_replay_value") or {}
+    comparisons = price.get("replay_comparisons")
+    if (comparisons and price.get("probe") and "pilot_wall_seconds" in report
+            and price["expanded"] == sum(sizes[:-1])
+            and baseline_reports[0]["reason"] == "PROFILE_LAYER_LIMIT"):
+        # Freeze the decision-time horizons and incumbent. When both observed
+        # paces coincide and overhead is as predicted, this is exactly the
+        # switch cutoff integrated in ownership_probe_value. Otherwise charge
+        # the measured wall and apply each pace to its own continuation.
+        split = price["split"]
+        if not 0 < trial[split] < trial[-1]:
+            return "cyclic", report
+        pace = dict(pooled=trial[-1] / price["expanded"],
+                    reset=(trial[-1] - trial[split]) / sum(sizes[split:-1]))
+        margins = [row["incumbent_seconds"] - (totals[1] + pace[row["model"]] * row["remaining"])
+                   for row in comparisons]
+        report["replay_margins_seconds"] = margins
+        if min(margins) > 0:
+            if not prefix_win:
+                return option, dict(report, status="OWNER_LAYOUT_REPLAY_FORECAST")
+        elif max(margins) >= 0 or not baseline_win:
+            return "cyclic", report
+    if prefix_win:
         return option, dict(report, status="OWNER_LAYOUT_MEASURED_PREFIX_WINNER")
-    if (all(rates["before"][k] < rates["after"][k] for k in ("pooled", "reset"))
-            and base[-1] < trial[-1] and totals[0] < totals[1]):
+    if baseline_win:
         return "cyclic", dict(report, status="OWNER_LAYOUT_BASELINE_FASTER")
     return "cyclic", report
 
@@ -518,14 +542,16 @@ def _continue_owner_trials(receipt, selected, reports, remaining, prepare_second
         prepare_seconds = max(prepare_seconds, preparation)
         attempts.append(attempt)
         rows.append(trial)
-        pair = dict(receipt, pilot_attempts=[attempts[0], attempt], proposed=option, measured=False)
+        pair = dict(receipt, pilot_attempts=[attempts[0], attempt], proposed=option, measured=False,
+                    owner_replay_value=price)
         winner, compared = select_measured_owner(rows[0], trial, option, pair)
         if not compared["measured"]:
             decision["stop"] = "UNMATCHED"
             break
-        if winner != "cyclic" and incumbent:
-            pair["pilot_attempts"] = [attempts[incumbent], attempt]
-            winner, _ = select_measured_owner(rows[incumbent], trial, option, pair)
+        if "replay_margins_seconds" not in compared:
+            decision["stop"] = "MISSING_REPLAY_MEASUREMENT"
+            break
+        decision["replay_margins_seconds"] = compared["replay_margins_seconds"]
         if winner != "cyclic":
             selected, receipt, incumbent = option, compared, len(rows) - 1
         decision["retained"] = selected

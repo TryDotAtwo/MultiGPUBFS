@@ -2676,7 +2676,8 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
                                            admitted_rotation=config.get('bitmap_rotation_rank'),
                                            require_generation=weighted_generation_requested(phase_env))
      if owner_selection is not None and owner_selection['status'] in (
-             'OWNER_LAYOUT_MEASURED_PREFIX_WINNER','OWNER_LAYOUT_BASELINE_FASTER','OWNER_LAYOUT_REUSED_MEASURED_PREFIX'):
+             'OWNER_LAYOUT_MEASURED_PREFIX_WINNER','OWNER_LAYOUT_BASELINE_FASTER','OWNER_LAYOUT_REUSED_MEASURED_PREFIX',
+             'OWNER_LAYOUT_REPLAY_FORECAST'):
       batches=[row.get('admitted_batch') for row in result['segment_memory_by_rank']]
       batch_matches=(matching_owner_geometry(owner_baseline,config) and batches==owner_selection['pilot_admitted_batches'])
       result['owner_layout_selection']=dict(owner_selection,production_matches_profile_batch=batch_matches)

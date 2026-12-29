@@ -932,7 +932,10 @@ def ownership_probe_value(observations, domain, budget, *, proofs=(), eligible=N
     cap = max(0., min(limit, *((costs[chosen] - overhead) / (expanded + n)
                               for n, costs in forecasts)))
     result.update(incumbent=data[chosen][0], incumbent_max_regret_seconds=regret(chosen),
-                  switch_pace_cutoff=cap)
+                  switch_pace_cutoff=cap,
+                  replay_comparisons=[dict(model=name, remaining=n, incumbent_seconds=costs[chosen])
+                                      for name, (n, costs) in zip(
+                                          (name for name in models for _ in work_models), forecasts, strict=True)])
     details = {}
     for name, rates in models.items():
         samples = [v for _, _, block in rates for v in block]
