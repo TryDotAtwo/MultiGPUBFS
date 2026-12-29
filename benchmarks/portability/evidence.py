@@ -3,7 +3,37 @@ import io
 import json
 import re
 import tarfile
+import sys
 from urllib.request import urlopen
+
+
+def rank_traffic(row):
+    # Segmented reports count submissions at the NCCL boundary. Metadata
+    # is already included. Never impute missing ranks or add payload again.
+    ranks = row.get("segment_memory_by_rank")
+    if not isinstance(ranks, list) or not ranks or not all(isinstance(r, dict) for r in ranks):
+        return {}
+    devices = row.get("devices")
+    widths = [row[k] for k in ("world", "selected_gpus") if row.get(k) is not None]
+    if isinstance(devices, list):
+        widths.append(len(devices))
+    if not widths or any(type(w) is not int or w != len(ranks) for w in widths):
+        return {}
+    if any("rank" in r for r in ranks):
+        if (any(type(r.get("rank")) is not int for r in ranks)
+                or sorted(r["rank"] for r in ranks) != list(range(len(ranks)))):
+            return {}
+        ranks = sorted(ranks, key=lambda r: r["rank"])
+    out = {"executed_ranks": len(ranks)}
+    out["transfer_scope"] = [rank.get("remote_payload_transfers_scope") for rank in ranks]
+    for field in ("remote_submitted_nccl_bytes", "remote_submitted_nccl_metadata_bytes",
+                  "remote_candidate_payload_bytes", "remote_records_sent", "remote_nccl_send_calls", "peak_live_rows"):
+        values = [rank.get(field) for rank in ranks]
+        if all(type(n) is int and n >= 0 for n in values):
+            out[field + "_by_rank"] = values
+    if "remote_submitted_nccl_bytes_by_rank" in out:
+        out["nccl_submitted_bytes"] = sum(out["remote_submitted_nccl_bytes_by_rank"])
+    return out
 
 
 def summarize(row):
@@ -13,19 +43,7 @@ def summarize(row):
     out = {k: row[k] for k in keys if k in row}
     out["cardinality_verified"] = (row.get("verification") or {}).get("cardinality_verified")
     out["peak_bytes"] = (row.get("peak") or {}).get("peak_bytes_by_rank")
-    # Segmented reports count submissions at the NCCL boundary. Metadata
-    # is already included. Never impute missing ranks or add payload again.
-    ranks = row.get("segment_memory_by_rank")
-    if isinstance(ranks, list) and ranks and len(ranks) == row.get("gpus") and all(
-            isinstance(rank, dict) for rank in ranks):
-        out["transfer_scope"] = [rank.get("remote_payload_transfers_scope") for rank in ranks]
-        for field in ("remote_submitted_nccl_bytes", "remote_submitted_nccl_metadata_bytes",
-                      "remote_candidate_payload_bytes", "remote_nccl_send_calls", "peak_live_rows"):
-            values = [rank.get(field) for rank in ranks]
-            if all(type(n) is int and n >= 0 for n in values):
-                out[field + "_by_rank"] = values
-        if "remote_submitted_nccl_bytes_by_rank" in out:
-            out["nccl_submitted_bytes"] = sum(out["remote_submitted_nccl_bytes_by_rank"])
+    out.update(rank_traffic(row))
     if all(row.get(k) is not None for k in ("observe_started_unix_ns", "bfs_start_s", "bfs_end_s")):
         counters = {}
         for stamp, device, utilization, *_ in row.get("monitor", []):
@@ -59,6 +77,15 @@ def summarize(row):
 
 def main():
     dataset = "TryDotAtwo/MultiGPUBFS-results"
+    if sys.argv[1:]:
+        # Revisit selected immutable observations without downloading the dataset.
+        for item in sys.argv[1:]:
+            if not re.fullmatch(r"[0-9a-f]{40}/[0-9]+", item):
+                raise ValueError("expected revision/run")
+            revision, run = item.split("/")
+            path = f"runs/portability-{run}/observation.tar.gz"
+            read_archive(dataset, revision, path, run)
+        return
     with urlopen(f"https://huggingface.co/api/datasets/{dataset}") as response:
         index = json.load(response)
     revision = index["sha"]

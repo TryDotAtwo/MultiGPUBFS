@@ -4,6 +4,11 @@ import sys
 import tarfile
 from statistics import mean
 
+if __package__:
+    from .evidence import rank_traffic
+else:
+    from evidence import rank_traffic
+
 
 def emit(key, record):
     print(key, json.dumps(record, separators=(",", ":"), ensure_ascii=True, allow_nan=False))
@@ -46,7 +51,7 @@ def summarize(path):
                     "segment_memory_by_rank", "segment_memory", "layer_seconds", "layer_committed_seconds",
                     "autotune", "capacity_recovery", "owner_layout_selection", "transport_selection",
                     "rank_layout", "live_decision", "session_policy"}
-            emit("OBSERVED", {k: v for k, v in row.items() if k not in bulk})
+            emit("OBSERVED", {**{k: v for k, v in row.items() if k not in bulk}, **rank_traffic(row)})
             if "monitor" in row:
                 emit("GPU_DURING_CALL", counters(row))
             # Keep construction, admission and execution distinct. Only
