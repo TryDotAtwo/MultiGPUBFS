@@ -4528,7 +4528,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if forecast is None and candidate in basis_leaves and resident_control is None:
                     proposal = (recipes.get(candidate) or {}).get("coordinate_proposal") or {}
                     price = _basis_replay_value(candidate, basis_leaves[candidate], proposal, reports, stamps,
-                                                dense_domains, phase_end - now)
+                                                dense_domains, phase_end - now, recipes=recipes)
                     if price:
                         evidence.setdefault("basis_replay_values", {})[candidate] = price
                         if not price["probe"]:
@@ -7130,7 +7130,7 @@ def _owner_replay_value(candidate, control, rows, stamps, domains, budget):
     return ownership_probe_value(samples, min(domain, target), budget, proofs=(rows[k] for k, *_ in samples))
 
 
-def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget):
+def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget, *, recipes=None):
     """Price a fresh, optional equal-work layout against a real control.
 
     Use only committed observations from this comparison. A control for
@@ -7138,7 +7138,7 @@ def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget):
     path is not a prior speed measurement. Lack of a price leaves that
     decision to the normal comparison policy.
     """
-    if not proposal.get("construction") or proposal.get("owner_reassignment_possible"):
+    if not proposal.get("construction"):
         return None
     anchor = rows.get(control) or {}
     domain = domains.get(key)
@@ -7149,6 +7149,44 @@ def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget):
                                            "external_trial_failure", "admission"))
             or not _seconds(anchor.get("wall_seconds")) or control not in stamps):
         return None
+    if proposal.get("owner_reassignment_possible"):
+        # This is a joint change of coordinates and routing. A same-owner
+        # timing model cannot price it. Use whole observed effective rates
+        # only within this control's layout family and launch geometry.
+        from .pilot_value import ownership_probe_value
+        from .resident_route import _replay_bounds
+
+        recipes = recipes or {}
+        recipe = recipes.get(key) or {}
+        sizes = anchor.get("layer_sizes")
+        if (not sizes or not recipe or DENSE_LAYOUT_CONTROLS.get(key) != control
+                or not anchor.get("rank_geometry") or not anchor.get("admitted_batches")
+                or not anchor.get("admitted_queue_capacities") or not anchor.get("pilot_launch_mode")):
+            return None
+        bounds = _replay_bounds(proposal, sum(sizes[:-1]))
+        if not bounds:
+            return None
+        samples = [(control, sizes, stamps[control], anchor["wall_seconds"])]
+        for other, row in rows.items():
+            peer = recipes.get(other) or {}
+            if (other in (control, key) or DENSE_LAYOUT_CONTROLS.get(other) != control
+                    or domains.get(other) != domain or other not in stamps
+                    or not (peer.get("coordinate_proposal") or {}).get("owner_reassignment_possible")
+                    or any(peer.get(k) != recipe.get(k) for k in (
+                        "generation", "frontier_bits", "route_geometry", "logical_owners", "owner_layout"))
+                    or not _matched_rank_geometry(row, anchor)
+                    or any(row.get(k) != anchor.get(k) for k in (
+                        "scope", "reason", "layer_sizes", "pilot_launch_mode",
+                        "pilot_communicator_reused_by_rank", "admitted_batches"))
+                    or any(row.get(k) for k in ("comparison_excluded", "reused_full_pilot",
+                                               "capacity_stop", "external_trial_failure", "admission"))):
+                continue
+            samples.append((other, sizes, stamps[other], row.get("wall_seconds")))
+        price = ownership_probe_value(samples, domain, budget, proofs=(rows[name] for name, *_ in samples))
+        if not price:
+            return None
+        return dict(price, control=control, construction=proposal["construction"],
+                    assumption="JOINT_BASIS_OWNER_EXCHANGEABLE_EFFECTIVE_RATE", replay_cut_bounds=bounds)
     from .pilot_value import layout_probe_value
 
     price = layout_probe_value(anchor.get("layer_sizes"), stamps[control], domain,

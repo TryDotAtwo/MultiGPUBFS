@@ -7645,3 +7645,34 @@ def test_first_measured_exchange_can_precede_cold_baseline(monkeypatch):
             first_probe="fixed", pilot_depth=4, screen_width=2, adaptive_cold_screen=True,
             reference_prefix=dict(layer_sizes=[1], stop="LIMIT"))
     assert calls == ["fixed", "merged"]
+
+
+def test_joint_basis_ownership_prices_only_compatible_prefixes(monkeypatch):
+    from multigpubfs import execution_selection as selection
+
+    sizes = [1, 2, 100, 400, 10_000]
+    domain = 1 << 15
+    keys = ("control", "candidate", "peer", "other")
+    monkeypatch.setattr(selection, "DENSE_LAYOUT_CONTROLS", dict.fromkeys(keys[1:], "control"))
+    measure = dict(total=domain, exact=True, cut_envelope=((1, domain),))
+    proposal = dict(construction="interval_busiest", owner_reassignment_possible=True,
+                    basis_proof=dict(proposed_measure=measure))
+    recipes = {k: dict(coordinate_proposal=proposal, generation="direct") for k in keys[1:]}
+    rows = {k: dict(layer_sizes=sizes, wall_seconds=503., scope="MATCHED_PREFIX",
+                    reason="PROFILE_LAYER_LIMIT", certified_reachable_states=domain,
+                    rank_geometry=[dict(batch=32)], admitted_batches=[32], admitted_queue_capacities=[64],
+                    pilot_launch_mode="isolated") for k in ("control", "peer", "other")}
+    rows["other"]["admitted_batches"] = [16]
+    times = dict.fromkeys(rows, [0., 1., 3., 103., 503.])
+
+    def offer():
+        return selection._basis_replay_value("candidate", "control", proposal, rows, times,
+                                             dict.fromkeys(keys, domain), 50_000., recipes=recipes)
+
+    price = offer()
+    assert price["observations"] == ["control", "peer"] and price["probe"]
+    assert price["replay_cut_bounds"]["rank_cut"] == (503, 503)
+    rows["peer"]["wall_seconds"] = 50_000.
+    assert not offer()["probe"]
+    rows["peer"]["pilot_launch_mode"] = "resident"
+    assert offer()["observations"] == ["control"] and offer()["probe"]
