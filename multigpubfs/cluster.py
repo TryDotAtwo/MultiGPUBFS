@@ -840,7 +840,10 @@ class Cluster:
             # Reuse the ordinary collective and keep the decoder on rank zero.
             load_inventory()
             if rank == 0:
-                choice = job["choose_projection"](inventory, capabilities, env, selection_deadline)
+                choice = job["choose_projection"](
+                    inventory, capabilities, env, selection_deadline,
+                    topology=(preflight.get("interval_generation_same_host", False), rank_nodes),
+                )
                 decision = {}
                 if choice is not None:
                     projected, output = choice
@@ -2409,7 +2412,8 @@ class Cluster:
             registry = registry_source(session._profile_registry, session._profile_registry_sha256, os.environ)
             if registry is not None:
                 job["profile_registry"] = registry
-        if _choose_projection is not None and "profile_registry" not in job:
+        if (_choose_projection is not None and "profile_registry" not in job
+                and (self.placement.world == 1 or self.placement.packet_port is not None)):
             job["consider_projection"] = True
             report = self._dispatch(job, output, choose_projection=_choose_projection)
         else:

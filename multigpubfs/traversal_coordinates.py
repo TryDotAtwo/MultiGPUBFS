@@ -88,7 +88,7 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
     return native, proof
 
 
-def capacity_projection(candidate, inventory, capabilities, env, deadline, save_all_states):
+def capacity_projection(candidate, inventory, capabilities, env, deadline, save_all_states, *, topology=None):
     """Recover a dense option only when the three-plane affine hull cannot fit.
 
     A visited plane and two frontier planes need three uint64 words
@@ -105,7 +105,7 @@ def capacity_projection(candidate, inventory, capabilities, env, deadline, save_
         return False
     arm = automatic_affine_coordinates(
         native, "balanced", capabilities, env, {}, lambda: inventory, adapter="matrix",
-        compact_allowed=len(inventory) > 1, save_all_states=save_all_states, deadline=deadline,
+        compact_allowed=len(inventory) > 1, save_all_states=save_all_states, deadline=deadline, topology=topology,
     )
     return arm is not None and arm.rank_domain == proof["reachable_states"]
 

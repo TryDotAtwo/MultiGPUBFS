@@ -1303,12 +1303,12 @@ class BfsSession:
                 result = _traversal_result(public_graph, output, report, policy)
                 return replace(result, output=public_output) if coordinates is not None else result
 
-            def choose_projection(inventory, capabilities, env, cutoff):
+            def choose_projection(inventory, capabilities, env, cutoff, *, topology=None):
                 nonlocal graph, coordinates, output, release_publication_reserve
                 from .traversal_coordinates import capacity_projection
 
                 if capacity_projection(deferred_projection[0], inventory, capabilities, env,
-                                       cutoff, save_all_states):
+                                       cutoff, save_all_states, topology=topology):
                     graph, coordinates = deferred_projection[0]
                     orbit_bounds["graph_digest"] = graph.digest()
                     output, release_publication_reserve = pilot_scope.enter_context(projected_output(

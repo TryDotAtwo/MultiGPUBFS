@@ -1486,8 +1486,9 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
 
     port = _port()
     session_id = "geometry-challenger"
+    packet_port = port + 3 if live_accepts is True else None
     stores = [ControlStore("127.0.0.1", port, rank, session_id, 5) for rank in range(2)]
-    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, session_id),
+    peers = [Cluster(Placement(rank, rank, 2, "127.0.0.1", port, port + 1, port + 2, session_id, packet_port),
                      stores[rank], tmp_path) for rank in range(2)]
     if live_accepts is False:
         from concurrent.futures import ThreadPoolExecutor
@@ -1513,7 +1514,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
                 ([1, 1, 0, 0, 1, 0, 0, 0, 1], 4093),
                 ([1, 0, 0, 1, 1, 0, 0, 0, 1], 4093)], [1, 0, 0])
 
-            def choose(rows, features, env, cutoff):
+            def choose(rows, features, env, cutoff, *, topology):
                 assert current_thread() is coordinator and len(rows) == 2
                 assert features["segmented_network_agreement_v1"]
                 return graph, tmp_path / "walk"
