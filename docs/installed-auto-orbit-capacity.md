@@ -39,3 +39,32 @@ closed formula describes the distances. The rows above precede the change
 to retain this projection until live admission.
 
 [CPU contracts](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52445552389) cover the capacity boundary and the missing native capability case. GPU performance after this change remains unmeasured.
+
+## Installed dev116 with fixed production counts
+
+[Run 52448444257](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52448444257)
+used one installation on a host with eight RTX 3060 devices.
+[Archived observations](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/48e332f677270abdbd9a840a2df4f41979bb3904/runs/portability-52448444257/observation.tar.gz)
+record devices, rank plans and the coordinate certificate. The caller
+specified counts. The program selected the devices and representation.
+
+| CUDA ranks | API s | Selection s | Native BFS s | Simultaneous visible pool peak bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 0–2 | 163.77 | 34.08 | 96.64 | 6,682,312,704 |
+| 0–4 | 164.46 | 140.53 | 128.95 | 7,765,491,712 |
+
+Both runs projected 49 entries to 7 and 194,754,273,881 hull positions to
+4,750,104,241 reachable states. Every layer size from depth 0 through 60
+matched dev113. The independent oracle checked cardinality, a short prefix
+and 1,000 terminal samples per run. This evidence concerns layer counts
+and sampled states, not exhaustive validation of an archive.
+
+The three-rank isolated probe stopped at depth 26. Its largest layer
+required at least 554,613,780 hash rows across three planes against an
+optimistic ceiling of 550,956,333. Selection discarded the prefix and
+launched full production. At five ranks the isolated probe exhausted the
+graph and supplied the answer. Native BFS time there is already part of
+selection time. No full replay was charged. Neither decision certifies
+speed optimality. The published observation summaries do not give an
+aggregate traffic total. Timing differences between hosts cannot measure
+the isolated effect of projection.
