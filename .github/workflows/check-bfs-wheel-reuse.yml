@@ -21,11 +21,54 @@ jobs:
           from wheel_delta import encode, restore
           request = json.loads(Path(".github/bfs-wheel-reuse.json").read_text())
           print(case_plan(request))
-          base, _, _ = verified_wheel(request, Path("first"))
+          base, _, first = verified_wheel(request, Path("first"))
           item = request["next_revision"]
-          target, _, _ = verified_wheel(item, Path("second"))
+          target, _, second = verified_wheel(item, Path("second"))
+          if first["cuda_toolkit"] != second["cuda_toolkit"]:
+              raise ValueError("incompatible runtime")
           delta = Path("update.delta")
           delta.write_bytes(encode(base, target))
-          restore(Path("first/package") / request["wheel"], delta, Path(item["wheel"]), item["wheel_sha256"])
+          import os, subprocess, sys, time, runpy
+          from warm import bind
+          from importlib.metadata import version
+          folder = Path("first/package").resolve()
+          observer = Path("benchmarks/portability/worker.py").resolve()
+          plan = case_plan(request)
+          base_plan = {k: v for k, v in plan.items() if v["revision"] == "base"}
+          binding = dict(accept_update=True, cases=list(base_plan), case_plan=base_plan,
+                         source=request["source"], wheel_sha256=request["wheel_sha256"],
+                         stand=dict(gpus=request["gpus"]), seconds=60, auto_count=request.get("auto_count", False))
+          lease = int(os.environ["GITHUB_RUN_ID"])
+          updated = bind(binding, dict(request, lease_run=lease), lease)
+          cwd = Path.cwd()
+          os.chdir(folder)
+          Path("inputs.json").write_text(json.dumps(binding))
+          Path("update.delta").write_bytes((cwd/delta).read_bytes())
+          subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--no-index", request["wheel"]], check=True)
+          worker = runpy.run_path(str(observer))
+          worker["record"]("hardware", {})
+          worker["record"]("comparison", {k: {"status": "COMPLETE"} for k in base_plan})
+          def observe(key, row, end):
+              assert version("multigpubfs") == item["wheel"].split("-")[1]
+              row["installed"] = True
+          worker["resume"].__globals__["experiment"] = observe
+          worker["resume"](updated, time.time() + binding["seconds"])
+          assert json.loads(Path("evidence/comparison.json").read_text())[request["cases"][-1]]["installed"]
+          os.chdir(cwd)
           print("RESTORED", item["wheel_sha256"], "DELTA", delta.stat().st_size, "FULL", len(target))
+          if request.get("lease_run"):
+              import os
+              if type(request["lease_run"]) is not int or request["lease_run"] <= 0:
+                  raise ValueError("invalid lease")
+              Path("update.json").write_text(json.dumps(request))
+              with open(os.environ["GITHUB_ENV"], "a") as out:
+                  print("LEASE_RUN=" + str(request["lease_run"]), file=out)
           PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: env.LEASE_RUN != ''
+        with:
+          name: bfs-update-${{ env.LEASE_RUN }}
+          path: |
+            update.json
+            update.delta
+          if-no-files-found: error

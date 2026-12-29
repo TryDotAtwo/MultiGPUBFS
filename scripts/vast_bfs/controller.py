@@ -147,7 +147,7 @@ def connect(api, label, contract, offer, key, started, kill_at, limit, trace):
 
 
 def provision(api, label, stage, output, kill_at, limit, key, public, expires=None, *, download=None,
-              failed_machines=(), authorized_limit=MAX_RUN_USD):
+              failed_machines=(), authorized_limit=MAX_RUN_USD, updates=None):
     if not 0 < limit <= authorized_limit:
         raise ValueError("allocation outside the authorized trial")
     begin = int(time.time())
@@ -191,6 +191,13 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
         check_live(live, offer, horizon, limit)
         client.execute(stage, output / "paired.tgz", label, contract, kill_at, kill_at - FETCH, "gpu",
                        download=download)
+        if binding.get("accept_update") and updates is not None:
+            from warm import follow
+            try:
+                trace["followup"] = follow(updates, client, stage, output, label, binding, kill_at - FETCH)
+            except Exception as exc:
+                trace["followup"] = dict(status="BASE_PRESERVED", error=type(exc).__name__)
+            print("FOLLOWUP", json.dumps(trace["followup"]), flush=True)
     finally:
         identity = release(api, label, kill_at + RESERVE, contract=contract,
                            discovery_until=time.time() + OBSERVE_LATE_CREATE)
@@ -255,7 +262,7 @@ def main(command):
                       authorized_limit=(number(request["allocation_usd"])
                                         if os.environ.get("BFS_TICKET") == ".github/bfs-portability.json"
                                         else MAX_RUN_USD),
-                      download=lambda end: signed_input(gh, os.environ["INPUT_ARTIFACT"], end))
+                      updates=gh, download=lambda end: signed_input(gh, os.environ["INPUT_ARTIFACT"], end))
     elif command == "cleanup":
         # Backup for a killed controller. The independent watcher also
         # reconciles late visibility if the charge was not acknowledged.

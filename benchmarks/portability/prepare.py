@@ -140,6 +140,10 @@ def prepare(dest):
                     observer=env["GITHUB_SHA"], cases=req["cases"], case_plan=case_plan(req), stand=stand,
                     seconds=req["seconds"], image=image(), workload="portability",
                     driver_minimum=index["driver_minimum"])
+    if req.get("accept_update") is True:
+        if not req.get("package_run") or "next_revision" in req or "consumer" in req:
+            raise ValueError("late update requires one bundled base")
+        manifest["accept_update"] = True
     # A native cubin can run with CUDA minor compatibility. A deployment
     # experiment may explicitly require a driver covering the whole linked
     # runtime after a symbol lookup failed. Never change selector policy.
@@ -163,6 +167,8 @@ def prepare(dest):
         for name in ("worker.py", "observe.py"):
             tar.add(HERE / name, arcname=name, recursive=False)
         blobs = {wheel: raw}
+        if manifest.get("accept_update"):
+            tar.add(HERE / "wheel_delta.py", arcname="wheel_delta.py", recursive=False)
         if "next_revision" in req:
             from wheel_delta import encode
             item = req["next_revision"]

@@ -136,6 +136,42 @@ def check_consumer(end):
                 and "PRODUCT_PARTITION_PASS" in result.stdout.splitlines())
 
 
+def update_installation(machine, end):
+    from wheel_delta import restore
+    change = CONFIG["next_revision"]
+    original, = ROOT.glob("*.whl")
+    target = ROOT / change["wheel"]
+    since = time.time()
+    restore(original, ROOT / "update.delta", target, change["wheel_sha256"])
+    run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps",
+         "--force-reinstall", str(target)], end)
+    machine["update_seconds"] = time.time() - since
+    record("hardware", machine)
+
+
+def resume(binding, end):
+    """Consume one pre-authorized delta without repeating base jobs."""
+    if not CONFIG.get("accept_update") or CONFIG.get("next_revision"):
+        raise ValueError("not a reusable installation")
+    saved = json.loads((OUT / "comparison.json").read_text())
+    machine = json.loads((OUT / "hardware.json").read_text())
+    if set(saved) != set(CONFIG["cases"]) or any(
+            row.get("status") not in ("COMPLETE", "INCOMPLETE") for row in saved.values()):
+        raise ValueError("incomplete base")
+    pending = [key for key in binding["cases"] if key not in saved]
+    CONFIG.update(binding)
+    update_installation(machine, end)
+    record("source", CONFIG)
+    for key in pending:
+        row = dict(CONFIG["case_plan"][key], observation_id=key, status="INTERRUPTED")
+        row.update(source=CONFIG["next_revision"]["source"],
+                   wheel_sha256=CONFIG["next_revision"]["wheel_sha256"])
+        saved[key] = row
+        record("comparison", saved)
+        experiment(key, row, min(end, time.time() + CONFIG["seconds"]))
+        record("comparison", saved)
+
+
 def main(mode, end):
     assert mode == "gpu"
     record("status", dict(phase="start", mode=mode))
@@ -158,17 +194,8 @@ def main(mode, end):
         for index, case in enumerate(cases):
             revision = plan[case].get("revision", "base")
             if revision != active:
-                from wheel_delta import restore
                 stage = "update"
-                change = CONFIG["next_revision"]
-                original, = ROOT.glob("*.whl")
-                target = ROOT / change["wheel"]
-                since = time.time()
-                restore(original, ROOT / "update.delta", target, change["wheel_sha256"])
-                run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps",
-                     "--force-reinstall", str(target)], end)
-                machine["update_seconds"] = time.time() - since
-                record("hardware", machine)
+                update_installation(machine, end)
                 active = revision
             origin = CONFIG if active == "base" else CONFIG["next_revision"]
             result[case].update(source=origin["source"], wheel_sha256=origin["wheel_sha256"])
