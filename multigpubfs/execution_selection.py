@@ -4345,30 +4345,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         reports, stamps, screen_controls, portfolio_domain_floor, deadline - monotonic(),
                         programs=getattr(launch, "placement_programs", None),
                         peer_snapshot=getattr(launch, "placement_peers", None),
+                        prices=evidence.setdefault("placement_prices", []),
+                        trial_limit=offer if opening_merge else None,
                         matched=reports[first_probe if opening_merge else base]["layer_sizes"])
                     if contrast_offer:
                         now = monotonic()
                         if not _charge_merge_search(contrast_offer, now - exchange_started):
                             stop = dict(reason="MERGE_SEARCH_BUDGET_SPENT", **contrast_offer)
                             contrast_offer = None
-                    if contrast_offer:
-                        from .experiment_design import placement_value
-                        source = contrast_offer["source"]
-                        cap = contrast_offer["budget_seconds"]
-                        if opening_merge and offer is not None:
-                            cap = min(cap, offer)
-                        value = placement_value(
-                            source, contrast_offer["candidate"], contrast_offer["proposed_owner_ends"],
-                            launch.cost_groups, launch.placement_sources, reports, stamps,
-                            reports[source]["fixed_domain"]["domain"], cap)
-                        if value is not None:
-                            evidence.setdefault("placement_prices", []).append(dict(
-                                candidate=contrast_offer["candidate"], **value))
-                            if not value["probe"]:
-                                contrast_offer = None
-                            else:
-                                contrast_offer.update(budget_seconds=value["budget_seconds"],
-                                                      target_rate="MATCHED_PLACEMENT_RATIO")
                     if contrast_offer:
                         candidate = contrast_offer["candidate"]
                         order.insert(index, order.pop(order.index(candidate, index)))
@@ -6387,7 +6371,7 @@ def _charge_merge_search(offer, elapsed):
 
 
 def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, controls, domain, seconds,
-                       *, programs=None, matched=None, peer_snapshot=None):
+                       *, programs=None, matched=None, peer_snapshot=None, prices=None, trial_limit=None):
     """Price a strict coarsening of a measured placement with positive traffic.
 
     No timing distribution is identified for a new worker set. Estimate only
@@ -6468,18 +6452,49 @@ def _exchange_contrast(pending, sources, groups, attempts, reports, stamps, cont
     if cap <= 0 or not isfinite(cap):
         return None
     before = tuple(reports[leader]["fixed_domain"]["owner_ends"])
-    ends, design = _merge_design(before, choices[leader], peer_bytes=reports[leader].get("peer_bytes"),
-                                 sent_bytes=reports[leader]["sent_bytes"],
-                                 last_peer_bytes=reports[leader].get("last_peer_bytes"))
-    witness = _staging_design(before, ends, witnesses[leader, ends], groups, reports[leader],
-                              design, peer_snapshot)
-    return dict(candidate=witness or choices[leader][ends][1], source=leader, budget_seconds=cap,
+    # Compare all supported interventions before collapsing equal cuts
+    # to a topology witness. Unobserved devices have no inferred rate.
+    from .experiment_design import placement_value
+    if trial_limit is not None:
+        cap = min(cap, trial_limit)
+    if cap <= 0:
+        return None
+    priced, cold = {}, {}
+    for ends in choices[leader]:
+        for retained, key in witnesses[leader, ends]:
+            value = (placement_value(leader, key, ends, groups, sources, reports, stamps,
+                                     reports[leader]["fixed_domain"]["domain"], cap)
+                     if len(eligible) >= 3 else None)
+            if value is None:
+                cold.setdefault(ends, []).append((retained, key))
+                continue
+            if prices is not None:
+                prices.append(dict(candidate=key, **value))
+            if value["probe"]:
+                priced[key] = (ends, value)
+    if priced:
+        candidate = max(priced, key=lambda k: priced[k][1]["net_range_seconds"][0])
+        ends, value = priced[candidate]
+        cap = value["budget_seconds"]
+        design = dict(model=value["model"], net_range_seconds=value["net_range_seconds"])
+        rate = "MATCHED_PLACEMENT_RATIO"
+    elif cold:
+        options = {ends: max(rows, key=lambda row: row[0]) for ends, rows in cold.items()}
+        ends, design = _merge_design(before, options, peer_bytes=reports[leader].get("peer_bytes"),
+                                     sent_bytes=reports[leader]["sent_bytes"],
+                                     last_peer_bytes=reports[leader].get("last_peer_bytes"))
+        witness = _staging_design(before, ends, cold[ends], groups, reports[leader], design, peer_snapshot)
+        candidate = witness or options[ends][1]
+        rate = "UNOBSERVED"
+    else:
+        return None
+    return dict(candidate=candidate, source=leader, budget_seconds=cap,
                 source_sent_bytes=reports[leader]["sent_bytes"], proposed_owner_ends=list(ends),
                 merge_design=design,
                 replay_seconds=low, remaining_inputs=replay.get("remaining_inputs"),
                 layer_model=replay.get("layer_model"),
                 replay_range_seconds=[low, high], replay_model=replay["model"],
-                model="CONDITIONAL_TWO_PREFIX_BREAK_EVEN", target_rate="UNOBSERVED")
+                model="CONDITIONAL_TWO_PREFIX_BREAK_EVEN", target_rate=rate)
 
 
 def _placement_window(base, candidate, attempted, controls, reports, seconds, *,

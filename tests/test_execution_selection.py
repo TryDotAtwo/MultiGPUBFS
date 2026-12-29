@@ -7580,3 +7580,25 @@ def test_triangular_orbit_can_span_the_hull_without_filling_it():
         cert["move_linear"].append(shear)
         cert["move_deltas"].append([0, 0, 0])
         assert triangular_orbit_size(cert) == prime**3
+
+
+def test_equal_logical_cuts_are_priced_before_device_selection(monkeypatch):
+    from multigpubfs import experiment_design
+    from multigpubfs.execution_selection import _exchange_contrast
+    source = dict(candidate="source", scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                  layer_sizes=[1, 3, 6], wall_seconds=5., orbit_execution={"devices": [7, 2]},
+                  fixed_domain={"domain": 10, "owner_ends": [5, 10]}, sent_bytes=12)
+    reports = {"source": source}
+    for k in ("left", "right"):
+        reports[k] = dict(source, candidate=k, wall_seconds=6., sent_bytes=0)
+    groups = {"one": ("library", (7,)), "other": ("library", (2,))}
+    prices = []
+    def quote(anchor, key, ends, *args):
+        gain = -1. if key == "one" else 1.
+        return dict(probe=gain > 0, model="fixture", budget_seconds=1., net_range_seconds=[gain, gain])
+    monkeypatch.setattr(experiment_design, "placement_value", quote)
+    offer = _exchange_contrast(
+        list(groups), dict.fromkeys(groups, "source"), groups, list(reports.values()), reports,
+        dict.fromkeys(reports, [0., 1., 4.]), {}, None, 20., prices=prices)
+    assert {v["candidate"] for v in prices} == set(groups)
+    assert offer["candidate"] == "other" and offer["budget_seconds"] == 1.
