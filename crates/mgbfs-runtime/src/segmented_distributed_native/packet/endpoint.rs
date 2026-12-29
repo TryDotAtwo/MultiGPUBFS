@@ -3,7 +3,8 @@
 //! No performance evidence crosses a range, retry or sender-filter trial.
 use super::{c_void, DenseProductRankArgs, Instant, Result, RouteTiming, Stream};
 use crate::segmented_strategy::endpoint_choice::{
-    choose_challenger, delivery_offer, passes, profile_worthwhile, widths, WidthRisk, CROSS, SUPPORT,
+    choose_challenger, delivery_offer, passes, profile_worthwhile, widths, WidthRisk, CROSS,
+    SUPPORT,
 };
 use crate::segmented_strategy::source_timing::{
     PacketId, Sample, SourcePhase, Stamp, Traffic, Window,
