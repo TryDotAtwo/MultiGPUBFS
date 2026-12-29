@@ -65,6 +65,33 @@ optimistic ceiling of 550,956,333. Selection discarded the prefix and
 launched full production. At five ranks the isolated probe exhausted the
 graph and supplied the answer. Native BFS time there is already part of
 selection time. No full replay was charged. Neither decision certifies
-speed optimality. The published observation summaries do not give an
-aggregate traffic total. Timing differences between hosts cannot measure
+speed optimality. Timing differences between hosts cannot measure
 the isolated effect of projection.
+
+## Rank traffic for the returned traversal
+
+[Readback from pinned archives](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52451612812)
+uses the executed world, selected count and device list where available.
+The requested width can differ from all three. Only complete sets of
+counters are summed. Submitted bytes already include metadata. They do
+not measure physical link traffic or include separate discarded probes.
+
+| Production ranks | Candidate records | Payload bytes | Metadata bytes | Submitted NCCL bytes | Largest rank submission |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 22,166,379,814 | 88,665,519,256 | 3,551,984 | 88,669,071,240 | 29,556,363,160 |
+| 5 | 24,467,004,032 | 97,868,016,128 | 7,102,552 | 97,875,118,680 | 19,575,025,880 |
+| 8 | 7,996,421,184 | 63,971,369,472 | 5,868,136 | 63,977,237,608 | 14,830,998,496 |
+
+The projected layouts sent four bytes per candidate against eight in
+the earlier run, but sent more records. Fewer total bytes did not imply
+balanced work. The eight-rank minimum was 1,514,748,624 bytes. Placement,
+width and representation all varied. These observations cannot rank two
+layouts on a new host or separate the cost of communication from compute.
+
+[Existing two-rank evidence](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52451546640)
+also covers a different matrix graph with 25,937,424,601 states and
+depth 23. Runs 52044083165 and 52082871453 both verified cardinality on
+devices 0 and 1. The latter reported 176.51 s API time, 77.44 s pilots,
+75,460,923,224 NCCL bytes and sampled peaks of 6,388,187,136 and
+6,378,487,808 bytes. These are historical package observations, not
+validation of later changes to the isolated checkpoint policy.
