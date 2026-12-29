@@ -116,6 +116,14 @@ def test_depth_purchase_prices_only_the_pending_dispatch_path():
     def price():
         return depth_purchase(rows, times, list(rows), ["new"], 100., launch_paths=paths)
     assert price()["price_seconds"] == 9.
+    rows["a"].update(certified_reachable_states=8, certified_layer_count=4)
+    decision = price()
+    assert decision["remaining_inputs"] == 5
+    assert decision["remaining_layers"] == 2
+    assert decision["input_scenarios"] == {"frontier": 4, "growth": 5, "box": 5}
+    rows["b"]["certified_reachable_states"] = 9
+    assert price() is None
+    del rows["b"]["certified_reachable_states"]
     paths["new"] = "one"
     assert price()["price_seconds"] == 1.
     paths["new"] = "unseen"

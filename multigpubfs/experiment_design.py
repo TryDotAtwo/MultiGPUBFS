@@ -366,32 +366,31 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
     exact = None
     remaining_layers = None
     layer_ceiling = None
-    if not fresh:
-        for _, row, _ in rows:
-            count = row.get("certified_reachable_states")
-            if count is None:
-                continue
-            if (type(count) is not int or count < expanded + frontier
-                    or domain is not None and count > domain
-                    or exact is not None and count != exact):
+    for _, row, _ in rows:
+        count = row.get("certified_reachable_states")
+        if count is None:
+            continue
+        if (type(count) is not int or count < expanded + frontier
+                or domain is not None and count > domain
+                or exact is not None and count != exact):
+            return None
+        exact = count
+        diameter = row.get("certified_diameter_bound")
+        if diameter is not None:
+            if type(diameter) is not int or diameter < depth + int(count > expanded+frontier):
                 return None
-            exact = count
-            diameter = row.get("certified_diameter_bound")
-            if diameter is not None:
-                if type(diameter) is not int or diameter < depth + int(count > expanded+frontier):
-                    return None
-                limit = diameter + 1 - depth
-                layer_ceiling = limit if layer_ceiling is None else min(layer_ceiling, limit)
-            layers = row.get("certified_layer_count")
-            if layers is not None:
-                if (type(layers) is not int or not 1 <= layers-depth <= count-expanded-frontier+1
-                        or (layers == depth+1) != (count == expanded+frontier)
-                        or remaining_layers is not None and layers-depth != remaining_layers):
-                    return None
-                remaining_layers = layers-depth
+            limit = diameter + 1 - depth
+            layer_ceiling = limit if layer_ceiling is None else min(layer_ceiling, limit)
+        layers = row.get("certified_layer_count")
+        if layers is not None:
+            if (type(layers) is not int or not 1 <= layers-depth <= count-expanded-frontier+1
+                    or (layers == depth+1) != (count == expanded+frontier)
+                    or remaining_layers is not None and layers-depth != remaining_layers):
+                return None
+            remaining_layers = layers-depth
     # A fully occupied certified rank space leaves no unseen vertex.
     # Collapse repeated, identical window forecasts to that exact case.
-    if not fresh and domain == expanded + frontier:
+    if (exact if exact is not None else domain) == expanded + frontier:
         if remaining_layers not in (None, 1):
             return None
         exact, remaining_layers = domain, 1
@@ -429,8 +428,11 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
     former, latest = sum(sizes[-1-2*half:-1-half]), sum(sizes[-1-half:-1])
     growth = max(frontier, (latest*latest + former-1)//former)
     horizons = {"frontier": frontier, "growth": growth}
-    if domain is not None:
-        horizons.update(growth=min(growth, domain-expanded), box=domain-expanded)
+    # Bound even the speculative scenarios by proven reachable work.
+    # The immediate frontier still prices the next observation alone.
+    ceiling = exact if exact is not None else domain
+    if ceiling is not None:
+        horizons.update(growth=min(growth, ceiling-expanded), box=ceiling-expanded)
     def forecast(states, levels, *, detailed=False):
         # A serial layer clock and an input-rate clock bracket nonnegative
         # mixtures at unchanged pace. Refit both after the phase boundary.
