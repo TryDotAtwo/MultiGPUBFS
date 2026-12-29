@@ -182,3 +182,29 @@ def test_full_domain_frontier_has_only_one_expansion_left():
     exact = price()
     assert inferred["replay_ranges_seconds"] == exact["replay_ranges_seconds"]
     assert inferred["replay_regret_seconds"] == exact["replay_regret_seconds"]
+
+
+def test_placement_ratio_requires_same_order_and_measured_storage_pair():
+    from multigpubfs.experiment_design import placement_value
+    groups = {k: ("library", (7, 2) if k in ("a", "b") else (7,)) for k in "abcd"}
+    reports = {}
+    stamps = {}
+    for k in "abc":
+        reports[k] = dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+            layer_sizes=[1, 4, 16, 64, 256], wall_seconds=4.,
+            fixed_domain=dict(owner_ends=[10] if k == "c" else [5, 10]),
+            orbit_execution=dict(devices=list(groups[k][1]), cuda_library_sha256="lib",
+                topspin_coordinates=[1, 0], topspin_rank_layout="permutations",
+                orbit_storage_bits_per_state=2 if k == "a" else 3))
+        stamps[k] = list(range(5))
+
+    def quote():
+        return placement_value("a", "d", [10], groups, {"c": "b", "d": "a"}, reports,
+                               stamps, 1 << 30, 100.)
+    reports["c"]["wall_seconds"] = 400.
+    assert not quote()["probe"]
+    reports["c"]["wall_seconds"] = .04
+    stamps["c"] = [i * .01 for i in range(5)]
+    assert quote()["probe"]
+    reports["b"]["orbit_execution"]["devices"].reverse()
+    assert quote() is None

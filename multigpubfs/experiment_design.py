@@ -271,22 +271,7 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
                     scenarios.append(dict(result, changed=[k for k, _, _ in change]))
         if not scenarios:
             continue
-        mixtures = []
-        for r in scenarios:
-            for phase in r["posteriors"].values():
-                paths = tuple(v for k, v in phase.items() if k.startswith("path_"))
-                mixtures.extend((paths, paths[-1:]))
-        cap = _purchase_window(None, budget, mixtures=mixtures)
-        net = []
-        for r in scenarios:
-            r["work_models"] = {}
-            for name, phase in r["posteriors"].items():
-                for scenario, model in phase.items():
-                    phase[scenario] = _value(*model, cap)
-                values = [v["net_seconds"] for k, v in phase.items() if k.startswith("path_")]
-                prices = dict(exchangeable=fsum(values)/len(values), recent=values[-1])
-                r["work_models"][name] = prices
-                net.extend(prices.values())
+        cap, net = _price_interventions(scenarios, budget)
         if arm in controls and min(net) <= 0:
             continue
         out[arm] = dict(model="MATCHED_FACTOR_POSTERIOR_V2", scope="CURRENT_CALL_ONLY",
@@ -294,6 +279,73 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
                         budget_seconds=cap, available_seconds=budget, net_range_seconds=[min(net), max(net)],
                         probe=min(net) > 0)
     return out
+
+
+def _price_interventions(scenarios, budget):
+    mixtures = []
+    for r in scenarios:
+        for phase in r["posteriors"].values():
+            paths = tuple(v for k, v in phase.items() if k.startswith("path_"))
+            mixtures.extend((paths, paths[-1:]))
+    cap = _purchase_window(None, budget, mixtures=mixtures)
+    net = []
+    for r in scenarios:
+        r["work_models"] = {}
+        for name, phase in r["posteriors"].items():
+            for scenario, model in phase.items():
+                phase[scenario] = _value(*model, cap)
+            values = [v["net_seconds"] for k, v in phase.items() if k.startswith("path_")]
+            prices = dict(exchangeable=fsum(values)/len(values), recent=values[-1])
+            r["work_models"][name] = prices
+            net.extend(prices.values())
+    return cap, net
+
+
+def placement_value(anchor, target, ends, groups, sources, reports, stamps, domain, budget):
+    """Price a repeated ordered placement change, conditional on storage context.
+
+    Require the same graph prefix, program coordinates and launch path.
+    Only storage varies between contexts. Never infer time from bytes.
+    """
+    def signature(k):
+        row = reports[k]
+        actual = row.get("orbit_execution") or {}
+        group = groups.get(k)
+        if (not group or not actual.get("cuda_library_sha256")
+                or tuple(actual.get("devices") or ()) != tuple(group[1])
+                or not actual.get("topspin_coordinates")
+                or actual.get("orbit_storage_bits_per_state") is None
+                or not _timed(row, stamps.get(k))):
+            return None
+        return (group[0], row.get("pilot_launch_mode"), row.get("layer_sizes"),
+                *(actual.get(f) for f in ("cuda_library_sha256", "topspin_rank_layout",
+                                          "topspin_coordinates", "rotation_direct_steps", "frontier_mode")))
+
+    sig = signature(anchor)
+    if not sig or target not in groups or groups[target][0] != sig[0]:
+        return None
+    def cuts(k):
+        return tuple((reports[k].get("fixed_domain") or {}).get("owner_ends") or ())
+    def bits(k):
+        return reports[k]["orbit_execution"]["orbit_storage_bits_per_state"]
+    peers = [k for k in reports if k != anchor and signature(k) == sig]
+    scenarios = []
+    for left in peers:
+        if groups[left] != groups[anchor] or cuts(left) != cuts(anchor) or bits(left) == bits(anchor):
+            continue
+        for right in peers:
+            if (groups[right] != groups[target] or cuts(right) != tuple(ends)
+                    or sources.get(left, left) != sources.get(right, right) or bits(left) != bits(right)):
+                continue
+            case = _forecasts(anchor, left, right, reports, stamps, domain, budget)
+            if case:
+                scenarios.append(case)
+    if not scenarios:
+        return None
+    cap, net = _price_interventions(scenarios, budget)
+    return dict(model="MATCHED_PLACEMENT_RATIO", calibration="CONDITIONAL_ON_STORAGE_CONTEXT",
+                support=scenarios, budget_seconds=cap, net_range_seconds=[min(net), max(net)],
+                probe=min(net) > 0)
 
 
 def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, launch_paths=None):

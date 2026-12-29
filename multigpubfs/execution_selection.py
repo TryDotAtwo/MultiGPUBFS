@@ -4352,6 +4352,24 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             stop = dict(reason="MERGE_SEARCH_BUDGET_SPENT", **contrast_offer)
                             contrast_offer = None
                     if contrast_offer:
+                        from .experiment_design import placement_value
+                        source = contrast_offer["source"]
+                        cap = contrast_offer["budget_seconds"]
+                        if opening_merge and offer is not None:
+                            cap = min(cap, offer)
+                        value = placement_value(
+                            source, contrast_offer["candidate"], contrast_offer["proposed_owner_ends"],
+                            launch.cost_groups, launch.placement_sources, reports, stamps,
+                            reports[source]["fixed_domain"]["domain"], cap)
+                        if value is not None:
+                            evidence.setdefault("placement_prices", []).append(dict(
+                                candidate=contrast_offer["candidate"], **value))
+                            if not value["probe"]:
+                                contrast_offer = None
+                            else:
+                                contrast_offer.update(budget_seconds=value["budget_seconds"],
+                                                      target_rate="MATCHED_PLACEMENT_RATIO")
+                    if contrast_offer:
                         candidate = contrast_offer["candidate"]
                         order.insert(index, order.pop(order.index(candidate, index)))
                         limit = contrast_offer["budget_seconds"]
