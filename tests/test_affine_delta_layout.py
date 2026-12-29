@@ -1217,3 +1217,31 @@ def test_joint_position_obstruction_before_dense_maps():
     # invisible on reachable states. Rejecting by component size loses it.
     graph = GraphDefinition.permutation([[1,2,3,4,5,0]], [0,1,0,1,0,1])
     assert _permutation_orbit_prime(graph, _Budget(None, None, None)) == 2
+
+
+def test_synchronized_orbit_composes_and_restores_from_json():
+    import json
+    from multigpubfs.traversal_coordinates import compile_traversal_coordinates
+    from multigpubfs.traversal_receipt import _restore_orbit_plan
+
+    graph = GraphDefinition.permutation([[1,2,3,0,4], [3,0,1,2,4]], [-7,42,911,2000,17])
+    base, sync = compile_traversal_coordinates(graph, preset="balanced", env={},
+                                               certify_projection=lambda _: False)
+    assert base.state_elements == 4 and sync["kind"] == "synchronized_permutation"
+    native, proof = compile_traversal_coordinates(graph, preset="balanced", env={},
+                                                  certify_projection=lambda _: True)
+    assert native.state_elements == 3 and proof["synchronized"] == sync
+    receipt = json.loads(json.dumps(proof))
+    plan = _restore_orbit_plan(graph, receipt)
+    assert plan.graph.digest() == native.digest()
+    assert native.exact_layer_sizes(4) == graph.exact_layer_sizes(4)
+    state = graph.start
+    for _ in range(4):
+        row = plan.encode(state)
+        assert plan.decode(row) == state
+        for j in range(graph.generator_count):
+            assert plan.decode(native.successor(row, j)) == graph.successor(state, j)
+        state = graph.successor(state, 0)
+    receipt["synchronized"]["constant_positions"][0][1] += 1
+    with pytest.raises(RuntimeError, match="STATE_ARCHIVE_COLUMN_CERTIFICATE"):
+        _restore_orbit_plan(graph, receipt)

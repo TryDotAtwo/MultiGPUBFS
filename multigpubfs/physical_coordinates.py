@@ -1233,8 +1233,22 @@ class ProjectedOrbitGraph:
     graph: object
     coordinates: object
     orbit: TriangularOrbitCodec
+    synchronized: dict | None = None
+
+    def compose_synchronized(self, proof):
+        if self.synchronized is not None or proof["native_graph_sha256"] != self.source_digest:
+            raise ValueError("ORBIT_SOURCE_MISMATCH")
+        return ProjectedOrbitGraph(proof["original_graph_sha256"], self.graph,
+                                   self.coordinates, self.orbit, proof)
 
     def encode(self, state):
+        if self.synchronized is not None:
+            from .synchronized_coordinates import restore_synchronized
+            proof = self.synchronized
+            reduced = [state[i] for i in proof["representative_positions"]]
+            if restore_synchronized(reduced, proof) != list(state):
+                raise ValueError("INVALID_SYNCHRONIZED_STATE")
+            state = reduced
         rank = self.orbit.encode(self.coordinates.encode_digits(state))
         digits = []
         for _ in self.orbit.witnesses:
@@ -1249,7 +1263,11 @@ class ProjectedOrbitGraph:
         if digits[-1] != 1:
             raise ValueError("ORBIT_HOMOGENEOUS_COORDINATE")
         rank = sum(x * p**i for i, x in enumerate(digits[:-1]))
-        return list(self.coordinates.decode_digits(self.orbit.decode(rank)))
+        row = list(self.coordinates.decode_digits(self.orbit.decode(rank)))
+        if self.synchronized is not None:
+            from .synchronized_coordinates import restore_synchronized
+            return restore_synchronized(row, self.synchronized)
+        return row
 
 
 def _permutation_orbit_prime(graph, budget):

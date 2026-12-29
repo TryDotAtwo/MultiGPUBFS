@@ -462,17 +462,33 @@ def _verified_locator(output, state_archive):
     return manifest
 
 
+def _restore_orbit_plan(original, supplied):
+    from .physical_coordinates import compile_projected_orbit_graph
+    from .traversal_coordinates import _OrbitProof
+
+    if isinstance(supplied, _OrbitProof):
+        plan = supplied.plan
+    else:
+        sync = supplied.get("synchronized") if isinstance(supplied, dict) else None
+        source = original
+        if sync is not None:
+            from .synchronized_coordinates import verified_synchronized_graph
+            source = verified_synchronized_graph(original, sync)
+            if source is None:
+                raise RuntimeError("STATE_ARCHIVE_COLUMN_CERTIFICATE")
+        plan = compile_projected_orbit_graph(source)
+        if plan is not None and sync is not None:
+            plan = plan.compose_synchronized(sync)
+    if plan is None or plan.source_digest != original.digest():
+        raise RuntimeError("STATE_ARCHIVE_COLUMN_CERTIFICATE")
+    return plan
+
+
 def _column_graph(original, manifest, *, decoders=None):
     """Certify the decoder once per layer, independent of the number of rows."""
     if manifest.get("state_encoding") == _ORBIT_ENCODING:
-        from .physical_coordinates import compile_projected_orbit_graph
         from .traversal_coordinates import _OrbitProof
-
-        supplied = manifest.get("coordinates")
-        plan = (supplied.plan if isinstance(supplied, _OrbitProof)
-                else compile_projected_orbit_graph(original))
-        if plan is None or plan.source_digest != original.digest():
-            raise RuntimeError("STATE_ARCHIVE_COLUMN_CERTIFICATE")
+        plan = _restore_orbit_plan(original, manifest.get("coordinates"))
         native, proof, encoding = plan.graph, _OrbitProof(plan), _ORBIT_ENCODING
         if decoders is not None:
             decoders.append(lambda row: tuple(plan.decode(row)))

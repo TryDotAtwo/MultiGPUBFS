@@ -27,6 +27,8 @@ class _OrbitProof(dict):
                          original_state_elements=len(plan.decode(plan.graph.start)),
                          native_state_elements=plan.graph.state_elements)
         self.plan = plan
+        if plan.synchronized is not None:
+            self["synchronized"] = plan.synchronized
         decoder = (plan.orbit.prime, plan.orbit.inverse, plan.orbit.witnesses,
                    plan.coordinates.origin, plan.coordinates.basis)
         self["decoder_sha256"] = sha256(json.dumps(decoder, separators=(",", ":")).encode()).hexdigest()
@@ -50,17 +52,20 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
         native, proof = compile_synchronized(graph, deadline=deadline)
     elif graph.action_kind == "matrix" and preset == "maxmemory":
         native, _, proof = compile_path_coordinates(graph, (), deadline=deadline)
-    if (graph.action_kind in ("permutation", "matrix") and proof is None
+    fallback = native, proof
+    if ((graph.action_kind == "permutation" or graph.action_kind == "matrix" and proof is None)
             and (preset == "maxmemory" or certify_projection is not None)
             and (deadline is None or monotonic() < deadline)):
         from .physical_coordinates import compile_projected_orbit_graph
         from .affine_coordinates import AffineBudgetExceeded
 
         try:
-            plan = compile_projected_orbit_graph(graph, deadline=deadline)
+            plan = compile_projected_orbit_graph(native, deadline=deadline)
         except AffineBudgetExceeded:
             plan = None
-        if plan is not None and plan.graph.state_elements < graph.state_elements:
+        if plan is not None and plan.graph.state_elements < native.state_elements:
+            if proof is not None:
+                plan = plan.compose_synchronized(proof)
             native, proof = plan.graph, _OrbitProof(plan)
     if proof is None or deadline is not None and monotonic() >= deadline:
         return graph, None
@@ -83,7 +88,7 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
         if not certify_projection(native):
             if deferred_projection is not None and proof["reachable_states"] < proof["hull_states"]:
                 deferred_projection.append((native, proof))
-            return graph, None
+            return fallback
     return native, proof
 
 
