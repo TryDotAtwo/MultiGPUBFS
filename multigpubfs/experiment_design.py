@@ -438,40 +438,21 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
     # Only a proof for this graph, never a capacity estimate, fixes the
     # number of inputs to a full traversal. Depth extensions still have to pay
     # for themselves on their own shorter observation horizon.
-    exact = None
-    remaining_layers = None
-    layer_ceiling = None
-    for _, row, _ in rows:
-        count = row.get("certified_reachable_states")
-        if count is None:
-            continue
-        if (type(count) is not int or count < expanded + frontier
-                or domain is not None and count > domain
-                or exact is not None and count != exact):
-            return None
-        exact = count
-        diameter = row.get("certified_diameter_bound")
-        if diameter is not None:
-            if type(diameter) is not int or diameter < depth + int(count > expanded+frontier):
-                return None
-            limit = diameter + 1 - depth
-            layer_ceiling = limit if layer_ceiling is None else min(layer_ceiling, limit)
-        layers = row.get("certified_layer_count")
-        if layers is not None:
-            if (type(layers) is not int or not 1 <= layers-depth <= count-expanded-frontier+1
-                    or (layers == depth+1) != (count == expanded+frontier)
-                    or remaining_layers is not None and layers-depth != remaining_layers):
-                return None
-            remaining_layers = layers-depth
-    # A fully occupied certified rank space leaves no unseen vertex.
-    # Collapse repeated, identical window forecasts to that exact case.
-    if (exact if exact is not None else domain) == expanded + frontier:
-        if remaining_layers not in (None, 1):
-            return None
-        exact, remaining_layers = domain, 1
-    if remaining_layers is not None and layer_ceiling is not None and remaining_layers > layer_ceiling:
+    from .pilot_value import _remaining_layer_limits, _layer_paths, production_work_samples
+
+    proofs = [row for _, row, _ in rows]
+    capacity = domain - expanded if domain is not None else float("inf")
+    work_paths = production_work_samples(sizes, domain, capacity, proofs)
+    if not work_paths:
         return None
-    remaining_inputs = None if exact is None else exact - expanded
+    layer_ceiling, remaining_layers = _remaining_layer_limits(depth, proofs)
+    remaining_inputs = work_paths.get("path_certified")
+    exact = None if remaining_inputs is None else expanded + remaining_inputs
+    if remaining_inputs == frontier:
+        remaining_layers = 1
+    layer_paths = _layer_paths(sizes, proofs, work_paths, capacity)
+    if not layer_paths:
+        return None
     # Contrasts need two disjoint durations. Split each clock at its
     # closest observable exposure midpoint, shared by all alternatives.
     cuts = [i for i in range(1, depth) if all(t[0] < t[i] < t[-1] for _, _, t in rows)]
@@ -481,21 +462,23 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
     input_cut = min(cuts, key=lambda i: abs(2*cumulative[i-1]-expanded))
     time_cut = min(cuts, key=lambda i: abs(2*i-depth))
     work = cumulative[input_cut-1], expanded-cumulative[input_cut-1]
-    wall = min(row["wall_seconds"] for _, row, _ in rows)
-    startup = min(row["wall_seconds"] - (t[-1]-t[0]) for _, row, t in rows)
     paths = launch_paths or {}
-    prices = {}
+    prices, setup = {}, {}
     for arm in fresh:
         path = paths.get(arm)
-        peers = [row["wall_seconds"] for key, row, _ in rows
-                 if path is not None and paths.get(key) == path]
+        peers = [(row["wall_seconds"], row["wall_seconds"] - (t[-1]-t[0]))
+                 for key, row, t in rows if not paths or path is not None and paths.get(key) == path]
         # No measured price for this launcher means no identified
         # opportunity cost. Do not transfer another launcher\'s rate.
         if paths and not peers:
             return None
-        prices[arm] = min(peers) if peers else wall
+        # One predictive atom per comparable launch. The cheapest wall
+        # alone would systematically underprice another observation.
+        prices[arm] = fsum(w for w, _ in peers) / len(peers)
+        setup[arm] = min(overhead for _, overhead in peers)
+    startup = min(setup.values(), default=0.)
     charge = fsum(prices.values())
-    if fresh and not (0 < charge < budget and 0 <= startup <= wall):
+    if fresh and not (0 < charge < budget and 0 <= startup <= charge):
         return None
     # Over an equal number of next commits, repeat the measured work
     # ratio. It is a scenario, not a claim that depth predicts progress.
@@ -558,29 +541,16 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
     replay_regret = {}
     replay_ranges = {}
     if productive or not fresh:
-        from .pilot_value import _remaining_work_samples
-
-        # Compare only observed production routes. Unknown programs have
-        # no inferred speed. Normalize prior windows to today's frontier.
-        # Each window has half+1 input layers, possibly shortened by the
-        # domain ceiling. A layer cannot consume more inputs than remain.
-        if remaining_layers is not None:
-            trajectories = [forecast(remaining_inputs, remaining_layers, detailed=True)]
-        elif remaining_inputs is None:
-            paths_work = _remaining_work_samples(sizes, domain-expanded if domain else float("inf"))
-            from .pilot_value import _layer_paths
-            levels = _layer_paths(sizes, [row for _, row, _ in rows], paths_work,
-                                  domain-expanded if domain else float("inf"))
-            if not levels:
-                return None
-            if len(levels) == 1:
-                levels *= len(paths_work)
-            trajectories = [forecast(states, steps, detailed=True)
-                            for states, steps in zip(paths_work.values(), levels, strict=True)]
-        else:
-            from .pilot_value import certified_input_layer_paths
-            trajectories = [forecast(remaining_inputs, levels, detailed=True)
-                            for levels in certified_input_layer_paths(sizes, remaining_inputs, layer_ceiling)]
+        # A known count can pair with several plausible layer paths,
+        # or known layers with several possible input counts. Otherwise
+        # preserve the common window origin of both predictions.
+        states = list(work_paths.values())
+        if len(states) == 1:
+            states *= len(layer_paths)
+        if len(layer_paths) == 1:
+            layer_paths *= len(states)
+        trajectories = [forecast(n, levels, detailed=True)
+                        for n, levels in zip(states, layer_paths, strict=True)]
         if not trajectories or any(sample is None for sample in trajectories):
             return None
         # Minimax regret over alternative conditional posterior means:
@@ -600,7 +570,7 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
                     "PRODUCTIVE_PROBE" if productive else "KEEP_SCREEN"),
                 controls=list(eligible), fresh=list(fresh), input_cut=input_cut, time_cut=time_cut, block_work=list(work),
                 input_scenarios=horizons, observed_setup_seconds=startup, price_seconds=charge,
-                launch_prices=prices, launch_paths={k: paths.get(k) for k in fresh},
+                launch_prices=prices, setup_by_candidate=setup, launch_paths={k: paths.get(k) for k in fresh},
                 budget_seconds=budget, forecasts=estimates, replay_regret_seconds=replay_regret,
                 replay_ranges_seconds=replay_ranges, remaining_inputs=remaining_inputs,
                 remaining_layers=remaining_layers, remaining_layer_ceiling=layer_ceiling,

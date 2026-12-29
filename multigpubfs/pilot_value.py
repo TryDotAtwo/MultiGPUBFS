@@ -313,7 +313,7 @@ def production_work_samples(sizes, domain, ceiling, rows):
         if inputs < minimum or ((levels or cap) == 1 and inputs != sizes[-1]):
             return {}
         return {"path_certified": inputs}
-    if (levels or cap) == 1:
+    if (levels or cap) == 1 or domain == sum(sizes):
         return {"path_certified": sizes[-1]}
     paths = _remaining_work_samples(sizes, ceiling, levels or cap)
     return {k: max(minimum, n) for k, n in paths.items()}

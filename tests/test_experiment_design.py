@@ -117,6 +117,10 @@ def test_depth_purchase_prices_only_the_pending_dispatch_path():
     def price():
         return depth_purchase(rows, times, list(rows), ["new"], 100., launch_paths=paths)
     assert price()["price_seconds"] == 9.
+    assert price()["observed_setup_seconds"] == 9. - .2
+    paths["a"] = "other"
+    assert price()["price_seconds"] == 5.
+    paths["a"] = "one"
     rows["a"].update(certified_reachable_states=9, certified_layer_count=4)
     decision = price()
     assert decision["remaining_inputs"] == 5
@@ -183,6 +187,18 @@ def test_full_domain_frontier_has_only_one_expansion_left():
     exact = price()
     assert inferred["replay_ranges_seconds"] == exact["replay_ranges_seconds"]
     assert inferred["replay_regret_seconds"] == exact["replay_regret_seconds"]
+    for domain in (None, sum(sizes) ** 2):
+        result = replay_choice(rows, times, list(rows), "a", 100., domain=domain)
+        assert result["remaining_inputs"] == sizes[-1]
+        assert result["replay_ranges_seconds"] == exact["replay_ranges_seconds"]
+        assert result["input_scenarios"]["box"] == sizes[-1]
+    del rows["a"]["certified_reachable_states"]
+    del rows["a"]["certified_layer_count"]
+    rows["b"]["certified_diameter_bound"] = len(sizes) - 1
+    bounded = replay_choice(rows, times, list(rows), "a", 100., domain=None)
+    assert bounded["replay_ranges_seconds"] == exact["replay_ranges_seconds"]
+    rows["a"]["certified_reachable_states"] = sum(sizes) + 1
+    assert replay_choice(rows, times, list(rows), "a", 100., domain=None) is None
 
 
 def test_placement_ratio_requires_same_order_and_measured_storage_pair():
