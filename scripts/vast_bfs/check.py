@@ -268,6 +268,17 @@ class Retention(unittest.TestCase):
         self.assertEqual(choice([(POLL, False)])["action"], "release")
 
 
+    def test_pending_build_conditioning(self):
+        from retention import pipeline, decide, POLL
+        restores = [(POLL, True), (POLL, False)]
+        builds = [(POLL, True), (2*POLL, False), (2*POLL, True)]
+        rows = pipeline(builds, restores, POLL)
+        assert rows == [(POLL, False), (POLL, False), (2*POLL, True), (2*POLL, False)]
+        assert decide(rows, 0, 2*POLL, 3*POLL, 1, 0)["action"] == "release"
+        ready = pipeline(builds[-1:], restores[:1], POLL)
+        assert decide(ready, 0, 2*POLL, 3*POLL, 1, 0)["action"] == "keep"
+        assert decide(ready, 0, POLL, 3*POLL, 1, 0)["action"] == "release"
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         exercise(sys.argv[1])
