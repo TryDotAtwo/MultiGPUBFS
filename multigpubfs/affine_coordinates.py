@@ -102,7 +102,36 @@ class _PermutationMap:
         return tuple(values[i] for i in self.sources)
 
 
+@dataclass(frozen=True)
+class _LeftMap:
+    """Implicit G tensor I for a row-major matrix state."""
+    rows: tuple
+    columns: int
+
+    def __len__(self):
+        return len(self.rows) * self.columns
+
+    def terms(self, index):
+        i, j = divmod(index, self.columns)
+        return ((k * self.columns + j, value) for k, value in enumerate(self.rows[i]) if value)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(len(self))))
+        row = [0] * len(self)
+        for k, value in self.terms(index):
+            row[k] = value
+        return tuple(row)
+
+    def apply(self, values, prime, budget):
+        budget.charge(len(self) * len(self.rows))
+        return tuple(sum(value * values[k] for k, value in self.terms(i)) % prime
+                     for i in range(len(self)))
+
+
 def _matvec(matrix, vector, prime, budget):
+    if type(matrix) is _LeftMap:
+        return matrix.apply(vector, prime, budget)
     if type(matrix) is _PermutationMap:
         budget.charge(len(vector))
         return matrix.gather(vector)
@@ -194,7 +223,17 @@ class AffineCoordinates:
         if (not isinstance(linear_maps, (tuple, list)) or not linear_maps
                 or not isinstance(translations, (tuple, list)) or len(translations) != len(linear_maps)):
             raise ValueError("AFFINE_GENERATOR_SHAPE")
-        if all(type(m) is _PermutationMap for m in linear_maps):
+        if all(type(m) is _LeftMap for m in linear_maps):
+            matrices = operators = tuple(linear_maps)
+            for matrix in matrices:
+                budget.charge(len(matrix.rows) ** 2)
+                if (type(matrix.columns) is not int or matrix.columns <= 0
+                        or type(matrix.rows) is not tuple or len(matrix) != width
+                        or any(type(row) is not tuple or len(row) != len(matrix.rows)
+                               or any(type(x) is not int or not 0 <= x < prime for x in row)
+                               for row in matrix.rows)):
+                    raise ValueError("AFFINE_GENERATOR_SHAPE")
+        elif all(type(m) is _PermutationMap for m in linear_maps):
             matrices = operators = tuple(linear_maps)
             _check_slots(width * len(matrices), budget)
             for matrix in matrices:
@@ -479,15 +518,16 @@ def compile_matrix_coordinates(graph, *, precompress=True, **limits):
         return None
     prime, action, start = validated
     rows, columns = action["rows"], action["cols"]
-    budget.charge(len(start) ** 2 * len(action["generators"]))
-    _check_map_storage(len(start), len(action["generators"]), budget)
+    _check_map_storage(rows, len(action["generators"]), budget)
     matrices = []
     for move in action["generators"]:
-        budget.charge(0)
+        budget.charge(rows * rows)
         coefficients = move["matrix"]
-        matrices.append(tuple(tuple(coefficients[(target // columns) * rows + source // columns] % prime
-                                    if target % columns == source % columns else 0
-                                    for source in range(len(start))) for target in range(len(start))))
+        block = tuple(tuple(x % prime for x in coefficients[i:i+rows])
+                      for i in range(0, rows * rows, rows))
+        # With one column G already is the ambient action; in particular
+        # retain the packed binary backend without creating identity blocks.
+        matrices.append(block if columns == 1 else _LeftMap(block, columns))
     return AffineCoordinates.compile(prime, matrices, [(0,) * len(start)] * len(matrices), start,
                                      labels=graph.generator_names, _budget=budget,
                                      adapter_kind="matrix-left-gx", **limits)

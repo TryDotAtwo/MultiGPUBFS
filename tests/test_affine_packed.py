@@ -897,3 +897,23 @@ def test_packed_modular_box_requires_the_cuda_residue_validator():
         chosen = {name: next(a for a in arms if a.recipe == plan)}
         catalog = TraversalCatalog.freeze(request, None, None, chosen, {}, portfolio=True, resources={}, context={})
         assert TraversalCatalog.receive(catalog.wire(), request, context={}).plans({})[3] == chosen
+
+
+@pytest.mark.parametrize("prime", [2, 3])
+def test_left_action_proof_keeps_columns_factored(monkeypatch, prime):
+    from multigpubfs.affine_coordinates import _LeftMap, _identity
+    from multigpubfs.physical_coordinates import certify_affine_basis
+
+    def forbidden(*args):
+        pytest.fail("materialized an ambient Kronecker row")
+
+    monkeypatch.setattr(_LeftMap, "__getitem__", forbidden)
+    graph = _wide_structural_matrix(prime)
+    source = compile_matrix_coordinates(graph, precompress=False, maximum_dimension=graph.state_elements)
+    assert source.domain == prime
+    proved = certify_affine_basis(source, _identity(len(source.basis)))
+    assert proved.M == source.M and proved.c == source.c
+    for j in range(graph.generator_count):
+        state = graph.successor(graph.start, j)
+        assert source.decode_digits(source.encode_digits(state)) == tuple(state)
+        assert source.encode_digits(state) == source.c[j]

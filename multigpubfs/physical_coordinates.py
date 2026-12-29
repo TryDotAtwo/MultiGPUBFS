@@ -12,7 +12,7 @@ from hashlib import sha256
 import json
 from math import isfinite
 
-from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _PermutationMap, _binary_pack, _identity, _vector
+from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _LeftMap, _PermutationMap, _binary_pack, _identity, _vector
 from .matrix_coordinates import _inverse, _product
 
 
@@ -88,7 +88,8 @@ def _binary_translation_deltas(source, transform, basis, budget):
     for linear, translation, delta in zip(source.linear_maps, source.translations, source.c, strict=True):
         # Scalar validation and Q c, then at most one packed XOR per coefficient.
         gather = type(linear) is _PermutationMap
-        budget.charge(rank * rank + ambient * words + (ambient if gather else ambient * ambient * (1 + words)))
+        terms = len(linear.rows) if type(linear) is _LeftMap else ambient
+        budget.charge(rank * rank + ambient * words + (ambient if gather else ambient * terms * (1 + words)))
         changed = _apply(transform, _vector(delta, rank, 2), 2)
         mask = _binary_pack(changed, budget)
         offsets = _vector(translation, ambient, 2)
@@ -98,9 +99,13 @@ def _binary_translation_deltas(source, transform, basis, budget):
                     raise ValueError("AFFINE_BASIS_ACTION_PROOF")
             deltas.append(changed)
             continue
-        for row, offset, target in zip(linear, offsets, rows, strict=True):
+        if len(linear) != ambient:
+            raise ValueError("AFFINE_BASIS_ACTION_PROOF")
+        for i, (offset, target) in enumerate(zip(offsets, rows, strict=True)):
             image = offset << rank
-            for index, coefficient in enumerate(_vector(row, ambient, 2)):
+            entries = (linear.terms(i) if type(linear) is _LeftMap else
+                       enumerate(_vector(linear[i], ambient, 2)))
+            for index, coefficient in entries:
                 if coefficient:
                     image ^= rows[index]
             if image != target ^ (((target & mask).bit_count() & 1) << rank):
@@ -138,6 +143,11 @@ def certify_affine_basis(source, transform, *, maximum_work=None, deadline=None,
             budget.charge(len(source.origin) * (1 + width))
             image = linear.gather(source.origin)
             moved_basis = linear.gather(basis)
+        elif type(linear) is _LeftMap:
+            image = linear.apply(source.origin, prime, budget)
+            budget.charge(len(linear) * len(linear.rows) * width)
+            moved_basis = tuple(tuple(sum(a * basis[k][j] for k, a in linear.terms(i)) % prime
+                                      for j in range(width)) for i in range(len(linear)))
         else:
             budget.charge(len(source.origin) ** 2)
             image = _apply(linear, source.origin, prime)
