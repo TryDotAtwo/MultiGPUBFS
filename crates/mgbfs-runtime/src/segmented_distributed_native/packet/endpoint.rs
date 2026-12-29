@@ -265,11 +265,12 @@ impl Widths {
     // supply is not a correctness exclusion.
     fn rank(&mut self, g: Geometry, parents: u32) {
         let mut choices = Vec::new();
-        let useful_warps = 1 + (parents - 1) / g.warp;
         for (i, &per_sm) in self.active.iter().enumerate() {
             let warps = i as u32 + 1;
             let t = warps * g.warp;
-            if per_sm == 0 || warps > useful_warps || t == g.compact {
+            // Idle lanes reduce useful supply below, but do not make a
+            // launch illegal. The compiled kernel's residency is decisive.
+            if per_sm == 0 || t == g.compact {
                 continue;
             }
             let blocks = (1 + (parents - 1) / t).min(g.max_grid);
@@ -333,13 +334,35 @@ impl Widths {
 }
 
 impl Round {
+    fn update_downside(&mut self, promoted: bool) {
+        if promoted {
+            self.loss_ns = 0;
+            self.loss_pairs = 0;
+        } else if !self.cross.contains(&0) {
+            let [a, b, c, d] = self.cross;
+            self.loss_ns += u128::from(b.saturating_sub(a)) + u128::from(c.saturating_sub(d));
+            self.loss_pairs += 1;
+        }
+    }
+
     fn propose(&mut self, available: u64, extra: u64) {
         self.phase = Phase::Fixed;
         self.issued = 0;
         let planned = CROSS.len() as u64;
         let deploy = available.saturating_sub(planned + extra);
         let cost = self.record_ns.saturating_mul(planned);
-        if passes(self.control, deploy, cost) {
+        // Two sensitivity models, no prior odds. The original endpoint
+        // model prices an unseen width. Under exchangeable paired losses
+        // against this incumbent, the Bayesian bootstrap predictive mean
+        // is the average positive loss per ABBA experiment. Use the larger
+        // risk, never add the same opportunity cost twice.
+        let (gain, _) = offer(self.control, deploy, cost);
+        let observed = if self.loss_pairs == 0 {
+            0.0
+        } else {
+            self.loss_ns as f64 / self.loss_pairs as f64
+        };
+        if passes(self.control, deploy, cost) && gain > cost as f64 + observed {
             if let Some(candidate) = self.widths.pending.pop() {
                 self.widths.challenger = candidate;
                 self.phase = Phase::Cross;
@@ -357,6 +380,8 @@ struct Round {
     cross: [u64; CROSS.len()],
     record_ns: u64,
     widths: Widths,
+    loss_ns: u128,
+    loss_pairs: u32,
     verify_selection: bool,
 }
 
@@ -1443,6 +1468,7 @@ impl Dispatch {
                 let other = r.widths.challenger;
                 r.widths.tested.push(other);
                 let selected = if chosen { other } else { old };
+                r.update_downside(chosen);
                 let evidence = serde_json::json!({
                     "scope": "same_rank_range_full_tiles",
                     "geometry": p.geometry.record(), "parents": parents,
@@ -1451,6 +1477,7 @@ impl Dispatch {
                     "remaining_unissued_full_tiles": available,
                     "incumbent": old, "challenger": other,
                     "tried_in_range": r.widths.tested, "blocks_per_sm_by_warps": r.widths.active,
+                    "paired_loss_ns": r.loss_ns as f64, "paired_loss_count": r.loss_pairs,
                     "chosen_threads": selected,
                     "chosen_blocks": (1 + (p.work - 1) / selected).min(p.geometry.max_grid),
                     "counting_partition": p.partitioned,
@@ -1590,6 +1617,33 @@ mod tests {
         round.propose(CROSS.len() as u64 + 1, 1);
         assert!(round.phase == Phase::Fixed);
         assert_eq!(round.widths.pending, [192, 128, 96]);
+    }
+
+    #[test]
+    fn measured_width_losses_can_stop_a_cross_and_expire_on_promotion() {
+        let g = Geometry {
+            sm: 2,
+            warp: 32,
+            max_grid: u32::MAX,
+            compact: 32,
+            ..Geometry::default()
+        };
+        let mut round = Round::default();
+        round.widths.active = vec![4, 2, 0, 1];
+        round.widths.rank(g, 1);
+        assert_eq!(round.widths.pending, [128, 64]);
+        round.control = [100, 118];
+        round.cross = [100, 200, 218, 118];
+        round.update_downside(false);
+        // One ns per deployable tile against two observed 100 ns losses.
+        let horizon = CROSS.len() as u64 + 200;
+        round.propose(horizon, 0);
+        assert!(round.phase == Phase::Fixed);
+        round.propose(horizon + 1, 0);
+        assert!(round.phase == Phase::Cross);
+        round.update_downside(true);
+        round.propose(horizon, 0);
+        assert_eq!(round.widths.challenger, 128);
     }
 
     #[test]
