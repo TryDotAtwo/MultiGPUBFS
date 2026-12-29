@@ -5,6 +5,15 @@
 pub(crate) const CROSS: [bool; 4] = [false, true, true, false];
 pub(crate) const SUPPORT: usize = 2;
 
+// Readiness and GPU controls use distinct tiles. Each tile advances the
+// BFS once. Even with zero lag and free instrumentation a crossover needs
+// a subsequent unreserved full tile to deploy the measured width.
+pub(crate) const WIDTH_OBSERVATIONS: u64 = (SUPPORT + SUPPORT + CROSS.len()) as u64;
+
+pub(crate) fn can_deploy_width(full: u64) -> bool {
+    full > WIDTH_OBSERVATIONS
+}
+
 // Exchangeable empirical timing sensitivity, applied separately to host
 // readiness and GPU time. Bootstrap the two observed endpoints. Each has
 // one observation, hence the slow fraction is Beta(1,1). In two new tiles
@@ -120,6 +129,13 @@ impl WidthRisk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_width_comparison_needs_work_after_both_orders() {
+        let measured = (SUPPORT + SUPPORT + CROSS.len()) as u64;
+        assert!(!can_deploy_width(measured));
+        assert!(can_deploy_width(measured + 1));
+    }
 
     #[test]
     fn profile_competes_with_current_delivery_and_stopping() {

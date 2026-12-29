@@ -3,8 +3,8 @@
 //! No performance evidence crosses a range, retry or sender-filter trial.
 use super::{c_void, DenseProductRankArgs, Instant, Result, RouteTiming, Stream};
 use crate::segmented_strategy::endpoint_choice::{
-    choose_challenger, delivery_offer, passes, profile_worthwhile, widths, WidthRisk, CROSS,
-    SUPPORT,
+    can_deploy_width, choose_challenger, delivery_offer, passes, profile_worthwhile, widths,
+    WidthRisk, CROSS, SUPPORT,
 };
 use crate::segmented_strategy::source_timing::{
     PacketId, Sample, SourcePhase, Stamp, Traffic, Window,
@@ -365,6 +365,7 @@ struct State {
     partition: PartitionStats,
     calls: std::collections::BTreeMap<u32, u64>,
     observed: u64,
+    short_ranges: u64,
     comparisons: u64,
     promotions: u64,
     restarts: u64,
@@ -1035,6 +1036,7 @@ impl Dispatch {
                 "hidden_or_unresolved":s.delivery.unresolved,
                 "phase_changes":s.delivery.changed_phase,
             },
+            "width_ranges_without_deployment": s.short_ranges,
             "gpu_observations": s.observed, "crossovers": s.comparisons,
             "promotions": s.promotions, "retries": s.restarts,
             "last_launch": s.last.record(), "last_comparison": s.decision,
@@ -1101,6 +1103,17 @@ impl Dispatch {
             && s.delivery.round.issued < SUPPORT;
         let (mode, calibration) = s.delivery.start(slot, eligible, calibration);
         let alternate = mode.alternate;
+        // Delivery calibration may have consumed the rest of the range.
+        // Decide here, using only full, unreserved work including this tile.
+        let short = !calibration
+            && full > 0
+            && s.round.phase == Phase::Host
+            && s.round.issued == 0
+            && !can_deploy_width(full);
+        if short {
+            s.round.phase = Phase::Fixed;
+            s.short_ranges += 1;
+        }
         let r = &s.round;
         let n = match r.phase {
             Phase::Host | Phase::Control => SUPPORT,
@@ -1290,6 +1303,12 @@ impl Dispatch {
         if schedule.threads != 0 && schedule.threads != geometry.threads {
             return Err("SEGMENT_PACKET_ENDPOINT_WIDTH_MISMATCH".into());
         }
+        if short {
+            // Publish the actual resource-derived control for the sender
+            // filter without collecting a table for an impossible trial.
+            s.round.widths.incumbent = geometry.threads;
+            s.round.widths.collected = true;
+        }
         let supplied = self.scheduled().then_some(schedule);
         s.round
             .widths
@@ -1354,7 +1373,8 @@ impl Dispatch {
             if i + 1 == SUPPORT {
                 let planned = (SUPPORT + CROSS.len()) as u64;
                 let deploy = available.saturating_sub(planned + 2 * extra);
-                r.phase = if passes(r.span, deploy, r.record_ns.saturating_mul(planned)) {
+                let legal = !r.widths.pending.is_empty();
+                r.phase = if legal && passes(r.span, deploy, r.record_ns.saturating_mul(planned)) {
                     Phase::Control
                 } else {
                     Phase::Fixed
