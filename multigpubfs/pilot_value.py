@@ -237,7 +237,7 @@ def certified_replay(sizes, depth, ceiling, leader, finalists, attempts, seconds
                 model="certified_suffix_ratio_v2", calibration="UNVERIFIED")
 
 
-def _remaining_work_samples(sizes, ceiling):
+def _remaining_work_samples(sizes, ceiling, layer_cap=None):
     """Replay observed frontier paths, normalized to today's pending wave.
 
     Use the same half-prefix transition span as the timing model. Under
@@ -248,6 +248,11 @@ def _remaining_work_samples(sizes, ceiling):
     before pricing, not the mean after pricing.
     """
     span = (len(sizes) - 1) // 2
+    if layer_cap is not None:
+        # One expansion is already committed to the pending frontier.
+        # Rebuild shorter observed windows, never retain inputs from
+        # layers ruled out by a graph certificate.
+        span = min(span, layer_cap - 1)
     total = sum(sizes[:span + 1])
     paths = {}
     for i in range(len(sizes) - span):
@@ -259,6 +264,25 @@ def _remaining_work_samples(sizes, ceiling):
     return paths
 
 
+def _remaining_layer_limits(depth, proofs):
+    level_cap = exact_levels = None
+    for proof in proofs:
+        diameter = proof.get("certified_diameter_bound")
+        count = proof.get("certified_layer_count")
+        if diameter is not None:
+            if type(diameter) is not int or diameter < depth:
+                return None
+            cap = diameter + 1 - depth
+            level_cap = cap if level_cap is None else min(level_cap, cap)
+        if count is not None:
+            if type(count) is not int or count <= depth or exact_levels not in (None, count-depth):
+                return None
+            exact_levels = count-depth
+    if exact_levels is not None and level_cap is not None and exact_levels > level_cap:
+        return None
+    return level_cap, exact_levels
+
+
 def production_work_samples(sizes, domain, ceiling, rows):
     """Remaining inputs for a full replay, separate from the trial length.
 
@@ -266,6 +290,14 @@ def production_work_samples(sizes, domain, ceiling, rows):
     physical layout. Never clip a proof to a speculative growth scenario.
     Incompatible evidence cannot justify a purchase.
     """
+    rows = tuple(rows)
+    limits = _remaining_layer_limits(len(sizes) - 1, rows)
+    if limits is None:
+        return {}
+    cap, levels = limits
+    minimum = sizes[-1] + (levels - 1 if levels is not None else 0)
+    if domain is not None and domain < sum(sizes[:-1]) + minimum:
+        return {}
     exact = None
     for row in rows:
         count = row.get("certified_reachable_states")
@@ -277,8 +309,14 @@ def production_work_samples(sizes, domain, ceiling, rows):
             return {}
         exact = count
     if exact is not None:
-        return {"path_certified": exact - sum(sizes[:-1])}
-    return _remaining_work_samples(sizes, ceiling)
+        inputs = exact - sum(sizes[:-1])
+        if inputs < minimum or ((levels or cap) == 1 and inputs != sizes[-1]):
+            return {}
+        return {"path_certified": inputs}
+    if (levels or cap) == 1:
+        return {"path_certified": sizes[-1]}
+    paths = _remaining_work_samples(sizes, ceiling, levels or cap)
+    return {k: max(minimum, n) for k, n in paths.items()}
 
 
 def certified_input_layer_paths(sizes, remaining_inputs, layer_ceiling):
@@ -304,19 +342,10 @@ def _layer_paths(matched, proofs, paths, ceiling):
     """Use identical graph evidence for queue ordering and wave purchase."""
     mid = (len(matched) - 1) // 2
     depth = len(matched) - 1
-    level_cap = exact_levels = None
-    for proof in proofs:
-        diameter = proof.get("certified_diameter_bound")
-        count = proof.get("certified_layer_count")
-        if diameter is not None:
-            if type(diameter) is not int or diameter < depth:
-                return None
-            cap = diameter + 1 - depth
-            level_cap = cap if level_cap is None else min(level_cap, cap)
-        if count is not None:
-            if type(count) is not int or count <= depth or exact_levels not in (None, count-depth):
-                return None
-            exact_levels = count-depth
+    limits = _remaining_layer_limits(depth, proofs)
+    if limits is None:
+        return None
+    level_cap, exact_levels = limits
     if "path_certified" in paths:
         ceiling = paths["path_certified"]
     if isfinite(ceiling):

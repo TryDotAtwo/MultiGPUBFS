@@ -73,6 +73,9 @@ def test_joint_next_wave_uses_single_known_input_and_prices_the_whole_contrast()
     # With the same clocks and allocation, a proof that the current
     # frontier covers the remaining states removes the speculative gain.
     anchor = screen["attempts"][0]
+    anchor["certified_diameter_bound"] = len(sizes) - 1
+    assert quote({}) is None
+    del anchor["certified_diameter_bound"]
     anchor["certified_reachable_states"] = sum(sizes)
     assert quote({}) is None
     anchor["certified_reachable_states"] = sum(sizes[:-1]) + 10**13
@@ -156,3 +159,25 @@ def test_shared_lease_preserves_each_public_observation(tmp_path, monkeypatch):
             tar.addfile(entry, io.BytesIO(data))
     collect(raw.getvalue(), tmp_path / "paired.tgz", "gpu", binding)
     assert set(json.loads((tmp_path / "paired.json").read_text())) == set(plan)
+
+
+def test_layer_evidence_survives_rounds_and_limits_work_before_pricing():
+    import pytest
+    from multigpubfs.execution_selection import _merge_graph_bounds, _check_graph_bounds
+    from multigpubfs.pilot_value import production_work_samples
+
+    sizes = [1, 2, 4, 8, 16]
+    inherited = dict(certified_diameter_bound=5, wall_seconds=8)
+    proof = _merge_graph_bounds(dict(certified_diameter_bound=8), inherited)
+    assert proof == {"certified_diameter_bound": 5}
+    # One pending wave and at most one more, not a three-wave replay.
+    paths = production_work_samples(sizes, None, float("inf"), iter([proof]))
+    assert set(paths.values()) == {16 + 32}
+    proof = _merge_graph_bounds(proof, dict(certified_layer_count=len(sizes)))
+    assert production_work_samples(sizes, None, float("inf"), [proof]) == {"path_certified": 16}
+    assert not production_work_samples(sizes, None, float("inf"),
+                                       [proof, dict(certified_reachable_states=sum(sizes)+1)])
+    with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_LAYER_BOUND"):
+        _check_graph_bounds(sizes + [1], False, proof)
+    with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_LAYER_BOUND"):
+        _check_graph_bounds(sizes[:-1], True, proof)

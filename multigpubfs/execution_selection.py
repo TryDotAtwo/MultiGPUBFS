@@ -434,10 +434,34 @@ def _check_prefix(sizes, complete, known, known_complete):
         raise RuntimeError("EXECUTION_PILOT_PREFIX_MISMATCH")
 
 
+def _merge_graph_bounds(current, inherited):
+    """Exact counts agree; independent diameter upper bounds intersect."""
+    merged = dict(current)
+    for key in ("certified_reachable_states", "certified_layer_count", "certified_diameter_bound"):
+        value = inherited.get(key)
+        if value is None:
+            continue
+        if type(value) is not int or value < int(key != "certified_diameter_bound"):
+            raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
+        if key == "certified_diameter_bound":
+            value = min(value, merged.get(key, value))
+        elif merged.get(key, value) != value:
+            raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
+        merged[key] = value
+    return merged
+
+
 def _check_graph_bounds(sizes, complete, proof):
     """A capacity estimate cannot certify the cardinality of a component."""
     count = proof.get("certified_reachable_states")
     diameter = proof.get("certified_diameter_bound")
+    layers = proof.get("certified_layer_count")
+    if layers is not None:
+        if (len(sizes) > layers or (complete and len(sizes) != layers)
+                or (diameter is not None and layers > diameter + 1)
+                or (count is not None and (count - sum(sizes) < layers - len(sizes)
+                    or (layers == len(sizes) and count != sum(sizes))))):
+            raise RuntimeError("INCONSISTENT_PREFIX_LAYER_BOUND")
     if count is not None:
         seen = sum(sizes)
         if seen > count or (complete and seen != count):
@@ -4170,13 +4194,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # The second round belongs to the same graph and start. Preserve
     # certified cardinality independently of its physical witness, never
     # a device price, allocation or extrapolated layer curve.
-    if inherited_bounds and "certified_reachable_states" in inherited_bounds:
+    if inherited_bounds:
         if "graph_digest" in inherited_bounds and inherited_bounds["graph_digest"] != graph.digest():
             raise RuntimeError("ORBIT_BOUNDS_GRAPH_MISMATCH")
-        count = inherited_bounds["certified_reachable_states"]
-        if count != work_proof.get("certified_reachable_states", count):
-            raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
-        work_proof["certified_reachable_states"] = count
+        work_proof = _merge_graph_bounds(work_proof, inherited_bounds)
+        _check_graph_bounds(known, cpu_full, work_proof)
         evidence["graph_bounds"] = dict(work_proof)
         evidence["reachability_source"] = ("ORBIT_ISOMORPHISM" if "graph_digest" in inherited_bounds else "SCREENING")
     affine_proof_pending = bool(recipes) and "certified_reachable_states" not in work_proof
