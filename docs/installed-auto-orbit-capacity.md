@@ -135,3 +135,32 @@ depths 0 through 4 and validity of 1,000 distinct late samples outside
 that prefix. The states-file digests differ. Only a sample of the 551,368
 terminal vertices was requested, so complete terminal-set equality and
 individual sampled distances remain unverified.
+
+## Installed dev118 with caller-ordered devices
+
+[Run 52477076085](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52477076085)
+used the [installed universal package](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52475580187)
+and CayleyPy 0.2.0 on two GTX 1660 SUPER GPUs. The caller opened a
+count-only session and passed device ordinals (1, 0) through NativeOptions.
+The observation hook and production report both returned (1, 0). Both
+ranks allocated traversal storage and sent records. The algorithm remained
+automatic and selected ranked_dense_affine_matrix_layout_interval_aggregate.
+
+The [HF observation](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/537712a61bcaa78c8d8cf5d271a7774c6a4ebb07/runs/portability-52477076085/observation.tar.gz)
+reports 53.28 s from observer start through the result, including 50.45 s
+inside the BFS API. The 38.46 s selection and 30.79 s native BFS timings
+overlap. Do not sum them. Provisioning and installation are outside this
+clock. Peak simultaneous sampled GPU memory was 3,498,573,824 bytes,
+including baseline. Ranks sent 231,577,923 and 231,439,999 records.
+Submitted NCCL bytes totalled 1,852,483,120 including metadata.
+
+The graph digest and all 61 layer sizes matched dev117. The frontier
+exhausted after 4,750,104,241 states. The independent check covered
+cardinality, depths 0 through 4 and 1,000 terminal samples. These are
+single-host counts, not a full state archive, a multi-node measurement,
+or a causal speed comparison across GPU types.
+
+[The preceding attempt](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52476246687)
+stopped before activation because the transport clock entered the native
+override namespace. The worker now consumes it before spawning the
+observer. No traversal on that host is included.
