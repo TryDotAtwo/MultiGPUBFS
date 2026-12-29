@@ -571,7 +571,7 @@ def measure(args):
                     cuda_library_sha256=report.get("cuda_library_sha256") or runtime.get("cuda_library_sha256"),
                     peak=peak, native_status=report["status"],
                     **{k: report[k] for k in (
-                        "reason", "setup_seconds", "bfs_seconds", "execution_selection", "launch_wall_seconds",
+                        "native_traversal_coordinates", "reason", "setup_seconds", "bfs_seconds", "execution_selection", "launch_wall_seconds",
                         "capacity_recovery", "rank_plans", "plan", "world", "owner_layout_selection",
                         "rank_layout", "owner_cuts", "segment_memory_by_rank", "segment_memory", "autotune",
                         "sent_bytes", "sent_messages", "peer_bytes", "layer_committed_seconds", "layer_seconds",

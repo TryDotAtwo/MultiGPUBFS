@@ -35,8 +35,8 @@ def case_plan(req):
         count = int(width) if sep else req["gpus"]
         if not 1 <= count <= req["gpus"] or (sep and str(count) != width):
             raise ValueError("invalid visible GPU count")
-        if sep and req.get("auto_count") is not True:
-            raise ValueError("a visibility experiment requires automatic GPU selection")
+        if sep and req.get("auto_count") is not True and req.get("fixed_counts") is not True:
+            raise ValueError("specify automatic visibility or fixed production counts")
         plan[key] = dict(case=name, gpus=count, revision="next" if key.endswith(":next") else "base")
     if len({(v["case"], v["gpus"], v["revision"]) for v in plan.values()}) != len(req["cases"]):
         raise ValueError("duplicate portability observation")
