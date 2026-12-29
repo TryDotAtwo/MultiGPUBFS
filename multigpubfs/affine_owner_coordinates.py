@@ -247,6 +247,66 @@ def _translation_routes(bias, p, world, budget):
     return rows
 
 
+def _floor_sum(n, modulus, a, b):
+    """Sum floor((a*i+b)/modulus) over 0 <= i < n by Euclidean reciprocity."""
+    total = 0
+    while True:
+        scale, a = divmod(a, modulus)
+        shift, b = divmod(b, modulus)
+        total += scale*n*(n-1)//2 + shift*n
+        n, b = divmod(a*n + b, modulus)
+        if not n:
+            return total
+        a, modulus = modulus, a
+
+
+def _digit_pairs(p, world, a, b, budget):
+    """Histogram of x mod world and ((a*x+b) mod p) mod world.
+
+    Write x=r+world*t and y=s+world*u. Then u=a*t+offset mod p.
+    The difference of two floors counts u below the size of fiber s.
+    A prime p larger than world makes the change of variables invertible.
+    """
+    inverse = pow(world, -1, p)
+    for r in range(world):
+        budget.charge(world)
+        n = (p-1-r)//world + 1
+        for s in range(world):
+            limit = (p-1-s)//world + 1
+            offset = ((a*r+b-s)*inverse) % p
+            count = _floor_sum(n, p, a, offset) - _floor_sum(n, p, a, offset-limit)
+            if count:
+                yield r, s, count
+
+
+def _separable_routes(matrix, bias, p, world, budget):
+    """Convolve one input/output pair per digit; a dropped input maps to zero."""
+    states = {(0, 0): 1}
+    for j, column in enumerate(zip(*matrix)):
+        outputs = [i for i, a in enumerate(column) if a]
+        if len(outputs) > 1:
+            # The pair marginals of a shared input do not determine its joint law.
+            return None
+        src = pow(p, j, world)
+        if outputs:
+            i, = outputs
+            dst, a, b = pow(p, i, world), column[i], bias[i]
+        else:
+            dst = a = b = 0
+        pairs = tuple(_digit_pairs(p, world, a, b, budget))
+        updated = Counter()
+        for (x, y), count in states.items():
+            budget.charge(len(pairs))
+            for r, s, n in pairs:
+                updated[(x + r*src) % world, (y + s*dst) % world] += count*n
+        states = updated
+    constant = sum(pow(p, i, world)*bias[i] for i, row in enumerate(matrix) if not any(row))
+    rows = {}
+    for (src, dst), count in states.items():
+        rows.setdefault((constant+dst-src) % world, [0]*world)[src] += count
+    return rows
+
+
 def _coupled_routes(matrix, bias, p, world, budget):
     """Eliminate input digits, retaining only unresolved output equations.
 
@@ -260,8 +320,10 @@ def _coupled_routes(matrix, bias, p, world, budget):
     constant = sum(weights[i]*bias[i] for i in range(width) if not support[i]) % world
     # For a coupled row the first input produces p distinct partial
     # sums. Separable actions do not have this lower bound.
-    if any(len(cols) > 1 for cols in support) and p > world**2:
-        return None
+    if p > world**2:
+        if any(len(cols) > 1 for cols in support):
+            return None
+        return _separable_routes(matrix, bias, p, world, budget)
     remaining = set(range(width))
     active = ()
     states = {(0, constant, ()): 1}

@@ -979,3 +979,24 @@ def test_cold_counts_launch_uses_only_a_certified_full_box_cut():
     bounds = recipes[interval]["coordinate_proposal"]["bounds"]
     measure = recipes[selected]["coordinate_proposal"]["basis_proof"]["proposed_measure"]
     assert max(*measure["by_source"], *measure["by_destination"]) * 2 < bounds["cyclic_crossings_lower"]
+
+
+def test_uneven_large_radix_and_singular_maps():
+    from types import SimpleNamespace
+    from multigpubfs.affine_owner_coordinates import cyclic_measure
+
+    # Enumerate the oracle only. The production path groups by residues.
+    p, world = 17, 3
+    chart = SimpleNamespace(prime=p, domain=p*p, M=(((0, 13), (7, 0)), ((0, 0), (9, 0))),
+                            c=((5, 12), (7, 4)))
+    result = cyclic_measure(chart, world)
+    send, receive = [0]*world, [0]*world
+    for x in range(chart.domain):
+        u, v = x % p, x // p
+        for y in ((13*v+5) % p + p*((7*u+12) % p), 7 + p*((9*u+4) % p)):
+            send[x % world] += x % world != y % world
+            receive[y % world] += x % world != y % world
+    assert result["by_source"] == tuple(send)
+    assert result["by_destination"] == tuple(receive)
+    chart.M, chart.c = (((1, 1), (0, 1)),), ((0, 0),)
+    assert cyclic_measure(chart, world) is None
