@@ -912,7 +912,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                *, dense_domains, dense_recipes=None, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
                                geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False,
-                               remote_control_seconds=0.0, counts_output=None, archive_output=None):
+                               remote_control_seconds=0.0, counts_output=None, archive_output=None, orbit_bounds=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, _direct_counts_arm,
                                       _retain_fixed_capacity, check_hash_dedup_receipt, choose_execution,
@@ -1251,6 +1251,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
             options = (dict(pull_cohort=schedule) if schedule else
                        dict(pilot_layer_sizes=certified_layers if depth is not None else None,
                             adaptive_layout_screen=retain_winner and preset == 'balanced'))
+            if orbit_bounds:
+                options["inherited_bounds" if schedule else "orbit_bounds"] = orbit_bounds
             if retain_counts:
                 options['capture_archive' if save_all_states else 'capture_counts'] = capture_counts
                 if retain_winner and preset == 'balanced' and not schedule:

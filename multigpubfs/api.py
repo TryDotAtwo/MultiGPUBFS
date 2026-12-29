@@ -1309,6 +1309,8 @@ class BfsSession:
                 if save_all_states:
                     settings["save_all_states"] = True
                 settings["_selection_deadline"] = selection_deadline if manual else registry_deadline
+                if orbit_bounds:
+                    settings["_orbit_bounds"] = orbit_bounds
                 report = cluster.traverse(self, graph, output, preset, max_seconds, **settings)
                 policy = {"preset": preset, "memory_backend": report["cluster_memory_backend"], "placement": "external_ranks"}
                 if "cluster_memory_selection_reason" in report:

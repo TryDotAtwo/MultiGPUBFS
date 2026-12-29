@@ -1476,6 +1476,8 @@ class Cluster:
                                 and "MGBFS_PROFILE_TERMINAL_EVIDENCE_DEPTH" not in env):
                             geometry_options = dict(geometry_options)
                             geometry_options["archive_output" if save_all_states else "counts_output"] = output
+                        if job.get("orbit_bounds"):
+                            geometry_options = dict(geometry_options, orbit_bounds=job["orbit_bounds"])
                         choice = profile_external_execution(
                             graph, native, arm_envs, preset, fallback, inventory, self, deadline,
                             dense_domains=dense_domains, dense_recipes=dense_recipes, candidates=candidates, excluded=excluded,
@@ -2363,11 +2365,13 @@ class Cluster:
         return self._dispatch(job, destination)
 
     def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False,
-                 orbit_request=None, _selection_deadline=None, _release_idle_traversal=False):
+                 orbit_request=None, _selection_deadline=None, _release_idle_traversal=False, _orbit_bounds=None):
         self._validate_session(session)
         job = {"mode": "traverse", "graph": graph.to_dict(), "executable": None if session._executable is None else str(session._executable),
                "tune": "off" if native_options or orbit_request is not None else session._tune, "max_seconds": max_seconds,
                "preset": preset, "native_options": native_options}
+        if _orbit_bounds:
+            job["orbit_bounds"] = _orbit_bounds
         if _release_idle_traversal:
             job["release_idle_traversal"] = True
         from .execution_selection import initial_selection_deadline

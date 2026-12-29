@@ -4063,6 +4063,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # certified cardinality independently of its physical witness, never
     # a device price, allocation or extrapolated layer curve.
     if inherited_bounds and "certified_reachable_states" in inherited_bounds:
+        if "graph_digest" in inherited_bounds and inherited_bounds["graph_digest"] != graph.digest():
+            raise RuntimeError("ORBIT_BOUNDS_GRAPH_MISMATCH")
         count = inherited_bounds["certified_reachable_states"]
         if count != work_proof.get("certified_reachable_states", count):
             raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
@@ -7857,8 +7859,6 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         first_probe = opening_probe
     else:
         opening_probe = None
-    if orbit_bounds and orbit_bounds.get("graph_digest") != graph.digest():
-        raise RuntimeError("ORBIT_BOUNDS_GRAPH_MISMATCH")
     options = dict(first_probe=first_probe, dense_domains=dense_domains, dense_recipes=dense_recipes,
                    inherited_bounds=orbit_bounds,
                    portfolio_domain_floor=domain_floor,
