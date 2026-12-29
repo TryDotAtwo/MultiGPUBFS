@@ -4475,12 +4475,14 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         from .experiment_design import depth_purchase
 
                         buy = depth_purchase(reports, stamps, anchors, fresh, deadline-now,
-                                             domain=portfolio_domain_floor,
+                                             domain=portfolio_domain_floor, probe_cap=offer,
                                              launch_paths=(getattr(launch, "cost_groups", None)
                                                            or getattr(launch, "launch_paths", None)))
                         now = monotonic()
-                        offer = min(offer, max(0., deadline-now))
+                        offer = min(offer if offer is not None else deadline-now, max(0., deadline-now))
                         if buy is not None:
+                            if buy["decision"] == "KEEP_SCREEN":
+                                offer = min(offer, buy["acquisition"]["cap_seconds"])
                             evidence["deepen_decision"] = buy
                             if buy["decision"] == "PRODUCTIVE_PROBE":
                                 stop = dict(reason="BUY_DEEPER_OBSERVATION", group=list(group),

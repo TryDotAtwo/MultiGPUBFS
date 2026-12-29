@@ -374,25 +374,15 @@ def placement_value(anchor, target, ends, groups, sources, reports, stamps, doma
                 probe=min(net) > 0)
 
 
-def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, launch_paths=None):
+def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, launch_paths=None, probe_cap=None):
     """Can another nonproductive prefix pay before the next decision?
 
-    All arms see the same labelled graph. A committed, nonempty input
-    frontier must still be expanded. Neither growth nor filling the rank
-    box is certain. Model speed only on *observed* arms, never the as yet
-    unseen one. Give information the optimistic value of replacing all
-    remaining timed work, including the replay, by a free kernel. The cost
-    comparison is conditional on repeating the cheapest measured launch
-    overhead. Also expose the zero-overhead sensitivity, not a hard bound.
-
-    If this fails to pay even at the optimistic extreme for the committed
-    frontier, promote the next intact experiment to a productive launch.
-    It still competes, can provide deeper observations and can finish this
-    very call. Never remove it, declare a winner or shorten the caller cap.
+    Compare an optional prefix with a productive replay. Price required
+    controls together and rebuild the comparison after every launch.
     """
     if not fresh:
         return None
-    return _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths)
+    return _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths, probe_cap)
 
 
 def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
@@ -420,7 +410,7 @@ def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
                 input_cut=result["input_cut"], time_cut=result["time_cut"])
 
 
-def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths):
+def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths, probe_cap=None):
     if (not isfinite(budget) or budget <= 0 or not eligible or (fresh and len(eligible) < 2)
             or len(set(eligible)) != len(eligible)):
         return None
@@ -482,7 +472,7 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
         setup[arm] = min(overhead for _, overhead in peers)
     startup = min(setup.values(), default=0.)
     charge = fsum(prices.values())
-    if fresh and not (0 < charge < budget and 0 <= startup <= charge):
+    if fresh and not (0 < charge and 0 <= startup <= charge):
         return None
     # Over an equal number of next commits, repeat the measured work
     # ratio. It is a scenario, not a claim that depth predicts progress.
@@ -537,40 +527,70 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
         if cases is None:
             return None
         estimates[name] = cases
-    # A breadth-only experiment has to repay its own wall. Even the
-    # largest optimistic gain for the known work fails this test. If a
-    # longer phase would reverse it, seek deeper evidence in the next
-    # trial instead of assuming the unobserved tail is either full or empty.
-    productive = max(v["net_if_free_kernel"] for v in estimates["frontier"].values()) <= 0
-    replay_regret = {}
-    replay_ranges = {}
-    if productive or not fresh:
-        # A known count can pair with several plausible layer paths,
-        # or known layers with several possible input counts. Otherwise
-        # preserve the common window origin of both predictions.
-        states = list(work_paths.values())
-        if len(states) == 1:
-            states *= len(layer_paths)
-        if len(layer_paths) == 1:
-            layer_paths *= len(states)
-        trajectories = [forecast(n, levels, detailed=True)
-                        for n, levels in zip(states, layer_paths, strict=True)]
-        if not trajectories or any(sample is None for sample in trajectories):
-            return None
-        # Minimax regret over alternative conditional posterior means:
-        # no invented odds for clock choice, change point or window reuse.
-        replay_regret = dict.fromkeys(eligible, 0.)
-        replay_ranges = {key: [budget, 0.] for key in eligible}
-        for model in trajectories[-1]:
-            mean = {key: fsum(sample[model][key] for sample in trajectories)/len(trajectories)
-                    for key in eligible}
-            for losses in (mean, trajectories[-1][model]):
-                best = min(losses.values())
-                for key, loss in losses.items():
-                    replay_regret[key] = max(replay_regret[key], loss-best)
-                    low, high = replay_ranges[key]
-                    replay_ranges[key] = [min(low, loss), max(high, loss)]
-    return dict(model="frontier_option_v1", calibration="UNVERIFIED", decision=(
+    # A known count can pair with several plausible layer paths,
+    # or known layers with several possible input counts. Otherwise
+    # preserve the common window origin of both predictions.
+    states = list(work_paths.values())
+    if len(states) == 1:
+        states *= len(layer_paths)
+    if len(layer_paths) == 1:
+        layer_paths *= len(states)
+    trajectories = [forecast(n, levels, detailed=True)
+                    for n, levels in zip(states, layer_paths, strict=True)]
+    if not trajectories or any(sample is None for sample in trajectories):
+        return None
+    # Minimax regret over alternative conditional posterior means:
+    # no invented odds for clock choice, change point or window reuse.
+    replay_regret = dict.fromkeys(eligible, 0.)
+    replay_ranges = {key: [budget, 0.] for key in eligible}
+    losses_by_model = {}
+    for model in trajectories[-1]:
+        mean = {key: fsum(sample[model][key] for sample in trajectories)/len(trajectories)
+                for key in eligible}
+        losses_by_model[model] = (mean, trajectories[-1][model])
+        for losses in losses_by_model[model]:
+            best = min(losses.values())
+            for key, loss in losses.items():
+                replay_regret[key] = max(replay_regret[key], loss-best)
+                low, high = replay_ranges[key]
+                replay_ranges[key] = [min(low, loss), max(high, loss)]
+    acquisition = None
+    productive = False
+    if fresh:
+        # Commit to one fallback before observing phase or remaining work.
+        fallback = min(eligible, key=replay_regret.get)
+        arm = fresh[0]
+        peers = [(row, ts) for key, row, ts in rows if not paths or paths.get(key) == paths[arm]]
+        # Exchangeable positive prefix durations, exponential conditional
+        # on a shared rate with scale-invariant prior. One sample per
+        # launch, not one per layer or per alternative work scenario.
+        samples = tuple(ts[-1] - ts[0] for row, ts in peers)
+        siblings = fsum(prices[k] for k in fresh[1:])
+        limit = max(0., min(budget - siblings, budget if probe_cap is None else probe_cap))
+        models = []
+        for unit, cut, denominator, pending in (
+                ("input", input_cut, expanded, states), ("layer", time_cut, depth, layer_paths)):
+            late_work = expanded - cumulative[cut-1] if unit == "input" else depth-cut
+            for phase in ("persist", "reset"):
+                losses = losses_by_model[unit+"_"+phase]
+                for row, ts in peers:
+                    elapsed = ts[-1]-ts[0]
+                    overhead = row["wall_seconds"] - elapsed
+                    slope = (1 / denominator if phase == "persist"
+                             else (ts[-1]-ts[cut]) / elapsed / late_work)
+                    # Setup and shape are sensitivity cases. Average work
+                    # before exercising the option, not after the switch.
+                    for work_left, loss in zip((fsum(pending)/len(pending), pending[-1]), losses):
+                        models.append((samples, 1., overhead, 1 + slope*work_left, loss[fallback]))
+        switch = min(o + max(0., (inc-o)/h) for _, _, o, h, inc in models)
+        cap = _purchase_window(models, min(limit, switch))
+        values = [_value(*m, cap, switch_on_finish=True) for m in models]
+        net = [v["net_seconds"] - siblings for v in values]
+        productive = not (cap > 0 and min(net) > 0)
+        acquisition = dict(model="MATCHED_LAUNCH_DURATION", fallback=fallback, candidate=arm,
+                           launches=len(samples), sibling_seconds=siblings, cap_seconds=cap,
+                           net_seconds_range=[min(net), max(net)], available_seconds=limit)
+    return dict(model="frontier_option_v1", acquisition=acquisition, calibration="UNVERIFIED", decision=(
                     "PRODUCTIVE_PROBE" if productive else "KEEP_SCREEN"),
                 controls=list(eligible), fresh=list(fresh), input_cut=input_cut, time_cut=time_cut, block_work=list(work),
                 input_scenarios=horizons, observed_setup_seconds=startup, price_seconds=charge,

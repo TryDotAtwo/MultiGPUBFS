@@ -257,3 +257,31 @@ def test_intervention_uses_pending_frontier_even_if_physical_box_is_full():
     assert tight["budget_seconds"] == loose["budget_seconds"]
     for row in loose["support"]:
         assert set(row["future_inputs"].values()) == {256}
+
+
+def test_depth_decision_prices_censoring_and_controls_before_optional_launch():
+    from multigpubfs.experiment_design import depth_purchase
+
+    sizes = [1, 1, 1]
+    stamps = {k: [0., .5, 1.] for k in ("a", "b")}
+    rows = {k: dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                    layer_sizes=sizes, wall_seconds=1.25,
+                    certified_reachable_states=102, certified_layer_count=102) for k in stamps}
+
+    def price(cap, group=("new",)):
+        return depth_purchase(rows, stamps, ["a", "b"], group, 1000., probe_cap=cap)
+
+    blocked = price(.125)
+    assert blocked["decision"] == "PRODUCTIVE_PROBE"
+    assert blocked["acquisition"]["net_seconds_range"] == [-.125, -.125]
+    useful = price(10.)
+    assert useful["decision"] == "KEEP_SCREEN"
+    quote = useful["acquisition"]
+    assert .25 < quote["cap_seconds"] <= 10.
+    assert quote["net_seconds_range"][0] > 0 and quote["launches"] == 2
+    bundle = price(10., ("new", "control"))
+    assert bundle["acquisition"]["sibling_seconds"] == 1.25
+    assert bundle["acquisition"]["net_seconds_range"][0] == quote["net_seconds_range"][0] - 1.25
+    rows["a"].update(certified_reachable_states=3, certified_layer_count=3)
+    rows["b"].update(certified_reachable_states=3, certified_layer_count=3)
+    assert price(10.)["decision"] == "PRODUCTIVE_PROBE"
