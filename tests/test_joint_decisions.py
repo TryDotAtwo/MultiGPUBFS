@@ -217,3 +217,13 @@ def test_replay_budget_uses_placement_prices_and_complete_control_unions():
     assert choose(4., set()) == ["base", "control"]
     assert choose(3.5, {"control"}) == ["base", "fast", "control"]
     assert not _replay_fits(["base", "new"], set(), prices, 2.)
+
+
+def test_final_launch_window_reserves_asymmetric_prices_and_returns_slack():
+    from multigpubfs.execution_selection import _replay_window
+    prices = {"a": 7., "b": 1.}
+    assert _replay_window("a", ["a","b"], prices, 10.) == 8.
+    assert _replay_window("b", ["b","a"], prices, 10.) == 2.
+    assert _replay_window("b", ["b"], prices, 4.) == 4.
+    assert _replay_window("new", ["new","a","b"], prices, 11.) == 1.
+    assert _replay_window("a", ["a","b"], prices, 4.) == 3.5

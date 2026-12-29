@@ -3949,7 +3949,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                      pressure_screen=None, retained_screen=None, screen_width=None, ready_counts=None, bounded_counts=None,
                      certified_sizes=None, inherited_bounds=None,
                      capacity_screen=False, reference_storage=None,
-                     hash_stop_supported=False, capacity_direct=None, route_batch=None, owner_screen=None, wave_budgets=None):
+                     hash_stop_supported=False, capacity_direct=None, route_batch=None, owner_screen=None, wave_budgets=None,
+                     replay_prices=None):
     """Return an ID and evidence, with the first ID as the exact fallback.
 
     `launch(candidate, target, depth, phase_end)` must isolate the candidate
@@ -4610,7 +4611,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         remaining = remaining[:slots]
                 # Give unpriced launches equal opportunity. Recompute from
                 # actual wall time after each return, including failed calls.
-                phase_end = now + (deadline - now) / len(remaining)
+                phase_end = now + _replay_window(candidate, remaining, replay_prices, deadline - now)
+                if replay_prices:
+                    attempt["budget_seconds"] = max(0., phase_end - now)
                 if wave_budgets and candidate in wave_budgets:
                     phase_end = min(deadline, now + wave_budgets[candidate])
                     attempt["budget_seconds"] = max(0., phase_end - now)
@@ -7638,6 +7641,24 @@ def _replay_fits(cohort, reusable, prices, seconds):
     return cost <= seconds if fresh <= prices.keys() else cost < seconds
 
 
+def _replay_window(candidate, remaining, prices, seconds):
+    """Reserve measured replay costs before sharing the uncommitted wall.
+
+    Equal slack maximizes the least extra allowance without assuming a
+    rate for an unobserved path. Recompute after each return. If all
+    measured costs no longer fit, equal relative coverage is the max-min
+    allocation. With missing prices there is no common relative scale.
+    """
+    if not prices:
+        return seconds / len(remaining)
+    known = fsum(prices[k] for k in remaining if k in prices)
+    if known < seconds:
+        return min(seconds, prices.get(candidate, 0.) + (seconds - known) / len(remaining))
+    if known and all(k in prices for k in remaining):
+        return seconds * (prices[candidate] / known)
+    return seconds / len(remaining)
+
+
 def _replay_slots(order, reusable, prices, seconds):
     # Optimistic cardinality bound only. Actual dependency unions are
     # charged separately. Unpriced members still need positive wall.
@@ -9040,6 +9061,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 options["owner_screen"] = screening
     selected, final = _compare_execution(
         graph, finalists, preset, comparison_deadline, launch, pilot_depth=final_depth,
+        replay_prices=prices,
         **dict(options, fallback=winner, inherited_bounds=screening.get("graph_bounds") or orbit_bounds),
     )
     if preset == "balanced":
