@@ -1106,3 +1106,70 @@ def compile_affine_layout(source, hardware, *, generator_weights=None, maximum_c
             raise ValueError("AFFINE_LAYOUT_OWNER_PROOF")
     return AffineLayoutPlan(selected, transform, inverse, owners, axes[1], axes[2], axes[3],
                             baseline, selected_cost, len(seen), reason, hardware.hardware_key)
+
+
+@dataclass(frozen=True)
+class ProjectedOrbitGraph:
+    """A labelled graph isomorphism restricted to the reachable component."""
+    source_digest: str
+    graph: object
+    coordinates: object
+    orbit: TriangularOrbitCodec
+
+    def encode(self, state):
+        rank = self.orbit.encode(self.coordinates.encode_digits(state))
+        digits = []
+        for _ in self.orbit.witnesses:
+            rank, digit = divmod(rank, self.orbit.prime)
+            digits.append(digit)
+        return digits + [1]
+
+    def decode(self, state):
+        width = len(self.orbit.witnesses)
+        p = self.orbit.prime
+        digits = _vector(state, width + 1, p)
+        if digits[-1] != 1:
+            raise ValueError("ORBIT_HOMOGENEOUS_COORDINATE")
+        rank = sum(x * p**i for i, x in enumerate(digits[:-1]))
+        return list(self.coordinates.decode_digits(self.orbit.decode(rank)))
+
+
+def compile_projected_orbit_graph(graph, *, deadline=None, check=None):
+    """Lower a complete set of induced labelled actions to the matrix ABI."""
+    from .affine_coordinates import compile_matrix_coordinates, compile_permutation_coordinates
+    from .graph_definition import GraphDefinition
+
+    limits = dict(deadline=deadline, check=check)
+    if graph.action_kind == "matrix":
+        source = compile_matrix_coordinates(graph, precompress=False, **limits)
+    elif graph.action_kind == "permutation":
+        source = compile_permutation_coordinates(graph, **limits)
+    else:
+        return None
+    if source is None or source.full_orbit:
+        return None
+    p = source.prime
+    orbit = compile_partial_orbit(dict(domain_kind="invariant-affine-hull", prime=p,
+                                  domain=source.domain, move_linear=source.move_linear,
+                                  move_deltas=source.move_deltas), **limits)
+    if orbit is None or orbit.domain <= 1:
+        return None
+    width = len(orbit.witnesses)
+    generators = []
+    budget = _Budget(None, deadline, check)
+    for action in orbit.projected_actions:
+        budget.charge(width * width)
+        if action is None:
+            return None
+        matrix, bias = action
+        flat = []
+        for row, offset in zip(matrix, bias, strict=True):
+            # Native matrix multiplication wraps before field reduction.
+            if sum(row) * (p - 1) + offset > (1 << 63) - 1:
+                return None
+            flat.extend((*row, offset))
+        generators.append((flat + [0]*width + [1], p))
+    reduced = GraphDefinition.matrix(width + 1, 1, generators, [0]*width + [1],
+                                     generator_names=graph.generator_names,
+                                     expected_max_unique_states=orbit.domain)
+    return ProjectedOrbitGraph(graph.digest(), reduced, source, orbit)

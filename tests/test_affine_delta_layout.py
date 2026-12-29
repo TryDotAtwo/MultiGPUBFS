@@ -858,3 +858,22 @@ def test_partial_projection_mixes_direct_and_lifted_labels(monkeypatch):
         assert codec.step(k, 1) == x + 5*((z+1) % 5)
     with pytest.raises(ValueError, match="ORBIT_RANK_OUT_OF_RANGE"):
         codec.step(codec.domain, 0)
+
+
+def test_projected_orbit_enters_native_matrix_catalog_with_original_labels():
+    from multigpubfs.physical_coordinates import compile_projected_orbit_graph
+
+    shear = [1,0,0,1, 1,1,0,0, 0,0,1,0, 0,0,0,1]
+    translation = [1,0,0,0, 0,1,0,0, 0,0,1,1, 0,0,0,1]
+    source = GraphDefinition.matrix(4, 1, [(g, 5) for g in (shear, translation, shear)],
+                                    [0,0,0,1], generator_names=["x", "z", "copy"])
+    plan = compile_projected_orbit_graph(source)
+    assert plan.graph.generator_names == source.generator_names
+    assert plan.graph.exact_layer_sizes(25) == source.exact_layer_sizes(25)
+    for k in range(25):
+        y = [k % 5, k // 5, 1]
+        x = plan.decode(y)
+        assert plan.encode(x) == y
+        for j in range(3):
+            assert plan.decode(plan.graph.successor(y, j)) == source.successor(x, j)
+    assert _catalog(plan.graph, 2)
