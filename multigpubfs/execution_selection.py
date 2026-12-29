@@ -4454,39 +4454,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             offer = min(offer, max(0., deadline-now))
                 if remote_tail and forecast is None:
                     offer = None
-                if (stop is None and forecast is None and adaptive_cold_screen
-                        and ready_counts is not None and depth < _PILOT_DEPTH and not cpu_full
-                        and not first_probe and not fixed_trial and not product_screen and not pull_cohort
-                        and index >= screen_width and not completed_pilots and base in reports
-                        and not any(r.get("capacity_stop") or r.get("scope") == "FULL_BFS"
-                                    for r in evidence["attempts"])):
-                    # A positive measured intervention has priority. Without
-                    # one, price the *depth* of the next experiment, leaving
-                    # the exact same candidate and all its controls available.
-                    used = set(order[:index])
-                    outstanding = {k for a in used for k in _comparison_group(a, screen_controls)
-                                   if k not in used and k in candidates}
-                    group = _comparison_group(candidate, screen_controls)
-                    fresh = [k for k in group if k not in used]
-                    anchors = [k for k in reports if set(_comparison_group(k, screen_controls)) <= reports.keys()
-                               and not reports[k].get("comparison_excluded")]
-                    if (not outstanding and fresh and base in anchors and len(anchors) >= 2
-                            and set(fresh) <= set(order[index:]) and admission_only_execution_eligible(fresh[0])):
-                        from .experiment_design import depth_purchase
-
-                        buy = depth_purchase(reports, stamps, anchors, fresh, deadline-now,
-                                             domain=portfolio_domain_floor, probe_cap=offer,
-                                             launch_paths=(getattr(launch, "cost_groups", None)
-                                                           or getattr(launch, "launch_paths", None)))
-                        now = monotonic()
-                        offer = min(offer if offer is not None else deadline-now, max(0., deadline-now))
-                        if buy is not None:
-                            if buy["decision"] == "KEEP_SCREEN":
-                                offer = min(offer, buy["acquisition"]["cap_seconds"])
-                            evidence["deepen_decision"] = buy
-                            if buy["decision"] == "PRODUCTIVE_PROBE":
-                                stop = dict(reason="BUY_DEEPER_OBSERVATION", group=list(group),
-                                            next=fresh[0], after=index)
+                contrast_offer = None
                 # A standalone resident opener already supplies the control
                 # for a measured exchange intervention. An unrelated cold
                 # launcher is not a prerequisite for that comparison.
@@ -4543,11 +4511,48 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         if window.get("target_rate") == "UNOBSERVED" and exchange_started is None:
                             exchange_started = now
                         evidence.setdefault("placement_windows", []).append(dict(candidate=candidate, **window))
-                        offer = min(offer, window["available_seconds"])
+                        offer = (window["available_seconds"] if offer is None else
+                                 min(offer, window["available_seconds"]))
                         if offer <= 0:
                             exhausted = window.get("budget_seconds") == 0
                             stop = dict(reason="PLACEMENT_SEARCH_BUDGET_SPENT" if exhausted
                                         else "RESERVE_MATCHED_REPLAY", **window)
+                if (stop is None and forecast is None and not contrast_offer and adaptive_cold_screen
+                        and ready_counts is not None and depth < _PILOT_DEPTH and not cpu_full
+                        and not first_probe and not fixed_trial and not product_screen and not pull_cohort
+                        and index >= screen_width and not completed_pilots and base in reports
+                        and not any(r.get("capacity_stop") or r.get("scope") == "FULL_BFS"
+                                    for r in evidence["attempts"])):
+                    # A positive measured intervention has priority. Without
+                    # one, price the *depth* of the next experiment, leaving
+                    # the exact same candidate and all its controls available.
+                    used = set(order[:index])
+                    outstanding = {k for a in used for k in _comparison_group(a, screen_controls)
+                                   if k not in used and k in candidates}
+                    group = _comparison_group(candidate, screen_controls)
+                    # Dependency order need not be dispatch order. The
+                    # censoring cap belongs to the actual next launch.
+                    fresh = [candidate, *(k for k in group if k != candidate and k not in used)]
+                    anchors = [k for k in reports if set(_comparison_group(k, screen_controls)) <= reports.keys()
+                               and not reports[k].get("comparison_excluded")]
+                    if (not outstanding and fresh and base in anchors and len(anchors) >= 2
+                            and set(fresh) <= set(order[index:]) and admission_only_execution_eligible(fresh[0])):
+                        from .experiment_design import depth_purchase
+
+                        now = monotonic()
+                        buy = depth_purchase(reports, stamps, anchors, fresh, deadline-now,
+                                             domain=portfolio_domain_floor, probe_cap=offer,
+                                             launch_paths=(getattr(launch, "cost_groups", None)
+                                                           or getattr(launch, "launch_paths", None)))
+                        now = monotonic()
+                        offer = min(offer if offer is not None else deadline-now, max(0., deadline-now))
+                        if buy is not None:
+                            if buy["decision"] == "KEEP_SCREEN":
+                                offer = min(offer, buy["acquisition"]["cap_seconds"])
+                            evidence["deepen_decision"] = buy
+                            if buy["decision"] == "PRODUCTIVE_PROBE":
+                                stop = dict(reason="BUY_DEEPER_OBSERVATION", group=list(group),
+                                            next=fresh[0], after=index)
                 if stop is not None:
                     evidence.setdefault("screen_plan", {})["stop"] = stop
                     evidence["screening_stop"] = stop["reason"]
