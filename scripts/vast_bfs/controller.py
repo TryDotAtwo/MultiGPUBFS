@@ -170,6 +170,7 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
     atomic(output, "lease.json", trace)
     contract = None
     try:
+        creating = time.monotonic()
         result = api.call(f'v0/asks/{offer["id"]}/', request_end, "PUT", body)
         value = result.get("new_contract")
         if type(value) is not int or value <= 0:
@@ -189,12 +190,14 @@ def provision(api, label, stage, output, kill_at, limit, key, public, expires=No
         if not live or live["actual_status"] != "running":
             raise RuntimeError("lost instance before dispatch")
         check_live(live, offer, horizon, limit)
+        trace["provision_seconds"] = time.monotonic() - creating
         client.execute(stage, output / "paired.tgz", label, contract, kill_at, kill_at - FETCH, "gpu",
                        download=download)
         if binding.get("accept_update") and updates is not None:
             from warm import follow
             try:
-                trace["followup"] = follow(updates, client, stage, output, label, binding, kill_at - FETCH, live=live)
+                trace["followup"] = follow(updates, client, stage, output, label, binding, kill_at - FETCH,
+                                           live=dict(live, provision_seconds=trace["provision_seconds"]))
             except Exception as exc:
                 trace["followup"] = dict(status="BASE_PRESERVED", error=type(exc).__name__)
             print("FOLLOWUP", json.dumps(trace["followup"]), flush=True)

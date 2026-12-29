@@ -87,9 +87,16 @@ def wait_ready(gh, binding, output, live, end):
         return False
     with tarfile.open(output / "paired.tgz", "r:gz") as archive:
         hardware = json.load(archive.extractfile("hardware.json"))
-    # Conservative forecast: only reuse measured installation time. Cold
-    # queue, image loading, transfer and driver warmup savings credited zero.
-    cold = float(hardware["installation_seconds"])
+    # Disjoint clocks. Updating the wheel also requires pip and a delta
+    # transfer. Do not credit the old wheel install or assume SSH savings.
+    setup = [float(live["provision_seconds"]), float(hardware["dependency_seconds"]),
+             float(hardware["input_seconds"])]
+    if not all(math.isfinite(x) and x >= 0 for x in setup):
+        return False
+    provision, dependencies, transfer = setup
+    cold = provision + dependencies
+    print("LEASE_SETUP", json.dumps(dict(provision=provision, dependencies=dependencies,
+          input_seconds=transfer, gross_credit_range=[cold, cold + transfer])), flush=True)
     disk = DISK_GB * float(live["storage_cost"]) / (28 * 24)
     hourly = float(live["dph_total"]) + disk
     if not all(math.isfinite(x) and x >= 0 for x in (disk, hourly, cold)):

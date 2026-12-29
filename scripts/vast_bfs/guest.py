@@ -148,9 +148,11 @@ def unpack(raw):
 def main():
     digest, size, mode, end, collect_at, fetch_end = sys.argv[1:]
     deadline = int(end)
+    fetching = time.monotonic()
     raw = fetch(sys.stdin.readline().strip(), int(size), digest, min(deadline, float(fetch_end)))
     progress.note("UNPACK")
     unpack(raw)
+    os.environ["MGBFS_INPUT_SECONDS"] = str(time.monotonic() - fetching)
     Path("unpacked").touch()
     # The worker stops computation at end. Allow its cleanup and atomic
     # evidence writes until the controller starts collecting.

@@ -39,9 +39,11 @@ def install(end):
         raise ValueError("wheel identity")
     pip = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir"]
     run([*pip, "--no-deps", "--no-index", str(wheel)], end)
+    dependencies = time.monotonic()
     # The frontend is CPU-only. The selected native component owns CUDA.
     run([*pip, "--extra-index-url", "https://download.pytorch.org/whl/cpu",
          "torch==2.8.0+cpu", "cayleypy==0.2.0"], end)
+    return time.monotonic() - dependencies
 
 
 def hardware(end):
@@ -187,7 +189,8 @@ def main(mode, end):
         machine = hardware(end)
         record("hardware", machine)
         stage = "install"
-        install(end)
+        machine["input_seconds"] = float(os.environ.get("MGBFS_INPUT_SECONDS", "0"))
+        machine["dependency_seconds"] = install(end)
         machine["installation_seconds"] = time.time() - started
         record("hardware", machine)
         active = "base"
