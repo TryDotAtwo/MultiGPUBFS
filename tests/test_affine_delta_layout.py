@@ -892,3 +892,48 @@ def test_projected_orbit_enters_native_matrix_catalog_with_original_labels(tmp_p
     assert restored["graph_digest"] == source.digest()
     assert json.loads((tmp_path / "states.json").read_bytes())["current"] == [source.start]
     assert json.loads(json.dumps(restored))["native_traversal_coordinates"]["reachable_states"] == 25
+
+
+def test_interval_replay_bounds_cover_every_subset_and_direction():
+    from bisect import bisect_right
+    from itertools import combinations
+    from types import SimpleNamespace
+    from multigpubfs.affine_interval_measure import interval_measure
+    from multigpubfs.resident_route import _replay_bounds
+
+    # Unequal intervals, a disconnected node, a singular map and a
+    # repeated label. Count labelled arcs independently of the solver.
+    action = SimpleNamespace(prime=3, domain=9,
+                             M=(((0, 1), (1, 0)), ((1, 0), (0, 0)), ((1, 0), (0, 0))),
+                             c=((1, 2), (0, 1), (0, 1)))
+    nodes = (0, 1, 0, 1, 0)
+    measure = interval_measure(action, len(nodes), rank_nodes=nodes, replay_bounds=True)
+    proposal = dict(basis_proof=dict(proposed_measure=measure))
+    owners = [bisect_right((2, 4, 6, 8), x) for x in range(action.domain)]
+    for count in range(action.domain + 1):
+        bounds = _replay_bounds(proposal, count)
+        for subset in combinations(range(action.domain), count):
+            for scope, ids in (("rank", owners), ("node", [nodes[i] for i in owners])):
+                sent, received = [0]*len(nodes), [0]*len(nodes)
+                for x in subset:
+                    a, b = x % 3, x // 3
+                    for y in ((b+1) % 3 + 3*((a+2) % 3), a+3, a+3):
+                        if ids[x] != ids[y]:
+                            sent[ids[x]] += 1
+                            received[ids[y]] += 1
+                for kind, actual in (("cut", sum(sent)), ("send", max(sent)), ("receive", max(received))):
+                    low, high = bounds[scope + "_" + kind]
+                    assert 0 <= low <= actual <= high
+                    if count == action.domain:
+                        assert low == high
+
+
+def test_replay_volume_does_not_overrule_a_peak_tradeoff():
+    from multigpubfs.resident_route import _prefer_replay_bounds
+
+    def offer(volume, sent, received):
+        bounds = dict(expanded=10, rank_cut=(0, volume), rank_send=(0, sent), rank_receive=(0, received))
+        return (1, None, "layout", None, dict(control="base", replay_cut_bounds=bounds))
+
+    a, b, c, d = offer(10, 8, 7), offer(11, 6, 7), offer(11, 8, 6), offer(11, 8, 7)
+    assert _prefer_replay_bounds([a, b, c, d]) == [a, b, c]

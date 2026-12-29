@@ -190,7 +190,8 @@ def _cut_envelope(histograms, fiber):
     attained over arbitrary subsets when each label routes whole fibers.
     """
     slopes = Counter()
-    for counts in histograms:
+    sizes = (fiber for _ in histograms) if type(fiber) is int else fiber
+    for counts, size in zip(histograms, sizes, strict=True):
         degree = sum(counts.values())
         previous = 0
         for cut, labels in sorted(counts.items()):
@@ -198,7 +199,7 @@ def _cut_envelope(histograms, fiber):
                 slopes[degree] += cut - previous
             degree -= labels
             previous = cut
-        slopes[0] += fiber - previous
+        slopes[0] += size - previous
     return tuple((d, n) for d, n in sorted(slopes.items(), reverse=True) if n)
 
 

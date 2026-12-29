@@ -2031,7 +2031,7 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
             counts = interval_counts if interval_counts is not None else {}
             for q, chart in ((identity, coordinates), (layout.transform, layout.coordinates)):
                 if q not in counts:
-                    counts[q] = interval_measure(chart, world, check=check,
+                    counts[q] = interval_measure(chart, world, check=check, replay_bounds=True,
                                                  rank_nodes=topology[1] if topology else None)
             basis_proof.update(canonical_measure=counts[identity], proposed_measure=counts[layout.transform],
                                canonical_bound=layout.baseline_cost.total, proposed_bound=layout.selected_cost.total)

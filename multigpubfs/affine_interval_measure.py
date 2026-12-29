@@ -11,6 +11,7 @@ order on each fibre is exactly the lexicographic order of its free digits:
 among solutions to the output prefix, x<a always selects an initial segment.
 Only the length of that segment needs to be carried from one step to the next.
 """
+from collections import Counter
 from typing import NamedTuple
 
 from .affine_coordinates import _vector
@@ -203,7 +204,7 @@ def _crossings(cuts, steps, sources, targets, shift, p, check, node_runs=()):
         yield outgoing - local, incoming - local
 
 
-def interval_measure(coordinates, world, *, check=None, rank_nodes=None):
+def interval_measure(coordinates, world, *, check=None, rank_nodes=None, replay_bounds=False):
     """Count crossings by sending and receiving owner and by original label, with multiplicity.
 
     The input is a certified prime-field action with least significant input
@@ -257,6 +258,12 @@ def interval_measure(coordinates, world, *, check=None, rank_nodes=None):
         groups.setdefault(key, {}).setdefault(shift, []).append(label)
 
     node_runs = _node_runs(rank_nodes, world)
+    if replay_bounds:
+        # A label contributes at most min(selected inputs, crossing
+        # inputs) per source. Keep multiplicity, including singular maps.
+        # Identically local labels add zero and need no histogram entry.
+        rank_hist = [Counter() for _ in range(world)]
+        node_hist = [Counter() for _ in node_runs]
     node_send, node_recv = [0]*len(node_runs), [0]*len(node_runs)
     by_source = [0] * world
     by_destination = [0] * world
@@ -273,8 +280,12 @@ def interval_measure(coordinates, world, *, check=None, rank_nodes=None):
                 arcs, incoming = next(crossings)
                 by_source[owner] += len(labels) * arcs
                 by_destination[owner] += len(labels) * incoming
+                if replay_bounds and arcs:
+                    rank_hist[owner][arcs] += len(labels)
                 count += arcs
             for node, (sent, received) in enumerate(crossings):
+                if replay_bounds and sent:
+                    node_hist[node][sent] += len(labels)
                 node_send[node] += len(labels) * sent
                 node_recv[node] += len(labels) * received
             for label in labels:
@@ -285,6 +296,14 @@ def interval_measure(coordinates, world, *, check=None, rank_nodes=None):
         extra["inter_node"] = dict(total=sum(node_send), by_source=tuple(node_send),
                                    by_destination=tuple(node_recv), scope="FULL_COORDINATE_DOMAIN",
                                    exact=True, rank_runs=node_runs)
+    if replay_bounds:
+        from .affine_owner_coordinates import _cut_envelope
+        sizes = tuple(b-a for a, b in zip(cuts, cuts[1:]))
+        extra["cut_envelope"] = _cut_envelope(rank_hist, sizes)
+        if node_runs:
+            node_sizes = tuple(sum(cuts[b]-cuts[a] for a, b in spans) for spans in node_runs)
+            extra["inter_node"]["cut_envelope"] = _cut_envelope(node_hist, node_sizes)
+        check()
     return dict(**extra, total=sum(by_source), by_source=tuple(by_source), by_destination=tuple(by_destination),
                 by_label=tuple(by_label),
                 guaranteed_local_labels=by_label.count(0), scope="FULL_COORDINATE_DOMAIN", exact=True)

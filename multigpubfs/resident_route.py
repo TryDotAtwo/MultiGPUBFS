@@ -201,12 +201,26 @@ def _replay_bounds(proposal, work):
     result = dict(expanded=work, rank_cut=bounds)
     if measure.get("inter_node"):
         result["node_cut"] = _subset_cut(measure["inter_node"], work)
+    # For either direction the busiest participant cannot exceed
+    # the whole subset cut or its own full-box volume. The complement
+    # removes at most total - lower edges from any single participant.
+    for scope, cut in (("rank", measure), ("node", measure.get("inter_node"))):
+        pair = result.get(scope + "_cut")
+        if not pair:
+            continue
+        low, high = pair
+        for direction, field in (("send", "by_source"), ("receive", "by_destination")):
+            counts = cut.get(field)
+            if counts and sum(counts) == cut["total"]:
+                peak = max(counts)
+                floor = max((low + len(counts) - 1) // len(counts), peak - (cut["total"] - low))
+                result[scope + "_" + direction] = (floor, min(peak, high))
     return result
 
 
 def _prefer_replay_bounds(tied):
     # Compare only siblings on identical work and topology. This is a
-    # minimax volume tie-break, never a veto on a legal representation.
+    # minimax volume and directional peak tie-break, never a veto on a legal representation.
     if len(tied) < 2:
         return tied
     rows = [item[4] for item in tied]
@@ -216,9 +230,10 @@ def _prefer_replay_bounds(tied):
             or row.get("network_rank_runs") != rows[0].get("network_rank_runs")
             or b["expanded"] != bounds[0]["expanded"] for row, b in zip(rows, bounds)):
         return tied
-    keys = ["rank_cut"]
-    if all(b.get("node_cut") for b in bounds):
-        keys.append("node_cut")
+    keys = [k for k in ("rank_cut", "rank_send", "rank_receive", "node_cut", "node_send", "node_receive")
+            if bounds[0].get(k)]
+    if any({k for k, value in b.items() if k != "expanded" and value} != set(keys) for b in bounds):
+        return tied
     costs = [tuple(b[k][1] for k in keys) for b in bounds]
     return [item for item, cost in zip(tied, costs)
             if not any(other != cost and all(a <= b for a, b in zip(other, cost)) for other in costs)]
@@ -323,7 +338,10 @@ def next_layout(evidence, candidates, observed, leader, stamps, budget, *, repla
         tied = finite
     tied = _prefer_replay_bounds(tied)
     # Do not spend more on ordering than the modeled value of this probe.
-    tied = _prefer_cyclic_volume(tied, recipes, min(started + budget, monotonic() + margin))
+    # Full-box volume alone must not erase a surviving peak-load
+    # tradeoff on the actual replay. Use it only without subset evidence.
+    if not any(item[4].get("replay_cut_bounds") for item in tied):
+        tied = _prefer_cyclic_volume(tied, recipes, min(started + budget, monotonic() + margin))
     if monotonic() - started >= budget:
         return None
     chosen = min(tied, key=lambda x: x[1]) if all(x[1] is not None for x in tied) else tied[0]
