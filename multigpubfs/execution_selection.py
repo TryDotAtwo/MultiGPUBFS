@@ -1740,7 +1740,14 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             if contract == "LAYER_COUNTS" and type(external_trial) is int and external_trial == 0:
                 # The verified snapshots already answer the request. Setup
                 # share describes the observation, not its validity.
-                return _SHORT_EXTERNAL_DIRECT_COUNTS if covers else "EXTERNAL_DIRECT_COUNTS_RETAINED"
+                if covers:
+                    return _SHORT_EXTERNAL_DIRECT_COUNTS
+                if (evidence and evidence.get("external_trial") == external_trial
+                        and evidence.get("reason") in _FULL_REASONS
+                        and tuple(evidence.get("layer_sizes") or ()) == tuple(sizes)
+                        and (evidence.get("status") == "COMPLETE" or evidence.get("scope") == "FULL_BFS")):
+                    return "EXTERNAL_DIRECT_COUNTS_RETAINED"
+                return None
             if not covers:
                 return None
             if external_trial is None:
