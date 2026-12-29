@@ -4544,8 +4544,26 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     trial_depth = _PILOT_DEPTH
                     attempt["capacity_depth"] = trial_depth
                     ceiling = reference_storage["optimistic_rows"]
-                    launch_options["hash_row_ceiling"] = ceiling
-                    attempt["profile_hash_row_ceiling"] = ceiling
+                    # An isolated worker loses its committed frontier on
+                    # return. A proof against HASH alone cannot justify
+                    # buying that replay. On a cold, publishable full-domain
+                    # run keep the existing depth and wall envelope. Recheck
+                    # HASH from the returned layers at either boundary.
+                    productive = (
+                        probing_storage and not index and preset == "balanced"
+                        and ready_counts is not None and adaptive_cold_screen
+                        and not completed_pilots and not fixed_trial and not opening_pair
+                        and route_batch is None and resident_control is None
+                        and not forecast and not reports and not stamps
+                        and work_proof.get("certified_reachable_states") == direct_domain
+                        and getattr(launch, "soft_capacity_checkpoint", False) is True
+                    )
+                    if productive:
+                        launch_options["isolated_capacity_ceiling"] = ceiling
+                        attempt["capacity_checkpoint"] = "KEEP_LIVE_UNTIL_EXISTING_BOUNDARY"
+                    else:
+                        launch_options["hash_row_ceiling"] = ceiling
+                        attempt["profile_hash_row_ceiling"] = ceiling
                     if route_batch is not None:
                         launch_options["route_batch"] = route_batch
                         attempt["requested_route_batch"] = route_batch
@@ -4597,6 +4615,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 try:
                     with profile_budget(phase_end), TemporaryDirectory(dir=directory, prefix=f"arm-{index}-") as arm:
                         report = launch(candidate, Path(arm) / "result", trial_depth, phase_end, **launch_options)
+                        if "isolated_capacity_ceiling" in launch_options and report.get("pilot_launch_mode") == "resident":
+                            attempt.pop("capacity_checkpoint")
+                            attempt["profile_hash_row_ceiling"] = launch_options["isolated_capacity_ceiling"]
                         # This is the last point before the private pilot directory is
                         # removed. Retain a complete result or an archive at
                         # the proven aggregate limit. Normal checks still follow.
@@ -5209,7 +5230,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         attempt["resource_checkpoint_layer_sizes"] = list(sizes)
             if complete or (report.get("status") == "INCOMPLETE" and reason in _PREFIX_REASONS | _TIME_REASONS):
                 runnable.add(candidate)
-            capped = reason in _PREFIX_REASONS and len(sizes) == depth + 1
+            cap = attempt["capacity_depth"] if attempt.get("capacity_checkpoint") else depth
+            capped = reason in _PREFIX_REASONS and len(sizes) == cap + 1
             if report.get("status") == "INCOMPLETE" and (capped or reason in _TIME_REASONS):
                 # A committed prefix can prove coverage even without comparable timing.
                 attempt["checkpoint_layer_sizes"] = list(sizes)

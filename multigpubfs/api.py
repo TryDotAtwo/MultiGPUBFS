@@ -2215,7 +2215,7 @@ class BfsSession:
                             first_archive = save_all_states and self._tune == "auto"
 
                             def probe(key, target, depth, end, *, live_budget=None, hash_row_ceiling=None,
-                                      route_batch=None):
+                                      route_batch=None, isolated_capacity_ceiling=None):
                                 nonlocal pilot_selection, pilot_used, first_archive, first_probe_pending, footprint_group
                                 end = min(end, phase_limit)
                                 if selection_budget_expired(end):
@@ -2270,6 +2270,8 @@ class BfsSession:
                                                         footprint_group, settings, end, require_warm=True)
                                             else:
                                                 resident, arm_inventory = resident_setup(key, end, depth)
+                                                if isolated_capacity_ceiling is not None and resident is not None:
+                                                    hash_row_ceiling = isolated_capacity_ceiling
                                                 if hash_row_ceiling is not None:
                                                     footprint_group = resident.selection if resident else False
                                         finally:
@@ -2347,6 +2349,8 @@ class BfsSession:
                             # external rank launcher to amortize or pay for.
                             probe.launch_paths = {k: ("library" if k in orbit_requests else "rank_workers")
                                                   for k in candidates}
+                            probe.soft_capacity_checkpoint = (
+                                capabilities.get("graph_profile_soft_deadline_v1") is True)
                             probe.live_domains = live_domains
                             # Optional pricing only. No live admission or capacity proof.
                             if "MGBFS_ORBIT_BITS" not in env and "MGBFS_ORBIT_DIRECT_STEPS" not in env:
