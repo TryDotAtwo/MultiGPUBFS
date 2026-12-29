@@ -7707,3 +7707,35 @@ def test_uneven_cyclic_translation_traffic(p, width, nodes):
     for scope in result, result["inter_node"]:
         assert sum(n for _, n in scope["cut_envelope"]) == chart.domain
         assert sum(d*n for d, n in scope["cut_envelope"]) == scope["total"]
+
+
+def test_matched_route_can_widen_only_the_unsaturated_source():
+    from multigpubfs.execution_selection import _cohort_comparison
+
+    layers = [1, 16, 24, 32]
+    offer = dict(kind="route", proposed_batch=16, alternatives={"arm": dict(replacement="arm")})
+
+    def cohort(batch, limits, times):
+        plans = [dict(world=2, shards=1, state_bytes=8, capacity=64, batch=batch) for _ in limits]
+        row = dict(candidate="arm", layer_sizes=layers, reason="PROFILE_HASH_FOOTPRINT",
+                   rank_geometry=plans, admitted_batches=list(limits), admitted_queue_capacities=list(limits),
+                   native_seconds=times[-1], wall_seconds=times[-1]+1,
+                   cyclic_phase_rank=dict(shape=[dict(producer_rows=n) for n in limits]),
+                   committed_route=dict(stamps=times, ranks=[dict(queue_batch_ceiling=n) for n in limits]))
+        return dict(attempts=[row], selected="arm", status="FIXED_DOMAIN_CAPACITY",
+                    matched_layer_sizes=layers, hash_storage_proof={"minimum": 1},
+                    selected_fixed_domain={"domain": 128}, final_round_skipped="HASH_STORAGE_LOWER_BOUND")
+
+    original = cohort(8, (4, 4), [0., 1., 3., 6.])
+    def compare(limits, times=(0., 1., 2., 3.5)):
+        record = {}
+        result = _cohort_comparison(original, cohort(16, limits, times), offer, record)
+        return result, record
+
+    result, proof = compare((4, 8))
+    assert result == "PROJECTED_MATCHED_CONTINUATION"
+    assert proof["widened_ranks"] == {"arm": [1]}
+    assert proof["continuation"]["arm"]["admitted_parent_limits"] == [8, 12]
+    assert compare((4, 4))[0] == "WIDER_ROUTE_NOT_INSTALLED"
+    assert compare((3, 8))[0] == "ROUTE_RECEIPT_UNAVAILABLE"
+    assert compare((4, 8), (0., 1., 4., 8.))[0] == "UNCONFIRMED_PHASE_GAIN"

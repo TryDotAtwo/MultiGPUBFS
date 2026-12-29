@@ -513,10 +513,13 @@ def _remaining_wave_ratio(old, active, proposal, target):
         return None
     for previous, current, projected in zip(old, active, ranks):
         a, b = previous["queue_batch_ceiling"], current["queue_batch_ceiling"]
-        if projected["live_batch"] != b or not 0 < a < b:
+        if projected["live_batch"] != b or not 0 < a <= b:
             return None
         c = b * target // projected["active_batch"]
-        if c < b:
+        if a == b == c:
+            continue
+        if c < b or a == b:
+            # No previous response for a newly changing source.
             return None
         # (1/b - 1/c) / (1/a - 1/b). With nonnegative fixed cost per
         # wave, any mixture of these source effects is <= their maximum.
@@ -788,6 +791,12 @@ def continuation_cost(before, after, sizes, domain, clock_error):
                 or type(wall) not in (int, float) or not isfinite(wall)
                 or not 0 < stamps[-1] - stamps[0] <= wall):
             return None
+        # A requested tile can exceed the usable queue on a subset of
+        # ranks. Only a complete, consistent receipt tightens the bound.
+        ranks = row["committed_route"].get("ranks") or ()
+        live = [rank.get("queue_batch_ceiling") for rank in ranks]
+        if len(live) == len(widths) and all(_positive(q) and q <= w for q, w in zip(live, widths)):
+            widths = live
         limits.append(sum(widths))
         times.append(stamps)
         walls.append(wall)

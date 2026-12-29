@@ -7779,7 +7779,7 @@ def _same_route_program(old, new, world):
         return False
     for before, after in zip(old["shape"], new["shape"]):
         a, b = before.get("producer_rows"), after.get("producer_rows")
-        if type(a) is not int or type(b) is not int or not 0 < a < b or dict(before, producer_rows=b) != after:
+        if type(a) is not int or type(b) is not int or not 0 < a <= b or dict(before, producer_rows=b) != after:
             return False
     return True
 
@@ -7831,14 +7831,28 @@ def _cohort_comparison(original, wider, offer, record):
                         r["queue_batch_ceiling"] for r in previous["committed_route"]["ranks"]]):
                 return "PROGRAM_OR_ROUTE_DRIFT"
             continue
+        # One source can be saturated while another gains useful rows.
+        # Require a monotone change on every rank, and a real increase
+        # in usable queue width somewhere in this matched plan.
+        old_ranks = previous["committed_route"]["ranks"]
+        new_ranks = route["ranks"]
+        if len(old_ranks) != len(initial) or len(new_ranks) != len(plans):
+            return "ROUTE_RECEIPT_UNAVAILABLE"
+        widened = []
         for i, (a, b) in enumerate(zip(initial, plans)):
+            old_limit = old_ranks[i]["queue_batch_ceiling"]
+            new_limit = new_ranks[i]["queue_batch_ceiling"]
             if (b["batch"] != target or b["capacity"] < target
                     or any(a[k] != b[k] for k in ("shards", "world", "state_bytes"))
-                    or row["admitted_batches"][i] <= previous["admitted_batches"][i]
-                    or row["admitted_queue_capacities"][i] <= previous["admitted_queue_capacities"][i]
-                    or route["ranks"][i]["queue_batch_ceiling"] <=
-                    previous["committed_route"]["ranks"][i]["queue_batch_ceiling"]):
+                    or row["admitted_batches"][i] < previous["admitted_batches"][i]
+                    or row["admitted_queue_capacities"][i] < previous["admitted_queue_capacities"][i]
+                    or not 0 < old_limit <= new_limit <= row["admitted_batches"][i]):
                 return "WIDER_ROUTE_NOT_INSTALLED"
+            if new_limit > old_limit:
+                widened.append(i)
+        if not widened:
+            return "WIDER_ROUTE_NOT_INSTALLED"
+        record.setdefault("widened_ranks", {})[row["candidate"]] = widened
     leader = rows[replacements[original["selected"]]["replacement"]]
     chosen = next((row for row in attempts if row["candidate"] == wider.get("selected")), None)
     if not chosen or not _seconds(chosen.get("native_seconds")):
