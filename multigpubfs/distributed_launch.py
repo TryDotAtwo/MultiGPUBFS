@@ -2025,16 +2025,26 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
         arms = []
         try:
             with profile_budget(deadline):
-                for index, layout in enumerate(('cyclic', option)):
+                from .owner_layout import _admit_owner_alternative
+
+                def query(index, layout):
                     profile_timeout(float("inf"))
                     trial_env = owner_layout_env(env, layout)
                     response = graph_plan(f'owner-cold-{index}', cold, requested_batch, trial_env)
                     plan = response.get('value')
-                    if plan is None or plan['plan']['batch'] != requested_batch:
-                        break
-                    config = _rank_launch_config(plan, graph.digest(), bitmap=True, depth=depth)
-                    config['owner_layout_selection'] = finalize_owner_layout(graph, layout, evidence, world)
-                    arms.append((plan, _with_packet_job_token(config, trial_env)))
+                    return plan if plan is not None and plan['plan']['batch'] == requested_batch else None
+
+                control = query(0, 'cyclic')
+                if control is not None and matching_owner_geometry(baseline, control):
+                    option, candidate = _admit_owner_alternative(
+                        option, receipt, baseline, lambda i, layout: query(i + 1, layout), deadline)
+                    if candidate is not None:
+                        evidence['proposed'] = option
+                        for layout, plan in (('cyclic', control), (option, candidate)):
+                            trial_env = owner_layout_env(env, layout)
+                            config = _rank_launch_config(plan, graph.digest(), bitmap=True, depth=depth)
+                            config['owner_layout_selection'] = finalize_owner_layout(graph, layout, evidence, world)
+                            arms.append((plan, _with_packet_job_token(config, trial_env)))
         except ProfileBudgetExpired:
             pass
         if len(arms) != 2 or any(not matching_owner_geometry(baseline, arm[0]) for arm in arms):

@@ -127,6 +127,32 @@ def rank_layout_candidates(graph, inventory, nodes, *, deadline, cyclic_position
                                             ranked_alternatives=[row["option"] for row in eligible])
 
 
+def _admit_owner_alternative(first, receipt, baseline, query, deadline):
+    """A failed plan says nothing about the next layout. Never run a GPU pilot here."""
+    from .process_control import NativeGraphAdmissionError
+
+    def options():
+        yield first
+        for option in receipt.get("ranked_alternatives", ()):
+            if option != first:
+                yield option
+
+    for index, option in enumerate(options()):
+        if monotonic() >= deadline:
+            break
+        try:
+            plan = query(index, option)
+        except NativeGraphAdmissionError as error:
+            reason = error.native_code
+        else:
+            if plan is not None and matching_owner_geometry(baseline, plan):
+                receipt["proposed"] = option
+                return option, plan
+            reason = "GEOMETRY_MISMATCH" if plan is not None else "NO_PLAN"
+        receipt.setdefault("owner_admission_rejections", []).append(dict(option=option, reason=reason))
+    return None, None
+
+
 def matching_owner_geometry(baseline_plan, candidate_plan):
     """Reject a timing comparison if native admission changed another axis."""
     def normalized(admission):
@@ -517,7 +543,6 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
         return result("cyclic", receipt, baseline)
     pilot_depth = owner_observation_depth(graph, receipt)
     receipt["pilot_target_depth"] = pilot_depth
-    alternative_env = owner_layout_env(env, chosen)
     if selection is not None:
         pilot_inventory = baseline["inventory"]
         pilot_env = env
@@ -537,9 +562,12 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
     cutoff = deadline
     stage = "candidate-admission"
     try:
-        alternative = admit_with_inventory(pilot_inventory, mode, owner_layout_env(pilot_env, chosen), cutoff)
-        if not matching_owner_geometry(baseline, alternative):
+        chosen, alternative = _admit_owner_alternative(
+            chosen, receipt, baseline, lambda _, option: admit_with_inventory(
+                pilot_inventory, mode, owner_layout_env(pilot_env, option), cutoff), cutoff)
+        if alternative is None:
             return result("cyclic", dict(receipt, status="OWNER_LAYOUT_GEOMETRY_MISMATCH"), baseline)
+        alternative_env = owner_layout_env(env, chosen)
         reports, actual_geometry = [], None
         for index, (layout, admission) in enumerate((("cyclic", baseline), (chosen, alternative))):
             stage = f"pilot-{index}"

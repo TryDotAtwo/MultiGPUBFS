@@ -1372,3 +1372,20 @@ def test_full_chart_unprojects_noncanonical_flag_without_word_replay(monkeypatch
     for rank in range(size):
         assert chart.decode(rank) == (rank // 3, rank % 3)
         assert chart.encode(chart.decode(rank)) == rank
+
+
+def test_owner_admission_rejects_only_the_incompatible_layout():
+    from multigpubfs.owner_layout import _admit_owner_alternative
+
+    choices = ["lex-rank-interval", {"suffix_length": 1}, {"suffix_length": 2}, {"suffix_length": 3}]
+    receipt = dict(proposed=choices[0], ranked_alternatives=choices)
+    baseline = dict(plan=dict(batch=8))
+    calls = []
+
+    def query(index, option):
+        calls.append(option)
+        return [None, dict(plan=dict(batch=4)), baseline][index]
+
+    assert _admit_owner_alternative(choices[0], receipt, baseline, query, float("inf")) == (choices[2], baseline)
+    assert calls == choices[:3] and receipt["proposed"] == choices[2]
+    assert [r["option"] for r in receipt["owner_admission_rejections"]] == choices[:2]

@@ -115,9 +115,9 @@ def _separable_differences(matrix, shift, q, world, check):
             if period == 1 or a == 1 and not b:
                 counts[base % world] += n
                 continue
-            previous = _floor_sum(n, q*period, a*world, offset+q)
+            previous = _floor_sum(n, q*period, a*world, offset)
             for k in range(period):
-                current = _floor_sum(n, q*period, a*world, offset-k*q)
+                current = _floor_sum(n, q*period, a*world, offset-(k+1)*q)
                 if previous != current:
                     counts[(base-dst*q*k) % world] += previous-current
                 previous = current
