@@ -7739,3 +7739,36 @@ def test_matched_route_can_widen_only_the_unsaturated_source():
     assert compare((4, 4))[0] == "WIDER_ROUTE_NOT_INSTALLED"
     assert compare((3, 8))[0] == "ROUTE_RECEIPT_UNAVAILABLE"
     assert compare((4, 8), (0., 1., 4., 8.))[0] == "UNCONFIRMED_PHASE_GAIN"
+
+
+@pytest.mark.parametrize("capacity", [47, 100])
+def test_resident_offer_inverts_actual_admission_before_pricing(capacity):
+    from multigpubfs.resident_route import resident_offers, _projected_width
+
+    layers = [1, 4, 12, 50]
+    plans = [dict(batch=16, capacity=capacity, world=2, shards=1, queue_capacity=32)] * 2
+    ranks = [dict(queue_batch_ceiling=q, actual_queue_capacity=32, reserve_bytes=0,
+                  product_route_generators=1, bitmap_storage_bytes=32, storage_allocated_bytes=0,
+                  owner_control_allocated_bytes=0, transport_device_peak_bytes=32,
+                  transport_allocated_bytes=32, frontier_workspace_bytes=0,
+                  batch_route_scratch_bytes=0, queues_allocated_bytes=32,
+                  owner_spill_allocated_bytes=0) for q in (3, 8)]
+    row = dict(candidate="arm", rank_geometry=plans, admitted_batches=[8, 16],
+               layer_sizes=layers, reason="PROFILE_HASH_FOOTPRINT", native_seconds=3.,
+               pilot_launch_mode="resident", wall_seconds=4.,
+               committed_route=dict(stamps=[0., 1., 2., 3.], ranks=ranks))
+    evidence = dict(status="FIXED_DOMAIN_CAPACITY", selected="arm", attempts=[row],
+                    final_round_skipped="HASH_STORAGE_LOWER_BOUND",
+                    matched_layer_sizes=layers, selected_fixed_domain=dict(domain=512))
+    inventory = [dict(free_bytes=4096, additional_reserve_bytes=0)] * 2
+    offer, = resident_offers(evidence, inventory, 60.)
+    limits = offer["alternatives"]["arm"]["by_rank"]
+    assert [_projected_width(rank, 16) for rank in limits] == [3, 8]
+
+    def useful(request):
+        return [min(max(layers[:-1]), q*request//16) for q in (3, 8)]
+
+    target = offer["proposed_batch"]
+    assert 16 < target <= capacity
+    assert [r["projected_live_batch"] for r in limits] == useful(capacity) == useful(target)
+    assert useful(target-1) != useful(target)

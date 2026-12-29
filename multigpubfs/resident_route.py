@@ -359,9 +359,9 @@ def _proposal(attempt, inventory, layers, domain):
     batches = {p.get("batch") for p in plans}
     if len(batches) != 1 or not _positive(current := batches.pop()):
         return None
-    # The largest measured expansion gives a useful-work ceiling. No
-    # post-stop layer or expected graph size enters this decision.
-    limit = min(max(layers[:-1]), (domain + len(ranks) - 1) // len(ranks))
+    # A frontier bounds useful source rows, not the requested tile.
+    # Admission and queue limits may both attenuate that request.
+    useful = min(max(layers[:-1]), (domain + len(ranks) - 1) // len(ranks))
     bounds = []
     for inv, rank, plan, active in zip(inventory, ranks, plans, attempt["admitted_batches"]):
         free, reserve = inv.get("free_bytes"), inv.get("additional_reserve_bytes")
@@ -385,10 +385,12 @@ def _proposal(attempt, inventory, layers, domain):
         # The direct producer and its sort use a signed row count strictly
         # below INT_MAX. A fixed-batch plan also needs capacity >= batch.
         abi = (2**31 - 2) // rank["product_route_generators"]
-        limit = min(limit, memory, abi, plan["capacity"])
+        feasible = min(memory, abi, plan["capacity"])
         bounds.append(dict(available_bytes=available, observed_workspace_bytes=charge,
                            memory_batch=memory, producer_batch=abi, live_batch=rank["queue_batch_ceiling"],
-                           active_batch=active))
+                           active_batch=active, requested_batch=current, useful_rows=useful,
+                           feasible_request=feasible))
+    limit = min(row["feasible_request"] for row in bounds)
     if limit <= current:
         return None
     return current, limit, bounds
@@ -505,6 +507,29 @@ def _wave_count(layers, limits):
     return sum((n + total - 1) // total for n in layers[:-1])
 
 
+def _projected_width(rank, target):
+    """Conditional request-to-queue response anchored at the observed request."""
+    requested = rank.get("requested_batch", rank["active_batch"])
+    live = rank["live_batch"]
+    # A source already covering every measured expansion has no further
+    # opportunity on this replay. Do not forecast an artificial regression.
+    projected = live * target // requested
+    return min(projected, max(live, rank.get("useful_rows", projected)))
+
+
+def _cohort_width(changes):
+    """Least shared request matching every useful queue at the feasible ceiling.
+
+    For a requested width x, the linear model yields floor(live*x/requested).
+    Inverting the floor for each attainable integer target and taking their
+    maximum preserves every rank's modeled opportunity, including skew.
+    """
+    ceiling = min(limit for _, limit, _ in changes.values())
+    return max((_projected_width(rank, ceiling) * current + rank["live_batch"] - 1)
+               // rank["live_batch"]
+               for current, _, ranks in changes.values() for rank in ranks)
+
+
 def _remaining_wave_ratio(old, active, proposal, target):
     """Relative changes in reciprocal tile width, for each source independently."""
     ratios = []
@@ -515,7 +540,7 @@ def _remaining_wave_ratio(old, active, proposal, target):
         a, b = previous["queue_batch_ceiling"], current["queue_batch_ceiling"]
         if projected["live_batch"] != b or not 0 < a <= b:
             return None
-        c = b * target // projected["active_batch"]
+        c = _projected_width(projected, target)
         if a == b == c:
             continue
         if c < b or a == b:
@@ -729,12 +754,14 @@ def resident_offers(evidence, inventory, budget):
                    projected_extra_bytes_per_rank=delta)
     if len(changes) != len(trials):
         return
-    size = min(proposal[1] for proposal in changes.values())
+    size = _cohort_width(changes)
+    if size <= current:
+        return
     offers = {}
     extra = 0
     for key, (_, limit, ranks) in changes.items():
         live = [r["live_batch"] for r in ranks]
-        projected = [r["live_batch"] * size // r["active_batch"] for r in ranks]
+        projected = [_projected_width(r, size) for r in ranks]
         before = _wave_count(layers, live)
         after = _wave_count(layers, projected)
         if not _can_reduce_source_waves(layers, live, projected):
