@@ -611,6 +611,14 @@ def _remote_control_budget(control_seconds, remaining):
                 pair_fits=comparison < remaining)
 
 
+def _execution_nodes(inventory):
+    """Prefer a complete boot identity partition to container names."""
+    nodes = tuple(row.get("owner_node_index") for row in inventory)
+    if all(type(node) is int and node >= 0 for node in nodes):
+        return nodes
+    return tuple(row.get("hostname") or None for row in inventory)
+
+
 def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipes, excluded,
                               *, control_seconds=0.0, admission_candidate=None, remaining=None):
     """Amortize cold multi-node startup over one reference and a certified Push.
@@ -621,7 +629,7 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
     from .execution_selection import (_balanced_coordinate_probe, _comparison_controls,
                                       admission_only_execution_eligible)
 
-    hosts = {row.get("hostname") for row in inventory if row.get("hostname")}
+    hosts = set(_execution_nodes(inventory)) - {None}
     if len(hosts) < 2 or len(candidates) < 2:
         return None
     reference = next((key for key in candidates if admission_only_execution_eligible(key)), None)

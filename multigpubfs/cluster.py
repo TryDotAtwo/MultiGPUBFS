@@ -590,14 +590,8 @@ class Cluster:
         if (explicit_orbit is not None or orbit is not None or rotations
                 or two_way_interval_generation or check_v2_topology) and not save_all_states:
             orbit_identity = _orbit_rank_devices(self._local_device(), env, registry_deadline)
-        owner_node = None
-        owner_placement = (
-            world > 1 and automatic_execution and graph.action["kind"] == "permutation"
-            and (capabilities.get("bitmap_dense_rank_interval_v1") is True
-                 or world > 2 and not save_all_states and capabilities.get(BITMAP_MIXED_INTERVAL_ABI) is True)
-        )
-        if owner_placement:
-            owner_node = _owner_node_boot_id()
+        # Placement is a property of the ranks, independent of the action or ABI.
+        owner_node = _owner_node_boot_id() if world > 1 and automatic_execution else None
         host_memory = None
         if (automatic_execution and job["preset"] == "maxmemory"
                 and mapped_hash_index_available(capabilities, env, save_all_states=save_all_states)):
@@ -827,6 +821,8 @@ class Cluster:
                 probe["timeout"] = min(60, remaining)
             inventory_env = dict(env, MGBFS_EXPERIMENTAL_SEGMENTED24="1", MGBFS_GENERIC_HISTORY="hash")
             local = dict(self.inventory(native, inventory_env, self._local_device(), **probe), hostname=socket.gethostname())
+            if rank_nodes is not None:
+                local["owner_node_index"] = rank_nodes[rank]
             if admission_evidence is not None:
                 local["admission_evidence"] = admission_evidence
             before_put = time.perf_counter()
@@ -1015,8 +1011,10 @@ class Cluster:
                         if any(row["digest"] != catalog.digest for row in votes):
                             raise RuntimeError("EXTERNAL_EXECUTION_CATALOG_MISMATCH")
                         if previous_put is not None:
-                            remote_seconds = max((row["control_seconds"] for row, device in zip(votes, inventory)
-                                                  if device["hostname"] != inventory[0]["hostname"]), default=0.0)
+                            from .distributed_launch import _execution_nodes
+                            nodes = _execution_nodes(inventory)
+                            remote_seconds = max((row["control_seconds"] for row, node in zip(votes, nodes)
+                                                  if node != nodes[0]), default=0.0)
                         self.store.put(label, catalog.digest, deadline=catalog_control_deadline)
                     if self.store.get(label, **catalog_wait()) != catalog.digest:
                         raise RuntimeError("EXTERNAL_EXECUTION_CATALOG_MISMATCH")

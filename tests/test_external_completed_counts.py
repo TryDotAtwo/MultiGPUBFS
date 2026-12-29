@@ -160,8 +160,8 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
             domains[key] = sum(reports[0]['layer_sizes'])
     inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
     if compare == 'multi_node':
-        inventory[1] = dict(inventory[1], hostname='peer')
-        reports[1]['_execution_counts']['hostname'] = 'peer'
+        # Container names collide across two physical nodes.
+        inventory = [dict(row, owner_node_index=i) for i, row in enumerate(inventory)]
     launches = []
     broadcast = {}
 
