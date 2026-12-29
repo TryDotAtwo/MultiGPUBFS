@@ -2036,7 +2036,9 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
             basis_proof.update(canonical_measure=counts[identity], proposed_measure=counts[layout.transform],
                                canonical_bound=layout.baseline_cost.total, proposed_bound=layout.selected_cost.total)
         cyclic_proof = False
-        if owner_program:
+        # Repartitioning is a property of the executable map, independent
+        # of whether its construction minimized code length or crossings.
+        if cyclic_world is not None:
             from .affine_owner_coordinates import cyclic_measure
             counts = interval_counts if interval_counts is not None else {}
             for q, chart in ((identity, coordinates), (layout.transform, layout.coordinates)):
@@ -2069,6 +2071,10 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
     )
     if cyclic_world is not None:
         proposal.update(owner_mode="cyclic_rank", owner_world=world, owner_reassignment_possible=True)
+        if cyclic_proof:
+            # Keep program length / XOR support in its original units.
+            proposal.update(basis_proof=basis_proof, crossing_count="EXACT",
+                            scope="FULL_COORDINATE_DOMAIN", labelled_arcs=coordinates.domain * len(coordinates.M))
     if interval:
         # Optimize a certified bound, then count the actual full-box
         # crossings. Neither quantity is a speed or reachability claim.
@@ -2082,8 +2088,7 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
                         proposed_model_cost=cost(basis_proof["proposed_measure"]))
     elif owner_program:
         if cyclic_proof:
-            proposal.update(basis_proof=basis_proof,
-                            baseline_model_cost=basis_proof["canonical_measure"]["total"],
+            proposal.update(baseline_model_cost=basis_proof["canonical_measure"]["total"],
                             proposed_model_cost=basis_proof["proposed_measure"]["total"])
         proposal.update(model_target="AFFINE_CYCLIC_OWNER_CUT", scope="FULL_COORDINATE_DOMAIN",
                         labelled_arcs=coordinates.domain * len(coordinates.M),

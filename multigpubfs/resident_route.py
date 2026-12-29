@@ -131,7 +131,8 @@ def layout_exposure(proposal, charge):
 
 def _measured_cut(proposal):
     return (proposal.get("model_target") == "AFFINE_INTERVAL_CROSSINGS"
-            or (proposal.get("model_target") == "AFFINE_CYCLIC_OWNER_CUT" and proposal.get("basis_proof")))
+            or (proposal.get("basis_proof") and (proposal.get("owner_mode") == "cyclic_rank"
+                or proposal.get("model_target") == "AFFINE_CYCLIC_OWNER_CUT")))
 
 
 def order_interval_leaves(order, leaves, recipes, dependencies, evidence):

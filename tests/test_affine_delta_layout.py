@@ -210,6 +210,11 @@ def test_binary_owner_flag_changes_the_label_cut_on_the_actual_launch_path():
                   bitmap_domain=original.domain)
     _check_affine_matrix_receipt(graph, [report] * 2, "matrix", env, features)
     proposal = alternative.recipe.proposal
+    from multigpubfs.resident_route import _measured_cut, _replay_bounds
+    assert _measured_cut(proposal)
+    bound = _replay_bounds(proposal, original.domain)
+    assert bound["rank_cut"] == (original.domain * proposal["after"]["remote_labels"],) * 2
+    assert proposal["basis_proof"]["canonical_measure"]["total"] == original.domain * proposal["before"]["remote_labels"]
     for rank in range(original.domain):
         mapped = changed.encode(original.decode(rank))
         before = after = 0
