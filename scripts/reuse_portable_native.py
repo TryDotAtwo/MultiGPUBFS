@@ -77,6 +77,7 @@ def changed_package(git, source, target, *, rebuild_cli=False):
             "scripts/bfs_accounting.py",
             ".github/bfs-ledger.json",
             ".github/bfs-portability.json",
+            ".github/bfs-wheel-reuse.json",
             "README.md",
             "scripts/benchmark_segmented_presets.py",
             "scripts/segmented_benchmark_gpu.py",
