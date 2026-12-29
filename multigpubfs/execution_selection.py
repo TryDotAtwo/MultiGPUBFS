@@ -4192,8 +4192,18 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if getattr(launch, "placement_sources", None):
         order = list(order)
     exchange_started = None
+    opening_pair = None
     with TemporaryDirectory(prefix="mgbfs-execution-pilots-", dir=pilot_directory) as directory:
         for index, candidate in enumerate(order):
+            if opening_pair and index == len(opening_pair):
+                # A refused or censored placement never replaces the
+                # reference. The public fallback is unchanged in either case.
+                anchor, peer = opening_pair
+                if (peer in reports and _matched_opening(anchor, opening_pair, screen_controls, reports)
+                        and (reports[peer].get("fixed_domain") or {}).get("domain")
+                        == reports[anchor]["fixed_domain"]["domain"]):
+                    evidence["placement_reference"] = dict(previous=base, anchor=anchor, peer=peer)
+                    base = anchor
             forecast = None
             probing_storage = candidate == storage_probe and (not index or "capacity_replans" in evidence)
             if route_batch is not None and (not storage_probe or (index and resident_control is None)):
@@ -4311,11 +4321,20 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             if buy["decision"] == "PRODUCTIVE_PROBE":
                                 stop = dict(reason="BUY_DEEPER_OBSERVATION", group=list(group),
                                             next=fresh[0], after=index)
-                if (stop and stop["reason"] == "RESERVE_MEASURED_FINAL_ROUND"
-                        and adaptive_cold_screen and not completed_pilots and not fixed_trial
+                # A standalone resident opener already supplies the control
+                # for a measured exchange intervention. An unrelated cold
+                # launcher is not a prerequisite for that comparison.
+                opening_merge = (index == 1 and stop is None and not leading
+                                 and order[0] == first_probe and base != first_probe
+                                 and not screen_controls.get(first_probe)
+                                 and admission_only_execution_eligible(first_probe)
+                                 and (reports.get(first_probe, {}).get("sent_bytes") or 0) > 0
+                                 and reports[first_probe].get("fixed_domain"))
+                if (adaptive_cold_screen and not completed_pilots and not fixed_trial
                         and not product_screen and not pull_cohort and not cpu_full
                         and getattr(launch, "placement_sources", None)
-                        and _matched_opening(base, order[:index], screen_controls, reports)):
+                        and (opening_merge or (stop and stop["reason"] == "RESERVE_MEASURED_FINAL_ROUND"
+                             and _matched_opening(base, order[:index], screen_controls, reports)))):
                     # All optional merges compete for the same single
                     # production replay. A timeout consumes real wall and
                     # cannot renew the original acquisition allowance.
@@ -4326,7 +4345,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         reports, stamps, screen_controls, portfolio_domain_floor, deadline - monotonic(),
                         programs=getattr(launch, "placement_programs", None),
                         peer_snapshot=getattr(launch, "placement_peers", None),
-                        matched=reports[base]["layer_sizes"])
+                        matched=reports[first_probe if opening_merge else base]["layer_sizes"])
                     if contrast_offer:
                         now = monotonic()
                         if not _charge_merge_search(contrast_offer, now - exchange_started):
@@ -4335,7 +4354,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     if contrast_offer:
                         candidate = contrast_offer["candidate"]
                         order.insert(index, order.pop(order.index(candidate, index)))
-                        offer = contrast_offer["budget_seconds"]
+                        limit = contrast_offer["budget_seconds"]
+                        offer = min(offer, limit) if opening_merge and offer is not None else limit
+                        if opening_merge:
+                            opening_pair = (first_probe, candidate)
                         evidence.setdefault("exchange_contrasts", []).append(contrast_offer)
                         stop = None
                 # Check the actual next arm after all forecast-driven reordering.
