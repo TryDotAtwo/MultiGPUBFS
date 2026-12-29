@@ -7,6 +7,7 @@ execution evidence are required before automatic performance selection.
 """
 
 from dataclasses import dataclass
+from functools import cached_property
 from hashlib import sha256
 import json
 from math import isfinite
@@ -595,6 +596,21 @@ class TriangularOrbitCodec:
     maps: tuple
     shifts: tuple
 
+    @cached_property
+    def projected_actions(self):
+        """Prove P M = A P separately for every labelled map.
+
+        A nonzero coefficient on an omitted digit requires the lift
+        fallback unless another proof establishes its elimination.
+        """
+        axes = tuple(i for i, _ in self.witnesses)
+        omitted = set(range(len(self.transform))).difference(axes)
+        return tuple(
+            None if any(matrix[i][j] for i in axes for j in omitted)
+            else (tuple(tuple(matrix[i][j] for j in axes) for i in axes),
+                  tuple(shift[i] for i in axes))
+            for matrix, shift in zip(self.maps, self.shifts, strict=True))
+
     @property
     def domain(self):
         return self.prime ** len(self.witnesses)
@@ -636,6 +652,18 @@ class TriangularOrbitCodec:
     def step(self, rank, generator):
         if type(generator) is not int or not 0 <= generator < len(self.maps):
             raise ValueError("UNKNOWN_GENERATOR")
+        action = self.projected_actions[generator]
+        if action is not None:
+            if type(rank) is not int or not 0 <= rank < self.domain:
+                raise ValueError("ORBIT_RANK_OUT_OF_RANGE")
+            matrix, bias = action
+            digits = []
+            for _ in self.witnesses:
+                rank, x = divmod(rank, self.prime)
+                digits.append(x)
+            image = _apply(matrix, digits, self.prime)
+            return sum(((x+b) % self.prime) * self.prime ** i
+                       for i, (x, b) in enumerate(zip(image, bias, strict=True)))
         y = _apply(self.maps[generator], self._lift(rank), self.prime)
         return self._project(tuple((a+b) % self.prime for a, b in zip(y, self.shifts[generator])))
 

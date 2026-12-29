@@ -833,3 +833,28 @@ def test_partial_orbit_projection_preserves_labelled_edges_and_rejects_aliases()
             shifted, (x, y, (z+1) % p), shifted]
     with pytest.raises(ValueError, match="OUTSIDE_CERTIFIED_ORBIT"):
         codec.encode((1, 1, 0))
+
+
+def test_partial_projection_mixes_direct_and_lifted_labels(monkeypatch):
+    from multigpubfs.physical_coordinates import compile_partial_orbit
+
+    # y is determined by x. Only the last generator needs y to update z.
+    cert = dict(domain_kind="invariant-affine-hull", prime=5, domain=125,
+                move_linear=[[[1,0,0], [1,1,0], [0,0,1]],
+                             [[1,0,0], [0,1,0], [0,0,1]],
+                             [[1,0,0], [0,1,0], [0,1,1]]],
+                move_deltas=[[1,0,0], [0,0,1], [0,0,0]])
+    codec = compile_partial_orbit(cert)
+    assert [a is not None for a in codec.projected_actions] == [True, True, False]
+    for k in range(codec.domain):
+        x, y, z = codec.decode(k)
+        assert codec.decode(codec.step(k, 2)) == (x, y, (z+y) % 5)
+    def forbidden(*args):
+        raise AssertionError("direct label unnecessarily lifted")
+    monkeypatch.setattr(type(codec), "_lift", forbidden)
+    for k in range(codec.domain):
+        x, z = k % 5, k // 5
+        assert codec.step(k, 0) == (x+1) % 5 + 5*z
+        assert codec.step(k, 1) == x + 5*((z+1) % 5)
+    with pytest.raises(ValueError, match="ORBIT_RANK_OUT_OF_RANGE"):
+        codec.step(codec.domain, 0)
