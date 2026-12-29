@@ -332,7 +332,8 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
     if rank != 0:
         watchdog = (time.perf_counter() + remaining + _PEER_WATCHDOG_GRACE_SECONDS
                     + _EXECUTION_CONTROL_DRAIN_SECONDS)
-        for index in range(max_trials):
+        from itertools import count
+        for index in (count() if max_trials is None else range(max_trials)):
             label = f"{prefix}/trial-{index}"
             ready_at = time.perf_counter()
             store.put(f"{label}/ready/{rank}", rank_context, deadline=watchdog)
@@ -381,7 +382,7 @@ def _run_collective_trials(store, rank, world, startup_deadline, admit_cold, lau
             error.trial_evidence = {"reason": reason, "index": len(observations) - 1}
             raise error
 
-        if index >= max_trials:
+        if max_trials is not None and index >= max_trials:
             return failed("TRIAL_LIMIT")
         if started >= planning_end:
             return failed("LAUNCH_BUDGET_EXHAUSTED")
@@ -587,9 +588,9 @@ def run_batch_trials(store, rank, world, baseline, startup_deadline, admit_cold,
 
 
 def run_owner_trials(store, rank, world, startup_deadline, launch, choose):
-    """Run at most one matched owner pair with independently configured arms."""
+    """The coordinator terminates the finite owner catalogue via the selection key."""
     return _run_collective_trials(store, rank, world, startup_deadline, lambda arm, _deadline: arm,
-                                  launch, choose, prefix="owner-layout-profile", max_trials=2)
+                                  launch, choose, prefix="owner-layout-profile", max_trials=None)
 
 
 def run_execution_trials(store, rank, world, startup_deadline, admit_cold, launch, choose, *, prefix, max_trials,

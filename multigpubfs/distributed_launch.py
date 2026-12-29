@@ -2034,6 +2034,7 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
                     plan = response.get('value')
                     return plan if plan is not None and plan['plan']['batch'] == requested_batch else None
 
+                admission_start = time.perf_counter()
                 control = query(0, 'cyclic')
                 if control is not None and matching_owner_geometry(baseline, control):
                     option, candidate = _admit_owner_alternative(
@@ -2051,6 +2052,7 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
             receipt['status'] = 'OWNER_LAYOUT_COLD_GEOMETRY_UNAVAILABLE'
             return finalize_owner_layout(graph, 'cyclic', receipt, world)
 
+        initial_setup = time.perf_counter() - admission_start
         reports = [[], []]
         batches = []
         receipt['pilot_attempts'] = []
@@ -2083,6 +2085,39 @@ def _profile_external_owner_layout(graph, store, rank, world, inventory, baselin
         baseline_reports, candidate_reports = reports
         selected, receipt = select_measured_owner(baseline_reports, candidate_reports, option, receipt)
         if receipt['measured']:
+            from .owner_layout import _continue_owner_trials
+
+            def run_extra(layout, net):
+                began = time.perf_counter()
+                try:
+                    with profile_budget(deadline):
+                        plan = query(len(receipt['external_trial_requests']), layout)
+                        if plan is None or not matching_owner_geometry(baseline, plan):
+                            return None
+                        trial_env = owner_layout_env(env, layout)
+                        config = _rank_launch_config(plan, graph.digest(), bitmap=True, depth=depth)
+                        config['owner_layout_selection'] = finalize_owner_layout(
+                            graph, layout, dict(evidence, proposed=layout), world)
+                        arm = (plan, _with_packet_job_token(config, trial_env))
+                except ProfileBudgetExpired:
+                    return None
+                started = time.perf_counter()
+                setup = started - began
+                if setup >= net or started >= end:
+                    return None
+                receipt['external_trial_requests'].append(layout)
+                result = probe(arm)
+                wall = time.perf_counter() - started
+                if result is None:
+                    return None
+                admission, extra = result
+                _, _, batch, _, _ = _pilot_evidence(admission, extra, requested_batch)
+                if batch != batches[0] or any(row['reason'] != 'PROFILE_LAYER_LIMIT' for row in extra):
+                    return None
+                return extra, dict(layout=layout, wall_seconds=wall), setup
+
+            selected, receipt = _continue_owner_trials(
+                receipt, selected, reports, lambda: end - time.perf_counter(), initial_setup, run_extra)
             receipt['pilot_admitted_batches'] = list(batches[0])
             receipt['pilot_layer_sizes'] = baseline_reports[0]['layer_sizes'][:receipt['pilot_last_depth'] + 1]
         return finalize_owner_layout(graph, selected, receipt, world)

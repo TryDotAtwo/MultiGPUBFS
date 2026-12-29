@@ -1405,3 +1405,32 @@ def test_owner_front_uses_cut_regret_independently_of_iteration_order():
         ranked = list(_fronts(order, [4, 8]))
         assert [r["option"] for r in ranked] == ["c", "d", "b", "a"]
         assert [r["worst_cut_envelope_gap"] for r in ranked] == [4, 4, 8, 12]
+
+
+def test_owner_continuation_reprices_after_matched_collective():
+    from multigpubfs.owner_layout import _continue_owner_trials, select_measured_owner
+
+    def rows(scale):
+        return [dict(layer_sizes=[1, 10, 100, 1000, 10000], reason="PROFILE_LAYER_LIMIT",
+                     layer_seconds=[scale*x for x in (1, 10, 100, 1000)]) for _ in range(2)]
+
+    first = "lex-rank-interval"
+    next_map = {"suffix_length": 1}
+    receipt = dict(pilot_attempts=[dict(layout="cyclic", wall_seconds=1112),
+                                   dict(layout=first, wall_seconds=2223)],
+                   forecasts=[dict(generator_support_bound=dict(reachable_states_upper_bound=1000000))],
+                   ranked_alternatives=[first, next_map, {"suffix_length": 2}])
+    base, other = rows(1), rows(2)
+    selected, receipt = select_measured_owner(base, other, first, receipt)
+    calls = []
+
+    def launch(layout, net):
+        calls.append(layout)
+        assert net > 0
+        return rows(0.001), dict(layout=layout, wall_seconds=2), 0
+
+    winner, result = _continue_owner_trials(receipt, selected, [base, other], lambda: 100000, 0, launch)
+    assert winner == next_map and calls == [next_map]
+    assert result["owner_continuation"][-1]["value"]["observations"] == [0, 1, 2]
+    assert not result["owner_continuation"][-1]["value"]["probe"]
+    assert [a["layout"] for a in result["pilot_attempts"]] == ["cyclic", next_map]

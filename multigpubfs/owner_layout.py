@@ -474,6 +474,64 @@ def owner_response_deadline(deadline, env, *, started=None, max_seconds=None):
     return monotonic() + len(("cold_plan", "execution")) * len(("control", "alternative")) * startup_timeout(env)
 
 
+def _continue_owner_trials(receipt, selected, reports, remaining, prepare_seconds, run):
+    """Reuse the matched control. Only a completed comparable trial can displace it."""
+    from .pilot_value import ownership_probe_value
+
+    attempts = list(receipt["pilot_attempts"])
+    limits = [(row.get("generator_support_bound") or {}).get("reachable_states_upper_bound")
+              for row in receipt.get("forecasts", ())]
+    domain = min((n for n in limits if type(n) is int and n > 0), default=None)
+    if not receipt.get("measured") or not domain or len(attempts) != 2:
+        return selected, receipt
+    rejected = [r["option"] for r in receipt.get("owner_admission_rejections", ())]
+    incumbent = int(selected != "cyclic")
+    observations = []
+    rows = list(reports)
+    decisions = []
+    for option in receipt.get("ranked_alternatives", ()):
+        if option in rejected or any(a["layout"] == option for a in attempts):
+            continue
+        while len(observations) < len(rows):
+            i = len(observations)
+            prefix = _owner_prefix(rows[i])
+            if not prefix or any(r.get("reason") != "PROFILE_LAYER_LIMIT" for r in rows[i]):
+                return selected, receipt
+            observations.append((i, *prefix, attempts[i]["wall_seconds"]))
+        budget = remaining() - prepare_seconds
+        price = ownership_probe_value(observations, domain, budget, eligible={incumbent})
+        decision = dict(option=option, preparation_seconds=prepare_seconds, value=price)
+        decisions.append(decision)
+        receipt.update(owner_continuation=decisions, all_owner_attempts=attempts)
+        if not price or not price["probe"]:
+            break
+        # Admission is a trial-only expense, not a recurring production charge.
+        net = min(m["decision_seconds"] for m in price["posteriors"].values())
+        if net <= prepare_seconds:
+            decision["stop"] = "ADMISSION_COST"
+            break
+        result = run(option, net)
+        if result is None:
+            decision["stop"] = "UNAVAILABLE"
+            break
+        trial, attempt, preparation = result
+        prepare_seconds = max(prepare_seconds, preparation)
+        attempts.append(attempt)
+        rows.append(trial)
+        pair = dict(receipt, pilot_attempts=[attempts[0], attempt], proposed=option, measured=False)
+        winner, compared = select_measured_owner(rows[0], trial, option, pair)
+        if not compared["measured"]:
+            decision["stop"] = "UNMATCHED"
+            break
+        if winner != "cyclic" and incumbent:
+            pair["pilot_attempts"] = [attempts[incumbent], attempt]
+            winner, _ = select_measured_owner(rows[incumbent], trial, option, pair)
+        if winner != "cyclic":
+            selected, receipt, incumbent = option, compared, len(rows) - 1
+        decision["retained"] = selected
+    return selected, receipt
+
+
 def owner_replay_value(reports, receipt, budget):
     """Value of the challenger after charging the complete observed control."""
     from .pilot_value import ownership_probe_value
