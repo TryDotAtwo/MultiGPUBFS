@@ -998,13 +998,16 @@ def test_cold_counts_launch_uses_only_a_certified_full_box_cut():
         calls.append(key)
         raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
 
+    from multigpubfs.distributed_launch import _external_launch_schedule
     timeout.rank_nodes = nodes
+    schedule = _external_launch_schedule([{}, {}], keys, remote_domains, remote, {}, rank_nodes=nodes)
+    assert schedule["candidates"] == [keys[0], baseline]
     _, evidence = selection._compare_execution(
         graph, keys, "balanced", monotonic()+60, timeout, dense_domains=remote_domains, dense_recipes=remote,
         reference_prefix=dict(layer_sizes=[1], stop="LIMIT"),
         inherited_bounds=dict(graph_digest=graph.digest(), certified_reachable_states=p*p),
         capture_counts=lambda *_: False, retained_screen=lambda *_: False,
-        pull_cohort=dict(evidence_key="external_launch_schedule", candidates=[keys[0], baseline], node_count=2))
+        pull_cohort=schedule)
     cut = evidence["external_cut_comparison"]
     assert cut["speed_status"] == "UNVERIFIED"
     assert calls[:4] == [baseline, keys[0], cut["control"], cut["candidate"]]

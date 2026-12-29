@@ -7164,7 +7164,7 @@ def _next_cold_comparison(order, index, reusable, controls):
 
 
 def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="balanced", cost_groups=None,
-                               include_independent=False):
+                               include_independent=False, design_candidates=None):
     """Compare cold Push anchors without assigning a speed to their domain."""
     # The external caller has already removed arms with prerequisites.
     # A plain ranker needs no coordinate receipt to enter the same design.
@@ -7180,7 +7180,10 @@ def _balanced_coordinate_probe(candidates, domains, recipes, *, route_geometry="
             continue
         if (recipes.get(key) or {}).get("generation", plan.generation) == "direct":
             eligible.append(key)
-    return _coordinate_opening(eligible, candidates, domains, recipes, cost_groups=cost_groups)
+    # Eligibility applies to the first launch. Dependent arms are still
+    # informative contrasts after their own control has been measured.
+    pool = candidates if design_candidates is None else design_candidates
+    return _coordinate_opening(eligible, pool, domains, recipes, cost_groups=cost_groups)
 
 
 def _owner_control(key):

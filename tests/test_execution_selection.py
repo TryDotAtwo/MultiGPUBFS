@@ -7790,3 +7790,25 @@ def test_resident_offer_inverts_actual_admission_before_pricing(capacity):
     assert 16 < target <= capacity
     assert [r["projected_live_batch"] for r in limits] == useful(capacity) == useful(target)
     assert useful(target-1) != useful(target)
+
+
+def test_external_opening_counts_dependent_contrasts_without_launching_them(monkeypatch):
+    from types import SimpleNamespace
+    from multigpubfs import execution_selection as selection
+    from multigpubfs.distributed_launch import _external_launch_schedule
+
+    plans = ("isolated", "anchor", "change")
+    specs = dict(route_geometry="requested", expansion="push", color_control=False, control=None,
+                 execution_control=None, generation="direct")
+    monkeypatch.setattr(selection, "DENSE_COORDINATE_RECIPES", {
+        key: SimpleNamespace(**specs, coordinate_control="anchor" if key == "change" else None)
+        for key in plans})
+    monkeypatch.setattr(selection, "_comparison_controls", lambda *a, **kw: {"change": ["anchor"]})
+    monkeypatch.setattr(selection, "admission_only_execution_eligible", lambda key: key == "reference")
+    arm = dict(coordinate_codec="a", generation="direct", frontier_bits=3)
+    recipes = dict(anchor=arm, change=dict(arm, frontier_bits=2),
+                   isolated=dict(arm, coordinate_codec="b", owner_layout="interval"))
+    for order in (plans, plans[::-1]):
+        schedule = _external_launch_schedule([{}, {}], ("reference", *order), dict.fromkeys(plans, 100),
+                                             recipes, {}, rank_nodes=(0, 1))
+        assert schedule["candidates"] == ["reference", "anchor"]
