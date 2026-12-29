@@ -168,7 +168,7 @@ def _purchase_window(models, budget, *, mixtures=None):
 def _forecasts(anchor, left, right, reports, stamps, domain, budget):
     sizes = reports[anchor]["layer_sizes"]
     expanded = sum(sizes[:-1])
-    if type(domain) is not int or domain <= sum(sizes):
+    if type(domain) is not int or domain < sum(sizes):
         return None
     keys = [k for k, row in reports.items() if _timed(row, stamps.get(k))
             and row["layer_sizes"] == sizes]
@@ -196,6 +196,9 @@ def _forecasts(anchor, left, right, reports, stamps, domain, budget):
     paths = production_work_samples(sizes, domain, domain-expanded, (reports[k] for k in keys))
     if not paths:
         return None
+    if "path_certified" in paths:
+        bounds["domain"] = paths["path_certified"]
+        bounds["growth"] = min(bounds["growth"], bounds["domain"])
     bounds.update(paths)
     cases = {}
     for name, sample, work in (("stationary", (early, late), expanded),
@@ -408,6 +411,7 @@ def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
     selected = min(eligible, key=lambda key: (regrets[key], key != incumbent))
     return dict(selected=selected, prefix_leader=incumbent, replay_regret_seconds=regrets,
                 replay_ranges_seconds=result["replay_ranges_seconds"],
+                input_scenarios=result["input_scenarios"],
                 remaining_inputs=result["remaining_inputs"], remaining_layers=result["remaining_layers"],
                 layer_model=result["layer_model"], remaining_layer_ceiling=result["remaining_layer_ceiling"],
                 budget_seconds=budget, calibration="CONDITIONAL_WINDOW_REPLAY",

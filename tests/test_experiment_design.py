@@ -2,7 +2,8 @@
 from multigpubfs.experiment_design import experiment_values, factors
 
 
-def request(*, slow=False, overhead=0., mismatch=False, censored=False, required=False, dependent=False):
+def request(*, slow=False, overhead=0., mismatch=False, censored=False, required=False, dependent=False,
+            capacity=1 << 30, exact=None):
     # Change two independent physical choices. One intervention has been
     # measured in a second context. Neither unseen result enters the design.
     choices = {name: factors({"coordinate_codec": "one", "generation": op,
@@ -17,6 +18,8 @@ def request(*, slow=False, overhead=0., mismatch=False, censored=False, required
         report[name] = dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
                             layer_sizes=[1, 4, 16, 64, 256], wall_seconds=4*cost+overhead,
                             rank_geometry=[{"batch": 64}], admitted_batches=[64])
+    if exact is not None:
+        report["p"]["certified_reachable_states"] = exact
     if mismatch:
         report["q"]["admitted_batches"] = [32]
     if censored:
@@ -25,7 +28,7 @@ def request(*, slow=False, overhead=0., mismatch=False, censored=False, required
     if dependent:
         dependencies["t"] = ["s"]
     return experiment_values(["s", "t"], dependencies, choices, report, stamps,
-                             dict.fromkeys(choices, 1 << 30), 100., protected={"s"} if required else ())
+                             dict.fromkeys(choices, capacity), 100., protected={"s"} if required else ())
 
 
 def test_intervention_repriced_on_current_work_and_total_wall():
@@ -244,3 +247,13 @@ def test_intervention_commits_one_fallback_and_switch_before_work_is_known():
     assert short["switch_probability"] > short["probability_better_and_finished"]
     assert short["expected_gain_seconds"] < 0
     assert net[0] == (short["net_seconds"] + long["net_seconds"]) / 2
+
+
+def test_intervention_uses_pending_frontier_even_if_physical_box_is_full():
+    count = sum([1, 4, 16, 64, 256])
+    tight = request(capacity=count)["s"]
+    loose = request(exact=count)["s"]
+    assert tight["net_range_seconds"] == loose["net_range_seconds"]
+    assert tight["budget_seconds"] == loose["budget_seconds"]
+    for row in loose["support"]:
+        assert set(row["future_inputs"].values()) == {256}
