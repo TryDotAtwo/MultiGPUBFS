@@ -110,18 +110,18 @@ def test_depth_purchase_prices_only_the_pending_dispatch_path():
     from multigpubfs.experiment_design import depth_purchase
     times = {"a": [0., .1, .2], "b": [0., .1, .2]}
     rows = {k: dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
-                    layer_sizes=[1, 2, 4], wall_seconds=cost)
+                    layer_sizes=[1, 3, 4], wall_seconds=cost)
             for k, cost in (("a", 1.), ("b", 9.))}
     paths = dict(a="one", b="other", new="other")
     def price():
         return depth_purchase(rows, times, list(rows), ["new"], 100., launch_paths=paths)
     assert price()["price_seconds"] == 9.
-    rows["a"].update(certified_reachable_states=8, certified_layer_count=4)
+    rows["a"].update(certified_reachable_states=9, certified_layer_count=4)
     decision = price()
     assert decision["remaining_inputs"] == 5
     assert decision["remaining_layers"] == 2
     assert decision["input_scenarios"] == {"frontier": 4, "growth": 5, "box": 5}
-    rows["b"]["certified_reachable_states"] = 9
+    rows["b"]["certified_reachable_states"] = 10
     assert price() is None
     del rows["b"]["certified_reachable_states"]
     paths["new"] = "one"
