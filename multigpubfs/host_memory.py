@@ -451,9 +451,12 @@ def release_private_tmpfs_history(path):
         logging.getLogger(__name__).warning("Could not remove retired rank history at %s: %s", path, error)
 
 
+COMPACT_CONTROL_BYTES = 64 << 20
+
+
 def _compact_output_reserve(graph, world):
     payload = 2000 * graph.state_elements * 22 + (1 << 20)
-    return (64 << 20) + payload * 4 + len(graph.to_json()) * 4 + world * (1 << 20)
+    return COMPACT_CONTROL_BYTES + payload * 4 + len(graph.to_json()) * 4 + world * (1 << 20)
 
 
 class HostMemoryAdmissionError(RuntimeError):
@@ -468,7 +471,7 @@ def admit(graph,world=1,external=False,output=None):
  info=inventory()
  # Compact retention is globally <=1999 rows. Allow Python integers/lists,
  # simultaneous parsed receipts, serialization and graph definition copies.
- required=(64<<20)+2000*graph.state_elements*192+len(graph.to_json())*8+(world*(1<<20) if external else 0)
+ required=COMPACT_CONTROL_BYTES+2000*graph.state_elements*192+len(graph.to_json())*8+(world*(1<<20) if external else 0)
  payload=2000*graph.state_elements*22+(1<<20)
  if external and payload>64<<20:raise RuntimeError('HOST_CONTROL_PAYLOAD_EXCEEDS_LIMIT')
  available=info['available_bytes']

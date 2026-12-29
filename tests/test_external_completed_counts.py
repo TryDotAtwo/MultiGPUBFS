@@ -843,3 +843,23 @@ def _recover_archive(tmp_path, monkeypatch):
     assert not _can_share_external_recovery(choice['evidence'], choice['selected'], set(), save_all_states=False)
     held = choice['completed_counts']
     return graph, outputs, [held['staging'], remote], held, choice['evidence']
+
+
+def test_displaced_counts_use_only_admitted_space_and_exact_trial(tmp_path, monkeypatch):
+    from multigpubfs import host_memory
+
+    graph = SimpleNamespace(state_elements=1, to_json=lambda: "{}")
+    monkeypatch.setattr(host_memory, "COMPACT_CONTROL_BYTES", 0)
+    space = {"disk_bytes": host_memory._compact_output_reserve(graph, 2)}
+    monkeypatch.setattr(host_memory, "cold_history_inventory", lambda _: space)
+    answers = distributed_launch._TrialCounts(tmp_path, graph, 2)
+    first, second, third = [{"pid": 1}], [{"pid": 2}], [{"pid": 3}]
+    answers.keep("a", 0, first)
+    answers.keep("b", 1, second)
+    assert answers.get("a", 0) is None and answers.get("b", 1) is second
+    space["disk_bytes"] += len(json.dumps(second, separators=(",", ":")).encode())
+    answers.keep("a", 2, third)
+    assert answers.get("a", 2) is third and answers.get("a", 1) is None
+    assert answers.get("b", 1) == second
+    next(tmp_path.iterdir()).write_bytes(b"[]")
+    assert answers.get("b", 1) is None

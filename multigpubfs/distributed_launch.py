@@ -917,6 +917,83 @@ def publish_external_counts(graph, output, selection, completed_counts, *, rank,
     return report
 
 
+class _TrialCounts:
+    """One current receipt, plus prior answers in admitted coordinator scratch."""
+
+    def __init__(self, directory, graph, world):
+        self.directory = directory
+        self.graph = graph
+        self.world = world
+        self.current = None
+        self.previous = {}
+        from .host_memory import COMPACT_CONTROL_BYTES
+        self.remaining = COMPACT_CONTROL_BYTES
+
+    def keep(self, key, index, reports):
+        old = self.current
+        self.current = (key, index, reports)
+        if old is None:
+            return
+        # A single answer needs no serialization. When another trial
+        # completes, its speed alone cannot invalidate the previous one.
+        from .host_memory import _compact_output_reserve, cold_history_inventory
+
+        name, trial, rows = old
+        # Use only the control allowance already included in host admission.
+        # Measure the actual serialized size, never the number of states.
+        encoded = bytearray()
+        encoder = json.JSONEncoder(separators=(",", ":"))
+        for part in encoder.iterencode(rows):
+            if len(part) > self.remaining - len(encoded):
+                del encoded
+                break
+            encoded.extend(part.encode("ascii"))
+        else:
+            self.remaining -= len(encoded)
+            self.previous[name, trial] = encoded
+            return
+        space = cold_history_inventory(self.directory)
+        if not space:
+            return
+        available = space["disk_bytes"] - _compact_output_reserve(self.graph, self.world)
+        if available <= 0:
+            return
+        path = self.directory / f"completed-{trial}.json"
+        digest = hashlib.sha256()
+        try:
+            with path.open("xb") as stream:
+                for part in json.JSONEncoder(separators=(",", ":")).iterencode(rows):
+                    chunk = part.encode()
+                    available -= len(chunk)
+                    if available < 0:
+                        raise OSError("insufficient scratch for displaced counts")
+                    stream.write(chunk)
+                    digest.update(chunk)
+        except FileExistsError:
+            return
+        except OSError:
+            path.unlink(missing_ok=True)
+            return
+        self.previous[name, trial] = path, digest.digest()
+
+    def get(self, key, index):
+        if self.current is not None and self.current[:2] == (key, index):
+            return self.current[2]
+        entry = self.previous.get((key, index))
+        if entry is None:
+            return None
+        if isinstance(entry, bytearray):
+            return json.loads(entry)
+        path, digest = entry
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return None
+        if hashlib.sha256(data).digest() != digest:
+            return None
+        return json.loads(data)
+
+
 def profile_external_execution(graph, native, environments, preset, fallback, inventory, cluster, deadline,
                                *, dense_domains, dense_recipes=None, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
@@ -1087,11 +1164,8 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
 
         def choose(end, probe):
             nonlocal compact_geometry, coordinator_states
-            first_counts = completed_counts = fastest = None
-            # The lowest peak can belong to a slower trial. Keep compact rank
-            # receipts by launch ID under one shared serialized byte limit.
-            capacity_reports = {}
-            remaining_bytes = 64 << 20
+            first_counts = completed_counts = None
+            answers = _TrialCounts(directory, graph, world)
             schedule = None
             prefix = startup_prefix(graph, time.monotonic() + max(0.0, end - time.perf_counter()))
             depth, states, certified_layers = _execution_pilot_bound(prefix)
@@ -1114,7 +1188,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                              and certified_layers is None)
 
             def collect(key, target, depth, arm_end, *, live_budget=None):
-                nonlocal first_counts, fastest, counts_label, remaining_bytes, archive_recovery
+                nonlocal first_counts, counts_label, archive_recovery
                 if key not in environments and local_probe is not None:
                     if live_budget is not None:
                         return local_probe(key, target, depth, arm_end, live_budget=live_budget)
@@ -1181,14 +1255,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 seconds = result.get('bfs_seconds')
                 if (retain_winner and result['status'] == 'COMPLETE' and seconds is not None
                         and all(r.get('_execution_counts') for r in reports)):
-                    if preset == 'maxmemory' and remaining_bytes:
-                        payload = json.dumps(reports).encode()
-                        if len(payload) <= remaining_bytes:
-                            capacity_reports[key, result['external_trial']] = payload
-                            remaining_bytes -= len(payload)
-                    elif preset == 'balanced' and (fastest is None or seconds < fastest[0]):
-                        if len(json.dumps(reports)) <= 64 << 20:
-                            fastest = (seconds, key, result['external_trial'], reports)
+                    answers.keep(key, result['external_trial'], reports)
                 # All ranks proved the same backend in _pilot_evidence. A
                 # bitmap launch also carries legacy HASH sizing in rank_plans.
                 trial_plans.append((plan, result.get('backend')))
@@ -1205,19 +1272,20 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                         staging = Path(held_archive.name).resolve() / 'result'
                         completed_counts = _merge_external_counts(graph, *first_counts, archive_staging=staging)
                         return True
-                    payload = capacity_reports.get((key, index))
+                    payload = answers.get(key, index)
                     if (not payload or save_all_states or preset != 'maxmemory'
                             or trial_plans[index][1] != 'EXPERIMENTAL_SEGMENTED24'):
                         return False
-                    completed_counts = _merge_external_counts(graph, trial_plans[index][0], json.loads(payload))
+                    completed_counts = _merge_external_counts(graph, trial_plans[index][0], payload)
                     return True
                 if _direct_counts_arm(key):
                     # Reuse the single bounded counts buffer. If any rank did
                     # not retain the first traversal, continue the portfolio.
-                    if (not retain_winner or len(trial_plans) != 1 or fastest is None
-                            or fastest[1:3] != (key, 0) or trial_plans[0][1] != 'EXPERIMENTAL_PERMUTATION_BITMAP'):
+                    reports = answers.get(key, 0)
+                    if (not retain_winner or len(trial_plans) != 1 or not reports
+                            or trial_plans[0][1] != 'EXPERIMENTAL_PERMUTATION_BITMAP'):
                         return False
-                    completed_counts = _merge_external_counts(graph, trial_plans[0][0], fastest[3])
+                    completed_counts = _merge_external_counts(graph, trial_plans[0][0], reports)
                     return True
                 if key != 'balanced_default' or first_counts is None:
                     return False
@@ -1237,11 +1305,12 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 # Only the coordinator owns the snapshots. A fast timing
                 # alone cannot eliminate a production launch. Bind this
                 # decision to the same trial used by publication below.
-                if fastest is None:
+                key, index = selection.get("selected"), selection.get("selected_external_trial")
+                if (_measured_counts_trial(selection, key, index, preset) is None
+                        or not 0 <= index < len(trial_plans)):
                     return False
-                _, key, index, reports = fastest
-                if (len(reports) != world or not 0 <= index < len(trial_plans)
-                        or _measured_counts_trial(selection, key, index, preset) is None):
+                reports = answers.get(key, index)
+                if not reports or len(reports) != world:
                     return False
                 plan, backend = trial_plans[index]
                 return bool(plan and backend and all(
@@ -1384,15 +1453,13 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     elif (not retain_winner or not geometry or not geometry['bitmap']
                             or _direct_counts_trial(evidence, held) is None):
                         raise RuntimeError('EXTERNAL_COMPLETED_PILOT_OUTPUT_MISSING')
-            elif (geometry and ((selected, selected_trial) in capacity_reports
-                                 or fastest is not None and fastest[1:3] == (selected, selected_trial))
+            elif (geometry
                   and (_measured_counts_trial(evidence, selected, selected_trial, preset) is not None
                        or geometry.get('bitmap') and _verified_counts_trial(
-                           evidence, selected, selected_trial) is not None)):
+                           evidence, selected, selected_trial) is not None)
+                  and (reports := answers.get(selected, selected_trial))):
                 # Merge only this exact successful trial, using the original
                 # native plan (including its prelaunch owner map).
-                reports = (json.loads(capacity_reports[selected, selected_trial])
-                           if preset == 'maxmemory' else fastest[3])
                 completed_counts = _merge_external_counts(graph, trial_plans[selected_trial][0], reports)
                 evidence.update(completed_pilot_preset=preset, requested_result_contract='LAYER_COUNTS',
                                 pilot_result_contract='LAYER_COUNTS')
