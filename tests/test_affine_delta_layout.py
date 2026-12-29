@@ -31,7 +31,7 @@ def _actions(p, width, *, mixed=True, extra_labels=False):
     return GraphDefinition.matrix(n, 1, moves, seed)
 
 
-def _catalog(graph, world, *, features=None, env=None, adapter="matrix"):
+def _catalog(graph, world, *, features=None, env=None, adapter="matrix", topology=None):
     caps = dict.fromkeys((
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
         policy.BITMAP_AFFINE_ABI, policy.BITMAP_AFFINE_BINARY_ABI, policy.BITMAP_MIXED_WIDE_ABI,
@@ -41,7 +41,7 @@ def _catalog(graph, world, *, features=None, env=None, adapter="matrix"):
     diagnostics = {}
     first = policy.automatic_affine_coordinates(
         graph, "balanced", {**caps, **(features or {})}, env or {}, {}, lambda: [{"free_bytes": 3 << 30}] * world,
-        adapter=adapter, compact_allowed=True, diagnostics=diagnostics,
+        adapter=adapter, compact_allowed=True, diagnostics=diagnostics, topology=topology,
     )
     assert first is not None, diagnostics.get("reason")
     return {arm.recipe.candidate: arm for arm in (first, *first.alternatives)}
@@ -984,6 +984,35 @@ def test_cold_counts_launch_uses_only_a_certified_full_box_cut():
     bounds = recipes[interval]["coordinate_proposal"]["bounds"]
     measure = recipes[selected]["coordinate_proposal"]["basis_proof"]["proposed_measure"]
     assert max(*measure["by_source"], *measure["by_destination"]) * 2 < bounds["cyclic_crossings_lower"]
+
+    nodes = (0, 1)
+    distributed = _catalog(graph, 2, topology=(False, nodes), features=dict.fromkeys((
+        policy.BITMAP_AFFINE_INTERVAL_LAYOUT_ABI, policy.BITMAP_AFFINE_INTERVAL_ABI,
+        policy.BITMAP_MIXED_INTERVAL_ABI, policy.BITMAP_AFFINE_CYCLIC_LAYOUT_ABI), True))
+    remote = {key: arm.recipe.evidence() for key, arm in distributed.items()}
+    remote_domains = {key: arm.rank_domain for key, arm in distributed.items()}
+    keys = ("balanced_default", *distributed)
+    calls = []
+
+    def timeout(key, *args, **kwargs):
+        calls.append(key)
+        raise RuntimeError("AUTOTUNE_PILOT_WALL_DEADLINE")
+
+    timeout.rank_nodes = nodes
+    _, evidence = selection._compare_execution(
+        graph, keys, "balanced", monotonic()+60, timeout, dense_domains=remote_domains, dense_recipes=remote,
+        reference_prefix=dict(layer_sizes=[1], stop="LIMIT"),
+        inherited_bounds=dict(graph_digest=graph.digest(), certified_reachable_states=p*p),
+        capture_counts=lambda *_: False, retained_screen=lambda *_: False,
+        pull_cohort=dict(evidence_key="external_launch_schedule", candidates=[keys[0], baseline], node_count=2))
+    cut = evidence["external_cut_comparison"]
+    assert cut["speed_status"] == "UNVERIFIED"
+    assert calls[:4] == [baseline, keys[0], cut["control"], cut["candidate"]]
+    assert cut["network"]["interval_peak"] * len(nodes) < cut["network"]["cyclic_lower"]
+    remote[cut["control"]]["coordinate_proposal"]["bounds"]["rank_runs"] = ()
+    assert selection._cold_cut_opening(
+        baseline, [cut["candidate"]], remote, remote_domains, selection._comparison_controls(keys),
+        p*p, rank_nodes=nodes) is None
 
 
 def test_uneven_large_radix_and_singular_maps():

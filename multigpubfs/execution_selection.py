@@ -1898,7 +1898,7 @@ def _completed_reference_result(selection, expected):
                 trial.get("external_trial"), evidence=trial))
 
 
-def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, cost_groups=None):
+def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, cost_groups=None, *, rank_nodes=None):
     """Order an already funded counts launch, without a throughput prior.
 
     For a full labelled stencil, at least one sender and one receiver
@@ -1912,6 +1912,10 @@ def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, c
     owners = base.get("logical_owners") or ()
     world = len(owners)
     if world < 2 or type(reachable) is not int or domains.get(reference) != reachable:
+        return None
+    from .affine_interval_measure import _node_runs
+    runs = _node_runs(rank_nodes, world)
+    if rank_nodes is not None and (not runs or tuple(owners) != tuple(range(world))):
         return None
     choices = []
     for key in order:
@@ -1935,8 +1939,8 @@ def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, c
         if (bounds.get("domain") != reachable or bounds.get("world") != world
                 or type(lower) is not int or lower <= 0
                 or bounds.get("scope") != "FULL_COORDINATE_DOMAIN"
-                or bounds.get("cyclic_node_crossings_lower") is not None
-                or measure.get("inter_node") or measure.get("exact") is not True
+                or (not runs and (bounds.get("cyclic_node_crossings_lower") is not None or measure.get("inter_node")))
+                or measure.get("exact") is not True
                 or measure.get("scope") != "FULL_COORDINATE_DOMAIN"
                 or proposal.get("labelled_arcs") != bounds.get("labelled_arcs")):
             continue
@@ -1948,11 +1952,30 @@ def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, c
         peak = max(map(max, loads))
         # Use the unrounded average for mixed directional prices.
         ratio = Fraction(peak * world, lower)
+        network = {}
+        if runs:
+            # Separate minimax bounds for rank and node bottlenecks.
+            # Never infer a network price from a logical crossing count.
+            cut = measure.get("inter_node") or {}
+            floor = bounds.get("cyclic_node_crossings_lower")
+            count = cut.get("total")
+            directions = (cut.get("by_source"), cut.get("by_destination"))
+            if (type(floor) is not int or floor <= 0 or type(count) is not int
+                    or not 0 <= count <= total or cut.get("exact") is not True
+                    or cut.get("scope") != "FULL_COORDINATE_DOMAIN"
+                    or any(tuple(tuple(map(tuple, spans)) for spans in x.get("rank_runs", ()))
+                           != tuple(map(tuple, runs)) for x in (cut, bounds))
+                    or any(not v or len(v) != len(runs) or sum(v) != count or min(v) < 0 for v in directions)):
+                continue
+            node_peak = max(map(max, directions))
+            ratio = max(ratio, Fraction(node_peak * len(runs), floor))
+            network["network"] = dict(rank_runs=runs, cyclic_lower=floor, interval_total=count,
+                                      interval_peak=node_peak)
         if ratio >= 1:
             continue
         choices.append((ratio, total, dict(candidate=key, control=parent, reference=reference,
                                           cyclic_lower=lower, interval_total=total, interval_peak=peak,
-                                          scope="FULL_COORDINATE_DOMAIN", speed_status="UNVERIFIED")))
+                                          scope="FULL_COORDINATE_DOMAIN", speed_status="UNVERIFIED", **network)))
     return min(choices, key=lambda item: item[:2])[2] if choices else None
 
 
@@ -4274,6 +4297,21 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                              pull_cohort.get("evidence_key") == "external_launch_schedule"):
             from .resident_route import order_interval_leaves
             order = order_interval_leaves(order, basis_leaves, recipes, dependencies, evidence)
+    if (remote_direct and direct_first and remote_schedule and not cpu_full
+            and not fixed_trial and not completed_pilots and not first_probe and not wave_budgets
+            and not route_batch and not pressure_screen and not product_screen
+            and getattr(launch, "rank_nodes", None) and list(order[:len(priority)]) == priority):
+        # Preserve the entire funded opening. Order the optional dependency
+        # chain only. Measured offers and the live slot budget still apply.
+        tail = order[len(priority):]
+        remote_cut = _cold_cut_opening(
+            direct_key, tail, recipes, product_domains, screen_controls,
+            work_proof.get("certified_reachable_states"), getattr(launch, "cost_groups", None),
+            rank_nodes=launch.rank_nodes)
+        if remote_cut and remote_cut["control"] in tail:
+            chain = (remote_cut["control"], remote_cut["candidate"])
+            order = [*priority, *chain, *(k for k in tail if k not in chain)]
+            evidence["external_cut_comparison"] = remote_cut
     factors_by_arm = {}
     rotations = dict(getattr(launch, "rotation_choices", {}))
     if rotations:

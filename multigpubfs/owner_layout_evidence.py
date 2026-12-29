@@ -159,6 +159,7 @@ def affine_owner_bounds(certificate, world, *, rank_nodes=None, check=None):
     topology = (tuple(rank_nodes) if rank_nodes is not None and len(rank_nodes) == world
                 and None not in rank_nodes else ())
     remote = bool(topology and len(set(topology)) > 1)
+    from .affine_interval_measure import _node_runs
     same_node = {}
     cyclic_lower = cyclic_upper = node_lower = interval_upper = 0
     for matrix, delta in zip(maps, shifts, strict=True):
@@ -211,6 +212,7 @@ def affine_owner_bounds(certificate, world, *, rank_nodes=None, check=None):
     return dict(scope="FULL_COORDINATE_DOMAIN", domain=domain, world=world,
                 labelled_arcs=domain * len(maps), cyclic_crossings_lower=cyclic_lower, cyclic_crossings_upper=cyclic_upper,
                 interval_crossings_upper=interval_upper, cyclic_node_crossings_lower=node_lower if remote else None,
+                **({"rank_runs": _node_runs(topology, world)} if remote else {}),
                 topology_checked=bool(topology), qualifies=interval_upper < cyclic_lower
                 and (not remote or interval_upper <= node_lower))
 

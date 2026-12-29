@@ -1258,6 +1258,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
 
             # The cohort path returns unused budget to the rest of the catalog
             # instead of splitting a cold startup into short screening rounds.
+            collect.rank_nodes = tuple(rank_nodes or ())
             compare = _compare_execution if schedule else choose_execution
             options = (dict(pull_cohort=schedule) if schedule else
                        dict(pilot_layer_sizes=certified_layers if depth is not None else None,
