@@ -7687,7 +7687,7 @@ def test_uneven_cyclic_translation_traffic(p, width, nodes):
     world = len(nodes)
     identity = tuple(tuple(int(i == j) for i in range(width)) for j in range(width))
     biases = ((0,)*width, (p-1,)*width, tuple(i % p for i in range(width)), (p-1,)*width)
-    chart = SimpleNamespace(domain=p**width, basis=identity, prime=p, M=(identity,)*len(biases), c=biases)
+    chart = SimpleNamespace(domain=p**width, prime=p, M=(identity,)*len(biases), c=biases)
     result = cyclic_measure(chart, world, rank_nodes=nodes)
     sent, received, network = [0]*world, [0]*world, [0]*len(set(nodes))
     labels = []

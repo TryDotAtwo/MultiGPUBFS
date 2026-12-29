@@ -307,7 +307,7 @@ def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
         for start, end in spans:
             nodes[start:end] = [node] * (end - start)
     if source.domain % world:
-        identity = _identity(len(source.basis))
+        identity = _identity(len(source.M[0])) if source.M else ()
         if any(matrix != identity for matrix in source.M):
             raise ValueError("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED")
         return _translation_measure(source, world, runs, nodes, budget)
