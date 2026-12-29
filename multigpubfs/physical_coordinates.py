@@ -643,10 +643,36 @@ class TriangularOrbitCodec:
     def _project(self, y):
         return sum(y[axis] * self.prime ** i for i, (axis, _) in enumerate(self.witnesses))
 
+    @cached_property
+    def complete_axes(self):
+        # A full set of pivots makes projection a permutation even if the
+        # triangular flag differs from the original coordinate ordering.
+        axes = tuple(i for i, _ in self.witnesses)
+        if len(axes) != len(self.transform):
+            return None
+        if sorted(axes) != list(range(len(axes))):
+            raise ValueError("INVALID_ORBIT_PIVOTS")
+        return axes
+
+    def unproject(self, digits):
+        axes = self.complete_axes
+        if axes is None:
+            raise ValueError("INCOMPLETE_ORBIT_PIVOTS")
+        y = [0] * len(axes)
+        for axis, digit in zip(axes, digits, strict=True):
+            y[axis] = digit
+        return tuple(y)
+
     def _lift(self, rank):
         if type(rank) is not int or not 0 <= rank < self.domain:
             raise ValueError("ORBIT_RANK_OUT_OF_RANGE")
         p = self.prime
+        if self.complete_axes is not None:
+            digits = []
+            for _ in self.complete_axes:
+                rank, digit = divmod(rank, p)
+                digits.append(digit)
+            return self.unproject(digits)
         prefix = _identity(len(self.transform) + 1)
         budget = _Budget(None, None, None)
         for axis, word in self.witnesses:
@@ -667,7 +693,7 @@ class TriangularOrbitCodec:
         x = _vector(digits, len(self.transform), self.prime)
         y = _apply(self.transform, x, self.prime)
         rank = self._project(y)
-        if self._lift(rank) != y:
+        if self.complete_axes is None and self._lift(rank) != y:
             raise ValueError("OUTSIDE_CERTIFIED_ORBIT")
         return rank
 
@@ -1274,7 +1300,11 @@ class ProjectedOrbitGraph:
             if restore_synchronized(reduced, proof) != list(state):
                 raise ValueError("INVALID_SYNCHRONIZED_STATE")
             state = reduced
-        rank = self.orbit.encode(self.coordinates.encode_digits(state))
+        source = self.coordinates.encode_digits(state)
+        if self.orbit.complete_axes is not None:
+            y = _apply(self.orbit.transform, source, self.orbit.prime)
+            return [y[i] for i in self.orbit.complete_axes] + [1]
+        rank = self.orbit.encode(source)
         digits = []
         for _ in self.orbit.witnesses:
             rank, digit = divmod(rank, self.orbit.prime)
@@ -1287,8 +1317,12 @@ class ProjectedOrbitGraph:
         digits = _vector(state, width + 1, p)
         if digits[-1] != 1:
             raise ValueError("ORBIT_HOMOGENEOUS_COORDINATE")
-        rank = sum(x * p**i for i, x in enumerate(digits[:-1]))
-        row = list(self.coordinates.decode_digits(self.orbit.decode(rank)))
+        if self.orbit.complete_axes is not None:
+            source = _apply(self.orbit.inverse, self.orbit.unproject(digits[:-1]), p)
+        else:
+            rank = sum(x * p**i for i, x in enumerate(digits[:-1]))
+            source = self.orbit.decode(rank)
+        row = list(self.coordinates.decode_digits(source))
         if self.synchronized is not None:
             from .synchronized_coordinates import restore_synchronized
             return restore_synchronized(row, self.synchronized)

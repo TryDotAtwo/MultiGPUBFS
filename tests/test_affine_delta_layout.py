@@ -1323,3 +1323,21 @@ def test_wide_matrix_full_hull_can_restore_native_dense_eligibility():
     inventory = [{"free_bytes": 3 << 30}]
     assert capacity_projection(deferred[0], inventory, caps, {}, None, False)
     assert not capacity_projection(deferred[0], inventory, caps, {}, None, True)
+
+
+def test_full_chart_unprojects_noncanonical_flag_without_word_replay(monkeypatch):
+    from multigpubfs import physical_coordinates as pc
+
+    # The first coordinate depends on the second. The full orbit therefore
+    # uses flag order (1, 0), despite storing physical digits in order (0, 1).
+    charts = []
+    size = pc.triangular_orbit_size(
+        dict(domain_kind="invariant-affine-hull", prime=3, domain=9,
+             move_linear=(((1,1),(0,1)), ((1,0),(0,1))),
+             move_deltas=((0,1), (1,0))), _codecs=charts, _include_full=True)
+    chart, = charts
+    assert size == 9 and chart.complete_axes == (1, 0)
+    monkeypatch.setattr(pc, "_product", lambda *args: pytest.fail("unexpected word replay"))
+    for rank in range(size):
+        assert chart.decode(rank) == (rank // 3, rank % 3)
+        assert chart.encode(chart.decode(rank)) == rank
