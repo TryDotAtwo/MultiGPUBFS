@@ -1012,6 +1012,18 @@ def test_cold_counts_launch_uses_only_a_certified_full_box_cut():
     assert cut["speed_status"] == "UNVERIFIED"
     assert calls[:4] == [baseline, keys[0], cut["control"], cut["candidate"]]
     assert cut["network"]["interval_peak"] * len(nodes) < cut["network"]["cyclic_lower"]
+    # Restrict the stencil hypothetically, without changing the graph's orbit certificate.
+    def restricted(count):
+        return selection._cold_cut_opening(
+            baseline, [cut["candidate"]], remote, remote_domains, selection._comparison_controls(keys),
+            count, rank_nodes=nodes)
+
+    subset = restricted(p*p - 1)
+    assert subset["scope"] == "REACHABLE_SUBSET"
+    assert subset["interval_counts"] == "UPPER_BOUNDS"
+    assert subset["cyclic_lower"] == cut["cyclic_lower"] - len(moves)
+    assert subset["network"]["cyclic_lower"] == cut["network"]["cyclic_lower"] - len(moves)
+    assert restricted(1) is None and restricted(p*p + 1) is None
     remote[cut["control"]]["coordinate_proposal"]["bounds"]["rank_runs"] = ()
     assert selection._cold_cut_opening(
         baseline, [cut["candidate"]], remote, remote_domains, selection._comparison_controls(keys),

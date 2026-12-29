@@ -1935,7 +1935,9 @@ def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, c
     base = recipes.get(reference) or {}
     owners = base.get("logical_owners") or ()
     world = len(owners)
-    if world < 2 or type(reachable) is not int or domains.get(reference) != reachable:
+    domain = domains.get(reference)
+    if (world < 2 or type(reachable) is not int or type(domain) is not int
+            or not 0 < reachable <= domain):
         return None
     from .affine_interval_measure import _node_runs
     runs = _node_runs(rank_nodes, world)
@@ -1950,7 +1952,7 @@ def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, c
                 or recipe.get("generation") != "direct"
                 or recipe.get("expansion_policy", "push") != "push"
                 or _comparison_group(key, controls) != (reference, parent, key)
-                or any(domains.get(k) != reachable for k in (key, parent))
+                or any(domains.get(k) != domain for k in (key, parent))
                 or any(recipe.get(k) != base.get(k) for k in (
                     "logical_owners", "route_geometry", "frontier_bits"))
                 or cost_groups and (reference not in cost_groups or cost_groups.get(key) != cost_groups[reference])):
@@ -1960,13 +1962,22 @@ def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, c
         proposal = recipe.get("coordinate_proposal") or {}
         measure = (proposal.get("basis_proof") or {}).get("proposed_measure") or {}
         lower = bounds.get("cyclic_crossings_lower")
-        if (bounds.get("domain") != reachable or bounds.get("world") != world
+        arcs = bounds.get("labelled_arcs")
+        if (type(arcs) is not int or arcs <= 0 or arcs % domain
+                or bounds.get("domain") != domain or bounds.get("world") != world
                 or type(lower) is not int or lower <= 0
                 or bounds.get("scope") != "FULL_COORDINATE_DOMAIN"
                 or (not runs and (bounds.get("cyclic_node_crossings_lower") is not None or measure.get("inter_node")))
                 or measure.get("exact") is not True
                 or measure.get("scope") != "FULL_COORDINATE_DOMAIN"
                 or proposal.get("labelled_arcs") != bounds.get("labelled_arcs")):
+            continue
+        # Every omitted source removes one arc per label, even for
+        # singular maps or repeated generators. Interval loads can only
+        # decrease, independently of which ranks the new basis omits.
+        missing = (domain - reachable) * (arcs // domain)
+        lower -= missing
+        if lower <= 0:
             continue
         total = measure.get("total")
         loads = (measure.get("by_source"), measure.get("by_destination"))
@@ -1991,15 +2002,22 @@ def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, c
                            != tuple(map(tuple, runs)) for x in (cut, bounds))
                     or any(not v or len(v) != len(runs) or sum(v) != count or min(v) < 0 for v in directions)):
                 continue
+            floor -= missing
+            if floor <= 0:
+                continue
             node_peak = max(map(max, directions))
             ratio = max(ratio, Fraction(node_peak * len(runs), floor))
             network["network"] = dict(rank_runs=runs, cyclic_lower=floor, interval_total=count,
                                       interval_peak=node_peak)
         if ratio >= 1:
             continue
+        if missing:
+            network.update(coordinate_domain=domain, reachable_states=reachable,
+                           excluded_labelled_arcs=missing, interval_counts="UPPER_BOUNDS")
         choices.append((ratio, total, dict(candidate=key, control=parent, reference=reference,
                                           cyclic_lower=lower, interval_total=total, interval_peak=peak,
-                                          scope="FULL_COORDINATE_DOMAIN", speed_status="UNVERIFIED", **network)))
+                                          scope="REACHABLE_SUBSET" if missing else "FULL_COORDINATE_DOMAIN",
+                                          speed_status="UNVERIFIED", **network)))
     return min(choices, key=lambda item: item[:2])[2] if choices else None
 
 
