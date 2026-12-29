@@ -270,10 +270,12 @@ def test_partial_orbit_archive_reopens_in_original_coordinates(tmp_path):
 def test_balanced_orbit_requires_formula_and_handles_sample_timeout():
     from multigpubfs.traversal_coordinates import _decode_samples
     graph = GraphDefinition.matrix(3, 1, [([1,0,1, 1,1,0, 0,0,1], 5)], [0,0,1])
+    bounds = {}
     def lower(accept):
         return compile_traversal_coordinates(
-            graph, preset="balanced", env={}, certify_projection=accept)
+            graph, preset="balanced", env={}, certify_projection=accept, orbit_bounds=bounds)
     assert lower(lambda candidate: False) == (graph, None)
+    assert bounds == dict(graph_digest=graph.digest(), certified_reachable_states=5)
     native, proof = lower(lambda candidate: candidate.state_elements < graph.state_elements)
     assert proof is not None
     raw = json.dumps(dict(schema=2, state_encoding="signed_int64_vectors",

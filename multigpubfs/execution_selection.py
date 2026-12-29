@@ -4068,7 +4068,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
         work_proof["certified_reachable_states"] = count
         evidence["graph_bounds"] = dict(work_proof)
-        evidence["reachability_source"] = "SCREENING"
+        evidence["reachability_source"] = ("ORBIT_ISOMORPHISM" if "graph_digest" in inherited_bounds else "SCREENING")
     affine_proof_pending = bool(recipes) and "certified_reachable_states" not in work_proof
     stamps = {}
     runnable = set()
@@ -7844,7 +7844,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                      pilot_layer_sizes=None, save_all_states=False, dense_recipes=None, adaptive_layout_screen=False,
                      capture_archive=None, capture_counts=None, direct_enumerated=False, reference_prefix=None,
                      fixed_orbits=(), capacity_inventory=None, local_orbits=(), retained_counts=None,
-                     reference_storage=None, hash_stop_supported=False, opening_probe=None):
+                     reference_storage=None, hash_stop_supported=False, opening_probe=None, orbit_bounds=None):
     """Screen an open portfolio, then spend the remaining budget on the finalists."""
     candidates = tuple(dict.fromkeys(candidates))
     # Screening can defer a smaller certified representation. Only
@@ -7857,7 +7857,10 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         first_probe = opening_probe
     else:
         opening_probe = None
+    if orbit_bounds and orbit_bounds.get("graph_digest") != graph.digest():
+        raise RuntimeError("ORBIT_BOUNDS_GRAPH_MISMATCH")
     options = dict(first_probe=first_probe, dense_domains=dense_domains, dense_recipes=dense_recipes,
+                   inherited_bounds=orbit_bounds,
                    portfolio_domain_floor=domain_floor,
                    fallback=fallback, excluded=excluded, admitted_fallback=admitted_fallback,
                    pilot_directory=pilot_directory, save_all_states=save_all_states, capture_archive=capture_archive,
@@ -8585,8 +8588,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 options["owner_screen"] = screening
     selected, final = _compare_execution(
         graph, finalists, preset, comparison_deadline, launch, pilot_depth=final_depth,
-        inherited_bounds=screening.get("graph_bounds"),
-        **dict(options, fallback=winner),
+        **dict(options, fallback=winner, inherited_bounds=screening.get("graph_bounds") or orbit_bounds),
     )
     if preset == "balanced":
         deferred_set = set(screening.get("screening_deferred_candidates", ()))

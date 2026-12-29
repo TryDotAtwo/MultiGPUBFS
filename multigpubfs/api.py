@@ -1241,6 +1241,7 @@ class BfsSession:
             )
             public_graph, public_output = graph, output
             projected_plan = None
+            orbit_bounds = {}
 
             def certify_projection(candidate):
                 nonlocal projected_plan
@@ -1252,6 +1253,7 @@ class BfsSession:
                 tune=self._tune, native_options=manual, registry=self._profile_registry,
                 deadline=selection_deadline, output=public_output,
                 certify_projection=certify_projection if analytic is not None else None,
+                orbit_bounds=orbit_bounds,
             )
             if coordinates is not None:
                 output, release_publication_reserve = pilot_scope.enter_context(projected_output(
@@ -2607,6 +2609,7 @@ class BfsSession:
                                         execution_cache_key = None
                                 selected, execution_selection = choose_execution(
                                     graph, candidates, preset, phase_limit, probe, fallback=fallback,
+                                    **({"orbit_bounds": orbit_bounds} if orbit_bounds else {}),
                                     dense_domains=dense_domains, dense_recipes=dense_recipes,
                                     excluded=excluded,
                                     admitted_fallback=safe_fallback, pilot_directory=pilot_directory,

@@ -796,7 +796,7 @@ def test_capacity_screen_survives_finalist_timeouts_but_not_a_new_arena_refusal(
     assert _retain_fixed_capacity("current", decision, {})[0] == "current"
 
 
-@pytest.mark.parametrize("seconds,from_trial", [(8, False), (110, False), (8, True)])
+@pytest.mark.parametrize("seconds,from_trial", [(8, False), (110, False), (8, True), (8, "projection")])
 def test_cluster_certified_screen_budget_can_reach_later_work(seconds, from_trial, monkeypatch):
     from multigpubfs import execution_selection
     from multigpubfs.distributed_launch import _execution_pilot_bound
@@ -836,7 +836,7 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, from_tria
         report = dict(_prefix_report(depth, time), layer_sizes=list(certified[:depth + 1]),
                     layer_committed_seconds=[time * (n / cost[depth]) for n in cost[:depth + 1]])
 
-        if from_trial and depth == screen and key == "challenger":
+        if from_trial is True and depth == screen and key == "challenger":
             report.update(graph_digest=graph.digest(), topspin_rank_domain=sum(certified),
                           orbit_reachable_states=sum(certified))
         return report
@@ -844,8 +844,12 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, from_tria
     winner, evidence = choose_execution(
         graph, ("plain", "challenger"), "balanced", clock[0] + seconds, launch,
         pilot_depth=screen, pilot_layer_sizes=certified,
+        orbit_bounds=(dict(graph_digest=graph.digest(), certified_reachable_states=sum(certified))
+                      if from_trial == "projection" else None),
         reference_prefix=dict(layer_sizes=[1], stop="LIMIT") if from_trial else None,
     )
+    if from_trial == "projection":
+        assert evidence["attempts"][0]["certified_reachable_states"] == sum(certified)
     if from_trial:
         final = evidence["final_round"]
         assert final["reachability_source"] == "SCREENING"

@@ -34,7 +34,7 @@ class _OrbitProof(dict):
 
 def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune="auto",
                                   native_options=None, env=None, registry=None, deadline=None,
-                                  output=None, certify_projection=None):
+                                  output=None, certify_projection=None, orbit_bounds=None):
     """Lower before device planning. The coordinator alone publishes decoded rows."""
     env = os.environ if env is None else env
     if (preset not in ("balanced", "maxmemory") or tune != "auto" or native_options
@@ -75,6 +75,11 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             return graph, None
     # Smaller vectors alone do not justify changing the balanced GPU plan.
     if preset == "balanced" and isinstance(proof, _OrbitProof):
+        if orbit_bounds is not None:
+            # The isomorphism proves cardinality even if no layer formula
+            # exists. Keep no decoder or target timing in the original plan.
+            orbit_bounds.update(graph_digest=proof.plan.source_digest,
+                                certified_reachable_states=proof.plan.orbit.domain)
         if not certify_projection(native):
             return graph, None
     return native, proof
