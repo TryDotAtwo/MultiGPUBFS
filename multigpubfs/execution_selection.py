@@ -7329,16 +7329,17 @@ def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget, *
             continue
         siblings.append((stamps[other], row["wall_seconds"]))
         if (isinstance(match, dict) and not row.get("comparison_excluded")
-                and stamps[other][-1] - stamps[other][0] < stamps[incumbent][-1] - stamps[incumbent][0]
-                and stamps[other][-1] - stamps[other][0] <= row["wall_seconds"]):
+                and anchor.get("layer_sizes") and _beats_resident_leader(
+                    row, dict(rows[incumbent], fixed_domain={"domain": domain}), stamps, evidence)):
             incumbent = other
     price = layout_probe_value(anchor.get("layer_sizes"), stamps[control], domain,
                                anchor["wall_seconds"], budget, proofs=(anchor,), siblings=siblings,
-                               incumbent_stamps=stamps[incumbent] if incumbent != control else None)
-    if not price.get("posteriors"):
+                               incumbent_stamps=stamps[incumbent], incumbent_wall=rows[incumbent]["wall_seconds"])
+    if not price.get("posteriors") and price.get("reason") != "RESTART_CANNOT_PAY":
         return None
     return dict(price, control=control, construction=proposal["construction"],
-                assumption="SAME_OWNER_EXCHANGEABLE_EFFECTIVE_RATE", incumbent=incumbent, calibration="UNVERIFIED")
+                assumption="SAME_OWNER_EXCHANGEABLE_EFFECTIVE_RATE", incumbent=incumbent,
+                comparisons=evidence.get("resident_layout_decisions", {}), calibration="UNVERIFIED")
 
 
 def _binary_pull_cohort(candidates, domains, recipes, seconds, excluded):

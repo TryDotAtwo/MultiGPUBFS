@@ -1031,7 +1031,8 @@ def test_fresh_basis_probe_updates_only_on_matched_launch():
 
     peer = "ranked_dense_affine_matrix_layout_binary"
     control = policy.DENSE_LAYOUT_CONTROLS[peer]
-    target = "unmeasured"
+    target = "ranked_dense_affine_matrix_layout_moves_binary"
+    assert policy.DENSE_LAYOUT_CONTROLS[target] == control
     proposal = dict(construction="basis")
     recipe = dict(generation="direct", coordinate_proposal=proposal, logical_owners=[0, 1])
     recipes = dict.fromkeys((control, peer, target), recipe)
@@ -1054,4 +1055,6 @@ def test_fresh_basis_probe_updates_only_on_matched_launch():
     assert not priced["probe"] and priced["observed"]["matched_siblings"] == 1
     changed["admitted_queue_capacities"] = [8, 9]
     isolated = price()
-    assert isolated["probe"] and isolated["observed"]["matched_siblings"] == 0
+    assert isolated["observed"]["matched_siblings"] == 0
+    assert isolated["observed"]["incumbent_wall_seconds"] == base["wall_seconds"]
+    assert isolated["posteriors"]["pooled"]["decision_seconds"] > priced["posteriors"]["pooled"]["decision_seconds"]
