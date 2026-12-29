@@ -12,7 +12,7 @@ from hashlib import sha256
 import json
 from math import isfinite
 
-from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _binary_pack, _identity, _vector
+from .affine_coordinates import AffineBudgetExceeded, AffineCoordinates, _Budget, _PermutationMap, _binary_pack, _identity, _vector
 from .matrix_coordinates import _inverse, _product
 
 
@@ -87,10 +87,18 @@ def _binary_translation_deltas(source, transform, basis, budget):
     deltas = []
     for linear, translation, delta in zip(source.linear_maps, source.translations, source.c, strict=True):
         # Scalar validation and Q c, then at most one packed XOR per coefficient.
-        budget.charge(rank * rank + ambient * ambient * (1 + words) + ambient * words)
+        gather = type(linear) is _PermutationMap
+        budget.charge(rank * rank + ambient * words + (ambient if gather else ambient * ambient * (1 + words)))
         changed = _apply(transform, _vector(delta, rank, 2), 2)
         mask = _binary_pack(changed, budget)
-        for row, offset, target in zip(linear, _vector(translation, ambient, 2), rows, strict=True):
+        offsets = _vector(translation, ambient, 2)
+        if gather:
+            for index, offset, target in zip(linear.sources, offsets, rows, strict=True):
+                if rows[index] ^ (offset << rank) != target ^ (((target & mask).bit_count() & 1) << rank):
+                    raise ValueError("AFFINE_BASIS_ACTION_PROOF")
+            deltas.append(changed)
+            continue
+        for row, offset, target in zip(linear, offsets, rows, strict=True):
             image = offset << rank
             for index, coefficient in enumerate(_vector(row, ambient, 2)):
                 if coefficient:
@@ -126,12 +134,19 @@ def certify_affine_basis(source, transform, *, maximum_work=None, deadline=None,
                  for matrix in source.M)
     deltas = tuple(_apply(transform, delta, prime) for delta in source.c)
     for linear, translation, matrix, delta in zip(source.linear_maps, source.translations, maps, deltas):
-        image = _apply(linear, source.origin, prime)
+        if type(linear) is _PermutationMap:
+            budget.charge(len(source.origin) * (1 + width))
+            image = linear.gather(source.origin)
+            moved_basis = linear.gather(basis)
+        else:
+            budget.charge(len(source.origin) ** 2)
+            image = _apply(linear, source.origin, prime)
+            moved_basis = _product(linear, basis, prime, budget)
         displacement = tuple((value + offset - origin) % prime
                              for value, offset, origin in zip(image, translation, source.origin))
-        budget.charge(len(source.origin) ** 2 + len(source.origin) * width)
+        budget.charge(len(source.origin) * width)
         if (_apply(basis, delta, prime) != displacement
-                or _product(basis, matrix, prime, budget) != _product(linear, basis, prime, budget)):
+                or _product(basis, matrix, prime, budget) != moved_basis):
             raise ValueError("AFFINE_BASIS_ACTION_PROOF")
     budget.charge()
     return AffineBasisCoordinates(source, transform, inverse, basis, projection, maps, deltas)
@@ -1381,7 +1396,7 @@ def _symbol_plane_chart(graph, prime, deadline, check):
     n = graph.state_elements
     width = n * len(powers)
     moves = graph.action["generators"]
-    _check_map_storage(width, len(moves), budget)
+    _check_map_storage(1, width * len(moves), budget)
 
     def encode(state):
         if len(state) != n or any(type(x) is not int or x not in codes for x in state):
@@ -1394,11 +1409,10 @@ def _symbol_plane_chart(graph, prime, deadline, check):
             raise ValueError("UNUSED_AFFINE_HULL_SLOT")
         return tuple(alphabet[index] for index in ids)
 
-    unit = _identity(width)
     matrices = []
     for move in moves:
-        budget.charge(width * width)
-        matrices.append(tuple(unit[k*n+j] for k in range(len(powers)) for j in move))
+        budget.charge(width)
+        matrices.append(_PermutationMap(tuple(k*n+j for k in range(len(powers)) for j in move)))
     return AffineCoordinates.compile(
         prime, matrices, [(0,)*width]*len(moves), encode(graph.start), labels=graph.generator_names,
         encode=encode, decode=decode, maximum_dimension=width, _budget=budget,

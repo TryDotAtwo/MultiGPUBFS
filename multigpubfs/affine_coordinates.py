@@ -80,7 +80,28 @@ def _vector(values, width, prime):
     return tuple(values)
 
 
+@dataclass(frozen=True)
+class _PermutationMap:
+    """One source per destination. Materialize rows only for matrix readers."""
+    sources: tuple
+
+    def __len__(self):
+        return len(self.sources)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(len(self))))
+        j = self.sources[index]
+        return (0,) * j + (1,) + (0,) * (len(self) - j - 1)
+
+    def gather(self, values):
+        return tuple(values[i] for i in self.sources)
+
+
 def _matvec(matrix, vector, prime, budget):
+    if type(matrix) is _PermutationMap:
+        budget.charge(len(vector))
+        return matrix.gather(vector)
     if isinstance(matrix, _BinaryMap):
         return matrix.apply(vector, budget)
     result = []
@@ -169,19 +190,29 @@ class AffineCoordinates:
         if (not isinstance(linear_maps, (tuple, list)) or not linear_maps
                 or not isinstance(translations, (tuple, list)) or len(translations) != len(linear_maps)):
             raise ValueError("AFFINE_GENERATOR_SHAPE")
-        budget.charge(len(linear_maps) * width * width)
-        _check_map_storage(width, len(linear_maps), budget)
-        matrices = []
-        for matrix in linear_maps:
-            budget.charge(0)
-            if (not isinstance(matrix, (tuple, list)) or len(matrix) != width
-                    or any(not isinstance(row, (tuple, list)) or len(row) != width
-                           or any(type(value) is not int for value in row) for row in matrix)):
-                raise ValueError("AFFINE_GENERATOR_SHAPE")
-            matrices.append(tuple(tuple(value % prime for value in row) for row in matrix))
-        matrices = tuple(matrices)
-        operators = (tuple(_BinaryMap(matrix, width, budget) for matrix in matrices)
-                     if prime == 2 else matrices)
+        if all(type(m) is _PermutationMap for m in linear_maps):
+            matrices = operators = tuple(linear_maps)
+            _check_map_storage(1, width * len(matrices), budget)
+            for matrix in matrices:
+                budget.charge(width)
+                if (type(matrix.sources) is not tuple or len(matrix) != width
+                        or any(type(i) is not int or not 0 <= i < width for i in matrix.sources)
+                        or len(set(matrix.sources)) != width):
+                    raise ValueError("AFFINE_GENERATOR_SHAPE")
+        else:
+            budget.charge(len(linear_maps) * width * width)
+            _check_map_storage(width, len(linear_maps), budget)
+            matrices = []
+            for matrix in linear_maps:
+                budget.charge(0)
+                if (not isinstance(matrix, (tuple, list)) or len(matrix) != width
+                        or any(not isinstance(row, (tuple, list)) or len(row) != width
+                               or any(type(value) is not int for value in row) for row in matrix)):
+                    raise ValueError("AFFINE_GENERATOR_SHAPE")
+                matrices.append(tuple(tuple(value % prime for value in row) for row in matrix))
+            matrices = tuple(matrices)
+            operators = (tuple(_BinaryMap(matrix, width, budget) for matrix in matrices)
+                         if prime == 2 else matrices)
         translations = tuple(_vector(vector, width, prime) for vector in translations)
         labels = tuple(range(len(matrices))) if labels is None else tuple(labels)
         if len(labels) != len(matrices) or not callable(encode) or not callable(decode):
@@ -247,6 +278,10 @@ class AffineCoordinates:
             for matrix in operators:
                 insert(_matvec(matrix, vector, prime, budget))
 
+        rank = len(binary_rows) if prime == 2 else len(rows)
+        # The images are rectangular even when the reduced maps are tiny.
+        _check_map_storage(1, rank * width, budget)
+        _check_map_storage(rank, len(matrices), budget)
         if prime == 2:
             rows = {pivot: _binary_unpack(row, width, budget) for pivot, row in binary_rows.items()}
         pivots = tuple(sorted(rows))
@@ -257,7 +292,6 @@ class AffineCoordinates:
         for column, pivot in enumerate(pivots):
             if tuple(vector[pivot] for vector in basis) != identity[column]:
                 raise ValueError("AFFINE_LEFT_INVERSE_PROOF")
-        _check_map_storage(len(basis), len(matrices), budget)
         reduced_maps, reduced_deltas = [], []
         for matrix, displacement in zip(operators, displacements):
             images = tuple(_matvec(matrix, vector, prime, budget) for vector in basis)
@@ -462,7 +496,7 @@ def compile_permutation_coordinates(graph, *, prime=None, **limits):
     width = len(start)
     if width > limits.get("maximum_dimension", 256):
         raise ValueError("AFFINE_DIMENSION_LIMIT")
-    budget.charge(width * width * len(action["generators"]))
+    budget.charge(width * len(action["generators"]))
     codes = {symbol: index for index, symbol in enumerate(alphabet)}
 
     def encode(state):
@@ -475,12 +509,8 @@ def compile_permutation_coordinates(graph, *, prime=None, **limits):
             raise ValueError("UNUSED_AFFINE_HULL_SLOT")
         return tuple(alphabet[value] for value in values)
 
-    _check_map_storage(width, len(action["generators"]), budget)
-    matrices = []
-    for move in action["generators"]:
-        budget.charge(0)
-        matrices.append(tuple(tuple(int(move[target] == source) for source in range(width))
-                              for target in range(width)))
+    _check_map_storage(1, width * len(action["generators"]), budget)
+    matrices = [_PermutationMap(tuple(move)) for move in action["generators"]]
     return AffineCoordinates.compile(prime, matrices, [(0,) * width] * len(matrices), encode(start),
                                      labels=graph.generator_names, encode=encode, decode=decode, _budget=budget,
                                      adapter_kind="permutation-symbols", **limits)

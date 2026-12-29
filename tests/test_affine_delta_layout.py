@@ -1254,3 +1254,26 @@ def test_synchronized_orbit_composes_and_restores_from_json(tmp_path):
     receipt["synchronized"]["constant_positions"][0][1] += 1
     with pytest.raises(RuntimeError, match="STATE_ARCHIVE_COLUMN_CERTIFICATE"):
         _restore_orbit_plan(graph, receipt)
+
+
+@pytest.mark.parametrize("prime", [2, 3])
+def test_permutation_compiler_and_basis_proof_do_not_expand_unit_rows(monkeypatch, prime):
+    from multigpubfs.affine_coordinates import _PermutationMap, _identity, AffineCoordinates
+    from multigpubfs.physical_coordinates import certify_affine_basis
+
+    def forbidden(*args):
+        pytest.fail("dense physical permutation row requested")
+
+    monkeypatch.setattr(_PermutationMap, "__getitem__", forbidden)
+    # A repeated simultaneous cycle has growing ambient width but fixed
+    # affine dimension. Both the binary and generic proof must use gathers.
+    seed = list(range(prime)) * 12
+    move = [i - i % prime + (i + 1) % prime for i in range(len(seed))]
+    graph = GraphDefinition.permutation([move, move], seed)
+    source = compile_permutation_coordinates(graph, prime=prime)
+    assert len(source.basis) == 1 and len(source.linear_maps) == 2
+    proved = certify_affine_basis(source, _identity(1))
+    assert proved.M == source.M and proved.c == source.c
+    assert source.linear_maps[0].gather(seed) == tuple(graph.successor(seed, 0))
+    with pytest.raises(ValueError, match="AFFINE_GENERATOR_SHAPE"):
+        AffineCoordinates.compile(prime, [_PermutationMap((0, 0))], [(0, 0)], (0, 1))
