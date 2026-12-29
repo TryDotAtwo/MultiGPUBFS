@@ -135,7 +135,7 @@ def _mixed_counts_trial():
     return graph, admission, reports
 
 
-def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=False, direct=False):
+def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=False, direct=False, remote=False):
     graph, admission, reports = _mixed_counts_trial() if direct else _trial(n)
     clock = SimpleNamespace(now=monotonic())
     clock.monotonic = clock.perf_counter = lambda: clock.now
@@ -160,7 +160,7 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
             domains[key] = sum(reports[0]['layer_sizes'])
     inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
     # Container names collide across two physical nodes.
-    rank_nodes = (0, 1) if compare == 'multi_node' else None
+    rank_nodes = (0, 1) if remote or compare == 'multi_node' else None
     launches = []
     broadcast = {}
 
@@ -193,6 +193,8 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
                 return plan, [dict(row, bfs_seconds=duration, _execution_counts=dict(
                     row['_execution_counts'], pid=10 * len(launches) + rank))
                               for rank, row in enumerate(reports)]
+            if remote:
+                return plan, [dict(row, bfs_seconds=0.4) for row in reports]
             return plan, reports
 
         selection = choose(end, probe)
@@ -264,14 +266,19 @@ def test_external_counts_publishes_only_on_coordinator_once(tmp_path, monkeypatc
     assert proof['speed_status'] == proof['production_performance_status'] == 'UNVERIFIED'
 
 
-def test_external_balanced_counts_first_direct_retains_only_its_own_complete_trial(tmp_path, monkeypatch):
+@pytest.mark.parametrize("remote", [False, True])
+def test_external_balanced_counts_first_direct_retains_only_its_own_complete_trial(tmp_path, monkeypatch, remote):
     graph, output, choice, launches, broadcast = _select_counts(
-        tmp_path, monkeypatch, 'balanced', None, True, True, direct=True)
+        tmp_path, monkeypatch, 'balanced', None, True, True, direct=True, remote=remote)
     key = 'ranked_dense_mixed_push'
     proof, held = choice['evidence'], choice['completed_counts']
     assert launches == [key] and choice['selected'] == key and choice['geometry']['bitmap']
     assert proof['selected_external_trial'] == held['trial'] == 0
-    assert proof['final_round_skipped'] == 'EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES'
+    if remote:
+        assert proof["external_launch_schedule"]["candidates"] == [key, "balanced_default"]
+        assert proof["final_round_skipped"] == "EXTERNAL_DIRECT_COUNTS_RETAINED"
+    else:
+        assert proof['final_round_skipped'] == 'EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES'
     assert 'states_json' not in json.dumps(broadcast)
     publish = distributed_launch.publish_external_counts
     publish(graph, output, broadcast['evidence'], broadcast['completed_counts'], rank=1, preset='balanced')

@@ -809,7 +809,7 @@ def _recovered_counts_trial(selection, held, *, archive=False):
 
 def _direct_counts_trial(selection, held):
     """A completed Push can own the answer without winning a timing comparison."""
-    from .execution_selection import _SHORT_EXTERNAL_DIRECT_COUNTS, _direct_counts_arm, _seconds
+    from .execution_selection import _EXTERNAL_DIRECT_RESULTS, _direct_counts_arm, _seconds
     from .preset_policy import _FULL_REASONS
 
     trials = selection.get('attempts') or ()
@@ -823,7 +823,7 @@ def _direct_counts_trial(selection, held):
             return trial
         return None
     if (not trial or selection.get('status') != 'SMALL_NATIVE_COMPLETE'
-            or selection.get('final_round_skipped') != _SHORT_EXTERNAL_DIRECT_COUNTS
+            or selection.get('final_round_skipped') not in _EXTERNAL_DIRECT_RESULTS
             or selection.get('first_direct_probe') != trial.get('candidate')
             or not _direct_counts_arm(trial.get('candidate'))
             or selection.get('scope') != 'FULL_BFS' or selection.get('reused')

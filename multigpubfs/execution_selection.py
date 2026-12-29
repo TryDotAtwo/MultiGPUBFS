@@ -112,12 +112,13 @@ _SHORT_LOCAL_COUNTS = "LOCAL_COUNTS_SETUP_DOMINATES"
 _SHORT_ARCHIVE = "ARCHIVE_SETUP_DOMINATES"
 _RESIDENT_REFERENCE_ARCHIVE = "RESIDENT_REFERENCE_ARCHIVE_COMPLETE"
 _SHORT_EXTERNAL_DIRECT_COUNTS = "EXTERNAL_DIRECT_COUNTS_SETUP_DOMINATES"
+_EXTERNAL_DIRECT_RESULTS = (_SHORT_EXTERNAL_DIRECT_COUNTS, "EXTERNAL_DIRECT_COUNTS_RETAINED")
 _SHORT_LOCAL_DIRECT_COUNTS = "LOCAL_DIRECT_COUNTS_SETUP_DOMINATES"
 _RESIDENT_DIRECT_COUNTS = "LOCAL_RESIDENT_DIRECT_COUNTS_COMPLETE"
 _LOCAL_DIRECT_RESULTS = (_SHORT_LOCAL_DIRECT_COUNTS, _RESIDENT_DIRECT_COUNTS)
 _SHORT_LOCAL_DIRECT_ARCHIVE = "LOCAL_DIRECT_ARCHIVE_SETUP_DOMINATES"
 _RESIDENT_DIRECT_ARCHIVE = "LOCAL_RESIDENT_DIRECT_ARCHIVE_COMPLETE"
-_SHORT_DIRECT_RESULTS = (_SHORT_EXTERNAL_DIRECT_COUNTS, *_LOCAL_DIRECT_RESULTS,
+_SHORT_DIRECT_RESULTS = (*_EXTERNAL_DIRECT_RESULTS, *_LOCAL_DIRECT_RESULTS,
                          _SHORT_LOCAL_DIRECT_ARCHIVE, _RESIDENT_DIRECT_ARCHIVE)
 _MIXED_PUSH_ARM = "ranked_dense_mixed_push"
 _XOR_PULL_ARM = "ranked_dense_xor_pull"
@@ -1736,12 +1737,14 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
         if _direct_counts_arm(candidate):
             if external_trial is None and warm:
                 return _RESIDENT_DIRECT_ARCHIVE if contract == "STATE_ARCHIVE" else _RESIDENT_DIRECT_COUNTS
+            if contract == "LAYER_COUNTS" and type(external_trial) is int and external_trial == 0:
+                # The verified snapshots already answer the request. Setup
+                # share describes the observation, not its validity.
+                return _SHORT_EXTERNAL_DIRECT_COUNTS if covers else "EXTERNAL_DIRECT_COUNTS_RETAINED"
             if not covers:
                 return None
             if external_trial is None:
                 return _SHORT_LOCAL_DIRECT_ARCHIVE if contract == "STATE_ARCHIVE" else _SHORT_LOCAL_DIRECT_COUNTS
-            if contract == "LAYER_COUNTS" and type(external_trial) is int and external_trial == 0:
-                return _SHORT_EXTERNAL_DIRECT_COUNTS
             return None
         if not (local or external):
             return None
@@ -4070,10 +4073,15 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # filesystem. External probes cannot promise that all rank files survive.
     retain_direct = (capture_archive is not None and base == "current" and direct_enumerated
                      if save_all_states else capture_counts is not None)
+    # When both designs nominate the same independent Push, retain the
+    # original pair and budget. A complete first answer can end the search.
+    remote_direct = bool(pull_cohort and pull_cohort.get("evidence_key") == "external_launch_schedule"
+                         and not save_all_states and retained_screen is not None
+                         and priority == [base, direct_key])
     direct_first = (
         allow_small_completion and retain_direct
         and preset == "balanced" and base in ("balanced_default", "current") and not admitted_fallback
-        and first_probe not in candidates and not pull_cohort
+        and first_probe not in candidates and (not pull_cohort or remote_direct)
         and type(direct_domain) is int and direct_domain > 0
         and (portfolio_domain_floor is None or portfolio_domain_floor >= direct_domain)
         and all(not (type(n) is int and 0 < n < direct_domain)
@@ -4082,6 +4090,10 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if direct_first:
         order = [direct_key, *(key for key in order if key != direct_key)]
         evidence["first_direct_probe"] = direct_key
+        if remote_direct:
+            priority = [direct_key, base]
+            evidence["external_launch_schedule"] = dict(pull_cohort, candidates=priority,
+                                                        reason="RETAINABLE_DIRECT_AND_REFERENCE")
     if not (direct_first and direct_key == _MIXED_PUSH_ARM and base == "balanced_default"
             and adaptive_layout_screen and not save_all_states and completed_pilots is not None):
         product_screen = ()
