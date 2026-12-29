@@ -65,6 +65,11 @@ def test_joint_next_wave_uses_single_known_input_and_prices_the_whole_contrast()
     assert offer["cohort"] == ["a","b"] and offer["depth"] == len(sizes)
     assert offer["net_seconds"] > 0
     assert all(v["net_seconds"]["collapse"] < 0 for v in offer["scenarios"].values())
+    screen["timing_basis"] = "heavy_commit_seconds"
+    for row in screen["attempts"]:
+        row["commit_seconds"] = sum(row["matched_commit_blocks"])
+    assert quote({})["net_seconds"] == offer["net_seconds"]
+    screen["timing_basis"] = "native_seconds"
     # With the same clocks and allocation, a proof that the current
     # frontier covers the remaining states removes the speculative gain.
     anchor = screen["attempts"][0]
@@ -110,3 +115,14 @@ def test_owner_offer_uses_one_action_before_future_frontier_is_known():
                   for k, n in work.items() if n > work["frontier"]]
         assert slopes and all(isclose(v, slopes[0]) for v in slopes)
     assert ownership_probe_value(measured[::-1], 1000, 200.)["incumbent"] == "cheap_work"
+
+
+def test_measured_placement_reference_preserves_mandatory_controls():
+    from multigpubfs.execution_selection import _measured_placement_reference
+    screen = dict(status="MEASURED", scope="MATCHED_PREFIX",
+                  placement_reference=dict(previous="cold", anchor="a", peer="b"),
+                  compared_seconds={"a": 1., "b": .5})
+    assert _measured_placement_reference(screen, "b", {})
+    assert not _measured_placement_reference(screen, "b", {"b": ["cold"]})
+    del screen["compared_seconds"]["a"]
+    assert not _measured_placement_reference(screen, "b", {})

@@ -6845,16 +6845,32 @@ def _decision_cohorts(order, winner, controls):
             yield arm, [k for k in order if k in required]
 
 
+def _measured_placement_reference(screen, winner, controls):
+    """A measured standalone winner can anchor replay without a cold default."""
+    pair = screen.get("placement_reference") or {}
+    measured = screen.get("compared_seconds", {})
+    if (screen.get("status") != "MEASURED" or screen.get("scope") != "MATCHED_PREFIX"
+            or pair.get("previous") in measured or winner not in measured
+            or winner not in (pair.get("anchor"), pair.get("peer"))
+            or controls.get(winner) or not admission_only_execution_eligible(winner)):
+        return False
+    return all(k in measured for k in (pair.get("anchor"), pair.get("peer")))
+
+
 def _joint_next_wave(screen, winner, order, controls, domain, seconds):
     from .pilot_value import next_wave_value
 
     rows = {r["candidate"]: r for r in screen["attempts"]}
     best = None
+    # Heavy-window scores rank plans, but replay pays both committed blocks.
+    timing = screen.get("timing_basis")
+    if timing == "heavy_commit_seconds":
+        timing = "commit_seconds"
     for arm, group in _decision_cohorts(order, winner, controls):
         if not set(group) <= rows.keys():
             continue
         offer = next_wave_value({k: rows[k] for k in group}, winner, arm,
-                                screen["matched_layer_sizes"], domain, seconds, screen.get("timing_basis"))
+                                screen["matched_layer_sizes"], domain, seconds, timing)
         if offer and offer["net_seconds"] > 0 and (best is None or offer["net_seconds"] > best["net_seconds"]):
             best = dict(offer, cohort=group, challenger=arm)
     return best
@@ -8246,14 +8262,18 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         retry = [key for key in candidates if key not in attempts
                  or attempts[key] in _PILOT_TIMEOUTS | {"STARTUP_BUDGET"}]
         priorities = [winner, screening["balanced_reference"], *retry, *priorities]
-    final_order = list(dict.fromkeys([candidates[0], *priorities, *candidates]))
+    measured_pair = (preset == "balanced" and not save_all_states and not admitted_fallback
+                     and not has_certified_extension and pilot_depth is None and not product_screen
+                     and _measured_placement_reference(screening, winner, groups))
+    reference = winner if measured_pair else candidates[0]
+    final_order = list(dict.fromkeys([reference, *priorities, *candidates]))
     if (screening.get("priced_optional_deferrals") and screening.get("scope") == "MATCHED_PREFIX"
             and screening.get("status") == "MEASURED" and not has_certified_extension):
         # Don't silently schedule a declined optional trial in a fresh process.
         # A changed phase, recovery or mandatory control has its own decision.
         priced = set(screening["priced_optional_deferrals"])
         required = {k for group in groups.values() for k in group}
-        priced.difference_update(required | {candidates[0], winner})
+        priced.difference_update(required | {reference, winner})
         final_order = [k for k in final_order if k not in priced]
     if _MIXED_PULL_ARM in final_order:
         late_probe = _mixed_pull_boundary_probe(preset, winner, screening, final_depth)
@@ -8320,7 +8340,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             screening["followup_budget"].update(fresh_slots=slots, opportunity=opportunity)
 
         dependencies = _comparison_controls(candidates, excluded=excluded)
-        protected = set(_comparison_group(winner, dependencies)) | {candidates[0], winner}
+        protected = set(_comparison_group(winner, dependencies)) | {reference, winner}
         optional = [k for k in final_order if k in measured and k not in protected and not dependencies.get(k)
                     and not any(k in group for group in dependencies.values())]
         # Score the complete optional queue before allocating measured slots.
@@ -8584,6 +8604,15 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             promoted["scheduled"] = arm
     # A slow unrelated placement cannot price every member of the final
     # round. Try intact measured contrasts before accepting a slot veto.
+    # An unmeasured catalogue entry supplies no price or timing witness.
+    # Start from the measured action and let the joint purchase below add
+    # only a positive-value challenger with its complete dependency set.
+    if (measured_pair and not reusable and final_depth is None
+            and not screening.get("joint_delegation_probe")
+            and not any(options.get(k) for k in ("retry_direct", "fixed_trial", "first_probe"))):
+        finalists = [winner]
+        screening["final_reference"] = winner
+        screening.pop("deferred_final_probe", None)
     wave_reserve = 0.
     if (len(finalists) < 2 and preset == "balanced" and not reusable and not save_all_states
             and not admitted_fallback and not product_screen and final_depth is None
