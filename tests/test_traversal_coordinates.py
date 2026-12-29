@@ -322,5 +322,11 @@ def test_large_lift_orbit_proof_without_enumeration():
     assert native is graph and proof is None
     _, _, canonical, order, _ = fixture["independent_oracle"]("lifted", facts)
     assert bounds["certified_reachable_states"] == order
-    layers = graph.exact_layers(4)
+    frontier = seen = {tuple(graph.start)}
+    layers = [list(frontier)]
+    for _ in range(4):
+        frontier = {tuple(graph.successor(list(x), k)) for x in frontier
+                    for k in range(graph.generator_count)} - seen
+        seen |= frontier
+        layers.append(list(frontier))
     fixture["verify"]("lifted", facts, list(map(len, layers)), False, dict(enumerate(layers)))
