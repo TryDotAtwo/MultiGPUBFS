@@ -5658,7 +5658,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     return chosen, ready
             if (retained_screen is not None and complete and index + 1 < len(order)
                     and base in reports and len(reports) >= 2 and not leading
-                    and not pressure_screen and not product_screen and not pull_cohort
+                    and not pressure_screen and not product_screen
+                    and (not pull_cohort or remote_schedule and set(priority) <= reports.keys())
                     and all(r.get("scope") == "FULL_BFS" and r.get("layer_sizes") == list(sizes)
                             and not r.get("comparison_excluded") and r.get("native_seconds")
                             for r in reports.values())):

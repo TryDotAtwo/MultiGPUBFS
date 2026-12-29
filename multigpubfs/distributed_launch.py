@@ -1255,8 +1255,10 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                 options["inherited_bounds" if schedule else "orbit_bounds"] = orbit_bounds
             if retain_counts:
                 options['capture_archive' if save_all_states else 'capture_counts'] = capture_counts
-                if retain_winner and preset == 'balanced' and not schedule:
-                    options['retained_counts'] = retained_counts
+                if retain_winner and preset == 'balanced':
+                    # The multi-node cohort calls _compare_execution directly.
+                    # Its measured winner must own this exact set of rank outputs.
+                    options['retained_screen' if schedule else 'retained_counts'] = retained_counts
                 # An archive trial can start before the communicator is
                 # warm. Use the same per-rank cold snapshot as admission.
                 if save_all_states and not schedule and len(cold) == world:

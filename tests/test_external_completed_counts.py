@@ -148,15 +148,20 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
     if resident:
         cluster.launch_rank = lambda *args: pytest.fail("unexpected native launch")
     envs = dict.fromkeys(('balanced_default', 'capacity_default'), {'MGBFS_EXPERIMENTAL_SEGMENTED24': '1'})
-    if compare == 'retained':
+    if compare in ('retained', 'multi_node'):
         envs['third'] = envs['balanced_default']
     domains = {}
+    if compare == 'multi_node':
+        domains['capacity_default'] = sum(reports[0]['layer_sizes'])
     if direct:
         del envs['capacity_default']
         for key in ('ranked_dense_mixed_push', 'ranked_dense_mixed_pull'):
             envs[key] = dict(envs['balanced_default'], MGBFS_EXPERIMENTAL_BITMAP='1')
             domains[key] = sum(reports[0]['layer_sizes'])
     inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
+    if compare == 'multi_node':
+        inventory[1] = dict(inventory[1], hostname='peer')
+        reports[1]['_execution_counts']['hostname'] = 'peer'
     launches = []
     broadcast = {}
 
@@ -378,13 +383,15 @@ def test_first_direct_archive_requires_a_complete_local_export(tmp_path, monkeyp
     assert not execution_selection.confirms_execution(dict(proof, requested_result_contract='LAYER_COUNTS'), report)
 
 
-@pytest.mark.parametrize('compare', [True, 'retained'])
+@pytest.mark.parametrize('compare', [True, 'retained', 'multi_node'])
 def test_external_balanced_counts_uses_only_fresh_full_winner(tmp_path, monkeypatch, compare):
     graph, output, choice, launches, broadcast = _select_counts(
         tmp_path, monkeypatch, 'balanced', 131101, False, False, compare=compare)
     assert launches == ['balanced_default', 'capacity_default']
     proof, held = choice['evidence'], choice['completed_counts']
-    if compare == 'retained':
+    if compare == 'multi_node':
+        assert proof['external_launch_schedule']['node_count'] == 2
+    if compare in ('retained', 'multi_node'):
         assert proof['final_round_skipped'] == 'RETAINED_EXACT_COUNTS'
         assert proof['screening_deferred_candidates'] == ['third']
     assert proof['status'] == 'MEASURED' and proof['scope'] == 'FULL_BFS'
