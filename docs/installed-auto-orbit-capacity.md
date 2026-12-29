@@ -95,3 +95,43 @@ devices 0 and 1. The latter reported 176.51 s API time, 77.44 s pilots,
 75,460,923,224 NCCL bytes and sampled peaks of 6,388,187,136 and
 6,378,487,808 bytes. These are historical package observations, not
 validation of later changes to the isolated checkpoint policy.
+
+## Installed dev117 on the same large input
+
+[Run 52454596695](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52454596695)
+used the [universal wheel](https://github.com/TryDotAtwo/MultiGPUBFS/actions/runs/52454138482)
+and three requested ranks on a four-device host. The
+[immutable observation](https://huggingface.co/datasets/TryDotAtwo/MultiGPUBFS-results/resolve/25c81e1a31df0083045769aca3c908036d6c7e73/runs/portability-52454596695/observation.tar.gz)
+matches the dev116 three-rank graph, projected graph, decoder, native
+executable and CUDA library digests. The sessions used different hosts.
+
+| Three production ranks | dev116 | dev117 |
+| --- | ---: | ---: |
+| API seconds including selection | 163.77 | 80.19 |
+| Returned traversal native seconds | 96.64 | 52.49 |
+| Candidate records sent | 22,166,379,814 | 695,150,662 |
+| Submitted NCCL bytes including metadata | 88,669,071,240 | 2,781,282,984 |
+| Largest rank submission, bytes | 29,556,363,160 | 927,106,952 |
+| Simultaneous visible pool peak, bytes | 6,682,312,704 | 5,081,137,152 |
+
+The first launch used a transformed basis and contiguous rank intervals.
+The exact full-box calculation gave 695,150,662 crossing arcs, with
+231,719,130 on the busiest sender. Ranks 0, 1 and 2 reported 231,715,766,
+231,719,130 and 231,715,766 sent records. Here both totals and the peak
+matched. This is not a general packet prediction. A final layer may be
+left unexpanded, and filtering and batching can change physical traffic.
+In particular, the cyclic lower bound of 22,169,038,086 for a full stencil
+is not a lower bound on the earlier run's transmitted records.
+
+The first isolated launch exhausted the graph within its existing budget.
+Its returned counts were published directly. The 61.13 seconds in
+selection include the successful BFS. No second production traversal
+ran. Neither speed optimality nor the separate effects of host, placement
+and avoided replay were established.
+
+All 61 layer counts equal the earlier three-rank result, totalling
+4,750,104,241 vertices. The independent oracle checked cardinality,
+depths 0 through 4 and validity of 1,000 distinct late samples outside
+that prefix. The states-file digests differ. Only a sample of the 551,368
+terminal vertices was requested, so complete terminal-set equality and
+individual sampled distances remain unverified.
