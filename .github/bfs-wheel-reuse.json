@@ -5,7 +5,7 @@
   "package_run": 52437010683,
   "cases": [
     "perm",
-    "perm:next"
+    "perm:3:next"
   ],
   "gpus": 5,
   "next_revision": {

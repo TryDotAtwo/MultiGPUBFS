@@ -30,7 +30,6 @@ jobs:
           delta.write_bytes(encode(base, target))
           import os, subprocess, sys, time, runpy
           from warm import bind
-          from importlib.metadata import version
           folder = Path("first/package").resolve()
           observer = Path("benchmarks/portability/worker.py").resolve()
           plan = case_plan(request)
@@ -49,7 +48,9 @@ jobs:
           worker["record"]("hardware", {})
           worker["record"]("comparison", {k: {"status": "COMPLETE"} for k in base_plan})
           def observe(key, row, end):
-              assert version("multigpubfs") == item["wheel"].split("-")[1]
+              installed = subprocess.check_output([sys.executable, "-c",
+                  "from importlib.metadata import version; print(version('multigpubfs'))"], text=True)
+              assert installed.strip() == item["wheel"].split("-")[1]
               row["installed"] = True
           worker["resume"].__globals__["experiment"] = observe
           worker["resume"](updated, time.time() + binding["seconds"])
