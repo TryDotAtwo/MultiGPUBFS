@@ -3194,9 +3194,12 @@ def test_matched_challenger_charges_launch_once_and_keeps_reference(monkeypatch)
         return dict(_prefix_report(depth, duration),
                     layer_committed_seconds=[duration * i / depth for i in range(depth + 1)])
 
-    # Four screens cost 9.75 s. Leave enough wall for the two anchors
-    # and just one fresh alternative at the slowest observed price.
-    budget = 9.75 + 3 * 3.5 + 0.25
+    # The screen and a replay have the same four measured walls.
+    # Reserve both anchors and the more costly alternative with room
+    # to finish, but less slack than the cheaper alternative costs.
+    reference, leader, expensive, cheap = 3.25, 1.25, 3.5, 1.75
+    screen = reference + leader + expensive + cheap
+    budget = screen + reference + leader + expensive + cheap / 2
     _, result = choose_execution(_binary_graph(), candidates, "balanced", budget, launch)
     assert result["final_round_skipped"] == "EXTENSION_OUTSIDE_REMAINING_WALL"
     comparison = result["bayesian_challengers"]

@@ -7603,10 +7603,11 @@ def _final_replay_prices(order, attempts, reusable, groups, matched):
     """Posterior predictive mean wall under exchangeable matched launches.
 
     Prefer the arm itself. Borrow only within a declared launch path and
-    ordered placement. A censored wall is a lower bound for its own replay,
-    never a price sample for another arm. Unknowns require residual time.
+    ordered placement. Censored observations on a path
+    with no completions supply a waiting scenario, never a speed sample.
+    Unknown paths require residual time.
     """
-    direct, shared, censored = {}, {}, {}
+    direct, shared, censored, floors = {}, {}, {}, {}
     # A launcher without placement/path overrides has one session-wide
     # startup context. Never pool missing keys in a partitioned session.
     if not groups:
@@ -7622,6 +7623,9 @@ def _final_replay_prices(order, attempts, reusable, groups, matched):
             continue
         if row.get("reason") in _PILOT_TIMEOUTS:
             censored[key] = max(censored.get(key, 0.), wall)
+            path = groups.get(key)
+            if path is not None:
+                floors[path] = min(floors.get(path, wall), wall)
             continue
         if not row.get("scope") or (matched and row.get("layer_sizes") != matched):
             continue
@@ -7635,6 +7639,11 @@ def _final_replay_prices(order, attempts, reusable, groups, matched):
             prices[key] = max(censored.get(key, 0.), fsum(sample) / len(sample))
         elif key in censored:
             prices[key] = censored[key]
+        elif groups.get(key) in floors:
+            # All observations on this path were censored. Reserve the
+            # shortest observed wait for planning only. This is not a
+            # lower bound on an unseen arm or evidence of its throughput.
+            prices[key] = floors[groups[key]]
     return prices
 
 
