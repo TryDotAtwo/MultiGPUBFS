@@ -1242,6 +1242,7 @@ class BfsSession:
             public_graph, public_output = graph, output
             projected_plan = None
             orbit_bounds = {}
+            deferred_projection = []
 
             def certify_projection(candidate):
                 nonlocal projected_plan
@@ -1253,7 +1254,7 @@ class BfsSession:
                 tune=self._tune, native_options=manual, registry=self._profile_registry,
                 deadline=selection_deadline, output=public_output,
                 certify_projection=certify_projection if analytic is not None else None,
-                orbit_bounds=orbit_bounds,
+                orbit_bounds=orbit_bounds, deferred_projection=deferred_projection,
             )
             if coordinates is not None:
                 output, release_publication_reserve = pilot_scope.enter_context(projected_output(
@@ -1367,6 +1368,19 @@ class BfsSession:
                     registry = None
             deadline = None
             inventory = expected = None
+            if deferred_projection and registry is None:
+                from .traversal_coordinates import capacity_projection
+
+                inventory = startup_control(self._live_inventory, native, devices, env)
+                capabilities = _require_memory_backend(native, env, "segmented24")
+                if capacity_projection(deferred_projection[0], inventory, capabilities, env,
+                                       selection_deadline, save_all_states):
+                    graph, coordinates = deferred_projection[0]
+                    orbit_bounds["graph_digest"] = graph.digest()
+                    output, release_publication_reserve = pilot_scope.enter_context(projected_output(
+                        public_graph, graph, public_output, coordinates, save_all_states=save_all_states,
+                    ))
+                deferred_projection.clear()
             recipe = None
             if registry is not None:
                 capabilities = _require_memory_backend(native, env, "segmented24")

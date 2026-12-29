@@ -34,7 +34,8 @@ class _OrbitProof(dict):
 
 def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune="auto",
                                   native_options=None, env=None, registry=None, deadline=None,
-                                  output=None, certify_projection=None, orbit_bounds=None):
+                                  output=None, certify_projection=None, orbit_bounds=None,
+                                  deferred_projection=None):
     """Lower before device planning. The coordinator alone publishes decoded rows."""
     env = os.environ if env is None else env
     if (preset not in ("balanced", "maxmemory") or tune != "auto" or native_options
@@ -81,8 +82,32 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             orbit_bounds.update(graph_digest=proof.plan.source_digest,
                                 certified_reachable_states=proof.plan.orbit.domain)
         if not certify_projection(native):
+            if deferred_projection is not None and proof["reachable_states"] < proof["hull_states"]:
+                deferred_projection.append((native, proof))
             return graph, None
     return native, proof
+
+
+def capacity_projection(candidate, inventory, capabilities, env, deadline, save_all_states):
+    """Recover a dense option only when the three-plane affine hull cannot fit.
+
+    A visited plane and two frontier planes need three uint64 words
+    per 64 positions even without metadata. Allow arbitrary owner cuts
+    for this impossibility proof. Actual compact admission is stricter.
+    """
+    from .memory_admission import _dense_rank_budgets, automatic_affine_coordinates
+
+    native, proof = candidate
+    if not inventory or any(k.startswith("MGBFS_DENSE_") for k in env):
+        return False
+    capacity = sum((budget // (3 * 8)) * 64 for budget in _dense_rank_budgets(inventory))
+    if not proof["reachable_states"] <= capacity < proof["hull_states"]:
+        return False
+    arm = automatic_affine_coordinates(
+        native, "balanced", capabilities, env, {}, lambda: inventory, adapter="matrix",
+        compact_allowed=len(inventory) > 1, save_all_states=save_all_states, deadline=deadline,
+    )
+    return arm is not None and arm.rank_domain == proof["reachable_states"]
 
 
 def _decode_samples(original, native, proof, raw, sizes, *, analytic_sample_timeout=False):

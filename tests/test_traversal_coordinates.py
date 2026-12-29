@@ -317,11 +317,29 @@ def test_large_lift_orbit_proof_without_enumeration():
     fixture = run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/portability/observe.py"))
     graph, facts = fixture["lifted_flag_problem"]()
     bounds = {}
+    pending = []
     native, proof = compile_traversal_coordinates(
-        graph, preset="balanced", env={}, certify_projection=lambda _: False, orbit_bounds=bounds)
+        graph, preset="balanced", env={}, certify_projection=lambda _: False, orbit_bounds=bounds,
+        deferred_projection=pending)
     assert native is graph and proof is None
     _, _, canonical, order, _ = fixture["independent_oracle"]("lifted", facts)
     assert bounds["certified_reachable_states"] == order
+    from multigpubfs.traversal_coordinates import capacity_projection
+    from multigpubfs import memory_admission as memory
+    from multigpubfs.matrix_native_bridge import FLAG_V2
+    candidate, = pending
+    caps = dict.fromkeys((
+        "permutation_bitmap_v1", "bitmap_dense_frontier_v1", "permutation_bitmap_position_orbits_v1",
+        "bitmap_dense_product_rank_v1", "bitmap_dense_mixed_rank_v1", memory.BITMAP_MIXED_WIDE_ABI,
+        memory.LOCAL_DIRECT_RANK_ABI, memory.BITMAP_AFFINE_ABI, FLAG_V2,
+    ), True)
+    hull_bytes = 24 * ((candidate[1]["hull_states"] + 63) // 64)
+    def admitted(free, features=caps):
+        return capacity_projection(candidate, [{"free_bytes": free}], features, {}, None, False)
+    assert admitted(hull_bytes - 1)
+    assert not admitted(hull_bytes)
+    assert not admitted(24 * ((order + 63) // 64) - 1)
+    assert not admitted(hull_bytes - 1, {})
     frontier = seen = {tuple(graph.start)}
     layers = [list(frontier)]
     for _ in range(4):
