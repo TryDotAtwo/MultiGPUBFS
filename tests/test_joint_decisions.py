@@ -195,3 +195,25 @@ def test_live_last_frontier_pays_one_expansion_without_a_second_observation():
     assert result["reuse_probability_range"] == [2/3, .75]
     assert decide(3., 4) is None  # inconsistent reachable count at diameter
     assert completion_retry([1,1,100], [0.,1.,2.], 102, 2., 2., 0., live=True) is None
+
+
+def test_replay_budget_uses_placement_prices_and_complete_control_unions():
+    from multigpubfs.execution_selection import (
+        _final_replay_prices, _priced_final_cohort, _replay_slots, _replay_fits)
+    groups = {"base": ("worker", [1,0]), "fast": ("worker", (1,0)),
+              "other": ("worker", (0,1)), "new": ("worker", (2,)),
+              "control": ("worker", (1,0))}
+    rows = [dict(candidate=k, wall_seconds=t, scope="MATCHED_PREFIX", layer_sizes=[1,3])
+            for k, t in (("base", 2.), ("other", 90.), ("control", 1.))]
+    order = ["base", "other", "fast", "control"]
+    prices = _final_replay_prices([*order, "new"], rows, set(), groups, [1,3])
+    assert prices == {"base": 2., "other": 90., "control": 1., "fast": 1.5}
+    controls = {"fast": ["control"], "base": ["control"]}
+    def choose(seconds, reusable):
+        slots = _replay_slots(order, reusable, prices, seconds)
+        return _priced_final_cohort(order, ["base"], [], controls, reusable, slots, set(),
+            fits=lambda cohort: _replay_fits(cohort, reusable, prices, seconds))[0]
+    assert choose(4.5, set()) == ["base", "fast", "control"]
+    assert choose(4., set()) == ["base", "control"]
+    assert choose(3.5, {"control"}) == ["base", "fast", "control"]
+    assert not _replay_fits(["base", "new"], set(), prices, 2.)

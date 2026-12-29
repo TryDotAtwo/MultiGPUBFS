@@ -1,7 +1,7 @@
 """Select exact traversal candidates with one bounded, comparable pilot."""
 
 import json
-from math import isfinite, ulp
+from math import fsum, isfinite, ulp
 from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
@@ -7596,7 +7596,68 @@ def _prioritize_cold_placement(order, anchors, attempts, deferred, reusable):
     return [*placements, *(key for key in deferred if key not in placements)]
 
 
-def _priced_final_cohort(order, anchors, deferred, controls, reusable, cold_slots, unused_screening):
+def _final_replay_prices(order, attempts, reusable, groups, matched):
+    """Posterior predictive mean wall under exchangeable matched launches.
+
+    Prefer the arm itself. Borrow only within a declared launch path and
+    ordered placement. A censored wall is a lower bound for its own replay,
+    never a price sample for another arm. Unknowns require residual time.
+    """
+    direct, shared, censored = {}, {}, {}
+    groups = {k: (v[0], tuple(v[1])) if isinstance(v, (tuple, list)) and len(v) == 2
+              and isinstance(v[1], (tuple, list)) else v for k, v in (groups or {}).items()}
+    for row in attempts:
+        key, wall = row["candidate"], row.get("wall_seconds")
+        if not _seconds(wall) or any(row.get(tag) for tag in (
+                "reused_full_pilot", "admission", "capacity_stop", "external_trial_failure",
+                "comparison_excluded")):
+            continue
+        if row.get("reason") in _PILOT_TIMEOUTS:
+            censored[key] = max(censored.get(key, 0.), wall)
+            continue
+        if not row.get("scope") or (matched and row.get("layer_sizes") != matched):
+            continue
+        direct.setdefault(key, []).append(wall)
+        if groups and groups.get(key) is not None:
+            shared.setdefault(groups[key], []).append(wall)
+    prices = {}
+    for key in set(order) - reusable:
+        sample = direct.get(key) or shared.get(groups.get(key))
+        if sample:
+            prices[key] = max(censored.get(key, 0.), fsum(sample) / len(sample))
+        elif key in censored:
+            prices[key] = censored[key]
+    return prices
+
+
+def _replay_fits(cohort, reusable, prices, seconds):
+    fresh = set(cohort) - reusable
+    if not fresh:
+        return True
+    cost = fsum(prices[k] for k in fresh if k in prices)
+    return cost <= seconds if fresh <= prices.keys() else cost < seconds
+
+
+def _replay_slots(order, reusable, prices, seconds):
+    # Optimistic cardinality bound only. Actual dependency unions are
+    # charged separately. Unpriced members still need positive wall.
+    fresh = set(order) - reusable
+    if seconds <= 0:
+        return 0
+    unknown = len(fresh - prices.keys())
+    known = sorted(prices[k] for k in fresh if k in prices)
+    total = 0.
+    slots = unknown
+    for i, cost in enumerate(known, 1):
+        total += cost
+        if total > seconds:
+            break
+        slots = max(slots, i + (unknown if total < seconds else 0))
+    return slots
+
+
+def _priced_final_cohort(order, anchors, deferred, controls, reusable, cold_slots, unused_screening,
+                         *, fits=None):
     """Keep the memory comparison and test untried alternatives in spare slots."""
     available = set(order)
     reusable = reusable & available
@@ -7605,7 +7666,8 @@ def _priced_final_cohort(order, anchors, deferred, controls, reusable, cold_slot
 
     def include(arm):
         group = groups.get(arm)
-        if group is None or not group <= available or len((chosen | group) - reusable) > cold_slots:
+        if (group is None or not group <= available or len((chosen | group) - reusable) > cold_slots
+                or (fits is not None and not fits(chosen | group))):
             return False
         chosen.update(group)
         return True
@@ -8608,12 +8670,17 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     reusable = {key for key, report in options.get("completed_pilots", {}).items()
                 if key in final_order and len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
     available = max(0., deadline - monotonic())
-    price = _cold_price(screening["attempts"])
-    cold = len(set(final_order) - reusable)
-    # The screen's own wall prices the replay. There is no numerical
-    # allowance for extra controls. Cost every fresh member of each union.
-    slots = min(cold, _cold_pilot_slots(available, screening["attempts"]) if price else cold)
-    screening["followup_budget"] = dict(remaining_seconds=available, cold_price_seconds=price,
+    prices = _final_replay_prices(final_order, screening["attempts"], reusable,
+                                  getattr(launch, "cost_groups", None), screening.get("matched_layer_sizes"))
+    slots = _replay_slots(final_order, reusable, prices, available)
+
+    def fits(group):
+        return _replay_fits(group, reusable, prices, min(available, deadline - monotonic()))
+
+    screening["followup_budget"] = dict(remaining_seconds=available,
+                                        cold_price_seconds=max(prices.values(), default=None),
+                                        replay_seconds_by_candidate=prices,
+                                        unpriced=sorted(set(final_order) - reusable - prices.keys()),
                                         fresh_slots=slots, reusable=sorted(reusable))
     uneconomic = set()
     if (preset == "balanced" and not save_all_states and not admitted_fallback
@@ -8630,11 +8697,11 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                                            matched=screening.get("matched_layer_sizes"))
         if opportunity is not None and not fixed_orbits:
             # With no completed result, each finalist owes a fresh wall.
-            # Use the lowest observed price for the optimistic veto. A
-            # slow outlier must not eliminate a cheaper complete group.
+            # Apply the opportunity ceiling to each complete group. An
+            # unpriced placement cannot inherit another placement's wall.
             budget = opportunity["avoidable_seconds"]
-            low = opportunity["low_wall_seconds"]
-            slots = min(slots, sum(i * low < budget for i in range(1, slots + 1)))
+            available = min(available, budget)
+            slots = min(slots, _replay_slots(final_order, reusable, prices, available))
             screening["followup_budget"].update(fresh_slots=slots, opportunity=opportunity)
 
         dependencies = _comparison_controls(candidates, excluded=excluded)
@@ -8668,7 +8735,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                 defer_candidates=[k for k in ranked_probes if k in uneconomic], deferred=[],
             )
     finalists, _ = _priced_final_cohort(final_order, [*final_order[:1], winner], [], controls,
-                                           reusable, slots, set())
+                                           reusable, slots, set(), fits=fits)
     if bounded_screen and preset == "maxmemory":
         anchors = [*final_order[:1], screening["balanced_reference"], memory_choice] if ranked else final_order[:2]
         # A cold-start timeout is not a measurement of the direct reference.
@@ -8687,7 +8754,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         )
         finalists, challengers = _priced_final_cohort(
             final_order, anchors, challengers, _comparison_controls(candidates, excluded=excluded),
-            reusable, slots, set(screening["screening_deferred_candidates"]),
+            reusable, slots, set(screening["screening_deferred_candidates"]), fits=fits,
         )
         if challengers:
             screening["deferred_final_probe"] = challengers[0]
@@ -8699,10 +8766,11 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         finalists = list(product_screen)
     elif (bounded_screen and not reusable and screening.get("scope") == "MATCHED_PREFIX" and ranked
           and len(finalists) == slots):
-        finalists, challenger = _deferred_final_probe(
+        proposed, challenger = _deferred_final_probe(
             final_order, finalists, screening["screening_deferred_candidates"], winner, candidates, excluded=excluded,
         )
-        if challenger is not None:
+        if challenger is not None and fits(proposed):
+            finalists = proposed
             screening["deferred_final_probe"] = challenger
     # When the hybrid advances, reserve its matched one-shard control.
     # If the product arm already uses one shard, the compiler omits the
@@ -8712,7 +8780,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and not options.get("completed_pilots")):
         diverse = _diverse_prefix_finalists(screening, final_order, controls,
                                             dense_domains or {}, final_depth or _PILOT_DEPTH)
-    if diverse and slots >= len(diverse):
+    if diverse and slots >= len(diverse) and fits(diverse):
         finalists = diverse
         options["first_probe"] = diverse[0]
         screening["diverse_prefix_finalists"] = list(diverse)
@@ -8740,8 +8808,9 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     if bounded_screen and preset == "balanced" and not save_all_states and not has_certified_extension:
         reusable = {key for key, report in options["completed_pilots"].items()
                     if len(report["layer_sizes"]) <= (final_depth or _PILOT_DEPTH)}
-        probe = _joint_delegation_probe(screening, final_order, finalists, controls, reusable,
-                                        min(slots, _cold_pilot_slots(deadline - monotonic(), screening["attempts"])))
+        probe = _joint_delegation_probe(screening, final_order, finalists, controls, reusable, slots)
+        if probe and not _replay_fits(probe[0], reusable, prices, deadline - monotonic()):
+            probe = None
         # A saturated transfer buffer alone also occurs on balanced ranks.
         # Spend three more traversals only when the completed product screen
         # leaves a reason to test migration. Preserve ordinary prefix probes.
