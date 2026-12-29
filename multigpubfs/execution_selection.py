@@ -108,6 +108,7 @@ def _growing_beyond_block(sizes, domain):
 
 
 _SHORT_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_SETUP_DOMINATES"
+_RETAINED_EXTERNAL_COUNTS = "EXTERNAL_COUNTS_RETAINED"
 _SHORT_LOCAL_COUNTS = "LOCAL_COUNTS_SETUP_DOMINATES"
 _SHORT_ARCHIVE = "ARCHIVE_SETUP_DOMINATES"
 _RESIDENT_REFERENCE_ARCHIVE = "RESIDENT_REFERENCE_ARCHIVE_COMPLETE"
@@ -1722,6 +1723,14 @@ def _reused_direct_group(row):
     return isinstance(ranks, list) and len(ranks) > 1 and all(v is True for v in ranks)
 
 
+def _terminal_first_trial(evidence, sizes):
+    """Accept the raw rank consensus or its normalized trial receipt."""
+    return bool(evidence and type(evidence.get("external_trial")) is int
+                and evidence["external_trial"] == 0 and evidence.get("reason") in _FULL_REASONS
+                and tuple(evidence.get("layer_sizes") or ()) == tuple(sizes)
+                and (evidence.get("status") == "COMPLETE" or evidence.get("scope") == "FULL_BFS"))
+
+
 def _completion_reason(preset, candidate, sizes, native, wall, contract, external_trial=None, *, evidence=None):
     # Called only for a complete first trial, then again on the normalized
     # receipt. Capture and publication separately validate the actual output.
@@ -1742,10 +1751,7 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
                 # share describes the observation, not its validity.
                 if covers:
                     return _SHORT_EXTERNAL_DIRECT_COUNTS
-                if (evidence and evidence.get("external_trial") == external_trial
-                        and evidence.get("reason") in _FULL_REASONS
-                        and tuple(evidence.get("layer_sizes") or ()) == tuple(sizes)
-                        and (evidence.get("status") == "COMPLETE" or evidence.get("scope") == "FULL_BFS")):
+                if _terminal_first_trial(evidence, sizes):
                     return "EXTERNAL_DIRECT_COUNTS_RETAINED"
                 return None
             if not covers:
@@ -1761,6 +1767,8 @@ def _completion_reason(preset, candidate, sizes, native, wall, contract, externa
             return _RESIDENT_REFERENCE_ARCHIVE if local and resident else None
         if covers or (local and warm):
             return _SHORT_LOCAL_COUNTS if local else _SHORT_EXTERNAL_COUNTS
+        if external and _terminal_first_trial(evidence, sizes):
+            return _RETAINED_EXTERNAL_COUNTS
         return None
     if preset != "maxmemory" or not (local or external):
         return None
@@ -3383,7 +3391,7 @@ def confirms_execution(selection, report):
             *_CAPACITY_COMPLETIONS.values(), *_RECOVERED_RESULTS.values(), _EXTERNAL_RECOVERY, _EXTERNAL_ARCHIVE_RECOVERY, _FAST_CAPACITY_COUNTS, _RESIDENT_CAPACITY_COUNTS)
         short_direct = selection.get("final_round_skipped") in _SHORT_DIRECT_RESULTS
         short_result = short_direct or selection.get("final_round_skipped") in (
-            _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS, _SHORT_ARCHIVE, _RESIDENT_REFERENCE_ARCHIVE)
+            _SHORT_EXTERNAL_COUNTS, _RETAINED_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS, _SHORT_ARCHIVE, _RESIDENT_REFERENCE_ARCHIVE)
         retained_reference = capacity_result or short_result or "completed_pilot_preset" in selection
         if (not expected or completed_sizes != expected or selected != selection.get("completed_candidate")
                 or selection.get("scope") != "FULL_BFS" or not complete or report.get("reason") not in _FULL_REASONS
@@ -5756,7 +5764,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if held_contract:
                     evidence.update(pilot_result_contract=held_contract, requested_result_contract=held_contract)
                 if small_stop in (_FAST_CAPACITY_COUNTS, _RESIDENT_CAPACITY_COUNTS, *_SHORT_DIRECT_RESULTS,
-                        _SHORT_ARCHIVE, _RESIDENT_REFERENCE_ARCHIVE, _SHORT_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS):
+                        _SHORT_ARCHIVE, _RESIDENT_REFERENCE_ARCHIVE, _SHORT_EXTERNAL_COUNTS, _RETAINED_EXTERNAL_COUNTS, _SHORT_LOCAL_COUNTS):
                     evidence["completed_pilot_preset"] = preset
                 evidence.update(status="SMALL_NATIVE_COMPLETE", scope="FULL_BFS", speed_status="UNVERIFIED",
                                 completed_candidate=candidate, completed_candidate_geometry=geometry,

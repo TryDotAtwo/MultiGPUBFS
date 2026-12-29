@@ -171,9 +171,7 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
             launches.append(variant[0])
             plan, request = admit(variant, cutoff)
             assert request['retain_counts'] is True and request['soft_deadline'] is soft
-            # The winner-publication case needs a competitive second trial.
-            # Keep setup strictly cheaper than the 0.3 s traversal in the
-            # comparison case, independent of the monotonic clock origin.
+            # Hold timing fixed when only snapshot availability changes.
             clock.now += 0.5 if resident or (compare and preset == 'balanced') else 3
             if compare == 'recovery' and variant[0] == 'balanced_default':
                 detail = dict(reason='segment_budget', completed_depth=11)
@@ -189,6 +187,10 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
                         _execution_memory=dict(row['_execution_memory'], peak=(256 if control or compare == 'equal_peak' else 128) + rank),
                         _execution_counts=dict(row['_execution_counts'], pid=10 * len(launches) + rank))
                         for rank, row in enumerate(reports)]
+                if variant[0] == 'balanced_default' and compare != 'complete':
+                    return plan, [dict(row, bfs_seconds=0.3,
+                                       _execution_counts=row['_execution_counts'] if rank else None)
+                                  for rank, row in enumerate(reports)]
                 duration = 0.3 if variant[0] == 'balanced_default' else 0.07
                 return plan, [dict(row, bfs_seconds=duration, _execution_counts=dict(
                     row['_execution_counts'], pid=10 * len(launches) + rank))
@@ -387,6 +389,18 @@ def test_first_direct_archive_requires_a_complete_local_export(tmp_path, monkeyp
     for invalid in (None, dict(archive, layer_sizes=sizes[:-1]), dict(archive, archive_status='INCOMPLETE')):
         assert not execution_selection.confirms_execution(dict(proof), dict(report, state_archive=invalid))
     assert not execution_selection.confirms_execution(dict(proof, requested_result_contract='LAYER_COUNTS'), report)
+
+
+def test_complete_external_reference_has_no_remaining_traversal(tmp_path, monkeypatch):
+    graph, output, choice, launches, _ = _select_counts(
+        tmp_path, monkeypatch, 'balanced', 131101, False, False, compare='complete')
+    assert launches == ['balanced_default']
+    proof, held = choice['evidence'], choice['completed_counts']
+    assert proof['final_round_skipped'] == 'EXTERNAL_COUNTS_RETAINED'
+    report = distributed_launch.publish_external_counts(graph, output, proof, held, rank=0, preset='balanced')
+    assert report['rank_worker_pids'] == [10, 11] and report['bfs_seconds'] == 0.3
+    assert report == _receipt(output, graph.digest())
+    assert proof['speed_status'] == 'UNVERIFIED'
 
 
 @pytest.mark.parametrize('compare', [True, 'retained', 'multi_node'])

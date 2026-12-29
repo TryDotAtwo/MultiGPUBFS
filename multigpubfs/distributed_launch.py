@@ -1220,6 +1220,9 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                     return True
                 if key != 'balanced_default' or first_counts is None:
                     return False
+                if not save_all_states and not all(row.get('_execution_counts') for row in first_counts[1]):
+                    # The timing remains comparable, but no answer can be published.
+                    return False
                 if save_all_states and held_archive is None:
                     raise RuntimeError('EXTERNAL_PILOT_ARCHIVE_MISSING')
                 staging = Path(held_archive.name).resolve() / 'result' if save_all_states else None
