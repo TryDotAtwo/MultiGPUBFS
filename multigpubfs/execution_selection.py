@@ -4324,12 +4324,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 # A standalone resident opener already supplies the control
                 # for a measured exchange intervention. An unrelated cold
                 # launcher is not a prerequisite for that comparison.
+                opener = order[0]
                 opening_merge = (index == 1 and stop is None and not leading
-                                 and order[0] == first_probe and base != first_probe
-                                 and not screen_controls.get(first_probe)
-                                 and admission_only_execution_eligible(first_probe)
-                                 and (reports.get(first_probe, {}).get("sent_bytes") or 0) > 0
-                                 and reports[first_probe].get("fixed_domain"))
+                                 and base != opener
+                                 and not screen_controls.get(opener)
+                                 and admission_only_execution_eligible(opener)
+                                 and (reports.get(opener, {}).get("sent_bytes") or 0) > 0
+                                 and reports[opener].get("fixed_domain"))
                 if (adaptive_cold_screen and not completed_pilots and not fixed_trial
                         and not product_screen and not pull_cohort and not cpu_full
                         and getattr(launch, "placement_sources", None)
@@ -4347,7 +4348,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         peer_snapshot=getattr(launch, "placement_peers", None),
                         prices=evidence.setdefault("placement_prices", []),
                         trial_limit=offer if opening_merge else None,
-                        matched=reports[first_probe if opening_merge else base]["layer_sizes"])
+                        matched=reports[opener if opening_merge else base]["layer_sizes"])
                     if contrast_offer:
                         now = monotonic()
                         if not _charge_merge_search(contrast_offer, now - exchange_started):
@@ -4359,7 +4360,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         limit = contrast_offer["budget_seconds"]
                         offer = min(offer, limit) if opening_merge and offer is not None else limit
                         if opening_merge:
-                            opening_pair = (first_probe, candidate)
+                            opening_pair = (opener, candidate)
                         evidence.setdefault("exchange_contrasts", []).append(contrast_offer)
                         stop = None
                 # Check the actual next arm after all forecast-driven reordering.

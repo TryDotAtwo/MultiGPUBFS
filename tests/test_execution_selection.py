@@ -7602,3 +7602,31 @@ def test_equal_logical_cuts_are_priced_before_device_selection(monkeypatch):
         dict.fromkeys(reports, [0., 1., 4.]), {}, None, 20., prices=prices)
     assert {v["candidate"] for v in prices} == set(groups)
     assert offer["candidate"] == "other" and offer["budget_seconds"] == 1.
+
+
+def test_first_measured_exchange_can_precede_cold_baseline(monkeypatch):
+    from multigpubfs import execution_selection as selection
+    clock = [0.]
+    monkeypatch.setattr(selection, "monotonic", lambda: clock[0])
+    calls = []
+    class SecondLaunch(Exception):
+        pass
+    def launch(key, target, depth, end, **kwargs):
+        calls.append(key)
+        if len(calls) == 2:
+            raise SecondLaunch
+        clock[0] += 1.
+        allocation = dict(scope="FIXED_DEVICE_ARENAS", domain=1 << 30, bits=2,
+                          owner_ends=[1 << 24, 1 << 25], allocated_bytes_by_rank=[150000000]*2)
+        return dict(_prefix_report(depth, .5), orbit_full_domain_allocation=allocation,
+                    devices=[7, 2], topspin_rank_layout="permutations", sent_bytes=12,
+                    layer_committed_seconds=[.5*i/depth for i in range(depth+1)],
+                    topspin_rank_domain=1 << 30, orbit_full_domain_certified=True)
+    launch.placement_sources = {"merged": "fixed"}
+    launch.cost_groups = {"fixed": ("library", (7, 2)), "merged": ("library", (7,))}
+    with pytest.raises(SecondLaunch):
+        selection._compare_execution(
+            _binary_graph(), ("current", "fixed", "merged"), "balanced", 100., launch,
+            first_probe="fixed", pilot_depth=4, screen_width=2, adaptive_cold_screen=True,
+            reference_prefix=dict(layer_sizes=[1], stop="LIMIT"))
+    assert calls == ["fixed", "merged"]
