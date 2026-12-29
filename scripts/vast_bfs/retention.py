@@ -15,7 +15,8 @@ def decide(history, age, window, cold, hourly, disk):
 
     Each compatible past run contributes one atom. Condition on still being
     active at age. Keep failed or cancelled outcomes, including their wall.
-    Compare the exchangeable and latest surviving episode predictions.
+    The latest surviving episode is a sensitivity check, not a veto.
+    Conditioning on survival already removes all incompatible durations.
     """
     episodes = [(duration - age, ok) for duration, ok in history if duration > age]
     if not episodes or min(cold, hourly, window) <= 0:
@@ -39,7 +40,7 @@ def decide(history, age, window, cold, hourly, disk):
                 stop_storage_usd=disk * wait / 3600,
                 stop_net_usd_before_restart_cost=[-disk * wait / 3600, (hourly * release - disk * wait) / 3600],
                 net_seconds=release - wait))
-        net = min(m["net_seconds"] for m in models)
+        net = models[0]["net_seconds"]
         if net > best["net_seconds"]:
             best = dict(action="keep", net_seconds=net, wait_limit=cap, models=models,
                         stop="UNIDENTIFIED_RESTART_AVAILABILITY", support=len(rows))
@@ -140,7 +141,9 @@ def wait_ready(gh, binding, output, live, end):
     if not all(math.isfinite(x) and x >= 0 for x in (disk, hourly, cold)):
         return False
     latest = end - count * binding["seconds"]
-    latest = min(latest, time.time() + cold)
+    # Only the contract deadline and the remaining jobs constrain the
+    # horizon. The cold setup credit prices FUTURE wait at every poll.
+    # A phase change can justify further waiting after a long build.
     while time.time() < latest:
         now = time.time()
         choice = decide(history, now-start, latest-now, cold, hourly, disk)
@@ -156,5 +159,7 @@ def wait_ready(gh, binding, output, live, end):
         refresh = pending(gh, binding, latest)
         if not refresh or refresh[0] != run:
             return gh.call(f"runs/{run}", latest)["conclusion"] == "success"
-        _, start, history, _ = refresh
+        _, start, history, refreshed_count = refresh
+        if refreshed_count != count:
+            return False
     return False
