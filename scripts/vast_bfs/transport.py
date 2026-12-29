@@ -112,13 +112,20 @@ def write_evidence(raw, output, mode, binding):
         if set(records) != {"status.json", "source.json", "hardware.json", "comparison.json"}:
             raise ValueError("unexpected portability payload")
         source = json.loads(records["source.json"])
-        if any(source.get(k) != binding.get(k) for k in ("source", "cases", "stand", "wheel_sha256", "seconds")):
+        if any(source.get(k) != binding.get(k) for k in ("source", "cases", "case_plan", "stand", "wheel_sha256", "seconds")):
             raise ValueError("wrong installation or workload")
         manifest = json.loads(records["comparison.json"])
-        if set(manifest) != set(binding["cases"]) or any(
-                row.get("case") != name or row.get("gpus") != binding["stand"]["gpus"]
+        plan = binding.get("case_plan") or {
+            k: dict(case=k, gpus=binding["stand"]["gpus"]) for k in binding["cases"]}
+        if set(manifest) != set(binding["cases"]) or set(plan) != set(manifest) or any(
+                row.get("case") != plan[name]["case"] or row.get("gpus") != plan[name]["gpus"]
+                or row.get("observation_id", row.get("case")) != name
                 or row.get("status") not in ("COMPLETE", "INCOMPLETE", "ERROR", "INTERRUPTED")
                 for name, row in manifest.items()):
+            # Only bounded public JSON after identity and privacy checks.
+            # Never publish a rejected receipt as a verified paired run.
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.with_suffix(".unverified.json").write_bytes(records["comparison.json"])
             raise ValueError("incomplete portability observations")
     elif mode == "gpu" and status["phase"] == "finished":
         manifest = json.loads(records["comparison.json"])

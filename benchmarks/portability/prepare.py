@@ -29,7 +29,7 @@ def case_plan(req):
     """One ordered list of requested observations, never a Cartesian sweep."""
     plan = {}
     for key in req["cases"]:
-        name, sep, width = key.partition("@")
+        name, sep, width = key.partition(":")
         if name not in PROBLEMS or (sep and (not width.isascii() or not width.isdecimal())):
             raise ValueError("invalid portability case")
         count = int(width) if sep else req["gpus"]

@@ -126,3 +126,28 @@ def test_measured_placement_reference_preserves_mandatory_controls():
     assert not _measured_placement_reference(screen, "b", {"b": ["cold"]})
     del screen["compared_seconds"]["a"]
     assert not _measured_placement_reference(screen, "b", {})
+
+
+def test_shared_lease_preserves_each_public_observation(tmp_path, monkeypatch):
+    import io, json, runpy, tarfile
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts/vast_bfs"))
+    collect = runpy.run_path(str(root / "scripts/vast_bfs/transport.py"))["write_evidence"]
+    record = runpy.run_path(str(root / "benchmarks/portability/observe.py"))["record"]
+    plan = {"perm:3": dict(case="perm", gpus=3), "perm:2": dict(case="perm", gpus=2)}
+    binding = dict(workload="portability", cases=list(plan), case_plan=plan, stand=dict(gpus=3))
+    checkpoint = tmp_path / "comparison.json"
+    record(checkpoint, {k: {} for k in plan})
+    for key, row in plan.items():
+        record(tmp_path / "row.json", dict(row, observation_id=key, status="COMPLETE"), checkpoint)
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+        for name, value in {"status": dict(mode="gpu", phase="finished"), "hardware": {},
+                            "source": binding, "comparison": json.loads(checkpoint.read_text())}.items():
+            entry = tarfile.TarInfo(name + ".json")
+            data = json.dumps(value).encode()
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+    collect(raw.getvalue(), tmp_path / "paired.tgz", "gpu", binding)
+    assert set(json.loads((tmp_path / "paired.json").read_text())) == set(plan)
