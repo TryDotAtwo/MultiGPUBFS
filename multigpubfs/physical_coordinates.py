@@ -668,6 +668,78 @@ class TriangularOrbitCodec:
         return self._project(tuple((a+b) % self.prime for a, b in zip(y, self.shifts[generator])))
 
 
+def _invariant_pivot_chart(codec, order, budget):
+    """Seek an invariant projection without changing the stabilizer flag.
+
+    A pivot row e_i may absorb earlier nonpivot rows: its coefficient
+    on the next free orbit digit stays one. Require each row times
+    (M_g-I) to lie in the span of the already fixed projection rows.
+    Their pivot columns form the identity, so reduction modulo this
+    span is linear. Stream equations across labels, retaining only an
+    echelon basis. Free coefficients are set to zero. Failure to extend
+    this particular prefix does not prove that no other chart exists.
+    """
+    if all(action is not None for action in codec.projected_actions):
+        return codec
+    p, n = codec.prime, len(order)
+    axes = {i for i, _ in codec.witnesses}
+    identity = _identity(n)
+    rows = list(identity)
+    omitted, fixed = [], []
+    for i in order:
+        if i not in axes:
+            omitted.append(i)
+            continue
+        system = {}
+        for matrix in codec.maps:
+            # For each omitted column j, residual of row k is
+            # M[k,j] - I[k,j] - sum_h M[k,h] P[h,j].
+            for j in omitted:
+                budget.charge((len(omitted)+1)*(len(fixed)+1))
+                def coefficient(k):
+                    return (matrix[k][j] - int(k == j)
+                            - sum(matrix[k][h]*rows[h][j] for h in fixed)) % p
+                eq = [coefficient(k) for k in omitted] + [(-coefficient(i)) % p]
+                for col in range(len(omitted)):
+                    if not eq[col]:
+                        continue
+                    budget.charge(len(eq))
+                    if col not in system:
+                        inv = pow(eq[col], -1, p)
+                        system[col] = tuple(x*inv % p for x in eq)
+                        break
+                    factor = eq[col]
+                    eq = [(a-factor*b) % p for a, b in zip(eq, system[col])]
+                else:
+                    if eq[-1]:
+                        return codec
+        row = list(identity[i])
+        for col in sorted(system, reverse=True):
+            eq = system[col]
+            row[omitted[col]] = (eq[-1] - sum(a*row[k] for a, k in zip(eq, omitted))) % p
+        rows[i] = tuple(row)
+        fixed.append(i)
+
+    # Q=I+C with C supported only on pivot x nonpivot, hence C^2=0.
+    q = tuple(rows)
+    inv = tuple(tuple((2*a-b) % p for a, b in zip(unit, row))
+                for unit, row in zip(identity, q))
+    def mul(a, b):
+        return _product(a, b, p, budget)
+
+    def homogeneous(m):
+        return tuple((*row, 0) for row in m) + ((0,)*n + (1,),)
+
+    left, right = homogeneous(q), homogeneous(inv)
+    result = TriangularOrbitCodec(
+        p, mul(q, codec.transform), mul(codec.inverse, inv),
+        tuple((i, mul(mul(left, word), right)) for i, word in codec.witnesses),
+        tuple(mul(mul(q, m), inv) for m in codec.maps),
+        tuple(_apply(q, c, p) for c in codec.shifts))
+    # Recheck invariant closure on the conjugated maps themselves.
+    return result if all(a is not None for a in result.projected_actions) else codec
+
+
 def compile_partial_orbit(certificate, *, deadline=None, check=None):
     """Return a compact digit codec only when strict compression is proved."""
     output = []
@@ -837,9 +909,10 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None, _codecs=Non
         if change is None:
             change = inverse = _identity(n)
         witnesses = tuple((i, pivots[i, n]) for i in order if (i, n) in pivots)
-        _codecs.append(TriangularOrbitCodec(
+        codec = TriangularOrbitCodec(
             p, change, inverse, witnesses,
-            tuple(tuple(map(tuple, m)) for m in maps), tuple(map(tuple, shifts))))
+            tuple(tuple(map(tuple, m)) for m in maps), tuple(map(tuple, shifts)))
+        _codecs.append(_invariant_pivot_chart(codec, order, budget))
     return size
 
 
