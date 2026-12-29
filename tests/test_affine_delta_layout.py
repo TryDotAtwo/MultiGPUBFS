@@ -1298,3 +1298,28 @@ def test_affine_storage_admission_counts_outstanding_slots_together(monkeypatch)
     assert error.value.required_bytes == required
     monkeypatch.setattr(host_memory, "inventory", lambda: {"available_bytes": required})
     assert compile_permutation_coordinates(graph).domain == 2
+
+
+def test_wide_matrix_full_hull_can_restore_native_dense_eligibility():
+    from multigpubfs.traversal_coordinates import compile_traversal_coordinates, capacity_projection
+
+    columns = policy.AFFINE_DENSE_PHYSICAL_ELEMENTS // 2 + 1
+    source = GraphDefinition.matrix(2, columns, [([1, 1, 0, 1], 3), ([1, 2, 0, 1], 3)],
+                                    [0] * columns + [1] * columns)
+    deferred = []
+    original, proof = compile_traversal_coordinates(
+        source, preset="balanced", env={}, certify_projection=lambda _: False,
+        deferred_projection=deferred)
+    assert original is source and proof is None
+    (native, receipt), = deferred
+    assert receipt["reachable_states"] == receipt["hull_states"] == 3
+    assert native.state_elements == 2
+    for label in range(source.generator_count):
+        assert receipt.plan.decode(native.successor(native.start, label)) == source.successor(source.start, label)
+    caps = dict.fromkeys(("permutation_bitmap_v1", "bitmap_dense_frontier_v1",
+                          "permutation_bitmap_position_orbits_v1", policy.BITMAP_AFFINE_ABI,
+                          policy.LOCAL_DIRECT_RANK_ABI, "bitmap_dense_product_rank_v1",
+                          "bitmap_dense_mixed_rank_v1", policy.BITMAP_MIXED_WIDE_ABI), True)
+    inventory = [{"free_bytes": 3 << 30}]
+    assert capacity_projection(deferred[0], inventory, caps, {}, None, False)
+    assert not capacity_projection(deferred[0], inventory, caps, {}, None, True)

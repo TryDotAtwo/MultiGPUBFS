@@ -210,6 +210,8 @@ BITMAP_PRIME_PHASE_ABI = "bitmap_dense_prime_phase_span_v1"
 DENSE_PRIME_PHASE_ENV = "MGBFS_DENSE_PRIME_PHASE_SPAN"
 DENSE_PRIME_PHASE_ARM = "ranked_dense_prime_phase_span"
 BITMAP_AFFINE_ABI = "bitmap_dense_affine_coordinates_v1"
+# Width of the worker's physical affine state, not the host graph or rank.
+AFFINE_DENSE_PHYSICAL_ELEMENTS = 256
 DENSE_AFFINE_ENV = "MGBFS_DENSE_AFFINE_COORDINATES"
 BITMAP_AFFINE_LAYOUT_ABI = "bitmap_dense_affine_layout_v1"
 BITMAP_AFFINE_CYCLIC_LAYOUT_ABI = "bitmap_dense_affine_cyclic_layout_v2"
@@ -1541,7 +1543,7 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
     )
     try:
         work = _legacy_compile_limit(adapter, capabilities)
-        limits = dict(maximum_dimension=256, maximum_work=work, deadline=deadline)
+        limits = dict(maximum_dimension=AFFINE_DENSE_PHYSICAL_ELEMENTS, maximum_work=work, deadline=deadline)
         bridge = None
         if adapter == "matrix-structural":
             from .matrix_native_bridge import compile_matrix_structural_bridge
@@ -1604,9 +1606,9 @@ def automatic_affine_coordinates(graph, preset, capabilities, env, options, load
     expected_kind = "matrix" if adapter == "matrix" or structural or residue else "permutation"
     if graph.action["kind"] != expected_kind:
         return reject("AFFINE_PHYSICAL_ACTION_UNSUPPORTED")
-    if not 1 <= graph.state_elements <= 256:
+    if not 1 <= graph.state_elements <= AFFINE_DENSE_PHYSICAL_ELEMENTS:
         return reject("AFFINE_DENSE_PHYSICAL_WIDTH_LIMIT", source_state_elements=graph.state_elements,
-                      supported_elements=256)
+                      supported_elements=AFFINE_DENSE_PHYSICAL_ELEMENTS)
     if not all(capabilities.get(feature) is True for feature in (
         "permutation_bitmap_v1", "bitmap_dense_frontier_v1",
         "permutation_bitmap_position_orbits_v1", BITMAP_AFFINE_ABI, codec.capability,

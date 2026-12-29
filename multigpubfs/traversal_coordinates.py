@@ -13,7 +13,7 @@ from time import monotonic
 from . import host_memory
 from .execution_cache import coordinate_scope
 from .graph_definition import I64_MAX, I64_MIN
-from .memory_admission import TraversalOutput, explicit_frontier_environment
+from .memory_admission import AFFINE_DENSE_PHYSICAL_ELEMENTS, TraversalOutput, explicit_frontier_environment
 from .path_coordinates import compile_path_coordinates, restore_path_state
 from .synchronized_coordinates import compile_synchronized, restore_synchronized, verified_synchronized_graph
 
@@ -86,7 +86,8 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             orbit_bounds.update(graph_digest=proof.plan.source_digest,
                                 certified_reachable_states=proof.plan.orbit.domain)
         if not certify_projection(native):
-            if deferred_projection is not None and proof["reachable_states"] < proof["hull_states"]:
+            if deferred_projection is not None and (
+                    proof["reachable_states"] < proof["hull_states"] or _recovers_width(proof)):
                 deferred_projection.append((native, proof))
             if orbit_bounds is not None:
                 orbit_bounds["graph_digest"] = fallback[0].digest()
@@ -94,8 +95,16 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
     return native, proof
 
 
+def _recovers_width(proof):
+    # The baseline may already be synchronized. Only its actual worker
+    # width can establish a refusal, not the original public state width.
+    sync = proof.get("synchronized")
+    baseline = sync["native_state_elements"] if sync else proof["original_state_elements"]
+    return proof["native_state_elements"] <= AFFINE_DENSE_PHYSICAL_ELEMENTS < baseline
+
+
 def capacity_projection(candidate, inventory, capabilities, env, deadline, save_all_states, *, topology=None):
-    """Recover a dense option only when the three-plane affine hull cannot fit.
+    """Recover a dense option excluded by physical width or three-plane storage.
 
     A visited plane and two frontier planes need three uint64 words
     per 64 positions even without metadata. Allow arbitrary owner cuts
@@ -107,7 +116,9 @@ def capacity_projection(candidate, inventory, capabilities, env, deadline, save_
     if not inventory or any(k.startswith("MGBFS_DENSE_") for k in env):
         return False
     capacity = sum((budget // (3 * 8)) * 64 for budget in _dense_rank_budgets(inventory))
-    if not proof["reachable_states"] <= capacity < proof["hull_states"]:
+    if proof["reachable_states"] > capacity:
+        return False
+    if capacity >= proof["hull_states"] and not _recovers_width(proof):
         return False
     arm = automatic_affine_coordinates(
         native, "balanced", capabilities, env, {}, lambda: inventory, adapter="matrix",

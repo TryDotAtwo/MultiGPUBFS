@@ -1451,7 +1451,7 @@ def compile_projected_orbit_graph(graph, *, deadline=None, check=None):
         return None
     if source is None:
         return None
-    include_full = graph.action_kind == "permutation" and len(source.basis) + 1 < graph.state_elements
+    include_full = len(source.basis) + 1 < graph.state_elements
     if source.full_orbit and not include_full:
         return None
     p = source.prime
