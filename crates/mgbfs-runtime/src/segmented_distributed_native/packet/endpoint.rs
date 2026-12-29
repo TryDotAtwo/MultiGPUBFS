@@ -2,6 +2,9 @@
 //! A range belongs to one layer, producer, program, owner and batch.
 //! No performance evidence crosses a range, retry or sender-filter trial.
 use super::{c_void, DenseProductRankArgs, Instant, Result, RouteTiming, Stream};
+use crate::segmented_strategy::endpoint_choice::{
+    choose_challenger, offer, passes, widths, WidthRisk, CROSS, SUPPORT,
+};
 use crate::segmented_strategy::source_timing::{
     PacketId, Sample, SourcePhase, Stamp, Traffic, Window,
 };
@@ -37,11 +40,6 @@ type Launch = unsafe extern "C" fn(
     u32,
     *mut Geometry,
 ) -> i32;
-
-// Two distinct observations are the minimum support for an empirical
-// spread. Compare each ordering once to avoid choosing by issue order.
-const CROSS: [bool; 4] = [false, true, true, false];
-const SUPPORT: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Phase {
@@ -264,22 +262,7 @@ impl Widths {
     // supply; a tie prefers more independently schedulable CTAs. Lower
     // supply is not a correctness exclusion.
     fn rank(&mut self, g: Geometry, parents: u32) {
-        let mut choices = Vec::new();
-        for (i, &per_sm) in self.active.iter().enumerate() {
-            let warps = i as u32 + 1;
-            let t = warps * g.warp;
-            // Idle lanes reduce useful supply below, but do not make a
-            // launch illegal. The compiled kernel's residency is decisive.
-            if per_sm == 0 || t == g.compact {
-                continue;
-            }
-            let blocks = (1 + (parents - 1) / t).min(g.max_grid);
-            let lanes = (u64::from(blocks).min(u64::from(g.sm) * u64::from(per_sm)) * u64::from(t))
-                .min(u64::from(parents));
-            choices.push((lanes, g.sm.min(blocks), std::cmp::Reverse(t)));
-        }
-        choices.sort_unstable();
-        self.pending = choices.into_iter().map(|x| x.2 .0).collect();
+        self.pending = widths(&self.active, parents, g.warp, g.sm, g.max_grid, g.compact);
         self.incumbent = g.compact;
         self.collected = true;
     }
@@ -334,35 +317,13 @@ impl Widths {
 }
 
 impl Round {
-    fn update_downside(&mut self, promoted: bool) {
-        if promoted {
-            self.loss_ns = 0;
-            self.loss_pairs = 0;
-        } else if !self.cross.contains(&0) {
-            let [a, b, c, d] = self.cross;
-            self.loss_ns += u128::from(b.saturating_sub(a)) + u128::from(c.saturating_sub(d));
-            self.loss_pairs += 1;
-        }
-    }
-
     fn propose(&mut self, available: u64, extra: u64) {
         self.phase = Phase::Fixed;
         self.issued = 0;
         let planned = CROSS.len() as u64;
         let deploy = available.saturating_sub(planned + extra);
         let cost = self.record_ns.saturating_mul(planned);
-        // Two sensitivity models, no prior odds. The original endpoint
-        // model prices an unseen width. Under exchangeable paired losses
-        // against this incumbent, the Bayesian bootstrap predictive mean
-        // is the average positive loss per ABBA experiment. Use the larger
-        // risk, never add the same opportunity cost twice.
-        let (gain, _) = offer(self.control, deploy, cost);
-        let observed = if self.loss_pairs == 0 {
-            0.0
-        } else {
-            self.loss_ns as f64 / self.loss_pairs as f64
-        };
-        if passes(self.control, deploy, cost) && gain > cost as f64 + observed {
+        if self.risk.funds(self.control, deploy, cost) {
             if let Some(candidate) = self.widths.pending.pop() {
                 self.widths.challenger = candidate;
                 self.phase = Phase::Cross;
@@ -380,8 +341,7 @@ struct Round {
     cross: [u64; CROSS.len()],
     record_ns: u64,
     widths: Widths,
-    loss_ns: u128,
-    loss_pairs: u32,
+    risk: WidthRisk,
     verify_selection: bool,
 }
 
@@ -893,22 +853,6 @@ fn elapsed(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
-// Exchangeable empirical timing sensitivity, applied separately to host
-// readiness and GPU time. Bootstrap the two observed endpoints. Each has
-// one observation, hence the slow fraction is Beta(1,1). In two new tiles
-// each arm sees 0,1,2 slow events with probability 1/3 each. Both orders
-// strictly favor B only in (2,0), with posterior mean gap span/2. Thus
-// the value of this decision per deployable tile is span / (3*3*2).
-// Two B tiles risk positive paired loss span/4 apiece. Charge instrumentation
-// and foregone speculation separately. No assumed clock noise or speedup.
-fn offer(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> (f64, f64) {
-    let gap = pair[0].abs_diff(pair[1]) as f64;
-    let outcomes = (SUPPORT + 1) as f64;
-    let gain = deploy as f64 * gap / (outcomes * outcomes * SUPPORT as f64);
-    let cost = charge as f64 + gap / SUPPORT as f64;
-    (gain, cost)
-}
-
 fn delivery_offer(
     pair: [u64; SUPPORT],
     downside: u64,
@@ -928,16 +872,6 @@ fn delivery_offer(
         gain,
         base + extra + deploy as f64 * review as f64 / (outcomes * outcomes),
     )
-}
-
-fn passes(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> bool {
-    let (gain, cost) = offer(pair, deploy, charge);
-    pair.iter().all(|&t| t != 0) && gain > cost
-}
-
-fn choose_challenger(times: [u64; CROSS.len()]) -> bool {
-    let [a0, b0, b1, a1] = times;
-    b0 != 0 && b1 != 0 && b0 < a0 && b1 < a1
 }
 
 impl Geometry {
@@ -1468,7 +1402,7 @@ impl Dispatch {
                 let other = r.widths.challenger;
                 r.widths.tested.push(other);
                 let selected = if chosen { other } else { old };
-                r.update_downside(chosen);
+                r.risk.update(r.cross, chosen);
                 let evidence = serde_json::json!({
                     "scope": "same_rank_range_full_tiles",
                     "geometry": p.geometry.record(), "parents": parents,
@@ -1477,7 +1411,7 @@ impl Dispatch {
                     "remaining_unissued_full_tiles": available,
                     "incumbent": old, "challenger": other,
                     "tried_in_range": r.widths.tested, "blocks_per_sm_by_warps": r.widths.active,
-                    "paired_loss_ns": r.loss_ns as f64, "paired_loss_count": r.loss_pairs,
+                    "paired_loss_ns": r.risk.loss_ns as f64, "paired_loss_count": r.risk.loss_pairs,
                     "chosen_threads": selected,
                     "chosen_blocks": (1 + (p.work - 1) / selected).min(p.geometry.max_grid),
                     "counting_partition": p.partitioned,
@@ -1634,33 +1568,15 @@ mod tests {
         assert_eq!(round.widths.pending, [128, 64]);
         round.control = [100, 118];
         round.cross = [100, 200, 218, 118];
-        round.update_downside(false);
+        round.risk.update(round.cross, false);
         // One ns per deployable tile against two observed 100 ns losses.
         let horizon = CROSS.len() as u64 + 200;
         round.propose(horizon, 0);
         assert!(round.phase == Phase::Fixed);
         round.propose(horizon + 1, 0);
         assert!(round.phase == Phase::Cross);
-        round.update_downside(true);
+        round.risk.update(round.cross, true);
         round.propose(horizon, 0);
         assert_eq!(round.widths.challenger, 128);
-    }
-
-    #[test]
-    fn observation_value_pays_for_both_orders_and_the_unissued_horizon() {
-        let pair = [100, 118];
-        // One ns per future tile, nine ns expected opportunity cost.
-        assert!(!passes(pair, 16, 7));
-        assert!(passes(pair, 17, 7));
-        assert!(!passes([100, 100], u64::MAX, 0));
-        assert!(!passes([0, 100], u64::MAX, 0));
-    }
-
-    #[test]
-    fn neither_monotone_drift_nor_one_outlier_changes_the_fallback() {
-        assert!(!choose_challenger([8, 7, 6, 5]));
-        assert!(!choose_challenger([5, 6, 7, 8]));
-        assert!(!choose_challenger([9, 1, 8, 7]));
-        assert!(choose_challenger([9, 8, 5, 7]));
     }
 }

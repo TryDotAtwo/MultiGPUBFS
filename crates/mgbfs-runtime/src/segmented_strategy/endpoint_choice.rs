@@ -1,0 +1,126 @@
+//! Per-range CTA supply and the price of a paired width experiment.
+
+// Two distinct observations are the minimum support for an empirical
+// spread. Compare each ordering once to avoid choosing by issue order.
+pub(crate) const CROSS: [bool; 4] = [false, true, true, false];
+pub(crate) const SUPPORT: usize = 2;
+
+// Exchangeable empirical timing sensitivity, applied separately to host
+// readiness and GPU time. Bootstrap the two observed endpoints. Each has
+// one observation, hence the slow fraction is Beta(1,1). In two new tiles
+// each arm sees 0,1,2 slow events with probability 1/3 each. Both orders
+// strictly favor B only in (2,0), with posterior mean gap span/2. Thus
+// the value of this decision per deployable tile is span / (3*3*2).
+// Two B tiles risk positive paired loss span/4 apiece. Charge instrumentation
+// and foregone speculation separately. No assumed clock noise or speedup.
+pub(crate) fn offer(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> (f64, f64) {
+    let gap = pair[0].abs_diff(pair[1]) as f64;
+    let outcomes = (SUPPORT + 1) as f64;
+    let gain = deploy as f64 * gap / (outcomes * outcomes * SUPPORT as f64);
+    let cost = charge as f64 + gap / SUPPORT as f64;
+    (gain, cost)
+}
+
+pub(crate) fn passes(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> bool {
+    let (gain, cost) = offer(pair, deploy, charge);
+    pair.iter().all(|&t| t != 0) && gain > cost
+}
+
+pub(crate) fn choose_challenger(times: [u64; CROSS.len()]) -> bool {
+    let [a0, b0, b1, a1] = times;
+    b0 != 0 && b1 != 0 && b0 < a0 && b1 < a1
+}
+
+pub(crate) fn widths(
+    active: &[u32],
+    parents: u32,
+    warp: u32,
+    sm: u32,
+    max_grid: u32,
+    compact: u32,
+) -> Vec<u32> {
+    let mut choices = Vec::new();
+    for (i, &per_sm) in active.iter().enumerate() {
+        let warps = i as u32 + 1;
+        let t = warps * warp;
+        // Idle lanes reduce useful supply below, but do not make a
+        // launch illegal. The compiled kernel's residency is decisive.
+        if per_sm == 0 || t == compact {
+            continue;
+        }
+        let blocks = (1 + (parents - 1) / t).min(max_grid);
+        let lanes = (u64::from(blocks).min(u64::from(sm) * u64::from(per_sm)) * u64::from(t))
+            .min(u64::from(parents));
+        choices.push((lanes, sm.min(blocks), std::cmp::Reverse(t)));
+    }
+    choices.sort_unstable();
+    choices.into_iter().map(|x| x.2 .0).collect()
+}
+
+#[derive(Default)]
+pub(crate) struct WidthRisk {
+    pub(crate) loss_ns: u128,
+    pub(crate) loss_pairs: u32,
+}
+
+impl WidthRisk {
+    pub(crate) fn update(&mut self, cross: [u64; CROSS.len()], promoted: bool) {
+        if promoted {
+            self.loss_ns = 0;
+            self.loss_pairs = 0;
+        } else if !cross.contains(&0) {
+            let [a, b, c, d] = cross;
+            self.loss_ns += u128::from(b.saturating_sub(a)) + u128::from(c.saturating_sub(d));
+            self.loss_pairs += 1;
+        }
+    }
+
+    pub(crate) fn funds(&self, control: [u64; SUPPORT], deploy: u64, cost: u64) -> bool {
+        // Two sensitivity models, no prior odds. The original endpoint
+        // model prices an unseen width. Under exchangeable paired losses
+        // against this incumbent, the Bayesian bootstrap predictive mean
+        // is the average positive loss per ABBA experiment. Use the larger
+        // risk, never add the same opportunity cost twice.
+        let (gain, base) = offer(control, deploy, cost);
+        let observed = if self.loss_pairs == 0 {
+            0.0
+        } else {
+            self.loss_ns as f64 / self.loss_pairs as f64
+        };
+        !control.contains(&0) && gain > base.max(cost as f64 + observed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legal_widths_and_downside_follow_the_current_incumbent() {
+        assert_eq!(widths(&[4, 2, 0, 1], 1, 32, 2, u32::MAX, 32), [128, 64]);
+        let mut risk = WidthRisk::default();
+        risk.update([100, 200, 218, 118], false);
+        assert!(!risk.funds([100, 118], 200, 0));
+        assert!(risk.funds([100, 118], 201, 0));
+        risk.update([100, 80, 90, 118], true);
+        assert!(risk.funds([80, 90], 200, 0));
+    }
+
+    #[test]
+    fn observation_value_pays_for_both_orders_and_the_unissued_horizon() {
+        let pair = [100, 118];
+        // One ns per future tile, nine ns expected opportunity cost.
+        assert!(!passes(pair, 16, 7));
+        assert!(passes(pair, 17, 7));
+        assert!(!passes([100, 100], u64::MAX, 0));
+        assert!(!passes([0, 100], u64::MAX, 0));
+    }
+
+    #[test]
+    fn neither_monotone_drift_nor_one_outlier_changes_the_fallback() {
+        assert!(!choose_challenger([8, 7, 6, 5]));
+        assert!(!choose_challenger([5, 6, 7, 8]));
+        assert!(!choose_challenger([9, 1, 8, 7]));
+        assert!(choose_challenger([9, 8, 5, 7]));
+    }
+}
