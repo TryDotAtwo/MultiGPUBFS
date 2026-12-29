@@ -2,5 +2,6 @@
   "remaining_usd": "0.606",
   "linked_driver": 12090,
   "lease_seconds": 1680,
-  "package_run": 52475580187
+  "package_run": 52475580187,
+  "wheel": "multigpubfs-0.2.0.dev118-py3-none-linux_x86_64.whl"
 }

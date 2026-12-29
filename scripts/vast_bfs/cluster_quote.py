@@ -10,6 +10,25 @@ from provider import API, VAST, RESERVE, number, priced_offers
 from architecture_support import NATIVE_ARCHITECTURES, PTX_ARCHITECTURES
 
 
+class OfferInventory:
+    def __init__(self, api):
+        self.api = api
+
+    def call(self, path, end, method, query):
+        if path != "v0/bundles/" or method != "POST":
+            raise ValueError("only offer search is supported")
+        result = self.api.call(path, end, method, query)
+        if not result["offers"]:
+            # Some API versions do not recognize null comparisons.
+            result = self.api.call(path, end, method, dict(query, cluster_id={"gt": 0}))
+        if not result["offers"]:
+            result = self.api.call(path, end, method, {k: v for k, v in query.items() if k != "cluster_id"})
+        rows = result["offers"]
+        print("RAW", len(rows), "CLUSTER_IDS", sum(bool(r.get("cluster_id")) for r in rows),
+              "DRIVER_API", sorted({str(r.get("cuda_max_good")) for r in rows}))
+        return result
+
+
 def pairs(offers):
     groups = defaultdict(dict)
     for price, row in offers:
@@ -33,7 +52,7 @@ if __name__ == "__main__":
     stand = dict(gpus=1, allow_subset=True, cubins=NATIVE_ARCHITECTURES,
                  ptx=PTX_ARCHITECTURES, jit_minimum=driver)
     api = API(VAST, os.environ.pop("VAST_API_KEY"))
-    offers = priced_offers(api, time.time() + 60, horizon, float("inf"),
+    offers = priced_offers(OfferInventory(api), time.time() + 60, horizon, float("inf"),
                            driver, stand=stand, clustered=True)
     options = list(pairs(offers))
     print("SAMPLE", len(offers), "WITH_CLUSTER", sum(bool(o.get("cluster_id")) for _, o in offers),
