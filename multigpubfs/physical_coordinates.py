@@ -1337,5 +1337,7 @@ def compile_projected_orbit_graph(graph, *, deadline=None, check=None):
         generators.append((flat + [0]*width + [1], p))
     reduced = GraphDefinition.matrix(width + 1, 1, generators, [0]*width + [1],
                                      generator_names=graph.generator_names,
-                                     expected_max_unique_states=orbit.domain)
+                                     # The graph schema uses an optional uint64 hint. The full
+                                     # cardinality remains available in the orbit certificate.
+                                     expected_max_unique_states=orbit.domain if orbit.domain < 1 << 64 else None)
     return ProjectedOrbitGraph(graph.digest(), reduced, source, orbit)

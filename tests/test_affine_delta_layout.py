@@ -1156,3 +1156,32 @@ def test_permutation_characteristic_uses_seed_period_and_every_label():
         return _permutation_orbit_prime(graph, _Budget(None, None, None))
     assert characteristic([cycle]) == 3
     assert characteristic([cycle, [1, 0, 2, 3, 4, 5]]) is None
+
+
+@pytest.mark.parametrize("free", [2, 3])
+def test_projected_orbit_width_is_independent_of_optional_u64_hint(free):
+    from multigpubfs.traversal_coordinates import compile_traversal_coordinates
+
+    p = 65537
+    n = free + 3
+    moves = []
+    for axis in [0, *range(2, n-1)]:
+        matrix = [int(i == j) for i in range(n) for j in range(n)]
+        matrix[axis*n+n-1] = 1
+        if axis == 0:
+            matrix[n] = 1
+        moves.append((matrix, p))
+    source = GraphDefinition.matrix(n, 1, moves, [0]*(n-1)+[1])
+    deferred = []
+    compile_traversal_coordinates(source, preset="balanced", env={}, certify_projection=lambda _: False,
+                                  deferred_projection=deferred)
+    (native, proof), = deferred
+    size = p**(free+1)
+    assert proof["hull_states"] == p*size > 1 << 64
+    assert proof["reachable_states"] == size
+    assert native.to_dict()["expected_max_unique_states"] == (size if size < 1 << 64 else None)
+    last = [p-1]*(free+1)+[1]
+    state = proof.plan.decode(last)
+    assert proof.plan.encode(state) == last
+    for j in range(len(moves)):
+        assert proof.plan.decode(native.successor(last, j)) == source.successor(state, j)
