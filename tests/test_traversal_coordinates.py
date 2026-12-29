@@ -281,3 +281,29 @@ def test_balanced_orbit_requires_formula_and_handles_sample_timeout():
     with pytest.raises(RuntimeError, match="SAMPLE_COUNT"):
         _decode_samples(graph, native, proof, raw, [1])
     _decode_samples(graph, native, proof, raw, [1], analytic_sample_timeout=True)
+
+
+def test_session_certifies_projected_matrix_once(tmp_path, monkeypatch):
+    from multigpubfs import api
+    graph = GraphDefinition.matrix(3, 1, [([1,0,1, 1,1,0, 0,0,1], 5)], [0,0,1])
+    certify = api._analytic_plan
+    calls = []
+
+    def after_direct_miss(session, candidate, *args, **kwargs):
+        # Isolate the fallback even if another compiler solves the original.
+        if candidate.digest() == graph.digest():
+            return None
+        calls.append(candidate.digest())
+        return certify(session, candidate, *args, **kwargs)
+
+    monkeypatch.setattr(api, "_analytic_plan", after_direct_miss)
+    monkeypatch.setattr(api.BfsSession, "_native_runtime",
+                        lambda *a, **kw: pytest.fail("missed projected translation"))
+    with api.open_session(output_root=tmp_path) as session:
+        result = session.bfs(graph)
+        assert len(calls) == 1
+        layers = graph.exact_layers(5)
+        assert result.bfs_completed and result.layer_sizes == list(map(len, layers))
+        assert result.report["graph_digest"] == graph.digest()
+        assert result.report["devices"] == []
+        assert list(result.get_layer(result.completed_depth)[0]) == list(layers[-1][0])

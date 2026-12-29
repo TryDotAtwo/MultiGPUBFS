@@ -1139,7 +1139,9 @@ def compile_projected_orbit_graph(graph, *, deadline=None, check=None):
     from .affine_coordinates import compile_matrix_coordinates, compile_permutation_coordinates
     from .graph_definition import GraphDefinition
 
-    limits = dict(deadline=deadline, check=check)
+    # The ambient chart has exactly one coordinate per input element.
+    # Keep the live map-storage and deadline checks in the compiler.
+    limits = dict(deadline=deadline, check=check, maximum_dimension=graph.state_elements)
     if graph.action_kind == "matrix":
         source = compile_matrix_coordinates(graph, precompress=False, **limits)
     elif graph.action_kind == "permutation":
