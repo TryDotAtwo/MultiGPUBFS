@@ -34,7 +34,7 @@ class _OrbitProof(dict):
 
 def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune="auto",
                                   native_options=None, env=None, registry=None, deadline=None,
-                                  output=None):
+                                  output=None, certify_projection=None):
     """Lower before device planning. The coordinator alone publishes decoded rows."""
     env = os.environ if env is None else env
     if (preset not in ("balanced", "maxmemory") or tune != "auto" or native_options
@@ -46,8 +46,10 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
         return graph, None
     if graph.action_kind == "permutation":
         native, proof = compile_synchronized(graph, deadline=deadline)
-    elif preset == "maxmemory" and graph.action_kind == "matrix":
-        native, _, proof = compile_path_coordinates(graph, (), deadline=deadline)
+    elif graph.action_kind == "matrix" and (preset == "maxmemory" or certify_projection is not None):
+        native, proof = graph, None
+        if preset == "maxmemory":
+            native, _, proof = compile_path_coordinates(graph, (), deadline=deadline)
         if proof is None and (deadline is None or monotonic() < deadline):
             from .physical_coordinates import compile_projected_orbit_graph
             from .affine_coordinates import AffineBudgetExceeded
@@ -70,6 +72,10 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
         except (host_memory.HostMemoryAdmissionError, host_memory.HostDiskAdmissionError):
             return graph, None
         if deadline is not None and monotonic() >= deadline:
+            return graph, None
+    # Smaller vectors alone do not justify changing the balanced GPU plan.
+    if preset == "balanced" and isinstance(proof, _OrbitProof):
+        if not certify_projection(native):
             return graph, None
     return native, proof
 
@@ -100,7 +106,7 @@ def _decode_samples(original, native, proof, raw, sizes, *, analytic_sample_time
         # Only the local analytic iterator can time out after proving the
         # counts. Never relax a native snapshot or a sealed archive.
         if (not isinstance(rows, list) or len(rows) > expected or
-                len(rows) < expected and not (analytic_sample_timeout and (key == "current" or not rows))):
+                len(rows) < expected and not (analytic_sample_timeout and (field == "current" or not rows))):
             raise RuntimeError("TRAVERSAL_COORDINATES_SAMPLE_COUNT")
         decoded = []
         for row in rows:

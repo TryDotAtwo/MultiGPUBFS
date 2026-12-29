@@ -265,3 +265,19 @@ def test_partial_orbit_archive_reopens_in_original_coordinates(tmp_path):
     archive["coordinates"]["decoder_sha256"] = "0"*64
     with pytest.raises(RuntimeError, match="STATE_ARCHIVE_COLUMN_CERTIFICATE"):
         _column_graph(graph, archive)
+
+
+def test_balanced_orbit_requires_formula_and_handles_sample_timeout():
+    from multigpubfs.traversal_coordinates import _decode_samples
+    graph = GraphDefinition.matrix(3, 1, [([1,0,1, 1,1,0, 0,0,1], 5)], [0,0,1])
+    def lower(accept):
+        return compile_traversal_coordinates(
+            graph, preset="balanced", env={}, certify_projection=accept)
+    assert lower(lambda candidate: False) == (graph, None)
+    native, proof = lower(lambda candidate: candidate.state_elements < graph.state_elements)
+    assert proof is not None
+    raw = json.dumps(dict(schema=2, state_encoding="signed_int64_vectors",
+                          current=[], previous_small=[]))
+    with pytest.raises(RuntimeError, match="SAMPLE_COUNT"):
+        _decode_samples(graph, native, proof, raw, [1])
+    _decode_samples(graph, native, proof, raw, [1], analytic_sample_timeout=True)

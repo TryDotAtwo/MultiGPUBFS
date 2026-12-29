@@ -1240,10 +1240,18 @@ class BfsSession:
                 compile_traversal_coordinates, projected_output, restore_traversal_result,
             )
             public_graph, public_output = graph, output
+            projected_plan = None
+
+            def certify_projection(candidate):
+                nonlocal projected_plan
+                projected_plan = analytic(candidate)
+                return projected_plan is not None
+
             graph, coordinates = compile_traversal_coordinates(
                 public_graph, preset=preset, save_all_states=save_all_states,
                 tune=self._tune, native_options=manual, registry=self._profile_registry,
                 deadline=selection_deadline, output=public_output,
+                certify_projection=certify_projection if analytic is not None else None,
             )
             if coordinates is not None:
                 output, release_publication_reserve = pilot_scope.enter_context(projected_output(
@@ -1253,7 +1261,9 @@ class BfsSession:
                 # Compression can turn a simultaneous move into one elementary
                 # action. The new graph gets the same certification procedure
                 # before any native admission or distributed launch.
-                plan = analytic(graph) if analytic is not None else None
+                plan = projected_plan
+                if plan is None and analytic is not None:
+                    plan = analytic(graph)
                 if plan is not None:
                     def publish_analytic(report, policy):
                         release_publication_reserve()
