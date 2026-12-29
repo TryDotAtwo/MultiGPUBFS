@@ -50,6 +50,17 @@ def timestamp(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
+def pipeline(builds, updates, elapsed):
+    """Predict residual build then restore. Failed builds never start restore.
+
+    Use the empirical product conditional on the build still running. Repeat
+    failure atoms to preserve their mass. The last pair is the recency model.
+    """
+    return [(duration - elapsed + (wall if built else 0), built and restored)
+            for duration, built in builds if duration > elapsed
+            for wall, restored in updates]
+
+
 def pending(gh, binding, end):
     branch = os.environ["GITHUB_REF_NAME"]
     lease = int(os.environ["GITHUB_RUN_ID"])
@@ -61,10 +72,13 @@ def pending(gh, binding, end):
             continue
         start = timestamp(row["created_at"])
         if row["status"] == "completed":
+            # Never include a build wait twice in the restore distribution.
+            if row.get("display_title") == "BFS pending package":
+                continue
             history.append((timestamp(row["updated_at"]) - start, row["conclusion"] == "success"))
         else:
-            active.append((row["id"], start, row["head_sha"]))
-    for run, start, revision in reversed(active):
+            active.append((row["id"], start, row["head_sha"], row.get("display_title")))
+    for run, start, revision, title in reversed(active):
         raw = subprocess.check_output(
             ["gh", "api", f"repos/{REPO}/contents/.github/bfs-wheel-reuse.json?ref={revision}",
              "-H", "Accept: application/vnd.github.raw+json"], timeout=seconds(end),
@@ -74,7 +88,31 @@ def pending(gh, binding, end):
                 and ticket["gpus"] == binding["stand"]["gpus"]
                 and ticket.get("auto_count", False) == binding["auto_count"]
                 and ticket["cases"][:len(binding["cases"])] == binding["cases"]):
-            return run, start, history, len(ticket["cases"]) - len(binding["cases"])
+            count = len(ticket["cases"]) - len(binding["cases"])
+            if title != "BFS pending package":
+                return run, start, history, count
+            target = ticket["next_revision"]
+            package = target["package_run"]
+            if type(package) is not int or package <= 0:
+                return None
+            current = gh.call(f"runs/{package}", end)
+            if (current["path"] != ".github/workflows/package-native.yml"
+                    or current["head_sha"] != target["source"]
+                    or current["head_repository"]["full_name"] != REPO):
+                return None
+            if current["status"] == "completed":
+                if current["conclusion"] != "success":
+                    return None
+                return run, max(start, timestamp(current["updated_at"])), history, count
+            prior = gh.call("workflows/package-native.yml/runs?branch=" + branch
+                            + "&event=push&status=completed&per_page=100", end)
+            builds = [(timestamp(r["updated_at"]) - timestamp(r["created_at"]),
+                       r["conclusion"] == "success")
+                      for r in sorted(prior["workflow_runs"], key=lambda r: r["created_at"])
+                      if r["conclusion"] != "skipped" and r["head_repository"]["full_name"] == REPO
+                      and r["head_commit"] and r["head_commit"]["message"].startswith("[package-native] ")]
+            now = time.time()
+            return run, now, pipeline(builds, history, now - timestamp(current["created_at"])), count
     return None
 
 
@@ -113,4 +151,10 @@ def wait_ready(gh, binding, output, live, end):
         row = gh.call(f"runs/{run}", latest)
         if row["status"] == "completed":
             return row["conclusion"] == "success"
+        # Recondition on observed package state. A still-running build rules
+        # out episodes that would already have moved on to reconstruction.
+        refresh = pending(gh, binding, latest)
+        if not refresh or refresh[0] != run:
+            return gh.call(f"runs/{run}", latest)["conclusion"] == "success"
+        _, start, history, _ = refresh
     return False

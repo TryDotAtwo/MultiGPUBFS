@@ -1,4 +1,5 @@
 name: Check BFS wheel reuse
+run-name: ${{ startsWith(github.event.head_commit.message, '[pending-wheel] ') && 'BFS pending package' || 'BFS ready package' }}
 on:
   push:
     paths: ['.github/bfs-wheel-reuse.json']
@@ -12,15 +13,34 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Reconstruct the requested published wheel without a GPU lease
         env:
+          WAIT_PACKAGE: ${{ startsWith(github.event.head_commit.message, '[pending-wheel] ') }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          PYTHONPATH=benchmarks/portability python3 - <<'PY'
+          PYTHONPATH=benchmarks/portability:scripts/vast_bfs python3 - <<'PY'
           import json
           from pathlib import Path
           from prepare import verified_wheel, case_plan
           from wheel_delta import encode, restore
           request = json.loads(Path(".github/bfs-wheel-reuse.json").read_text())
           print(case_plan(request))
+          # A lease can declare its next observation while packaging is in flight.
+          # Normal verified_wheel checks remain mandatory after the wait.
+          import os, subprocess
+          if os.environ["WAIT_PACKAGE"] == "true":
+              target_run = request["next_revision"]["package_run"]
+              if type(target_run) is not int or target_run <= 0:
+                  raise ValueError("invalid package run")
+              import time
+              from provider import POLL, REPO
+              while True:
+                  record = json.loads(subprocess.check_output(
+                      ["gh", "api", f"repos/{REPO}/actions/runs/{target_run}"]))
+                  if (record["path"] != ".github/workflows/package-native.yml"
+                          or record["head_sha"] != request["next_revision"]["source"]):
+                      raise ValueError("wrong package run")
+                  if record["status"] == "completed":
+                      break
+                  time.sleep(POLL)
           base, _, first = verified_wheel(request, Path("first"))
           item = request["next_revision"]
           target, _, second = verified_wheel(item, Path("second"))
