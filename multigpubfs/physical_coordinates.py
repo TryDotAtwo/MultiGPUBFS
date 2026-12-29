@@ -584,7 +584,70 @@ def legacy_layout_work(source):
     return width ** 2 * (2 * width * (1 + active) + len(source.origin) + len(source.M))
 
 
-def triangular_orbit_size(certificate, *, deadline=None, check=None):
+@dataclass(frozen=True)
+class TriangularOrbitCodec:
+    """Projection onto translation pivots of a certified partial orbit."""
+
+    prime: int
+    transform: tuple
+    inverse: tuple
+    witnesses: tuple
+    maps: tuple
+    shifts: tuple
+
+    @property
+    def domain(self):
+        return self.prime ** len(self.witnesses)
+
+    def _project(self, y):
+        return sum(y[axis] * self.prime ** i for i, (axis, _) in enumerate(self.witnesses))
+
+    def _lift(self, rank):
+        if type(rank) is not int or not 0 <= rank < self.domain:
+            raise ValueError("ORBIT_RANK_OUT_OF_RANGE")
+        p = self.prime
+        prefix = _identity(len(self.transform) + 1)
+        budget = _Budget(None, None, None)
+        for axis, word in self.witnesses:
+            rank, digit = divmod(rank, p)
+            # Later factors fix all earlier digits of zero. The current
+            # factor adds its pivot, unchanged by the unit diagonal of
+            # the prefix. Solve one field equation, without enumeration.
+            exponent = (digit - prefix[axis][-1]) * pow(word[axis][-1], -1, p) % p
+            while exponent:
+                if exponent & 1:
+                    prefix = _product(prefix, word, p, budget)
+                exponent >>= 1
+                if exponent:
+                    word = _product(word, word, p, budget)
+        return tuple(row[-1] for row in prefix[:-1])
+
+    def encode(self, digits):
+        x = _vector(digits, len(self.transform), self.prime)
+        y = _apply(self.transform, x, self.prime)
+        rank = self._project(y)
+        if self._lift(rank) != y:
+            raise ValueError("OUTSIDE_CERTIFIED_ORBIT")
+        return rank
+
+    def decode(self, rank):
+        return _apply(self.inverse, self._lift(rank), self.prime)
+
+    def step(self, rank, generator):
+        if type(generator) is not int or not 0 <= generator < len(self.maps):
+            raise ValueError("UNKNOWN_GENERATOR")
+        y = _apply(self.maps[generator], self._lift(rank), self.prime)
+        return self._project(tuple((a+b) % self.prime for a, b in zip(y, self.shifts[generator])))
+
+
+def compile_partial_orbit(certificate, *, deadline=None, check=None):
+    """Return a compact digit codec only when strict compression is proved."""
+    output = []
+    triangular_orbit_size(certificate, deadline=deadline, check=check, _codecs=output)
+    return output[0] if output else None
+
+
+def triangular_orbit_size(certificate, *, deadline=None, check=None, _codecs=None):
     """Exact zero-orbit size for a certified simultaneously unitriangular action.
 
     In triangular order the stabilizer of the zero suffix translates
@@ -623,6 +686,7 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None):
             order.extend(layer)
         return order
 
+    change = inverse = None
     order = visible_order()
     if order is None:
         from types import SimpleNamespace
@@ -740,7 +804,15 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None):
     # The tail after the constant column fixes zero, and no nonzero
     # leading exponent in that column can fix it. Orbit-stabilizer
     # cancels every linear pivot. No traversal distance is inferred.
-    return p ** sum(col == n for _, col in pivots)
+    size = p ** sum(col == n for _, col in pivots)
+    if _codecs is not None and size < certificate["domain"]:
+        if change is None:
+            change = inverse = _identity(n)
+        witnesses = tuple((i, pivots[i, n]) for i in order if (i, n) in pivots)
+        _codecs.append(TriangularOrbitCodec(
+            p, change, inverse, witnesses,
+            tuple(tuple(map(tuple, m)) for m in maps), tuple(map(tuple, shifts))))
+    return size
 
 
 def _common_unitriangular(source, local, budget, *, quotient_digits=0, block_form=False, transpose=False):

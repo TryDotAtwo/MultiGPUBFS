@@ -809,3 +809,27 @@ def test_restart_learns_shared_cost_without_fixing_an_observed_minimum():
         cost, tail = predict(cap)
         tiny, probability = scaled(cap * 1e-9)
         assert (tiny * 1e9, probability) == pytest.approx((cost, tail))
+
+
+def test_partial_orbit_projection_preserves_labelled_edges_and_rejects_aliases():
+    from multigpubfs.physical_coordinates import compile_partial_orbit
+
+    # A shift and shear in hidden coordinates u=x-y, v=y.
+    # In (u,v) the action is (u+1, v+u), so v=u(u-1)/2.
+    p = 5
+    move = [[2, 4, 0], [1, 0, 0], [0, 0, 1]]
+    identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    cert = dict(domain_kind="invariant-affine-hull", prime=p, domain=p**3,
+                move_linear=[move, identity, move], move_deltas=[[1, 0, 0], [0, 0, 1], [1, 0, 0]])
+    codec = compile_partial_orbit(cert)
+    assert codec.domain == p**2
+    expected = {((u+u*(u-1)//2) % p, (u*(u-1)//2) % p, z)
+                for u in range(p) for z in range(p)}
+    assert {codec.decode(k) for k in range(codec.domain)} == expected
+    for x, y, z in expected:
+        k = codec.encode((x, y, z))
+        shifted = ((2*x-y+1) % p, x, z)
+        assert [codec.decode(codec.step(k, j)) for j in range(3)] == [
+            shifted, (x, y, (z+1) % p), shifted]
+    with pytest.raises(ValueError, match="OUTSIDE_CERTIFIED_ORBIT"):
+        codec.encode((1, 1, 0))
