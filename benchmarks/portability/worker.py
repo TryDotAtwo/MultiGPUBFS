@@ -82,8 +82,17 @@ def experiment(name, row, end):
         target = Path(tmp) / "observation.json"
         args = [sys.executable, "observe.py", "--case", name, "--devices", str(row["gpus"]),
                 "--seconds", str(CONFIG["seconds"]), "--output", tmp, "--checkpoint", str(OUT / "comparison.json")]
+        env = os.environ.copy()
         if CONFIG.get("auto_count"):
             args.append("--auto-count")
+            # The lease may be wider than the experiment. Preserve an
+            # inherited CUDA ordering (including UUIDs), never widen it.
+            width = row["gpus"]
+            mask = env.get("CUDA_VISIBLE_DEVICES")
+            slots = mask.split(",") if mask is not None else list(map(str, range(width)))
+            if len(slots) < width or not all(slot.strip() for slot in slots[:width]):
+                raise ValueError("insufficient CUDA visibility")
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(slots[:width])
         samples = []
         row["external_budget_s"] = max(0, end - time.time())
         process = subprocess.Popen(["nvidia-smi", "--query-gpu=" + ",".join(FIELDS),
@@ -92,7 +101,7 @@ def experiment(name, row, end):
         reader = Thread(target=monitor, args=(process.stdout, samples), daemon=True)
         reader.start()
         try:
-            with subprocess.Popen(args, start_new_session=True) as worker:
+            with subprocess.Popen(args, env=env, start_new_session=True) as worker:
                 try:
                     code = worker.wait(timeout=max(0, end - time.time()))
                 except subprocess.TimeoutExpired:

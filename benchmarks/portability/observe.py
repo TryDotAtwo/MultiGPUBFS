@@ -590,7 +590,16 @@ def measure(args):
                             and report.get("graph_digest") == definition.digest()
                             and report.get("reason") == "GRAPH_EXHAUSTED"
                             and report.get("analytic_count_seconds", -1) >= 0)
+                visible = getattr(session, "_visible_count", None)
+                observation["visible_gpus"] = visible
+                for branch in (choice.get("screening"), choice, choice.get("final_round")):
+                    if branch and branch.get("reachability_source"):
+                        observation["reachability_source"] = branch["reachability_source"]
+                        observation["graph_bounds"] = branch.get("graph_bounds")
+                        break
                 if not analytic:
+                    if requested is None:
+                        require(visible == args.devices, "STAND_VISIBILITY_MISMATCH")
                     require(observed and len(set(observed)) == len(observed) and devices == observed
                             and (requested is None or len(observed) == requested),
                             "REQUESTED_DEVICES_UNCONFIRMED")
