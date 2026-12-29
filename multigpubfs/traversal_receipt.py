@@ -15,6 +15,7 @@ _ARCHIVE = "state-archive.json"
 _RANK_MANIFEST = "states-all/manifest.json"
 _STATE_ENCODING = "signed_int64_le_vectors"
 _COLUMN_ENCODING = "matrix_columns_i64_le_v1"
+_ORBIT_ENCODING = "unitriangular_orbit_i64_le_v1"
 _SYNC_ENCODING = "synchronized_permutation_i64_le_v1"
 _RANK_FILES = {"states": "states.bin", "layers": "layers.jsonl"}
 _STATUSES = ("COMPLETE", "INCOMPLETE")
@@ -461,9 +462,21 @@ def _verified_locator(output, state_archive):
     return manifest
 
 
-def _column_graph(original, manifest):
+def _column_graph(original, manifest, *, decoders=None):
     """Certify the decoder once per layer, independent of the number of rows."""
-    if original.action_kind == "permutation":
+    if manifest.get("state_encoding") == _ORBIT_ENCODING:
+        from .physical_coordinates import compile_projected_orbit_graph
+        from .traversal_coordinates import _OrbitProof
+
+        supplied = manifest.get("coordinates")
+        plan = (supplied.plan if isinstance(supplied, _OrbitProof)
+                else compile_projected_orbit_graph(original))
+        if plan is None or plan.source_digest != original.digest():
+            raise RuntimeError("STATE_ARCHIVE_COLUMN_CERTIFICATE")
+        native, proof, encoding = plan.graph, _OrbitProof(plan), _ORBIT_ENCODING
+        if decoders is not None:
+            decoders.append(lambda row: tuple(plan.decode(row)))
+    elif original.action_kind == "permutation":
         from .synchronized_coordinates import verified_synchronized_graph
 
         # The locator carries the projection that actually wrote these bytes.
@@ -536,7 +549,8 @@ def wrap_projected_archive(output, original, native, report, proof):
     output = Path(output).resolve()
     storage = report.get("state_archive")
     _verified_locator(output, storage)
-    encoding = _SYNC_ENCODING if original.action_kind == "permutation" else _COLUMN_ENCODING
+    encoding = (_ORBIT_ENCODING if proof.get("kind") == "unitriangular-orbit-v1" else
+                _SYNC_ENCODING if original.action_kind == "permutation" else _COLUMN_ENCODING)
     manifest = dict(schema=2, graph_digest=original.digest(), state_width=original.state_elements,
                     state_encoding=encoding, coordinates=proof, storage=storage)
     for field in ("world", "archive_status", "rows", "completed_through_depth", "layer_sizes"):
@@ -634,8 +648,9 @@ def _archive_context(output, state_archive):
         from .graph_definition import GraphDefinition
 
         original = GraphDefinition.from_dict(json.loads((output / "graph.json").read_bytes()))
-        native = _column_graph(original, manifest)
-        decoder = _column_decoder(manifest["coordinates"])
+        decoders = []
+        native = _column_graph(original, manifest, decoders=decoders)
+        decoder = decoders[0] if decoders else _column_decoder(manifest["coordinates"])
         manifest = manifest["storage"]
         _checked_column_ranks(output, manifest)
         seed = tuple(native.start)

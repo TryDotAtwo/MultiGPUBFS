@@ -239,3 +239,29 @@ def test_distance_formula_after_synchronization(tmp_path, monkeypatch):
         assert archive.state_archive["storage"]["state_width"] * 2 == small.state_elements
         for depth, layer in enumerate(small.exact_layers(24)):
             assert sorted(archive.iter_states(depth)) == sorted(map(tuple, layer))
+
+
+def test_partial_orbit_archive_reopens_in_original_coordinates(tmp_path):
+    from types import SimpleNamespace
+    from multigpubfs.traversal_receipt import (
+        write_analytic_state_archive, write_state_archive, iter_archived_states, _column_graph,
+    )
+    graph = GraphDefinition.matrix(3, 1, [([1,0,1, 1,1,0, 0,0,1], 5)], [0,0,1])
+    native, proof = compile_traversal_coordinates(graph, preset="maxmemory", env={}, save_all_states=True)
+    assert native.state_elements == 2
+    layers = native.exact_layers(5)
+    sizes = list(map(len, layers))
+    rank, current, previous, limited = write_analytic_state_archive(
+        tmp_path, native, SimpleNamespace(iter_layer_states=lambda d: iter(layers[d])),
+        sizes, None, count_complete=True, sample_limit=1000)
+    assert not limited
+    report = _write_native(tmp_path, native, sizes, current, previous)
+    report.update(world=1, save_all_states=True)
+    report["state_archive"] = write_state_archive(tmp_path, report, [rank])
+    result = restore_traversal_result(graph, native, tmp_path, report, proof, save_all_states=True)
+    archive = json.loads(json.dumps(result["state_archive"]))
+    for depth, rows in enumerate(graph.exact_layers(5)):
+        assert list(iter_archived_states(tmp_path, archive, depth)) == list(map(tuple, rows))
+    archive["coordinates"]["decoder_sha256"] = "0"*64
+    with pytest.raises(RuntimeError, match="STATE_ARCHIVE_COLUMN_CERTIFICATE"):
+        _column_graph(graph, archive)

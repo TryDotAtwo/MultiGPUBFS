@@ -27,6 +27,9 @@ class _OrbitProof(dict):
                          original_state_elements=len(plan.coordinates.origin),
                          native_state_elements=plan.graph.state_elements)
         self.plan = plan
+        decoder = (plan.orbit.prime, plan.orbit.inverse, plan.orbit.witnesses,
+                   plan.coordinates.origin, plan.coordinates.basis)
+        self["decoder_sha256"] = sha256(json.dumps(decoder, separators=(",", ":")).encode()).hexdigest()
 
 
 def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune="auto",
@@ -45,7 +48,7 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
         native, proof = compile_synchronized(graph, deadline=deadline)
     elif preset == "maxmemory" and graph.action_kind == "matrix":
         native, _, proof = compile_path_coordinates(graph, (), deadline=deadline)
-        if proof is None and not save_all_states and (deadline is None or monotonic() < deadline):
+        if proof is None and (deadline is None or monotonic() < deadline):
             from .physical_coordinates import compile_projected_orbit_graph
             from .affine_coordinates import AffineBudgetExceeded
 
@@ -150,7 +153,7 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     synchronized = original.action_kind == "permutation"
     orbit = isinstance(proof, _OrbitProof)
     if orbit:
-        if (save_all_states or proof != _OrbitProof(proof.plan)
+        if (proof != _OrbitProof(proof.plan)
                 or original_digest != proof.plan.source_digest or native_digest != proof.plan.graph.digest()
                 or proof.plan.decode(native.start) != original.start):
             raise RuntimeError("TRAVERSAL_COORDINATES_IDENTITY")
