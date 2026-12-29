@@ -1458,3 +1458,20 @@ def test_owner_switch_charges_measured_startup_at_the_purchased_horizons():
     receipt["pilot_attempts"][1]["wall_seconds"] = max(
         row["incumbent_seconds"] for row in price["replay_comparisons"])
     assert select_measured_owner(base, trial, option, receipt)[0] == "cyclic"
+
+
+def test_owner_followup_keeps_joint_decision_when_only_reset_pays():
+    from multigpubfs.execution_selection import _owner_replay_value
+
+    base, witness, option = "ranked_dense", "ranked_dense_owner_1", "ranked_dense_owner_2"
+    rows = {key: dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                      layer_sizes=[1, 10, 100, 1000, 10000], rank_geometry=[1, 1],
+                      wall_seconds=112001) for key in (base, witness)}
+    stamps = {key: [0, 1000, 11000, 111000, 112000] for key in rows}
+    domains = dict.fromkeys([base, witness, option], 1000000)
+    price = _owner_replay_value(option, base, rows, stamps, domains, 10000000, witness=witness)
+    assert price["posteriors"]["reset"]["decision_seconds"] > 0
+    assert price["posteriors"]["pooled"]["decision_seconds"] < 0
+    assert not price["probe"]
+    rows[witness]["rank_geometry"] = [2, 1]
+    assert _owner_replay_value(option, base, rows, stamps, domains, 10000000, witness=witness) is None

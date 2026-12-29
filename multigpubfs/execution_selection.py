@@ -4707,14 +4707,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         break
                     continue
                 if forecast is None and candidate in owner_leaves and resident_control is None and recovery_depth is None:
-                    price = _owner_replay_value(candidate, owner_leaves[candidate], reports, stamps,
-                                                dense_domains, phase_end - now)
-                    if price and candidate in followups:
-                        offer = followups[candidate]
-                        if (offer["witness"] not in price.get("observations", ())
-                                or any(v["decision_seconds"] > 0
-                                       for v in price.get("posteriors", {}).values())):
-                            price = None
+                    price = _owner_replay_value(
+                        candidate, owner_leaves[candidate], reports, stamps, dense_domains, phase_end - now,
+                        witness=followups.get(candidate, {}).get("witness"))
                     if price:
                         evidence.setdefault("owner_replay_values", {})[candidate] = price
                         if not price["probe"]:
@@ -7265,7 +7260,7 @@ def _owner_followups(order, eligible, required, dependencies, screen, domains, b
     """Keep one observed challenger and its control before optional siblings.
 
     Only a measured, comparable sibling can be deferred. Protect any
-    earlier phase reversal or favourable paired-rate scenario. A second
+    earlier phase reversal or robustly profitable paired trial. A second
     decision using fresh measurements is required at the point of launch.
     """
     from .pilot_value import rank_challengers
@@ -7289,7 +7284,7 @@ def _owner_followups(order, eligible, required, dependencies, screen, domains, b
         scores = rank_challengers(list(rows.values()), leader, keys, screen.get("matched_layer_sizes"),
                                   budget, domain=domains.get(leader))
         optional = [k for k in keys if k not in required and k in scores and not scores[k]["late_reversal"]
-                    and max(scores[k]["net_seconds"]) <= 0]
+                    and min(scores[k]["net_seconds"]) <= 0]
         if not optional:
             continue
         # Move only the parent and optional siblings within their slots.
@@ -7307,7 +7302,7 @@ def _owner_followups(order, eligible, required, dependencies, screen, domains, b
     return order, offers
 
 
-def _owner_replay_value(candidate, control, rows, stamps, domains, budget):
+def _owner_replay_value(candidate, control, rows, stamps, domains, budget, *, witness=None):
     """Update a trial offer only from this launch and common committed inputs."""
     from .pilot_value import ownership_probe_value
 
@@ -7337,6 +7332,10 @@ def _owner_replay_value(candidate, control, rows, stamps, domains, budget):
                 return None
             continue
         samples.append((key, trial.get("layer_sizes"), stamps[key], trial.get("wall_seconds")))
+    # A follow-up needs its fresh matched witness. Once present, apply
+    # the joint decision unchanged, including disagreement between models.
+    if witness is not None and not any(key == witness for key, *_ in samples):
+        return None
     return ownership_probe_value(samples, min(domain, target), budget, proofs=(rows[k] for k, *_ in samples))
 
 
