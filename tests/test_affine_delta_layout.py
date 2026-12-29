@@ -860,7 +860,7 @@ def test_partial_projection_mixes_direct_and_lifted_labels(monkeypatch):
         codec.step(codec.domain, 0)
 
 
-def test_projected_orbit_enters_native_matrix_catalog_with_original_labels():
+def test_projected_orbit_enters_native_matrix_catalog_with_original_labels(tmp_path):
     from multigpubfs.physical_coordinates import compile_projected_orbit_graph
 
     shear = [1,0,0,1, 1,1,0,0, 0,0,1,0, 0,0,0,1]
@@ -877,3 +877,18 @@ def test_projected_orbit_enters_native_matrix_catalog_with_original_labels():
         for j in range(3):
             assert plan.decode(plan.graph.successor(y, j)) == source.successor(x, j)
     assert _catalog(plan.graph, 2)
+    from hashlib import sha256
+    from multigpubfs.traversal_coordinates import compile_traversal_coordinates, restore_traversal_result
+
+    native, proof = compile_traversal_coordinates(source, preset="maxmemory", env={})
+    assert native.digest() == plan.graph.digest()
+    snapshot = dict(schema=2, state_encoding="signed_int64_vectors",
+                    current=[native.start], previous_small=[])
+    raw = json.dumps(snapshot).encode()
+    (tmp_path / "states.json").write_bytes(raw)
+    report = dict(graph_digest=native.digest(), layer_sizes=[1], status="INCOMPLETE",
+                  states_sha256=sha256(raw).hexdigest())
+    restored = restore_traversal_result(source, native, tmp_path, report, proof)
+    assert restored["graph_digest"] == source.digest()
+    assert json.loads((tmp_path / "states.json").read_bytes())["current"] == [source.start]
+    assert json.loads(json.dumps(restored))["native_traversal_coordinates"]["reachable_states"] == 25

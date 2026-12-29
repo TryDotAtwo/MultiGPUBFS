@@ -18,6 +18,17 @@ from .path_coordinates import compile_path_coordinates, restore_path_state
 from .synchronized_coordinates import compile_synchronized, restore_synchronized, verified_synchronized_graph
 
 
+class _OrbitProof(dict):
+    """Keep the decoder local. Only graph identities enter public JSON."""
+    def __init__(self, plan):
+        super().__init__(schema=1, kind="unitriangular-orbit-v1",
+                         original_graph_sha256=plan.source_digest, native_graph_sha256=plan.graph.digest(),
+                         reachable_states=plan.orbit.domain, hull_states=plan.coordinates.domain,
+                         original_state_elements=len(plan.coordinates.origin),
+                         native_state_elements=plan.graph.state_elements)
+        self.plan = plan
+
+
 def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune="auto",
                                   native_options=None, env=None, registry=None, deadline=None,
                                   output=None):
@@ -34,6 +45,16 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
         native, proof = compile_synchronized(graph, deadline=deadline)
     elif preset == "maxmemory" and graph.action_kind == "matrix":
         native, _, proof = compile_path_coordinates(graph, (), deadline=deadline)
+        if proof is None and not save_all_states and (deadline is None or monotonic() < deadline):
+            from .physical_coordinates import compile_projected_orbit_graph
+            from .affine_coordinates import AffineBudgetExceeded
+
+            try:
+                plan = compile_projected_orbit_graph(graph, deadline=deadline)
+            except AffineBudgetExceeded:
+                plan = None
+            if plan is not None and plan.graph.state_elements < graph.state_elements:
+                native, proof = plan.graph, _OrbitProof(plan)
     else:
         return graph, None
     if proof is None or deadline is not None and monotonic() >= deadline:
@@ -59,7 +80,9 @@ def _decode_samples(original, native, proof, raw, sizes, *, analytic_sample_time
             or any(type(size) is not int or size < 1 for size in sizes)):
         raise RuntimeError("TRAVERSAL_COORDINATES_SNAPSHOT")
     previous = sizes[-2] if len(sizes) > 1 and sizes[-2] < 1000 else 0
-    if original.action_kind == "permutation":
+    if isinstance(proof, _OrbitProof):
+        decode = lambda row, receipt: receipt.plan.decode(row)
+    elif original.action_kind == "permutation":
         positions = proof["representative_positions"]
         decode = restore_synchronized
     else:
@@ -85,7 +108,7 @@ def _decode_samples(original, native, proof, raw, sizes, *, analytic_sample_time
             seen.add(tuple(row))
             full = decode(row, proof)
             if (len(full) != original.state_elements
-                    or [full[i] for i in positions] != row
+                    or (proof.plan.encode(full) if isinstance(proof, _OrbitProof) else [full[i] for i in positions]) != row
                     or depth == 0 and full != original_seed
                     or depth > 0 and row == seed):
                 raise RuntimeError("TRAVERSAL_COORDINATES_ROUND_TRIP")
@@ -125,7 +148,17 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     original_action, native_action = original.action, native.action
     columns = proof.get("representative_columns")
     synchronized = original.action_kind == "permutation"
-    if synchronized:
+    orbit = isinstance(proof, _OrbitProof)
+    if orbit:
+        if (save_all_states or proof != _OrbitProof(proof.plan)
+                or original_digest != proof.plan.source_digest or native_digest != proof.plan.graph.digest()
+                or proof.plan.decode(native.start) != original.start):
+            raise RuntimeError("TRAVERSAL_COORDINATES_IDENTITY")
+        reached = sum(report.get("layer_sizes") or ())
+        if reached > proof.plan.orbit.domain or (report.get("status") == "COMPLETE"
+                                                 and reached != proof.plan.orbit.domain):
+            raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
+    elif synchronized:
         lowered = verified_synchronized_graph(original, proof)
         if lowered is None or lowered.to_dict() != native.to_dict():
             raise RuntimeError("TRAVERSAL_COORDINATES_IDENTITY")
@@ -146,7 +179,7 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     if (report.get("graph_digest") != native_digest or report.get("status") not in ("COMPLETE", "INCOMPLETE")
             or (report.get("state_archive") is not None) != save_all_states
             or report.get("save_all_states", save_all_states) is not save_all_states
-            or (not synchronized and report.get("terminal_states_sha256") is not None) or report.get("path_targets") is not None
+            or (not synchronized and not orbit and report.get("terminal_states_sha256") is not None) or report.get("path_targets") is not None
             or report.get("path_window") is not None or (output / "state-archive.json").exists() != save_all_states):
         raise RuntimeError("TRAVERSAL_COORDINATES_CONTRACT")
     graph_file = output / "graph.json"
@@ -169,7 +202,8 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
 
         terminal = read_terminal_evidence(output, report)
         for field in ("current", "previous_small"):
-            terminal[field] = [restore_synchronized(row, proof) for row in terminal[field]]
+            terminal[field] = [proof.plan.decode(row) if orbit else restore_synchronized(row, proof)
+                               for row in terminal[field]]
         data = merge_terminal_evidence(restored, [terminal]).encode()
         # Optional full evidence has a 1 MiB reader limit even after expansion.
         if len(data) > 1 << 20:
