@@ -1204,3 +1204,16 @@ def test_large_alphabet_projects_through_binary_symbol_planes(seed):
         assert proof.plan.decode(row) == state
         for j in range(graph.generator_count):
             assert proof.plan.decode(native.successor(row, j)) == graph.successor(state, j)
+
+
+def test_joint_position_obstruction_before_dense_maps():
+    from multigpubfs.physical_coordinates import _Budget, _permutation_orbit_prime
+    # Both involutions separately have binary order on the seed. Together
+    # they act transitively on three distinct positions.
+    graph = GraphDefinition.permutation([[1,0,2], [0,2,1]], [0,1,2])
+    assert _permutation_orbit_prime(graph, _Budget(None, None, None)) is None
+
+    # The six positions form one orbit, but the order-three rotation is
+    # invisible on reachable states. Rejecting by component size loses it.
+    graph = GraphDefinition.permutation([[1,2,3,4,5,0]], [0,1,0,1,0,1])
+    assert _permutation_orbit_prime(graph, _Budget(None, None, None)) == 2

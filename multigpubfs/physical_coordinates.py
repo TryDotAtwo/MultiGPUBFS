@@ -1300,7 +1300,49 @@ def _permutation_orbit_prime(graph, budget):
                 step *= prime
             if step < n and any(x != word[(j+step) % n] for j, x in enumerate(word)):
                 return None
+    if prime is not None and not _compatible_position_orbits(graph, prime, budget):
+        return None
     return prime
+
+
+def _compatible_position_orbits(graph, prime, budget):
+    """Necessary condition on the joint action, including repeated symbols.
+
+    On each transitive position component identify positions whose values
+    agree in every reachable state. These classes are permuted transitively
+    and have equal size. The kernel of the state action fixes every class.
+    Thus a unitriangular state action induces a p-group on the classes and
+    their number is a p-power. The p-free part of the component size must
+    divide each seed multiplicity, since each symbol is a union of classes.
+    No enumeration of states or construction of the classes is needed.
+    """
+    from collections import Counter
+
+    moves = graph.action["generators"]
+    seed = graph.start
+    seen = bytearray(len(seed))
+    for start in range(len(seed)):
+        if seen[start]:
+            continue
+        seen[start] = 1
+        stack = [start]
+        counts = Counter()
+        size = 0
+        while stack:
+            i = stack.pop()
+            budget.charge(len(moves))
+            counts[seed[i]] += 1
+            size += 1
+            for move in moves:
+                j = move[i]
+                if not seen[j]:
+                    seen[j] = 1
+                    stack.append(j)
+        while size % prime == 0:
+            size //= prime
+        if size != 1 and any(count % size for count in counts.values()):
+            return False
+    return True
 
 
 def _symbol_plane_chart(graph, prime, deadline, check):
