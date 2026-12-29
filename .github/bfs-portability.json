@@ -1,18 +1,19 @@
 {
   "mode": "portability",
-  "parent": "0a24f9002af42511b230f9cf67384750f43ba99d",
-  "expires": 1798514047,
-  "source": "0a24f9002af42511b230f9cf67384750f43ba99d",
-  "package_run": 52437010683,
-  "tag": "native-runtime-actions-52437010683",
-  "wheel": "multigpubfs-0.2.0.dev114-py3-none-linux_x86_64.whl",
+  "parent": "eb784fa3d16a43b3fa75d64849f2651d3232fcb5",
+  "expires": 1798515452,
+  "source": "eb784fa3d16a43b3fa75d64849f2651d3232fcb5",
+  "package_run": 52440075362,
+  "tag": "native-runtime-actions-52440075362",
+  "wheel": "multigpubfs-0.2.0.dev115-py3-none-linux_x86_64.whl",
   "gpus": 5,
   "cases": [
-    "perm"
+    "perm@5",
+    "perm@3"
   ],
-  "seconds": 1800,
+  "seconds": 900,
   "allocation_usd": "1",
-  "available_usd": "3.858",
+  "available_usd": "2.858",
   "lease_seconds": 2580,
   "full_runtime_api": true,
   "allow_subset": true,
