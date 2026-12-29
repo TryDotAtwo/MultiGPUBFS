@@ -1153,7 +1153,7 @@ def compile_projected_orbit_graph(graph, *, deadline=None, check=None):
     p = source.prime
     orbit = compile_partial_orbit(dict(domain_kind="invariant-affine-hull", prime=p,
                                   domain=source.domain, move_linear=source.move_linear,
-                                  move_deltas=source.move_deltas), **limits)
+                                  move_deltas=source.move_deltas), deadline=deadline, check=check)
     if orbit is None or orbit.domain <= 1:
         return None
     width = len(orbit.witnesses)
