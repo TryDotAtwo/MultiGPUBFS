@@ -487,10 +487,11 @@ def measure(args):
     checkpoint = getattr(args, "checkpoint", None)
     path = args.output / "observation.json"
     requested = None if getattr(args, "auto_count", False) else args.devices
+    pinned = getattr(args, "device_order", None)
     session_args = {} if requested is None else {"gpus": requested}
     observation = dict(status="INTERRUPTED", stage="activation", case=args.case, gpus=args.devices,
                        observation_id=getattr(args, "observation_id", None) or args.case,
-                       requested_gpus=requested,
+                       requested_gpus=requested, requested_devices=pinned,
                        seconds=args.seconds, preset="balanced", tune="auto", entry_point="CayleyGraph.bfs",
                        observe_started_unix_ns=epoch)
     record(path, observation, checkpoint)
@@ -501,7 +502,7 @@ def measure(args):
         from multigpubfs.gpu_memory import sample_local_peak
 
         observation.update(package=version("multigpubfs"), cayleypy=version("cayleypy"))
-        enable_native(NativeOptions(max_seconds=args.seconds))
+        enable_native(NativeOptions(max_seconds=args.seconds, devices=tuple(pinned) if pinned else None))
         definition, facts = PROBLEMS[args.case]()
         graph = cayley_graph(definition)
         observation.update(graph=definition.digest(), stage="open_session")
@@ -602,7 +603,8 @@ def measure(args):
                     if requested is None:
                         require(visible == args.devices, "STAND_VISIBILITY_MISMATCH")
                     require(observed and len(set(observed)) == len(observed) and devices == observed
-                            and (requested is None or len(observed) == requested),
+                            and (requested is None or len(observed) == requested)
+                            and (pinned is None or list(observed) == list(pinned)),
                             "REQUESTED_DEVICES_UNCONFIRMED")
                 observation["selected_gpus"] = len(devices)
                 require(report["status"] in ("COMPLETE", "INCOMPLETE"), "INVALID_STATUS")
@@ -663,6 +665,7 @@ if __name__ == "__main__":
     parser.add_argument("--case", choices=PROBLEMS, required=True)
     parser.add_argument("--observation-id")
     parser.add_argument("--auto-count", action="store_true")
+    parser.add_argument("--device-order", type=int, nargs="+")
     parser.add_argument("--devices", type=int, required=True)
     parser.add_argument("--seconds", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)

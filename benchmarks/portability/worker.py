@@ -85,6 +85,8 @@ def experiment(name, row, end):
         args = [sys.executable, "observe.py", "--case", row["case"], "--observation-id", name, "--devices", str(row["gpus"]),
                 "--seconds", str(CONFIG["seconds"]), "--output", tmp, "--checkpoint", str(OUT / "comparison.json")]
         env = os.environ.copy()
+        if "device_order" in row:
+            args.extend(["--device-order", *map(str, row["device_order"])])
         if CONFIG.get("auto_count"):
             args.append("--auto-count")
             # The lease may be wider than the experiment. Preserve an

@@ -28,6 +28,9 @@ TICKET = ".github/bfs-portability.json"
 def case_plan(req):
     """One ordered list of requested observations, never a Cartesian sweep."""
     plan = {}
+    orders = req.get("device_orders", {})
+    if not isinstance(orders, dict) or set(orders) - set(req["cases"]):
+        raise ValueError("unbound device order")
     for key in req["cases"]:
         name, sep, width = key.removesuffix(":next").partition(":")
         if name not in PROBLEMS or (sep and (not width.isascii() or not width.isdecimal())):
@@ -38,7 +41,14 @@ def case_plan(req):
         if sep and req.get("auto_count") is not True and req.get("fixed_counts") is not True:
             raise ValueError("specify automatic visibility or fixed production counts")
         plan[key] = dict(case=name, gpus=count, revision="next" if key.endswith(":next") else "base")
-    if len({(v["case"], v["gpus"], v["revision"]) for v in plan.values()}) != len(req["cases"]):
+        if key in orders:
+            devices = orders[key]
+            if (req.get("auto_count") or not isinstance(devices, list) or len(devices) != count
+                    or any(type(d) is not int or not 0 <= d < req["gpus"] for d in devices)
+                    or len(set(devices)) != count):
+                raise ValueError("invalid ordered GPU placement")
+            plan[key]["device_order"] = devices
+    if len({(v["case"], v["gpus"], v["revision"], tuple(v.get("device_order", ()))) for v in plan.values()}) != len(req["cases"]):
         raise ValueError("duplicate portability observation")
     revisions = list(dict.fromkeys(row["revision"] for row in plan.values()))
     expected = ["base", "next"] if "next_revision" in req else ["base"]
