@@ -7554,7 +7554,25 @@ def test_orbit_certificate_finds_a_hidden_common_flag():
     assert triangular_orbit_size(cert) == 9
     # Translation along ker N stays on a line despite the same flag.
     cert["move_deltas"][1] = [1, 1]
-    assert triangular_orbit_size(cert) is None
+    assert triangular_orbit_size(cert) == 3
     # A reflection has no unitriangular flag in characteristic three.
     cert["move_linear"][0] = [[2, 0], [0, 1]]
     assert triangular_orbit_size(cert) is None
+
+
+def test_triangular_orbit_can_span_the_hull_without_filling_it():
+    from multigpubfs.physical_coordinates import triangular_orbit_size
+
+    # (x,y,z) -> (x+1,y+x,z) traces a parabola. An independent
+    # translation in z gives p^2 states whose affine span is all of F_p^3.
+    shear = [[1, 0, 0], [1, 1, 0], [0, 0, 1]]
+    identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    for prime in (3, 5):
+        cert = dict(domain_kind="invariant-affine-hull", prime=prime, domain=prime**3,
+                    move_linear=[shear, identity], move_deltas=[[1, 0, 0], [0, 0, 1]])
+        assert triangular_orbit_size(cert) == prime**2
+        # An independent shear fixes zero, but its commutator with
+        # the first generator restores translation in y.
+        cert["move_linear"].append(shear)
+        cert["move_deltas"].append([0, 0, 0])
+        assert triangular_orbit_size(cert) == prime**3

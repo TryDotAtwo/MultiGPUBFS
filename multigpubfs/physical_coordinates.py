@@ -585,12 +585,12 @@ def legacy_layout_work(source):
 
 
 def triangular_orbit_size(certificate, *, deadline=None, check=None):
-    """Sufficient full-orbit proof on an already certified prime affine action.
+    """Exact zero-orbit size for a certified simultaneously unitriangular action.
 
     In triangular order the stabilizer of the zero suffix translates
     its next digit. A nonzero translation reaches the whole prime field.
     Finding such a word for every suffix proves transitivity inductively.
-    Failure to find witnesses says nothing about orbit size.
+    Otherwise close the stabilizer chain before reporting a smaller orbit.
     """
     if not isinstance(certificate, dict) or certificate.get("domain_kind") != "invariant-affine-hull":
         return None
@@ -697,7 +697,50 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None):
                 insert(mul(gh, _inverse(hg, p, budget)))
                 if len(words) == n:
                     return certificate["domain"]
-    return None
+    # Missing translation pivots give only a lower bound so far.
+    # Complete a subgroup chain for the homogeneous matrices. In
+    # (constant, *order) coordinates they are lower unitriangular.
+    # Read strict entries by column, then down the column. Once earlier
+    # columns vanish below the diagonal, left row additions preserve
+    # them. The next entry therefore adds on the prefix stabilizer.
+    axes = (n, *order)
+    positions = [(row, col) for j, col in enumerate(axes) for row in axes[j+1:]]
+    pivots = {}
+    pending = []
+
+    def strip(word):
+        budget.charge(len(positions))
+        for row, col in positions:
+            x = word[row][col]
+            if not x:
+                continue
+            key = row, col
+            if key not in pivots:
+                pivots[key] = word
+                pending.append(word)
+                return
+            base = pivots[key]
+            word = prepend(base, (-x * pow(base[row][col], -1, p)) % p, word)
+
+    for g in generators():
+        strip(g)
+    # Process every pair once, including pivots inserted during closure.
+    # A pivot's p-th power and its commutator with any later pivot
+    # start strictly after it. Successful stripping expresses each as
+    # a product in that tail. Thus by descending induction each pivot
+    # normalizes the finite tail and extends it by exactly p cosets.
+    for index, h in enumerate(pending):
+        if p <= n:
+            strip(prepend(h, p-1, h))
+        for j in range(index):
+            g = pending[j]
+            gh, hg = mul(g, h), mul(h, g)
+            if gh != hg:
+                strip(mul(gh, _inverse(hg, p, budget)))
+    # The tail after the constant column fixes zero, and no nonzero
+    # leading exponent in that column can fix it. Orbit-stabilizer
+    # cancels every linear pivot. No traversal distance is inferred.
+    return p ** sum(col == n for _, col in pivots)
 
 
 def _common_unitriangular(source, local, budget, *, quotient_digits=0, block_form=False, transpose=False):
