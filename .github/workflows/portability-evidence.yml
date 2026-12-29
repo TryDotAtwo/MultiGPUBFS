@@ -12,4 +12,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: python3 benchmarks/portability/evidence.py
+      - name: Read selected immutable observations or the full index when unspecified
+        run: |
+          mapfile -t rows < <(jq -r '.observations[]?' .github/bfs-ledger.json)
+          python3 benchmarks/portability/evidence.py "${rows[@]}"

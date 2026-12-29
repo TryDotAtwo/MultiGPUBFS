@@ -19,16 +19,3 @@ jobs:
         env:
           VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
         run: python3 benchmarks/portability/billing.py
-
-  observations:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Summarize requested public observations without a lease
-        run: |
-          mapfile -t rows < <(jq -r '.observations[]?' .github/bfs-ledger.json)
-          if (( ${#rows[@]} )); then
-            python3 benchmarks/portability/evidence.py "${rows[@]}"
-          fi

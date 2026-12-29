@@ -95,12 +95,16 @@ def main():
         match = re.fullmatch(r"runs/portability-([0-9]+)/observation.tar.gz", path)
         if not match:
             continue
-        url = f"https://huggingface.co/datasets/{dataset}/resolve/{revision}/{path}"
-        with urlopen(url) as response, tarfile.open(fileobj=io.BytesIO(response.read()), mode="r:gz") as tf:
-            source = json.load(tf.extractfile("source.json"))
-            results = json.load(tf.extractfile("comparison.json"))
-            for row in results.values():
-                print("OBS", match[1], source["source"], json.dumps(summarize(row)), flush=True)
+        read_archive(dataset, revision, path, match[1])
+
+
+def read_archive(dataset, revision, path, run):
+    url = f"https://huggingface.co/datasets/{dataset}/resolve/{revision}/{path}"
+    with urlopen(url) as response, tarfile.open(fileobj=io.BytesIO(response.read()), mode="r:gz") as tf:
+        source = json.load(tf.extractfile("source.json"))
+        results = json.load(tf.extractfile("comparison.json"))
+        for key, row in results.items():
+            print("OBS", run, key, row.get("source") or source["source"], json.dumps(summarize(row)), flush=True)
 
 
 if __name__ == "__main__":
