@@ -87,6 +87,7 @@ def test_orbit_intervention_requires_observed_placement_and_matching_prefix():
     assert price()["d"]["probe"]
     groups = dict.fromkeys(choices, ("library", (0,)))
     assert price(groups)["d"]["probe"]
+    assert not price(dict(groups, b=("external", (0,))))
     assert not price(dict(groups, d=("library", (1,))))
     assert not price(dict.fromkeys(choices, ("library", (1,))))
     reports["b"]["local_geometry"]["devices"] = [1]
@@ -208,3 +209,22 @@ def test_placement_ratio_requires_same_order_and_measured_storage_pair():
     assert quote()["probe"]
     reports["b"]["orbit_execution"]["devices"].reverse()
     assert quote() is None
+
+
+def test_intervention_commits_one_fallback_and_switch_before_work_is_known():
+    from multigpubfs.experiment_design import _price_interventions
+
+    # The fast-start plan loses on long continuations. A trial finishing
+    # within the common wall limit can still lose on the short path.
+    phase = dict(path_0=((1.,), 1., 0., 100., {"startup": 1., "steady": 2.}),
+                 path_1=((1.,), 1., 0., 101., {"startup": 201., "steady": 30.}))
+    row = dict(posteriors={"stationary": phase})
+    cap, net = _price_interventions([row], 1.)
+    assert row["incumbent"] == "steady"
+    assert row["fallback_regret_seconds"] == {"startup": 85., "steady": 0.}
+    assert 0 < cap <= row["switch_wall_seconds"]
+    short, long = phase.values()
+    assert short["switch_probability"] == long["switch_probability"]
+    assert short["switch_probability"] > short["probability_better_and_finished"]
+    assert short["expected_gain_seconds"] < 0
+    assert net[0] == (short["net_seconds"] + long["net_seconds"]) / 2

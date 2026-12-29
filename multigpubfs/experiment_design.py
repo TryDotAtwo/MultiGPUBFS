@@ -92,7 +92,7 @@ def _same_launch(first, other):
         "pilot_launch_mode", "pilot_communicator_reused_by_rank", "layer_sizes"))
 
 
-def _value(samples, prefix, overhead, horizon, incumbent, budget):
+def _value(samples, prefix, overhead, horizon, incumbent, budget, *, switch_on_finish=False):
     """Net value of one censored probe. The observation reveals the effect.
 
     Positive multiplicative slowdowns X | rate ~ Exp(rate). The invariant
@@ -112,12 +112,16 @@ def _value(samples, prefix, overhead, horizon, incumbent, budget):
 
     expected = min(budget, overhead + prefix * truncated(limit))
     target = max(0., (incumbent - overhead) / horizon)
-    cap = min(limit, target)
+    cap = limit if switch_on_finish else min(limit, target)
     probability = -expm1(-n * log1p(cap / total))
-    benefit = horizon * max(0., (target-cap)*probability + cap - truncated(cap))
+    # A common observable stopping time also commits the switch on paths
+    # where growth later collapses. Keep that loss in the expectation.
+    moment = max(0., truncated(cap) - cap * (1 - probability))
+    benefit = (incumbent - overhead) * probability - horizon * moment
+    better = -expm1(-n * log1p(min(cap, target) / total))
     return dict(blocks=n, sum_ratios=total, expected_gain_seconds=benefit,
                 expected_probe_seconds=expected, net_seconds=benefit-expected,
-                probability_better_and_finished=probability)
+                probability_better_and_finished=better, switch_probability=probability)
 
 
 def _purchase_window(models, budget, *, mixtures=None):
@@ -202,11 +206,11 @@ def _forecasts(anchor, left, right, reports, stamps, domain, budget):
         prefix = sum(blocks[anchor])
         cases[name] = {}
         for scenario, inputs in bounds.items():
-            best = min(reports[k]["wall_seconds"] + duration[k]*inputs/work for k in keys)
+            costs = {k: reports[k]["wall_seconds"] + duration[k]*inputs/work for k in keys}
             horizon = prefix + duration[anchor]*inputs/work
-            if not isfinite(best + horizon):
+            if not isfinite(max(costs.values()) + horizon):
                 return None
-            cases[name][scenario] = (sample, prefix, charge, horizon, best)
+            cases[name][scenario] = (sample, prefix, charge, horizon, costs)
     return dict(anchor=anchor, witnesses=[left, right], split=split, overhead_seconds=charge,
                 future_inputs=bounds, posteriors=cases)
 
@@ -263,6 +267,8 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
                     continue
                 if any(not _same_launch(reports[anchor], reports[k]) for k in need):
                     continue
+                if cost_groups and any(cost_groups.get(k) != target for k in (left, right, *need)):
+                    continue
                 boxes = [domains.get(k) for k in (anchor, arm, left, right)]
                 if any(type(n) is not int or n <= 0 for n in boxes):
                     continue
@@ -282,18 +288,35 @@ def experiment_values(pending, dependencies, choices, reports, stamps, domains, 
 
 
 def _price_interventions(scenarios, budget):
-    mixtures = []
+    # Neither the future horizon nor the phase is observable when deciding
+    # whether to buy the next measurement. A fixed replay plan has affine
+    # cost in work, so average costs before selecting an action.
+    models = []
     for r in scenarios:
         for phase in r["posteriors"].values():
             paths = tuple(v for k, v in phase.items() if k.startswith("path_"))
-            mixtures.extend((paths, paths[-1:]))
-    cap = _purchase_window(None, budget, mixtures=mixtures)
+            for group in (paths, paths[-1:]):
+                sample, prefix, setup, _, costs = group[0]
+                horizon = fsum(v[3] for v in group) / len(group)
+                expected = {k: fsum(v[4][k] for v in group) / len(group) for k in costs}
+                models.append((sample, prefix, setup, horizon, expected))
+    floors = [min(m[4].values()) for m in models]
+    regrets = {key: max(m[4][key] - floor for m, floor in zip(models, floors))
+               for key in models[0][4]}
+    incumbent = min(regrets, key=regrets.get)
+    fixed = [(s, p, o, h, c[incumbent]) for s, p, o, h, c in models]
+    # Use one wall deadline for all witnesses. Within this interval a
+    # finished trial beats the fallback in expectation under every model.
+    # The optimum can never justify buying additional wait past that switch.
+    switch = min(o + p * max(0., (i-o)/h) for _, p, o, h, i in fixed)
+    cap = _purchase_window(fixed, min(budget, switch))
     net = []
     for r in scenarios:
-        r["work_models"] = {}
+        r.update(work_models={}, incumbent=incumbent, fallback_regret_seconds=regrets,
+                 switch_wall_seconds=switch)
         for name, phase in r["posteriors"].items():
             for scenario, model in phase.items():
-                phase[scenario] = _value(*model, cap)
+                phase[scenario] = _value(*model[:4], model[4][incumbent], cap, switch_on_finish=True)
             values = [v["net_seconds"] for k, v in phase.items() if k.startswith("path_")]
             prices = dict(exchangeable=fsum(values)/len(values), recent=values[-1])
             r["work_models"][name] = prices
