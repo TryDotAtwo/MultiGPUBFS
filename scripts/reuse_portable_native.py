@@ -66,6 +66,10 @@ def changed_package(git, source, target, *, rebuild_cli=False):
         # CI definitions and validation consumers do not enter the wheel or
         # alter its native build. Classify their directories rather than keep
         # a list that breaks whenever an independent check is added.
+        # Controller requests live directly under .github. They describe
+        # remote jobs, never package inputs. Keep native checks independent.
+        if path.parent == PurePosixPath(".github") and path.name.startswith("bfs-") and path.suffix == ".json":
+            continue
         if (len(path.parts) > 1 and path.parts[0] in {"docs", "kaggle", "tests"}) or path.parts[:2] in {
             (".github", "workflows"), ("scripts", "validation"),
             ("benchmarks", "preset-capacity"), ("benchmarks", "portability"),
@@ -75,9 +79,6 @@ def changed_package(git, source, target, *, rebuild_cli=False):
             # contribute Python modules, the Rust CLI or CUDA sources.
             ".github/native-package.json",
             "scripts/bfs_accounting.py",
-            ".github/bfs-ledger.json",
-            ".github/bfs-portability.json",
-            ".github/bfs-wheel-reuse.json",
             "README.md",
             "scripts/benchmark_segmented_presets.py",
             "scripts/segmented_benchmark_gpu.py",
