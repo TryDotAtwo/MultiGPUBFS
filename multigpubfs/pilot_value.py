@@ -359,7 +359,10 @@ def _layer_paths(matched, proofs, paths, ceiling):
     elif "path_certified" in paths:
         if ceiling > matched[-1] and level_cap == 1:
             return None
-        levels = list(certified_input_layer_paths(matched, ceiling, level_cap))
+        # With no unseen state there is one trajectory regardless of
+        # how many historical windows could repeat it.
+        levels = ([1] if ceiling == matched[-1] else
+                  list(certified_input_layer_paths(matched, ceiling, level_cap)))
     else:
         # The pending frontier consumes one whole expansion. Each
         # additional nonempty layer needs at least one NEW input.

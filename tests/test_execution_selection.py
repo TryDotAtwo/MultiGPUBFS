@@ -6856,7 +6856,11 @@ def test_one_shot_prices_replay_from_committed_work_without_pricing_unseen_speed
         assert depth < cap
         assert calls == [("current", depth), ("control", depth), ("control", cap)]
         purchase = evidence["screening"]["deepen_decision"]
-        assert key == purchase["scheduled"] == "control" and purchase["price_seconds"] == pytest.approx(4.02)
+        assert key == purchase["scheduled"] == "control"
+        # Both prefix launches used the same worker group. Charge their
+        # predictive mean, without using the unseen candidate's own timing.
+        measured = [4 + .02 * (1 + (name == "current")) for name, _ in calls[:-1]]
+        assert purchase["price_seconds"] == pytest.approx(sum(measured) / len(measured))
         assert purchase["replay_regret_seconds"]["control"] < purchase["replay_regret_seconds"]["current"]
         assert "unknown" not in purchase["replay_regret_seconds"]
         assert purchase["input_scenarios"]["frontier"] == _layers(depth)[-1]
