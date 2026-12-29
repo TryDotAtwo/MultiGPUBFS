@@ -7274,6 +7274,8 @@ def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget, *
         if not bounds:
             return None
         samples = [(control, sizes, stamps[control], anchor["wall_seconds"])]
+        eligible = {control}
+        comparison_evidence = dict(dense_plan_recipes=recipes, candidates=tuple(recipes))
         for other, row in rows.items():
             peer = recipes.get(other) or {}
             if (other in (control, key) or DENSE_LAYOUT_CONTROLS.get(other) != control
@@ -7285,11 +7287,21 @@ def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget, *
                     or any(row.get(k) != anchor.get(k) for k in (
                         "scope", "reason", "layer_sizes", "pilot_launch_mode",
                         "pilot_communicator_reused_by_rank", "admitted_batches"))
-                    or any(row.get(k) for k in ("comparison_excluded", "reused_full_pilot",
-                                               "capacity_stop", "external_trial_failure", "admission"))):
+                    or row.get("comparison_excluded") not in (None, "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING")
+                    or any(row.get(k) for k in ("reused_full_pilot", "capacity_stop", "external_trial_failure", "admission"))
+                    or row.get("candidate") != other or anchor.get("candidate") != control):
+                continue
+            # The final comparison ordinarily happens after scheduling.
+            # Apply its physical checks before using this timing here.
+            verdict = _coordinate_layout_comparison(row, anchor, comparison_evidence, stamps)
+            if isinstance(verdict, dict):
+                if not row.get("comparison_excluded"):
+                    eligible.add(other)
+            elif verdict != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
                 continue
             samples.append((other, sizes, stamps[other], row.get("wall_seconds")))
-        price = ownership_probe_value(samples, domain, budget, proofs=(rows[name] for name, *_ in samples))
+        price = ownership_probe_value(samples, domain, budget, eligible=eligible,
+                                      proofs=(rows[name] for name, *_ in samples))
         if not price:
             return None
         return dict(price, control=control, construction=proposal["construction"],

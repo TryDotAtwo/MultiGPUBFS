@@ -816,7 +816,7 @@ def matched_rate_evidence(sizes, before, after):
                 improves=all(b[k] < a[k] for k in a))
 
 
-def ownership_probe_value(observations, domain, budget, *, proofs=()):
+def ownership_probe_value(observations, domain, budget, *, proofs=(), eligible=None):
     """Value a previously unmeasured owner map on the current execution.
 
     Each entry is (key, sizes, commit stamps, wall) from this hardware and
@@ -886,10 +886,17 @@ def ownership_probe_value(observations, domain, budget, *, proofs=()):
     # pace cutoff across these same models, including its production replay.
     forecasts = [(n, [wall + pace * n for wall, pace, _ in rates])
                  for rates in models.values() for n in work_models]
-    minima = [min(costs) for _, costs in forecasts]
+    # A valid but losing timing still informs the predictive scale and
+    # overhead. Only production-eligible observations define the fallback
+    # and the opportunity cost of choosing that fallback.
+    actions = [i for i, row in enumerate(data) if eligible is None or row[0] in eligible]
+    if not actions:
+        return None
+    result["eligible_incumbents"] = [data[i][0] for i in actions]
+    minima = [min(costs[i] for i in actions) for _, costs in forecasts]
     def regret(i):
         return max(costs[i] - best for (_, costs), best in zip(forecasts, minima))
-    chosen = min(range(len(data)), key=regret)
+    chosen = min(actions, key=regret)
     cap = max(0., min(limit, *((costs[chosen] - overhead) / (expanded + n)
                               for n, costs in forecasts)))
     result.update(incumbent=data[chosen][0], incumbent_max_regret_seconds=regret(chosen),

@@ -7654,11 +7654,13 @@ def test_joint_basis_ownership_prices_only_compatible_prefixes(monkeypatch):
     domain = 1 << 15
     keys = ("control", "candidate", "peer", "other")
     monkeypatch.setattr(selection, "DENSE_LAYOUT_CONTROLS", dict.fromkeys(keys[1:], "control"))
+    outcome = "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING"
+    monkeypatch.setattr(selection, "_coordinate_layout_comparison", lambda *_: outcome)
     measure = dict(total=domain, exact=True, cut_envelope=((1, domain),))
     proposal = dict(construction="interval_busiest", owner_reassignment_possible=True,
                     basis_proof=dict(proposed_measure=measure))
     recipes = {k: dict(coordinate_proposal=proposal, generation="direct") for k in keys[1:]}
-    rows = {k: dict(layer_sizes=sizes, wall_seconds=503., scope="MATCHED_PREFIX",
+    rows = {k: dict(candidate=k, layer_sizes=sizes, wall_seconds=503., scope="MATCHED_PREFIX",
                     reason="PROFILE_LAYER_LIMIT", certified_reachable_states=domain,
                     rank_geometry=[dict(batch=32)], admitted_batches=[32], admitted_queue_capacities=[64],
                     pilot_launch_mode="isolated") for k in ("control", "peer", "other")}
@@ -7672,6 +7674,11 @@ def test_joint_basis_ownership_prices_only_compatible_prefixes(monkeypatch):
     price = offer()
     assert price["observations"] == ["control", "peer"] and price["probe"]
     assert price["replay_cut_bounds"]["rank_cut"] == (503, 503)
+    assert price["eligible_incumbents"] == ["control"]
+    outcome = "MATCHED_CANONICAL_CONTROL_UNAVAILABLE"
+    assert offer()["observations"] == ["control"]
+    outcome = dict(control="control")
+    assert offer()["eligible_incumbents"] == ["control", "peer"]
     rows["peer"]["wall_seconds"] = 50_000.
     assert not offer()["probe"]
     rows["peer"]["pilot_launch_mode"] = "resident"

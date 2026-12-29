@@ -115,6 +115,11 @@ def test_owner_offer_uses_one_action_before_future_frontier_is_known():
                   for k, n in work.items() if n > work["frontier"]]
         assert slopes and all(isclose(v, slopes[0]) for v in slopes)
     assert ownership_probe_value(measured[::-1], 1000, 200.)["incumbent"] == "cheap_work"
+    constrained = ownership_probe_value(measured, 1000, 200., eligible={"cheap_setup"})
+    assert constrained["incumbent"] == "cheap_setup"
+    assert constrained["incumbent_max_regret_seconds"] == 0
+    assert constrained["observations"] == offer["observations"]
+    assert constrained["posteriors"]["pooled"]["scale"] == offer["posteriors"]["pooled"]["scale"]
 
 
 def test_measured_placement_reference_preserves_mandatory_controls():
