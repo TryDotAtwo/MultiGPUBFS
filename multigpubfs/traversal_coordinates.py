@@ -24,7 +24,7 @@ class _OrbitProof(dict):
         super().__init__(schema=1, kind="unitriangular-orbit-v1",
                          original_graph_sha256=plan.source_digest, native_graph_sha256=plan.graph.digest(),
                          reachable_states=plan.orbit.domain, hull_states=plan.coordinates.domain,
-                         original_state_elements=len(plan.coordinates.origin),
+                         original_state_elements=len(plan.decode(plan.graph.start)),
                          native_state_elements=plan.graph.state_elements)
         self.plan = plan
         decoder = (plan.orbit.prime, plan.orbit.inverse, plan.orbit.witnesses,

@@ -1185,3 +1185,22 @@ def test_projected_orbit_width_is_independent_of_optional_u64_hint(free):
     assert proof.plan.encode(state) == last
     for j in range(len(moves)):
         assert proof.plan.decode(native.successor(last, j)) == source.successor(state, j)
+
+
+@pytest.mark.parametrize("seed", [[-7, 42, 911, 2000], [0, 0, -9, 73]])
+def test_large_alphabet_projects_through_binary_symbol_planes(seed):
+    from multigpubfs.traversal_coordinates import compile_traversal_coordinates
+
+    graph = GraphDefinition.permutation([[1,2,3,0], [3,0,1,2]], seed)
+    native, proof = compile_traversal_coordinates(graph, preset="balanced", env={},
+                                                  certify_projection=lambda _: True)
+    assert proof["original_state_elements"] == len(seed)
+    assert proof["reachable_states"] == 4 and native.state_elements == 3
+    assert proof.plan.orbit.prime == 2
+    assert native.exact_layer_sizes(4) == graph.exact_layer_sizes(4)
+    for k in range(4):
+        state = seed[k:] + seed[:k]
+        row = proof.plan.encode(state)
+        assert proof.plan.decode(row) == state
+        for j in range(graph.generator_count):
+            assert proof.plan.decode(native.successor(row, j)) == graph.successor(state, j)

@@ -784,7 +784,7 @@ def compile_partial_orbit(certificate, *, deadline=None, check=None):
     return output[0] if output else None
 
 
-def triangular_orbit_size(certificate, *, deadline=None, check=None, _codecs=None):
+def triangular_orbit_size(certificate, *, deadline=None, check=None, _codecs=None, _include_full=False):
     """Exact zero-orbit size for a certified simultaneously unitriangular action.
 
     In triangular order the stabilizer of the zero suffix translates
@@ -879,10 +879,18 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None, _codecs=Non
             budget.charge(n*n)
             yield tuple(tuple(row) + (x,) for row, x in zip(m, c, strict=True)) + ((0,)*n + (1,),)
 
+    def full():
+        if _include_full and _codecs is not None:
+            _codecs.append(TriangularOrbitCodec(
+                p, change or _identity(n), inverse or _identity(n),
+                tuple((i, words[i]) for i in order),
+                tuple(tuple(map(tuple, m)) for m in maps), tuple(map(tuple, shifts))))
+        return certificate["domain"]
+
     for g in generators():
         insert(g)
         if len(words) == n:
-            return certificate["domain"]
+            return full()
     # At most n successful insertions. Commute each new pivot with
     # each generator. Finite invertible actions have positive-word inverses.
     for h in queue:
@@ -891,13 +899,13 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None, _codecs=Non
         if p <= n:
             insert(prepend(h, p-1, h))
             if len(words) == n:
-                return certificate["domain"]
+                return full()
         for g in generators():
             gh, hg = mul(g, h), mul(h, g)
             if gh != hg:
                 insert(mul(gh, _inverse(hg, p, budget)))
                 if len(words) == n:
-                    return certificate["domain"]
+                    return full()
     # Missing translation pivots give only a lower bound so far.
     # Complete a subgroup chain for the homogeneous matrices. In
     # (constant, *order) coordinates they are lower unitriangular.
@@ -942,7 +950,7 @@ def triangular_orbit_size(certificate, *, deadline=None, check=None, _codecs=Non
     # leading exponent in that column can fix it. Orbit-stabilizer
     # cancels every linear pivot. No traversal distance is inferred.
     size = p ** sum(col == n for _, col in pivots)
-    if _codecs is not None and size < certificate["domain"]:
+    if _codecs is not None and (_include_full or size < certificate["domain"]):
         if change is None:
             change = inverse = _identity(n)
         witnesses = tuple((i, pivots[i, n]) for i in order if (i, n) in pivots)
@@ -1295,29 +1303,80 @@ def _permutation_orbit_prime(graph, budget):
     return prime
 
 
+def _symbol_plane_chart(graph, prime, deadline, check):
+    """Encode each symbol in the minimum number of base-p digits.
+
+    This is a host-only conjugacy. The binary and single-symbol native
+    ABIs never receive an expanded action. Every label permutes all
+    digit planes identically, so digit concatenation commutes with it.
+    """
+    from .affine_coordinates import _check_map_storage
+
+    budget = _Budget(None, deadline, check)
+    alphabet = sorted(set(graph.start))
+    codes = {value: i for i, value in enumerate(alphabet)}
+    powers = [1]
+    while powers[-1] * prime < len(alphabet):
+        powers.append(powers[-1] * prime)
+    n = graph.state_elements
+    width = n * len(powers)
+    moves = graph.action["generators"]
+    _check_map_storage(width, len(moves), budget)
+
+    def encode(state):
+        if len(state) != n or any(type(x) is not int or x not in codes for x in state):
+            raise ValueError("STATE_OUTSIDE_AFFINE_ALPHABET")
+        return tuple(codes[x] // scale % prime for scale in powers for x in state)
+
+    def decode(values):
+        ids = [sum(scale * values[k*n+i] for k, scale in enumerate(powers)) for i in range(n)]
+        if any(index >= len(alphabet) for index in ids):
+            raise ValueError("UNUSED_AFFINE_HULL_SLOT")
+        return tuple(alphabet[index] for index in ids)
+
+    unit = _identity(width)
+    matrices = []
+    for move in moves:
+        budget.charge(width * width)
+        matrices.append(tuple(unit[k*n+j] for k in range(len(powers)) for j in move))
+    return AffineCoordinates.compile(
+        prime, matrices, [(0,)*width]*len(moves), encode(graph.start), labels=graph.generator_names,
+        encode=encode, decode=decode, maximum_dimension=width, _budget=budget,
+        adapter_kind="permutation-symbol-planes")
+
+
 def compile_projected_orbit_graph(graph, *, deadline=None, check=None):
     """Lower a complete set of induced labelled actions to the matrix ABI."""
     from .affine_coordinates import compile_matrix_coordinates, compile_permutation_coordinates
     from .graph_definition import GraphDefinition
 
-    # The ambient chart has exactly one coordinate per input element.
+    # Single-plane adapters use one coordinate per input element.
     # Keep the live map-storage and deadline checks in the compiler.
     limits = dict(deadline=deadline, check=check, maximum_dimension=graph.state_elements)
     if graph.action_kind == "matrix":
         source = compile_matrix_coordinates(graph, precompress=False, **limits)
     elif graph.action_kind == "permutation":
         prime = _permutation_orbit_prime(graph, _Budget(None, deadline, check))
-        if prime is None or prime < len(set(graph.start)):
+        if prime is None:
             return None
-        source = compile_permutation_coordinates(graph, prime=prime, **limits)
+        if prime < len(set(graph.start)):
+            source = _symbol_plane_chart(graph, prime, deadline, check)
+        else:
+            source = compile_permutation_coordinates(graph, prime=prime, **limits)
     else:
         return None
-    if source is None or source.full_orbit:
+    if source is None:
+        return None
+    include_full = graph.action_kind == "permutation" and len(source.basis) + 1 < graph.state_elements
+    if source.full_orbit and not include_full:
         return None
     p = source.prime
-    orbit = compile_partial_orbit(dict(domain_kind="invariant-affine-hull", prime=p,
-                                  domain=source.domain, move_linear=source.move_linear,
-                                  move_deltas=source.move_deltas), deadline=deadline, check=check)
+    charts = []
+    triangular_orbit_size(dict(domain_kind="invariant-affine-hull", prime=p,
+                               domain=source.domain, move_linear=source.move_linear,
+                               move_deltas=source.move_deltas), deadline=deadline, check=check,
+                          _codecs=charts, _include_full=include_full)
+    orbit = charts[0] if charts else None
     if orbit is None or orbit.domain <= 1:
         return None
     width = len(orbit.witnesses)
