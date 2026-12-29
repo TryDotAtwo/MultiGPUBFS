@@ -79,6 +79,58 @@ def _balanced_interval_owner(rank, domain, world):
     return larger + (rank - boundary) // rows
 
 
+def _separable_differences(matrix, shift, q, world, check):
+    """Push independent digits through partial monomial affine maps."""
+    from .affine_owner_coordinates import _floor_sum
+
+    places = [pow(q, i, world) for i in range(len(matrix))]
+    outputs = {}
+    constant = 0
+    for i, row in enumerate(matrix):
+        if not places[i]:
+            continue
+        inputs = [j for j, a in enumerate(row) if a]
+        if not inputs:
+            constant += places[i] * shift[i]
+        elif len(inputs) == 1 and inputs[0] not in outputs:
+            outputs[inputs[0]] = i
+        else:
+            return None
+
+    residues = {constant % world: 1}
+    for j, src in enumerate(places):
+        i = outputs.get(j)
+        dst, a, b = (places[i], matrix[i][j], shift[i]) if i is not None else (0, 0, 0)
+        # x=r+world*t. Only the quotient floor((a*x+b)/q) mod
+        # period affects the wrapped output rank. Count each quotient
+        # class by differencing floors, even when q and world share factors.
+        period = world // gcd(world, dst*q)
+        counts = Counter()
+        for r in range(min(q, world)):
+            if check:
+                check()
+            n = (q-1-r)//world + 1
+            offset = a*r+b
+            base = dst*offset - src*r
+            if period == 1 or a == 1 and not b:
+                counts[base % world] += n
+                continue
+            previous = _floor_sum(n, q*period, a*world, offset+q)
+            for k in range(period):
+                current = _floor_sum(n, q*period, a*world, offset-k*q)
+                if previous != current:
+                    counts[(base-dst*q*k) % world] += previous-current
+                previous = current
+        combined = Counter()
+        for before, count in residues.items():
+            if check:
+                check()
+            for delta, weight in counts.items():
+                combined[(before+delta) % world] += count*weight
+        residues = combined
+    return residues
+
+
 def _cyclic_differences(matrix, shift, linear, q, world, check):
     """Full-box multiplicities of (rank(child)-rank(parent)) mod world.
 
@@ -193,6 +245,8 @@ def affine_owner_bounds(certificate, world, *, rank_nodes=None, check=None):
         interval_upper += min(domain, shifted + split * width)
 
         residues = _cyclic_differences(matrix, delta, linear, q, world, check)
+        if residues is None:
+            residues = _separable_differences(matrix, delta, q, world, check)
         if residues is None:
             cyclic_upper += domain
             continue

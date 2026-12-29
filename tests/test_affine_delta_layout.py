@@ -756,6 +756,25 @@ def test_cyclic_full_box_and_next_probe():
     assert unknown["cyclic_crossings_upper"] == q**4
 
 
+@pytest.mark.parametrize("q,world", [(5, 3), (6, 4), (3, 8)])
+def test_separable_rank_cut_with_wrapping_and_singular_outputs(q, world):
+    from itertools import product
+    from collections import Counter
+    from multigpubfs.owner_layout_evidence import _separable_differences, affine_owner_bounds
+
+    matrix = [[0, q-1, 0], [2, 0, 0], [0, 0, 0]]
+    bias = [2, 1, q-1]
+    expected = Counter()
+    for x, y, z in product(range(q), repeat=3):
+        before = x + q*y + q*q*z
+        after = (2-y) % q + q*((2*x+1) % q) + q*q*(q-1)
+        expected[(after-before) % world] += 1
+    assert _separable_differences(matrix, bias, q, world, None) == expected
+    proof = affine_owner_bounds(dict(prime=q, domain=q**3, move_linear=[matrix],
+                                     move_deltas=[bias]), world)
+    assert proof["cyclic_crossings_lower"] == proof["cyclic_crossings_upper"] == q**3-expected[0]
+
+
 def test_restart_uses_one_full_launch_for_both_phase_forecasts():
     from math import log
     from multigpubfs.pilot_value import layout_probe_value
