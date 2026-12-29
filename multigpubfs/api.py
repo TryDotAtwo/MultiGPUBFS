@@ -1303,8 +1303,24 @@ class BfsSession:
                 result = _traversal_result(public_graph, output, report, policy)
                 return replace(result, output=public_output) if coordinates is not None else result
 
+            def choose_projection(inventory, capabilities, env, cutoff):
+                nonlocal graph, coordinates, output, release_publication_reserve
+                from .traversal_coordinates import capacity_projection
+
+                if capacity_projection(deferred_projection[0], inventory, capabilities, env,
+                                       cutoff, save_all_states):
+                    graph, coordinates = deferred_projection[0]
+                    orbit_bounds["graph_digest"] = graph.digest()
+                    output, release_publication_reserve = pilot_scope.enter_context(projected_output(
+                        public_graph, graph, public_output, coordinates, save_all_states=save_all_states,
+                    ))
+                    return graph, output
+                return None
+
             if cluster is not None:
                 settings = {"native_options": manual} if manual else {}
+                if deferred_projection:
+                    settings["_choose_projection"] = choose_projection
                 if handoff:
                     settings["_release_idle_traversal"] = True
                 if save_all_states:
@@ -1369,17 +1385,9 @@ class BfsSession:
             deadline = None
             inventory = expected = None
             if deferred_projection and registry is None:
-                from .traversal_coordinates import capacity_projection
-
                 inventory = startup_control(self._live_inventory, native, devices, env)
                 capabilities = _require_memory_backend(native, env, "segmented24")
-                if capacity_projection(deferred_projection[0], inventory, capabilities, env,
-                                       selection_deadline, save_all_states):
-                    graph, coordinates = deferred_projection[0]
-                    orbit_bounds["graph_digest"] = graph.digest()
-                    output, release_publication_reserve = pilot_scope.enter_context(projected_output(
-                        public_graph, graph, public_output, coordinates, save_all_states=save_all_states,
-                    ))
+                choose_projection(inventory, capabilities, env, selection_deadline)
                 deferred_projection.clear()
             recipe = None
             if registry is not None:

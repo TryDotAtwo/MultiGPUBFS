@@ -1374,6 +1374,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
 
     def profile(_graph, _native, envs, _preset, fallback, _inventory, cluster, deadline,
                 *, candidates, geometry_by_arm, **_):
+        assert _graph.digest() == graph.digest()
         assert fallback == "balanced_default" and candidates[-4:] == list(variants)
         assert not any(row.get("pool_reusable_bytes") for row in _inventory)
         assert geometry_by_arm == variants and envs[winner]["MGBFS_SEGMENT_OWNER_LANES"] == "4"
@@ -1506,8 +1507,20 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     worker.start()
     try:
         session = open_session(gpus=2)
-        report = peers[0].traverse(session, graph, tmp_path / "walk", "balanced", None,
-                                   save_all_states=archive)
+        source, options = graph, {}
+        if live_accepts is True:
+            source = GraphDefinition.matrix(3, 1, [
+                ([1, 1, 0, 0, 1, 0, 0, 0, 1], 4093),
+                ([1, 0, 0, 1, 1, 0, 0, 0, 1], 4093)], [1, 0, 0])
+
+            def choose(rows, features, env, cutoff):
+                assert current_thread() is coordinator and len(rows) == 2
+                assert features["segmented_network_agreement_v1"]
+                return graph, tmp_path / "walk"
+
+            options = dict(_choose_projection=choose, _orbit_bounds={"graph_digest": source.digest()})
+        report = peers[0].traverse(session, source, tmp_path / "walk", "balanced", None,
+                                   save_all_states=archive, **options)
         assert sorted(releases) == ([0, 1] if archive else [])
         releases.clear()
         if archive:

@@ -835,6 +835,25 @@ class Cluster:
             inventory = self.store.get(label, **wait)
             return inventory
 
+        if job.get("consider_projection") and network and automatic_execution:
+            # The original matrix width conservatively covers archive storage.
+            # Reuse the ordinary collective and keep the decoder on rank zero.
+            load_inventory()
+            if rank == 0:
+                choice = job["choose_projection"](inventory, capabilities, env, selection_deadline)
+                decision = {}
+                if choice is not None:
+                    projected, output = choice
+                    decision = {"graph": projected.to_dict(), "digest": projected.digest()}
+                self.store.put(prefix + "projection", decision)
+            decision = coordinator_record("projection")
+            if decision:
+                graph = GraphDefinition.from_dict(decision["graph"])
+                if graph.digest() != decision["digest"]:
+                    raise RuntimeError("CLUSTER_PROJECTION_DIGEST_MISMATCH")
+                job = dict(job, graph=decision["graph"],
+                           orbit_bounds=dict(job["orbit_bounds"], graph_digest=graph.digest()))
+
         if explicit_orbit is not None:
             from ._topspin import admit_frontier
 
@@ -2361,7 +2380,8 @@ class Cluster:
         return self._dispatch(job, destination)
 
     def traverse(self, session, graph, output, preset, max_seconds, *, native_options=None, save_all_states=False,
-                 orbit_request=None, _selection_deadline=None, _release_idle_traversal=False, _orbit_bounds=None):
+                 orbit_request=None, _selection_deadline=None, _release_idle_traversal=False, _orbit_bounds=None,
+                 _choose_projection=None):
         self._validate_session(session)
         job = {"mode": "traverse", "graph": graph.to_dict(), "executable": None if session._executable is None else str(session._executable),
                "tune": "off" if native_options or orbit_request is not None else session._tune, "max_seconds": max_seconds,
@@ -2389,7 +2409,11 @@ class Cluster:
             registry = registry_source(session._profile_registry, session._profile_registry_sha256, os.environ)
             if registry is not None:
                 job["profile_registry"] = registry
-        report = self._dispatch(job, output)
+        if _choose_projection is not None and "profile_registry" not in job:
+            job["consider_projection"] = True
+            report = self._dispatch(job, output, choose_projection=_choose_projection)
+        else:
+            report = self._dispatch(job, output)
         if isinstance(report, dict) and "registry_refusal" in report:
             from .profile_selection import RegistryCatalogError
 
@@ -2567,7 +2591,7 @@ class Cluster:
             except Exception:
                 pass
 
-    def _dispatch(self, job, output):
+    def _dispatch(self, job, output, *, choose_projection=None):
         self._check_generation()
         if job["mode"] != "native-delivery":
             self._prepare_delivery(job.get("executable"))
@@ -2578,6 +2602,8 @@ class Cluster:
         key = f"job/{self.sequence}/"
         try:
             self.store.put(key + "command", job)
+            if choose_projection is not None:
+                job = dict(job, choose_projection=choose_projection)
             result = self._run(job, output)
             if job.get("native_window"):
                 from time import perf_counter
