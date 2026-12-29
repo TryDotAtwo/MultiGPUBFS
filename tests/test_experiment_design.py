@@ -285,3 +285,34 @@ def test_depth_decision_prices_censoring_and_controls_before_optional_launch():
     rows["a"].update(certified_reachable_states=3, certified_layer_count=3)
     rows["b"].update(certified_reachable_states=3, certified_layer_count=3)
     assert price(10.)["decision"] == "PRODUCTIVE_PROBE"
+
+
+def test_depth_survival_update_is_path_and_observation_specific():
+    from multigpubfs.experiment_design import depth_purchase
+    from math import isclose
+
+    stamps = {k: [0., .5, 1.] for k in ("a", "b")}
+    rows = {k: dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT",
+                    layer_sizes=[1,1,1], wall_seconds=1.25,
+                    certified_reachable_states=102, certified_layer_count=102) for k in stamps}
+    paths = dict.fromkeys(("a", "b", "first", "next"), ("library", (1,0)))
+
+    def quote(key, previous=()):
+        return depth_purchase(rows, stamps, list(rows), [key], 1000., probe_cap=.5,
+                              launch_paths=paths, previous=previous)["acquisition"]
+
+    first = quote("first")
+    assert first["cap_seconds"] == .5
+    timeout = dict(candidate="first", depth_prediction=first, reason="PILOT_DEADLINE", wall_seconds=.75)
+    updated = quote("next", [timeout])
+    assert updated["launches"] == 2 and updated["censored_launches"] == 1
+    assert updated["censored_exposure_seconds"] == [.25, .25]
+    assert updated["cap_seconds"] == .5
+    # Two completions, one censored interval and a quarter second of setup.
+    assert isclose(updated["finish_probability_range"][0], 1 - (2.25 / 2.5)**2)
+    assert updated["finish_probability_range"][1] < first["finish_probability_range"][0]
+    for excluded in (dict(timeout, wall_seconds=.49), dict(timeout, admission="MEMORY"),
+                     dict(timeout, depth_prediction=dict(first, depth=3))):
+        assert quote("next", [excluded]) == quote("next")
+    paths["first"] = ("library", (0,1))
+    assert quote("next", [timeout]) == quote("next")

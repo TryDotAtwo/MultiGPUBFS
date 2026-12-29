@@ -4367,6 +4367,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         == reports[anchor]["fixed_domain"]["domain"]):
                     evidence["placement_reference"] = dict(previous=base, anchor=anchor, peer=peer)
                     base = anchor
+            buy = None
             forecast = None
             probing_storage = candidate == storage_probe and (
                 not index or "capacity_replans" in evidence or cut_opening is not None and index == 1)
@@ -4542,6 +4543,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         now = monotonic()
                         buy = depth_purchase(reports, stamps, anchors, fresh, deadline-now,
                                              domain=portfolio_domain_floor, probe_cap=offer,
+                                             previous=evidence["attempts"],
                                              launch_paths=(getattr(launch, "cost_groups", None)
                                                            or getattr(launch, "launch_paths", None)))
                         now = monotonic()
@@ -4791,6 +4793,13 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                         launch_options["live_budget"]["diameter_bound"] = work_proof["certified_layer_count"] - 1
                     elif "certified_diameter_bound" in work_proof:
                         launch_options["live_budget"]["diameter_bound"] = work_proof["certified_diameter_bound"]
+                # Keep the forecast made before dispatch, even if a later
+                # decision overwrites the screen summary. Only an unchanged
+                # observation protocol can supply a censoring likelihood.
+                if (buy and buy["decision"] == "KEEP_SCREEN" and not launch_options
+                        and trial_depth == depth and candidate == buy["acquisition"]["candidate"]
+                        and offer == buy["acquisition"]["cap_seconds"] and phase_end == now + offer):
+                    attempt["depth_prediction"] = dict(buy["acquisition"])
                 try:
                     with profile_budget(phase_end), TemporaryDirectory(dir=directory, prefix=f"arm-{index}-") as arm:
                         report = launch(candidate, Path(arm) / "result", trial_depth, phase_end, **launch_options)

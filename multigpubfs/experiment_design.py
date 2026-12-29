@@ -374,7 +374,7 @@ def placement_value(anchor, target, ends, groups, sources, reports, stamps, doma
                 probe=min(net) > 0)
 
 
-def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, launch_paths=None, probe_cap=None):
+def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, launch_paths=None, probe_cap=None, previous=()):
     """Can another nonproductive prefix pay before the next decision?
 
     Compare an optional prefix with a productive replay. Price required
@@ -382,7 +382,7 @@ def depth_purchase(reports, stamps, eligible, fresh, budget, *, domain=None, lau
     """
     if not fresh:
         return None
-    return _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths, probe_cap)
+    return _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths, probe_cap, previous)
 
 
 def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
@@ -410,7 +410,7 @@ def replay_choice(reports, stamps, eligible, incumbent, budget, *, domain=None):
                 input_cut=result["input_cut"], time_cut=result["time_cut"])
 
 
-def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths, probe_cap=None):
+def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_paths, probe_cap=None, previous=()):
     if (not isfinite(budget) or budget <= 0 or not eligible or (fresh and len(eligible) < 2)
             or len(set(eligible)) != len(eligible)):
         return None
@@ -565,9 +565,26 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
         # on a shared rate with scale-invariant prior. One sample per
         # launch, not one per layer or per alternative work scenario.
         samples = tuple(ts[-1] - ts[0] for row, ts in peers)
+        # A deadline only tells us that wall exceeded the observed cap.
+        # Condition on each setup scenario separately. A failed admission,
+        # early cancellation or different prefix is not such an observation.
+        waits = []
+        for prior in previous:
+            quote = prior.get("depth_prediction") or {}
+            key = prior.get("candidate")
+            cap = quote.get("cap_seconds")
+            if (prior.get("reason") in ("PILOT_DEADLINE", "ProfileBudgetExpired", "TimeoutExpired")
+                    and not any(prior.get(tag) for tag in ("external_trial_failure", "admission",
+                                "capacity_stop", "reused_full_pilot", "comparison_excluded"))
+                    and quote.get("candidate") == key and quote.get("depth") == depth
+                    and (not paths or paths.get(key) == paths[arm])
+                    and isinstance(cap, (float, int)) and isfinite(cap) and cap > 0
+                    and (prior.get("wall_seconds") or 0) >= cap):
+                waits.append(cap)
         siblings = fsum(prices[k] for k in fresh[1:])
         limit = max(0., min(budget - siblings, budget if probe_cap is None else probe_cap))
         models = []
+        exposures = []
         for unit, cut, denominator, pending in (
                 ("input", input_cut, expanded, states), ("layer", time_cut, depth, layer_paths)):
             late_work = expanded - cumulative[cut-1] if unit == "input" else depth-cut
@@ -576,18 +593,27 @@ def _depth_decision(reports, stamps, eligible, fresh, budget, domain, launch_pat
                 for row, ts in peers:
                     elapsed = ts[-1]-ts[0]
                     overhead = row["wall_seconds"] - elapsed
+                    # Right censoring contributes survival exp(-rate*t):
+                    # add exposure to the Gamma rate, not its shape.
+                    exposure = fsum(max(0., wait-overhead) for wait in waits)
+                    exposures.append(exposure)
+                    sufficient = (samples[0]+exposure, *samples[1:])
                     slope = (1 / denominator if phase == "persist"
                              else (ts[-1]-ts[cut]) / elapsed / late_work)
                     # Setup and shape are sensitivity cases. Average work
                     # before exercising the option, not after the switch.
                     for work_left, loss in zip((fsum(pending)/len(pending), pending[-1]), losses):
-                        models.append((samples, 1., overhead, 1 + slope*work_left, loss[fallback]))
+                        models.append((sufficient, 1., overhead, 1 + slope*work_left, loss[fallback]))
         switch = min(o + max(0., (inc-o)/h) for _, _, o, h, inc in models)
         cap = _purchase_window(models, min(limit, switch))
         values = [_value(*m, cap, switch_on_finish=True) for m in models]
         net = [v["net_seconds"] - siblings for v in values]
         productive = not (cap > 0 and min(net) > 0)
+        probabilities = [v["switch_probability"] for v in values]
         acquisition = dict(model="MATCHED_LAUNCH_DURATION", fallback=fallback, candidate=arm,
+                           depth=depth, censored_launches=len(waits),
+                           censored_exposure_seconds=[min(exposures), max(exposures)],
+                           finish_probability_range=[min(probabilities), max(probabilities)],
                            launches=len(samples), sibling_seconds=siblings, cap_seconds=cap,
                            net_seconds_range=[min(net), max(net)], available_seconds=limit)
     return dict(model="frontier_option_v1", acquisition=acquisition, calibration="UNVERIFIED", decision=(
