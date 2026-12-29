@@ -181,3 +181,17 @@ def test_layer_evidence_survives_rounds_and_limits_work_before_pricing():
         _check_graph_bounds(sizes + [1], False, proof)
     with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_LAYER_BOUND"):
         _check_graph_bounds(sizes[:-1], True, proof)
+
+
+def test_live_last_frontier_pays_one_expansion_without_a_second_observation():
+    from multigpubfs.pilot_value import completion_retry
+    # Two observed unit inputs and one pending input. The reset posterior
+    # gives P(T <= 2) = 2/3 and the pooled one gives 1 - (2/4)^2.
+    def decide(wall, count=3):
+        return completion_retry([1,1,1], [0.,1.,2.], count, wall, 2., 0.,
+                                live=True, diameter_bound=2)
+    result = decide(3.)
+    assert result["decision"] == "EXTEND" and result["layer_scenarios"] == [1]
+    assert result["reuse_probability_range"] == [2/3, .75]
+    assert decide(3., 4) is None  # inconsistent reachable count at diameter
+    assert completion_retry([1,1,100], [0.,1.,2.], 102, 2., 2., 0., live=True) is None

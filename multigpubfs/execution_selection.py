@@ -4776,8 +4776,11 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                                             screening_cost=0., domain=live_domain)
                         evidence["live_screen"] = dict(candidate=candidate, observation_seconds=observe - now,
                                                        hard_seconds=phase_end - now)
-                if "live_budget" in launch_options and "certified_diameter_bound" in work_proof:
-                    launch_options["live_budget"]["diameter_bound"] = work_proof["certified_diameter_bound"]
+                if "live_budget" in launch_options:
+                    if "certified_layer_count" in work_proof:
+                        launch_options["live_budget"]["diameter_bound"] = work_proof["certified_layer_count"] - 1
+                    elif "certified_diameter_bound" in work_proof:
+                        launch_options["live_budget"]["diameter_bound"] = work_proof["certified_diameter_bound"]
                 try:
                     with profile_budget(phase_end), TemporaryDirectory(dir=directory, prefix=f"arm-{index}-") as arm:
                         report = launch(candidate, Path(arm) / "result", trial_depth, phase_end, **launch_options)

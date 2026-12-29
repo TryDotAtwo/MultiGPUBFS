@@ -769,12 +769,12 @@ def _boundary(low, high, lower):
             high = middle
 
 
-def _observed_paces(sizes, stamps, domain, wall):
+def _observed_paces(sizes, stamps, domain, wall, *, allow_last=False):
     """Use only committed input work. No likelihood for an unfinished layer."""
     if (not isinstance(sizes, (tuple, list)) or not isinstance(stamps, (tuple, list))
             or len(stamps) != len(sizes) or len(sizes) < 3
             or any(type(n) is not int or n <= 0 for n in sizes)
-            or type(domain) is not int or sum(sizes) >= domain
+            or type(domain) is not int or sum(sizes) > domain or (not allow_last and sum(sizes) == domain)
             or not all(type(t) in (int, float) and isfinite(t) and t >= 0 for t in stamps)
             or any(a > b for a, b in zip(stamps, stamps[1:]))
             or not isfinite(wall) or not 0 < stamps[-1] - stamps[0] <= wall):
@@ -809,7 +809,7 @@ def _observed_paces(sizes, stamps, domain, wall):
         early, late = (t / n for t, n in zip(times, work))
         for count, rate_sum in ((1, late), (2, early + late)):
             a, b = rate_sum * current, rate_sum * suffix
-            if not (a > 0 and b > 0 and isfinite(a + b)):
+            if not (a > 0 and (b > 0 or (allow_last and rest == 0)) and isfinite(a + b)):
                 return None
             paces.append(_Pace(count, a, b, name))
     return paces, dict(block_states=rows, block_layers=layers, block_seconds=times,
@@ -1277,7 +1277,7 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, 
     if (not isfinite(remaining) or remaining <= 0 or not isfinite(screening_cost)
             or screening_cost < 0 or (not live and not screening_cost)):
         return None
-    observed = _observed_paces(sizes, stamps, domain, wall)
+    observed = _observed_paces(sizes, stamps, domain, wall, allow_last=live)
     if not observed:
         return None
     paces, evidence = observed
@@ -1289,9 +1289,15 @@ def completion_retry(sizes, stamps, domain, wall, remaining, screening_cost, *, 
         unseen = domain - sum(sizes)
         ceiling = unseen + 1
         if diameter_bound is not None:
-            if type(diameter_bound) is not int or diameter_bound <= depth:
+            if (type(diameter_bound) is not int or diameter_bound < depth
+                    or (diameter_bound == depth and unseen)):
                 return None
             ceiling = min(ceiling, diameter_bound + 1 - depth)
+        # With every reachable state discovered the pending frontier
+        # still costs one commit. There is no later decision or suffix.
+        # _Pace.success with b=0 is exactly the one-block predictive CDF.
+        if unseen == 0:
+            observe = False
         plateau = (unseen + sizes[-1] - 1) // sizes[-1]
         paths = list(certified_input_layer_paths(sizes, domain - evidence["expanded"], ceiling))
         paths.append(min(ceiling, 1 + plateau))
