@@ -106,8 +106,26 @@ class IntegrationTests(unittest.TestCase):
         with open_session(gpus=2) as session, patch.object(session, "bfs", side_effect=self.traversal):
             self.graph.bfs(session=session, gpus=2, native_options=api.NativeOptions(devices=(2, 0)))
             self.assertEqual(session._local_devices, (2, 0))
+            self.assertEqual(session._devices, (2, 0))
             with self.assertRaisesRegex(ValueError, "DEVICE_ORDER_MISMATCH"):
                 self.graph.bfs(session=session, native_options=api.NativeOptions(devices=(0, 1)))
+
+    def test_unresolved_session_binds_request_before_discovery(self):
+        from multigpubfs import open_session
+
+        api.enable_native(recovery=False)
+        session = open_session()
+        with session, patch.object(session, "bfs", side_effect=self.traversal), patch.object(
+                session, "_native_runtime", side_effect=AssertionError("premature device discovery")):
+            self.graph.bfs(session=session, native_options=api.NativeOptions(devices=(3, 1)))
+            self.assertEqual(session._native_devices(None, {}), (3, 1))
+            self.assertEqual(session._devices, (3, 1))
+        with session, patch.object(session, "bfs", side_effect=self.traversal):
+            self.assertIsNone(session._devices)
+            self.graph.bfs(session=session, gpus=2)
+            self.assertEqual(session._gpus, 2)
+            self.assertIsNone(session._devices)
+        self.assertIsNone(session._gpus)
 
     def test_implicit_session_does_not_cross_threads(self):
         from concurrent.futures import ThreadPoolExecutor

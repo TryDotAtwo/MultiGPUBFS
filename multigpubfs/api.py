@@ -729,6 +729,7 @@ class BfsSession:
                 raise ValueError("INVALID_DEVICES")
         if tune not in ("auto", "off", "full"):
             raise ValueError("INVALID_TUNING_POLICY")
+        self._configured_placement = (gpus, devices)
         self._gpus = gpus
         self._devices = devices
         self._session_cluster = None
@@ -773,6 +774,7 @@ class BfsSession:
             scope, self._scope = self._scope, None
             self._pool = None
             self._local_devices = self._prepared_devices = None
+            self._gpus, self._devices = self._configured_placement
             self._packet_address = None
             self._csr_resident_active = False
             self._execution_profiles.clear()

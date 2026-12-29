@@ -187,14 +187,18 @@ def _search_session(graph, definition, options, output, session_options):
             order = None
         elif order is not None:
             count = len(order)
-        elif count is not None:
-            if devices is not None and len(devices) == count:
-                order = tuple(devices)
-                if (len(set(order)) != count or any(type(d) is not int or d < 0 for d in order)):
-                    raise ValueError("INVALID_DEVICES")
-        elif devices is not None or gpus is not None:
-            order = borrowed._native_devices(*borrowed._native_runtime())
+        elif devices is not None:
+            order = tuple(devices)
+            if (not order or any(type(d) is not int or d < 0 for d in order)
+                    or len(set(order)) != len(order)):
+                raise ValueError("INVALID_DEVICES")
+            if count is not None and count != len(order):
+                raise ValueError("CAYLEYPY_SESSION_DEVICE_ORDER_MISMATCH")
             count = len(order)
+        elif count is None and gpus is not None:
+            if type(gpus) is not int or gpus < 1:
+                raise ValueError("INVALID_GPU_COUNT")
+            count = gpus
         if devices is not None and tuple(devices) != order:
             raise ValueError("CAYLEYPY_SESSION_DEVICE_ORDER_MISMATCH")
         if gpus is not None and (type(gpus) is not int or gpus != count):
@@ -203,8 +207,13 @@ def _search_session(graph, definition, options, output, session_options):
             raise ValueError("CAYLEYPY_SESSION_TUNING_MISMATCH")
         if options.output_root is not None and Path(options.output_root).absolute() != borrowed._output_root.absolute():
             raise ValueError("CAYLEYPY_SESSION_OUTPUT_ROOT_MISMATCH")
-        if devices is not None and borrowed._devices is None and borrowed._local_devices is None:
-            borrowed._local_devices = order
+        if cluster is None and borrowed._devices is None:
+            if devices is not None:
+                # _local_devices is a movable placement seed. Only _devices
+                # binds both the registry and the live placement selector.
+                borrowed._devices = borrowed._local_devices = order
+            elif gpus is not None and borrowed._gpus is None:
+                borrowed._gpus = count
         scope = nullcontext(borrowed)
     with scope as session:
         result = session.bfs(definition, output=output, max_seconds=options.max_seconds, **session_options)
