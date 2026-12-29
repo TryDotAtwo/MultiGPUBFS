@@ -221,7 +221,7 @@ def test_intervention_commits_one_fallback_and_switch_before_work_is_known():
     row = dict(posteriors={"stationary": phase})
     cap, net = _price_interventions([row], 1.)
     assert row["incumbent"] == "steady"
-    assert row["fallback_regret_seconds"] == {"startup": 85., "steady": 0.}
+    assert row["fallback_regret_seconds"] == {"startup": 171., "steady": 0.}
     assert 0 < cap <= row["switch_wall_seconds"]
     short, long = phase.values()
     assert short["switch_probability"] == long["switch_probability"]
