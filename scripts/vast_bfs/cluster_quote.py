@@ -18,11 +18,19 @@ class OfferInventory:
         if path != "v0/bundles/" or method != "POST":
             raise ValueError("only offer search is supported")
         result = self.api.call(path, end, method, query)
-        if not result["offers"]:
+        print("CLUSTER_FILTER", len(result["offers"]), sum(bool(r.get("cluster_id")) for r in result["offers"]))
+        if not any(r.get("cluster_id") for r in result["offers"]):
             # Some API versions do not recognize null comparisons.
             result = self.api.call(path, end, method, dict(query, cluster_id={"gt": 0}))
-        if not result["offers"]:
-            result = self.api.call(path, end, method, {k: v for k, v in query.items() if k != "cluster_id"})
+            print("POSITIVE_IDS", len(result["offers"]), sum(bool(r.get("cluster_id")) for r in result["offers"]))
+        if not any(r.get("cluster_id") for r in result["offers"]):
+            # Do not let the cheapest unclustered hosts hide a feasible
+            # pair. Even ignoring disk and traffic no member can exceed
+            # the entire remaining budget by itself.
+            broad = {k: v for k, v in query.items() if k != "cluster_id"}
+            broad.update(order=[["cluster_id", "desc"], ["dph_total", "asc"]],
+                         dph_total={"lte": float(budget * 3600 / horizon)})
+            result = self.api.call(path, end, method, broad)
         rows = result["offers"]
         print("RAW", len(rows), "CLUSTER_IDS", sum(bool(r.get("cluster_id")) for r in rows),
               "DRIVER_API", sorted({str(r.get("cuda_max_good")) for r in rows}))
