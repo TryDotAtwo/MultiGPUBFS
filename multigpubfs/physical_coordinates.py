@@ -669,32 +669,54 @@ class TriangularOrbitCodec:
 
 
 def _invariant_pivot_chart(codec, order, budget):
-    """Seek an invariant projection without changing the stabilizer flag.
-
-    A pivot row e_i may absorb earlier nonpivot rows: its coefficient
-    on the next free orbit digit stays one. Require each row times
-    (M_g-I) to lie in the span of the already fixed projection rows.
-    Their pivot columns form the identity, so reduction modulo this
-    span is linear. Stream equations across labels, retaining only an
-    echelon basis. Free coefficients are set to zero. Failure to extend
-    this particular prefix does not prove that no other chart exists.
-    """
+    """Find a closed quotient while preserving the orbit digit decoder."""
     if all(action is not None for action in codec.projected_actions):
         return codec
+    # First try the cheaper triangular shear. Keep a successful certificate
+    # even if a different choice of free variables would not extend.
+    direct = _pivot_shear(codec, order, budget, triangular=True)
+    if direct is not None:
+        return direct
+
+    # The displacement columns of the stabilizer witnesses have distinct
+    # leading pivots. Complete them with omitted unit columns. In this frame
+    # every witness sends zero to exactly its own unit vector. A pivot row
+    # may now absorb ANY omitted digit without changing any witness shift.
+    n, p = len(order), codec.prime
+    columns = list(_identity(n))
+    for i, word in codec.witnesses:
+        columns[i] = tuple(row[-1] for row in word[:-1])
+    inv = tuple(zip(*columns))
+    q = _inverse(inv, p, budget)
+    frame = _conjugate_chart(codec, q, inv, budget)
+    return _pivot_shear(frame, order, budget, triangular=False) or codec
+
+
+def _pivot_shear(codec, order, budget, *, triangular):
+    """Require each pivot row times (M_g-I) to lie in the span of
+    earlier projection rows. Their pivot columns form the identity.
+    Failure to extend one prefix does not exclude other projections.
+    """
     p, n = codec.prime, len(order)
     axes = {i for i, _ in codec.witnesses}
     identity = _identity(n)
     rows = list(identity)
-    omitted, fixed = [], []
+    omitted = [] if triangular else [j for j in order if j not in axes]
+    fixed = []
     for i in order:
         if i not in axes:
-            omitted.append(i)
+            if triangular:
+                omitted.append(i)
             continue
         system = {}
+        # In the general frame also eliminate the current and later
+        # pivot columns. Otherwise a closed projection could still break
+        # the unit diagonal required by the sequential lift.
+        constraints = omitted if triangular else [j for j in order if j not in fixed]
         for matrix in codec.maps:
-            # For each omitted column j, residual of row k is
+            # For each constrained column j, residual of row k is
             # M[k,j] - I[k,j] - sum_h M[k,h] P[h,j].
-            for j in omitted:
+            for j in constraints:
                 budget.charge((len(omitted)+1)*(len(fixed)+1))
                 def coefficient(k):
                     return (matrix[k][j] - int(k == j)
@@ -724,6 +746,23 @@ def _invariant_pivot_chart(codec, order, budget):
     q = tuple(rows)
     inv = tuple(tuple((2*a-b) % p for a, b in zip(unit, row))
                 for unit, row in zip(identity, q))
+    result = _conjugate_chart(codec, q, inv, budget)
+    # Verify the induced action and the witness shifts in the final chart.
+    # Products and inverses of lower unitriangular maps preserve this flag.
+    for action in result.projected_actions:
+        if action is None:
+            return None
+        for j, row in enumerate(action[0]):
+            if row[j] != 1 or any(row[j+1:]):
+                return None
+    for j, (axis, word) in enumerate(result.witnesses):
+        if not word[axis][-1] or any(word[k][-1] for k in fixed[:j]):
+            return None
+    return result
+
+
+def _conjugate_chart(codec, q, inv, budget):
+    n, p = len(q), codec.prime
     def mul(a, b):
         return _product(a, b, p, budget)
 
@@ -731,13 +770,11 @@ def _invariant_pivot_chart(codec, order, budget):
         return tuple((*row, 0) for row in m) + ((0,)*n + (1,),)
 
     left, right = homogeneous(q), homogeneous(inv)
-    result = TriangularOrbitCodec(
+    return TriangularOrbitCodec(
         p, mul(q, codec.transform), mul(codec.inverse, inv),
         tuple((i, mul(mul(left, word), right)) for i, word in codec.witnesses),
         tuple(mul(mul(q, m), inv) for m in codec.maps),
         tuple(_apply(q, c, p) for c in codec.shifts))
-    # Recheck invariant closure on the conjugated maps themselves.
-    return result if all(a is not None for a in result.projected_actions) else codec
 
 
 def compile_partial_orbit(certificate, *, deadline=None, check=None):

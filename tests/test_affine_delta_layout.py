@@ -1098,23 +1098,27 @@ def test_fresh_basis_probe_updates_only_on_matched_launch():
 
 
 @pytest.mark.parametrize("p", [5, 7])
-def test_partial_orbit_invariant_projection_cancels_hidden_shear(p):
+@pytest.mark.parametrize("free_axis", [2, 3])
+def test_partial_orbit_invariant_projection_cancels_hidden_shear(p, free_axis):
     from multigpubfs.physical_coordinates import compile_partial_orbit
 
-    # The first three digits are x, binom(x,2), binom(x,3).
+    # Swapping the last two axes leaves the linear map unchanged.
     # A separate translation makes z free. In raw pivots (x,z),
     # z' needs the omitted second digit. z - binom(x,3) cancels it.
     shift = [[1,0,0,0], [1,1,0,0], [0,1,1,0], [0,1,0,1]]
     unit = [[int(i == j) for j in range(4)] for i in range(4)]
     cert = dict(domain_kind="invariant-affine-hull", prime=p, domain=p**4,
-                move_linear=[shift, unit, shift], move_deltas=[[1,0,0,0], [0,0,0,1], [1,0,0,0]])
+                move_linear=[shift, unit, shift], move_deltas=[[1,0,0,0], unit[free_axis], [1,0,0,0]])
     codec = compile_partial_orbit(cert)
     assert codec.domain == p*p
     assert all(action is not None for action in codec.projected_actions)
     for rank in range(codec.domain):
-        x, y, w, z = codec.decode(rank)
-        assert codec.encode((x, y, w, z)) == rank
+        state = codec.decode(rank)
+        x, y = state[:2]
+        w = state[5-free_axis]
+        assert codec.encode(state) == rank
         assert y == x*(x-1)//2 % p and w == x*(x-1)*(x-2)//6 % p
-        moved = ((x+1)%p, (y+x)%p, (w+y)%p, (z+y)%p)
+        moved = ((x+1)%p, (y+x)%p, (state[2]+y)%p, (state[3]+y)%p)
+        translated = tuple((v + (i == free_axis)) % p for i, v in enumerate(state))
         assert [codec.decode(codec.step(rank, j)) for j in range(3)] == [
-            moved, (x, y, w, (z+1)%p), moved]
+            moved, translated, moved]
