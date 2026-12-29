@@ -159,9 +159,8 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
             envs[key] = dict(envs['balanced_default'], MGBFS_EXPERIMENTAL_BITMAP='1')
             domains[key] = sum(reports[0]['layer_sizes'])
     inventory = [dict(hostname='node', physical_free_bytes=1000, cold_additional_reserve_bytes=0)] * 2
-    if compare == 'multi_node':
-        # Container names collide across two physical nodes.
-        inventory = [dict(row, owner_node_index=i) for i, row in enumerate(inventory)]
+    # Container names collide across two physical nodes.
+    rank_nodes = (0, 1) if compare == 'multi_node' else None
     launches = []
     broadcast = {}
 
@@ -203,7 +202,7 @@ def _select_counts(tmp_path, monkeypatch, preset, n, soft, resident, *, compare=
     monkeypatch.setattr(external_pilots, 'run_execution_trials', trials)
     choice = distributed_launch.profile_external_execution(
         graph, 'native', envs, preset, 'balanced_default', inventory, cluster,
-        clock.now + 110, dense_domains=domains, counts_output=output, soft_deadline_capable=soft,
+        clock.now + 110, rank_nodes=rank_nodes, dense_domains=domains, counts_output=output, soft_deadline_capable=soft,
         geometry_by_arm=dict.fromkeys(envs, (1, 64)),
     )
     return graph, output, choice, launches, broadcast

@@ -821,8 +821,6 @@ class Cluster:
                 probe["timeout"] = min(60, remaining)
             inventory_env = dict(env, MGBFS_EXPERIMENTAL_SEGMENTED24="1", MGBFS_GENERIC_HISTORY="hash")
             local = dict(self.inventory(native, inventory_env, self._local_device(), **probe), hostname=socket.gethostname())
-            if rank_nodes is not None:
-                local["owner_node_index"] = rank_nodes[rank]
             if admission_evidence is not None:
                 local["admission_evidence"] = admission_evidence
             before_put = time.perf_counter()
@@ -1012,7 +1010,7 @@ class Cluster:
                             raise RuntimeError("EXTERNAL_EXECUTION_CATALOG_MISMATCH")
                         if previous_put is not None:
                             from .distributed_launch import _execution_nodes
-                            nodes = _execution_nodes(inventory)
+                            nodes = _execution_nodes(inventory, rank_nodes)
                             remote_seconds = max((row["control_seconds"] for row, node in zip(votes, nodes)
                                                   if node != nodes[0]), default=0.0)
                         self.store.put(label, catalog.digest, deadline=catalog_control_deadline)
@@ -1481,7 +1479,7 @@ class Cluster:
                             dense_domains=dense_domains, dense_recipes=dense_recipes, candidates=candidates, excluded=excluded,
                             admitted_fallback=safe_fallback, local_probe=local_probe,
                             archive_directory=output.parent if save_all_states else None,
-                            remote_control_seconds=remote_control_seconds,
+                            remote_control_seconds=remote_control_seconds, rank_nodes=rank_nodes,
                             soft_deadline_capable=capabilities.get("graph_profile_soft_deadline_v1") is True,
                             owner_pin_capable=capabilities.get("graph_segmented_owner_pin_v1") is True,
                             **geometry_options,

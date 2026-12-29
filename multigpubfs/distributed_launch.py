@@ -611,16 +611,16 @@ def _remote_control_budget(control_seconds, remaining):
                 pair_fits=comparison < remaining)
 
 
-def _execution_nodes(inventory):
+def _execution_nodes(inventory, rank_nodes=None):
     """Prefer a complete boot identity partition to container names."""
-    nodes = tuple(row.get("owner_node_index") for row in inventory)
-    if all(type(node) is int and node >= 0 for node in nodes):
+    nodes = tuple(rank_nodes or ())
+    if len(nodes) == len(inventory) and all(type(node) is int and node >= 0 for node in nodes):
         return nodes
     return tuple(row.get("hostname") or None for row in inventory)
 
 
 def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipes, excluded,
-                              *, control_seconds=0.0, admission_candidate=None, remaining=None):
+                              *, control_seconds=0.0, admission_candidate=None, remaining=None, rank_nodes=None):
     """Amortize cold multi-node startup over one reference and a certified Push.
 
     Domain size and the compiled operator only affect order. All candidates
@@ -629,7 +629,7 @@ def _external_launch_schedule(inventory, candidates, dense_domains, dense_recipe
     from .execution_selection import (_balanced_coordinate_probe, _comparison_controls,
                                       admission_only_execution_eligible)
 
-    hosts = set(_execution_nodes(inventory)) - {None}
+    hosts = set(_execution_nodes(inventory, rank_nodes)) - {None}
     if len(hosts) < 2 or len(candidates) < 2:
         return None
     reference = next((key for key in candidates if admission_only_execution_eligible(key)), None)
@@ -920,7 +920,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                                *, dense_domains, dense_recipes=None, candidates=None, excluded=None,
                                admitted_fallback=False, local_probe=None, archive_directory=None,
                                geometry_by_arm=None, soft_deadline_capable=False, owner_pin_capable=False,
-                               remote_control_seconds=0.0, counts_output=None, archive_output=None, orbit_bounds=None):
+                               remote_control_seconds=0.0, rank_nodes=None, counts_output=None, archive_output=None, orbit_bounds=None):
     """Select one real external-rank launch recipe on an exact matched prefix."""
     from .execution_selection import (DORMANT_MIXED_PULL_STATUS, _compare_execution, _direct_counts_arm,
                                       _retain_fixed_capacity, check_hash_dedup_receipt, choose_execution,
@@ -1099,7 +1099,7 @@ def profile_external_execution(graph, native, environments, preset, fallback, in
                           and environments.get(fallback, {}).get('MGBFS_EXPERIMENTAL_SEGMENTED24') == '1')
                 schedule = _external_launch_schedule(
                     inventory, candidates, dense_domains or {}, dense_recipes or {}, excluded,
-                    control_seconds=remote_control_seconds, admission_candidate=fallback if verify else None,
+                    control_seconds=remote_control_seconds, rank_nodes=rank_nodes, admission_candidate=fallback if verify else None,
                     remaining=end - time.perf_counter(),
                 )
             admission_depth = (schedule or {}).get("admission_depth")
