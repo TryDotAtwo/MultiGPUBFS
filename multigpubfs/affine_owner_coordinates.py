@@ -203,10 +203,90 @@ def _cut_envelope(histograms, fiber):
     return tuple((d, n) for d, n in sorted(slopes.items(), reverse=True) if n)
 
 
+def _add_digit(target, source, step, start, length):
+    """Add the circular sum for digit values in [start, start + length).
+
+    The rank residues form gcd(step, world) cycles. A complete turn
+    contributes a constant, and the remainder is a sliding window.
+    """
+    from math import gcd
+
+    world = len(source)
+    cycles = gcd(step, world)
+    period = world // cycles
+    turns, tail = divmod(length, period)
+    for base in range(cycles):
+        total = turns * sum(source[(base + i*step) % world] for i in range(period)) if turns else 0
+        window = sum(source[(base - i*step) % world] for i in range(tail))
+        pos = base
+        for _ in range(period):
+            target[(pos + start*step) % world] += total + window
+            pos = (pos + step) % world
+            window += source[pos] - source[(pos - tail*step) % world]
+
+
+def _translation_routes(bias, p, world, budget):
+    """Joint counts of source residue and cyclic displacement, not independent marginals.
+
+    Each digit either wraps modulo p or does not. Within either range its
+    contribution to child minus parent is constant. O(digits * world**2)
+    time and O(world**2) space, independent of the number of vertices.
+    """
+    rows = {0: [1] + [0]*(world - 1)}
+    step = 1
+    for shift in bias:
+        updated = {}
+        for displacement, counts in rows.items():
+            budget.charge(world)
+            for start, length, delta in ((0, p-shift, shift), (p-shift, shift, shift-p)):
+                if length:
+                    dest = (displacement + step*delta) % world
+                    _add_digit(updated.setdefault(dest, [0]*world), counts, step, start, length)
+        rows = updated
+        step = step*p % world
+    return rows
+
+
+def _translation_measure(source, world, runs, nodes, budget):
+    whole, extra = divmod(source.domain, world)
+    sizes = [whole + (rank < extra) for rank in range(world)]
+    sent = [0]*world
+    outgoing = [0]*len(runs)
+    cuts = [Counter() for _ in sizes]
+    network = [Counter() for _ in sizes] if runs else []
+    labels = []
+    for bias in source.c:
+        rows = _translation_routes(bias, source.prime, world, budget)
+        cut = 0
+        for rank, count in enumerate(rows.get(0, [0]*world)):
+            budget.charge(len(rows))
+            crossing = sizes[rank] - count
+            # A translation is bijective. Arrivals and departures at a
+            # rank (or node) balance even for unequal fiber sizes.
+            sent[rank] += crossing
+            cuts[rank][crossing] += 1
+            cut += crossing
+            if runs:
+                node = nodes[rank]
+                remote = sum(row[rank] for delta, row in rows.items() if nodes[(rank+delta) % world] != node)
+                outgoing[node] += remote
+                network[rank][remote] += 1
+        labels.append(cut)
+    result = dict(cut_envelope=_cut_envelope(cuts, sizes), total=sum(sent),
+                  by_source=tuple(sent), by_destination=tuple(sent), by_label=tuple(labels),
+                  guaranteed_local_labels=labels.count(0), scope="FULL_COORDINATE_DOMAIN", exact=True)
+    if runs:
+        result["inter_node"] = dict(cut_envelope=_cut_envelope(network, sizes), total=sum(outgoing),
+                                    by_source=tuple(outgoing), by_destination=tuple(outgoing),
+                                    rank_runs=runs, scope="FULL_COORDINATE_DOMAIN", exact=True)
+    return result
+
+
 def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
     """Exact labeled cuts for low base-p digits, including singular maps.
 
-    At a fixed source rank, free high digits map uniformly onto one
+    For unequal owner sizes only translations are supported. For equal
+    sizes at a fixed source rank, free high digits map uniformly onto one
     coset of the high-to-low block image. Group destinations by their
     canonical residual modulo this image. Counting ranks in a coset per
     node avoids both vertex enumeration and a rank-pair table.
@@ -214,7 +294,7 @@ def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
     from .affine_interval_measure import _node_runs
 
     p = source.prime
-    if type(world) is not int or not 1 < world <= source.domain or source.domain % world:
+    if type(world) is not int or not 1 < world <= source.domain:
         raise ValueError("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED")
     budget = _Budget(None, deadline, None)
     k, power = 0, 1
@@ -226,6 +306,11 @@ def cyclic_measure(source, world, *, rank_nodes=None, deadline=None):
     for node, spans in enumerate(runs):
         for start, end in spans:
             nodes[start:end] = [node] * (end - start)
+    if source.domain % world:
+        identity = _identity(len(source.basis))
+        if any(matrix != identity for matrix in source.M):
+            raise ValueError("AFFINE_LAYOUT_OWNER_GEOMETRY_UNSUPPORTED")
+        return _translation_measure(source, world, runs, nodes, budget)
     digits = [tuple(rank // p**i % p for i in range(k)) for rank in range(world)]
     sent, received = [0]*world, [0]*world
     outgoing, incoming = [0]*len(runs), [0]*len(runs)

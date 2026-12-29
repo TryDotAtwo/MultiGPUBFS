@@ -7676,3 +7676,34 @@ def test_joint_basis_ownership_prices_only_compatible_prefixes(monkeypatch):
     assert not offer()["probe"]
     rows["peer"]["pilot_launch_mode"] = "resident"
     assert offer()["observations"] == ["control"] and offer()["probe"]
+
+
+@pytest.mark.parametrize("p,width,nodes", [(2, 4, (0, 1, 0)), (7, 2, (0, 1, 0, 2, 1)),
+                                         (11, 2, (0, 1, 1, 0))])
+def test_uneven_cyclic_translation_traffic(p, width, nodes):
+    from types import SimpleNamespace
+    from multigpubfs.affine_owner_coordinates import cyclic_measure
+
+    world = len(nodes)
+    identity = tuple(tuple(int(i == j) for i in range(width)) for j in range(width))
+    biases = ((0,)*width, (p-1,)*width, tuple(i % p for i in range(width)), (p-1,)*width)
+    chart = SimpleNamespace(domain=p**width, basis=identity, prime=p, M=(identity,)*len(biases), c=biases)
+    result = cyclic_measure(chart, world, rank_nodes=nodes)
+    sent, received, network = [0]*world, [0]*world, [0]*len(set(nodes))
+    labels = []
+    for bias in biases:
+        cut = 0
+        for x in range(chart.domain):
+            y = sum(((x // p**i + b) % p) * p**i for i, b in enumerate(bias))
+            a, b = x % world, y % world
+            cut += a != b
+            sent[a] += a != b
+            received[b] += a != b
+            network[nodes[a]] += nodes[a] != nodes[b]
+        labels.append(cut)
+    assert result["by_label"] == tuple(labels)
+    assert result["by_source"] == tuple(sent) and result["by_destination"] == tuple(received)
+    assert result["inter_node"]["by_source"] == result["inter_node"]["by_destination"] == tuple(network)
+    for scope in result, result["inter_node"]:
+        assert sum(n for _, n in scope["cut_envelope"]) == chart.domain
+        assert sum(d*n for d, n in scope["cut_envelope"]) == scope["total"]
