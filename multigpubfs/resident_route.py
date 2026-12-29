@@ -862,9 +862,20 @@ def continuation_cost(before, after, sizes, domain, clock_error):
     average = share * early + (1 - share) * late
     error = share * early_err + (1 - share) * late_err
     replay = walls[0] - walls[1]
-    # Work is unknown. Check the endpoints of its interval since predicted
-    # saving is affine in work. The full box is only an upper bound.
+    # A changed producer or basis preserves the reachable orbit. Only
+    # without that proof do we need both endpoints of the affine forecast.
     remaining = [sizes[-1], domain - sum(sizes[:-1])]
+    exact = None
+    for row in (before, after):
+        count = row.get("certified_reachable_states")
+        if count is None:
+            continue
+        if (type(count) is not int or not sum(sizes) <= count <= domain
+                or exact is not None and exact != count):
+            raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
+        exact = count
+    if exact is not None:
+        remaining = [exact - sum(sizes[:-1])]
     scenarios = {}
     for model, rate, err in (("paired", average, error), ("reset", late, late_err)):
         scenarios[model] = dict(seconds_saved_per_parent=rate,

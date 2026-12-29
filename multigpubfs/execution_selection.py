@@ -7937,6 +7937,7 @@ def _price_resident_cohorts(graph, launch, options, deadline, selected, evidence
             reference_prefix=evidence["cpu_prefix"], capture_counts=options.get("capture_counts"),
             portfolio_domain_floor=domain, reference_storage=options["reference_storage"],
             capacity_screen=True, hash_stop_supported=True, route_batch=target,
+            inherited_bounds=evidence.get("graph_bounds"),
         )
         measured.update(row["candidate"] for row in other["attempts"])
         decision = _cohort_comparison(evidence, other, offer, record)

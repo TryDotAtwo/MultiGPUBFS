@@ -7740,6 +7740,17 @@ def test_matched_route_can_widen_only_the_unsaturated_source():
     assert compare((3, 8))[0] == "ROUTE_RECEIPT_UNAVAILABLE"
     assert compare((4, 8), (0., 1., 4., 8.))[0] == "UNCONFIRMED_PHASE_GAIN"
 
+    # A slower restart pays back on a proved orbit, but not necessarily
+    # if only the pending frontier remains. Never infer this from capacity.
+    costly = cohort(16, (4, 8), [0., 1., 2., 3.5])
+    costly["attempts"][0]["wall_seconds"] = 10.
+    assert _cohort_comparison(original, costly, offer, {}) == "UNCONFIRMED_PHASE_GAIN"
+    original["attempts"][0]["certified_reachable_states"] = 120
+    assert _cohort_comparison(original, costly, offer, {}) == "PROJECTED_MATCHED_CONTINUATION"
+    costly["attempts"][0]["certified_reachable_states"] = 121
+    with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_REACHABILITY"):
+        _cohort_comparison(original, costly, offer, {})
+
 
 @pytest.mark.parametrize("capacity", [47, 100])
 def test_resident_offer_inverts_actual_admission_before_pricing(capacity):
