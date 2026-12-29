@@ -1024,3 +1024,34 @@ def test_factored_shears_match_labeled_routes_after_permuting_outputs(p, world):
         network[nodes[src]] += nodes[src] != nodes[dest]
     assert result["by_source"] == result["by_destination"] == tuple(sent)
     assert result["inter_node"]["by_source"] == result["inter_node"]["by_destination"] == tuple(network)
+
+
+def test_fresh_basis_probe_updates_only_on_matched_launch():
+    from multigpubfs.execution_selection import _basis_replay_value
+
+    peer = "ranked_dense_affine_matrix_layout_binary"
+    control = policy.DENSE_LAYOUT_CONTROLS[peer]
+    target = "unmeasured"
+    proposal = dict(construction="basis")
+    recipe = dict(generation="direct", coordinate_proposal=proposal, logical_owners=[0, 1])
+    recipes = dict.fromkeys((control, peer, target), recipe)
+    times = [0., 1., 11., 111., 1111.]
+    row = dict(scope="MATCHED_PREFIX", reason="PROFILE_LAYER_LIMIT", layer_sizes=[1, 10, 100, 1000, 10000],
+               rank_geometry=[1, 1], admitted_batches=[1, 1], admitted_queue_capacities=[8, 8],
+               pilot_launch_mode="fresh")
+    base = dict(candidate=control, **row, native_seconds=1111., wall_seconds=1112.,
+                cyclic_phase_rank=dict(certificate={"domain": 2**21}, generation="compact-mixed"))
+    changed = dict(candidate=peer, **row, native_seconds=111100., wall_seconds=111103.,
+                   cyclic_phase_rank=dict(certificate={"layout": {"canonical": {"domain": 2**21}}},
+                                          generation="compact-mixed"))
+
+    def price():
+        return _basis_replay_value(target, control, proposal, {control: base, peer: changed},
+                                   {control: times, peer: [100*t for t in times]},
+                                   dict.fromkeys(recipes, 2**21), 1e6, recipes=recipes)
+
+    priced = price()
+    assert not priced["probe"] and priced["observed"]["matched_siblings"] == 1
+    changed["admitted_queue_capacities"] = [8, 9]
+    isolated = price()
+    assert isolated["probe"] and isolated["observed"]["matched_siblings"] == 0

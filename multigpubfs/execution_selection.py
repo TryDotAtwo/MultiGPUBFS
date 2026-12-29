@@ -7296,12 +7296,49 @@ def _basis_replay_value(key, control, proposal, rows, stamps, domains, budget, *
                     assumption="JOINT_BASIS_OWNER_EXCHANGEABLE_EFFECTIVE_RATE", replay_cut_bounds=bounds)
     from .pilot_value import layout_probe_value
 
+    # A fresh process still has access to committed sibling measurements.
+    # Reuse the canonical comparison, including losing timings, but never
+    # promote a rejected timing to the incumbent or transfer across routes.
+    recipes = recipes or {}
+    recipe = recipes.get(key) or {}
+    evidence = dict(dense_plan_recipes=recipes, candidates=tuple(recipes))
+    siblings = []
+    incumbent = control
+    for other, row in rows.items():
+        peer = recipes.get(other) or {}
+        if (other in (control, key) or DENSE_LAYOUT_CONTROLS.get(other) != control
+                or domains.get(other) != domain or not recipe or not peer
+                or not (peer.get("coordinate_proposal") or {}).get("construction")
+                or peer["coordinate_proposal"].get("owner_reassignment_possible")
+                or any(peer.get(k) != recipe.get(k) for k in (
+                    "generation", "frontier_bits", "route_geometry", "logical_owners",
+                    "owner_layout", "expansion_policy"))
+                or not anchor.get("rank_geometry") or not anchor.get("admitted_queue_capacities")
+                or not anchor.get("pilot_launch_mode") or not _matched_rank_geometry(row, anchor)
+                or any(row.get(k) != anchor.get(k) for k in (
+                    "scope", "reason", "layer_sizes", "pilot_launch_mode",
+                    "pilot_communicator_reused_by_rank", "admitted_batches"))
+                or row.get("comparison_excluded") not in (None, "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING")
+                or any(row.get(k) for k in ("reused_full_pilot", "capacity_stop", "external_trial_failure", "admission"))
+                or not _seconds(row.get("wall_seconds")) or not stamps.get(other)
+                or len(stamps[other]) != len(stamps[control])
+                or row.get("candidate") != other or anchor.get("candidate") != control):
+            continue
+        match = _coordinate_layout_comparison(row, anchor, evidence, stamps)
+        if not isinstance(match, dict) and match != "CANONICAL_FASTER_OR_CONTRADICTORY_TIMING":
+            continue
+        siblings.append((stamps[other], row["wall_seconds"]))
+        if (isinstance(match, dict) and not row.get("comparison_excluded")
+                and stamps[other][-1] - stamps[other][0] < stamps[incumbent][-1] - stamps[incumbent][0]
+                and stamps[other][-1] - stamps[other][0] <= row["wall_seconds"]):
+            incumbent = other
     price = layout_probe_value(anchor.get("layer_sizes"), stamps[control], domain,
-                               anchor["wall_seconds"], budget, proofs=(anchor,))
+                               anchor["wall_seconds"], budget, proofs=(anchor,), siblings=siblings,
+                               incumbent_stamps=stamps[incumbent] if incumbent != control else None)
     if not price.get("posteriors"):
         return None
     return dict(price, control=control, construction=proposal["construction"],
-                assumption="SAME_OWNER_EXCHANGEABLE_EFFECTIVE_RATE", calibration="UNVERIFIED")
+                assumption="SAME_OWNER_EXCHANGEABLE_EFFECTIVE_RATE", incumbent=incumbent, calibration="UNVERIFIED")
 
 
 def _binary_pull_cohort(candidates, domains, recipes, seconds, excluded):
