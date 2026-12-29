@@ -279,6 +279,48 @@ class Retention(unittest.TestCase):
         assert decide(ready, 0, 2*POLL, 3*POLL, 1, 0)["action"] == "keep"
         assert decide(ready, 0, POLL, 3*POLL, 1, 0)["action"] == "release"
 
+    def test_phase_change_prices_only_future_wait(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from pathlib import Path
+        import io
+        import retention as r
+        def replace(obj, name, value):
+            change = patch.object(obj, name, value)
+            self.addCleanup(change.stop)
+            change.start()
+        tick = r.POLL
+        now = [0]
+        replace(r, "time", SimpleNamespace(time=lambda: now[0],
+                            sleep=lambda delta: now.__setitem__(0, now[0]+delta)))
+        replace(r, "seconds", lambda end: end-now[0])
+        class Archive:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def extractfile(self, name):
+                return io.BytesIO(b'{"dependency_seconds":0,"input_seconds":0}')
+        replace(r.tarfile, "open", lambda *args: Archive())
+        replace(r, "pending", lambda *args: (1, now[0], [(tick, True)], 1))
+        class Runs:
+            def call(self, path, deadline):
+                assert now[0] < deadline
+                return dict(status="completed" if now[0] == 2*tick else "in_progress",
+                            conclusion="success")
+        live = dict(provision_seconds=1.5*tick, storage_cost=0, dph_total=1)
+        assert r.wait_ready(Runs(), {"seconds":tick}, Path("."), live, 4*tick)
+        assert now[0] == 2*tick
+        now[0] = 0
+        assert not r.wait_ready(Runs(), {"seconds":tick}, Path("."), live, 2.5*tick)
+        assert now[0] == tick
+
+
+    def test_failure_contributes_mass_without_order_veto(self):
+        from retention import decide, POLL
+        rows = [(POLL, True), (POLL, False)]
+        for history in (rows, rows[::-1]):
+            assert decide(history, 0, 2*POLL, 3*POLL, 1, 0)["action"] == "keep"
+            assert decide(history, 0, 2*POLL, 2*POLL, 1, 0)["action"] == "release"
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         exercise(sys.argv[1])
