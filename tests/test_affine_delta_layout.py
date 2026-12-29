@@ -937,3 +937,46 @@ def test_replay_volume_does_not_overrule_a_peak_tradeoff():
 
     a, b, c, d = offer(10, 8, 7), offer(11, 6, 7), offer(11, 8, 6), offer(11, 8, 7)
     assert _prefer_replay_bounds([a, b, c, d]) == [a, b, c]
+
+
+def test_cold_counts_launch_uses_only_a_certified_full_box_cut():
+    from time import monotonic
+    from multigpubfs import execution_selection as selection
+
+    p = 11
+    moves = [([1, 0, a, 0, 1, b, 0, 0, 1], p) for a, b in ((1, 0), (0, 1), (0, -1))]
+    graph = GraphDefinition.matrix(3, 1, moves, [0, 0, 1])
+    arms = _catalog(graph, 2, features=dict.fromkeys((
+        policy.BITMAP_AFFINE_INTERVAL_LAYOUT_ABI, policy.BITMAP_AFFINE_INTERVAL_ABI,
+        policy.BITMAP_MIXED_INTERVAL_ABI, policy.BITMAP_AFFINE_CYCLIC_LAYOUT_ABI), True))
+    recipes = {key: arm.recipe.evidence() for key, arm in arms.items()}
+    domains = {key: arm.rank_domain for key, arm in arms.items()}
+    keys = ("current", *arms)
+
+    class FirstLaunch(Exception):
+        pass
+
+    def launch(key, target, depth, end, **kwargs):
+        raise FirstLaunch(key)
+
+    launch.soft_capacity_checkpoint = True
+
+    def opener(count):
+        with pytest.raises(FirstLaunch) as attempt:
+            selection.choose_execution(
+                graph, keys, "balanced", monotonic()+60, launch, dense_domains=domains, dense_recipes=recipes,
+                reference_prefix=dict(layer_sizes=[1], stop="LIMIT"),
+                reference_storage=dict(optimistic_rows=p, minimum_bytes_per_row=1, total_bytes_by_rank=[5, 6]),
+                orbit_bounds=dict(graph_digest=graph.digest(), certified_reachable_states=count) if count else None,
+                capture_counts=lambda *_: False, retained_counts=lambda *_: False, hash_stop_supported=True)
+        return attempt.value.args[0]
+
+    baseline = opener(None)
+    assert selection._direct_counts_arm(baseline)
+    selected = opener(p*p)
+    assert selected in selection.DENSE_LAYOUT_CONTROLS, (baseline, selected, list(arms))
+    interval = selection.DENSE_LAYOUT_CONTROLS[selected]
+    assert selection.DENSE_LAYOUT_CONTROLS[interval] == baseline
+    bounds = recipes[interval]["coordinate_proposal"]["bounds"]
+    measure = recipes[selected]["coordinate_proposal"]["basis_proof"]["proposed_measure"]
+    assert max(*measure["by_source"], *measure["by_destination"]) * 2 < bounds["cyclic_crossings_lower"]

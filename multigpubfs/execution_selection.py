@@ -1880,6 +1880,64 @@ def _completed_reference_result(selection, expected):
                 trial.get("external_trial"), evidence=trial))
 
 
+def _cold_cut_opening(reference, order, recipes, domains, controls, reachable, cost_groups=None):
+    """Order an already funded counts launch, without a throughput prior.
+
+    For a full labelled stencil, at least one sender and one receiver
+    bear ceil(crossings/world). The same argument holds for every
+    nonnegative combination of send and receive prices by averaging.
+    This does not predict active frontiers or physical packet timings.
+    """
+    from fractions import Fraction
+
+    base = recipes.get(reference) or {}
+    owners = base.get("logical_owners") or ()
+    world = len(owners)
+    if world < 2 or type(reachable) is not int or domains.get(reference) != reachable:
+        return None
+    choices = []
+    for key in order:
+        recipe = recipes.get(key) or {}
+        parent = DENSE_LAYOUT_CONTROLS.get(key)
+        if (not parent or not recipe.get("coordinate_request_digest")
+                or recipe.get("owner_layout") != "mixed-rank-interval"
+                or recipe.get("generation") != "direct"
+                or recipe.get("expansion_policy", "push") != "push"
+                or _comparison_group(key, controls) != (reference, parent, key)
+                or any(domains.get(k) != reachable for k in (key, parent))
+                or any(recipe.get(k) != base.get(k) for k in (
+                    "logical_owners", "route_geometry", "frontier_bits"))
+                or cost_groups and (reference not in cost_groups or cost_groups.get(key) != cost_groups[reference])):
+            continue
+        control = recipes.get(parent) or {}
+        bounds = (control.get("coordinate_proposal") or {}).get("bounds") or {}
+        proposal = recipe.get("coordinate_proposal") or {}
+        measure = (proposal.get("basis_proof") or {}).get("proposed_measure") or {}
+        lower = bounds.get("cyclic_crossings_lower")
+        if (bounds.get("domain") != reachable or bounds.get("world") != world
+                or type(lower) is not int or lower <= 0
+                or bounds.get("scope") != "FULL_COORDINATE_DOMAIN"
+                or bounds.get("cyclic_node_crossings_lower") is not None
+                or measure.get("inter_node") or measure.get("exact") is not True
+                or measure.get("scope") != "FULL_COORDINATE_DOMAIN"
+                or proposal.get("labelled_arcs") != bounds.get("labelled_arcs")):
+            continue
+        total = measure.get("total")
+        loads = (measure.get("by_source"), measure.get("by_destination"))
+        if (type(total) is not int or not 0 <= total < lower or any(
+                not v or len(v) != world or sum(v) != total or min(v) < 0 for v in loads)):
+            continue
+        peak = max(map(max, loads))
+        # Use the unrounded average for mixed directional prices.
+        ratio = Fraction(peak * world, lower)
+        if ratio >= 1:
+            continue
+        choices.append((ratio, total, dict(candidate=key, control=parent, reference=reference,
+                                          cyclic_lower=lower, interval_total=total, interval_peak=peak,
+                                          scope="FULL_COORDINATE_DOMAIN", speed_status="UNVERIFIED")))
+    return min(choices, key=lambda item: item[:2])[2] if choices else None
+
+
 def _first_layout_pair(candidates, recipes, domains, floor, *, reference=None, cost_groups=None):
     """Prefer an admitted direct comparison on the smallest certified domain."""
     if type(floor) is not int or floor < 1:
@@ -4093,8 +4151,25 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             storage_probe = proposed
             order = [proposed, *(key for key in order if key != proposed)]
             evidence["hash_storage_probe"] = proposed
+    cut_opening = None
     if storage_probe and preset == "balanced":
         order = list(order)
+        if (ready_counts is not None and adaptive_cold_screen and hash_stop_supported
+                and getattr(launch, "soft_capacity_checkpoint", False) is True
+                and not completed_pilots and not fixed_trial and route_batch is None
+                and not wave_budgets and not owner_screen):
+            cut_opening = _cold_cut_opening(
+                storage_probe, order, recipes, product_domains,
+                _comparison_controls(candidates, excluded=excluded),
+                work_proof.get("certified_reachable_states"), getattr(launch, "cost_groups", None))
+            if cut_opening:
+                # Only a validated, privately held complete result may
+                # bypass the matched controls. Keep both on the live tail.
+                key = cut_opening["candidate"]
+                order = [key, *(k for k in order if k != key)]
+                evidence["cold_cut_opening"] = cut_opening
+                evidence.pop("first_direct_probe", None)
+                direct_first = False
     if pressure_screen:
         # Compare one admitted orbit with the reference and the bitmap
         # before spending a launch on another width of the same arena.
@@ -4205,7 +4280,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     evidence["placement_reference"] = dict(previous=base, anchor=anchor, peer=peer)
                     base = anchor
             forecast = None
-            probing_storage = candidate == storage_probe and (not index or "capacity_replans" in evidence)
+            probing_storage = candidate == storage_probe and (
+                not index or "capacity_replans" in evidence or cut_opening is not None and index == 1)
             if route_batch is not None and (not storage_probe or (index and resident_control is None)):
                 # This replay owns only the measured prefix and its dependent control.
                 # A refusal never opens a second general screening round.
@@ -4455,6 +4531,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     phase_end = min(deadline, now + offer)
                     attempt["budget_seconds"] = max(0., phase_end - now)
                 trial_depth = depth
+                if not index and cut_opening:
+                    trial_depth = _PILOT_DEPTH
+                    attempt.update(capacity_depth=trial_depth, capacity_checkpoint="FULL_STENCIL_CUT_OPENING")
                 # Once the reference hit a real allocation/series stop, a
                 # timing race against it cannot establish a slowdown bound.
                 # Ask a standalone direct arena to cross that boundary once.
