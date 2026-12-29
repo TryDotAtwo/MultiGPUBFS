@@ -8,6 +8,7 @@ permissions:
 jobs:
   quote:
     if: github.repository == 'TryDotAtwo/MultiGPUBFS' && github.actor == github.repository_owner
+    environment: bfs-remote
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -15,6 +16,6 @@ jobs:
           persist-credentials: false
       - name: Read current joint offer prices only
         env:
-          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY || secrets.VASTAI_API_KEY || secrets.VAST_AI_API_KEY }}
           PYTHONPATH: multigpubfs
         run: python3 scripts/vast_bfs/cluster_quote.py
