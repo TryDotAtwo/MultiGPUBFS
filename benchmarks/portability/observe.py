@@ -301,7 +301,7 @@ def record(path, row, checkpoint=None):
         # One child per case, serialized by the worker. Keep the last
         # committed JSON available even if the guest kills the worker.
         cases = json.loads(checkpoint.read_text())
-        cases[row["case"]].update(json.loads(path.read_text()))
+        cases[row.get("observation_id", row["case"])].update(json.loads(path.read_text()))
         record(checkpoint, cases)
 
 
@@ -489,6 +489,7 @@ def measure(args):
     requested = None if getattr(args, "auto_count", False) else args.devices
     session_args = {} if requested is None else {"gpus": requested}
     observation = dict(status="INTERRUPTED", stage="activation", case=args.case, gpus=args.devices,
+                       observation_id=getattr(args, "observation_id", None) or args.case,
                        requested_gpus=requested,
                        seconds=args.seconds, preset="balanced", tune="auto", entry_point="CayleyGraph.bfs",
                        observe_started_unix_ns=epoch)
@@ -660,6 +661,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     parser = ArgumentParser()
     parser.add_argument("--case", choices=PROBLEMS, required=True)
+    parser.add_argument("--observation-id")
     parser.add_argument("--auto-count", action="store_true")
     parser.add_argument("--devices", type=int, required=True)
     parser.add_argument("--seconds", type=int, required=True)

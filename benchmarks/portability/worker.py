@@ -80,7 +80,7 @@ def monitor(stream, samples):
 def experiment(name, row, end):
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / "observation.json"
-        args = [sys.executable, "observe.py", "--case", name, "--devices", str(row["gpus"]),
+        args = [sys.executable, "observe.py", "--case", row["case"], "--observation-id", name, "--devices", str(row["gpus"]),
                 "--seconds", str(CONFIG["seconds"]), "--output", tmp, "--checkpoint", str(OUT / "comparison.json")]
         env = os.environ.copy()
         if CONFIG.get("auto_count"):
@@ -143,7 +143,8 @@ def main(mode, end):
     stage = "hardware"
     started = time.time()
     cases = list(CONFIG["cases"])
-    result = {case: dict(case=case, gpus=CONFIG["stand"]["gpus"], status="INTERRUPTED") for case in cases}
+    plan = CONFIG.get("case_plan") or {k: dict(case=k, gpus=CONFIG["stand"]["gpus"]) for k in cases}
+    result = {k: dict(**plan[k], observation_id=k, status="INTERRUPTED") for k in cases}
     machine = {}
     try:
         record("comparison", result)

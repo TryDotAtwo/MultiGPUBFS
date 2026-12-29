@@ -25,6 +25,24 @@ from observe import PROBLEMS
 TICKET = ".github/bfs-portability.json"
 
 
+def case_plan(req):
+    """One ordered list of requested observations, never a Cartesian sweep."""
+    plan = {}
+    for key in req["cases"]:
+        name, sep, width = key.partition("@")
+        if name not in PROBLEMS or (sep and (not width.isascii() or not width.isdecimal())):
+            raise ValueError("invalid portability case")
+        count = int(width) if sep else req["gpus"]
+        if not 1 <= count <= req["gpus"] or (sep and str(count) != width):
+            raise ValueError("invalid visible GPU count")
+        if sep and req.get("auto_count") is not True:
+            raise ValueError("a visibility experiment requires automatic GPU selection")
+        plan[key] = dict(case=name, gpus=count)
+    if len({(v["case"], v["gpus"]) for v in plan.values()}) != len(req["cases"]):
+        raise ValueError("duplicate portability observation")
+    return plan
+
+
 def authorize(env, event, req, parent, changes):
     if (env["GITHUB_REPOSITORY"] != REPO or env["GITHUB_REF"] != BRANCH
             or env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_RUN_ATTEMPT"] != "1"
@@ -42,8 +60,8 @@ def authorize(env, event, req, parent, changes):
     if run is not None and (type(run) is not int or run <= 0 or req["tag"] != f"native-runtime-actions-{run}"):
         raise ValueError("invalid package run")
     if (not isinstance(cases, list) or not cases or len(cases) != len(set(cases))
-            or not set(cases) <= PROBLEMS.keys()
             or any(type(req[k]) is not int or req[k] <= 0 for k in ("gpus", "seconds", "lease_seconds"))
+            or not case_plan(req)
             or not PROVISION + FETCH + req["seconds"]*len(cases) <= req["lease_seconds"] <= LEASE_SECONDS
             or not 0 < number(req["allocation_usd"]) <= number(req["available_usd"]) <= 30
             or not re.fullmatch(r"[0-9a-f]{40}", req["source"])
@@ -109,7 +127,7 @@ def prepare(dest):
     if type(req.get("auto_count", False)) is not bool:
         raise ValueError("invalid GPU count selection mode")
     manifest = dict(auto_count=req.get("auto_count", False), source=req["source"], wheel_sha256=req["wheel_sha256"], tag=tag,
-                    observer=env["GITHUB_SHA"], cases=req["cases"], stand=stand,
+                    observer=env["GITHUB_SHA"], cases=req["cases"], case_plan=case_plan(req), stand=stand,
                     seconds=req["seconds"], image=image(), workload="portability",
                     driver_minimum=index["driver_minimum"])
     # A native cubin can run with CUDA minor compatibility. A deployment
