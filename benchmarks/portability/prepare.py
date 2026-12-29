@@ -29,7 +29,7 @@ def case_plan(req):
     """One ordered list of requested observations, never a Cartesian sweep."""
     plan = {}
     for key in req["cases"]:
-        name, sep, width = key.partition(":")
+        name, sep, width = key.removesuffix(":next").partition(":")
         if name not in PROBLEMS or (sep and (not width.isascii() or not width.isdecimal())):
             raise ValueError("invalid portability case")
         count = int(width) if sep else req["gpus"]
@@ -37,9 +37,13 @@ def case_plan(req):
             raise ValueError("invalid visible GPU count")
         if sep and req.get("auto_count") is not True:
             raise ValueError("a visibility experiment requires automatic GPU selection")
-        plan[key] = dict(case=name, gpus=count)
-    if len({(v["case"], v["gpus"]) for v in plan.values()}) != len(req["cases"]):
+        plan[key] = dict(case=name, gpus=count, revision="next" if key.endswith(":next") else "base")
+    if len({(v["case"], v["gpus"], v["revision"]) for v in plan.values()}) != len(req["cases"]):
         raise ValueError("duplicate portability observation")
+    revisions = list(dict.fromkeys(row["revision"] for row in plan.values()))
+    expected = ["base", "next"] if "next_revision" in req else ["base"]
+    if revisions != expected or [r["revision"] for r in plan.values()] != sorted(r["revision"] for r in plan.values()):
+        raise ValueError("group compatible cases by revision")
     return plan
 
 
@@ -72,14 +76,7 @@ def authorize(env, event, req, parent, changes):
         raise ValueError("invalid workload or budget")
 
 
-def prepare(dest):
-    env = os.environ
-    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
-    req = json.loads(Path(TICKET).read_text())
-    parent = subprocess.check_output(["git", "rev-parse", "HEAD^"], text=True).strip()
-    changes = subprocess.check_output(["git", "diff", "--name-only", "HEAD^", "HEAD"], text=True)
-    authorize(env, event, req, parent, changes.splitlines())
-    dest.mkdir(parents=True, exist_ok=True)
+def verified_wheel(req, dest):
     tag, wheel = req["tag"], req["wheel"]
     if req.get("package_run") is not None:
         run = str(req["package_run"])
@@ -120,6 +117,19 @@ def prepare(dest):
     if index["id"] != tag:
         raise ValueError("mismatched release")
     build = index["components"][index["production"]["universal"]]["build"]
+    return raw, index, build
+
+
+def prepare(dest):
+    env = os.environ
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+    req = json.loads(Path(TICKET).read_text())
+    parent = subprocess.check_output(["git", "rev-parse", "HEAD^"], text=True).strip()
+    changes = subprocess.check_output(["git", "diff", "--name-only", "HEAD^", "HEAD"], text=True)
+    authorize(env, event, req, parent, changes.splitlines())
+    dest.mkdir(parents=True, exist_ok=True)
+    tag, wheel = req["tag"], req["wheel"]
+    raw, index, build = verified_wheel(req, dest)
     stand = dict(gpus=req["gpus"], cubins=build["architectures"], ptx=build["ptx_architectures"],
                  jit_minimum=toolkit_driver_api(build["cuda_toolkit"]), allowed_sm=req.get("allowed_sm"))
     if req.get("allow_subset") is True:
@@ -153,6 +163,22 @@ def prepare(dest):
         for name in ("worker.py", "observe.py"):
             tar.add(HERE / name, arcname=name, recursive=False)
         blobs = {wheel: raw}
+        if "next_revision" in req:
+            from wheel_delta import encode
+            item = req["next_revision"]
+            if (not req.get("package_run") or "consumer" in req or type(item.get("package_run")) is not int
+                    or item["package_run"] <= 0 or item["tag"] != f'native-runtime-actions-{item["package_run"]}'
+                    or not re.fullmatch(r"multigpubfs-[0-9a-z.]+-py3-none-linux_x86_64\.whl", item["wheel"])
+                    or item["wheel"] == wheel or not re.fullmatch("[0-9a-f]{40}", item["source"])):
+                raise ValueError("invalid next revision")
+            other, _, other_build = verified_wheel(item, dest / "next")
+            if other_build["cuda_toolkit"] != build["cuda_toolkit"]:
+                raise ValueError("incompatible runtime")
+            blobs["update.delta"] = encode(raw, other)
+            tar.add(HERE / "wheel_delta.py", arcname="wheel_delta.py", recursive=False)
+            manifest["next_revision"] = {k: item[k] for k in ("source", "wheel", "wheel_sha256", "package_run")}
+            manifest["next_revision"]["transfer_bytes"] = len(blobs["update.delta"])
+            print("REVISION_DELTA", len(blobs["update.delta"]), len(other))
         if "consumer" in req:
             consumer = req["consumer"]
             if type(consumer["run"]) is not int or consumer["run"] <= 0:

@@ -112,7 +112,7 @@ def write_evidence(raw, output, mode, binding):
         if set(records) != {"status.json", "source.json", "hardware.json", "comparison.json"}:
             raise ValueError("unexpected portability payload")
         source = json.loads(records["source.json"])
-        if any(source.get(k) != binding.get(k) for k in ("source", "cases", "case_plan", "stand", "wheel_sha256", "seconds")):
+        if any(source.get(k) != binding.get(k) for k in ("source", "cases", "case_plan", "next_revision", "stand", "wheel_sha256", "seconds")):
             raise ValueError("wrong installation or workload")
         manifest = json.loads(records["comparison.json"])
         plan = binding.get("case_plan") or {
@@ -120,6 +120,9 @@ def write_evidence(raw, output, mode, binding):
         if set(manifest) != set(binding["cases"]) or set(plan) != set(manifest) or any(
                 row.get("case") != plan[name]["case"] or row.get("gpus") != plan[name]["gpus"]
                 or row.get("observation_id", row.get("case")) != name
+                or ("next_revision" in binding and row.get("status") in ("COMPLETE", "INCOMPLETE") and
+                    any(row.get(k) != (binding["next_revision"] if plan[name]["revision"] == "next"
+                                       else binding)[k] for k in ("source", "wheel_sha256")))
                 or row.get("status") not in ("COMPLETE", "INCOMPLETE", "ERROR", "INTERRUPTED")
                 for name, row in manifest.items()):
             # Only bounded public JSON after identity and privacy checks.

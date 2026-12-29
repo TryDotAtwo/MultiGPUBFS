@@ -154,7 +154,25 @@ def main(mode, end):
         install(end)
         machine["installation_seconds"] = time.time() - started
         record("hardware", machine)
+        active = "base"
         for index, case in enumerate(cases):
+            revision = plan[case].get("revision", "base")
+            if revision != active:
+                from wheel_delta import restore
+                stage = "update"
+                change = CONFIG["next_revision"]
+                original, = ROOT.glob("*.whl")
+                target = ROOT / change["wheel"]
+                since = time.time()
+                restore(original, ROOT / "update.delta", target, change["wheel_sha256"])
+                run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps",
+                     "--force-reinstall", str(target)], end)
+                machine["update_seconds"] = time.time() - since
+                record("hardware", machine)
+                active = revision
+            origin = CONFIG if active == "base" else CONFIG["next_revision"]
+            result[case].update(source=origin["source"], wheel_sha256=origin["wheel_sha256"])
+            record("comparison", result)
             stage = "observe"
             now = time.time()
             if now >= end:

@@ -1,0 +1,31 @@
+name: Check BFS wheel reuse
+on:
+  push:
+    paths: ['.github/bfs-wheel-reuse.json']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Reconstruct the requested published wheel without a GPU lease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PYTHONPATH=benchmarks/portability python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from prepare import verified_wheel, case_plan
+          from wheel_delta import encode, restore
+          request = json.loads(Path(".github/bfs-wheel-reuse.json").read_text())
+          print(case_plan(request))
+          base, _, _ = verified_wheel(request, Path("first"))
+          item = request["next_revision"]
+          target, _, _ = verified_wheel(item, Path("second"))
+          delta = Path("update.delta")
+          delta.write_bytes(encode(base, target))
+          restore(Path("first/package") / request["wheel"], delta, Path(item["wheel"]), item["wheel_sha256"])
+          print("RESTORED", item["wheel_sha256"], "DELTA", delta.stat().st_size, "FULL", len(target))
+          PY
