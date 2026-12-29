@@ -643,13 +643,64 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
     cutoff = deadline
     stage = "candidate-admission"
     try:
+        planning = monotonic()
         chosen, alternative = _admit_owner_alternative(
             chosen, receipt, baseline, lambda _, option: admit_with_inventory(
                 pilot_inventory, mode, owner_layout_env(pilot_env, option), cutoff), cutoff)
         if alternative is None:
             return result("cyclic", dict(receipt, status="OWNER_LAYOUT_GEOMETRY_MISMATCH"), baseline)
-        alternative_env = owner_layout_env(env, chosen)
+        setup = monotonic() - planning
         reports, actual_geometry = [], None
+
+        def measure(index, layout, admission, now, phase_end):
+            nonlocal actual_geometry
+            attempt = {"layout": layout, "mode": mode, "allocated_seconds": phase_end - now}
+            if index < 2:
+                receipt["pilot_attempts"].append(attempt)
+            phase_env = owner_layout_env(pilot_env, layout)
+            pilot_launch = {"_profile_isolated": True}
+            if selection is None:
+                phase_env["_MGBFS_PROFILE_INVENTORY"] = json.dumps(pilot_inventory)
+            else:
+                pilot_launch = {"_resident_owner_pilot": _ResidentOwnerPilot(
+                    admission, selection, cancel_at=phase_end, cleanup_deadline=deadline)}
+            with profile_budget(phase_end):
+                report = run_graph(
+                    graph, Path(directory) / f"owner-pilot-{index}", devices=devices, executable=native,
+                    backend="generic", memory_backend="permutation_bitmap", memory_preset=preset,
+                    bitmap_owner_layout=None if layout == RELATIVE_ORDER else layout,
+                    segment_strategy="atomic", autotune=False, max_seconds=None,
+                    shards=baseline["plan"]["shards"], _batch=baseline["plan"]["batch"],
+                    _profile_layers=pilot_depth, _native_env=phase_env,
+                    _profile_deadline=phase_end, **pilot_launch)
+            if layout == RELATIVE_ORDER:
+                check_relative_owner_receipts(report.get("segment_memory_by_rank"))
+            attempt.update(last_depth=len(report["layer_sizes"]) - 1, wall_seconds=monotonic() - now,
+                           reason=report["reason"], setup_seconds=report.get("setup_seconds"))
+            if (chosen if index == 0 else layout) == RELATIVE_ORDER and not (
+                attempt["last_depth"] == pilot_depth and attempt["reason"] in ("PROFILE_LAYER_LIMIT", "FRONTIER_EXHAUSTED")
+            ):
+                return "OWNER_LAYOUT_PILOT_INCONCLUSIVE", None, attempt
+            if selection is not None:
+                pids = [worker.process.pid for worker in selection[2]]
+                hits = report.get("pilot_communicator_reused_by_rank")
+                attempt.update(worker_pids=report.get("rank_worker_pids"), communicator_reused_by_rank=hits)
+                if report.get("rank_worker_pids") != pids or hits != [True] * world:
+                    return "OWNER_LAYOUT_RESIDENT_PILOT_NOT_REUSED", None, attempt
+            if not matching_owner_geometry(baseline, report):
+                return "OWNER_LAYOUT_PILOT_GEOMETRY_MISMATCH", None, attempt
+            fields = ("admitted_batch", "actual_queue_capacity", "owner_lanes", "capacity_limit_per_rank",
+                      "capacity_limit_scope", "capacity_limit_is_hard")
+            geometry = [{field: rank.get(field) for field in fields}
+                        for rank in report.get("segment_memory_by_rank", ())]
+            if (len(geometry) != world
+                    or any(type(row[field]) is not int or row[field] < 1
+                           for row in geometry for field in fields[:3])
+                    or actual_geometry is not None and geometry != actual_geometry):
+                return "OWNER_LAYOUT_PILOT_GEOMETRY_MISMATCH", None, attempt
+            actual_geometry = geometry
+            return None, report, attempt
+
         for index, (layout, admission) in enumerate((("cyclic", baseline), (chosen, alternative))):
             stage = f"pilot-{index}"
             now = monotonic()
@@ -664,53 +715,36 @@ def select_local_owner(graph, native, env, baseline, command, directory, preset,
                     receipt["owner_replay_value"] = price
                     if not price["probe"]:
                         return result("cyclic", dict(receipt, status="OWNER_LAYOUT_REPLAY_DEFERRED"), baseline)
-            attempt = {"layout": layout, "mode": mode, "allocated_seconds": phase_end - now}
-            receipt["pilot_attempts"].append(attempt)
-            phase_env = owner_layout_env(pilot_env, layout)
-            pilot_launch = {"_profile_isolated": True}
-            if selection is None:
-                phase_env["_MGBFS_PROFILE_INVENTORY"] = json.dumps(pilot_inventory)
-            else:
-                pilot_launch = {"_resident_owner_pilot": _ResidentOwnerPilot(
-                    admission, selection, cancel_at=phase_end, cleanup_deadline=deadline)}
-            with profile_budget(phase_end):
-                reports.append(run_graph(
-                    graph, Path(directory) / f"owner-pilot-{index}", devices=devices, executable=native,
-                    backend="generic", memory_backend="permutation_bitmap", memory_preset=preset,
-                    bitmap_owner_layout=None if layout == RELATIVE_ORDER else layout,
-                    segment_strategy="atomic", autotune=False, max_seconds=None,
-                    shards=baseline["plan"]["shards"], _batch=baseline["plan"]["batch"],
-                    _profile_layers=pilot_depth, _native_env=phase_env,
-                    _profile_deadline=phase_end, **pilot_launch))
-            if layout == RELATIVE_ORDER:
-                check_relative_owner_receipts(reports[-1].get("segment_memory_by_rank"))
-            attempt.update(last_depth=len(reports[-1]["layer_sizes"]) - 1, wall_seconds=monotonic() - now,
-                           reason=reports[-1]["reason"], setup_seconds=reports[-1].get("setup_seconds"))
-            if chosen == RELATIVE_ORDER and not (
-                attempt["last_depth"] == pilot_depth and attempt["reason"] in ("PROFILE_LAYER_LIMIT", "FRONTIER_EXHAUSTED")
-            ):
-                return result("cyclic", dict(receipt, status="OWNER_LAYOUT_PILOT_INCONCLUSIVE"), baseline)
-            if selection is not None:
-                pids = [worker.process.pid for worker in selection[2]]
-                hits = reports[-1].get("pilot_communicator_reused_by_rank")
-                attempt.update(worker_pids=reports[-1].get("rank_worker_pids"), communicator_reused_by_rank=hits)
-                if reports[-1].get("rank_worker_pids") != pids or hits != [True] * world:
-                    return result("cyclic", dict(receipt, status="OWNER_LAYOUT_RESIDENT_PILOT_NOT_REUSED"), baseline)
-            if not matching_owner_geometry(baseline, reports[-1]):
-                return result("cyclic", dict(receipt, status="OWNER_LAYOUT_PILOT_GEOMETRY_MISMATCH"), baseline)
-            fields = ("admitted_batch", "actual_queue_capacity", "owner_lanes", "capacity_limit_per_rank",
-                      "capacity_limit_scope", "capacity_limit_is_hard")
-            geometry = [{field: rank.get(field) for field in fields}
-                        for rank in reports[-1].get("segment_memory_by_rank", ())]
-            if (len(geometry) != world
-                    or any(type(row[field]) is not int or row[field] < 1
-                           for row in geometry for field in fields[:3])
-                    or actual_geometry is not None and geometry != actual_geometry):
-                return result("cyclic", dict(receipt, status="OWNER_LAYOUT_PILOT_GEOMETRY_MISMATCH"), baseline)
-            actual_geometry = geometry
+            failure, report, _ = measure(index, layout, admission, now, phase_end)
+            if failure:
+                return result("cyclic", dict(receipt, status=failure), baseline)
+            reports.append(report)
         receipt["pilot_admitted_batches_by_rank"] = [row["admitted_batch"] for row in actual_geometry]
         receipt["pilot_actual_geometry_by_rank"] = actual_geometry
         option, receipt = select_measured_owner([reports[0]], [reports[1]], chosen, receipt)
+
+        def run_extra(layout, net):
+            began = monotonic()
+            try:
+                plan = admit_with_inventory(pilot_inventory, mode, owner_layout_env(pilot_env, layout), cutoff)
+                now = monotonic()
+                if now >= cutoff or now - began >= net or not matching_owner_geometry(baseline, plan):
+                    return None
+                index = len(receipt["all_owner_attempts"])
+                failure, row, attempt = measure(index, layout, plan, now, cutoff)
+            except (NativeGraphAdmissionError, ProfileBudgetExpired):
+                return None
+            except RuntimeError as error:
+                if str(error) != "AUTOTUNE_PILOT_WALL_DEADLINE":
+                    raise
+                return None
+            if failure or row["reason"] != "PROFILE_LAYER_LIMIT":
+                return None
+            return [row], attempt, now - began
+
+        option, receipt = _continue_owner_trials(
+            receipt, option, [[row] for row in reports], lambda: cutoff - monotonic(), setup, run_extra)
+        alternative_env = owner_layout_env(env, option)
     except (NativeGraphAdmissionError, ProfileBudgetExpired) as error:
         code = error.native_code if isinstance(error, NativeGraphAdmissionError) else "AUTOTUNE_STARTUP_DEADLINE"
         receipt = dict(receipt, status="OWNER_LAYOUT_ADMISSION_OR_DEADLINE",
