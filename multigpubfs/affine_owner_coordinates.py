@@ -265,7 +265,7 @@ def _digit_pairs(p, world, a, b, budget):
 
     Write x=r+world*t and y=s+world*u. Then u=a*t+offset mod p.
     The difference of two floors counts u below the size of fiber s.
-    A prime p larger than world makes the change of variables invertible.
+    Coprimality of world and p makes the change of variables invertible.
     """
     inverse = pow(world, -1, p)
     for r in range(world):
@@ -279,26 +279,110 @@ def _digit_pairs(p, world, a, b, budget):
                 yield r, s, count
 
 
-def _separable_routes(matrix, bias, p, world, budget):
-    """Convolve one input/output pair per digit; a dropped input maps to zero."""
-    states = {(0, 0): 1}
-    for j, column in enumerate(zip(*matrix)):
-        outputs = [i for i, a in enumerate(column) if a]
-        if len(outputs) > 1:
-            # The pair marginals of a shared input do not determine its joint law.
+def _floor_moments(n, modulus, a, b):
+    """Return sums of f, i*f and f*f for f=floor((a*i+b)/modulus)."""
+    scale, a = divmod(a, modulus)
+    shift, b = divmod(b, modulus)
+    linear = n*(n-1)//2
+    square = n*(n-1)*(2*n-1)//6
+    h = (a*(n-1) + b)//modulus if n else 0
+    total = weighted = squared = 0
+    if h:
+        # Level j+1 starts at ceil(((j+1)*modulus-b)/a). Transposing
+        # the staircase exchanges the two axes and reduces the modulus.
+        first, indexed, second = _floor_moments(h, a, modulus, modulus-b+a-1)
+        total = n*h - first
+        weighted = h*linear - (second-first)//2
+        squared = n*h*h - 2*indexed - first
+    return (total + scale*linear + shift*n,
+            weighted + scale*square + shift*linear,
+            squared + scale*scale*square + shift*shift*n
+            + 2*(scale*weighted + shift*total + scale*shift*linear))
+
+
+def _residue_prefix(n, p, a, b, limit):
+    """Count and sum residues (a*i+b) mod p below limit for i in range(n)."""
+    # F-G is the indicator of inclusion. On included rows F*I=(F²-G²+I)/2.
+    f, fi, ff = _floor_moments(n, p, a, b)
+    g, gi, gg = _floor_moments(n, p, a, b-limit)
+    count = f-g
+    return count, a*(fi-gi) + b*count - p*((ff-gg+count)//2)
+
+
+def _shear_pairs(p, world, a, b, c, u, v, y, z, budget):
+    """Count (u,v) -> (u+a*v+b,v+c) with arbitrary rank place weights."""
+    inverse = pow(world, -1, p)
+    pairs = Counter()
+    # Split at the wrap of v+c. For v=start+world*t and
+    # (a*v+b) mod p = s+world*k, the first two moments needed are
+    # count and sum(k). For each u residue the wrap count is affine in k.
+    for lo, hi in ((0, p-c), (p-c, p)):
+        for start in range(lo, min(lo+world, hi)):
+            n = (hi-1-start)//world + 1
+            for s in range(min(p, world)):
+                budget.charge(world)
+                offset = ((a*start+b-s)*inverse) % p
+                count, steps = _residue_prefix(n, p, a, offset, (p-1-s)//world + 1)
+                if not count:
+                    continue
+                for r in range(min(p, world)):
+                    size = (p-1-r)//world + 1
+                    stay = ((p-1-r-s)//world + 1)*count - steps
+                    src = (u*r + v*start) % world
+                    dst = (y*(r+s) + z*((start+c) % p)) % world
+                    pairs[src, dst] += stay
+                    pairs[src, (dst-y*p) % world] += size*count - stay
+    return tuple((x, y, n) for (x, y), n in pairs.items() if n)
+
+
+def _block_routes(matrix, bias, p, world, budget):
+    """Factor into independent input/output digits and isolated affine shears."""
+    from math import gcd
+
+    if gcd(world, p) != 1:
+        return None
+    weights = [pow(p, j, world) for j in range(len(matrix))]
+    outputs = [tuple(i for i, a in enumerate(column) if a) for column in zip(*matrix)]
+    consumed = set()
+    blocks = []
+    for i, row in enumerate(matrix):
+        inputs = [j for j, a in enumerate(row) if a]
+        if len(inputs) < 2:
+            continue
+        if len(inputs) != 2:
             return None
-        src = pow(p, j, world)
-        if outputs:
-            i, = outputs
-            dst, a, b = pow(p, i, world), column[i], bias[i]
+        u, v = sorted(inputs, key=lambda j: len(outputs[j]))
+        if outputs[u] != (i,) or row[u] != 1 or len(outputs[v]) != 2:
+            return None
+        z, = (out for out in outputs[v] if out != i)
+        if matrix[z][v] != 1 or sum(map(bool, matrix[z])) != 1:
+            return None
+        consumed.update(inputs)
+        blocks.append((u, v, i, z))
+    if any(len(out) > 1 and j not in consumed for j, out in enumerate(outputs)):
+        return None
+
+    states = {(0, 0): 1}
+    blocks.extend((j,) for j in range(len(matrix)) if j not in consumed)
+    for block in blocks:
+        if len(block) == 4:
+            u, v, i, z = block
+            pairs = _shear_pairs(p, world, matrix[i][v], bias[i], bias[z],
+                                 weights[u], weights[v], weights[i], weights[z], budget)
         else:
-            dst = a = b = 0
-        pairs = tuple(_digit_pairs(p, world, a, b, budget))
+            j, = block
+            if outputs[j]:
+                i, = outputs[j]
+                dst, a, b = weights[i], matrix[i][j], bias[i]
+            else:
+                dst = a = b = 0
+            pairs = tuple((weights[j]*r % world, dst*s % world, n)
+                          for r, s, n in _digit_pairs(p, world, a, b, budget))
         updated = Counter()
         for (x, y), count in states.items():
             budget.charge(len(pairs))
             for r, s, n in pairs:
-                updated[(x + r*src) % world, (y + s*dst) % world] += count*n
+                updated[(x + r) % world, (y + s) % world] += count*n
         states = updated
     constant = sum(pow(p, i, world)*bias[i] for i, row in enumerate(matrix) if not any(row))
     rows = {}
@@ -311,8 +395,8 @@ def _coupled_routes(matrix, bias, p, world, budget):
     """Eliminate input digits, retaining only unresolved output equations.
 
     The result uses the same source/displacement table as translations.
-    Reuse its world**2 logical slots for each intermediate table. If a
-    frontier needs more slots, decline the proof, never the layout.
+    If the intermediate frontier outgrows the final residue table, try
+    a factored count before declining the proof. Keep the layout.
     """
     width = len(matrix)
     weights = [pow(p, i, world) for i in range(width)]
@@ -321,9 +405,7 @@ def _coupled_routes(matrix, bias, p, world, budget):
     # For a coupled row the first input produces p distinct partial
     # sums. Separable actions do not have this lower bound.
     if p > world**2:
-        if any(len(cols) > 1 for cols in support):
-            return None
-        return _separable_routes(matrix, bias, p, world, budget)
+        return _block_routes(matrix, bias, p, world, budget)
     remaining = set(range(width))
     active = ()
     states = {(0, constant, ()): 1}
@@ -352,7 +434,7 @@ def _coupled_routes(matrix, bias, p, world, budget):
                 carry = tuple((offsets.get(i, bias[i]) + matrix[i][j]*x) % p for i in live)
                 key = ((src + weights[j]*x) % world, target % world, carry)
                 if key not in updated and len(updated) == world**2:
-                    return None
+                    return _block_routes(matrix, bias, p, world, budget)
                 updated[key] += count
         active, states = live, updated
     rows = {}

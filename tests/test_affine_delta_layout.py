@@ -998,5 +998,29 @@ def test_uneven_large_radix_and_singular_maps():
             receive[y % world] += x % world != y % world
     assert result["by_source"] == tuple(send)
     assert result["by_destination"] == tuple(receive)
-    chart.M, chart.c = (((1, 1), (0, 1)),), ((0, 0),)
+    chart.M, chart.c = (((1, 1), (1, 2)),), ((0, 0),)
     assert cyclic_measure(chart, world) is None
+
+
+@pytest.mark.parametrize("p,world", [(17, 3), (11, 2)])
+def test_factored_shears_match_labeled_routes_after_permuting_outputs(p, world):
+    from types import SimpleNamespace
+    from multigpubfs.affine_owner_coordinates import cyclic_measure
+
+    # Two independent shears sharing neither inputs nor outputs. Include
+    # nonzero bias, negative coefficients, wraps, and interleaved nodes.
+    matrix = ((0, 0, 0, 1), (1, p-1, 0, 0), (0, 0, 1, p//2), (0, 1, 0, 0))
+    bias = (p-2, 1, p-1, p//2)
+    source = SimpleNamespace(domain=p**4, prime=p, M=(matrix,), c=(bias,))
+    nodes = tuple(i % 2 for i in range(world))
+    result = cyclic_measure(source, world, rank_nodes=nodes)
+    sent, network = [0]*world, [0, 0]
+    for x in range(source.domain):
+        u, v, s, t = x % p, x//p % p, x//(p*p) % p, x//(p**3)
+        dest = ((t-2) % p + p*((u-v+1) % p) + p*p*((s+(p//2)*t-1) % p)
+                + p**3*((v+p//2) % p)) % world
+        src = x % world
+        sent[src] += src != dest
+        network[nodes[src]] += nodes[src] != nodes[dest]
+    assert result["by_source"] == result["by_destination"] == tuple(sent)
+    assert result["inter_node"]["by_source"] == result["inter_node"]["by_destination"] == tuple(network)
