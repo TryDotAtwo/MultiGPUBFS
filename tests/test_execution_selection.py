@@ -796,8 +796,8 @@ def test_capacity_screen_survives_finalist_timeouts_but_not_a_new_arena_refusal(
     assert _retain_fixed_capacity("current", decision, {})[0] == "current"
 
 
-@pytest.mark.parametrize("seconds", [8, 110])
-def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypatch):
+@pytest.mark.parametrize("seconds,from_trial", [(8, False), (110, False), (8, True)])
+def test_cluster_certified_screen_budget_can_reach_later_work(seconds, from_trial, monkeypatch):
     from multigpubfs import execution_selection
     from multigpubfs.distributed_launch import _execution_pilot_bound
 
@@ -833,13 +833,24 @@ def test_cluster_certified_screen_budget_can_reach_later_work(seconds, monkeypat
             time = {"plain": 2.0, "challenger": 1.0}[key]
         assert clock[0] + time <= _deadline
         clock[0] += time
-        return dict(_prefix_report(depth, time), layer_sizes=list(certified[:depth + 1]),
+        report = dict(_prefix_report(depth, time), layer_sizes=list(certified[:depth + 1]),
                     layer_committed_seconds=[time * (n / cost[depth]) for n in cost[:depth + 1]])
+
+        if from_trial and depth == screen and key == "challenger":
+            report.update(graph_digest=graph.digest(), topspin_rank_domain=sum(certified),
+                          orbit_reachable_states=sum(certified))
+        return report
 
     winner, evidence = choose_execution(
         graph, ("plain", "challenger"), "balanced", clock[0] + seconds, launch,
         pilot_depth=screen, pilot_layer_sizes=certified,
+        reference_prefix=dict(layer_sizes=[1], stop="LIMIT") if from_trial else None,
     )
+    if from_trial:
+        final = evidence["final_round"]
+        assert final["reachability_source"] == "SCREENING"
+        assert final["attempts"][0]["certified_reachable_states"] == sum(certified)
+        assert "certified_reachable_states" not in final["cpu_prefix"]
     assert calls[:2] == [("plain", screen), ("challenger", screen)]
     deeper = calls[2][1]
     assert deeper > screen and calls[2:] == [("plain", deeper), ("challenger", deeper)]
@@ -7547,30 +7558,3 @@ def test_orbit_certificate_finds_a_hidden_common_flag():
     # A reflection has no unitriangular flag in characteristic three.
     cert["move_linear"][0] = [[2, 0], [0, 1]]
     assert triangular_orbit_size(cert) is None
-
-
-def test_screening_reachability_survives_a_change_of_final_launcher(monkeypatch):
-    from multigpubfs import execution_selection as selector
-    clock = [0.]
-    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
-    graph = _binary_graph(20)
-    sizes = _layers(20)
-
-    def launch(key, target, depth, end):
-        elapsed = .1 if key == "base" else .12
-        clock[0] += elapsed
-        report = _prefix_report(depth, elapsed)
-        report["layer_committed_seconds"] = [elapsed * i / depth for i in range(depth+1)]
-        if depth == 4 and key == "rival":
-            report.update(graph_digest=graph.digest(), topspin_rank_domain=2**21,
-                          orbit_reachable_states=2**20)
-        return report
-
-    _, evidence = choose_execution(
-        graph, ("base", "rival"), "balanced", 100., launch,
-        reference_prefix=dict(layer_sizes=[1], stop="LIMIT"),
-        pilot_depth=4, pilot_layer_sizes=sizes)
-    final = evidence["final_round"]
-    assert final["reachability_source"] == "SCREENING"
-    assert final["attempts"][0]["certified_reachable_states"] == 2**20
-    assert "certified_reachable_states" not in final["cpu_prefix"]
