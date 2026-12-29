@@ -60,7 +60,7 @@ def _score(traffic, rates, nodes):
     }
 
 
-def _fronts(rows):
+def _fronts(rows, budgets=None):
     """Use Pareto fronts for trial order only. No conversion of bytes or edges to seconds."""
     def axes(row):
         support = row["generator_support_bound"]
@@ -73,13 +73,35 @@ def _fronts(rows):
     pending = [(axes(row), row) for row in rows]
     front = 0
     while pending:
-        survivors = []
+        survivors, contenders = [], []
         for point, row in pending:
             if any(dominates(other, point) for other, _ in pending):
                 survivors.append((point, row))
             else:
                 row["trial_front"] = front
-                yield row
+                contenders.append((point, row))
+
+        # A rank transfer costs r >= 0 and leaving the node adds n >= 0.
+        # In units of r+n, the excess of a linear envelope over the best
+        # envelope is convex in r/(r+n). Its maximum is at an endpoint.
+        # Both axes count labelled edges. This bounds regret on envelopes
+        # only, not actual traffic, elapsed time or posterior probability.
+        best_node = min(p[0] for p, _ in contenders)
+        best_rank = min(p[1] for p, _ in contenders)
+
+        def trial_key(item):
+            from fractions import Fraction
+            point, row = item
+            gaps = tuple(sorted((point[0] - best_node, point[1] - best_rank), reverse=True))
+            row["worst_cut_envelope_gap"] = gaps[0]
+            # Equal envelopes: protect the most constrained device first.
+            pressure = tuple(sorted((Fraction(size, free) for size, free in zip(point[2:], budgets)),
+                                    reverse=True)) if budgets else ()
+            # Canonical serialization only breaks indistinguishable forecasts.
+            return gaps, pressure, json.dumps(row["option"], sort_keys=True)
+
+        for _, row in sorted(contenders, key=trial_key):
+            yield row
         pending = survivors
         front += 1
 
@@ -119,7 +141,8 @@ def rank_layout_candidates(graph, inventory, nodes, *, deadline, cyclic_position
         })
     report.update(forecasts=forecasts, forecast_scope="ORBIT_ENVELOPE_LABELLED_CROSSINGS",
                   trial_order="PARETO_NODE_RANK_AND_PHYSICAL_PLANES", native_admission_required=True)
-    eligible = list(_fronts(row for row in forecasts[1:] if row["bitmap_planes_fit"]))
+    eligible = list(_fronts((row for row in forecasts[1:] if row["bitmap_planes_fit"]), budgets))
+    report["within_front_order"] = "MINIMAX_CUT_ENVELOPE_GAP_THEN_MEMORY_PRESSURE"
     if not eligible:
         return None, report
     winner = eligible[0]

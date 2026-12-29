@@ -1389,3 +1389,19 @@ def test_owner_admission_rejects_only_the_incompatible_layout():
     assert _admit_owner_alternative(choices[0], receipt, baseline, query, float("inf")) == (choices[2], baseline)
     assert calls == choices[:3] and receipt["proposed"] == choices[2]
     assert [r["option"] for r in receipt["owner_admission_rejections"]] == choices[:2]
+
+
+def test_owner_front_uses_cut_regret_independently_of_iteration_order():
+    from itertools import permutations
+    from multigpubfs.owner_layout import _fronts
+
+    def layout(option, node, rank, planes):
+        return dict(option=option, bitmap_bytes_by_rank=planes, generator_support_bound=dict(
+            cross_node_candidates_upper_bound=node, cross_rank_candidates_upper_bound=rank))
+
+    rows = [layout("a", 0, 20, [2, 2]), layout("b", 8, 8, [2, 2]),
+            layout("c", 3, 12, [2, 4]), layout("d", 3, 12, [4, 2])]
+    for order in permutations(rows):
+        ranked = list(_fronts(order, [4, 8]))
+        assert [r["option"] for r in ranked] == ["c", "d", "b", "a"]
+        assert [r["worst_cut_envelope_gap"] for r in ranked] == [4, 4, 8, 12]
