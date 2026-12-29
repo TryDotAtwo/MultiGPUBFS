@@ -1,0 +1,44 @@
+"""Read-only joint offer screen. No reservation, overlay or rental calls."""
+from collections import defaultdict
+from itertools import combinations
+import json
+import os
+from pathlib import Path
+import time
+
+from provider import API, VAST, RESERVE, number, priced_offers
+from architecture_support import NATIVE_ARCHITECTURES, PTX_ARCHITECTURES
+
+
+def pairs(offers):
+    groups = defaultdict(dict)
+    for price, row in offers:
+        cluster = row.get("cluster_id")
+        if not cluster:
+            continue
+        machines = groups[cluster]
+        machine = row["machine_id"]
+        if machine not in machines or price < machines[machine][0]:
+            machines[machine] = price, row
+    for machines in groups.values():
+        for (a, left), (b, right) in combinations(machines.values(), 2):
+            yield a + b, left, right
+
+
+if __name__ == "__main__":
+    request = json.loads(Path(".github/bfs-cluster-quote.json").read_text())
+    budget = number(request["remaining_usd"])
+    driver = request["linked_driver"]
+    horizon = request["lease_seconds"] + RESERVE
+    stand = dict(gpus=1, allow_subset=True, cubins=NATIVE_ARCHITECTURES,
+                 ptx=PTX_ARCHITECTURES, jit_minimum=driver)
+    api = API(VAST, os.environ.pop("VAST_API_KEY"))
+    offers = priced_offers(api, time.time() + 60, horizon, float("inf"),
+                           driver, stand=stand, clustered=True)
+    options = list(pairs(offers))
+    print("SAMPLE", len(offers), "WITH_CLUSTER", sum(bool(o.get("cluster_id")) for _, o in offers),
+          "DISTINCT_MACHINE_PAIRS", len(options), "WITHIN_BUDGET", sum(p <= budget for p, *_ in options))
+    if options:
+        price, a, b = min(options, key=lambda r: r[0])
+        print("LOWEST_QUOTE", str(price), "GPU_COUNTS", a["num_gpus"], b["num_gpus"],
+              "DRIVER", driver, "HORIZON", horizon)

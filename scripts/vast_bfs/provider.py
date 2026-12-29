@@ -227,7 +227,7 @@ def cuda_api_version(value):
     return int(major) * 1000 + int(minor or 0) * 10
 
 
-def choose(api, end, horizon, limit, minimum_driver, *, failed_machines=(), stand=None):
+def priced_offers(api, end, horizon, limit, minimum_driver, *, failed_machines=(), stand=None, clustered=False):
     if type(minimum_driver) is not int or minimum_driver <= 0:
         raise ValueError("missing package driver requirement")
     stand = stand or PAIRED_STAND
@@ -240,6 +240,8 @@ def choose(api, end, horizon, limit, minimum_driver, *, failed_machines=(), stan
         query["gpu_name"] = {"in": [stand["name"], stand["name"].replace(" ", "_")]}
     elif stand.get("allowed_sm"):
         query["compute_cap"] = {"in": [cc * 10 for cc in stand["allowed_sm"]]}
+    if clustered:
+        query["cluster_id"] = {"neq": None}
     offers = api.call("v0/bundles/", end, "POST", query)["offers"]
     admitted = []
     for row in offers:
@@ -259,6 +261,12 @@ def choose(api, end, horizon, limit, minimum_driver, *, failed_machines=(), stan
                 admitted.append((quoted, row))
         except (KeyError, ValueError, ArithmeticError, TypeError):
             continue
+    return admitted
+
+
+def choose(api, end, horizon, limit, minimum_driver, *, failed_machines=(), stand=None):
+    admitted = priced_offers(api, end, horizon, limit, minimum_driver,
+                             failed_machines=failed_machines, stand=stand)
     if not admitted:
         raise RuntimeError("no eligible offer in this lease budget")
     return min(admitted, key=lambda pair: pair[0])
