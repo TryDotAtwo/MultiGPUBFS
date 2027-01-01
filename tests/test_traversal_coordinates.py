@@ -722,3 +722,37 @@ def test_warm_continuation_without_deadline_preserves_finished_proof():
     progress = ProofProgress(check)
     progress.advance(1, 0)
     assert not check.continuation["deferred"]
+
+
+def test_hidden_exchange_evidence_survives_missing_layer_formula():
+    from math import factorial
+    from multigpubfs.api import _analytic_plan
+    from multigpubfs.execution_selection import _check_graph_bounds
+
+    # A branching asymmetric tree, neither a path nor a star.
+    edges = [(0, 1), (0, 2), (2, 3), (0, 4), (4, 5), (5, 6)]
+    graph = _hidden_tree(7, edges)
+    def check():
+        pass
+    check.swap_evidence = {}
+    assert _analytic_plan(None, graph, check, None, None, True) is None
+    evidence = check.swap_evidence
+    assert evidence == dict(certified_reachable_states=factorial(7),
+                            certified_diameter_bound=21)
+    _check_graph_bounds([1, len(edges)], False, evidence)
+    with pytest.raises(RuntimeError, match="INCONSISTENT_PREFIX_REACHABILITY"):
+        _check_graph_bounds([1, len(edges)], True, evidence)
+
+
+def test_swap_evidence_requires_invariant_blocks():
+    from multigpubfs.workload_geometry import record_swap_bounds
+
+    seed = [0, 0, 1, 2, 3]
+    moves = [[1, 0, 2, 3, 4], [0, 2, 1, 3, 4], [0, 1, 2, 4, 3],
+             [1, 2, 0, 4, 3]]
+    proof = {}
+    record_swap_bounds(seed, moves, proof, lambda: None)
+    assert proof == dict(certified_reachable_states=6, certified_diameter_bound=4)
+    crossed = {}
+    record_swap_bounds(seed, moves + [[0, 1, 3, 4, 2]], crossed, lambda: None)
+    assert not crossed

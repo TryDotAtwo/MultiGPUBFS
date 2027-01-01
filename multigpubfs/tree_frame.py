@@ -44,7 +44,7 @@ class TreeFrame:
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, *, check=None):
+    def compile(cls, graph, *, check=None, evidence=None):
         from .workload_geometry import (IndependentPermutationLayers, StarTranspositionLayers,
                                         TranspositionPathLayers)
 
@@ -223,6 +223,9 @@ class TreeFrame:
                 a, b = endpoints[label]
                 move[a], move[b] = b, a
             moves.append(move)
+        if evidence is not None:
+            from .workload_geometry import record_swap_bounds
+            record_swap_bounds(tokens, moves, evidence, tick)
         reduced = GraphDefinition.permutation(moves, list(tokens))
         for compiler in (TranspositionPathLayers, StarTranspositionLayers, IndependentPermutationLayers):
             tick()

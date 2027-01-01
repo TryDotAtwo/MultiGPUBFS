@@ -3813,6 +3813,42 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
         return _add_modular_shift(state, move, self.modulus)
 
 
+def record_swap_bounds(seed, moves, evidence, check):
+    """Prove the complete orbit even when no distance formula succeeded.
+
+    Independent edge transpositions generate every permutation inside
+    each connected block. Other moves cannot enlarge this orbit if
+    they preserve all the blocks. Fixing one desired leaf at a time
+    on a spanning tree costs at most k-1 moves with k vertices left.
+    """
+    from .permutation_coordinates import multiset_domain, position_components
+    from .execution_selection import _merge_graph_bounds
+
+    swaps = []
+    for move in moves:
+        check()
+        if sum(i != j for i, j in enumerate(move)) == 2:
+            swaps.append(move)
+    if not swaps:
+        return
+    blocks = position_components(len(seed), swaps, check=check)
+    if len(swaps) != len(moves) and len(blocks) > 1:
+        owner = {i: b for b, block in enumerate(blocks) for i in block}
+        for move in moves:
+            check()
+            if any(owner[i] != owner[j] for i, j in enumerate(move)):
+                return
+    count, diameter = 1, 0
+    for block in blocks:
+        check()
+        counts = Counter(seed[i] for i in block)
+        if len(counts) > 1:
+            count *= multiset_domain(counts.values(), check=check)
+            diameter += comb(len(block), 2)
+    evidence.update(_merge_graph_bounds(evidence, dict(
+        certified_reachable_states=count, certified_diameter_bound=diameter)))
+
+
 @dataclass(frozen=True)
 class MatrixRowCoordinates:
     """Diagonal conjugacy to a permutation action on whole row vectors.
@@ -3842,7 +3878,7 @@ class MatrixRowCoordinates:
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, *, check=None):
+    def compile(cls, graph, *, check=None, evidence=None):
         from .graph_definition import GraphDefinition, I64_MAX
 
         action = graph.action
@@ -3906,6 +3942,8 @@ class MatrixRowCoordinates:
             inverse = pow(d, -1, ring)
             key = tuple(inverse * x % ring for x in seed[i*cols:(i+1)*cols])
             tokens.append(alphabet.setdefault(key, len(alphabet)))
+        if evidence is not None:
+            record_swap_bounds(tokens, moves, evidence, tick)
         reduced = GraphDefinition.permutation(moves, tokens)
         for compiler in (TranspositionPathLayers, StarTranspositionLayers, IndependentPermutationLayers,
                          CyclicTranslationLayers):

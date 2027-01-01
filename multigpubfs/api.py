@@ -485,6 +485,7 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
 
     from .structural_storage import ProofUnavailable, timed_check
 
+    evidence = getattr(check, "swap_evidence", None)
     check = timed_check(check, deadline, selection_deadline=selection_deadline)
 
     def plans():
@@ -501,6 +502,9 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
                 yield compiler.compile(graph, check=check), name
             check()
             yield IndependentPermutationLayers.compile(graph, check=check, traversal=True), None
+            if evidence is not None:
+                from .workload_geometry import record_swap_bounds
+                record_swap_bounds(graph.start, graph.action["generators"], evidence, check)
         check()
         yield CyclicTranslationLayers.compile(graph, check=check), None
         if graph.action_kind == "matrix":
@@ -519,11 +523,11 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
             from .workload_geometry import MatrixRowCoordinates
 
             check()
-            yield MatrixRowCoordinates.compile(graph, check=check), None
+            yield MatrixRowCoordinates.compile(graph, check=check, evidence=evidence), None
             from .tree_frame import TreeFrame
 
             check()
-            yield TreeFrame.compile(graph, check=check), None
+            yield TreeFrame.compile(graph, check=check, evidence=evidence), None
         if not archive:
             from .central_traversal import compile_central_traversal
 
@@ -1217,6 +1221,7 @@ class BfsSession:
             cluster = current_cluster()
             analytic = None
             warm_binding = forecast = None
+            swap_evidence = {}
             if (self._tune == "auto" and not manual
                     and self._profile_registry is None and "MGBFS_PROFILE_REGISTRY" not in os.environ
                     and not explicit_frontier_environment(os.environ)
@@ -1268,7 +1273,9 @@ class BfsSession:
                         if history is not None and history.key == warm_key:
                             forecast = history.estimate()
                             check_analysis.continuation = forecast
+                check_analysis.swap_evidence = swap_evidence
                 plan = analytic(graph)
+                check_analysis.swap_evidence = None
                 # The measured alternative itself includes any projected
                 # analysis. Never price that subproblem against its own cost.
                 check_analysis.continuation = None
@@ -1300,6 +1307,12 @@ class BfsSession:
                 certify_projection=certify_projection if analytic is not None else None,
                 orbit_bounds=orbit_bounds, deferred_projection=deferred_projection,
             )
+            if swap_evidence:
+                # A verified coordinate change preserves distances and
+                # counts. Bind only to the graph actually sent to workers.
+                from .execution_selection import _merge_graph_bounds
+                orbit_bounds.update(_merge_graph_bounds(orbit_bounds, swap_evidence))
+                orbit_bounds["graph_digest"] = graph.digest()
             if coordinates is not None:
                 output, release_publication_reserve = select_output(graph, coordinates)
 
