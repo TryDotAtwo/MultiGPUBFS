@@ -34,6 +34,8 @@ mod cold_history;
 mod csr_output;
 mod dense;
 mod hash_index;
+mod future_retirement;
+mod future_retirement_plan;
 mod layer;
 mod loop_free_route;
 mod memory_geometry;
@@ -923,6 +925,8 @@ struct Segment {
     mapped_parents: Option<RawBuffer>,
     banks: [u64; 3],
     retired: u64,
+    future_cursor: u64,
+    future_scan_generation: u64,
     device_bytes: u64,
 }
 impl Segment {
@@ -944,6 +948,8 @@ impl Segment {
             cudaMemsetAsync(self.counts.ptr, 0, self.counts.bytes, stream)
         })?;
         self.retired = 0;
+        self.future_cursor = 0;
+        self.future_scan_generation = 0;
         Ok(())
     }
     fn try_new(
@@ -1035,6 +1041,8 @@ impl Segment {
             mapped_parents,
             banks: [0; 3],
             retired: 0,
+            future_cursor: 0,
+            future_scan_generation: 0,
             device_bytes: layout.device_bytes,
         }))
     }
@@ -2028,6 +2036,10 @@ pub struct SegmentedDistributedBfs {
     reserve_bytes: u64,
     configured_rows: u64,
     bank_totals: [u64; 3],
+    future_history: Option<future_retirement::FutureHistory>,
+    future_retired_rows: u64,
+    future_retired_extent_bytes: u64,
+    future_scan_peak_bytes: u64,
     peak_live_rows: u64,
     last_resource: Option<serde_json::Value>,
     // A Batch owner ran out of space. Drain the epoch before agreeing to
@@ -2605,6 +2617,8 @@ impl SegmentedDistributedBfs {
             }
             let code = self.maintain(future, prepared_pull.is_some())?;
             if code == 0 {
+                let code=self.maintain_future_pages(&boundary_stop)?;
+                if code != 0{return Ok(code)}
                 if prepared_pull.is_none() {
                     self.index_dense_push_frontier(&self.current)?;
                 }
@@ -3222,7 +3236,7 @@ impl SegmentedDistributedBfs {
                  "peak_send_bucket":peak_send,"peak_receive_bucket":peak_receive,"global_peak_queue":layer_peak_queue,
                  "queue_capacity":p.queue_capacity,"effective_batch":batch,"admitted_batch":self.admitted_batch,
                  "spill_records_including_replays":self.profile_spill-spill_start,
-                 "owner_passes":self.profile_owner_passes-passes_start,"live_rows_by_bank":self.bank_totals,
+                 "owner_passes":self.profile_owner_passes-passes_start,"live_rows_by_bank":self.resident_bank_totals(),"future_retired_rows":self.future_retired_rows,
                  "storage_allocated_bytes":self.storage_budget-self.remaining_bytes,
                  "hash_segment_reuses":self.hash_segment_reuses,
                  "storage_peak_requested_bytes":self.storage_peak_requested,

@@ -1,0 +1,648 @@
+//! Experimental native binding of the checked future-image algebra to
+//! private, one-bank owner extents. The ordinary CUDA build does not
+//! export the scan symbol and therefore leaves this path unavailable.
+use super::future_retirement_plan::{PageId, PageScan};
+use super::*;
+use crate::future_cover_certificate::{
+    CheckedCover, CoverVerifier, WireConstraint, WireImage, WireTerm,
+};
+use mgbfs_core::graph_definition::GraphAction;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DeviceCover {
+    modulus: u64,
+    rows: u32,
+    cols: u32,
+    image_count: u32,
+    constraint_count: u32,
+    term_count: u32,
+    images: *const WireImage,
+    constraints: *const WireConstraint,
+    terms: *const WireTerm,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DevicePage {
+    history: SegmentDescriptor,
+    initialized_rows: u64,
+    cursor: *mut u64,
+    proposed_cursor: *mut u64,
+    scan_suffix: *mut u32,
+}
+const _: [(); 56] = [(); size_of::<DeviceCover>()];
+const _: [(); 80] = [(); size_of::<DevicePage>()];
+type ScanFn =
+    unsafe extern "C" fn(u32, DeviceCover, *const DevicePage, u32, *mut u32, *mut c_void) -> i32;
+fn scan_symbol() -> Option<ScanFn> {
+    let p = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"mgbfs_future_scan_pages\0".as_ptr().cast(),
+        )
+    };
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*mut c_void, ScanFn>(p) })
+    }
+}
+
+// Explicit upper geometry for the span-only proposer: persistent operators
+// and old basis; both old and new image forms (U, basis, constraints and
+// divisors); merge input (2n columns), A (2n columns), U/W, and column
+// witnesses. Include vector-header storage. This is a payload admission
+// bound, not a promise about the allocator's private metadata.
+fn proof_payload_bound(n: usize, g: usize) -> Option<usize> {
+    let square = n.checked_mul(n)?;
+    let vector = size_of::<Vec<u64>>();
+    let form = n
+        .checked_mul(vector)?
+        .checked_add(square.checked_mul(size_of::<u64>())?)?;
+    let constraints = n
+        .checked_mul(size_of::<(u64, Vec<(usize, u64)>)>())?
+        .checked_add(square.checked_mul(size_of::<(usize, u64)>())?)?;
+    let divisors = n.checked_mul(size_of::<u128>())?;
+    let image = form.checked_add(constraints)?;
+    let one_form = form.checked_add(image)?.checked_add(divisors)?;
+    // Vec capacity growth can round the length upwards; reserve a full
+    // second logical row set for vectors formed by push, no hidden cutoff.
+    let persistent = g
+        .checked_mul(form.checked_add(vector)?)?
+        .checked_add(form)?;
+    let merge = form.checked_mul(4)?; // two 2n-column matrices
+    let transforms = form.checked_mul(2)?;
+    let temporaries = one_form
+        .checked_mul(2)?
+        .checked_add(merge)?
+        .checked_add(transforms)?
+        .checked_add(image)?
+        .checked_add(n.checked_mul(2)?.checked_mul(size_of::<u64>())?)?;
+    // Old checked cover can coexist during the next proposal.
+    persistent.checked_add(temporaries.checked_add(image)?.checked_mul(2)?)
+}
+
+fn host_headroom() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let available = info
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)?;
+    let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
+    if limit.trim() == "max" {
+        return Some(available);
+    }
+    let cap = limit.trim().parse::<u64>().ok()?;
+    let used = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(available.min(cap.saturating_sub(used)))
+}
+
+pub(super) struct FutureHistory {
+    proof: CoverVerifier,
+    cover: Option<CheckedCover>,
+    scan: ScanFn,
+    host_payload: usize,
+    generation: u64,
+    disabled: bool,
+}
+impl FutureHistory {
+    pub(super) fn new(g: &GraphDefinitionV2, p: &Plan) -> Option<Self> {
+        let scan = scan_symbol()?;
+        let GraphAction::Matrix {
+            rows,
+            cols,
+            generators,
+        } = &g.action
+        else {
+            return None;
+        };
+        if rows.checked_mul(*cols)? != p.elements
+            || p.resident_state.is_some()
+            || p.generator_backend != "cuda"
+            || !matches!(p.state_bytes, 1 | 8)
+            || p.history_layers != 1
+        {
+            return None;
+        }
+        let n = *rows as usize;
+        let payload = proof_payload_bound(n, generators.len())?;
+        let available = usize::try_from(host_headroom()?.checked_div(u64::from(p.world))?).ok()?;
+        if payload > available {
+            return None;
+        }
+        let operators: Vec<_> = generators
+            .iter()
+            .map(|a| (a.modulo, a.matrix.as_slice()))
+            .collect();
+        let proof = CoverVerifier::new(n, *cols as usize, &g.start, &operators)?;
+        Some(Self {
+            proof,
+            cover: None,
+            scan,
+            host_payload: payload,
+            generation: 0,
+            disabled: false,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ScanLayout {
+    images: usize,
+    constraints: usize,
+    terms: usize,
+    cursors: usize,
+    proposed: usize,
+    flags: usize,
+    pages: usize,
+    error: usize,
+    bytes: usize,
+}
+fn region<T>(end: &mut usize, n: usize) -> Option<usize> {
+    let alignment = std::mem::align_of::<T>();
+    let start = end.checked_add(alignment - 1)? & !(alignment - 1);
+    *end = start.checked_add(n.checked_mul(size_of::<T>())?)?;
+    Some(start)
+}
+impl ScanLayout {
+    fn new(ni: usize, nc: usize, nt: usize, np: usize) -> Option<Self> {
+        let mut free = 0usize;
+        let images = region::<WireImage>(&mut free, ni)?;
+        let constraints = region::<WireConstraint>(&mut free, nc)?;
+        let terms = region::<WireTerm>(&mut free, nt)?;
+        let cursors = region::<u64>(&mut free, np)?;
+        let proposed = region::<u64>(&mut free, np)?;
+        let flags = region::<u32>(&mut free, np)?;
+        let pages = region::<DevicePage>(&mut free, np)?;
+        let error = region::<u32>(&mut free, 1)?;
+        Some(Self {
+            images,
+            constraints,
+            terms,
+            cursors,
+            proposed,
+            flags,
+            pages,
+            error,
+            bytes: free,
+        })
+    }
+}
+#[derive(Clone, Copy)]
+struct ScratchView {
+    ptr: *mut c_void,
+    bytes: usize,
+}
+impl ScratchView {
+    fn at<T>(&self, offset: usize) -> *mut T {
+        unsafe { self.ptr.cast::<u8>().add(offset).cast() }
+    }
+}
+fn upload<T>(b: &ScratchView, offset: usize, rows: &[T]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let bytes = std::mem::size_of_val(rows);
+    if offset.checked_add(bytes).map_or(true, |e| e > b.bytes) {
+        return Err("FUTURE_SCAN_UPLOAD_RANGE".into());
+    }
+    crate::generic_native::checked!(cudaMemcpy, unsafe {
+        cudaMemcpy(b.at::<c_void>(offset), rows.as_ptr().cast(), bytes, 1)
+    })
+}
+
+impl SegmentedDistributedBfs {
+    // Preserve all-time distinct-vertex counts, including retired keys.
+    // Capacity admission uses bank_totals; only residency metrics subtract.
+    pub(super) fn resident_bank_totals(&self) -> [u64; 3] {
+        let mut rows = self.bank_totals;
+        rows[0] = rows[0].saturating_sub(self.future_retired_rows);
+        rows
+    }
+
+    pub(super) fn maintain_future_pages(
+        &mut self,
+        boundary_stop: &impl Fn() -> u32,
+    ) -> Result<u32> {
+        let Some(mut state) = self.future_history.take() else {
+            return Ok(0);
+        };
+        let result = self.try_future_pages(&mut state, boundary_stop);
+        self.future_history = Some(state);
+        result
+    }
+
+    fn try_future_pages(
+        &mut self,
+        history: &mut FutureHistory,
+        boundary_stop: &impl Fn() -> u32,
+    ) -> Result<u32> {
+        // Only ordinary traversal with immutable private hash tables.
+        // All other representations (including Batch's shared directory)
+        // retain the established path. Recheck the actual runtime state.
+        if boundary_stop() != 0
+            || history.disabled
+            || history
+                .cover
+                .as_ref()
+                .is_some_and(|c| c.fixed_span() && !c.informative())
+            || self.depth == 0
+            || self.layout.banks != 1
+            || self.strategy == SegmentStrategy::Batch
+            || self.bitmap.is_some()
+            || self.pack4.is_some()
+            || self.affine_packed.is_some()
+            || self.nearest.is_some()
+            || self.window.is_some()
+            || self.ownership.is_some()
+            || self.cold_history.is_some()
+            || self.generation_staging.is_some()
+            || self.plan.parent_transport
+            || self.packet_resource
+            || self.hash_shards.iter().any(Option::is_some)
+        {
+            return Ok(0);
+        }
+        // Do not pay for a scan when the next complete extent is readily
+        // affordable. When it is not, the existing allocator may shrink
+        // the extent, so an attempt can improve actual storage geometry.
+        let (mut free, mut total) = (0usize, 0usize);
+        crate::generic_native::checked!(cudaMemGetInfo, unsafe {
+            mgbfs_cuda::native_owner::cudaMemGetInfo(&mut free, &mut total)
+        })?;
+        let available = self
+            .remaining_bytes
+            .min((free as u64).saturating_sub(self.reserve_bytes));
+        let preferred = self
+            .segments
+            .iter()
+            .enumerate()
+            .try_fold(self.layout.device_bytes, |largest, (shard, bucket)| {
+                let n = bucket.len().checked_add(1)?;
+                let bytes = n.checked_mul(size_of::<SegmentDescriptor>())?;
+                let descriptor = if n > 1
+                    && !self.descriptor_cache[shard]
+                        .as_ref()
+                        .is_some_and(|c| c.data.bytes >= bytes)
+                {
+                    bytes as u64
+                } else {
+                    0
+                };
+                Some(largest.max(self.layout.device_bytes.checked_add(descriptor)?))
+            })
+            .unwrap_or(u64::MAX);
+        if available >= preferred
+            || self
+                .capacity_limit
+                .is_some_and(|limit| self.bank_totals[0] >= limit)
+        {
+            return Ok(0);
+        }
+        // If all possible routed edges fit each shard's existing free rows,
+        // the next expansion cannot require any additional extent.
+        let upper = self
+            .counts
+            .iter()
+            .fold(0u64, |s, &v| s.saturating_add(v))
+            .saturating_mul(u64::from(self.base.generators));
+        if self.segments.iter().all(|bucket| {
+            bucket.iter().fold(0u64, |s, p| {
+                s.saturating_add(p.desc.capacity.saturating_sub(p.banks[0]))
+            }) >= upper
+        }) {
+            return Ok(0);
+        }
+        let host = host_headroom()
+            .and_then(|v| v.checked_div(u64::from(self.plan.world)))
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        if host < history.host_payload {
+            return Ok(0);
+        }
+        let mut leases = Vec::new();
+        let Some(lease_count) = self.current.len().checked_add(self.previous.len()) else {
+            return Ok(0);
+        };
+        let lease_bytes = lease_count.saturating_mul(size_of::<PageId>());
+        if lease_bytes > host.saturating_sub(history.host_payload)
+            || leases.try_reserve_exact(lease_count).is_err()
+        {
+            return Ok(0);
+        }
+        leases.extend(
+            self.current
+                .iter()
+                .chain(&self.previous)
+                .map(|r| PageId(r.shard, r.segment)),
+        );
+        leases.sort_unstable();
+        leases.dedup();
+        let mut scans = vec![];
+        let count = self
+            .segments
+            .iter()
+            .try_fold(0usize, |s, b| s.checked_add(b.len()))
+            .unwrap_or(usize::MAX);
+        let scan_bytes = count.saturating_mul(size_of::<PageScan>() + size_of::<PageId>());
+        let host_remaining = host
+            .saturating_sub(history.host_payload)
+            .saturating_sub(lease_bytes)
+            .saturating_sub(scan_bytes);
+        if scan_bytes
+            > host
+                .saturating_sub(history.host_payload)
+                .saturating_sub(lease_bytes)
+            || scans.try_reserve_exact(count).is_err()
+        {
+            return Ok(0);
+        }
+        for (shard, bucket) in self.segments.iter().enumerate() {
+            for (segment, p) in bucket.iter().enumerate() {
+                // Full private pages are structurally sealed. Partial
+                // pages remain a useful append extent instead of forcing
+                // a speculative new allocation.
+                if p.banks[0] != 0
+                    && p.banks[0] == p.desc.capacity
+                    && leases.binary_search(&PageId(shard, segment)).is_err()
+                {
+                    if p.future_cursor > p.banks[0] {
+                        return Err("FUTURE_SCAN_CURSOR".into());
+                    }
+                    scans.push(PageScan {
+                        shard,
+                        segment,
+                        initialized: p.banks[0],
+                        cursor: p.future_cursor,
+                        bytes: p.device_bytes,
+                    });
+                }
+            }
+        }
+        if scans.is_empty() {
+            return Ok(0);
+        }
+        // One new structural step per pressured committed boundary;
+        // a fixed module is reused, not repeatedly recomputed.
+        if !history.cover.as_ref().is_some_and(CheckedCover::fixed_span) {
+            if let Some(c) = history.proof.advance_span_with(&|| boundary_stop() == 0) {
+                // A proved fixed span equals the previous exact span.
+                // Do not rescan known witnesses in an unchanged set.
+                if history.cover.is_none() || !c.fixed_span() {
+                    history.generation = history
+                        .generation
+                        .checked_add(1)
+                        .ok_or("FUTURE_COVER_GENERATION")?;
+                }
+                history.cover = Some(c);
+            }
+        }
+        if boundary_stop() != 0 {
+            return Ok(0);
+        }
+        let Some(cover) = history.cover.as_ref() else {
+            return Ok(0);
+        };
+        scans.retain(|s| {
+            self.segments[s.shard][s.segment].future_scan_generation != history.generation
+        });
+        if scans.is_empty() {
+            return Ok(0);
+        }
+        if !cover.informative() || cover.at_depth(self.depth).is_none() {
+            return Ok(0);
+        }
+        // The legacy producer metadata queue is a pure scratch lease:
+        // source/owner/route streams are drained at this committed
+        // boundary, and the next route writes its own metadata. Avoid
+        // allocating new memory precisely when the device is full.
+        // Peer packet/carousel queues have additional leases and are
+        // excluded; an isolated local rank may reuse the same metadata.
+        let borrowed = if self
+            .packet
+            .as_ref()
+            .map_or(true, |p| p.future_scratch_reusable())
+            && !self.plan.compact_route_lookahead
+        {
+            let b = &self.send[0].records;
+            (!b.ptr.is_null() && (b.ptr as usize) % std::mem::align_of::<DevicePage>() == 0)
+                .then_some(ScratchView {
+                    ptr: b.ptr,
+                    bytes: b.bytes,
+                })
+        } else {
+            None
+        };
+        let allocation = usize::try_from(available).unwrap_or(usize::MAX);
+        // Prefer an existing lease when it is large enough to host one
+        // page; otherwise retain the fallible allocation fallback.
+        let wire_min = cover.wire(self.depth, host_remaining.saturating_mul(2));
+        let Some(wire) = wire_min else { return Ok(0) };
+        let min = ScanLayout::new(
+            wire.images.len(),
+            wire.constraints.len(),
+            wire.terms.len(),
+            1,
+        )
+        .map(|l| l.bytes)
+        .unwrap_or(usize::MAX);
+        let borrowed = borrowed.filter(|b| b.bytes >= min);
+        let device = borrowed.map_or(allocation, |b| b.bytes);
+        // Select the largest batch that fits the actual scratch geometry.
+        // All subsequent batches reuse the same immutable wire and slab.
+        let fit = |np| {
+            ScanLayout::new(
+                wire.images.len(),
+                wire.constraints.len(),
+                wire.terms.len(),
+                np,
+            )
+            .filter(|l| l.bytes <= device && l.bytes <= host_remaining)
+        };
+        let mut lo = 0usize;
+        let mut hi = scans.len().min(u32::MAX as usize);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2 + (hi - lo) % 2;
+            if fit(mid).is_some() {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        if lo == 0 {
+            return Ok(0);
+        }
+        self.quiesce()?;
+        if let Some(stream) = self.packet.as_ref().and_then(|p| p.stream.as_ref()) {
+            crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                cudaStreamSynchronize(stream.ptr)
+            })?;
+        }
+        let (layout, buffer, chunk_size, owned) = if let Some(buffer) = borrowed {
+            let Some(layout) = fit(lo) else { return Ok(0) };
+            (layout, buffer, lo, None)
+        } else {
+            loop {
+                let Some(layout) = fit(lo) else { return Ok(0) };
+                if let Some(allocation) = RawBuffer::try_new(layout.bytes, self.base.device)? {
+                    let buffer = ScratchView {
+                        ptr: allocation.ptr,
+                        bytes: allocation.bytes,
+                    };
+                    break (layout, buffer, lo, Some(allocation));
+                }
+                if lo == 1 {
+                    return Ok(0);
+                }
+                lo /= 2;
+            }
+        };
+        self.future_scan_peak_bytes = self.future_scan_peak_bytes.max(layout.bytes as u64);
+        if let Some(allocation) = owned.as_ref() {
+            self.storage_peak_requested = self.storage_peak_requested.max(
+                (self.storage_budget - self.remaining_bytes)
+                    .saturating_add(allocation.bytes as u64),
+            );
+        }
+        upload(&buffer, layout.images, &wire.images)?;
+        upload(&buffer, layout.constraints, &wire.constraints)?;
+        upload(&buffer, layout.terms, &wire.terms)?;
+        let c = DeviceCover {
+            modulus: wire.modulus,
+            rows: wire.rows,
+            cols: wire.cols,
+            image_count: wire.images.len() as u32,
+            constraint_count: wire.constraints.len() as u32,
+            term_count: wire.terms.len() as u32,
+            images: buffer.at(layout.images),
+            constraints: buffer.at(layout.constraints),
+            terms: buffer.at(layout.terms),
+        };
+        let stream = self.base.stream.ptr;
+        let mut processed = 0usize;
+        let mut cursors = Vec::new();
+        let mut pages = Vec::new();
+        if cursors.try_reserve_exact(chunk_size).is_err()
+            || pages.try_reserve_exact(chunk_size).is_err()
+        {
+            return Ok(0);
+        }
+        for chunk in scans.chunks_mut(chunk_size) {
+            if boundary_stop() != 0 {
+                break;
+            }
+            cursors.clear();
+            pages.clear();
+            cursors.extend(chunk.iter().map(|v| v.cursor));
+            upload(&buffer, layout.cursors, &cursors)?;
+            pages.extend(chunk.iter().enumerate().map(|(i, s)| DevicePage {
+                history: self.segments[s.shard][s.segment].desc,
+                initialized_rows: s.initialized,
+                cursor: buffer.at(layout.cursors + i * size_of::<u64>()),
+                proposed_cursor: buffer.at(layout.proposed + i * size_of::<u64>()),
+                scan_suffix: buffer.at(layout.flags + i * size_of::<u32>()),
+            }));
+            upload(&buffer, layout.pages, &pages)?;
+            upload(&buffer, layout.error, &[0u32])?;
+            crate::generic_native::checked!(mgbfs_future_scan_pages, unsafe {
+                (history.scan)(
+                    self.plan.state_bytes,
+                    c,
+                    buffer.at(layout.pages),
+                    chunk.len() as u32,
+                    buffer.at(layout.error),
+                    stream,
+                )
+            })?;
+            crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
+                cudaStreamSynchronize(stream)
+            })?;
+            let mut error = 0u32;
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                cudaMemcpy(
+                    (&mut error as *mut u32).cast(),
+                    buffer.at::<c_void>(layout.error),
+                    4,
+                    2,
+                )
+            })?;
+            if error != 0 {
+                // No live detector or host cursor has changed yet,
+                // including receipts from earlier chunks.
+                history.disabled = true;
+                eprintln!(
+                    "FUTURE_HISTORY_RECEIPT_REJECTED rank={} depth={} code={}",
+                    self.rank, self.depth, error
+                );
+                return Ok(0);
+            }
+            crate::generic_native::checked!(cudaMemcpy, unsafe {
+                cudaMemcpy(
+                    cursors.as_mut_ptr().cast(),
+                    buffer.at::<c_void>(layout.cursors),
+                    std::mem::size_of_val(cursors.as_slice()),
+                    2,
+                )
+            })?;
+            for (s, &cursor) in chunk.iter_mut().zip(&cursors) {
+                if cursor < s.cursor || cursor > s.initialized {
+                    return Err("FUTURE_SCAN_CURSOR_RESULT".into());
+                }
+                s.cursor = cursor;
+            }
+            processed += chunk.len();
+        }
+        scans.truncate(processed);
+        // The host must validate the entire receipt before making a
+        // physical deletion. Temporary scan storage is not live history.
+        drop(owned);
+        let plan = super::future_retirement_plan::plan(
+            &scans,
+            &leases,
+            self.depth,
+            cover.earliest_depth(),
+            true,
+        )
+        .map_err(str::to_owned)?;
+        let retired = self
+            .future_retired_rows
+            .checked_add(plan.rows)
+            .filter(|&x| x <= self.bank_totals[0])
+            .ok_or("FUTURE_RETIRE_LOGICAL_COUNT")?;
+        let retired_bytes = self
+            .future_retired_extent_bytes
+            .checked_add(plan.bytes)
+            .ok_or("FUTURE_RETIRE_EXTENT_COUNT")?;
+        for s in &scans {
+            let p = &self.segments[s.shard][s.segment];
+            if p.banks[0] != s.initialized || p.device_bytes != s.bytes {
+                return Err("FUTURE_RETIRE_STALE_PAGE".into());
+            }
+        }
+        for s in &scans {
+            let p = &mut self.segments[s.shard][s.segment];
+            p.future_cursor = s.cursor;
+            p.future_scan_generation = history.generation;
+        }
+        if !plan.remove.is_empty() {
+            for PageId(shard, segment) in plan.remove {
+                self.segments[shard][segment].banks = [0; 3];
+            }
+            let status = self.reclaim_empty_hash_segments()?;
+            if status != 0 {
+                return Ok(status);
+            }
+            self.future_retired_rows = retired;
+            self.future_retired_extent_bytes = retired_bytes;
+        }
+        Ok(0)
+    }
+}

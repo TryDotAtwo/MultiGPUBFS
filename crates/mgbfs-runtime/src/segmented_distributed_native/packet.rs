@@ -2417,6 +2417,13 @@ pub(super) struct PacketRuntime {
 }
 
 impl PacketRuntime {
+    // Only an isolated rank without any asynchronous packet carousel
+    // or route lookahead may lease its ordinary producer metadata
+    // scratch at a committed, fully drained layer boundary.
+    pub(super) fn future_scratch_reusable(&self)->bool{
+        self.config.is_local_rank() && self.carousel.is_none() && self.receive.is_none()
+            && self.route_prefetch.is_none() && !self.route_lookahead
+    }
     pub(super) fn install_csr(
         &mut self,
         shard: mgbfs_core::csr::CsrShard,

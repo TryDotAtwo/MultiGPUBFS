@@ -23,9 +23,19 @@ pub(crate) struct CheckedCover {
     cols: usize,
     q: u64, // zero denotes 2^64
     earliest_depth: u64,
+    fixed_span: bool,
     images: Vec<Image>,
 }
 impl CheckedCover {
+    pub(crate) fn fixed_span(&self) -> bool {
+        self.fixed_span
+    }
+    pub(crate) fn earliest_depth(&self) -> u64 {
+        self.earliest_depth
+    }
+    pub(crate) fn informative(&self) -> bool {
+        self.images.iter().all(|im| !im.constraints.is_empty())
+    }
     pub(crate) fn shape(&self) -> (usize, usize, u64) {
         (self.rows, self.cols, self.q)
     }
@@ -85,6 +95,7 @@ pub(crate) struct CoverVerifier {
     q: u64,
     offset: u64,
     level: u64,
+    exact_span_chain: bool,
     // Operators and source bases are fixed by the checked induction,
     // not supplied again by a later proposal.
     moves: Vec<Vec<u64>>,
@@ -132,6 +143,7 @@ impl CoverVerifier {
             q,
             offset,
             level: 0,
+            exact_span_chain: true,
             moves: operators
                 .iter()
                 .map(|(_, a)| a.iter().map(|&v| residue(v, q)).collect())
@@ -200,7 +212,7 @@ impl CoverVerifier {
         }
         Some(())
     }
-    fn commit(&mut self, target: Vec<Image>) -> Option<CheckedCover> {
+    fn commit(&mut self, target: Vec<Image>, fixed_span: bool) -> Option<CheckedCover> {
         let earliest_depth = self.level.checked_add(self.offset)?.max(1);
         let level = self.level.checked_add(1)?;
         // Only columns are needed in the next verification. Preserve
@@ -218,6 +230,7 @@ impl CoverVerifier {
             cols: self.cols,
             q: self.q,
             earliest_depth,
+            fixed_span,
             images: target,
         })
     }
@@ -247,7 +260,9 @@ impl CoverVerifier {
                 }
             }
         }
-        self.commit(target)
+        let result = self.commit(target, false)?;
+        self.exact_span_chain = false;
+        Some(result)
     }
 }
 
@@ -386,7 +401,19 @@ struct BasisForm {
     image: Image,
 }
 impl BasisForm {
+    #[cfg(test)]
     fn compile(columns: &[Vec<u64>], n: usize, q: u64) -> Self {
+        Self::compile_checked(columns, n, q, &|| true).unwrap()
+    }
+    fn compile_checked(
+        columns: &[Vec<u64>],
+        n: usize,
+        q: u64,
+        proceed: &impl Fn() -> bool,
+    ) -> Option<Self> {
+        if !proceed() {
+            return None;
+        }
         let k = columns.len();
         let mut a: Vec<Vec<u64>> = (0..n)
             .map(|i| columns.iter().map(|v| v[i]).collect())
@@ -396,6 +423,9 @@ impl BasisForm {
         let modulus = if q == 0 { 1u128 << 64 } else { u128::from(q) };
         let mut divisors = vec![modulus; n];
         for p in 0..n.min(k) {
+            if !proceed() {
+                return None;
+            }
             let Some((i, j)) = (p..n).find_map(|i| (p..k).find(|&j| a[i][j] != 0).map(|j| (i, j)))
             else {
                 break;
@@ -410,6 +440,9 @@ impl BasisForm {
             }
             loop {
                 for i in p + 1..n {
+                    if !proceed() {
+                        return None;
+                    }
                     let (pivot, b) = (a[p][p], a[i][p]);
                     if b == 0 {
                         continue;
@@ -437,6 +470,9 @@ impl BasisForm {
                 }
                 let mut revisit = false;
                 for j in p + 1..k {
+                    if !proceed() {
+                        return None;
+                    }
                     let (pivot, b) = (a[p][p], a[p][j]);
                     if b == 0 {
                         continue;
@@ -486,14 +522,14 @@ impl BasisForm {
                 (d, terms)
             })
             .collect();
-        Self {
+        Some(Self {
             u,
             divisors,
             image: Image {
                 columns,
                 constraints,
             },
-        }
+        })
     }
     /// A checked integer quotient in the diagonal ring coordinates.
     /// The independently checked factorization later verifies it.
@@ -531,15 +567,25 @@ impl CoverVerifier {
     /// at most n basis columns, even when labels or prior modules are many.
     /// For resource admission the caller still needs to price the complete
     /// preparation and checked witnesses against available memory and work.
+    #[cfg(test)]
     pub(crate) fn advance_span(&mut self) -> Option<CheckedCover> {
+        self.advance_span_with(&|| true)
+    }
+    pub(crate) fn advance_span_with(
+        &mut self,
+        proceed: &impl Fn() -> bool,
+    ) -> Option<CheckedCover> {
         let n = self.rows;
         let q = self.q;
-        let mut dst = BasisForm::compile(&[], n, q);
+        let mut dst = BasisForm::compile_checked(&[], n, q, proceed)?;
         for src in &self.bases {
             for a in &self.moves {
                 let mut union = dst.image.columns.clone();
                 let mut changed = false;
                 for x in &src.columns {
+                    if !proceed() {
+                        return None;
+                    }
                     let y = applied(a, x, n, q);
                     if dst.coefficients(&y, q).is_none() {
                         union.push(y);
@@ -547,7 +593,7 @@ impl CoverVerifier {
                     }
                 }
                 if changed {
-                    dst = BasisForm::compile(&union, n, q)
+                    dst = BasisForm::compile_checked(&union, n, q, proceed)?
                 }
             }
         }
@@ -558,12 +604,35 @@ impl CoverVerifier {
         for src in &self.bases {
             for a in &self.moves {
                 for x in &src.columns {
+                    if !proceed() {
+                        return None;
+                    }
                     let c = dst.coefficients(&applied(a, x, n, q), q)?;
                     self.check_column(a, x, &dst.image.columns, &c)?;
                 }
             }
         }
-        self.commit(vec![dst.image])
+        // In the exact span chain started at the ambient module, the
+        // next span is contained in the prior one. Reverse inclusion
+        // certifies the fixed point; this is a stopping optimization only.
+        let fixed = self.exact_span_chain
+            && self.bases.len() == 1
+            && self.bases[0].columns.iter().all(|x| {
+                dst.coefficients(x, q).is_some_and(|c| {
+                    (0..n).all(|i| {
+                        dst.image
+                            .columns
+                            .iter()
+                            .zip(&c)
+                            .fold(0, |s, (y, &v)| plus_prod(s, y[i], v, q))
+                            == x[i]
+                    })
+                })
+            });
+        if !proceed() {
+            return None;
+        }
+        self.commit(vec![dst.image], fixed)
     }
 }
 
@@ -680,6 +749,29 @@ mod proposal_tests {
                 }
             }
         }
+    }
+    #[test]
+    fn cancelled_proposal_is_not_committed() {
+        let mut v = CoverVerifier::new(2, 1, &[1, 0], &[(4, &[0, 0, 1, 0])]).unwrap();
+        let ticks = std::cell::Cell::new(0);
+        assert!(v
+            .advance_span_with(&|| {
+                ticks.set(ticks.get() + 1);
+                ticks.get() < 5
+            })
+            .is_none());
+        let c = v.advance_span().unwrap();
+        assert_eq!(c.at_depth(1).unwrap()[0].columns, vec![vec![0, 1]]);
+    }
+    #[test]
+    fn exact_span_fixed_point() {
+        let mut v = CoverVerifier::new(2, 1, &[1, 0], &[(4, &[0, 0, 1, 0])]).unwrap();
+        assert!(!v.advance_span().unwrap().fixed_span());
+        assert!(!v.advance_span().unwrap().fixed_span());
+        assert!(v.advance_span().unwrap().fixed_span());
+        let mut v = CoverVerifier::new(2, 1, &[1, 0], &[(4, &[0, 1, 1, 0])]).unwrap();
+        let c = v.advance_span().unwrap();
+        assert!(c.fixed_span() && !c.informative());
     }
     #[test]
     fn word_ring_nonunit_and_composite() {

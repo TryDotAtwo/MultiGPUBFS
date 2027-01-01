@@ -1455,7 +1455,7 @@ impl SegmentedDistributedBfs {
                     let live = self.bank_totals.iter().try_fold(0u64, |a, &v| {
                         a.checked_add(v).ok_or("SEGMENTED_LIVE_COUNT_OVERFLOW")
                     })?;
-                    self.peak_live_rows = self.peak_live_rows.max(live);
+                    self.peak_live_rows = self.peak_live_rows.max(live.checked_sub(self.future_retired_rows).ok_or("FUTURE_RETIRE_LOGICAL_COUNT")?);
                     seg.banks[bank as usize] = accepted;
                     if values[1] & 256 != 0 {
                         if !sorted || values[1] & (8 | 16) != 0 || values[0] == 0 || accepted != old

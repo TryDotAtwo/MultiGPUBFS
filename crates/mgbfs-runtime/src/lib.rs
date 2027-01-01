@@ -122,6 +122,9 @@ pub mod segmented_history;
 #[cfg(any(test, feature = "cuda"))]
 #[allow(dead_code)]
 mod future_cover_certificate;
+#[cfg(all(test, not(all(feature = "cuda", target_os = "linux"))))]
+#[path = "segmented_distributed_native/future_retirement_plan.rs"]
+mod future_retirement_plan;
 pub mod segmented_strategy;
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]

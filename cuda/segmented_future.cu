@@ -1,6 +1,8 @@
 #include "segmented_future.cuh"
 #include <cuda/atomic>
 #include <cuda_runtime.h>
+static_assert(sizeof(MgbfsFutureCover)==56, "future cover ABI");
+static_assert(sizeof(MgbfsFuturePage)==80, "future page ABI");
 
 namespace {
 static uint32_t blocks(uint64_t n){uint64_t b=(n+255)/256;return uint32_t(b>65535?65535:b);}
