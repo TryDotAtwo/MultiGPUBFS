@@ -1041,9 +1041,22 @@ def test_session_keeps_warm_arenas_until_the_pilot_scope_changes(tmp_path, monke
         if separate_history_disk:
             assert history_directory.parent == scratch_root
         limits = (60, 60, None) if budget_changes else (None,) * 3
-        results = [session.bfs(graph, output=result_root / f"run-{index}", max_seconds=limit)
-                   for index, limit in enumerate(limits)]
+        results = []
+        with monkeypatch.context() as warm:
+            for index, limit in enumerate(limits):
+                # Native execution is stubbed here. Model the same resident
+                # worker identity after cold start for the two warm calls.
+                if index == 1:
+                    warm.setattr(session._pool, "workers", [object()])
+                results.append(session.bfs(graph, output=result_root / f"run-{index}", max_seconds=limit))
 
+    forecasts = [r.report["session_policy"].get("direct_proof_continuation") for r in results]
+    assert forecasts[:2] == [None, None]
+    if budget_changes:
+        assert forecasts[2] is None
+    else:
+        assert forecasts[2]["samples"] == 1
+        assert forecasts[2]["mean_seconds"] > 0
     assert quotas[:2] == [1 << 30, 1 << 30]
     if budget_changes:
         assert quotas[2] == quotas[1]
