@@ -27,7 +27,7 @@ def _bezout(a,b):
     return old_r,old_s,old_t
 
 
-def modular_kernel_size(matrix,n,modulus,check=None,*,limit=None):
+def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False):
     """Exact kernel cardinality over Z/modulus using invertible operations.
 
     A divisibility-ordered Smith form is unnecessary: any diagonal form
@@ -39,17 +39,22 @@ def modular_kernel_size(matrix,n,modulus,check=None,*,limit=None):
         raise ValueError("CREDIT_KERNEL_SHAPE")
     tick=check if check is not None else lambda:None
     storage=ProofStorage(check)
-    storage.fits(n*(storage.tuple_bytes(n)+n*getsizeof(modulus)))
+    storage.fits((1+int(transform))*n*(storage.tuple_bytes(n)+n*getsizeof(modulus)))
     a=[[matrix[i*n+j]%modulus for j in range(n)] for i in range(n)]
+    u=[[int(i==j) for j in range(n)] for i in range(n)] if transform else None
+    diagonal=[]
     result=1
     for k in range(n):
         tick()
         pivot=next(((i,j) for i in range(k,n) for j in range(k,n) if a[i][j]),None)
         if pivot is None:
-            return (result*modulus**(n-k) if limit is None else
+            result=(result*modulus**(n-k) if limit is None else
                     _mul(result,_bounded_power(modulus,n-k,limit),limit))
+            diagonal.extend([0]*(n-k))
+            break
         i,j=pivot
         a[k],a[i]=a[i],a[k]
+        if u is not None:u[k],u[i]=u[i],u[k]
         for row in a:
             row[k],row[j]=row[j],row[k]
         while True:
@@ -61,11 +66,16 @@ def modular_kernel_size(matrix,n,modulus,check=None,*,limit=None):
                 if b%p==0:
                     quotient=b//p
                     a[i]=[(x-quotient*y)%modulus for x,y in zip(a[i],a[k])]
+                    if u is not None:u[i]=[(x-quotient*y)%modulus for x,y in zip(u[i],u[k])]
                 else:
-                    g,u,v=_bezout(p,b)
+                    g,s,t=_bezout(p,b)
                     old,new=a[k],a[i]
-                    a[k]=[(u*x+v*y)%modulus for x,y in zip(old,new)]
+                    a[k]=[(s*x+t*y)%modulus for x,y in zip(old,new)]
                     a[i]=[((-b//g)*x+(p//g)*y)%modulus for x,y in zip(old,new)]
+                    if u is not None:
+                        old,new=u[k],u[i]
+                        u[k]=[(s*x+t*y)%modulus for x,y in zip(old,new)]
+                        u[i]=[((-b//g)*x+(p//g)*y)%modulus for x,y in zip(old,new)]
             reduced=False
             for j in range(k+1,n):
                 b,p=a[k][j],a[k][k]
@@ -76,19 +86,25 @@ def modular_kernel_size(matrix,n,modulus,check=None,*,limit=None):
                     for row in a:
                         row[j]=(row[j]-quotient*row[k])%modulus
                 else:
-                    g,u,v=_bezout(p,b)
+                    g,s,t=_bezout(p,b)
                     for row in a:
                         x,y=row[k],row[j]
-                        row[k]=(u*x+v*y)%modulus
+                        row[k]=(s*x+t*y)%modulus
                         row[j]=((-b//g)*x+(p//g)*y)%modulus
                     reduced=True
                     break
             if not reduced:
                 break
+        diagonal.append(a[k][k])
         result*=gcd(a[k][k],modulus)
         if limit is not None and result>limit:
-            return limit+1
-    return result
+            return limit+1,(),None
+    return result,tuple(diagonal),None if u is None else tuple(tuple(row) for row in u)
+
+
+def modular_kernel_size(matrix,n,modulus,check=None,*,limit=None):
+    """Exact kernel cardinality, or a counter-cap saturation sentinel."""
+    return _modular_reduce(matrix,n,modulus,check,limit=limit)[0]
 
 
 def _mul(a,b,limit):

@@ -1,0 +1,188 @@
+"""Target-dependent credit certificates over a certified uniform residue ring."""
+from dataclasses import dataclass
+from collections import Counter
+from math import gcd
+from time import perf_counter
+from .graph_definition import GraphDefinition
+from .incoming_credit import _modular_reduce,_no_wrap,_WORD
+from .structural_storage import ProofStorage,ProofUnavailable
+from sys import getsizeof
+
+
+@dataclass(frozen=True)
+class ResidueImage:
+    q: int
+    rows: int
+    transform: tuple
+    divisors: tuple
+    kernel: int
+
+    @classmethod
+    def compile(cls,matrix,n,q,check=None):
+        count,diagonal,u=_modular_reduce(matrix,n,q,check,transform=True)
+        return cls(q,n,u,tuple(gcd(d,q) for d in diagonal),count)
+
+    def contains(self,target,columns,check=None):
+        if len(target)!=self.rows*columns:
+            raise ValueError("CREDIT_IMAGE_SHAPE")
+        tick=check if check is not None else lambda:None
+        for row,d in zip(self.transform,self.divisors):
+            tick()
+            for j in range(columns):
+                # d divides q, so reduction mod q does not alter divisibility.
+                if sum(v*target[i*columns+j] for i,v in enumerate(row))%d:
+                    return False
+        return True
+
+    @property
+    def cardinality(self):
+        return self.q**self.rows//self.kernel
+
+
+def _uniform_ring(graph):
+    action=graph._data["action"]
+    if action["kind"]!="matrix":
+        return None
+    mods={g["modulo"] for g in action["generators"]}
+    if len(mods)!=1:
+        return None
+    mod=next(iter(mods))
+    if not mod:
+        return _WORD
+    if _WORD%mod==0 or all(_no_wrap(g["matrix"],action["rows"],mod) for g in action["generators"]):
+        return mod
+    return None
+
+
+def _multiply(a,b,n,q,check):
+    rows=[]
+    for i in range(n):
+        if check:check()
+        rows.extend(sum(a[i*n+k]*b[k*n+j] for k in range(n))%q for j in range(n))
+    return tuple(rows)
+
+
+@dataclass(frozen=True)
+class ImageCreditPlan:
+    ring: int
+    rows: int
+    columns: int
+    word_ring: bool
+    labels: tuple
+    # Per label: ambient image, ambient fiber, optional cover fibers.
+    source_image_count: int
+    source_union_bound: int
+    exceptional_targets: tuple
+    root_outside_domain: bool
+    ambient_upper: int
+    upper: int
+    pair_products: int
+    preparation_seconds: float
+
+    def cap(self,target,check=None):
+        target=tuple(target)
+        if len(target)!=self.rows*self.columns:
+            raise ValueError("CREDIT_TARGET_SHAPE")
+        extra=self.exceptional_targets.count(target)
+        total=extra
+        # Uniform positive moduli can only output canonical residues.
+        if not self.word_ring and any(v<0 or v>=self.ring for v in target):
+            return total
+        ambient_total=extra if self.root_outside_domain else 0
+        zero=all(v==0 for v in target)
+        for image,ambient,fibers in self.labels:
+            if not image.contains(target,self.columns,check):
+                continue
+            ambient_total+=ambient
+            value=min(ambient,self.source_union_bound)
+            if fibers is not None:
+                active=[fiber for im,fiber in fibers if im.contains(target,self.columns,check)]
+                # At target zero every nonempty source fiber contains
+                # the same zero source. Subtract this common overlap.
+                covered=sum(active)-(len(active)-1 if zero and active else 0)
+                value=min(value,covered)
+            total+=value
+        return min(total,ambient_total,self.upper)
+
+
+def compile_image_credit(graph,check=None,*,pair_products=True):
+    """One-step canonical image cover; exact membership, conservative union.
+
+    This optional certificate is not an enabled backend or a promise that
+    evaluating every target will pay. General mixed/wrap cases stay on
+    the independent uniform bound.
+    """
+    q=_uniform_ring(graph)
+    if q is None:
+        return None
+    began=perf_counter()
+    action=graph._data["action"];n,m=action["rows"],action["cols"]
+    mod=action["generators"][0]["modulo"]
+    moves=tuple(tuple(g["matrix"]) for g in action["generators"])
+    storage=ProofStorage(check)
+    tick=check if check is not None else lambda:None
+    images={}
+    def descriptor(a):
+        a=tuple(v%q for v in a)
+        found=images.get(a)
+        if found is not None:return found
+        storage.refresh()
+        required=storage.tuple_bytes(n*n)+n*(storage.tuple_bytes(n)+n*getsizeof(q))
+        storage.fits(required)
+        im=ResidueImage.compile(a,n,q,check)
+        storage.retain(required+getsizeof(im)+getsizeof(im.divisors))
+        images[a]=im
+        return im
+    cover=[]
+    for a in dict.fromkeys(moves):
+        tick()
+        im=descriptor(a)
+        if any(old.contains(a,n,check) for _,old in cover):
+            continue
+        cover=[(b,old) for b,old in cover if not im.contains(b,n,check)]
+        cover.append((a,im))
+    domain=q**(n*m)
+    union=min(domain,sum(im.cardinality**m for _,im in cover)-max(0,len(cover)-1))
+    full_source=any(im.cardinality==q**n for _,im in cover)
+    root=tuple(graph.start)
+    root_in_domain=not mod or all(0<=v<q for v in root)
+    extra=() if root_in_domain and any(im.contains(root,m,check) for _,im in cover) else tuple(
+        tuple(GraphDefinition._multiply(a,root,n,m,mod)) for a in moves)
+    labels=[]
+    ambient_total=0;upper=0;products=0
+    for b in moves:
+        tick()
+        im=descriptor(b);ambient=im.kernel**m
+        ambient_total+=ambient
+        bound=min(ambient,union)
+        fibers=None
+        if pair_products and not full_source and ambient>1:
+            # The image quotient factor is an exact integer; source images
+            # may overlap, so summing their fibers is only an upper bound.
+            values=[]
+            existing=set(images)
+            try:
+                for a,source in cover:
+                    product=_multiply(b,a,n,q,check)
+                    composed=descriptor(product)
+                    if composed.kernel%source.kernel:
+                        raise RuntimeError("CREDIT_IMAGE_FIBER_RATIO")
+                    values.append((composed,(composed.kernel//source.kernel)**m))
+                    products+=1
+                fibers=tuple(values)
+            except (ProofUnavailable,MemoryError):
+                fibers=None
+                values.clear()
+                for key in set(images)-existing:
+                    del images[key]
+                storage.refresh()
+            if fibers is not None:bound=min(bound,sum(v for _,v in fibers))
+        labels.append((im,ambient,fibers));upper+=bound
+    # A root outside the ambient domain contributes once per label; one
+    # outside the cover but inside domain is already included in ambient.
+    # The extra list is exact target-specific for the covered plan.
+    root_upper=max(Counter(extra).values(),default=0)
+    ambient_total+=root_upper if not root_in_domain else 0
+    upper=min(ambient_total,upper+root_upper)
+    return ImageCreditPlan(q,n,m,not mod,tuple(labels),len(cover),union,extra,not root_in_domain,
+                           ambient_total,upper,products,perf_counter()-began)
