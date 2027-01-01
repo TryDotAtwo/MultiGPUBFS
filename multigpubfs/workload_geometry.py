@@ -2844,6 +2844,11 @@ class _JointPlanes:
         # with the inverse transports all covers to either source.
         source = max(blocks, key=len)
         base = {i: j for j, i in enumerate(source)}
+        # A bijectively labelled source already determines every
+        # covered plane. Keep the ordinary synchronized projection
+        # and its public coordinate/restore metadata in that case.
+        if len({seed[i] for i in source}) == len(source):
+            return None
         storage = ProofStorage(check)
         storage.fits(len(source) * storage.tuple_bytes(len(blocks)))
         columns = [[i] for i in source]
@@ -2865,6 +2870,12 @@ class _JointPlanes:
                 decoder[i] = j, k
             key = tuple(seed[i] for i in column)
             tokens.append(codes.setdefault(key, len(codes)))
+        # A projection of the joint alphabet is injective exactly
+        # when it has as many symbols as the joint alphabet itself.
+        # Only a source-sized plane can act as a bijective base.
+        for block in blocks:
+            if len(block) == len(source) and len({seed[i] for i in block}) == len(codes):
+                return None
         reduced = GraphDefinition.permutation(
             [[base[m[i]] for i in source] for m in actions], tokens
         )
