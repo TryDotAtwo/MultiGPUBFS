@@ -73,7 +73,9 @@ def test_public_counts_and_samples_for_distinct_rows(tmp_path):
     graph=GraphDefinition.matrix(n,n,moves,root)
     expected=graph.exact_layers(1000)
     proof=MatrixConjugateLayers.compile(graph,None,sample_limit=1000)
-    assert proof.sizes==tuple(map(len,expected))
+    direct=MatrixConjugateLayers.compile(graph,None,sample_limit=1000,witness_cache=False)
+    assert proof.sizes==direct.sizes==tuple(map(len,expected))
+    assert proof.operator_applications==direct.operator_applications
     for depth,layer in enumerate(expected):
         lifts=list(proof.iter_layer_states(depth))
         assert len(lifts)==len(layer)

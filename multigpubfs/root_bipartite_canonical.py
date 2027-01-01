@@ -205,6 +205,9 @@ class MatrixConjugateLayers:
     layers: tuple
     sizes: tuple
     operator_applications: int
+    witness_stats: tuple = ()
+    witness_overhead: float = 0.0
+    witness_estimated_saved: float = 0.0
 
     backend = "analytic_root_matrix_conjugation"
 
@@ -246,11 +249,13 @@ class MatrixConjugateLayers:
                 raise RuntimeError("MATRIX_CONJUGATE_LIFT_SIZE")
 
     @classmethod
-    def compile(cls, graph, check, *, sample_limit):
+    def compile(cls, graph, check, *, sample_limit, witness_cache=True):
         from sys import maxsize
         from .graph_definition import GraphDefinition
         from .row_multiset_quotient import _bounded_power
-        from .structural_storage import LocalTable
+        from .structural_storage import LocalTable, ProofStorageExceeded
+        from .physical_witness_cache import PhysicalWitnessCache
+        from time import perf_counter
         tick = check if check is not None else lambda:None
         action = graph._data["action"]
         if action["kind"] != "matrix":
@@ -302,7 +307,9 @@ class MatrixConjugateLayers:
         frontier = [first]
         layers,sizes = [],[]
         applications = 0
+        witness=PhysicalWitnessCache(storage,enabled=witness_cache)
         while frontier:
+            witness.start_layer()
             layer = tuple(frontier)
             layers.append(layer)
             sizes.append(sum(count for _,count in layer))
@@ -313,15 +320,32 @@ class MatrixConjugateLayers:
                     tick()
                     child=tuple(GraphDefinition._multiply(matrix,state,n,m,mod))
                     applications += 1
-                    key,aut=canonical_root_matrix(root,child,n,m,blocks,tick)
+                    if witness.seen(child):
+                        continue
+                    start_canon=perf_counter()
+                    try:
+                        key,aut=canonical_root_matrix(root,child,n,m,blocks,tick)
+                    except (ProofStorageExceeded, MemoryError):
+                        if not witness.known:
+                            raise
+                        witness.release()
+                        key,aut=canonical_root_matrix(root,child,n,m,blocks,tick)
+                    canon_seconds=perf_counter()-start_canon
                     if key in seen:
+                        witness.record(child,canon_seconds)
                         continue
                     if order%aut:
                         raise RuntimeError("MATRIX_CONJUGATE_ORBIT_SIZE")
                     record = child,order//aut
-                    table.add(key,*key,child,*child,record)
+                    try:
+                        table.add(key,*key,child,*child,record)
+                    except ProofStorageExceeded:
+                        witness.release()
+                        table.add(key,*key,child,*child,record)
                     seen.add(key)
                     following.append(record)
+                    witness.record(child,canon_seconds)
+                witness.finish_row()
                 table.advance(seen,1)
             frontier=following
         # The public sampler stops at sample_limit per layer; the iterator
@@ -329,6 +353,7 @@ class MatrixConjugateLayers:
         # Charge seen/queue and two output layers conservatively. Reading
         # counts doesn't require holding the canonical keys afterwards.
         del seen
+        witness.finish()
         storage.refresh()
         sample_count = min(sample_limit,max(sizes))
         row_bytes = storage.tuple_bytes(n*m) + n*m*getsizeof(0)
@@ -345,4 +370,5 @@ class MatrixConjugateLayers:
                            2*getsizeof(sample_rows))
         sample_bytes = sample_count*(3*row_bytes + 2*getsizeof([None]*(n*m))) + container_bytes
         storage.fits(sample_bytes)
-        return cls(n,m,blocks,generators,order//kernel,tuple(layers),tuple(sizes),applications)
+        return cls(n,m,blocks,generators,order//kernel,tuple(layers),tuple(sizes),applications,
+                   tuple(witness.stats.items()),witness.overhead,witness.saved)

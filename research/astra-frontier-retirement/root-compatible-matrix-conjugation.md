@@ -60,3 +60,31 @@ A focused 30-test suite passed. The chief unresolved price is exact
 canonization per child; normalized operator orbits and an observed-cost
 choice between implicit canonization and finite group maps may reduce it.
 No claim of universal polynomial canonization, GPU speed or archive support.
+
+## Exact physical witness memo
+
+An already processed physical state is also evidence of visited quotient
+membership. The memo stores only exact physical destination tuples which
+have actually passed through the canonical detector, never hashes without
+equality or speculative equivalent states. Hit skips canonization, miss
+uses the exact general detector. Layer boundaries change the workload:
+measure the first forced whole representative expansion, credit each hit
+with the actually measured past cost of canonizing that same state
+(one-point observational bootstrap estimate), and compare the cumulative
+estimated savings against actual lookup and insertion expenses. Stop
+optional memo work for the rest of the layer if not positive; reconsider
+on the next layer. This is an empirical price decision, not a claimed
+speed guarantee or mathematical exclusion. Memory is admitted against
+the same table resource inventory. On optional proof storage refusal the
+memo is dropped; on mandatory allocation/canonical scratch refusal retry
+once without its retained keys. No loss of distance semantics.
+
+On a paired standalone CPU experiment with identical inputs, full
+compilation from the same state:
+- 3×3 control: 0.0696 → 0.0287 s, 100/198 action destinations avoided a
+  repeated canonization.
+- 4×4 control: 3.6426 → 2.0766 s, 5,691/10,896 action destinations avoided
+  a repeated canonization. Measured memo work 0.04247 s; same-input
+  estimated saved canonical cost 1.70735 s. Both traversals returned the
+  identical complete layer count vector. Single ordered CPU control,
+  not a throughput or GPU scaling claim.

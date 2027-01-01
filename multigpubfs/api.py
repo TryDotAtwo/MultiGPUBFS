@@ -758,7 +758,10 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             report.update(matrix_conjugation_representatives=sum(map(len, orbit.layers)),
                           matrix_conjugation_blocks=[len(block) for block in orbit.blocks],
                           matrix_conjugation_group_order=orbit.group_order,
-                          matrix_conjugation_operator_applications=orbit.operator_applications)
+                          matrix_conjugation_operator_applications=orbit.operator_applications,
+                          matrix_conjugation_witness_stats=dict(orbit.witness_stats),
+                          matrix_conjugation_witness_overhead_seconds=orbit.witness_overhead,
+                          matrix_conjugation_witness_estimated_saved_seconds=orbit.witness_estimated_saved)
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,
