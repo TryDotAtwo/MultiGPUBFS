@@ -77,6 +77,7 @@ pub(crate) fn widths(
     max_grid: u32,
     compact: u32,
 ) -> Vec<u32> {
+    let supply = Supply::new(parents, warp, sm, max_grid);
     let mut choices = Vec::new();
     for (i, &per_sm) in active.iter().enumerate() {
         let warps = i as u32 + 1;
@@ -86,16 +87,121 @@ pub(crate) fn widths(
         if per_sm == 0 || t == compact {
             continue;
         }
-        let blocks = (1 + (parents - 1) / t).min(max_grid);
-        let lanes = (u64::from(blocks).min(u64::from(sm) * u64::from(per_sm)) * u64::from(t))
-            .min(u64::from(parents));
-        choices.push((lanes, sm.min(blocks), std::cmp::Reverse(t)));
+        let (lanes, processors) = supply.parallelism(t, per_sm);
+        choices.push((lanes, processors, std::cmp::Reverse(t)));
     }
     choices.sort_unstable();
     choices.into_iter().map(|x| x.2 .0).collect()
 }
 
+// A tile can run out of work, legal grid blocks or resident
+// blocks. These are exact supply constraints, not timing thresholds.
+// Compare the direction of the supply change against the same leader.
+// Sharing timings within such a class remains a modelling assumption.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Supply {
+    parents: u32,
+    warp: u32,
+    sm: u32,
+    grid: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Regime {
+    work: bool,
+    grid: bool,
+    resident: bool,
+    lanes: std::cmp::Ordering,
+    processors: std::cmp::Ordering,
+}
+
+impl Supply {
+    pub(crate) fn new(parents: u32, warp: u32, sm: u32, grid: u32) -> Self {
+        Self { parents, warp, sm, grid }
+    }
+
+    fn limits(self, threads: u32, active: u32) -> (u64, u64, u64) {
+        let work = u64::from(1 + (self.parents - 1) / threads);
+        let grid = u64::from(self.grid);
+        let resident = u64::from(self.sm) * u64::from(active);
+        (work, grid, resident)
+    }
+
+    fn parallelism(self, threads: u32, active: u32) -> (u64, u32) {
+        let (work, grid, resident) = self.limits(threads, active);
+        let blocks = work.min(grid).min(resident);
+        ((blocks * u64::from(threads)).min(u64::from(self.parents)), self.sm.min(blocks as u32))
+    }
+
+    pub(crate) fn regime(self, active: &[u32], leader: u32, other: u32) -> Option<Regime> {
+        if self.warp == 0 || self.parents == 0 {
+            return None;
+        }
+        let occupancy = |t: u32| {
+            let index = (t / self.warp).checked_sub(1)?;
+            active.get(index as usize).copied().filter(|&x| x != 0)
+        };
+        let base = self.parallelism(leader, occupancy(leader)?);
+        let per_sm = occupancy(other)?;
+        let candidate = self.parallelism(other, per_sm);
+        let (work, grid, resident) = self.limits(other, per_sm);
+        let limit = work.min(grid).min(resident);
+        Some(Regime {
+            work: work == limit,
+            grid: grid == limit,
+            resident: resident == limit,
+            lanes: candidate.0.cmp(&base.0),
+            processors: candidate.1.cmp(&base.1),
+        })
+    }
+}
+
 #[derive(Default)]
+pub(crate) struct WidthBook {
+    observations: Vec<(Regime, WidthRisk)>,
+}
+
+impl WidthBook {
+    pub(crate) fn observe(
+        &mut self,
+        regime: Option<Regime>,
+        cross: [u64; CROSS.len()],
+        promoted: bool,
+    ) -> WidthRisk {
+        if promoted {
+            self.observations.clear();
+            return WidthRisk::default();
+        }
+        let mut risk = WidthRisk::default();
+        if let Some(key) = regime {
+            if let Some((_, known)) = self.observations.iter_mut().find(|(k, _)| *k == key) {
+                known.update(cross, false);
+                return *known;
+            }
+            risk.update(cross, false);
+            self.observations.push((key, risk));
+        }
+        risk
+    }
+
+    pub(crate) fn next(
+        &self,
+        pending: &[u32],
+        classify: impl Fn(u32) -> Option<Regime>,
+        control: [u64; SUPPORT],
+        deploy: u64,
+        cost: u64,
+    ) -> Option<usize> {
+        pending.iter().rposition(|&t| self.risk(classify(t)).funds(control, deploy, cost))
+    }
+
+    pub(crate) fn risk(&self, regime: Option<Regime>) -> WidthRisk {
+        self.observations.iter().find(|(k, _)| Some(*k) == regime)
+            .map(|(_, risk)| *risk).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct WidthRisk {
     pub(crate) loss_ns: u128,
     pub(crate) loss_pairs: u32,
@@ -202,6 +308,22 @@ mod tests {
             risk.update([100, 200, 200, 100], false);
             assert!(!risk.funds([100, 10000], u64::MAX, 4));
         }
+    }
+
+    #[test]
+    fn losing_supply_class_cannot_veto_an_unmeasured_bottleneck() {
+        let supply = Supply::new(1024, 32, 2, u32::MAX);
+        let active = [8, 4, 2, 2, 0, 0, 0, 2];
+        let classify = |t| supply.regime(&active, 32, t);
+        let mut book = WidthBook::default();
+        assert_eq!(classify(64), classify(128));
+        assert_ne!(classify(64), classify(256));
+        book.observe(classify(64), [100, 200, 200, 100], false);
+        let pending = [256, 128];
+        assert_eq!(book.next(&pending, classify, [100, 100], 8, 1), Some(0));
+        assert_eq!(book.next(&pending, classify, [100, 100], 0, 1), None);
+        book.observe(classify(256), [100, 80, 80, 100], true);
+        assert_eq!(book.next(&pending, classify, [80, 80], 8, 1), Some(1));
     }
 
     #[test]

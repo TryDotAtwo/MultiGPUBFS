@@ -4,7 +4,7 @@
 use super::{c_void, DenseProductRankArgs, Instant, Result, RouteTiming, Stream};
 use crate::segmented_strategy::endpoint_choice::{
     can_deploy_width, choose_challenger, delivery_offer, passes, profile_worthwhile, widths,
-    WidthRisk, CROSS, SUPPORT,
+    Supply, WidthBook, CROSS, SUPPORT,
 };
 use crate::segmented_strategy::source_timing::{
     PacketId, Sample, SourcePhase, Stamp, Traffic, Window,
@@ -250,6 +250,7 @@ impl PartitionStats {
 
 #[derive(Default)]
 struct Widths {
+    supply: Supply,
     active: Vec<u32>,
     collected: bool,
     pending: Vec<u32>,
@@ -263,6 +264,7 @@ impl Widths {
     // supply; a tie prefers more independently schedulable CTAs. Lower
     // supply is not a correctness exclusion.
     fn rank(&mut self, g: Geometry, parents: u32) {
+        self.supply = Supply::new(parents, g.warp, g.sm, g.max_grid);
         self.pending = widths(&self.active, parents, g.warp, g.sm, g.max_grid, g.compact);
         self.incumbent = g.compact;
         self.collected = true;
@@ -324,11 +326,16 @@ impl Round {
         let planned = CROSS.len() as u64;
         let deploy = available.saturating_sub(planned + extra);
         let cost = self.record_ns.saturating_mul(planned);
-        if self.risk.funds(self.control, deploy, cost) {
-            if let Some(candidate) = self.widths.pending.pop() {
-                self.widths.challenger = candidate;
-                self.phase = Phase::Cross;
-            }
+        let w = &mut self.widths;
+        if let Some(index) = self.risk.next(
+            &w.pending,
+            |t| w.supply.regime(&w.active, w.incumbent, t),
+            self.control,
+            deploy,
+            cost,
+        ) {
+            w.challenger = w.pending.remove(index);
+            self.phase = Phase::Cross;
         }
     }
 }
@@ -342,7 +349,7 @@ struct Round {
     cross: [u64; CROSS.len()],
     record_ns: u64,
     widths: Widths,
-    risk: WidthRisk,
+    risk: WidthBook,
     verify_selection: bool,
 }
 
@@ -1403,8 +1410,9 @@ impl Dispatch {
                 let other = r.widths.challenger;
                 r.widths.tested.push(other);
                 let selected = if chosen { other } else { old };
-                r.risk.update(r.cross, chosen);
-                let evidence = serde_json::json!({
+                let regime = r.widths.supply.regime(&r.widths.active, old, other);
+                let risk = r.risk.observe(regime, r.cross, chosen);
+                let mut evidence = serde_json::json!({
                     "scope": "same_rank_range_full_tiles",
                     "geometry": p.geometry.record(), "parents": parents,
                     "readiness_ns": r.span, "control_gpu_ns": r.control,
@@ -1412,13 +1420,9 @@ impl Dispatch {
                     "remaining_unissued_full_tiles": available,
                     "incumbent": old, "challenger": other,
                     "tried_in_range": r.widths.tested, "blocks_per_sm_by_warps": r.widths.active,
-                    "paired_loss_ns": r.risk.loss_ns as f64, "paired_loss_count": r.risk.loss_pairs,
-                    "paired_saving_ns": r.risk.saving_ns as f64, "paired_wins": r.risk.wins,
-                    "next_width_model": if r.risk.loss_pairs == 0 {
-                        "COLD_BREAK_EVEN"
-                    } else {
-                        "PAIRED_SIGNED_BOOTSTRAP"
-                    },
+                    "paired_loss_ns": risk.loss_ns as f64, "paired_loss_count": risk.loss_pairs,
+                    "paired_saving_ns": risk.saving_ns as f64, "paired_wins": risk.wins,
+                    "supply_class": regime.map(|key| format!("{key:?}")),
                     "chosen_threads": selected,
                     "chosen_blocks": (1 + (p.work - 1) / selected).min(p.geometry.max_grid),
                     "counting_partition": p.partitioned,
@@ -1432,6 +1436,18 @@ impl Dispatch {
                     [r.cross[0], r.cross[3]]
                 };
                 r.propose(available, extra);
+                let model = if r.phase == Phase::Cross {
+                    let w = &r.widths;
+                    let key = w.supply.regime(&w.active, selected, w.challenger);
+                    if r.risk.risk(key).loss_pairs == 0 {
+                        "COLD_BREAK_EVEN"
+                    } else {
+                        "PAIRED_SIGNED_BOOTSTRAP"
+                    }
+                } else {
+                    "NO_NEXT_CROSS"
+                };
+                evidence["next_width_model"] = model.into();
                 s.comparisons += 1;
                 s.promotions += u64::from(chosen);
                 s.decision = Some(evidence);
@@ -1575,14 +1591,15 @@ mod tests {
         assert_eq!(round.widths.pending, [128, 64]);
         round.control = [100, 118];
         round.cross = [100, 200, 218, 118];
-        round.risk.update(round.cross, false);
+        let key = round.widths.supply.regime(&round.widths.active, 32, 64);
+        round.risk.observe(key, round.cross, false);
         // Noise on A cannot fund more probes after two losses on B.
         let horizon = CROSS.len() as u64 + 200;
         round.propose(horizon, 0);
         assert!(round.phase == Phase::Fixed);
         round.propose(horizon + 1, 0);
         assert!(round.phase == Phase::Fixed);
-        round.risk.update([100, 80, 90, 118], true);
+        round.risk.observe(key, [100, 80, 90, 118], true);
         round.control = [80, 80];
         round.propose(horizon, 0);
         assert!(round.phase == Phase::Cross);
