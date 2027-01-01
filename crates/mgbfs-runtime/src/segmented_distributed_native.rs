@@ -29,6 +29,7 @@ use std::{
 };
 mod affine_packed;
 mod arena;
+mod batch_return_plan;
 mod checkpoint;
 mod cold_history;
 mod csr_output;

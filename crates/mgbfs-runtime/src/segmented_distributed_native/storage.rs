@@ -76,49 +76,8 @@ impl SegmentedDistributedBfs {
                 }
             }
         }
-        // Growing a descriptor temporarily holds both the old and new arrays.
-        // The old array is already charged; reserve the entire new array here.
-        let next_count = self.segments[shard]
-            .len()
-            .checked_add(1)
-            .ok_or("SEGMENTED_DESCRIPTOR_SIZE")?;
+        let descriptor_peak=self.next_extent_descriptor_bytes(shard)?;
         let sorted = self.strategy == SegmentStrategy::Batch && self.bitmap.is_none();
-        let descriptor_peak = if sorted {
-            let bytes = next_count
-                .checked_mul(std::mem::size_of::<BatchHashSegment>())
-                .ok_or("SEGMENTED_DESCRIPTOR_SIZE")?;
-            if let Some(directory) = &self.hash_shards[shard] {
-                // Reclaiming extents keeps the descriptor buffer for a nonempty shard.
-                // hash_view rewrites it in place when that capacity still fits.
-                if directory
-                    .view
-                    .as_ref()
-                    .is_some_and(|view| view.data.bytes >= bytes)
-                {
-                    0
-                } else {
-                    bytes as u64
-                }
-            } else {
-                (bytes as u64)
-                    .checked_add(hash_directory_bytes(initial_hash_run_capacity()?)? as u64)
-                    .ok_or("SEGMENTED_DESCRIPTOR_SIZE")?
-            }
-        } else if self.bitmap.is_none() && next_count > 1 {
-            let bytes = next_count
-                .checked_mul(std::mem::size_of::<SegmentDescriptor>())
-                .ok_or("SEGMENTED_DESCRIPTOR_SIZE")?;
-            if self.descriptor_cache[shard]
-                .as_ref()
-                .is_some_and(|cache| cache.data.bytes >= bytes)
-            {
-                0
-            } else {
-                bytes as u64
-            }
-        } else {
-            0
-        };
         let (mut free, mut total) = (0usize, 0usize);
         crate::generic_native::checked!(cudaMemGetInfo, unsafe {
             mgbfs_cuda::native_owner::cudaMemGetInfo(&mut free, &mut total)
@@ -601,6 +560,53 @@ impl SegmentedDistributedBfs {
                 self.rank, shard, failed_rows, max_rows
             );
         }
+    }
+
+    pub(super) fn next_extent_descriptor_bytes(&self,shard:usize)->Result<u64>{
+        // Growing a descriptor temporarily holds both the old and new arrays.
+        // The old array is already charged; reserve the entire new array here.
+        let next_count = self.segments[shard]
+            .len()
+            .checked_add(1)
+            .ok_or("SEGMENTED_DESCRIPTOR_SIZE")?;
+        let sorted = self.strategy == SegmentStrategy::Batch && self.bitmap.is_none();
+        let descriptor_peak = if sorted {
+            let bytes = next_count
+                .checked_mul(std::mem::size_of::<BatchHashSegment>())
+                .ok_or("SEGMENTED_DESCRIPTOR_SIZE")?;
+            if let Some(directory) = &self.hash_shards[shard] {
+                // Reclaiming extents keeps the descriptor buffer for a nonempty shard.
+                // hash_view rewrites it in place when that capacity still fits.
+                if directory
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.data.bytes >= bytes)
+                {
+                    0
+                } else {
+                    bytes as u64
+                }
+            } else {
+                (bytes as u64)
+                    .checked_add(hash_directory_bytes(initial_hash_run_capacity()?)? as u64)
+                    .ok_or("SEGMENTED_DESCRIPTOR_SIZE")?
+            }
+        } else if self.bitmap.is_none() && next_count > 1 {
+            let bytes = next_count
+                .checked_mul(std::mem::size_of::<SegmentDescriptor>())
+                .ok_or("SEGMENTED_DESCRIPTOR_SIZE")?;
+            if self.descriptor_cache[shard]
+                .as_ref()
+                .is_some_and(|cache| cache.data.bytes >= bytes)
+            {
+                0
+            } else {
+                bytes as u64
+            }
+        } else {
+            0
+        };
+        Ok(descriptor_peak)
     }
 
     // Called after owner and route streams have drained and the retired bank's

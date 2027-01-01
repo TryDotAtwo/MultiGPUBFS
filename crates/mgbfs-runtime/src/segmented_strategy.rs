@@ -1596,6 +1596,16 @@ pub fn bitmap_dense_rank_prefilter_abi_ready() -> bool {
     false
 }
 
+pub fn batch_return_radius_abi_ready()->bool{
+    #[cfg(all(feature="cuda",target_os="linux"))]
+    {
+        batch_abi_ready() && [b"mgbfs_hash_batch_remap_segments_v2\0".as_slice(),
+                               b"mgbfs_hash_extent_remap_v1\0".as_slice()].iter()
+            .all(|name|unsafe{!libc::dlsym(libc::RTLD_DEFAULT,name.as_ptr().cast()).is_null()})
+    }
+    #[cfg(not(all(feature="cuda",target_os="linux")))]
+    false
+}
 pub fn bitmap_dense_rank_prefilter_peer_evidence_abi_ready() -> bool {
     #[cfg(all(feature="cuda",target_os="linux"))]
     {

@@ -219,6 +219,11 @@ pub(super) struct ReturnHistory{
     total_ns:u64,
     proof_attempts:u64,
     retired_pages:u64,
+    batch_removed_runs:u64,
+    batch_released_snapshot_bytes:u64,
+    batch_deferred_shards:u64,
+    batch_readback_bytes:u64,
+    batch_upload_bytes:u64,
 }
 impl ReturnHistory{
     pub(super) fn new(g:&GraphDefinitionV2,p:&Plan)->Option<Self>{
@@ -228,14 +233,32 @@ impl ReturnHistory{
         let host=usize::try_from(host_headroom()?.checked_div(u64::from(p.world))?).ok()?;
         let verifier=crate::return_radius::ReturnRadius::new(generators,host)?;
         let ns=elapsed_ns(started);
-        Some(Self{verifier,proof_ns:ns,total_ns:ns,proof_attempts:0,retired_pages:0})
+        Some(Self{verifier,proof_ns:ns,total_ns:ns,proof_attempts:0,retired_pages:0,batch_removed_runs:0,
+            batch_released_snapshot_bytes:0,batch_deferred_shards:0,batch_readback_bytes:0,batch_upload_bytes:0})
     }
     pub(super) fn diagnostics(&self)->serde_json::Value{
         serde_json::json!({"model":"positive-return-word-v1","radius":self.verifier.bound(),
             "per_distinct_label_bounds":self.verifier.certificate_bounds(),
             "proof_attempts":self.proof_attempts,"compositions":self.verifier.compositions(),
-            "proof_ns":self.proof_ns,"optional_total_ns":self.total_ns,"retired_pages":self.retired_pages})
+            "proof_ns":self.proof_ns,"optional_total_ns":self.total_ns,"retired_pages":self.retired_pages,
+            "batch_removed_runs":self.batch_removed_runs,"batch_released_snapshot_bytes":self.batch_released_snapshot_bytes,
+            "batch_deferred_shards":self.batch_deferred_shards,"batch_readback_bytes":self.batch_readback_bytes,
+            "batch_upload_bytes":self.batch_upload_bytes})
     }
+}
+
+pub(super) fn batch_return_abi_ready()->bool{
+    crate::segmented_strategy::batch_return_radius_abi_ready()
+}
+struct BatchPageUpdate{
+    shard:usize,
+    original_runs:u32,
+    runs:Vec<BatchHashRun>,
+    keep_snapshots:Vec<bool>,
+    remove:Vec<PageId>,
+    snapshot_bytes:u64,
+    rows:u64,
+    extent_bytes:u64,
 }
 
 fn elapsed_ns(start: std::time::Instant) -> u64 {
@@ -359,13 +382,21 @@ impl SegmentedDistributedBfs {
         result
     }
 
-    fn private_retirement_allowed(&self)->bool {
-        self.depth!=0 && self.layout.banks==1 && self.strategy!=SegmentStrategy::Batch
+    fn common_retirement_allowed(&self)->bool {
+        self.depth!=0 && self.layout.banks==1
             && self.bitmap.is_none() && self.pack4.is_none() && self.affine_packed.is_none()
             && self.nearest.is_none() && self.window.is_none() && self.ownership.is_none()
             && self.cold_history.is_none() && self.generation_staging.is_none()
             && !self.plan.parent_transport && !self.packet_resource
+    }
+    fn private_retirement_allowed(&self)->bool {
+        self.common_retirement_allowed() && self.strategy!=SegmentStrategy::Batch
             && self.hash_shards.iter().all(Option::is_none)
+    }
+    fn return_retirement_allowed(&self)->bool {
+        self.common_retirement_allowed() &&
+            if self.strategy==SegmentStrategy::Batch{batch_return_abi_ready()}
+            else{self.hash_shards.iter().all(Option::is_none)}
     }
 
     fn private_history_pressure(&self)->Result<Option<(u64,bool)>> {
@@ -379,25 +410,10 @@ impl SegmentedDistributedBfs {
         let available = self
             .remaining_bytes
             .min((free as u64).saturating_sub(self.reserve_bytes));
-        let descriptor_peak = self
-            .segments
-            .iter()
-            .enumerate()
-            .try_fold(0u64, |largest, (shard, bucket)| {
-                let n = bucket.len().checked_add(1)?;
-                let bytes = n.checked_mul(size_of::<SegmentDescriptor>())?;
-                let descriptor = if n > 1
-                    && !self.descriptor_cache[shard]
-                        .as_ref()
-                        .is_some_and(|c| c.data.bytes >= bytes)
-                {
-                    bytes as u64
-                } else {
-                    0
-                };
-                Some(largest.max(descriptor))
-            })
-            .unwrap_or(u64::MAX);
+        let mut descriptor_peak=0u64;
+        for shard in 0..self.segments.len(){
+            descriptor_peak=descriptor_peak.max(self.next_extent_descriptor_bytes(shard)?);
+        }
         let spare_matches = self
             .spare_hash_segment
             .as_ref()
@@ -407,23 +423,28 @@ impl SegmentedDistributedBfs {
         } else {
             self.layout.device_bytes
         });
-        let minimum_layout = fit_segment_layout_compact(
-            false,
-            self.plan.elements,
-            self.plan.state_bytes,
-            1,
-            1,
-            u64::MAX,
-            self.compact_positions,
-        )
-        .map_err(str::to_owned)?
-        .ok_or("FUTURE_MINIMUM_EXTENT")?;
+        let minimum_layout = if self.strategy==SegmentStrategy::Batch{
+            crate::segmented_history::fit_sorted_segment_layout_with_row_metadata(
+                self.plan.elements,self.plan.state_bytes,1,1,u64::MAX,0)
+        }else{
+            fit_segment_layout_compact(false,self.plan.elements,self.plan.state_bytes,
+                1,1,u64::MAX,self.compact_positions)
+        }.map_err(str::to_owned)?.ok_or("FUTURE_MINIMUM_EXTENT")?;
         let minimum = descriptor_peak.saturating_add(if spare_matches {
             0
         } else {
             minimum_layout.device_bytes
         });
-        let hard_pressure = available < minimum;
+        // A currently discardable snapshot prefix is an established
+        // exact alternative to buying a new operator proof. Count only
+        // directories whose raw runs already satisfy the hard lookup cap;
+        // do not assume a future migration or successful rebuild.
+        let drop_credit=self.hash_shards.iter().flatten()
+            .filter(|s|self.hash_lookup_limit.map_or(true,|limit|s.host_count<=limit))
+            .flat_map(|s|&s.snapshots).fold(0u64,|n,s|n.saturating_add(s.storage.device_bytes()));
+        let after_drop=self.remaining_bytes.saturating_add(drop_credit)
+            .min((free as u64).saturating_add(drop_credit).saturating_sub(self.reserve_bytes));
+        let hard_pressure = after_drop < minimum;
         if available >= preferred
             || self
                 .capacity_limit
@@ -471,8 +492,105 @@ impl SegmentedDistributedBfs {
         result
     }
 
+    fn prepare_batch_return(&self, candidates:&[PageId],history:&mut ReturnHistory)
+        ->Result<Vec<BatchPageUpdate>>{
+        use super::batch_return_plan as bp;
+        let mut needed=0usize;
+        for (shard,bucket) in self.segments.iter().enumerate(){
+            if !candidates.iter().any(|id|id.0==shard){continue;}
+            let item=self.hash_shards[shard].as_ref().ok_or("RETURN_BATCH_DIRECTORY_MISSING")?;
+            let n=item.host_count as usize;
+            needed=needed.saturating_add(n.saturating_mul(size_of::<BatchHashRun>()+size_of::<bp::Run>()
+                +size_of::<(usize,u64,u64)>()+2*size_of::<bool>()))
+                .saturating_add(bucket.len().saturating_mul(size_of::<bp::Page>()+2*size_of::<usize>()
+                    +2*size_of::<bool>()+size_of::<PageId>()))
+                .saturating_add(item.snapshots.len().saturating_mul(size_of::<bp::Snapshot>()+2*size_of::<bool>()));
+        }
+        let host=host_headroom().and_then(|n|n.checked_div(u64::from(self.plan.world)))
+            .and_then(|n|usize::try_from(n).ok()).unwrap_or(0);
+        if needed>host{return Ok(Vec::new());}
+        let mut updates=Vec::new();
+        for (shard,bucket) in self.segments.iter().enumerate(){
+            if !candidates.iter().any(|id|id.0==shard){continue;}
+            let item=self.hash_shards[shard].as_ref().ok_or("RETURN_BATCH_DIRECTORY_MISSING")?;
+            let mut count=0u32;
+            crate::generic_native::checked!(cudaMemcpy,unsafe{
+                cudaMemcpy((&mut count as *mut u32).cast(),item.count_ptr().cast(),4,2)
+            })?;
+            history.batch_readback_bytes=history.batch_readback_bytes.saturating_add(4);
+            if count!=item.host_count||count>item.capacity{return Err("RETURN_BATCH_DIRECTORY_COUNT".into());}
+            let blank=BatchHashRun{segment:0,bank:0,begin:0,length:0,min_hash:0,max_hash:0,hash_fences:[0;7]};
+            let mut runs=Vec::new();
+            if runs.try_reserve_exact(count as usize).is_err(){return Ok(Vec::new());}
+            runs.resize(count as usize,blank);
+            if count!=0{
+                crate::generic_native::checked!(cudaMemcpy,unsafe{
+                    cudaMemcpy(runs.as_mut_ptr().cast(),item.dir.ptr,std::mem::size_of_val(runs.as_slice()),2)
+                })?;
+            }
+            history.batch_readback_bytes=history.batch_readback_bytes
+                .saturating_add(std::mem::size_of_val(runs.as_slice()) as u64);
+            let shapes:Vec<_>=runs.iter().map(|r|bp::Run{segment:r.segment as usize,bank:r.bank,
+                begin:r.begin,length:r.length}).collect();
+            let pages:Vec<_>=bucket.iter().enumerate().map(|(i,p)|bp::Page{rows:p.banks[0],
+                bytes:p.device_bytes,eligible:candidates.binary_search(&PageId(shard,i)).is_ok()}).collect();
+            let snapshots:Vec<_>=item.snapshots.iter().map(|s|bp::Snapshot{runs:s.view.replaced_runs as usize,
+                rows:u64::from(s.view.length),device_bytes:s.storage.device_bytes()}).collect();
+            let proposal=match bp::select(&pages,&shapes,&snapshots,self.hash_lookup_limit){
+                Ok(v)=>v,Err("RETURN_BATCH_HOST_MEMORY")=>return Ok(Vec::new()),Err(e)=>return Err(e.into()),
+            };
+            let Some(proposal)=proposal else{
+                history.batch_deferred_shards=history.batch_deferred_shards.saturating_add(1);
+                continue;
+            };
+            let mut idx=0;
+            runs.retain(|_|{let keep=proposal.keep_runs[idx];idx+=1;keep});
+            updates.push(BatchPageUpdate{shard,original_runs:count,runs,keep_snapshots:proposal.keep_snapshots,
+                remove:proposal.remove.into_iter().map(|i|PageId(shard,i)).collect(),snapshot_bytes:proposal.snapshot_bytes,
+                rows:proposal.rows,extent_bytes:proposal.extent_bytes});
+        }
+        Ok(updates)
+    }
+    fn commit_batch_return(&mut self,updates:Vec<BatchPageUpdate>,history:&mut ReturnHistory)->Result<()>{
+        for update in updates{
+            let item=self.hash_shards[update.shard].as_mut().ok_or("RETURN_BATCH_DIRECTORY_MISSING")?;
+            if item.host_count!=update.original_runs||item.snapshots.len()!=update.keep_snapshots.len(){
+                return Err("RETURN_BATCH_DIRECTORY_CHANGED".into());
+            }
+            let n=u32::try_from(update.runs.len()).map_err(|_|"RETURN_BATCH_DIRECTORY_COUNT")?;
+            if n!=0{
+                crate::generic_native::checked!(cudaMemcpy,unsafe{
+                    cudaMemcpy(item.dir.ptr,update.runs.as_ptr().cast(),std::mem::size_of_val(update.runs.as_slice()),1)
+                })?;
+            }
+            crate::generic_native::checked!(cudaMemcpy,unsafe{
+                cudaMemcpy(item.count_ptr().cast(),(&n as *const u32).cast(),4,1)
+            })?;
+            history.batch_upload_bytes=history.batch_upload_bytes.saturating_add(4)
+                .saturating_add(std::mem::size_of_val(update.runs.as_slice()) as u64);
+            let mut i=0usize;let mut released=0u64;
+            item.snapshots.retain(|s|{
+                let keep=update.keep_snapshots[i];i+=1;
+                if !keep{released=released.saturating_add(s.storage.device_bytes());}
+                keep
+            });
+            if released!=update.snapshot_bytes{return Err("RETURN_BATCH_SNAPSHOT_BYTES".into());}
+            self.remaining_bytes=self.remaining_bytes.checked_add(released).filter(|&n|n<=self.storage_budget)
+                .ok_or("RETURN_BATCH_STORAGE_ACCOUNTING")?;
+            let discarded=update.keep_snapshots.iter().filter(|&&v|!v).count() as u64;
+            item.snapshot_retirements=item.snapshot_retirements.saturating_add(discarded);
+            item.observe(n,false);
+            if self.hash_lookup_limit.is_some_and(|limit|item.searched_series()>limit){
+                return Err("RETURN_BATCH_LOOKUP_LIMIT".into());
+            }
+            history.batch_removed_runs=history.batch_removed_runs.saturating_add(u64::from(update.original_runs-n));
+            history.batch_released_snapshot_bytes=history.batch_released_snapshot_bytes.saturating_add(released);
+        }
+        Ok(())
+    }
+
     fn try_return_pages(&mut self,history:&mut ReturnHistory,boundary_stop:&impl Fn()->u32)->Result<u32>{
-        if boundary_stop()!=0 || !self.private_retirement_allowed(){return Ok(0);}
+        if boundary_stop()!=0 || !self.return_retirement_allowed(){return Ok(0);}
         let Some((_,hard_pressure))=self.private_history_pressure()? else{return Ok(0);};
         let host=host_headroom().and_then(|v|v.checked_div(u64::from(self.plan.world)))
             .and_then(|v|usize::try_from(v).ok()).unwrap_or(0);
@@ -508,18 +626,31 @@ impl SegmentedDistributedBfs {
         }
         let Some(radius)=history.verifier.bound() else{return Ok(0)};
         if boundary_stop()!=0 || radius>target{return Ok(0);}
-        let plan=super::future_retirement_plan::age_plan(&eligible,&leases,self.depth,radius,true)
+        let mut plan=super::future_retirement_plan::age_plan(&eligible,&leases,self.depth,radius,true)
             .map_err(str::to_owned)?;
         if plan.remove.is_empty(){return Ok(0);}
-        let rows=self.future_retired_rows.checked_add(plan.rows).filter(|&n|n<=self.bank_totals[0])
-            .ok_or("RETURN_HISTORY_LOGICAL_COUNT")?;
-        let bytes=self.future_retired_extent_bytes.checked_add(plan.bytes).ok_or("RETURN_HISTORY_BYTES")?;
-        // No device state scan or scratch allocation; the proof is over
-        // exact positive return words and immutable committed birth ages.
+        // No device state scan. Batch reads authoritative raw run metadata
+        // only; every page is kept until the whole proposal is admitted.
         self.quiesce()?;
         if let Some(stream)=self.packet.as_ref().and_then(|p|p.stream.as_ref()){
             crate::generic_native::checked!(cudaStreamSynchronize,unsafe{cudaStreamSynchronize(stream.ptr)})?;
         }
+        let updates=if self.strategy==SegmentStrategy::Batch{
+            let updates=self.prepare_batch_return(&plan.remove,history)?;
+            let selected:Vec<_>=updates.iter().flat_map(|u|u.remove.iter().copied()).collect();
+            eligible.retain(|(_,p)|selected.binary_search(&PageId(p.shard,p.segment)).is_ok());
+            plan=super::future_retirement_plan::age_plan(&eligible,&leases,self.depth,radius,true)
+                .map_err(str::to_owned)?;
+            let sums=updates.iter().try_fold((0u64,0u64),|(rows,bytes),u|
+                Some((rows.checked_add(u.rows)?,bytes.checked_add(u.extent_bytes)?)))
+                .ok_or("RETURN_BATCH_SELECTED_TOTALS")?;
+            if sums!=(plan.rows,plan.bytes){return Err("RETURN_BATCH_SELECTED_TOTALS".into());}
+            updates
+        }else{Vec::new()};
+        if plan.remove.is_empty()||boundary_stop()!=0{return Ok(0);}
+        let rows=self.future_retired_rows.checked_add(plan.rows).filter(|&n|n<=self.bank_totals[0])
+            .ok_or("RETURN_HISTORY_LOGICAL_COUNT")?;
+        let bytes=self.future_retired_extent_bytes.checked_add(plan.bytes).ok_or("RETURN_HISTORY_BYTES")?;
         for id in &plan.remove{
             let p=&self.segments[id.0][id.1];
             if p.banks[0]!=p.desc.capacity || p.last_committed_birth>=self.depth-radius{
@@ -527,6 +658,7 @@ impl SegmentedDistributedBfs {
             }
         }
         let removed=plan.remove.len() as u64;
+        self.commit_batch_return(updates,history)?;
         for id in plan.remove{self.segments[id.0][id.1].banks=[0;3];}
         let status=self.reclaim_empty_hash_segments()?;
         if status==0{

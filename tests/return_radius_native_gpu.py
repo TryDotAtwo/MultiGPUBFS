@@ -21,6 +21,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--devices",default="0")
     p.add_argument("--worlds",default="1,2,3,5")
+    p.add_argument("--strategies",default="atomic,warp,batch")
     p.add_argument("--seconds",type=float,default=180)
     p.add_argument("--output",type=Path)
     a=p.parse_args()
@@ -54,9 +55,15 @@ def main():
             executable=native,_native_env=env)
         return path,report,perf_counter()-started
     for world in worlds:
-        for strategy in ("atomic","warp"):
+        for strategy in a.strategies.split(","):
+            if strategy=="batch" and not capabilities.get("segmented_batch_return_radius_history_v1"):
+                print("UNVERIFIED_BATCH_RETURN_ABI");return 77
             name=f"w{world}-{strategy}"
-            path,original,seconds=trial(name+"-baseline",world,strategy,base)
+            # Raw-directory physical control independently of timing and
+            # snapshot rebuild. Bounded snapshot subsets have a separate
+            # exhaustive host oracle; no claim of their GPU acceptance.
+            arm_base=dict(base,MGBFS_SEGMENT_HASH_SERIES="0") if strategy=="batch" else base
+            path,original,seconds=trial(name+"-baseline",world,strategy,arm_base)
             validate(original,path,expected)
             rank=original["segment_memory_by_rank"]
             if any("return_radius_history" not in r for r in rank):
@@ -78,11 +85,20 @@ def main():
                 # up to width-1 older rows. Round to whole extents.
                 peak_pages=max(peak_pages,(live+2*width-2)//width)
             extent=max(r["bytes_per_segment"] for r in rank)
-            descriptor=ctypes.sizeof(SegmentDescriptor)
-            budget=peak_pages*extent+(2*peak_pages+1)*descriptor
+            if strategy=="batch":
+                class BatchDescriptor(ctypes.Structure):
+                    _fields_=[("states",ctypes.c_void_p),("keys",ctypes.c_void_p),("rows",ctypes.c_void_p),
+                              ("capacity",ctypes.c_uint64),("banks",ctypes.c_uint32)]
+                descriptor=ctypes.sizeof(BatchDescriptor)
+                directory=max(r.get("batch_hash_directory_bytes",0) for r in rank)
+                # Directory growth may briefly retain old/new arrays.
+                directory*=2
+            else:
+                descriptor=ctypes.sizeof(SegmentDescriptor);directory=0
+            budget=peak_pages*extent+(2*peak_pages+1)*descriptor+directory
             if budget>=max(r["storage_allocated_bytes"] for r in rank):
                 print("UNVERIFIED_PRESSURE_GEOMETRY",name,budget);return 77
-            path,report,wall=trial(name+"-pressure",world,strategy,dict(base,MGBFS_SEGMENT_TEST_BYTES=str(budget)))
+            path,report,wall=trial(name+"-pressure",world,strategy,dict(arm_base,MGBFS_SEGMENT_TEST_BYTES=str(budget)))
             validate(report,path,expected)
             after=report["segment_memory_by_rank"]
             histories=[r["return_radius_history"] for r in after]
@@ -90,6 +106,9 @@ def main():
             assert sum(r["all_time_distinct_rows"] for r in histories)==sum(map(len,expected))
             assert all(r["storage_allocated_bytes"]<=budget for r in after)
             assert all(r["certificate"]["radius"]==radius for r in histories)
+            if strategy=="batch":
+                assert sum(r["certificate"]["batch_removed_runs"] for r in histories)>0
+                assert sum(r["certificate"]["batch_readback_bytes"] for r in histories)>0
             result=dict(case=name,budget_bytes_per_rank=budget,baseline_wall_seconds=seconds,
                         pressure_wall_seconds=wall,rank_geometry=after,exact_layers=True)
             evidence.append(result)

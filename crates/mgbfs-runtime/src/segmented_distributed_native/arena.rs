@@ -3531,19 +3531,21 @@ impl SegmentedDistributedBfs {
                     .unseen_by_rank(&owner_map, &counts)
             })
             .transpose()?;
-        // Only the ordinary private hash traversal can opt into the
-        // experimental symbol. Path/window/checkpoint/shared-directory
-        // and resident-codec contracts remain unchanged.
+        // Ordinary one-bank hash traversal only. The image scan remains
+        // private; positive return ages may also edit an admitted Batch
+        // run directory. Path/window/checkpoint and resident-codec
+        // contracts remain unchanged.
         let private_history = !save_all_states && !route_provenance &&
-            matches!(roots, RootSpec::Single) && strategy != SegmentStrategy::Batch &&
+            matches!(roots, RootSpec::Single) &&
             layout.banks == 1 && bitmap.is_none() && pack4.is_none() &&
             affine_packed.is_none() && cold_history.is_none() &&
             generation_staging.is_none() && !p.parent_transport &&
             std::env::var("MGBFS_SEGMENT_FULL_HISTORY").as_deref()!=Ok("1");
-        let future_history = if private_history {
+        let future_history = if private_history && strategy!=SegmentStrategy::Batch {
             g.and_then(|graph| super::future_retirement::FutureHistory::new(graph,&p))
         } else {None};
-        let return_history = if private_history {
+        let return_history = if private_history && (strategy!=SegmentStrategy::Batch
+            || super::future_retirement::batch_return_abi_ready()) {
             g.and_then(|graph| super::future_retirement::ReturnHistory::new(graph,&p))
         } else {None};
         let mut result = Self {
