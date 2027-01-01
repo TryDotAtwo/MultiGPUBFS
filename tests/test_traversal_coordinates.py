@@ -486,7 +486,8 @@ def test_joint_symbol_planes_large_public_certificate():
                 move[base+i], move[base+j] = base+j, base+i
             moves.append(move)
     graph = GraphDefinition.permutation(moves, seed)
-    plan, _ = _analytic_plan(None, graph, lambda: None, None, None, True)
+    # A complete archive of 32! rows exceeds the byte offset format.
+    plan, _ = _analytic_plan(None, graph, lambda: None, None, None, False)
     assert plan.domain == factorial(width)
     assert plan.layer_sizes()[1] == len(moves)
     assert set(plan.iter_layer_states(1)) == {tuple(seed[i] for i in m) for m in moves}
