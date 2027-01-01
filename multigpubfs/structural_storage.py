@@ -80,9 +80,37 @@ def timed_check(check, deadline, *, selection_deadline=None, query_clock=None):
             values.append(selection_deadline - time.monotonic())
         return min(values)
 
+    checked.continuation = getattr(check, "continuation", None)
     checked.progress_clock = query_clock
     checked.remaining_seconds = remaining
     return checked
+
+
+class WarmContinuation:
+    """One compatible stream of full post-analysis calls, local to a session.
+
+    The Bayesian bootstrap puts Dirichlet(1,...,1) mass on observations
+    only. Its exact posterior expectation under linear time loss is the
+    sample mean. No synthetic successful runs, hardware priors or draws.
+    """
+    def __init__(self, key):
+        self.key = key
+        self.count = 0
+        self.seconds = 0.0
+        self.low = self.high = None
+
+    def observe(self, seconds):
+        if seconds > get_clock_info("perf_counter").resolution:
+            self.count += 1
+            self.seconds += seconds
+            self.low = seconds if self.low is None else min(seconds, self.low)
+            self.high = seconds if self.high is None else max(seconds, self.high)
+
+    def estimate(self):
+        if not self.count:
+            return None
+        return dict(samples=self.count, mean_seconds=self.seconds / self.count,
+                    observed_range_seconds=[self.low, self.high], deferred=[])
 
 
 class ProofProgress:
@@ -101,7 +129,9 @@ class ProofProgress:
     def __init__(self, check):
         self.check = check
         self.remaining = getattr(check, "remaining_seconds", None)
-        if self.remaining is not None:
+        self.alternative = getattr(check, "continuation", None)
+        if self.remaining is not None or self.alternative is not None:
+            self.rate_sum = self.batches = 0
             self.clock = getattr(check, "progress_clock", perf_counter)
             self.start = self.clock()
             self.completed = 0
@@ -110,7 +140,7 @@ class ProofProgress:
     def advance(self, completed, pending):
         if self.check is not None:
             self.check()
-        if not pending or self.remaining is None:
+        if not pending or (self.remaining is None and self.alternative is None):
             return
         self.completed += completed
         now = self.clock()
@@ -118,8 +148,21 @@ class ProofProgress:
         if self.completed and elapsed > self.resolution:
             rate = (elapsed - self.resolution) / self.completed
             self.best = rate if self.best is None else min(self.best, rate)
+            self.rate_sum += rate
+            self.batches += 1
             self.start, self.completed = now, 0
-        if self.best is not None and pending > self.remaining() / self.best:
+        if self.alternative is not None and self.batches:
+            # The proof already spent is sunk. Even granting certain
+            # success and free finalization, this stage alone must beat
+            # starting the measured continuation now. Compare bootstrap
+            # expectations for exchangeable resolved batches in this stage.
+            price = pending * (self.rate_sum / self.batches)
+            if price >= self.alternative["mean_seconds"]:
+                self.alternative["deferred"].append(dict(
+                    pending=pending, batches=self.batches, expected_seconds=price,
+                    fastest_seconds=pending*self.best))
+                raise ProofUnavailable("EXPECTED_PROOF_COST_EXCEEDS_WARM_CONTINUATION")
+        if self.remaining is not None and self.best is not None and pending > self.remaining() / self.best:
             raise ProofUnavailable("ESTIMATED_PROOF_TIME_EXCEEDS_REMAINING_LEASE")
 
 

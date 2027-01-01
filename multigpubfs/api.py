@@ -483,7 +483,7 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
                                     MatrixBlockProductLayers, MatrixTranslationProductLayers,
                                     StarTranspositionLayers, TranspositionPathLayers, XorRelationLayers)
 
-    from .structural_storage import timed_check
+    from .structural_storage import ProofUnavailable, timed_check
 
     check = timed_check(check, deadline, selection_deadline=selection_deadline)
 
@@ -551,7 +551,7 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
             if plan is None or archive and plan.domain * graph.state_elements * 8 >= 1 << 64:
                 continue
             return plan, name or getattr(plan, "backend", "analytic_xor")
-    except ProfileBudgetExpired:
+    except (ProfileBudgetExpired, ProofUnavailable):
         pass
     return None
 
@@ -757,6 +757,7 @@ class BfsSession:
         self._path_ran = False
         self._csr_resident_active = False
         self._execution_profiles = {}
+        self._warm_continuation = None
         self._radix_certificate = None
         self._resident_bfs_preset = None
 
@@ -788,6 +789,7 @@ class BfsSession:
             self._packet_address = None
             self._csr_resident_active = False
             self._execution_profiles.clear()
+            self._warm_continuation = None
             self._radix_certificate = None
             self._resident_bfs_preset = None
             try:
@@ -1208,11 +1210,13 @@ class BfsSession:
                 raise ValueError("INVALID_TRAVERSAL_MEMORY_BACKEND")
             if "batch" in manual:
                 manual["_batch"] = manual.pop("batch")
+            default_output = output is None
             output = self._output(output)
             from .cluster import current_cluster
 
             cluster = current_cluster()
             analytic = None
+            warm_binding = forecast = None
             if (self._tune == "auto" and not manual
                     and self._profile_registry is None and "MGBFS_PROFILE_REGISTRY" not in os.environ
                     and not explicit_frontier_environment(os.environ)
@@ -1242,7 +1246,33 @@ class BfsSession:
                     return _analytic_plan(self, candidate, check_analysis, selection_deadline,
                                           deadline, save_all_states)
 
+                # Observe only complete, non-archiving calls between
+                # unchanged live workers. A cold launch, different request,
+                # placement or output filesystem is not a warm sample.
+                def binding():
+                    pool = self._pool
+                    if (pool is None or not getattr(pool, "workers", None)
+                            or getattr(pool, "poisoned", False)):
+                        return None
+                    from .autotune import _configuration_digest
+                    return (pool.generation, tuple(pool.workers), self._devices,
+                            self._local_devices, self._prepared_devices, self._gpus,
+                            self._resident_bfs_preset, _configuration_digest(os.environ))
+
+                if cluster is None and not save_all_states:
+                    warm_binding = binding()
+                    if warm_binding is not None:
+                        output_base = self._output_root.absolute() if default_output else output.parent
+                        warm_key = (graph.digest(), preset, max_seconds, output_base, warm_binding)
+                        history = self._warm_continuation
+                        if history is not None and history.key == warm_key:
+                            forecast = history.estimate()
+                            check_analysis.continuation = forecast
                 plan = analytic(graph)
+                # The measured alternative itself includes any projected
+                # analysis. Never price that subproblem against its own cost.
+                check_analysis.continuation = None
+                continuation_started = time.perf_counter()
                 if plan is not None:
                     return _analytic_traversal(graph, plan[0], output, preset, started, deadline,
                                                save_all_states=save_all_states, backend=plan[1])
@@ -1312,7 +1342,19 @@ class BfsSession:
                     report = restore_traversal_result(
                         public_graph, graph, output, report, coordinates, save_all_states=save_all_states,
                     )
+                if forecast is not None:
+                    policy["direct_proof_continuation"] = forecast
                 result = _traversal_result(public_graph, output, report, policy)
+                if warm_binding is not None and binding() == warm_binding:
+                    if result.bfs_completed:
+                        from .structural_storage import WarmContinuation
+                        history = self._warm_continuation
+                        if history is None or history.key != warm_key:
+                            history = self._warm_continuation = WarmContinuation(warm_key)
+                        history.observe(time.perf_counter() - continuation_started)
+                    else:
+                        # Censoring is not a fast completion.
+                        self._warm_continuation = None
                 return replace(result, output=public_output) if coordinates is not None else result
 
             def choose_projection(inventory, capabilities, env, cutoff, *, topology=None):

@@ -683,3 +683,40 @@ def test_hidden_cycle_rejects_invisible_residual():
         moves.append((matrix, 7))
     graph = GraphDefinition.matrix(4, 1, moves, [1, 2, 3, 0])
     assert TreeFrame.compile(graph) is None
+
+
+def test_warm_continuation_prices_only_unfinished_work():
+    from multigpubfs.structural_storage import ProofProgress, ProofUnavailable, WarmContinuation, timed_check
+
+    history = WarmContinuation(("pool", "request"))
+    assert history.estimate() is None
+    history.observe(3.)
+    history.observe(5.)
+    def check():
+        pass
+    check.continuation = history.estimate()
+    clock = iter([0., 1., 6.])
+    measured = timed_check(check, 100., query_clock=lambda: next(clock))
+    progress = ProofProgress(measured)
+    progress.advance(1, 3)
+    # The fastest batch still predicts a win. The posterior mean
+    # prices two unfinished units at six seconds against four.
+    with pytest.raises(ProofUnavailable, match="WARM_CONTINUATION"):
+        progress.advance(1, 2)
+    assert check.continuation["deferred"][0]["expected_seconds"] == pytest.approx(6.)
+    assert check.continuation["observed_range_seconds"] == [3., 5.]
+    assert not history.estimate()["deferred"]
+
+
+def test_warm_continuation_without_deadline_preserves_finished_proof():
+    from multigpubfs.structural_storage import ProofProgress, WarmContinuation
+
+    history = WarmContinuation("same")
+    history.observe(1.)
+    def check():
+        pass
+    check.continuation = history.estimate()
+    check.progress_clock = iter([0., 20.]).__next__
+    progress = ProofProgress(check)
+    progress.advance(1, 0)
+    assert not check.continuation["deferred"]
