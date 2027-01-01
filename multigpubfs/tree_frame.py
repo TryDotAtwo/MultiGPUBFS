@@ -1,4 +1,4 @@
-"""Recover hidden tree swaps from a simultaneous rank-one factorization."""
+"""Recover hidden graph swaps from a simultaneous rank-one factorization."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -14,7 +14,6 @@ class TreeFrame:
     seed: tuple
     vectors: tuple
     parents: tuple
-    signs: tuple
     tokens: tuple
     alphabet: tuple
     modulus: int
@@ -40,7 +39,7 @@ class TreeFrame:
                 for k, amount in enumerate(delta[e+1]):
                     delta[self.parents[e]][k] += amount
                     for i, v in enumerate(self.vectors[e]):
-                        result[i*cols+k] += self.signs[e] * v * amount
+                        result[i*cols+k] += v * amount
             yield tuple(x % self.modulus if self.modulus else wrap_i64(x) for x in result)
 
     @classmethod
@@ -100,63 +99,113 @@ class TreeFrame:
         edges = len(us)
         if not edges:
             return None
-        # The tree incidence Gram matrix has rank
-        # at least edges-1 (kernel consists of constant potentials
-        # in the zero-sum space). Thus more cannot fit in n dimensions.
-        if edges > n + 1:
+        # A tree on r vertices has incidence Gram rank at least r-2
+        # after reduction modulo any prime divisor of the ring. The
+        # ambient dimension therefore bounds r, even with extra edges.
+        if edges > (n+2)*(n+1)//2:
             return None
+
         def dot(a, b):
             return sum(x*y for x, y in zip(a, b)) % ring
 
-        links = []
-        for i, v in enumerate(vs):
-            tick()
-            if dot(v, us[i]) != 2 % ring:
-                return None
-            links.append({j: a for j, u in enumerate(us) if i != j and (a := dot(v, u))})
-        # A leaf edge has a clique as its open neighborhood. Grow away
-        # from that leaf, then verify the entire inferred incidence.
-        root = next((i for i, row in enumerate(links)
-                     if all(row.keys() - {j} <= links[j].keys() for j in row)), None)
-        if root is None:
-            return None
-        order, indices, scales = [root], {root: 0}, [1]
-        parents, signs = [0], [1]
-        incident = [{root}, {root}]
-        for e, i in enumerate(order):
-            tick()
-            for j, a in links[i].items():
-                if j in indices:
+        def neighbors(i):
+            return {j for j, u in enumerate(us) if j != i and dot(vs[i], u)}
+
+        # Incident edges have unit pairing. Three pairwise adjacent
+        # edges have cyclic pairing product +1 for a star and -1 for
+        # a triangle, independent of all rank-one pivot scalings.
+        # This proposes incidences only. In characteristic two they
+        # may be ambiguous; the full intertwining test below governs.
+        first = neighbors(0)
+        star = {0}
+        if first:
+            j = min(first)
+            star.add(j)
+            a = dot(vs[0], us[j])
+            for k in first - {j}:
+                tick()
+                if a * dot(vs[j], us[k]) * dot(vs[k], us[0]) % ring == 1:
+                    star.add(k)
+        stars = [frozenset(star)]
+        vertices = {stars[0]: 0}
+        endpoints = [[] for _ in us]
+        for i in star:
+            endpoints[i].append(0)
+        parents, order = [], []
+        for parent, current in enumerate(stars):
+            for i in sorted(current):
+                tick()
+                if len(endpoints[i]) == 2:
                     continue
-                if a * links[j].get(i, 0) % ring != 1:
+                adjacent = neighbors(i)
+                if not current - {i} <= adjacent:
                     return None
-                indices[j] = len(order)
-                order.append(j)
-                scales.append(scales[e] * links[j][i] % ring)
-                parents.append(e+1)
-                signs.append(-signs[e])
-                incident[e+1].add(j)
-                incident.append({j})
-        if len(order) != edges:
+                other = frozenset((adjacent - current) | {i})
+                if other in vertices or len(stars) >= n+2:
+                    return None
+                child = len(stars)
+                vertices[other] = child
+                stars.append(other)
+                order.append(i)
+                parents.append(parent)
+                for j in other:
+                    endpoints[j].append(child)
+                    if len(endpoints[j]) > 2:
+                        return None
+        if any(len(pair) != 2 for pair in endpoints):
             return None
+
+        # Orient the spanning tree from each parent to its child.
+        # With incidence B, normalize tree factors so V U = B^T B.
+        # The columns of B span every zero-sum change of tokens.
         vectors, potentials = [], [(0,) * cols]
+        origin = (0,) * n
+        points = [origin]
+        reference = {}
         for e, i in enumerate(order):
             tick()
-            neighbors = (incident[parents[e]] | incident[e+1]) - {i}
-            if links[i].keys() != neighbors or any(
-                    links[i][j]*scales[indices[j]] % ring != scales[e] for j in neighbors):
-                return None
-            vectors.append(tuple(x*scales[e] % ring for x in us[i]))
-            inv = pow(scales[e], -1, ring)
-            potentials.append(tuple((potentials[parents[e]][k] +
-                                     signs[e]*inv*dot(vs[i], seed[k::cols])) % ring
+            parent = parents[e]
+            if e == 0:
+                scale = 1
+            else:
+                other = reference[parent]
+                sign = 1 if parents[other] == parent else -1
+                scale = sign * dot(vs[i], vectors[other]) % ring
+                if gcd(scale, ring) != 1:
+                    return None
+            reference.setdefault(parent, e)
+            reference[e+1] = e
+            u = tuple(x*scale % ring for x in us[i])
+            vectors.append(u)
+            points.append(tuple((a+b) % ring for a, b in zip(points[parent], u)))
+            inv = pow(scale, -1, ring)
+            potentials.append(tuple((potentials[parent][k] + inv*dot(vs[i], seed[k::cols])) % ring
                                     for k in range(cols)))
-        # With B the signed vertex-edge incidence, VU = B^T B and
-        # V seed = B^T potentials. Therefore each original step changes
-        # the decoded state by exactly the flow of its token swap.
-        # Applying V recovers all edge differences. Equal decoded rows
-        # can only differ by a constant translation of the whole alphabet.
-        if gcd(edges+1, ring) != 1:
+
+        # Certify all generators on the original seed and every direction
+        # of the affine frame. Pairings alone cannot rule out a nonzero
+        # residual component around a cycle in the common kernel of V.
+        for i, (a, b) in enumerate(endpoints):
+            tick()
+            difference = tuple((y-x) % ring for x, y in zip(points[a], points[b]))
+            pivot = next(k for k, x in enumerate(us[i]) if gcd(x, ring) == 1)
+            scale = difference[pivot] * pow(us[i][pivot], -1, ring) % ring
+            if gcd(scale, ring) != 1 or any(
+                    x*scale % ring != y for x, y in zip(us[i], difference)):
+                return None
+            for e, u in enumerate(vectors):
+                parent, child = parents[e], e+1
+                pairing = (int(child == b) - int(child == a)
+                           - int(parent == b) + int(parent == a))
+                if dot(vs[i], u) != scale * pairing % ring:
+                    return None
+            for k in range(cols):
+                if dot(vs[i], seed[k::cols]) != scale * (potentials[b][k]-potentials[a][k]) % ring:
+                    return None
+        # Applying the normalized tree covectors recovers all edge
+        # differences. Equal decoded rows can only differ by a constant
+        # translation of the whole alphabet.
+        if gcd(len(stars), ring) != 1:
             counts = Counter(potentials)
             for shift, multiplicity in counts.items():
                 tick()
@@ -169,10 +218,9 @@ class TreeFrame:
         moves = []
         for label in labels:
             tick()
-            move = list(range(edges+1))
+            move = list(range(len(stars)))
             if label is not None:
-                e = indices[label]
-                a, b = parents[e], e+1
+                a, b = endpoints[label]
                 move[a], move[b] = b, a
             moves.append(move)
         reduced = GraphDefinition.permutation(moves, list(tokens))
@@ -181,6 +229,6 @@ class TreeFrame:
             plan = (compiler.compile(reduced, check=check, traversal=True)
                     if compiler is IndependentPermutationLayers else compiler.compile(reduced, check=check))
             if plan is not None:
-                return cls(plan, seed, tuple(vectors), tuple(parents), tuple(signs),
+                return cls(plan, seed, tuple(vectors), tuple(parents),
                            tokens, tuple(codes), mod)
         return None

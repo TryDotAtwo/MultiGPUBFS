@@ -612,6 +612,7 @@ def _hidden_tree(n, edges, modulus=1009):
 @pytest.mark.parametrize("edges", [
     [(2, 3), (0, 1), (3, 4), (1, 2), (2, 3)],
     [(0, 2), (0, 4), (0, 1), (0, 3)],
+    [(i, j) for i in range(5) for j in range(i)],
 ])
 def test_hidden_tree_all_lifts(edges):
     from multigpubfs.tree_frame import TreeFrame
@@ -646,4 +647,39 @@ def test_hidden_tree_rejects_translation_collision():
 
     # One difference coordinate over F2 loses the common translation.
     graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 2)], [0, 1])
+    assert TreeFrame.compile(graph) is None
+
+
+def test_hidden_complete_exchange_session(tmp_path, monkeypatch):
+    from math import factorial
+    from multigpubfs.api import BfsSession, open_session
+
+    width = 24
+    edges = [(i, j) for i in range(width) for j in range(i)]
+    graph = _hidden_tree(width, edges)
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("missed exchange graph"))
+    with open_session(output_root=tmp_path) as session:
+        result = session.bfs(graph)
+    assert result.bfs_completed
+    assert len(result.layer_sizes) == width
+    assert sum(result.layer_sizes) == factorial(width)
+    assert result.layer_sizes[1] == len(edges)
+    assert result.layer_sizes[-1] == factorial(width-1)
+
+
+def test_hidden_cycle_rejects_invisible_residual():
+    from multigpubfs.tree_frame import TreeFrame
+
+    # Append a coordinate read by no difference covector. One edge
+    # also writes its difference there. The pairings remain identical,
+    # but going around the triangle leaves a nonzero residual.
+    moves = []
+    for a, b in [(0, 1), (1, 2), (0, 2)]:
+        order = list(range(4))
+        order[a], order[b] = b, a
+        matrix = [int(order[i] == j) for i in range(4) for j in range(4)]
+        if (a, b) == (0, 2):
+            matrix[12], matrix[14] = 1, -1
+        moves.append((matrix, 7))
+    graph = GraphDefinition.matrix(4, 1, moves, [1, 2, 3, 0])
     assert TreeFrame.compile(graph) is None
