@@ -83,3 +83,27 @@ matrix actions; allow compact group representations and measured
 choice of explicit maps versus implicit canonization without a fixed
 group-size cutoff. The current complete group is correct but its
 discovery and canonicalization may cost more than the saved traversal.
+
+## Shared sparse permutation relation
+
+The same partial-refinement and explicit group traversal now accepts
+permutation actions: represent the operator relation by $[m(i)=j]$
+without constructing any dense matrix. Represent the root by one-hot
+symbol membership columns; their permutations are exactly relabelings
+preserving the root equality partition. Encode the actual alphabet once,
+apply each certified coordinate/symbol permutation, decode physical
+labels only at output. The core traversal, resource admission, exact
+stabilizer label orbits and both archive lift policies are shared with
+matrix actions. Existing matrix API name is retained for compatibility.
+
+100 independent small permutation-group controls against complete
+coordinate permutation enumeration passed. A 6-position directed
+3-cycle control with repeating root has a six-element compatible group;
+the earlier valid analytic backend remains eligible and wins there.
+A connected 9-position control (three directed cycle supports with all
+cross-support swaps, repeated root labels) has a non-discrete anchored
+arc because the untouched third support can still rotate. The ordinary
+API chosen route discovered an 18-element compatible group, 112
+representatives for 1,680 physical states, 2,836 versus 50,400 action applications, and exact all-layer archive
+restoration. This is evidence for the more general search, not a
+family-specific admission rule. A focused 23-test suite passed.

@@ -541,10 +541,10 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         except MemoryError as exc:
             raise ProofUnavailable("MATRIX_CONJUGATE_STORAGE") from exc
 
-    def explicit_matrix():
-        from .explicit_matrix_normalizer import ExplicitMatrixLayers
+    def explicit_coordinate():
+        from .explicit_matrix_normalizer import ExplicitCoordinateLayers
         try:
-            return ExplicitMatrixLayers.compile(
+            return ExplicitCoordinateLayers.compile(
                 graph,check,archive=archive,sample_limit=_ANALYTIC_SAMPLE_LIMIT),None
         except MemoryError as exc:
             raise ProofUnavailable("MATRIX_NORMALIZER_STORAGE") from exc
@@ -587,7 +587,9 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         if graph.action_kind == "matrix":
             if not archive:
                 yield "root_matrix_conjugation", root_matrix, True
-            yield "explicit_matrix_normalizer", explicit_matrix, True
+            yield "explicit_matrix_normalizer", explicit_coordinate, True
+        elif graph.action_kind == "permutation":
+            yield "explicit_permutation_normalizer", explicit_coordinate, True
 
     key = (graph.digest(), archive) if session is not None else None
     prior = getattr(session, "_analytic_winner", None)
@@ -772,14 +774,13 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           matrix_conjugation_witness_stats=dict(orbit.witness_stats),
                           matrix_conjugation_witness_overhead_seconds=orbit.witness_overhead,
                           matrix_conjugation_witness_estimated_saved_seconds=orbit.witness_estimated_saved)
-        if backend == "analytic_explicit_matrix_normalizer":
-            report.update(explicit_matrix_representatives=sum(map(len,orbit.layers)),
-                          explicit_matrix_group_order=len(orbit.group),
-                          explicit_matrix_full_group=orbit.full_group,
-                          explicit_matrix_search_tested=orbit.search_tested,
-                          explicit_matrix_operator_applications=orbit.applications,
-                          explicit_matrix_lift_memo=orbit.lift_memo,
-                          explicit_matrix_lift_receipt=dict(orbit.lift_receipt))
+        if backend in ("analytic_explicit_matrix_normalizer","analytic_explicit_permutation_normalizer"):
+            prefix="explicit_matrix" if orbit.decode is None else "explicit_permutation"
+            report.update({prefix+"_"+name:value for name,value in dict(
+                representatives=sum(map(len,orbit.layers)), group_order=len(orbit.group),
+                full_group=orbit.full_group, search_tested=orbit.search_tested,
+                operator_applications=orbit.applications, lift_memo=orbit.lift_memo,
+                lift_receipt=dict(orbit.lift_receipt)).items()})
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,
@@ -810,6 +811,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_root_row_multiset": "CERTIFIED_ROOT_ROW_NORMALIZER",
             "analytic_root_matrix_conjugation": "CERTIFIED_ROOT_COMPATIBLE_MATRIX_CONJUGATION",
             "analytic_explicit_matrix_normalizer": "CERTIFIED_ROOT_COMPATIBLE_EXPLICIT_GROUP",
+            "analytic_explicit_permutation_normalizer": "CERTIFIED_ROOT_COMPATIBLE_EXPLICIT_GROUP",
             "analytic_matrix_tree_frame": "CERTIFIED_TREE_INCIDENCE_FRAME",
             "analytic_matrix_row_coordinates": "CERTIFIED_DIAGONAL_ROW_CONJUGACY",
             "analytic_matrix_phased_radix": "CERTIFIED_PERIODIC_RADIX_PRODUCT",

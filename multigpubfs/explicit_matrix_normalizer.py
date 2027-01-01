@@ -3,7 +3,7 @@ from dataclasses import dataclass,field
 from math import lcm
 from sys import maxsize,getsizeof
 from .structural_storage import ProofStorage, LocalTable, ProofUnavailable
-from .operator_normalizer_search import MatrixNormalizerSearch
+from .operator_normalizer_search import MatrixNormalizerSearch, PermutationNormalizerSearch
 from .row_multiset_quotient import _bounded_power
 from .graph_definition import GraphDefinition
 
@@ -49,15 +49,31 @@ def _action_map(root,n,m,moves,index,p,tick):
     for mod,a in moves:
         tick()
         labels.append(index[mod,tuple(a[p[i]*n+p[j]] for i in range(n) for j in range(n))])
-    return (tuple(p[i]*m+q[j] for i in range(n) for j in range(m)),tuple(labels))
+    return (tuple(p[i]*m+q[j] for i in range(n) for j in range(m)),tuple(labels),None)
 
 
-def _image(state, mapping):
-    return tuple(state[i] for i in mapping)
+def _permutation_action_map(root,moves,index,p,tick):
+    n=len(root)
+    q=[None]*(max(root)+1)
+    inv=[0]*n
+    for i,j in enumerate(p):
+        inv[j]=i
+        q[root[j]]=root[i]
+    labels=[]
+    for move in moves:
+        tick()
+        labels.append(index[tuple(inv[move[p[i]]] for i in range(n))])
+    return p,tuple(labels),tuple(q)
+
+
+def _image(state,mapping,symbols=None):
+    if symbols is None:
+        return tuple(state[i] for i in mapping)
+    return tuple(symbols[state[i]] for i in mapping)
 
 
 @dataclass(frozen=True)
-class ExplicitMatrixLayers:
+class ExplicitCoordinateLayers:
     group: tuple
     layers: tuple
     sizes: tuple
@@ -67,7 +83,12 @@ class ExplicitMatrixLayers:
     orbit_counts: tuple
     lift_memo: bool
     lift_receipt: dict=field(default_factory=dict,compare=False)
-    backend = "analytic_explicit_matrix_normalizer"
+    decode: tuple|None=None
+
+    @property
+    def backend(self):
+        return ("analytic_explicit_matrix_normalizer" if self.decode is None
+                else "analytic_explicit_permutation_normalizer")
 
     @property
     def domain(self):
@@ -82,8 +103,8 @@ class ExplicitMatrixLayers:
         for state,count in zip(self.layers[depth],self.orbit_counts[depth]):
             emitted=0
             visited=set() if self.lift_memo else None
-            for k,(mapping,_) in enumerate(self.group):
-                child=_image(state,mapping)
+            for k,(mapping,_,symbols) in enumerate(self.group):
+                child=_image(state,mapping,symbols)
                 if visited is not None:
                     if child in visited:
                         continue
@@ -95,9 +116,9 @@ class ExplicitMatrixLayers:
                 if visited is None:
                     # Constant additional state storage. Compare exact
                     # vectors, no hash-only equality, no duplicate output.
-                    if any(child==_image(state,self.group[i][0]) for i in range(k)):
+                    if any(child==_image(state,self.group[i][0],self.group[i][2]) for i in range(k)):
                         continue
-                yield child
+                yield child if self.decode is None else tuple(self.decode[v] for v in child)
                 emitted+=1
                 if emitted==count:
                     break
@@ -108,11 +129,32 @@ class ExplicitMatrixLayers:
     def compile(cls,graph,check,*,archive=False,sample_limit=1000):
         tick=check if check is not None else lambda:None
         action=graph._data["action"]
-        if action["kind"]!="matrix":
+        if action["kind"]=="matrix":
+            n,m=action["rows"],action["cols"]
+            root=tuple(graph.start)
+            moves=tuple(dict.fromkeys((g["modulo"],tuple(g["matrix"])) for g in action["generators"]))
+            decode=None
+            def successor(move,state):
+                mod,a=move
+                return tuple(GraphDefinition._multiply(a,state,n,m,mod))
+            def make_search():
+                return MatrixNormalizerSearch(root,n,m,moves,check)
+            def make_map(p,index):
+                return _action_map(root,n,m,moves,index,p,tick)
+        elif action["kind"]=="permutation":
+            n,m=action["degree"],1
+            decode=tuple(dict.fromkeys(graph.start))
+            encoding={v:i for i,v in enumerate(decode)}
+            root=tuple(encoding[v] for v in graph.start)
+            moves=tuple(dict.fromkeys(tuple(g) for g in action["generators"]))
+            def successor(move,state):
+                return tuple(state[i] for i in move)
+            def make_search():
+                return PermutationNormalizerSearch(root,moves,check)
+            def make_map(p,index):
+                return _permutation_action_map(root,moves,index,p,tick)
+        else:
             return None
-        n,m=action["rows"],action["cols"]
-        root=tuple(graph.start)
-        moves=tuple(dict.fromkeys((g["modulo"],tuple(g["matrix"])) for g in action["generators"]))
         if not moves or n<2:
             return None
         storage=ProofStorage(check)
@@ -120,10 +162,12 @@ class ExplicitMatrixLayers:
         # physical-state and action-support index maps. This is a memory
         # admission, not an assumption that every candidate will exist.
         item=storage.tuple_bytes(n)+storage.tuple_bytes(n*m)+storage.tuple_bytes(len(moves))
+        if decode is not None:
+            item+=storage.tuple_bytes(len(decode))
         limit=maxsize//max(1,item)
         if storage.remaining is not None:
             limit=min(limit,storage.remaining//max(1,item))
-        search=MatrixNormalizerSearch(root,n,m,moves,check)
+        search=make_search()
         full=search.permutation_upper<=limit
         leased=(getattr(check,"remaining_seconds",None) is not None or
                 getattr(check,"continuation",None) is not None)
@@ -178,11 +222,16 @@ class ExplicitMatrixLayers:
         bound=maxsize//storage.tuple_bytes(n*m)
         if storage.remaining is not None:
             bound=min(bound,storage.remaining//storage.tuple_bytes(n*m))
-        columns=len({tuple(root[i*m+j] for i in range(n)) for j in range(m)})
-        alphabet=(1<<64) if any(mod==0 for mod,_ in moves) else max(mod for mod,_ in moves)
-        upper=_bounded_power(alphabet,n*columns,bound)
-        if alphabet!=1<<64 and any(v<0 or v>=alphabet for v in root):
-            upper+=1
+        if decode is None:
+            columns=len({tuple(root[i*m+j] for i in range(n)) for j in range(m)})
+            alphabet=(1<<64) if any(mod==0 for mod,_ in moves) else max(mod for mod,_ in moves)
+            upper=_bounded_power(alphabet,n*columns,bound)
+            if alphabet!=1<<64 and any(v<0 or v>=alphabet for v in root):
+                upper+=1
+        else:
+            from collections import Counter
+            from .permutation_coordinates import multiset_domain
+            upper=multiset_domain(Counter(root).values(),check=tick)
         if upper>bound and not leased:
             raise ProofUnavailable("MATRIX_NORMALIZER_TRAVERSAL_LEASE")
         index={move:i for i,move in enumerate(moves)}
@@ -190,10 +239,12 @@ class ExplicitMatrixLayers:
         for p in positions:
             tick()
             storage.retain(storage.tuple_bytes(n*m)+storage.tuple_bytes(len(moves)))
-            mapping,labels=_action_map(root,n,m,moves,index,p,tick)
-            if _image(root,mapping)!=root:
+            if decode is not None:
+                storage.retain(storage.tuple_bytes(len(decode)))
+            mapping,labels,symbols=make_map(p,index)
+            if _image(root,mapping,symbols)!=root:
                 raise RuntimeError("MATRIX_NORMALIZER_ROOT")
-            group.append((mapping,labels))
+            group.append((mapping,labels,symbols))
         group=tuple(group)
         tested=search.tested
         del positions,search
@@ -211,9 +262,9 @@ class ExplicitMatrixLayers:
             for state in layers[-1]:
                 tick()
                 stabilizer=[]
-                for mapping,pi in group:
+                for mapping,pi,symbols in group:
                     tick()
-                    if _image(state,mapping)==state:
+                    if _image(state,mapping,symbols)==state:
                         stabilizer.append(pi)
                 if not stabilizer or len(group)%len(stabilizer):
                     raise RuntimeError("MATRIX_NORMALIZER_STABILIZER")
@@ -221,17 +272,17 @@ class ExplicitMatrixLayers:
                 count+=orbit_count
                 layer_counts.append(orbit_count)
                 covered=set()
-                for i,(mod,a) in enumerate(moves):
+                for i,move in enumerate(moves):
                     if i in covered:
                         continue
                     tick()
                     covered.update(pi[i] for pi in stabilizer)
-                    child=tuple(GraphDefinition._multiply(a,state,n,m,mod))
+                    child=successor(move,state)
                     applications+=1
                     best=None
-                    for mapping,_ in group:
+                    for mapping,_,symbols in group:
                         tick()
-                        image=_image(child,mapping)
+                        image=_image(child,mapping,symbols)
                         if best is None or image<best:
                             best=image
                     child=best
@@ -262,5 +313,8 @@ class ExplicitMatrixLayers:
         except (ProofUnavailable,MemoryError):
             pass
         return cls(group,tuple(layers),tuple(sizes),tested,full,applications,
-                   tuple(orbit_counts),lift_memo)
+                   tuple(orbit_counts),lift_memo,decode=decode)
 
+
+# Compatibility for earlier matrix-only consumers.
+ExplicitMatrixLayers=ExplicitCoordinateLayers

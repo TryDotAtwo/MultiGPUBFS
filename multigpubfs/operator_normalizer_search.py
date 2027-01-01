@@ -40,7 +40,7 @@ def _match(keys, palette, counts):
     return tuple(result) if observed==counts else None
 
 
-class MatrixNormalizerSearch:
+class CoordinateNormalizerSearch:
     """Exact joint color refinement of operator tuples and root columns.
 
     At an ordered vertex prefix, operator colors encode the complete
@@ -67,8 +67,7 @@ class MatrixNormalizerSearch:
         groups={}
         for i in vertices:
             self.tick()
-            key=(frozenset(Counter(root[i*columns+j] for j in range(columns)).items()),
-                 frozenset(Counter((mod,a[i*rows+i]) for mod,a in self.moves).items()))
+            key=self.vertex_key(i)
             groups.setdefault(key,[]).append(i)
         candidate_lists=[None]*rows
         parts=tuple(tuple(v) for v in groups.values())
@@ -97,16 +96,6 @@ class MatrixNormalizerSearch:
             self.storage.retain(sum(getsizeof(x)+sum(map(getsizeof,x)) for x in (rp,ap,rn,an))
                                 +getsizeof(step))
             self.steps.append(step)
-
-    def root_keys(self, colors, v):
-        for j,color in enumerate(colors):
-            yield color,self.root[v*self.columns+j]
-
-    def operator_keys(self,colors,prefix,v):
-        n=self.rows
-        for color,(_,a) in zip(colors,self.moves):
-            self.tick()
-            yield (color,a[v*n+v])+tuple(a[v*n+i] for i in prefix)+tuple(a[i*n+v] for i in prefix)
 
     def _price(self,depth,seconds,pending):
         # A complete enumeration must inspect these remaining siblings
@@ -183,6 +172,54 @@ class MatrixNormalizerSearch:
                 stack.append([self.candidates[self.order[d+1]],0])
         self.completed=True
 
+
+
+class MatrixNormalizerSearch(CoordinateNormalizerSearch):
+    def vertex_key(self,i):
+        return (frozenset(Counter(self.root[i*self.columns+j] for j in range(self.columns)).items()),
+                frozenset(Counter((mod,a[i*self.rows+i]) for mod,a in self.moves).items()))
+
+    def root_keys(self, colors, v):
+        for j,color in enumerate(colors):
+            yield color,self.root[v*self.columns+j]
+
+    def operator_keys(self,colors,prefix,v):
+        n=self.rows
+        for color,(_,a) in zip(colors,self.moves):
+            self.tick()
+            yield (color,a[v*n+v])+tuple(a[v*n+i] for i in prefix)+tuple(a[i*n+v] for i in prefix)
+
+
+
+class PermutationNormalizerSearch(CoordinateNormalizerSearch):
+    """The same relation refinement without materializing dense matrices.
+
+    Operators are represented by their one-hot directed incidence.
+    Root columns are one-hot symbol membership; column permutations
+    correspond to consistent symbol relabeling.
+    """
+    def __init__(self,root,moves,check=None):
+        symbols={}
+        normalized=tuple(symbols.setdefault(x,len(symbols)) for x in root)
+        self.multiplicity=Counter(normalized)
+        super().__init__(normalized,len(root),len(symbols),
+                         tuple((None,tuple(move)) for move in moves),check)
+
+    def vertex_key(self,i):
+        return (self.multiplicity[self.root[i]],
+                sum(move[i]==i for _,move in self.moves))
+
+    def root_keys(self,colors,v):
+        symbol=self.root[v]
+        for j,color in enumerate(colors):
+            yield color,int(symbol==j)
+
+    def operator_keys(self,colors,prefix,v):
+        for color,(_,move) in zip(colors,self.moves):
+            self.tick()
+            yield ((color,int(move[v]==v))+
+                   tuple(int(move[v]==i) for i in prefix)+
+                   tuple(int(move[i]==v) for i in prefix))
 
 def matrix_normalizers(root, rows, columns, moves, check=None):
     yield from MatrixNormalizerSearch(root,rows,columns,moves,check)

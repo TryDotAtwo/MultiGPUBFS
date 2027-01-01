@@ -104,3 +104,73 @@ def test_interrupted_group_search_uses_certified_subgroup_only(monkeypatch):
     proof=ExplicitMatrixLayers.compile(graph,None)
     assert not proof.full_group and len(proof.group)==3
     assert proof.sizes==tuple(map(len,graph.exact_layers(1000)))
+
+
+def test_permutation_partial_projections_match_full_oracle():
+    from multigpubfs.operator_normalizer_search import PermutationNormalizerSearch
+    r=Random(19)
+    for n in range(2,7):
+        for _ in range(20):
+            root=tuple(r.randrange(n//2+1) for _ in range(n))
+            moves=[]
+            for k in range(4):
+                move=list(range(n));r.shuffle(move);moves.append(tuple(move))
+            expected=set()
+            for p in permutations(range(n)):
+                if any((root[i]==root[j])!=(root[p[i]]==root[p[j]]) for i in range(n) for j in range(n)):
+                    continue
+                inv=[0]*n
+                for i,j in enumerate(p):
+                    inv[j]=i
+                if {tuple(inv[m[p[i]]] for i in range(n)) for m in moves}==set(moves):
+                    expected.add(p)
+            assert set(PermutationNormalizerSearch(root,moves))==expected
+
+
+def test_permutation_nontransposition_group_with_repeated_symbols(tmp_path):
+    n=6
+    moves=[]
+    for i in range(n):
+        a=list(range(n))
+        a[i],a[(i+1)%n],a[(i+2)%n]=a[(i+1)%n],a[(i+2)%n],a[i]
+        moves.append(a)
+    graph=GraphDefinition.permutation(moves,[9,7,3,9,7,3])
+    proof=ExplicitMatrixLayers.compile(graph,None,archive=True)
+    expected=graph.exact_layers(1000)
+    assert proof.backend=="analytic_explicit_permutation_normalizer"
+    assert len(proof.group)==6
+    for d,layer in enumerate(expected):
+        got=list(proof.iter_layer_states(d))
+        assert len(got)==len(layer) and set(got)==set(map(tuple,layer))
+    with open_session(output_root=tmp_path) as session:
+        result=session.traverse(graph,save_all_states=True,max_seconds=15)
+    # The inherited connected-group certificate may win here.
+    assert result.bfs_completed
+    assert result.layer_sizes==list(map(len,expected))
+    for d,layer in enumerate(expected):
+        got=list(result.iter_states(d))
+        assert len(got)==len(layer) and set(got)==set(map(tuple,layer))
+
+def test_public_permutation_normalizer_beyond_discrete_arc(tmp_path):
+    n,b=9,3
+    moves=[]
+    for k in range(b):
+        a=list(range(n))
+        for i in range(b):
+            a[k*b+i]=k*b+(i+1)%b
+        moves.append(a)
+    for i in range(n):
+        for j in range(i+1,n):
+            if i//b!=j//b:
+                a=list(range(n));a[i],a[j]=a[j],a[i];moves.append(a)
+    graph=GraphDefinition.permutation(moves,[9,7,3]*3)
+    expected=graph.exact_layers(2000)
+    with open_session(output_root=tmp_path) as session:
+        result=session.traverse(graph,save_all_states=True,max_seconds=15)
+    assert result.execution_backend=="analytic_explicit_permutation_normalizer"
+    assert result.bfs_completed and result.layer_sizes==list(map(len,expected))
+    assert result.report["explicit_permutation_group_order"]==18
+    assert result.report["explicit_permutation_representatives"]==112
+    for depth,layer in enumerate(expected):
+        got=list(result.iter_states(depth))
+        assert len(got)==len(layer) and set(got)==set(map(tuple,layer))
