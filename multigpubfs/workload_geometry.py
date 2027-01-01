@@ -2595,14 +2595,15 @@ class _IndependentProductLayers(_IndependentProductPaths):
 
 @dataclass(frozen=True)
 class _ExchangeClasses:
-    """Root stabilizer quotient for a connected graph of allowed swaps.
+    """Root stabilizer quotient for connected swaps with optional directed moves.
 
     Equal open (respectively closed) neighborhoods give independent
     (respectively clique) twins. Permuting each equal-seed twin class
     fixes the root and conjugates the set of swaps to itself. Thus all
     lifts have equal distance. Between classes an edge implies a complete
     bipartite cut, so one representative per symbol pair suffices.
-    Only unlabelled distance layers are exposed, never word counts.
+    Extra permutations must be closed under conjugation by generators
+    of each retained class. Only unlabelled distance layers are exposed, never word counts.
     """
     groups: tuple
     layers: tuple
@@ -2613,6 +2614,7 @@ class _ExchangeClasses:
         from .permutation_coordinates import multiset_domain
 
         neighbors = [set() for _ in seed]
+        extra = set()
         for move, _ in moves:
             if check:
                 check()
@@ -2620,7 +2622,8 @@ class _ExchangeClasses:
             if not changed:
                 continue
             if len(changed) != 2:
-                return None
+                extra.add(move)
+                continue
             a, b = changed
             neighbors[a].add(b)
             neighbors[b].add(a)
@@ -2631,6 +2634,46 @@ class _ExchangeClasses:
         for i, row in enumerate(neighbors):
             key = seed[i], frozenset(row | {i})
             parts.setdefault((True, key) if closed[key] > 1 else (False, seed[i], frozenset(row)), []).append(i)
+        if extra:
+            # Connectivity of the full action alone would not imply
+            # the multinomial domain used below.
+            reached, stack = {0}, [0]
+            while stack:
+                if check:
+                    check()
+                for j in neighbors[stack.pop()]:
+                    if j not in reached:
+                        reached.add(j)
+                        stack.append(j)
+            if len(reached) != len(seed):
+                return None
+
+            def preserves(i, j):
+                # Test tau * move * tau. Inclusion is equality since
+                # conjugation is injective on this finite support.
+                for move in extra:
+                    if check:
+                        check()
+                    if move[i] == i and move[j] == j:
+                        continue
+                    image = [j if x == i else i if x == j else x for x in move]
+                    image[i], image[j] = image[j], image[i]
+                    if tuple(image) not in extra:
+                        return False
+                return True
+
+            refined = {}
+            for key, part in parts.items():
+                # If (i,j) and (j,k) preserve support, so does
+                # (i,k) by conjugation. One anchor per subclass suffices.
+                anchors = []
+                for i in part:
+                    anchor = next((a for a in anchors if preserves(a, i)), None)
+                    if anchor is None:
+                        anchors.append(i)
+                        anchor = i
+                    refined.setdefault(anchor, []).append(i)
+            parts = refined
         groups = tuple(map(tuple, parts.values()))
         if len(groups) == len(seed) or limit < 1:
             return None
@@ -2650,9 +2693,26 @@ class _ExchangeClasses:
         layers, sizes = [(seed,)], []
         while True:
             following, count = [], 0
+
+            def discover(child):
+                if child not in seen:
+                    if len(seen) >= limit:
+                        raise ProofUnavailable("EXCHANGE_CLASS_TABLE_FULL")
+                    table.add(child)
+                    seen.add(child)
+                    following.append(child)
+
             for state in layers[-1]:
                 if check:
                     check()
+                for move in extra:
+                    if check:
+                        check()
+                    child = [state[i] for i in move]
+                    for group in groups:
+                        for p, x in zip(group, sorted(child[i] for i in group)):
+                            child[p] = x
+                    discover(tuple(child))
                 reps, ways = [], 1
                 for group in groups:
                     reps.append({state[i]: i for i in group})
@@ -2673,13 +2733,7 @@ class _ExchangeClasses:
                                 group = groups[k]
                                 for position, value in zip(group, sorted(child[p] for p in group)):
                                     child[position] = value
-                            child = tuple(child)
-                            if child not in seen:
-                                if len(seen) >= limit:
-                                    return None
-                                table.add(child)
-                                seen.add(child)
-                                following.append(child)
+                            discover(tuple(child))
             sizes.append(count)
             table.advance(seen, len(layers[-1]))
             if not following:
@@ -2828,19 +2882,11 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                         return cls.compile_paths(graph, check=check)
                     remaining_states -= states
                     remaining_elements -= elements
-            if (factor is None and traversal and not paths_only and not coupled
-                    and not complete_transpositions_only):
-                quotient = _ExchangeClasses.compile(seed, moves, state_limit, check)
-                if quotient is not None:
-                    rows = sum(map(len, quotient.layers))
-                    remaining_states -= rows
-                    remaining_elements -= width * rows
-                    factor = _ProjectedCounts(positions, quotient)
             # For a lone component require a structural certificate. A bounded
             # local BFS on an arbitrary connected graph is still only a probe.
-            if factor is None and (complete_transpositions_only or len(projected) == 1):
+            if factor is None and complete_transpositions_only:
                 return None
-            if factor is None:
+            if factor is None and len(projected) > 1:
                 # Try proved distances regardless of whether a local table
                 # might fit. A tiny orbit can still hide a cheap formula.
                 if not coupled:
@@ -2858,6 +2904,16 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                             remaining_states = budget.states
                             remaining_elements -= elements
                             remaining_coefficients = budget.coefficients
+            if (factor is None and traversal and not paths_only and not coupled
+                    and not complete_transpositions_only):
+                quotient = _ExchangeClasses.compile(seed, moves, state_limit, check)
+                if quotient is not None:
+                    rows = sum(map(len, quotient.layers))
+                    remaining_states -= rows
+                    remaining_elements -= width * rows
+                    factor = _ProjectedCounts(positions, quotient)
+            if factor is None and len(projected) == 1:
+                return None
             if factor is None and coupled and traversal:
                 # One label can move several position orbits. An exact
                 # profile closure inside that support can be convolved with

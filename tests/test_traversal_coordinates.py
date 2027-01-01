@@ -362,12 +362,16 @@ def _exchange_graph(seed, complete):
     return GraphDefinition.permutation(moves, list(seed)), moves
 
 
-@pytest.mark.parametrize("complete", [False, True])
-def test_exchange_classes_lift_every_layer(complete):
+@pytest.mark.parametrize("complete,directed", [(False, False), (True, False), (False, True)])
+def test_exchange_classes_lift_every_layer(complete, directed):
     from multigpubfs.workload_geometry import IndependentPermutationLayers
 
-    seed = (0, 1, 0, 2, 3, 1)
+    seed = (0, 1, 0, 2, 3, 1) + ((0,) if directed else ())
     graph, moves = _exchange_graph(seed, complete)
+    if directed:
+        # The directed cycle separates position 0 from twins 2 and 6.
+        moves.append([1, 3, 2, 0, 4, 5, 6])
+        graph = GraphDefinition.permutation(moves, list(seed))
     plan = IndependentPermutationLayers.compile(graph, traversal=True)
     assert not hasattr(plan, "decode_path")
     assert IndependentPermutationLayers.compile(graph) is None
@@ -389,9 +393,17 @@ def test_exchange_classes_large_connected_orbit():
     graph, _ = _exchange_graph((0, 1) * 20 + (2, 3), False)
     plan = IndependentPermutationLayers.compile(graph, traversal=True)
     assert sum(plan.layer_sizes()) == factorial(42) // factorial(20)**2
-    # Each rare symbol chooses a class. Each singleton has four
-    # possible values. The zero count in the first large class
-    # then determines all remaining counts.
-    rows = sum(map(len, plan.components[0].plan.layers))
-    print("exchange classes", rows, plan.domain)
-    assert rows <= 4**2 * 4**2 * 21
+    # Independent count of contingency tables. Fix the singleton
+    # symbols, then distribute rare symbols and zeros to the first
+    # large class. Its ones and the entire second class are forced.
+    expected = 0
+    for a in range(4):
+        for b in range(4):
+            left = [20, 20, 1, 1]
+            left[a] -= 1
+            left[b] -= 1
+            for x in range(left[0]+1):
+                for y in range(left[2]+1):
+                    for z in range(left[3]+1):
+                        expected += 0 <= 20-x-y-z <= left[1]
+    assert sum(map(len, plan.components[0].plan.layers)) == expected
