@@ -4,7 +4,7 @@
 use super::{c_void, DenseProductRankArgs, Instant, Result, RouteTiming, Stream};
 use crate::segmented_strategy::endpoint_choice::{
     can_deploy_width, choose_challenger, delivery_offer, passes, profile_worthwhile, widths,
-    Supply, WidthBook, CROSS, SUPPORT,
+    Supply, WidthBook, WidthRisk, WidthScore, CROSS, SUPPORT,
 };
 use crate::segmented_strategy::source_timing::{
     PacketId, Sample, SourcePhase, Stamp, Traffic, Window,
@@ -350,6 +350,7 @@ struct Round {
     record_ns: u64,
     widths: Widths,
     risk: WidthBook,
+    shadow: WidthRisk,
     verify_selection: bool,
 }
 
@@ -366,6 +367,7 @@ struct Pending {
 #[derive(Default)]
 struct State {
     round: Round,
+    score: WidthScore,
     timers: [Option<RouteTiming>; 2],
     pending: [Option<Pending>; 2],
     delivery: Delivery,
@@ -1045,6 +1047,14 @@ impl Dispatch {
             },
             "width_ranges_without_deployment": s.short_ranges,
             "gpu_observations": s.observed, "crossovers": s.comparisons,
+            "width_prediction": {
+                "scope": "issued_crossovers_strict_win_both_orders",
+                "cold": s.score.cold, "unresolved": s.score.unresolved,
+                "matched": s.score.matched, "strict_wins": s.score.strict_wins,
+                "expected_wins": s.score.expected,
+                "class_brier_sum": s.score.brier_sum,
+                "pooled_brier_sum": s.score.pooled_brier_sum,
+            },
             "promotions": s.promotions, "retries": s.restarts,
             "last_launch": s.last.record(), "last_comparison": s.decision,
             "direct": {
@@ -1411,6 +1421,8 @@ impl Dispatch {
                 r.widths.tested.push(other);
                 let selected = if chosen { other } else { old };
                 let regime = r.widths.supply.regime(&r.widths.active, old, other);
+                let prior = (r.risk.risk(regime), r.shadow, r.cross);
+                r.shadow.update(r.cross, chosen);
                 let risk = r.risk.observe(regime, r.cross, chosen);
                 let mut evidence = serde_json::json!({
                     "scope": "same_rank_range_full_tiles",
@@ -1448,6 +1460,7 @@ impl Dispatch {
                     "NO_NEXT_CROSS"
                 };
                 evidence["next_width_model"] = model.into();
+                s.score.record(prior.0, prior.1, prior.2);
                 s.comparisons += 1;
                 s.promotions += u64::from(chosen);
                 s.decision = Some(evidence);

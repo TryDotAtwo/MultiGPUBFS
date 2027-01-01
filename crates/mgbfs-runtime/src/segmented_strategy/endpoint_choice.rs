@@ -244,6 +244,23 @@ impl WidthRisk {
         if self.loss_pairs == 0 {
             return true;
         }
+        let probability = self.win_probability().unwrap();
+        if probability == 0.0 {
+            return false;
+        }
+        let w = self.wins as f64;
+        let n = f64::from(self.loss_pairs) * SUPPORT as f64;
+        let gain = self.saving_ns as f64;
+        let loss = self.loss_ns as f64;
+        let conditional = (gain - loss + SUPPORT as f64 * gain / w) / (n + SUPPORT as f64);
+        let exposure = SUPPORT as f64 * loss / n;
+        deploy as f64 * probability * conditional > cost as f64 + exposure
+    }
+
+    fn win_probability(&self) -> Option<f64> {
+        if self.loss_pairs == 0 {
+            return None;
+        }
         // Conditional on exchangeable signed control-minus-challenger
         // differences within this incumbent/range. Bootstrap the observed
         // differences, not the two control times. Under Dirichlet(1,...,1)
@@ -252,16 +269,42 @@ impl WidthRisk {
         // saving adds two observations at the mean of the winning subset.
         // Charge adverse B tiles even if the width is never promoted.
         let w = self.wins as f64;
-        if w == 0.0 {
-            return false;
-        }
         let n = f64::from(self.loss_pairs) * SUPPORT as f64;
-        let gain = self.saving_ns as f64;
-        let loss = self.loss_ns as f64;
-        let promotion = (w / n) * ((w + 1.0) / (n + 1.0));
-        let conditional = (gain - loss + SUPPORT as f64 * gain / w) / (n + SUPPORT as f64);
-        let exposure = SUPPORT as f64 * loss / n;
-        deploy as f64 * promotion * conditional > cost as f64 + exposure
+        Some((w / n) * ((w + 1.0) / (n + 1.0)))
+    }
+}
+
+// Score only the crossovers actually issued. The shadow model pools
+// supply classes within one range and leader, never across devices.
+// Both forecasts see exactly the same held-out comparison and neither
+// sees its outcome until after the forecasts have been frozen.
+#[derive(Default)]
+pub(crate) struct WidthScore {
+    pub(crate) cold: u64,
+    pub(crate) unresolved: u64,
+    pub(crate) matched: u64,
+    pub(crate) strict_wins: u64,
+    pub(crate) expected: f64,
+    pub(crate) brier_sum: f64,
+    pub(crate) pooled_brier_sum: f64,
+}
+
+impl WidthScore {
+    pub(crate) fn record(&mut self, local: WidthRisk, pooled: WidthRisk, cross: [u64; CROSS.len()]) {
+        if cross.contains(&0) {
+            self.unresolved += 1;
+            return;
+        }
+        let (Some(p), Some(q)) = (local.win_probability(), pooled.win_probability()) else {
+            self.cold += 1;
+            return;
+        };
+        let win = u64::from(choose_challenger(cross));
+        self.matched += 1;
+        self.strict_wins += win;
+        self.expected += p;
+        self.brier_sum += (p - win as f64).powi(2);
+        self.pooled_brier_sum += (q - win as f64).powi(2);
     }
 }
 
@@ -337,6 +380,25 @@ mod tests {
         assert_eq!(book.next(&pending, classify, [100, 100], 0, 1), None);
         book.observe(classify(256), [100, 80, 80, 100], true);
         assert_eq!(book.next(&pending, classify, [80, 80], 8, 1), Some(1));
+    }
+
+    #[test]
+    fn score_uses_only_prior_comparisons_on_common_support() {
+        let mut score = WidthScore::default();
+        let mut local = WidthRisk::default();
+        let mut pooled = WidthRisk::default();
+        let win = [100, 80, 80, 100];
+        score.record(local, pooled, win);
+        local.update([100, 88, 104, 100], false);
+        pooled = local;
+        pooled.update([100, 110, 110, 100], false);
+        score.record(local, pooled, [100, 0, 80, 100]);
+        score.record(local, pooled, win);
+        assert_eq!((score.cold, score.unresolved, score.matched), (1, 1, 1));
+        assert_eq!(score.strict_wins, 1);
+        assert_eq!(score.expected, 1.0 / 3.0);
+        assert_eq!(score.brier_sum, (1.0_f64 - 1.0 / 3.0).powi(2));
+        assert_eq!(score.pooled_brier_sum, (1.0_f64 - 0.1).powi(2));
     }
 
     #[test]
