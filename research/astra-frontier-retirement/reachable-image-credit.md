@@ -9,7 +9,7 @@ the number of matrix columns. This applies to native wrapped arithmetic
 only when the residue ring is certified; nonuniform or unproved wrap
 cases retain the earlier conservative certificate.
 
-Every post-root source belongs to the union of generator images.
+Every source after a certified linear transition belongs to the union of generator images. An out-of-domain root at a non-power modulus may wrap on its first transition: its actual uncovered first successors are included explicitly, as well as the uncovered root. All later transitions start in the certified post-action domain.
 Image containment is decided by membership of the generating columns,
 so discard duplicate/subsumed source modules. For a source image
 im(A)^c and outgoing label B, the exact size of its nonempty fiber at Y is
@@ -64,3 +64,5 @@ Depth progression and source-module containment certificates can prune
 old detector keys even when initial ambient fibers overestimate them.
 Measure preparation and possible retirement against the actual remaining
 work; avoid blindly enumerating all length-k products.
+
+Additional adversarial check: q=3, A=[3], signed root 2^63−1 gives physical first successor 2 outside im A={0}. The amended cover explicitly includes both exceptional sources, proving cap(0)=2 rather than erroneously treating the exceptional first transition as linear. All five image-credit tests passed.

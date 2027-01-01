@@ -58,3 +58,14 @@ def test_projection_source_cover_tightens_bits_and_zero_cap():
 def test_nonuniform_or_uncertified_wrap_stays_on_fallback():
     assert compile_image_credit(GraphDefinition.matrix(1,1,[([1],2),([1],3)],[1])) is None
     assert compile_image_credit(GraphDefinition.matrix(1,1,[([2**63-1],3)],[1])) is None
+
+
+def test_exceptional_root_wrap_can_escape_linear_image_once():
+    g=GraphDefinition.matrix(1,1,[([3],3)],[2**63-1])
+    plan=compile_image_credit(g)
+    reachable=set().union(*[set(map(tuple,layer)) for layer in g.exact_layers(20)])
+    counts=Counter(tuple(GraphDefinition._multiply([3],x,1,1,3)) for x in reachable)
+    assert reachable=={(2**63-1,),(2,),(0,)}
+    for x,c in counts.items():
+        assert plan.cap(x)>=c
+    assert plan.cap((0,))==2

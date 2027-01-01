@@ -73,7 +73,7 @@ class ImageCreditPlan:
     source_image_count: int
     source_union_bound: int
     exceptional_targets: tuple
-    root_outside_domain: bool
+    ambient_exceptional_targets: tuple
     ambient_upper: int
     upper: int
     pair_products: int
@@ -88,7 +88,7 @@ class ImageCreditPlan:
         # Uniform positive moduli can only output canonical residues.
         if not self.word_ring and any(v<0 or v>=self.ring for v in target):
             return total
-        ambient_total=extra if self.root_outside_domain else 0
+        ambient_total=self.ambient_exceptional_targets.count(target)
         zero=all(v==0 for v in target)
         for image,ambient,fibers in self.labels:
             if not image.contains(target,self.columns,check):
@@ -145,9 +145,26 @@ def compile_image_credit(graph,check=None,*,pair_products=True):
     union=min(domain,sum(im.cardinality**m for _,im in cover)-max(0,len(cover)-1))
     full_source=any(im.cardinality==q**n for _,im in cover)
     root=tuple(graph.start)
-    root_in_domain=not mod or all(0<=v<q for v in root)
-    extra=() if root_in_domain and any(im.contains(root,m,check) for _,im in cover) else tuple(
-        tuple(GraphDefinition._multiply(a,root,n,m,mod)) for a in moves)
+    def inside(state):
+        return not mod or all(0<=v<q for v in state)
+    def covered(state):
+        return inside(state) and any(im.contains(state,m,check) for _,im in cover)
+    def successors(state):
+        return tuple(tuple(GraphDefinition._multiply(a,state,n,m,mod)) for a in moves)
+    # On a non-power modulus, the no-wrap certificate is for the
+    # post-action domain only. An exceptional root may itself wrap and
+    # produce a first successor outside the linear image cover. Include
+    # every such distinct source explicitly; all later transitions
+    # from post-domain states are certified linear.
+    exceptional=[]
+    if not covered(root):
+        exceptional.append(root)
+    if not inside(root):
+        for child in successors(root):
+            if not covered(child) and child not in exceptional:
+                exceptional.append(child)
+    extra=tuple(y for x in exceptional for y in successors(x))
+    ambient_extra=tuple(y for x in exceptional if not inside(x) for y in successors(x))
     labels=[]
     ambient_total=0;upper=0;products=0
     for b in moves:
@@ -182,7 +199,7 @@ def compile_image_credit(graph,check=None,*,pair_products=True):
     # outside the cover but inside domain is already included in ambient.
     # The extra list is exact target-specific for the covered plan.
     root_upper=max(Counter(extra).values(),default=0)
-    ambient_total+=root_upper if not root_in_domain else 0
+    ambient_total+=max(Counter(ambient_extra).values(),default=0)
     upper=min(ambient_total,upper+root_upper)
-    return ImageCreditPlan(q,n,m,not mod,tuple(labels),len(cover),union,extra,not root_in_domain,
+    return ImageCreditPlan(q,n,m,not mod,tuple(labels),len(cover),union,extra,ambient_extra,
                            ambient_total,upper,products,perf_counter()-began)
