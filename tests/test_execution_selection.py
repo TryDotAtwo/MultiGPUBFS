@@ -7838,3 +7838,36 @@ def test_cold_screen_charges_dormant_controls_without_counting_them_as_contrasts
         assert chosen[:4] == ("current", "first", "second", "joint")
         assert set(chosen) == set(pool)
         assert chosen.index("layout") < chosen.index("conditional") < chosen.index("conditional2")
+
+
+def test_heterogeneous_screen_prices_each_replay_and_tail_on_its_own_devices():
+    from multigpubfs.execution_selection import _screen_offer
+
+    slow, fast = ("library", (0, 1)), ("library", (1, 0))
+    paths = {"base": slow, "peer": fast, "a": fast, "b": slow}
+    rows = [dict(candidate=k, scope="MATCHED_PREFIX", wall_seconds=w, layer_sizes=[1, 4])
+            for k, w in (("base", 9.), ("peer", 1.))]
+
+    def quote(tail, seconds):
+        return _screen_offer(["base", "peer", *tail], 2, rows, {}, 2, seconds, set(),
+                             "balanced", cost_groups=paths)
+
+    # One more visit to both placements costs ten seconds, as does
+    # repeating the matched comparison. The order cannot change that.
+    for tail in (["a", "b"], ["b", "a"]):
+        offer, stop = quote(tail, 19.)
+        assert offer == 0 and stop["expected_known_seconds"] == 10.
+        assert stop["measured_prefix_seconds"] == 10.
+        assert stop["available_seconds"] == 9.
+    assert quote(["a", "b"], 20.) == (1., None)
+    assert quote(["b", "a"], 20.) == (9., None)
+    assert quote(["unknown"], 13.) == (3., None)
+
+    # A second matched observation on the same ordered group updates
+    # its posterior expectation. A censored wall does not enter it.
+    paths.update(other=fast, censored=fast)
+    rows.extend([dict(candidate="other", scope="MATCHED_PREFIX", wall_seconds=3., layer_sizes=[1, 4]),
+                 dict(candidate="censored", wall_seconds=200., reason="PILOT_DEADLINE")])
+    _, stop = _screen_offer(["base", "peer", "other", "censored", "a", "b"],
+                            4, rows, {}, 2, 20., set(), "balanced", cost_groups=paths)
+    assert stop["expected_known_seconds"] == 11.

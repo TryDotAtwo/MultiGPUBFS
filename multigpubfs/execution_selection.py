@@ -4430,7 +4430,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                     offer, stop = _screen_offer(order, index, evidence["attempts"], screen_controls,
                                                 screen_width, deadline - now, set(completed_pilots or ()), preset,
                                                 domains=dense_domains if adaptive_cold_screen else None, stamps=stamps,
-                                                cost_groups=getattr(launch, "cost_groups", None))
+                                                cost_groups=getattr(launch, "cost_groups", None), base=base)
                 if (factors_by_arm and (remote_tail or index >= screen_width) and len(reports) >= 3
                         and not completed_pilots and not any(r.get("capacity_stop") for r in evidence["attempts"])):
                     # Re-evaluate the optional queue after each new observation.
@@ -4440,8 +4440,9 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                             k for arm in order[:index] for k in screen_controls.get(arm, ())}):
                         available = deadline-now
                         if stop is not None and stop.get("reason") == "RESERVE_MEASURED_FINAL_ROUND":
-                            fresh = stop["slots"] - stop["reserve"]
-                            if fresh > 0:
+                            if "available_seconds" in stop:
+                                offer = stop["available_seconds"]
+                            elif stop["slots"] > stop["reserve"]:
                                 offer = available / stop["slots"]
                         # Purchase windows and posterior gains must see the
                         # same replay obligation as actual optional launches.
@@ -6790,8 +6791,44 @@ def _placement_window(base, candidate, attempted, controls, reports, seconds, *,
     return window
 
 
+def _grouped_screen_window(order, index, attempts, controls, seconds, cost_groups, base):
+    """Compare a heterogeneous tail with one intact same-depth replay.
+
+    Use actual per-arm walls for replay. For new launches the Bayesian
+    bootstrap expectation is the sample mean within the same launcher,
+    ordered devices and matched work. No samples from another placement
+    stand in for an unseen price. The window is conditional on reusing
+    this prefix, never a promise about the cost of a deeper comparison.
+    """
+    if not cost_groups or not index:
+        return None
+    paths = {cost_groups.get(k) for k in order}
+    if len(paths) < 2:
+        return None
+    reports = {row["candidate"]: row for row in attempts}
+    window = _placement_window(base, order[index], order[:index], controls, reports, seconds)
+    if window is None:
+        return None
+    sizes = reports[base]["layer_sizes"]
+    samples = {}
+    for row in attempts:
+        path = cost_groups.get(row["candidate"])
+        if (path is not None and row.get("scope") == "MATCHED_PREFIX"
+                and row.get("layer_sizes") == sizes and _seconds(row.get("wall_seconds"))
+                and not any(row.get(k) for k in ("capacity_stop", "comparison_excluded",
+                                                 "admission", "external_trial_failure", "reused_full_pilot"))):
+            samples.setdefault(path, []).append(row["wall_seconds"])
+    means = {path: sum(walls)/len(walls) for path, walls in samples.items()}
+    tail = order[index:]
+    known = {k: means[cost_groups[k]] for k in tail if cost_groups.get(k) in means}
+    unknown = [k for k in tail if k not in known]
+    window.update(expected_known_seconds=sum(known.values()), unpriced=unknown,
+                  next_expected_seconds=known.get(tail[0]))
+    return window
+
+
 def _screen_offer(order, index, attempts, controls, width, seconds, completed, preset, *,
-                  domains=None, stamps=None, cost_groups=None):
+                  domains=None, stamps=None, cost_groups=None, base=None):
     """Charge fresh wall and reserve whole dependent comparisons.
 
     With no price, cover one control-complete comparison symmetrically.
@@ -6801,13 +6838,21 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
     """
     pending = len(order) - index
     comparable = attempts
-    if cost_groups and order[index] in cost_groups:
-        path = cost_groups[order[index]]
-        comparable = [row for row in attempts if cost_groups.get(row["candidate"]) == path]
+    if cost_groups:
+        path = cost_groups.get(order[index])
+        comparable = [row for row in attempts if path is not None and cost_groups.get(row["candidate"]) == path]
     observed = _cold_price(comparable)
     if seconds <= 0.:
         return 0., dict(reason="DEADLINE")
-    if index and not observed:
+    window = (_grouped_screen_window(order, index, attempts, controls, seconds, cost_groups,
+                                     order[0] if base is None else base)
+              if preset == "balanced" and not completed and index >= width else None)
+    if window is not None and (not window["available_seconds"] or
+                               window["expected_known_seconds"] > window["available_seconds"]):
+        return 0., dict(reason="RESERVE_MEASURED_FINAL_ROUND", **window)
+    if index and (not observed or window is not None and window["next_expected_seconds"] is None):
+        if window is not None:
+            seconds = window["available_seconds"]
         # An unobserved placement also reaches this branch.
         # Refusals consume wall time but supply neither a timing witness
         # nor a launch price. Rebuild the next contrast from the live tail.
@@ -6865,6 +6910,11 @@ def _screen_offer(order, index, attempts, controls, width, seconds, completed, p
             if price is not None and price >= opportunity["avoidable_seconds"]:
                 return 0., dict(reason="REPRICE_OPTIONAL_GROUPS", group=sorted(cohort),
                                 cohort_price_seconds=price, **opportunity)
+    if window is not None:
+        # Leave each other measured intervention its own predicted cost.
+        # Unpriced programs may compete for the slack on the next decision.
+        return min(window["available_seconds"], window["next_expected_seconds"] +
+                   max(0., window["available_seconds"] - window["expected_known_seconds"])), None
     if not required and (pending > slots or paid_scope):
         return 0., dict(reason="RESERVE_MEASURED_FINAL_ROUND", price_seconds=observed,
                         slots=available, reserve=reserve, group=sorted(cohort))
