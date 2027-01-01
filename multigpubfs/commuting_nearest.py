@@ -263,23 +263,9 @@ def _target_trie_path(catalogues,eligible,labels,storage):
     return best,transitions,peak,nodes,expansions
 
 
-@optional_proof
-def compile_commuting_nearest(graph,targets,check=None):
-    """Prove the nearest indexed target, including exact absence, or decline.
-
-    All target computation completes before selecting this analytic path.
-    A lease or memory failure is not reported as an unreachable target.
-    """
-    storage=ProofStorage(check)
+def _prepare_model(graph,targets,storage):
     check=storage.check
-    targets=tuple(sorted((i,tuple(t)) for i,t in targets))
-    if not targets:
-        return CommutingNearest(None,{"commuting_path_method":"empty_active_targets"})
     start=tuple(graph.start)
-    for i,t in targets:
-        check()
-        if t==start:
-            return CommutingNearest((0,i,t,()),{"commuting_path_method":"root"})
     if graph.action_kind=="matrix":
         factors=_matrix_factors(graph,storage)
     elif graph.action_kind=="permutation":
@@ -290,15 +276,19 @@ def compile_commuting_nearest(graph,targets,check=None):
         return None
     positions,rows,maps=zip(*factors)
     identities=tuple(tuple(range(len(r))) for r in rows)
-    # A duplicate whole physical map has the same unit cost. Retain one
-    # actual submitted label for a minimum witness, never for multiplicity.
-    distinct={}
+    # Preserve all original label aliases for other contracts. Nearest
+    # may select one original ID per equal unit-cost map.
+    aliases={}
+    identity_labels=[]
     for g,move in enumerate(zip(*maps)):
         check()
-        if move!=identities:
-            distinct.setdefault(move,g)
-    moves=tuple(distinct)
-    labels=tuple(distinct.values())
+        if move==identities:
+            identity_labels.append(g)
+        else:
+            aliases.setdefault(move,[]).append(g)
+    moves=tuple(aliases)
+    aliases=tuple(tuple(v) for v in aliases.values())
+    labels=tuple(v[0] for v in aliases)
     if len(moves)<2:
         return None
     active=tuple(tuple(g for g,m in enumerate(moves) if m[f]!=identities[f])
@@ -334,6 +324,30 @@ def compile_commuting_nearest(graph,targets,check=None):
                commuting_path_peak_domain=max(prod(len(rows[f]) for f in stage[3]) for stage in schedule),
                commuting_path_projected_targets=len(eligible),
                commuting_path_requested_targets=len(targets))
+    return rows,moves,labels,aliases,tuple(identity_labels),schedule,eligible,facts
+
+
+@optional_proof
+def compile_commuting_nearest(graph,targets,check=None):
+    """Prove the nearest indexed target, including exact absence, or decline.
+
+    All target computation completes before selecting this analytic path.
+    A lease or memory failure is not reported as an unreachable target.
+    """
+    storage=ProofStorage(check)
+    check=storage.check
+    targets=tuple(sorted((i,tuple(t)) for i,t in targets))
+    if not targets:
+        return CommutingNearest(None,{"commuting_path_method":"empty_active_targets"})
+    start=tuple(graph.start)
+    for i,t in targets:
+        check()
+        if t==start:
+            return CommutingNearest((0,i,t,()),{"commuting_path_method":"root"})
+    model=_prepare_model(graph,targets,storage)
+    if model is None:
+        return None
+    rows,moves,labels,_,_,schedule,eligible,facts=model
     if not eligible:
         return CommutingNearest(None,facts)
     catalogues,reps,component_work=_catalogues(rows,moves,schedule,storage)

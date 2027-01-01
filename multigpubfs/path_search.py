@@ -1125,15 +1125,20 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}, None
     options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count, session=session)
-    if not options and mode=="nearest" and targets and (deadline is None or perf_counter()<deadline):
+    if not options and targets and (deadline is None or perf_counter()<deadline):
         from .commuting_nearest import compile_commuting_nearest
         from .structural_storage import timed_check
         def check():
             if deadline is not None and perf_counter()>=deadline:
                 raise _Stopped("TIME_LIMIT")
         try:
-            witness=compile_commuting_nearest(graph,_active_path_targets(graph,targets,direction),
-                                               timed_check(check,deadline,query_clock=perf_counter))
+            indexed=_active_path_targets(graph,targets,direction)
+            checked=timed_check(check,deadline,query_clock=perf_counter)
+            if mode=="nearest":
+                witness=compile_commuting_nearest(graph,indexed,checked)
+            else:
+                from .commuting_window import compile_commuting_window
+                witness=compile_commuting_window(graph,indexed,operator.index(extra_steps),checked)
             if witness is not None:
                 options={"_analytic_product":witness}
         except _Stopped:
@@ -1356,18 +1361,33 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
-    if product.backend in ("analytic_marker_window", "analytic_reversal_window"):
+    if product.backend in ("analytic_marker_window", "analytic_reversal_window",
+                           "analytic_commuting_separator_window"):
         proof = product.proof
-        distance, _, _, _ = proof.nearest(targets, check)
+        witness=proof.nearest(targets, check)
+        if witness is None:
+            report.update(status="UNREACHABLE",distance_backend=proof.backend)
+            if product.backend=="analytic_commuting_separator_window":
+                report["exact_window_word_count"]=0
+            return
+        distance, _, _, _ = witness
+        if product.backend=="analytic_commuting_separator_window":
+            report.update(product.evidence())
         report.update(proof.evidence(), projected_word_count=product.count,
                       distance_backend=proof.backend)
         if product.exact_count is not None:
             report["exact_window_word_count"] = product.exact_count
         _prepare_analytic_path_output(distance, report, writer)
         ids = {target: index for index, target in targets}
+        exact_lengths=({row["length"]:row["count"] for row in product.facts["commuting_window_lengths"]}
+                       if product.backend=="analytic_commuting_separator_window" else None)
         for length in range(distance, report["max_length"] + 1):
             check()
+            emitted=0
+            if exact_lengths is not None and exact_lengths.get(length):
+                writer.require_space(length)
             for word, terminal in product.candidates(length, check):
+                emitted+=1
                 if terminal is not None:
                     writer.add(terminal, word)
                     continue
@@ -1378,6 +1398,8 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
                 index = ids.get(tuple(state))
                 if index is not None:
                     writer.add(index, word)
+            if exact_lengths is not None and emitted!=exact_lengths.get(length,0):
+                raise RuntimeError("COMMUTING_WINDOW_OUTPUT_COUNT")
             writer.flush()
             report["completed_through_length"] = length
         return
