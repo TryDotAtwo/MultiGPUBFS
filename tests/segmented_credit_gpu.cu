@@ -1,5 +1,6 @@
 // Requires MGBFS_EXPERIMENTAL_CREDIT_HISTORY=ON and a real CUDA device.
 #include "segmented_credit.cuh"
+#include "segmented_future.cuh"
 #include "generic_route.h"
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -90,9 +91,44 @@ static void run(uint32_t bytes,bool route_mode){
     CUDA_OK(cudaFree(input));CUDA_OK(cudaFree(hashes));CUDA_OK(cudaFree(pages));CUDA_OK(cudaFree(error));
     destroy(a);destroy(b);
 }
+
+static void future_cursor(){
+    auto* error=device<uint32_t>(1);CUDA_OK(cudaMemset(error,0,4));
+    auto* states=device<uint8_t>(6);
+    // rows (1,0), (1,1), (0,1)
+    write(states,std::vector<uint8_t>{1,1,0,0,1,1});
+    MgbfsFuturePage p{};
+    p.history.states=states;p.history.capacity=3;p.history.banks=1;
+    p.initialized_rows=3;p.cursor=device<uint64_t>(1);
+    p.proposed_cursor=device<uint64_t>(1);p.scan_suffix=device<uint32_t>(1);
+    CUDA_OK(cudaMemset(p.cursor,0,8));
+    auto* pages=device<MgbfsFuturePage>(1);write(pages,std::vector<MgbfsFuturePage>{p});
+    auto* images=device<MgbfsFutureImage>(1);
+    auto* constraints=device<MgbfsFutureConstraint>(2);
+    auto* terms=device<MgbfsFutureTerm>(2);
+    write(images,std::vector<MgbfsFutureImage>{{0,1}});
+    write(constraints,std::vector<MgbfsFutureConstraint>{{2,0,1},{2,1,1}});
+    write(terms,std::vector<MgbfsFutureTerm>{{0,0,1},{1,0,1}});
+    MgbfsFutureCover cover{2,2,1,1,2,2,images,constraints,terms};
+    CUDA_OK((cudaError_t)mgbfs_future_scan_pages(1,cover,pages,1,error,nullptr));
+    CUDA_OK(cudaDeviceSynchronize());
+    require(read(error)==0&&read(p.cursor)==2,"future cursor first member");
+    // Same cover retains the actual live witness.
+    CUDA_OK((cudaError_t)mgbfs_future_scan_pages(1,cover,pages,1,error,nullptr));
+    CUDA_OK(cudaDeviceSynchronize());
+    require(read(error)==0&&read(p.cursor)==2,"future cursor witness");
+    // Stricter target image x0=x1=0 excludes the last remaining row.
+    write(images,std::vector<MgbfsFutureImage>{{0,2}});
+    CUDA_OK((cudaError_t)mgbfs_future_scan_pages(1,cover,pages,1,error,nullptr));
+    CUDA_OK(cudaDeviceSynchronize());
+    require(read(error)==0&&read(p.cursor)==3,"future cursor certified dead");
+    CUDA_OK(cudaFree(terms));CUDA_OK(cudaFree(constraints));CUDA_OK(cudaFree(images));
+    CUDA_OK(cudaFree(pages));CUDA_OK(cudaFree(p.scan_suffix));CUDA_OK(cudaFree(p.proposed_cursor));
+    CUDA_OK(cudaFree(p.cursor));CUDA_OK(cudaFree(states));CUDA_OK(cudaFree(error));
+}
 int main(){
     int n=0;if(cudaGetDeviceCount(&n)!=cudaSuccess||!n)return 77;
-    run(4,false);run(8,true);
+    run(4,false);run(8,true);future_cursor();
     std::puts("segmented credit drained collision/replay checks passed");
     return 0;
 }

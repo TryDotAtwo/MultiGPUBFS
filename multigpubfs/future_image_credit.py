@@ -62,19 +62,27 @@ class FutureCreditStep:
         # Root must already be expanded, even for the ambient C_0.
         return max(1,self.source_level+self.offset)
 
+    def may_receive(self,target,next_depth,check=None):
+        """Conservative membership of possible future target keys."""
+        if next_depth<self.earliest_next_depth:
+            raise ValueError("CREDIT_FUTURE_DEPTH")
+        if len(target)!=self.rows*self.columns:
+            raise ValueError("CREDIT_FUTURE_QUERY")
+        if not self.word_ring and any(v<0 or v>=self.ring for v in target):
+            return False
+        return any(im.contains(target,self.columns,check) for im in self.target_images)
+
     def cap(self,target,remaining,next_depth,check=None):
         """Safe future credit at a global drain, never an all-time cap.
 
         next_depth is the smallest depth not yet completely expanded.
         No past occurrence is subtracted from the newly certified bound.
         """
-        if next_depth<self.earliest_next_depth:
-            raise ValueError("CREDIT_FUTURE_DEPTH")
-        if remaining<0 or len(target)!=self.rows*self.columns:
+        if remaining<0:
             raise ValueError("CREDIT_FUTURE_QUERY")
-        if not remaining or (not self.word_ring and any(v<0 or v>=self.ring for v in target)):
+        if not self.may_receive(target,next_depth,check):
             return 0
-        if not any(im.contains(target,self.columns,check) for im in self.target_images):
+        if not remaining:
             return 0
         if self.label_fibers is None:
             return remaining

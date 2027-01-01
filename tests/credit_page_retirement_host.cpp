@@ -1,5 +1,7 @@
 #include "credit_retirement.h"
 #include "segmented_credit_lookup.h"
+#include "future_membership.h"
+#include <random>
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -200,9 +202,50 @@ static void lookup_controls(){
     initialized=2;page.history.banks=3;
     assert(find<int64_t>(input,0,&page,1,bucket).error==MGBFS_CREDIT_BAD_PAGE);
 }
+
+static void membership_controls(){
+    static_assert(sizeof(MgbfsFutureTerm)==16);
+    static_assert(sizeof(MgbfsFutureConstraint)==16);
+    static_assert(sizeof(MgbfsFutureImage)==8);
+    std::mt19937_64 random(77);
+    // Composite non-power modulus and full signed-word/power-of-two
+    // divisors: compare the actual portable arithmetic to a wide oracle.
+    const uint64_t divisors[]={0,2,8,3,6,4294967295ULL,uint64_t(1)<<63};
+    for(uint64_t d:divisors) for(unsigned i=0;i<10000;++i){
+        const int64_t x=static_cast<int64_t>(random());
+        const uint64_t a=d?random()%d:random();
+        const uint64_t acc=d?random()%d:random();
+        uint64_t expected;
+        if(!d)expected=uint64_t((unsigned __int128)acc+(unsigned __int128)uint64_t(x)*a);
+        else{
+            __int128 sx=x;
+            __int128 r=sx%(__int128)d;if(r<0)r+=d;
+            expected=uint64_t(((unsigned __int128)acc+(unsigned __int128)r*a)%d);
+        }
+        assert(mgbfs_future_add(acc,x,a,d)==expected);
+    }
+    MgbfsFutureTerm terms[]={{0,0,1},{1,0,1}};
+    MgbfsFutureConstraint constraints[]={{2,0,2}};
+    MgbfsFutureImage images[]={{0,1}};
+    MgbfsFutureCover cover{2,2,1,1,1,2,images,constraints,terms};
+    for(int64_t a=0;a<2;++a)for(int64_t b=0;b<2;++b){
+        auto getter=[&](uint32_t i){return i?b:a;};
+        const auto actual=mgbfs_future_membership(cover,getter);
+        assert((actual==MgbfsFutureMembership::Member)==((a+b)%2==0));
+    }
+    auto outside=[](uint32_t i){return i?int64_t(0):int64_t(-1);};
+    assert(mgbfs_future_membership(cover,outside)==MgbfsFutureMembership::Excluded);
+    // Word-ring constraint d=2^64: exact wrap of INT64_MIN+INT64_MIN.
+    cover.modulus=0;constraints[0].divisor=0;
+    auto word=[](uint32_t){return INT64_MIN;};
+    assert(mgbfs_future_membership(cover,word)==MgbfsFutureMembership::Member);
+    constraints[0].divisor=3; // invalid divisor of 2^64
+    assert(mgbfs_future_membership(cover,word)==MgbfsFutureMembership::Invalid);
+}
 int main(){
     atomic_control<uint32_t>();atomic_control<uint64_t>();
     lookup_controls();
+    membership_controls();
     MgbfsCreditEpochGate gate;
     assert(gate.stage(0)&&gate.accept_drained());
     assert(!gate.retry_before_accept());assert(!gate.committed_and_idle());

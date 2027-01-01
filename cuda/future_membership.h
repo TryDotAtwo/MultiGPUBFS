@@ -1,0 +1,81 @@
+// Exact residue-image membership with the physical signed-word contract.
+#pragma once
+#include <stdint.h>
+
+struct MgbfsFutureTerm {uint32_t row,reserved;uint64_t coefficient;};
+struct MgbfsFutureConstraint {uint64_t divisor;uint32_t begin,count;};
+struct MgbfsFutureImage {uint32_t begin,count;};
+struct MgbfsFutureCover {
+    uint64_t modulus; // 0 denotes the whole word ring Z/(2^64)
+    uint32_t rows,cols,image_count,constraint_count,term_count;
+    const MgbfsFutureImage* images;
+    const MgbfsFutureConstraint* constraints;
+    const MgbfsFutureTerm* terms;
+};
+
+enum class MgbfsFutureMembership : uint8_t { Member,Excluded,Invalid };
+
+#ifdef __CUDACC__
+#define MGBFS_FUTURE_HD __host__ __device__
+#define MGBFS_FUTURE_QUERY __device__
+#else
+#define MGBFS_FUTURE_HD
+#define MGBFS_FUTURE_QUERY
+#endif
+
+MGBFS_FUTURE_HD inline bool mgbfs_future_shape(const MgbfsFutureCover& c) {
+    return c.rows && c.cols && uint64_t(c.rows)*c.cols<=UINT32_MAX &&
+           c.modulus<=UINT32_MAX && c.image_count && c.images &&
+           (!c.constraint_count||c.constraints) && (!c.term_count||c.terms);
+}
+MGBFS_FUTURE_HD inline bool mgbfs_future_divisor(uint64_t q,uint64_t d) {
+    if(q) return d>1 && d<=q && q%d==0;
+    return d==0 || (d>1 && !(d&(d-1)));
+}
+MGBFS_FUTURE_HD inline uint64_t mgbfs_future_add(uint64_t acc,int64_t value,
+                                                uint64_t coefficient,uint64_t d) {
+    if(!d) return acc+uint64_t(value)*coefficient;
+    if(!(d&(d-1))) return (acc+uint64_t(value)*coefficient)&(d-1);
+    // Non-power divisors are at most u32: both the product of
+    // canonical residues and the reduced addition fit u64.
+    int64_t residue=value%int64_t(d);if(residue<0)residue+=int64_t(d);
+    return (acc+(uint64_t(residue)*coefficient)%d)%d;
+}
+
+// Getter(element) returns exact physical int64 state value.
+template<class Getter>
+MGBFS_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_membership(
+        const MgbfsFutureCover& cover,const Getter& get) {
+    if(!mgbfs_future_shape(cover))return MgbfsFutureMembership::Invalid;
+    if(cover.modulus) {
+        for(uint32_t e=0;e<uint64_t(cover.rows)*cover.cols;++e){
+            const int64_t v=get(e);
+            if(v<0||uint64_t(v)>=cover.modulus)return MgbfsFutureMembership::Excluded;
+        }
+    }
+    for(uint32_t i=0;i<cover.image_count;++i) {
+        const auto image=cover.images[i];
+        if(image.begin>cover.constraint_count||image.count>cover.constraint_count-image.begin)
+            return MgbfsFutureMembership::Invalid;
+        bool member=true;
+        for(uint32_t k=image.begin;k<image.begin+image.count&&member;++k){
+            const auto c=cover.constraints[k];
+            if(!mgbfs_future_divisor(cover.modulus,c.divisor)||c.begin>cover.term_count||
+               c.count>cover.term_count-c.begin)return MgbfsFutureMembership::Invalid;
+            for(uint32_t col=0;col<cover.cols&&member;++col) {
+                uint64_t residue=0;
+                for(uint32_t j=c.begin;j<c.begin+c.count;++j){
+                    const auto t=cover.terms[j];
+                    if(t.row>=cover.rows||t.reserved||!t.coefficient||
+                       (c.divisor&&t.coefficient>=c.divisor))return MgbfsFutureMembership::Invalid;
+                    residue=mgbfs_future_add(residue,get(t.row*cover.cols+col),t.coefficient,c.divisor);
+                }
+                if(residue)member=false;
+            }
+        }
+        if(member)return MgbfsFutureMembership::Member;
+    }
+    return MgbfsFutureMembership::Excluded;
+}
+#undef MGBFS_FUTURE_HD
+#undef MGBFS_FUTURE_QUERY
