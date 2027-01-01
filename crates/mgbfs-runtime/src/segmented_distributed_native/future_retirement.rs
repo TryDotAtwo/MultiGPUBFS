@@ -4,7 +4,7 @@
 use super::future_retirement_plan::{PageId, PageScan};
 use super::*;
 use crate::future_cover_certificate::{
-    CheckedCover, CoverVerifier, LiftVerifier, WireBranch, WireConstraint, WireTerm,
+    CheckedCover, CoverVerifier, LiftVerifier, RootRebaseOutcome, WireBranch, WireConstraint, WireTerm,
 };
 use mgbfs_core::graph_definition::GraphAction;
 
@@ -101,6 +101,12 @@ impl ProofBuilder {
         }
         .is_some_and(|d| d <= depth)
     }
+    fn root_rebase(&mut self,start:&[i64],proceed:&impl Fn()->bool)->RootRebaseOutcome{
+        match self{
+            Self::Common(v)=>v.root_rebase(start,true,proceed),
+            Self::Lift(_)=>RootRebaseOutcome::Declined,
+        }
+    }
     fn advance(
         &mut self,
         budget: usize,
@@ -131,6 +137,11 @@ pub(super) struct FutureHistory {
     cover: Option<CheckedCover>,
     scan: ScanFn,
     host_payload: usize,
+    root_seed: Option<Vec<i64>>,
+    root_bytes: usize,
+    root_attempts:u64,
+    root_rebases:u64,
+    root_retry:bool,
     generation: u64,
     disabled: bool,
     catchup: bool,
@@ -185,12 +196,26 @@ impl FutureHistory {
         } else {
             ProofBuilder::Lift(LiftVerifier::new(n, *cols as usize, &g.start, &operators)?)
         };
+        // Preserve the original seed only when the entire explicit root
+        // payload fits alongside the already admitted proof workspace.
+        // No root closure is bought until actual minimum-extent pressure.
+        let root_bytes=std::mem::size_of_val(g.start.as_slice()).checked_add(size_of::<Vec<i64>>())?;
+        let mut root_seed=None;
+        if matches!(&proof,ProofBuilder::Common(_))&&root_bytes<=available-payload{
+            let mut seed=Vec::new();
+            if seed.try_reserve_exact(g.start.len()).is_ok(){
+                seed.extend_from_slice(&g.start);
+                root_seed=Some(seed);
+            }
+        }
+        let root_bytes=if root_seed.is_some(){root_bytes}else{0};
         let initial_ns = elapsed_ns(started);
         Some(Self {
             proof,
             cover: None,
             scan,
-            host_payload: payload,
+            host_payload: payload.checked_add(root_bytes)?,
+            root_seed,root_bytes,root_attempts:0,root_rebases:0,root_retry:false,
             generation: 0,
             disabled: false,
             catchup: false,
@@ -208,6 +233,7 @@ impl FutureHistory {
     pub(super) fn diagnostics(&self) -> serde_json::Value {
         serde_json::json!({"optional_total_ns":self.total_ns,"proof_prepare_ns":self.proof_ns,
             "proof_attempts":self.proof_attempts,"proof_declines":self.proof_declines,
+            "root_rebase_attempts":self.root_attempts,"root_rebases":self.root_rebases,
             "attempted_pages":self.attempted_pages,"completed_pages":self.completed_pages,
             "borrowed_peak_bytes":self.borrowed_peak,"owned_peak_bytes":self.owned_peak,
             "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled})
@@ -369,10 +395,10 @@ impl SegmentedDistributedBfs {
             let result = self.try_future_pages(&mut state, boundary_stop);
             if !matches!(result, Ok(0))
                 || !state.catchup
-                || state.generation == generation
-                || state.cover.as_ref().is_some_and(CheckedCover::fixed_span)
-                || !state.proof.next_due(self.depth)
                 || boundary_stop() != 0
+                || (!state.root_retry && (state.generation == generation
+                    || state.cover.as_ref().is_some_and(CheckedCover::fixed_span)
+                    || !state.proof.next_due(self.depth)))
             {
                 break result;
             }
@@ -675,11 +701,13 @@ impl SegmentedDistributedBfs {
         &mut self, history:&mut FutureHistory, boundary_stop:&impl Fn()->u32,
     )->Result<u32>{
         history.catchup=false;
-        if boundary_stop()!=0 || history.disabled || !self.private_retirement_allowed()
-            || history.cover.as_ref().is_some_and(|c|c.fixed_span()&&!c.informative()){
+        history.root_retry=false;
+        if boundary_stop()!=0 || history.disabled || !self.private_retirement_allowed(){
             return Ok(0);
         }
         let Some((available,hard_pressure))=self.private_history_pressure()? else{return Ok(0);};
+        if history.cover.as_ref().is_some_and(|c|c.fixed_span()&&!c.informative())
+            && (!hard_pressure||history.root_seed.is_none()){return Ok(0);}
         let host = host_headroom()
             .and_then(|v| v.checked_div(u64::from(self.plan.world)))
             .and_then(|v| usize::try_from(v).ok())
@@ -772,6 +800,30 @@ impl SegmentedDistributedBfs {
                 history.cover = Some(c);
             } else {
                 history.proof_declines = history.proof_declines.saturating_add(1);
+            }
+        }
+        // If the ambient fixed image is blind (or every sealed page
+        // has already been checked against it), its next step has zero
+        // value. At hard pressure the root-reachable span is a new
+        // exact alternative, not a remeasurement of the fixed image.
+        let rebase=hard_pressure&&history.root_seed.is_some()
+            &&history.cover.as_ref().is_some_and(|c|c.fixed_span()&&(!c.informative()
+                ||scans.iter().all(|s|self.segments[s.shard][s.segment].future_scan_generation==history.generation)));
+        if rebase&&boundary_stop()==0{
+            let started=std::time::Instant::now();
+            history.root_attempts=history.root_attempts.saturating_add(1);
+            let outcome=history.proof.root_rebase(history.root_seed.as_ref().unwrap(),&||boundary_stop()==0);
+            history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
+            let completed=!matches!(&outcome,RootRebaseOutcome::Deferred);
+            if let RootRebaseOutcome::Ready(c)=outcome{
+                history.root_rebases=history.root_rebases.saturating_add(1);
+                history.generation=history.generation.checked_add(1).ok_or("FUTURE_COVER_GENERATION")?;
+                history.cover=Some(c);
+            }
+            if completed{
+                history.root_seed=None;
+                history.host_payload=history.host_payload.saturating_sub(history.root_bytes);
+                history.root_bytes=0;
             }
         }
         if boundary_stop() != 0 {
@@ -1014,7 +1066,8 @@ impl SegmentedDistributedBfs {
             p.future_cursor = s.cursor;
             p.future_scan_generation = history.generation;
         }
-        if !plan.remove.is_empty() {
+        let no_reclaim=plan.remove.is_empty();
+        if !no_reclaim {
             for PageId(shard, segment) in plan.remove {
                 self.segments[shard][segment].banks = [0; 3];
             }
@@ -1025,6 +1078,8 @@ impl SegmentedDistributedBfs {
             self.future_retired_rows = retired;
             self.future_retired_extent_bytes = retired_bytes;
         }
+        history.root_retry=hard_pressure&&no_reclaim&&processed!=0
+            &&cover.fixed_span()&&history.root_seed.is_some();
         history.catchup = hard_pressure;
         Ok(0)
     }

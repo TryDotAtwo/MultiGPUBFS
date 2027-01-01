@@ -609,6 +609,86 @@ fn applied(a: &[u64], x: &[u64], n: usize, q: u64) -> Vec<u64> {
         .collect()
 }
 
+fn image_span(bases:&[Image],moves:&[Vec<u64>],n:usize,q:u64,
+    proceed:&impl Fn()->bool)->Option<BasisForm>{
+    let mut dst=BasisForm::compile_checked(&[],n,q,proceed)?;
+    for src in bases{
+        for a in moves{
+            let mut union=dst.image.columns.clone();
+            let mut changed=false;
+            for x in &src.columns{
+                if !proceed(){return None;}
+                let y=applied(a,x,n,q);
+                if dst.coefficients(&y,q).is_none(){union.push(y);changed=true;}
+            }
+            if changed{dst=BasisForm::compile_checked(&union,n,q,proceed)?;}
+        }
+    }
+    Some(dst)
+}
+
+pub(crate) enum RootRebaseOutcome{
+    Ready(CheckedCover),
+    Declined,
+    Deferred,
+}
+impl CoverVerifier{
+    pub(crate) fn root_rebase(&mut self,start:&[i64],against_fixed:bool,proceed:&impl Fn()->bool)->RootRebaseOutcome{
+        use RootRebaseOutcome::*;
+        // Offset means the exceptional first physical edge did not have
+        // a checked quotient. Keep the ambient proof in that case.
+        if self.offset!=0||self.q==1||start.len()!=self.rows.saturating_mul(self.cols){
+            return Declined;
+        }
+        let n=self.rows;let q=self.q;
+        let build=||->Option<Option<Image>>{
+            let root=root_module_form(n,self.cols,start,&self.moves,q,proceed)?;
+            self.check_images(std::slice::from_ref(&root.image))?;
+            // If the already certified fixed ambient module S lies in M,
+            // F^t(M) contains S for every t. Replaying the root chain cannot
+            // beat that exact receipt, and would waste pressure work.
+            if against_fixed&&self.bases.iter().all(|im|im.columns.iter()
+                .all(|x|exact_reconstruct(&root,x,q))){return Some(None);}
+            let dst=image_span(std::slice::from_ref(&root.image),&self.moves,n,q,proceed)?;
+            self.check_images(std::slice::from_ref(&dst.image))?;
+            for a in &self.moves{
+                for x in &root.image.columns{
+                    if !proceed(){return None;}
+                    let y=applied(a,x,n,q);
+                    let c=dst.coefficients(&y,q)?;
+                    self.check_column(a,x,&dst.image.columns,&c)?;
+                }
+            }
+            // F(M)=M gives no new root-derived exclusion: every visited
+            // state already lies in M. Distinguish no benefit from an
+            // interrupted computation. Also check F(M) subset M directly.
+            if !dst.image.columns.iter().all(|x|exact_reconstruct(&root,x,q)){
+                return None;
+            }
+            if !proceed(){return None;}
+            if root.image.columns.iter().all(|x|exact_reconstruct(&dst,x,q)){
+                return Some(None);
+            }
+            Some(Some(dst.image))
+        };
+        match build(){
+            None=>Deferred,
+            Some(None)=>Declined,
+            Some(Some(image))=>{
+                // Every physical path is now certified within M, so
+                // F(M) covers all positive-length targets. Old per-page
+                // cursor exclusions came from earlier *true* future sets
+                // and remain permanently safe, regardless of envelope.
+                self.level=0;
+                self.exact_span_chain=true;
+                match self.commit(vec![image],false){
+                    Some(c)=>Ready(c),None=>Deferred,
+                }
+            }
+        }
+    }
+}
+
 impl CoverVerifier {
     /// An admitted span step on the same physical graph. The merge retains
     /// at most n basis columns, even when labels or prior modules are many.
@@ -624,26 +704,7 @@ impl CoverVerifier {
     ) -> Option<CheckedCover> {
         let n = self.rows;
         let q = self.q;
-        let mut dst = BasisForm::compile_checked(&[], n, q, proceed)?;
-        for src in &self.bases {
-            for a in &self.moves {
-                let mut union = dst.image.columns.clone();
-                let mut changed = false;
-                for x in &src.columns {
-                    if !proceed() {
-                        return None;
-                    }
-                    let y = applied(a, x, n, q);
-                    if dst.coefficients(&y, q).is_none() {
-                        union.push(y);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    dst = BasisForm::compile_checked(&union, n, q, proceed)?
-                }
-            }
-        }
+        let dst = image_span(&self.bases,&self.moves,n,q,proceed)?;
         // Independent witness checking is streamed per column; never
         // retain all g*n*n coefficients. The full matrix product is
         // conservatively recomputed by check_column.
@@ -819,6 +880,151 @@ mod proposal_tests {
         let mut v = CoverVerifier::new(2, 1, &[1, 0], &[(4, &[0, 1, 1, 0])]).unwrap();
         let c = v.advance_span().unwrap();
         assert!(c.fixed_span() && !c.informative());
+    }
+    #[test]
+    fn root_rebase_breaks_a_blind_ambient_fixed_point(){
+        for q in [0,2,3,4,6,7]{
+            // A: e0->e1, e1->0, e2->e2; B: e0->e1,e1->0,e2->e0.
+            // F(ambient)=ambient, but F(span(e0,e1))=span(e1).
+            let a=[0,0,0,1,0,0,0,0,1];
+            let b=[0,0,1,1,0,0,0,0,0];
+            let root=[1,0,0];
+            let mut v=CoverVerifier::new(3,1,&root,&[(q,&a),(q,&b)]).unwrap();
+            let old=v.advance_span().unwrap();
+            assert!(old.fixed_span()&&!old.informative());
+            assert!(matches!(v.root_rebase(&root,true,&||false),RootRebaseOutcome::Deferred));
+            assert_eq!(v.level,1);
+            let RootRebaseOutcome::Ready(c)=v.root_rebase(&root,true,&||true) else{panic!("root rebase")};
+            assert!(c.informative()&&!c.fixed_span());assert_eq!(v.level,1);
+            let im=&c.at_depth(1).unwrap()[0];
+            assert_eq!(im.columns,vec![vec![0,1,0]]);
+            assert!(!im.constraints.is_empty());
+            let next=v.advance_span().unwrap();
+            assert!(next.at_depth(1).unwrap()[0].columns.is_empty());
+            assert!(v.advance_span().unwrap().fixed_span());
+        }
+        // Surjective action on the root module: F(M)=M, no new exclusion.
+        let root=[1,0];
+        let mut v=CoverVerifier::new(2,1,&root,&[(4,&[1,0,0,1])]).unwrap();
+        assert!(v.advance_span().unwrap().fixed_span());
+        assert!(matches!(v.root_rebase(&root,true,&||true),RootRebaseOutcome::Declined));
+        assert_eq!(v.level,1);
+        // The old fixed image is zero, hence lies in the root span.
+        // Even a transient root must not buy an already exhausted chain.
+        let mut v=CoverVerifier::new(2,1,&root,&[(4,&[0,0,1,0])]).unwrap();
+        for _ in 0..2{assert!(!v.advance_span().unwrap().fixed_span());}
+        assert!(v.advance_span().unwrap().fixed_span());
+        let level=v.level;
+        assert!(matches!(v.root_rebase(&root,true,&||true),RootRebaseOutcome::Declined));
+        assert_eq!(v.level,level);
+        // Exceptional noncanonical root in odd quotient cannot seed this proof.
+        let mut v=CoverVerifier::new(2,1,&[-1,0],&[(3,&[1,0,0,1])]).unwrap();
+        assert!(matches!(v.root_rebase(&[-1,0],true,&||true),RootRebaseOutcome::Declined));
+    }
+    #[test]
+    fn root_rebase_pressure_chain_one_row_per_page(){
+        let n=32usize;let rows=n+1;let q=7u32;
+        let a=(0..rows).flat_map(|i|(0..rows).map(move|j|
+            i64::from((i==j+1&&i<n)||i==j&&i==n))).collect::<Vec<_>>();
+        let b=(0..rows).flat_map(|i|(0..rows).map(move|j|
+            i64::from((i==j+1&&i<n)||i==0&&j==n))).collect::<Vec<_>>();
+        let exact=(0..=n).map(|i|(0..rows).map(|j|u64::from(i<n&&i==j))
+            .collect::<Vec<_>>()).collect::<Vec<_>>();
+        let root=exact[0].iter().map(|&x|x as i64).collect::<Vec<_>>();
+        let ops=[(q,a.as_slice()),(q,b.as_slice())];
+        let mut v=CoverVerifier::new(rows,1,&root,&ops).unwrap();
+        let old=v.advance_span().unwrap();
+        assert!(old.fixed_span()&&!old.informative());
+        // Independently check the physical path itself.
+        for i in 0..n{
+            for op in [&a,&b]{
+                assert_eq!(op.chunks_exact(rows).map(|row|row.iter().zip(&exact[i])
+                    .map(|(&a,&x)|a as u64*x).sum::<u64>()%u64::from(q)).collect::<Vec<_>>(),exact[i+1]);
+            }
+        }
+        let started=std::time::Instant::now();
+        let RootRebaseOutcome::Ready(mut c)=v.root_rebase(&root,true,&||true) else{panic!("root rebase")};
+        let prep=started.elapsed();
+        let mut pages=vec![0,1,2];let mut peak=pages.len();
+        for d in 2..n{
+            if d>2{c=v.advance_span().unwrap();}
+            let im=&c.at_depth(d as u64).unwrap()[0];
+            let member=|x:&[u64]|im.constraints.iter().all(|(m,terms)|terms.iter()
+                .map(|&(i,a)|a*x[i]).sum::<u64>()%*m==0);
+            assert!(exact[d+1..].iter().all(|x|member(x)));
+            pages.retain(|&i|i+1>=d||member(&exact[i]));
+            assert_eq!(pages,vec![d-1,d]);
+            pages.push(d+1);peak=peak.max(pages.len());
+        }
+        println!("root-seeded chain: states={} model_peak_pages={peak} baseline_pages={} prep={prep:?} full={:?}",exact.len(),exact.len(),started.elapsed());
+        assert_eq!(peak,3);
+    }
+    #[test]
+    fn root_rebase_matches_independent_future_spans(){
+        let mut seed=29u64;
+        let mut rng=|q|{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);(seed>>32)%q};
+        let mut ready=0;
+        for q in [2,3,4,6]{
+            for _ in 0..35{
+                let root:Vec<i64>=(0..3).map(|_|rng(q) as i64).collect();
+                let a:Vec<i64>=(0..9).map(|_|rng(q) as i64).collect();
+                let b:Vec<i64>=(0..9).map(|_|rng(q) as i64).collect();
+                let ops=[(q as u32,a.as_slice()),(q as u32,b.as_slice())];
+                let mut v=CoverVerifier::new(3,1,&root,&ops).unwrap();
+                // Independent finite exact semigroup orbit, then span.
+                let root_u=root.iter().map(|&x|x as u64).collect::<Vec<_>>();
+                let apply=|m:&[i64],x:&[u64]|m.chunks_exact(3).map(|r|
+                    r.iter().zip(x).map(|(&a,&b)|a as u64*b).sum::<u64>()%q).collect::<Vec<_>>();
+                let mut orbit=BTreeSet::from([root_u.clone()]);
+                let mut frontier=vec![root_u];
+                while let Some(x)=frontier.pop(){
+                    for m in [&a,&b]{
+                        let y=apply(m,&x);
+                        if orbit.insert(y.clone()){frontier.push(y);}
+                    }
+                }
+                // Independent closure under scalar addition, no modular basis routine.
+                let mut module=BTreeSet::from([vec![0u64;3]]);
+                for x in orbit{
+                    if module.contains(&x){continue;}
+                    let previous=module.iter().cloned().collect::<Vec<_>>();
+                    for z in previous{
+                        for c in 1..q{
+                            module.insert(z.iter().zip(&x).map(|(&a,&b)|(a+c*b)%q).collect());
+                        }
+                    }
+                }
+                let step=|source:&BTreeSet<Vec<u64>>|{
+                    let mut target=BTreeSet::from([vec![0u64;3]]);
+                    for m in [&a,&b]{
+                        for x in source{
+                            let y=apply(m,x);
+                            if target.contains(&y){continue;}
+                            let previous=target.iter().cloned().collect::<Vec<_>>();
+                            for z in previous{for c in 1..q{
+                                target.insert(z.iter().zip(&y).map(|(&a,&b)|(a+c*b)%q).collect());
+                            }}
+                        }
+                    }target
+                };
+                let mut expected=step(&module);
+                match v.root_rebase(&root,false,&||true){
+                    RootRebaseOutcome::Declined=>assert_eq!(expected,module),
+                    RootRebaseOutcome::Deferred=>panic!("unexpected CPU refusal"),
+                    RootRebaseOutcome::Ready(mut c)=>{
+                        ready+=1;assert!(expected.len()<module.len());
+                        for level in 1..=4{
+                            let im=&c.at_depth(level).unwrap()[0];
+                            assert_eq!(span(&im.columns,3,q),expected);
+                            expected=step(&expected);
+                            c=v.advance_span().unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        println!("root rebase strict image: {ready}/140");
+        assert!(ready>0);
     }
     #[test]
     fn word_ring_nonunit_and_composite() {
@@ -1128,6 +1334,51 @@ fn exact_reconstruct(form: &BasisForm, x: &[u64], q: u64) -> bool {
             })
     })
 }
+/// Exact invariant root span for an already admitted quotient action.
+fn root_module_form(n:usize,cols:usize,start:&[i64],moves:&[Vec<u64>],q:u64,
+    proceed:&impl Fn()->bool)->Option<BasisForm>{
+    let mut form=BasisForm::compile_checked(&[],n,q,proceed)?;
+    for j in 0..cols{
+        if !proceed(){return None;}
+        let x=(0..n).map(|i|residue(start[i*cols+j],q)).collect::<Vec<_>>();
+        if !exact_reconstruct(&form,&x,q){
+            let mut union=form.image.columns.clone();union.push(x);
+            form=BasisForm::compile_checked(&union,n,q,proceed)?;
+        }
+    }
+    loop{
+        let mut changed=false;
+        for a in moves{
+            if !proceed(){return None;}
+            let mut union=form.image.columns.clone();
+            for x in &form.image.columns{
+                if !proceed(){return None;}
+                let y=applied(a,x,n,q);
+                if !exact_reconstruct(&form,&y,q){union.push(y);changed=true;}
+            }
+            if union.len()>form.image.columns.len(){
+                let next=BasisForm::compile_checked(&union,n,q,proceed)?;
+                if !union.iter().all(|x|exact_reconstruct(&next,x,q)){return None;}
+                form=next;
+            }
+        }
+        if !changed{break;}
+    }
+    // Independent sufficient induction: actual root membership and all
+    // actual labelled images in the returned module.
+    for j in 0..cols{
+        if !proceed(){return None;}
+        let x=(0..n).map(|i|residue(start[i*cols+j],q)).collect::<Vec<_>>();
+        if !exact_reconstruct(&form,&x,q){return None;}
+    }
+    for a in moves{
+        for x in &form.image.columns{
+            if !proceed()||!exact_reconstruct(&form,&applied(a,x,n,q),q){return None;}
+        }
+    }
+    Some(form)
+}
+
 /// Construct a sound invariant module containing all root columns. If every
 /// actual operator maps this finite module onto itself, a right return word
 /// is also a left return word. Reuse the existing exact modular basis and
@@ -1146,49 +1397,7 @@ pub(crate) fn return_root_module(
         return Err(());
     }
     let moves:Vec<Vec<u64>>=operators.iter().map(|(_,a)|a.iter().map(|&x|residue(x,q)).collect()).collect();
-    let build=||->Option<BasisForm>{
-        let mut form=BasisForm::compile_checked(&[],n,q,proceed)?;
-        for j in 0..cols{
-            if !proceed(){return None;}
-            let x=(0..n).map(|i|residue(start[i*cols+j],q)).collect::<Vec<_>>();
-            if !exact_reconstruct(&form,&x,q){
-                let mut union=form.image.columns.clone();union.push(x);
-                form=BasisForm::compile_checked(&union,n,q,proceed)?;
-            }
-        }
-        loop{
-            let mut changed=false;
-            for a in &moves{
-                if !proceed(){return None;}
-                let mut union=form.image.columns.clone();
-                for x in &form.image.columns{
-                    if !proceed(){return None;}
-                    let y=applied(a,x,n,q);
-                    if !exact_reconstruct(&form,&y,q){union.push(y);changed=true;}
-                }
-                if union.len()>form.image.columns.len(){
-                    let next=BasisForm::compile_checked(&union,n,q,proceed)?;
-                    if !union.iter().all(|x|exact_reconstruct(&next,x,q)){return None;}
-                    form=next;
-                }
-            }
-            if !changed{break;}
-        }
-        // Independent sufficient induction: actual root membership and all
-        // actual labelled images in the returned module.
-        for j in 0..cols{
-            if !proceed(){return None;}
-            let x=(0..n).map(|i|residue(start[i*cols+j],q)).collect::<Vec<_>>();
-            if !exact_reconstruct(&form,&x,q){return None;}
-        }
-        for a in &moves{
-            for x in &form.image.columns{
-                if !proceed()||!exact_reconstruct(&form,&applied(a,x,n,q),q){return None;}
-            }
-        }
-        Some(form)
-    };
-    let Some(form)=build() else{return Ok(None)};
+    let Some(form)=root_module_form(n,cols,start,&moves,q,proceed) else{return Ok(None)};
     for a in &moves{
         if !proceed(){return Ok(None);}
         let image=form.image.columns.iter().map(|x|applied(a,x,n,q)).collect::<Vec<_>>();

@@ -37,6 +37,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--devices",default="0")
     p.add_argument("--worlds",default="1,2,3,5")
+    p.add_argument("--case",choices=("mixed-shift","root-seeded"),default="mixed-shift")
     p.add_argument("--seconds",type=float,default=120)
     p.add_argument("--output",type=Path)
     a=p.parse_args()
@@ -53,13 +54,24 @@ def main():
     root=a.output or Path(tempfile.mkdtemp(prefix="future-native-v3-"))
     root.mkdir(parents=True,exist_ok=True)
     n=32
-    shift=[int(i==j+1) for i in range(n) for j in range(n)]
-    g=GraphDefinition.matrix(n,1,[(shift,2),(shift,3)],[1]+[0]*(n-1))
+    if a.case=="root-seeded":
+        # The inaccessible last coordinate supplies both the missing first
+        # chain coordinate and itself across the two labels. Their ambient
+        # images span the full ring module, while the actual root span is
+        # transient. This case must use the seed-derived certificate.
+        rows=n+1
+        keep=[int(i==j+1 and i<n or i==j==n) for i in range(rows) for j in range(rows)]
+        feed=[int(i==j+1 and i<n or i==0 and j==n) for i in range(rows) for j in range(rows)]
+        g=GraphDefinition.matrix(rows,1,[(keep,7),(feed,7)],[1]+[0]*(rows-1))
+    else:
+        rows=n
+        shift=[int(i==j+1) for i in range(n) for j in range(n)]
+        g=GraphDefinition.matrix(n,1,[(shift,2),(shift,3)],[1]+[0]*(n-1))
     expected=g.exact_layers(n+2)
     # At most one retained branch class, n congruences and n terms
     # on this shift. A page descriptor, cursors and flags are distinct.
     # Allow that exact wire in a u32 owner spill workspace.
-    one_page_scratch=16+n*(16+16)+80+8+8+4+4
+    one_page_scratch=16+rows*(16+16)+80+8+8+4+4
     queue=(one_page_scratch+3)//4
     base=dict(os.environ,MGBFS_SEGMENT_ROWS="1",MGBFS_SEGMENT_LAYER_STATS="1")
     base.pop("MGBFS_SEGMENT_TEST_BYTES",None)
@@ -76,7 +88,7 @@ def main():
         return path,report,perf_counter()-started
     for world in worlds:
         for strategy in ("atomic","warp"):
-            label=f"w{world}-{strategy}"
+            label=f"{a.case}-w{world}-{strategy}"
             path,baseline,total=trial(label+"-baseline",world,strategy,base)
             validate(baseline,path,expected)
             rank=baseline["segment_memory_by_rank"]
@@ -98,6 +110,8 @@ def main():
             assert all(x["storage_allocated_bytes"]<=budget for x in mr),mr
             assert sum(x["all_time_distinct_rows"] for x in histories)==sum(map(len,expected)),histories
             assert any(x["cost"]["borrowed_peak_bytes"]>0 for x in histories),histories
+            if a.case=="root-seeded" and not any(x["cost"].get("root_rebases",0)>0 for x in histories):
+                print("UNVERIFIED_ROOT_SEEDED_LIVE_ADMISSION",label);return 77
             result=dict(case=label,budget_bytes_per_rank=budget,baseline_wall_seconds=total,
                 pressure_wall_seconds=wall,rank_geometry=mr,exact_layers=True)
             evidence.append(result)
