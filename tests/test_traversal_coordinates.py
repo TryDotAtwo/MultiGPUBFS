@@ -593,3 +593,57 @@ def test_row_coordinates_large_session(tmp_path, monkeypatch):
     assert result.bfs_completed
     assert sum(result.layer_sizes) == factorial(24)
     assert result.layer_sizes[1] == 23
+
+
+def _hidden_tree(n, edges, modulus=1009):
+    # Mix the ordinary token representation by an involutory reflection.
+    w = list(range(1, n+1))
+    scale = 2 * pow(sum(i*i for i in w), -1, modulus)
+    q = [[((i == j) - scale*w[i]*w[j]) % modulus for j in range(n)] for i in range(n)]
+    start = [sum(a * j**k for j, a in enumerate(row)) % modulus
+             for row in q for k in (1, 2)]
+    ops = []
+    for a, b in edges:
+        u = [row[a]-row[b] for row in q]
+        ops.append(([((i == j)-u[i]*u[j]) % modulus for i in range(n) for j in range(n)], modulus))
+    return GraphDefinition.matrix(n, 2, ops, start)
+
+
+@pytest.mark.parametrize("edges", [
+    [(2, 3), (0, 1), (3, 4), (1, 2), (2, 3)],
+    [(0, 2), (0, 4), (0, 1), (0, 3)],
+])
+def test_hidden_tree_all_lifts(edges):
+    from multigpubfs.tree_frame import TreeFrame
+
+    graph = _hidden_tree(5, edges)
+    plan = TreeFrame.compile(graph)
+    frontier = seen = {tuple(graph.start)}
+    for depth, count in enumerate(plan.layer_sizes()):
+        rows = list(plan.iter_layer_states(depth))
+        assert len(rows) == count == len(frontier)
+        assert set(rows) == frontier
+        frontier = {tuple(graph.successor(list(x), i)) for x in frontier
+                    for i in range(graph.generator_count)} - seen
+        seen = seen | frontier
+    assert not frontier
+
+
+def test_hidden_tree_public_session(tmp_path, monkeypatch):
+    from math import factorial
+    from multigpubfs.api import BfsSession, open_session
+
+    graph = _hidden_tree(24, [(i-1, i) for i in range(1, 24)])
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("missed hidden tree"))
+    with open_session(output_root=tmp_path) as session:
+        result = session.bfs(graph)
+    assert result.bfs_completed and sum(result.layer_sizes) == factorial(24)
+    assert result.layer_sizes[1] == 23
+
+
+def test_hidden_tree_rejects_translation_collision():
+    from multigpubfs.tree_frame import TreeFrame
+
+    # One difference coordinate over F2 loses the common translation.
+    graph = GraphDefinition.matrix(2, 1, [([1, 1, 0, 1], 2)], [0, 1])
+    assert TreeFrame.compile(graph) is None
