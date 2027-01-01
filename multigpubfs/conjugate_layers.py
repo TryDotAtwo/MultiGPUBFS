@@ -151,11 +151,20 @@ class ConjugateLayers:
         # The current group finder certifies a discrete anchored arc, so
         # each valid automorphism is determined by its image of that arc.
         lower = (reachable_lower-1) // (n*(n-1)) + 1
-        if lower > limit:
-            return None
         storage = ProofStorage(check)
-        storage.fits(lower * storage.tuple_bytes(n))
-        position_group = _group(moves, tick)
+        position_group = ()
+        # This lower bound applies only to the explicit anchored-arc
+        # group. A compact normalizing subgroup may be much larger.
+        if lower <= limit:
+            try:
+                storage.fits(lower * storage.tuple_bytes(n))
+                position_group = _group(moves, tick)
+            except ProofUnavailable:
+                position_group = ()
+        if not position_group and len(representative) == n:
+            from .symmetric_cycle_quotient import SymmetricCycleLayers
+
+            return SymmetricCycleLayers.compile(seed, moves, limit, check, reachable_lower)
         storage.refresh()
         compatible, symbol_actions = [], []
         for p, inv, pi in position_group:
