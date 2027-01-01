@@ -2811,6 +2811,73 @@ class _ExchangeClasses:
 
 
 @dataclass(frozen=True)
+class _JointPlanes:
+    """Encode synchronously permuted positions as joint symbols.
+
+    For every source position j and plane projection p, p(g(j))=g(p(j)).
+    Thus every word permutes whole columns. Repeated entries of a smaller
+    plane agree on every fibre, so the decoder can use any one preimage.
+    """
+    plan: object
+    decoder: tuple
+    alphabet: tuple
+
+    def layer_sizes(self):
+        return self.plan.layer_sizes()
+
+    def iter_layer_states(self, depth):
+        for row in self.plan.iter_layer_states(depth):
+            yield tuple(self.alphabet[row[j]][k] for j, k in self.decoder)
+
+    @classmethod
+    def compile(cls, seed, moves, check):
+        from .graph_definition import GraphDefinition
+        from .permutation_coordinates import position_components
+        from .synchronized_coordinates import _cover
+
+        tick = check if check is not None else lambda: None
+        actions = [m for m, _ in moves]
+        blocks = tuple(position_components(len(seed), actions, check=tick))
+        if len(blocks) < 2:
+            return None
+        # Any two source-sized covers are isomorphisms. Composing
+        # with the inverse transports all covers to either source.
+        source = max(blocks, key=len)
+        base = {i: j for j, i in enumerate(source)}
+        storage = ProofStorage(check)
+        storage.fits(len(source) * storage.tuple_bytes(len(blocks)))
+        columns = [[i] for i in source]
+        blank = (0,) * len(seed)
+        for block in blocks:
+            tick()
+            if block is source:
+                continue
+            cover = _cover(source, block, blank, actions, tick)
+            if cover is None:
+                return None
+            for i, j in zip(cover["positions"], cover["sources"]):
+                columns[base[j]].append(i)
+        decoder = [None] * len(seed)
+        codes, tokens = {}, []
+        for j, column in enumerate(columns):
+            tick()
+            for k, i in enumerate(column):
+                decoder[i] = j, k
+            key = tuple(seed[i] for i in column)
+            tokens.append(codes.setdefault(key, len(codes)))
+        reduced = GraphDefinition.permutation(
+            [[base[m[i]] for i in source] for m in actions], tokens
+        )
+        for compiler in (TranspositionPathLayers, StarTranspositionLayers, IndependentPermutationLayers):
+            tick()
+            plan = (compiler.compile(reduced, check=check, traversal=True)
+                    if compiler is IndependentPermutationLayers else compiler.compile(reduced, check=check))
+            if plan is not None:
+                return cls(plan, tuple(decoder), tuple(codes))
+        return None
+
+
+@dataclass(frozen=True)
 class _ProjectedCounts:
     """A local layer certificate. It makes no assertion about shortest words."""
     positions: tuple
@@ -2948,6 +3015,10 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                     remaining_states -= rows
                     remaining_elements -= width * rows
                     factor = _ProjectedCounts(positions, quotient)
+            if factor is None and coupled and traversal and not paths_only:
+                joint = _JointPlanes.compile(seed, moves, check)
+                if joint is not None:
+                    factor = _ProjectedCounts(positions, joint)
             if factor is None and len(projected) == 1:
                 return None
             if factor is None and coupled and traversal:

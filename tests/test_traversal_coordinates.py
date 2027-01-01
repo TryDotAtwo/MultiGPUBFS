@@ -441,3 +441,52 @@ def test_exchange_table_declines_before_expansion(monkeypatch):
                 moves.append((tuple(move), len(moves)))
     monkeypatch.setattr(geometry, "LocalTable", lambda *a, **kw: pytest.fail("started BFS"))
     assert geometry._ExchangeClasses.compile(seed, moves, 36, None) is None
+
+
+@pytest.mark.parametrize("edges", [
+    [(0, 1), (1, 2), (2, 3)],
+    [(i, j) for i in range(4) for j in range(i)],
+])
+def test_joint_symbol_planes_preserve_words_and_layers(edges):
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    seed = (0, 0, 1, 1, 1, 1, 0, 0)
+    aligned = (6, 4, 7, 5)
+    moves = []
+    for a, b in edges:
+        move = list(range(len(seed)))
+        for i, j in ((a, b), (aligned[a], aligned[b])):
+            move[i], move[j] = j, i
+        moves.append(move)
+    graph = GraphDefinition.permutation(moves, list(seed))
+    plan = IndependentPermutationLayers.compile(graph, traversal=True)
+    assert plan.domain == 24
+    frontier = seen = {seed}
+    for depth, count in enumerate(plan.layer_sizes()):
+        lifted = list(plan.iter_layer_states(depth))
+        assert len(lifted) == count == len(frontier)
+        assert set(lifted) == frontier
+        frontier = {tuple(x[i] for i in m) for x in frontier for m in moves} - seen
+        seen = seen | frontier
+    assert not frontier
+
+
+def test_joint_symbol_planes_large_public_certificate():
+    from math import factorial
+    from multigpubfs.api import _analytic_plan
+
+    width = 32
+    planes = (width-1).bit_length()
+    seed = [(i >> k) & 1 for k in range(planes) for i in range(width)]
+    moves = []
+    for i in range(width):
+        for j in range(i):
+            move = list(range(len(seed)))
+            for base in range(0, len(seed), width):
+                move[base+i], move[base+j] = base+j, base+i
+            moves.append(move)
+    graph = GraphDefinition.permutation(moves, seed)
+    plan, _ = _analytic_plan(None, graph, lambda: None, None, None, True)
+    assert plan.domain == factorial(width)
+    assert plan.layer_sizes()[1] == len(moves)
+    assert set(plan.iter_layer_states(1)) == {tuple(seed[i] for i in m) for m in moves}
