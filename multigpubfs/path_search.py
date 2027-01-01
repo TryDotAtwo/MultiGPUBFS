@@ -1117,7 +1117,7 @@ def _path_options(
 
 
 def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested, target_count=None,
-                          targets=None, extra_steps=0, session=None):
+                          targets=None, extra_steps=0, session=None, direction="forward"):
     if tune != "auto" or native_requested or mode not in ("nearest", "window"):
         return None, {}, None
     distance_proof = None
@@ -1125,6 +1125,19 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}, None
     options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count, session=session)
+    if not options and mode=="nearest" and targets and (deadline is None or perf_counter()<deadline):
+        from .commuting_nearest import compile_commuting_nearest
+        from .structural_storage import timed_check
+        def check():
+            if deadline is not None and perf_counter()>=deadline:
+                raise _Stopped("TIME_LIMIT")
+        try:
+            witness=compile_commuting_nearest(graph,_active_path_targets(graph,targets,direction),
+                                               timed_check(check,deadline,query_clock=perf_counter))
+            if witness is not None:
+                options={"_analytic_product":witness}
+        except _Stopped:
+            return deadline, {"_selection_timed_out":True}, None
     if not options and targets:
         from .path_invariants import outside_path_domain
 
@@ -1368,7 +1381,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
             writer.flush()
             report["completed_through_length"] = length
         return
-    if product.backend in ("analytic_marker_path", "analytic_reversal_path"):
+    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_commuting_separator_path"):
         report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])

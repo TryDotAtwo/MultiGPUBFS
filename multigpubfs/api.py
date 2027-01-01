@@ -3246,7 +3246,7 @@ class BfsSession:
                 graph, goal_mode, max_seconds, selection_started, tune=self._tune,
                 extra_steps=extra_steps,
                 native_requested=native_requested, target_count=target_count, session=self,
-                targets=targets if target_count is not None else None,
+                targets=targets if target_count is not None else None, direction=direction,
             )
             started = selection_started if deadline is not None else None
             if analytic:
