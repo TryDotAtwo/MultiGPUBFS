@@ -31,8 +31,12 @@ def _powers(p):
 
 
 
-def select_position_group(search,storage,limit,check):
-    """Exhaust an admitted search or return a whole certified cyclic subgroup."""
+def select_position_group(search,storage,limit,check,*,capture=False):
+    """Exhaust an admitted search or return a whole certified cyclic subgroup.
+
+    Optional label images are captured from the complete source palette.
+    Failure to retain them never invalidates the certified position group.
+    """
     tick=check if check is not None else lambda:None
     leased=(getattr(check,"remaining_seconds",None) is not None or
             getattr(check,"continuation",None) is not None)
@@ -41,49 +45,67 @@ def select_position_group(search,storage,limit,check):
         raise ProofUnavailable("MATRIX_NORMALIZER_SEARCH_LEASE")
     identity=tuple(range(search.rows))
     positions=[]
+    images={}
+    capturing=capture
     storage.refresh()
+
+    def retain_position(p,image):
+        nonlocal capturing
+        storage.retain(getsizeof(p)+sum(map(getsizeof,p)))
+        positions.append(p)
+        if capturing:
+            try:
+                if image is None:
+                    raise ProofUnavailable("NORMALIZER_LABEL_MAP_MISSING")
+                storage.retain(getsizeof(image)+sum(map(getsizeof,image)))
+                images[p]=image
+            except (ProofUnavailable,MemoryError):
+                capturing=False
+                images.clear()
+                storage.refresh()
+
+    def retain_powers(generator,image):
+        current=tuple(range(len(image))) if image is not None and capturing else None
+        for q in _powers(generator):
+            tick()
+            retain_position(q,current)
+            if current is not None and capturing:
+                current=tuple(image[i] for i in current)
+            else:
+                current=None
+
     if full:
         try:
             for p in search:
-                storage.retain(getsizeof(p)+sum(map(getsizeof,p)))
-                positions.append(p)
+                retain_position(p,getattr(search,"last_operator_map",None))
         except ProofUnavailable as exc:
-            # Incomplete verified results are not a group. Preserve a
-            # cyclic subgroup only if it can independently be admitted.
             full=False
             generator=next((p for p in positions if p!=identity and _permutation_order(p)<=limit),None)
+            image=images.get(generator)
             positions=[]
+            images.clear()
             storage.refresh()
             if generator is None:
                 raise exc
-            else:
-                for q in _powers(generator):
-                    tick()
-                    storage.retain(getsizeof(q)+sum(map(getsizeof,q)))
-                    positions.append(q)
+            retain_powers(generator,image)
         else:
             full=search.completed
     else:
-        # An incomplete enumeration is not a group. Accept only the
-        # whole cyclic subgroup of a certified nonidentity generator.
         search.exhaustive=False
         declined=False
         for p in search:
             if p==identity:
                 continue
-            degree=_permutation_order(p)
-            if degree<=limit:
-                for q in _powers(p):
-                    tick()
-                    storage.retain(getsizeof(q)+sum(map(getsizeof,q)))
-                    positions.append(q)
+            if _permutation_order(p)<=limit:
+                retain_powers(p,getattr(search,"last_operator_map",None))
                 break
             declined=True
         if not positions and declined:
             raise ProofUnavailable("MATRIX_NORMALIZER_SUBGROUP_STORAGE")
-    return tuple(positions),full
+    return tuple(positions),full,(tuple(images[p] for p in positions) if capturing else None)
 
-def _action_map(root,n,m,moves,index,p,tick):
+
+def _action_map(root,n,m,moves,index,p,tick,known_labels=None):
     # p maps output rows to old row indexes. For each target root
     # column find an old column with identical projected vector. Equal
     # root columns use their fixed occurrence order, giving a section.
@@ -98,24 +120,28 @@ def _action_map(root,n,m,moves,index,p,tick):
         k=used.get(vector,0)
         q.append(source[vector][k])
         used[vector]=k+1
-    labels=[]
-    for mod,a in moves:
-        tick()
-        labels.append(index[mod,tuple(a[p[i]*n+p[j]] for i in range(n) for j in range(n))])
+    labels=known_labels
+    if labels is None:
+        labels=[]
+        for mod,a in moves:
+            tick()
+            labels.append(index[mod,tuple(a[p[i]*n+p[j]] for i in range(n) for j in range(n))])
     return (tuple(p[i]*m+q[j] for i in range(n) for j in range(m)),tuple(labels),None)
 
 
-def _permutation_action_map(root,moves,index,p,tick):
+def _permutation_action_map(root,moves,index,p,tick,known_labels=None):
     n=len(root)
     q=[None]*(max(root)+1)
     inv=[0]*n
     for i,j in enumerate(p):
         inv[j]=i
         q[root[j]]=root[i]
-    labels=[]
-    for move in moves:
-        tick()
-        labels.append(index[tuple(inv[move[p[i]]] for i in range(n))])
+    labels=known_labels
+    if labels is None:
+        labels=[]
+        for move in moves:
+            tick()
+            labels.append(index[tuple(inv[move[p[i]]] for i in range(n))])
     return p,tuple(labels),tuple(q)
 
 
@@ -192,8 +218,8 @@ class ExplicitCoordinateLayers:
                 return tuple(GraphDefinition._multiply(a,state,n,m,mod))
             def make_search():
                 return MatrixNormalizerSearch(root,n,m,moves,check)
-            def make_map(p,index):
-                return _action_map(root,n,m,moves,index,p,tick)
+            def make_map(p,index,known):
+                return _action_map(root,n,m,moves,index,p,tick,known)
         elif action["kind"]=="permutation":
             n,m=action["degree"],1
             decode=tuple(dict.fromkeys(graph.start))
@@ -204,8 +230,8 @@ class ExplicitCoordinateLayers:
                 return tuple(state[i] for i in move)
             def make_search():
                 return PermutationNormalizerSearch(root,moves,check)
-            def make_map(p,index):
-                return _permutation_action_map(root,moves,index,p,tick)
+            def make_map(p,index,known):
+                return _permutation_action_map(root,moves,index,p,tick,known)
         else:
             return None
         if not moves or n<2:
@@ -223,7 +249,7 @@ class ExplicitCoordinateLayers:
         search=make_search()
         leased=(getattr(check,"remaining_seconds",None) is not None or
                 getattr(check,"continuation",None) is not None)
-        positions,full=select_position_group(search,storage,limit,check)
+        positions,full,captured=select_position_group(search,storage,limit,check,capture=True)
         if len(positions)<2:
             return None
         # Quotient work still needs its own finite capacity or lease.
@@ -243,14 +269,14 @@ class ExplicitCoordinateLayers:
             upper=multiset_domain(Counter(root).values(),check=tick)
         if upper>bound and not leased:
             raise ProofUnavailable("MATRIX_NORMALIZER_TRAVERSAL_LEASE")
-        index={move:i for i,move in enumerate(moves)}
+        index=None if captured is not None else {move:i for i,move in enumerate(moves)}
         group=[]
-        for p in positions:
+        for k,p in enumerate(positions):
             tick()
-            storage.retain(storage.tuple_bytes(n*m)+storage.tuple_bytes(len(moves)))
+            storage.retain(storage.tuple_bytes(n*m)+(storage.tuple_bytes(len(moves)) if captured is None else 0))
             if decode is not None:
                 storage.retain(storage.tuple_bytes(len(decode)))
-            mapping,labels,symbols=make_map(p,index)
+            mapping,labels,symbols=make_map(p,index,None if captured is None else captured[k])
             if _image(root,mapping,symbols)!=root:
                 raise RuntimeError("MATRIX_NORMALIZER_ROOT")
             group.append((mapping,labels,symbols))

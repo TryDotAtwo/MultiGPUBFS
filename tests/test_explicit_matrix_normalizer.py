@@ -175,3 +175,21 @@ def test_public_permutation_normalizer_beyond_discrete_arc(tmp_path):
     for depth,layer in enumerate(expected):
         got=list(result.iter_states(depth))
         assert len(got)==len(layer) and set(got)==set(map(tuple,layer))
+
+
+def test_permutation_search_captures_label_map_from_full_palette():
+    from multigpubfs.operator_normalizer_search import PermutationNormalizerSearch
+    n=6
+    moves=[]
+    for i in range(n):
+        a=list(range(n))
+        a[i],a[(i+1)%n],a[(i+2)%n]=a[(i+1)%n],a[(i+2)%n],a[i]
+        moves.append(tuple(a))
+    search=PermutationNormalizerSearch([9,7,3,9,7,3],moves)
+    lookup={m:i for i,m in enumerate(moves)}
+    for p in search:
+        inv=[0]*n
+        for i,j in enumerate(p):
+            inv[j]=i
+        expected=tuple(lookup[tuple(inv[m[p[i]]] for i in range(n))] for m in moves)
+        assert search.last_operator_map==expected

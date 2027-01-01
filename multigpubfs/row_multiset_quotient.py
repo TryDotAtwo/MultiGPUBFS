@@ -174,7 +174,7 @@ class RowMultisetLayers:
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, check, *, limit=None, reachable_lower=1, operator_orbits=True, block_extensions=True):
+    def compile(cls, graph, check, *, limit=None, reachable_lower=1, operator_orbits=True, block_extensions=True, coset_operator_orbits=True):
         tick = check if check is not None else lambda: None
         action = graph._data["action"]
         n = action["degree"] if action["kind"] == "permutation" else action["rows"]
@@ -320,9 +320,19 @@ class RowMultisetLayers:
         except (ProofUnavailable,MemoryError):
             dispatch = None
         applications = direct_equivalent = 0
+        coset_dispatch=None
+        coset_attempted=False
         extra_rate=None
         factors={seed:1} if active_from is not None else {}
         while True:
+            if active_from is not None and operator_orbits and coset_operator_orbits and not coset_attempted:
+                coset_attempted=True
+                if extension.label_maps is not None:
+                    from .coset_stabilizer import CosetStabilizerDispatch
+                    try:
+                        coset_dispatch=CosetStabilizerDispatch(extension,stabilizer,len(moves),check,dispatch)
+                    except (ProofUnavailable,MemoryError):
+                        coset_receipt["operator_grouping"]="resource_deferred"
             following, count = [], 0
             following_factors={}
             layer_started=perf_counter()
@@ -334,9 +344,11 @@ class RowMultisetLayers:
                     multiplicity*=factors[rows]
                 count += multiplicity
                 labels = dispatch.choose(rows) if dispatch is not None else range(len(moves))
+                if coset_dispatch is not None:
+                    labels=coset_dispatch.choose(rows,labels)
                 direct_equivalent += len(moves)
                 applications += len(labels)
-                entered = perf_counter() if dispatch is not None else None
+                entered = perf_counter() if dispatch is not None or coset_dispatch is not None else None
                 for child in successors(rows,labels):
                     key = _canonical(child, blocks)
                     factor=1
@@ -350,8 +362,12 @@ class RowMultisetLayers:
                         following.append(key)
                         if active_from is not None:
                             following_factors[key]=factor
-                if dispatch is not None:
-                    dispatch.observe(len(labels),perf_counter()-entered)
+                if entered is not None:
+                    elapsed=perf_counter()-entered
+                    if dispatch is not None:
+                        dispatch.observe(len(labels),elapsed)
+                    if coset_dispatch is not None:
+                        coset_dispatch.observe(len(labels),elapsed)
             sizes.append(count)
             table.advance(seen, len(layers[-1]))
             if not following:
@@ -416,6 +432,10 @@ class RowMultisetLayers:
                     coset_receipt["decision"]="price_deferred"
             layers.append(tuple(following))
             factors=following_factors
+        if coset_dispatch is not None:
+            coset_receipt["operator_grouping"]=coset_dispatch.receipt()
+        elif extension is not None:
+            coset_receipt.setdefault("operator_grouping","not_admitted" if operator_orbits and coset_operator_orbits else "disabled")
         if sum(sizes) < reachable_lower:
             raise RuntimeError("ROW_MULTISET_ORBIT_MISMATCH")
         return cls(blocks,tuple(layers),tuple(sizes),applications,direct_equivalent,

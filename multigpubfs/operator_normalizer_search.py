@@ -57,6 +57,7 @@ class CoordinateNormalizerSearch:
         self.storage=ProofStorage(check)
         self.tested=0
         self.completed=False
+        self.last_operator_map=None
         self.exhaustive=True
         self.prices={}
         self.remaining=getattr(check,"remaining_seconds",None)
@@ -126,6 +127,8 @@ class CoordinateNormalizerSearch:
             self.storage.retain(sum(getsizeof(x)+sum(map(getsizeof,x)) for x in (rp,ap,rn,an))
                                 +getsizeof(step))
             steps.append(step)
+        if steps and len(steps[-1].operator_counts)!=len(self.moves):
+            raise RuntimeError("NORMALIZER_OPERATOR_COLORS_NOT_DISTINCT")
         self.steps=steps
 
     def _price(self,depth,seconds,pending):
@@ -157,6 +160,7 @@ class CoordinateNormalizerSearch:
             return
         if self.permutation_upper==1:
             self.completed=True
+            self.last_operator_map=tuple(range(len(self.moves)))
             yield tuple(range(n))
             return
         self._prepare()
@@ -202,6 +206,10 @@ class CoordinateNormalizerSearch:
                 p=[0]*n
                 for i,v in zip(self.order,(*prefix,j)):
                     p[i]=v
+                # The complete source palette assigns colors in original
+                # operator order, now one distinct color per operator.
+                # Candidate colors are its exact induced label map.
+                self.last_operator_map=oc
                 yield tuple(p)
             else:
                 prefix.append(j)

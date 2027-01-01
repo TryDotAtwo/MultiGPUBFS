@@ -148,45 +148,57 @@ class OperatorStabilizer:
                         work.append((left,moved))
         return tuple(work)
 
-    def representatives(self, pattern, check=None, *, schedule=None):
+    def representatives(self, pattern, check=None, *, schedule=None, additional=()):
         """One label per exact orbit; no enumeration of the stabilizer."""
-        tick = check if check is not None else lambda: None
-        schedule = self.schedule(pattern) if schedule is None else schedule
-        parent = list(range(self.labels))
-        size = [1]*self.labels
+        schedule=self.schedule(pattern) if schedule is None else schedule
+        return label_representatives(self.labels,schedule,check,additional=additional)
 
-        def find(x):
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
 
-        def union(a,b):
-            a,b = find(a),find(b)
-            if a != b:
-                if size[a] < size[b]:
-                    a,b = b,a
-                parent[b] = a
-                size[a] += size[b]
+def label_representatives(labels,schedule,check=None,*,additional=()):
+    """Exact label orbits from stabilizer generators, not group enumeration."""
+    tick = check if check is not None else lambda: None
+    parent = list(range(labels))
+    size = [1]*labels
 
-        for left,pairs in schedule:
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a,b):
+        a,b = find(a),find(b)
+        if a != b:
+            if size[a] < size[b]:
+                a,b = b,a
+            parent[b] = a
+            size[a] += size[b]
+
+    for left,pairs in schedule:
+        tick()
+        if left is None:
+            for k in range(0,len(pairs),2):
+                union(pairs[k],pairs[k+1])
+        else:
+            # Transport moved pairs of (a j) through (a i).
+            # This is precisely conjugation by (a i), including all
+            # fixed labels, which need not be scanned.
+            for k in range(0,len(pairs),2):
+                union(left[pairs[k]],left[pairs[k+1]])
+    for image,corrections in additional:
+        tick()
+        for i,j in enumerate(image):
             tick()
-            if left is None:
-                for k in range(0,len(pairs),2):
-                    union(pairs[k],pairs[k+1])
-            else:
-                # Transport moved pairs of (a j) through (a i).
-                # This is precisely conjugation by (a i), including all
-                # fixed labels, which need not be scanned.
-                for k in range(0,len(pairs),2):
-                    union(left[pairs[k]],left[pairs[k+1]])
-        result, seen = [], set()
-        for label in range(self.labels):
-            root = find(label)
-            if root not in seen:
-                seen.add(root)
-                result.append(label)
-        return tuple(result)
+            for correction in corrections:
+                j=correction[j]
+            union(i,j)
+    result, seen = [], set()
+    for label in range(labels):
+        root = find(label)
+        if root not in seen:
+            seen.add(root)
+            result.append(label)
+    return tuple(result)
 
 
 class _Rates:

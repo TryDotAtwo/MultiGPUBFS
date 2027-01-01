@@ -88,3 +88,54 @@ and K witness maps; reduce per-child canonicalization rather than
 blindly enumerating cosets. Adapt the same normal extension to the
 combined root-row/column canonicalizer when pure-row blocks alone
 cannot capture the available group.
+
+## Exact stabilizer witnesses and operator groups
+
+The final shared projection palette assigns one distinct color per
+operator in original support order. Candidate's complete color vector
+is already the conjugated label permutation. Retain it during mandatory
+normalizer verification (including powers if only a cyclic subgroup
+was admitted), rather than re-conjugate each complete matrix. If label
+map memory is refused, the independent position group remains valid.
+
+For a state representative x and a coset T, if T(x) is the same
+K-multiset orbit, align equal rows in each block by occurrence order.
+This provides s∈K with sT(x)=x. Each arbitrary within-block swap is
+a product of previously certified anchor swaps; compose their induced
+label maps with T's captured label map. This works for nontrivial
+compensating column or symbol relabels. Quotient neighbors from labels
+in each actual stabilizer orbit coincide, so union the label generator
+edges with the existing pure-row stabilizer schedule. No labeled
+word-count or shortest path label claim is made.
+
+A generating subset of stabilizing block cosets is enough when K's
+state stabilizer is included: any two lifts of the same stabilizing
+coset differ by that stabilizer. Without K's schedule it is still a
+sound smaller set of witnesses. Discover a generating subset by finite
+closure inside the already admitted group, then use the union of
+actual label generator actions; avoid enumerating all stabilizer
+elements per operator. Compare observed closure and label grouping
+unit prices, actual number of saved labels, and detection price against
+same-graph successor generation. Resources or price can defer the
+optional grouping while preserving the exact original label path.
+
+Measured paired CPU controls (same imposed capacity and exact quotient):
+- Three blocks of three rows, 512 counted vertices, 20 representatives:
+  258→164 operator applications, full compile 0.03735→0.02737 s.
+- Four blocks of three rows, 4,096 vertices, 35 representatives:
+  763→370 applications, 0.08081→0.07127 s. Ordinary unforced public API
+  independently restored every physical archive layer, 0.274 s including
+  preprocessing and archive versus a separate CPU full-enumeration
+  oracle 6.060 s. Actual API 378 applications (different timing-based
+  choices), 385 operator applications avoided by coset grouping.
+- Two blocks of sixteen rows, 4,294,967,296 counted vertices, same
+  153 representatives: 1,623→1,621 applications, several grouping
+  attempts correctly price-deferred. Small speed differences cannot
+  be attributed confidently to grouping.
+
+These ordered CPU runs are evidence of exactness and conditional
+work reduction, not native GPU throughput, large physical enumeration
+or universal performance. 30 focused tests passed, including direct
+label conjugation, nontrivial row corrections after column exchange,
+full versus generator-reduced label orbits, independent physical
+archive layers and permutation label-map capture.

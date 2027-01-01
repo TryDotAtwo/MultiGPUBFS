@@ -22,6 +22,8 @@ class BlockCosets:
     tested: int
     lift_memo: bool=True
     lift_receipt: dict=field(default_factory=dict,compare=False)
+    label_maps: tuple | None=None
+    block_permutations: tuple | None=None
 
     @property
     def order(self):
@@ -240,7 +242,7 @@ def discover_block_cosets(root,blocks,moves,kind,check):
     storage.refresh()
     if storage.remaining is not None:
         capacity=min(capacity,storage.remaining//max(1,storage.tuple_bytes(n)+extra))
-    positions,full=select_position_group(search,storage,capacity,check)
+    positions,full,label_maps=select_position_group(search,storage,capacity,check,capture=True)
     if len(positions)<2:
         return None
     maps=[]
@@ -258,7 +260,8 @@ def discover_block_cosets(root,blocks,moves,kind,check):
         storage.fits(len(maps)*(storage.tuple_bytes(n)+sum(storage.tuple_bytes(len(r)) for r in root)))
     except ProofUnavailable:
         memo=False
-    result=BlockCosets(blocks,tuple(maps),kind,full,search.tested,memo)
+    result=BlockCosets(blocks,tuple(maps),kind,full,search.tested,memo,
+                       label_maps=label_maps,block_permutations=positions)
     if any(result.image(root,mapping)!=root for mapping in maps):
         raise RuntimeError("BLOCK_COSET_ROOT")
     return result
