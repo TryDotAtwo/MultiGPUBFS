@@ -534,6 +534,13 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         from .row_multiset_quotient import RowMultisetLayers
         return RowMultisetLayers.compile(graph, check), None
 
+    def root_matrix():
+        from .root_bipartite_canonical import MatrixConjugateLayers
+        try:
+            return MatrixConjugateLayers.compile(graph, check, sample_limit=_ANALYTIC_SAMPLE_LIMIT), None
+        except MemoryError as exc:
+            raise ProofUnavailable("MATRIX_CONJUGATE_STORAGE") from exc
+
     def candidates():
         # Third item: independent candidate can move before a prefix. Stages
         # sharing phase memo, persistent radix state or swap bounds are not
@@ -569,6 +576,8 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
             yield "coupled_permutation", deferred(".coupled_layers", "compile_coupled_layers",
                 "analytic_coupled_permutation", method=None, kwargs=dict(check=check)), True
         yield "root_row_multiset", root_row, True
+        if not archive and graph.action_kind == "matrix":
+            yield "root_matrix_conjugation", root_matrix, True
 
     key = (graph.digest(), archive) if session is not None else None
     prior = getattr(session, "_analytic_winner", None)
@@ -655,6 +664,9 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
             model.observe(order, eligible, chosen, available, trace)
 
 
+_ANALYTIC_SAMPLE_LIMIT = 1000
+
+
 def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save_all_states,
                         backend="analytic_xor", finish_projection=None, structural_attempts=None):
     from hashlib import sha256
@@ -678,7 +690,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
     archive = None
     disk_limited = False
     sampling_timed_out = False
-    sample_limit = 1000
+    sample_limit = _ANALYTIC_SAMPLE_LIMIT
     states = {"schema": 2, "state_encoding": "signed_int64_vectors",
               "current_sample_limit": sample_limit, "current": [], "previous_small": []}
     if save_all_states:
@@ -742,6 +754,11 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           row_multiset_operator_grouping_seconds=orbit.operator_grouping_seconds,
                           row_multiset_operator_map_count=orbit.operator_map_count,
                           row_multiset_operator_decisions=dict(orbit.operator_decisions))
+        if backend == "analytic_root_matrix_conjugation":
+            report.update(matrix_conjugation_representatives=sum(map(len, orbit.layers)),
+                          matrix_conjugation_blocks=[len(block) for block in orbit.blocks],
+                          matrix_conjugation_group_order=orbit.group_order,
+                          matrix_conjugation_operator_applications=orbit.operator_applications)
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,
@@ -770,6 +787,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_matrix_translation_product": "CERTIFIED_MODULAR_TRANSLATION_PRODUCT",
             "analytic_matrix_block_product": "CERTIFIED_INDEPENDENT_MATRIX_BLOCKS",
             "analytic_root_row_multiset": "CERTIFIED_ROOT_ROW_NORMALIZER",
+            "analytic_root_matrix_conjugation": "CERTIFIED_ROOT_COMPATIBLE_MATRIX_CONJUGATION",
             "analytic_matrix_tree_frame": "CERTIFIED_TREE_INCIDENCE_FRAME",
             "analytic_matrix_row_coordinates": "CERTIFIED_DIAGONAL_ROW_CONJUGACY",
             "analytic_matrix_phased_radix": "CERTIFIED_PERIODIC_RADIX_PRODUCT",

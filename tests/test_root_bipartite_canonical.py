@@ -56,3 +56,65 @@ def test_matrix_conjugation_distinct_root_rows():
     assert sizes==tuple(map(len,graph.exact_layers(1000)))
     assert sum(sizes)==168
     assert count<168 and blocks==(tuple(range(n)),)
+
+
+def test_public_counts_and_samples_for_distinct_rows(tmp_path):
+    from multigpubfs.api import open_session
+    from multigpubfs.graph_definition import GraphDefinition
+    from multigpubfs.root_bipartite_canonical import MatrixConjugateLayers
+    n=3
+    root=[int(i==j) for i in range(n) for j in range(n)]
+    moves=[]
+    for i in range(n):
+        for j in range(n):
+            if i!=j:
+                matrix=list(root);matrix[i*n+j]=1
+                moves.append((matrix,2))
+    graph=GraphDefinition.matrix(n,n,moves,root)
+    expected=graph.exact_layers(1000)
+    proof=MatrixConjugateLayers.compile(graph,None,sample_limit=1000)
+    assert proof.sizes==tuple(map(len,expected))
+    for depth,layer in enumerate(expected):
+        lifts=list(proof.iter_layer_states(depth))
+        assert len(lifts)==len(layer)
+        assert set(lifts)==set(map(tuple,layer))
+    with open_session(output_root=tmp_path) as session:
+        result=session.traverse(graph)
+    assert result.report["backend"]=="analytic_root_matrix_conjugation"
+    assert result.report["status"]=="COMPLETE"
+    assert result.report["layer_sizes"]==list(map(len,expected))
+    assert result.report["matrix_conjugation_representatives"]==33
+    assert result.report["matrix_conjugation_group_order"]==6
+    assert result.report["matrix_conjugation_operator_applications"]==198
+    assert set(map(tuple,result.layer_samples[len(expected)-1]))==set(map(tuple,expected[-1]))
+
+
+def test_public_rectangular_duplicate_columns_mixed_moduli_noninvertible(tmp_path):
+    from multigpubfs.api import open_session
+    from multigpubfs.graph_definition import GraphDefinition
+    from multigpubfs.root_bipartite_canonical import MatrixConjugateLayers
+    n,m=2,4
+    root=[1,1,0,0,0,0,1,1]
+    moves=[]
+    for i,j in [(0,1),(1,0)]:
+        matrix=[1,0,0,1]
+        matrix[i*n+i]=0
+        matrix[i*n+j]=-(1<<63)
+        for mod in (0,2,3):
+            moves.append((matrix,mod))
+    graph=GraphDefinition.matrix(n,m,moves,root)
+    def check(): pass
+    check.remaining_seconds=lambda:30
+    proof=MatrixConjugateLayers.compile(graph,check,sample_limit=1000)
+    expected=graph.exact_layers(1000)
+    assert proof.group_order==2
+    assert proof.sizes==tuple(map(len,expected))
+    for depth,layer in enumerate(expected):
+        lifts=list(proof.iter_layer_states(depth))
+        assert len(lifts)==len(layer)
+        assert set(lifts)==set(map(tuple,layer))
+    with open_session(output_root=tmp_path) as session:
+        result=session.traverse(graph,max_seconds=15)
+    assert result.report['backend']=='analytic_root_matrix_conjugation'
+    assert result.layer_sizes==list(map(len,expected))
+    assert result.report['matrix_conjugation_representatives']==9

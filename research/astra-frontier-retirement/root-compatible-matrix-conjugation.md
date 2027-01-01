@@ -17,3 +17,46 @@ Expand one actual physical representative per canonical key. Distances are prese
 - Exhausted all 512 binary 3×3 states with identity root: canonical signatures partitioned exactly as brute simultaneous row/column conjugation; multiplicity from automorphism order matched every orbit.
 - Exhausted binary rectangular states with duplicated root columns, compared against the full independently enumerated compatible row/column group.
 - Actual 3×3 identity-root binary transvection BFS: 168 physical states, 33 representatives, layer counts (1,6,24,51,60,24,2) exactly matched the ordinary append-only oracle. The previous equal-root-row quotient cannot apply at this root. Three reference tests passed. No measured speedup, no GPU execution, no production selector claim. Next derive and test bounded restoration and native/analytic acquisition; replace reference memory estimates with explicit real storage admissions before public dispatch.
+
+## Public count/sample route
+
+The ordinary structural portfolio now offers the combined root-compatible
+quotient for matrix actions after the root-row candidate, without removing
+any inherited candidate. It is independently eligible for the existing
+observed cold/replay selection. One distinct root column or generators
+that fix every root row separately do not introduce a different quotient;
+the previous row method covers those cases. The full-state archive contract
+does not offer this candidate, since unique lifting without materializing
+a large orbit has not yet been implemented. This is a contract restriction,
+not a proof of mathematical impossibility.
+
+The compulsory storage bound uses the actual matrix dimensions and live
+host memory. With nonzero moduli the number of physical states is at most
+(max modulus)^(rows × distinct root columns), plus an out-of-domain
+start. No division by a group order is made for the upper bound. Mixed
+signed-wrap operations use the entire signed-64 alphabet. A non-fitting
+finite upper needs a caller lease or observed alternative; table growth
+is admitted during the proof and observed remaining work is priced against
+the lease. Exact terminal and small penultimate samples stream new
+physical states at discovery under the anchor generators, stopping at the
+existing output schema's limit rather than enumerating the full orbit.
+
+Controls, remote CPU, independently compared with exact physical layers:
+- 3×3 binary transvections, identity root: 168 physical states, 33
+  representatives, 198 action applications instead of the 1,008 direct
+  applications; exact counts and all physical lifts.
+- 4×4 binary transvections, identity root: 20,160 physical states, 908
+  representatives, 10,896 versus 241,920 physical action applications;
+  every layer count matched (1,12,96,542,2058,5316,7530,4058,541,6).
+  Ordinary API completed in 4.740 s in one observed run; standalone physical
+  CPU enumeration in the same environment took 5.828 s, with background
+  test load. This is not a native GPU speedup, nor a general runtime bound.
+- Rectangular 2×4 matrix, duplicate columns, two distinct root rows,
+  mixed moduli 0/2/3 and signed-wrap noninvertible operators: 16 states,
+  9 representatives, exact all layer lifts. The ordinary API chooses the
+  combined quotient and matches counts.
+
+A focused 30-test suite passed. The chief unresolved price is exact
+canonization per child; normalized operator orbits and an observed-cost
+choice between implicit canonization and finite group maps may reduce it.
+No claim of universal polynomial canonization, GPU speed or archive support.

@@ -5,8 +5,10 @@ Columns may be permuted independently, with preservation of the root
 enforced by pairing its entries with the entries of the current state.
 """
 from collections import Counter
+from dataclasses import dataclass
+from sys import getsizeof
 from math import factorial, prod
-from .structural_storage import ProofStorage
+from .structural_storage import ProofStorage, ProofUnavailable
 
 
 def canonical_root_matrix(root, state, rows, columns, blocks, check=None):
@@ -22,10 +24,12 @@ def canonical_root_matrix(root, state, rows, columns, blocks, check=None):
     if sorted(i for block in blocks for i in block)!=list(range(rows)):
         raise ValueError("ROOT_MATRIX_CANONICAL_BLOCKS")
     storage=ProofStorage(check)
-    storage.fits((rows*columns*2+rows+columns)*storage.pointer)
+    storage.fits(storage.tuple_bytes(rows) + rows*storage.tuple_bytes(columns)
+                 + rows*columns*storage.tuple_bytes(2))
     edge=tuple(tuple((root[i*columns+j],state[i*columns+j])
                      for j in range(columns)) for i in range(rows))
     initial=tuple(tuple(block) for block in blocks)+(tuple(range(rows,rows+columns)),)
+    storage.retain(getsizeof(edge) + sum(getsizeof(row) + sum(map(getsizeof,row)) for row in edge))
 
     def labels(v,cell):
         if v<rows:
@@ -184,3 +188,161 @@ def matrix_conjugate_reference(graph, maximum, check=None):
         table.advance(seen,len(frontier))
         frontier=following
     return tuple(sizes),len(seen),blocks
+
+
+@dataclass(frozen=True)
+class MatrixConjugateLayers:
+    """Exact physical layer counts via root-compatible matrix conjugation.
+
+    Only the count/sample contract is admitted here. Full archive output
+    requires a separate memory-bounded unique lift implementation.
+    """
+    rows: int
+    columns: int
+    blocks: tuple
+    generators: tuple
+    group_order: int
+    layers: tuple
+    sizes: tuple
+    operator_applications: int
+
+    backend = "analytic_root_matrix_conjugation"
+
+    @property
+    def domain(self):
+        return sum(self.sizes)
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        from collections import deque
+        if not 0 <= depth < len(self.layers):
+            return
+        n,m = self.rows,self.columns
+        for representative,count in self.layers[depth]:
+            # The root duplicate-column kernel acts trivially on every
+            # reachable state. The certified anchor swaps generate H.
+            # Yield upon discovery, not after the entire orbit is generated.
+            yield representative
+            if count == 1:
+                continue
+            visited = {representative}
+            queue = deque([representative])
+            while queue:
+                state = queue.popleft()
+                for p,q in self.generators:
+                    child = tuple(state[p[i]*m+q[j]] for i in range(n) for j in range(m))
+                    if child in visited:
+                        continue
+                    visited.add(child)
+                    yield child
+                    if len(visited) == count:
+                        break
+                    queue.append(child)
+                if len(visited) == count:
+                    break
+            if len(visited) != count:
+                raise RuntimeError("MATRIX_CONJUGATE_LIFT_SIZE")
+
+    @classmethod
+    def compile(cls, graph, check, *, sample_limit):
+        from sys import maxsize
+        from .graph_definition import GraphDefinition
+        from .row_multiset_quotient import _bounded_power
+        from .structural_storage import LocalTable
+        tick = check if check is not None else lambda:None
+        action = graph._data["action"]
+        if action["kind"] != "matrix":
+            return None
+        n,m = action["rows"],action["cols"]
+        root = tuple(graph.start)
+        # All equal root columns remain equal under left actions. They
+        # contribute a kernel to the group but no extra physical states.
+        distinct_columns = len({tuple(root[i*m+j] for i in range(n)) for j in range(m)})
+        if distinct_columns <= 1:
+            # With one distinct column this quotient is the existing
+            # root-fixed row multiset, not an independent additional plan.
+            return None
+        moves = tuple(dict.fromkeys((g["modulo"],tuple(g["matrix"])) for g in action["generators"]))
+        blocks,generators,kernel = root_compatible_matrix_blocks(root,n,m,moves,tick)
+        if not generators:
+            return None
+        if all(tuple(root[i*m:(i+1)*m]) == tuple(root[p[i]*m:(p[i]+1)*m])
+               for p,_ in generators for i in range(n)):
+            # Root row multiset already covers all these generators.
+            return None
+        order = kernel * prod(factorial(len(block)) for block in blocks)
+        table = LocalTable(check)
+        storage = table.storage
+        # At minimum one signature outer tuple, its distinct edge pair
+        # objects, one physical tuple, and one record per retained orbit.
+        # The upper estimate of physical states (not divided by group
+        # order) is safe even for arbitrary non-free actions.
+        unit = 2*storage.tuple_bytes(n*m) + n*m*storage.tuple_bytes(2) + storage.tuple_bytes(2)
+        bound = maxsize//unit
+        if storage.remaining is not None:
+            bound = min(bound,storage.remaining//unit)
+        if bound < 1:
+            raise ProofUnavailable("MATRIX_CONJUGATE_STORAGE")
+        alphabet = (1<<64) if any(mod==0 for mod,_ in moves) else max(mod for mod,_ in moves)
+        upper = _bounded_power(alphabet,n*distinct_columns,bound)
+        if alphabet != 1<<64 and any(v<0 or v>=alphabet for v in root):
+            upper += 1
+        # Unknown/oversize domain demands an external time lease or a
+        # measured competing continuation. No assumed orbit compression.
+        if upper > bound and getattr(check,"remaining_seconds",None) is None and getattr(check,"continuation",None) is None:
+            raise ProofUnavailable("MATRIX_CONJUGATE_UNBOUNDED_PROPOSAL")
+        key,aut = canonical_root_matrix(root,root,n,m,blocks,tick)
+        if aut != order:
+            raise RuntimeError("MATRIX_CONJUGATE_ROOT_ORBIT")
+        first = (root,1)
+        table.add(key,*key,root,first)
+        seen = {key}
+        frontier = [first]
+        layers,sizes = [],[]
+        applications = 0
+        while frontier:
+            layer = tuple(frontier)
+            layers.append(layer)
+            sizes.append(sum(count for _,count in layer))
+            following=[]
+            for state,_ in frontier:
+                tick()
+                for mod,matrix in moves:
+                    tick()
+                    child=tuple(GraphDefinition._multiply(matrix,state,n,m,mod))
+                    applications += 1
+                    key,aut=canonical_root_matrix(root,child,n,m,blocks,tick)
+                    if key in seen:
+                        continue
+                    if order%aut:
+                        raise RuntimeError("MATRIX_CONJUGATE_ORBIT_SIZE")
+                    record = child,order//aut
+                    table.add(key,*key,child,*child,record)
+                    seen.add(key)
+                    following.append(record)
+                table.advance(seen,1)
+            frontier=following
+        # The public sampler stops at sample_limit per layer; the iterator
+        # never discovers more states than consumed, plus one temporary.
+        # Charge seen/queue and two output layers conservatively. Reading
+        # counts doesn't require holding the canonical keys afterwards.
+        del seen
+        storage.refresh()
+        sample_count = min(sample_limit,max(sizes))
+        row_bytes = storage.tuple_bytes(n*m) + n*m*getsizeof(0)
+        # A Python state may use larger signed64 integer objects than zero.
+        row_bytes += n*m*(getsizeof(1<<63)-getsizeof(0))
+        from collections import deque
+        # Actual container sizes for this bounded output contract (list
+        # append over-allocation is included by constructing it the same way).
+        sample_rows = []
+        for _ in range(sample_count):
+            sample_rows.append(None)
+        container_bytes = (getsizeof(set(range(sample_count))) +
+                           getsizeof(deque(range(sample_count))) +
+                           2*getsizeof(sample_rows))
+        sample_bytes = sample_count*(3*row_bytes + 2*getsizeof([None]*(n*m))) + container_bytes
+        storage.fits(sample_bytes)
+        return cls(n,m,blocks,generators,order//kernel,tuple(layers),tuple(sizes),applications)
