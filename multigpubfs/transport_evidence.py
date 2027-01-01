@@ -98,6 +98,9 @@ def _generation_transfers(report, sizes, complete, *, dense):
     if dense and row_bytes != 8:
         return None
     parent_format = "dense-local-rank-u64" if dense else "state-soa"
+    model = ranks[0].get("generation_cost_model", "route-locality-v2")
+    if model not in ("route-locality-v2","route-locality-serialized-v3"):
+        return None
     witnesses, depth_totals = {}, {}
     sent_total, received_total = 0, 0
     for physical, rank in enumerate(ranks):
@@ -108,6 +111,7 @@ def _generation_transfers(report, sizes, complete, *, dense):
         slots = rank.get("generation_staging_rows")
         if (rank.get("generation_transfer_depth_limit") != limit
                 or rank.get("generation_parent_format") != parent_format
+                or rank.get("generation_cost_model","route-locality-v2") != model
                 or rank.get("generation_parent_row_bytes") != row_bytes
                 or type(sent) is not int or sent < 0 or type(received) is not int or received < 0
                 or rank.get("generation_parent_payload_bytes_sent") != row_bytes * sent
@@ -151,7 +155,9 @@ def _generation_transfers(report, sizes, complete, *, dense):
             or any(mask != 3 for mask in witnesses.values())
             or any(rows > sizes[depth] for depth, rows in depth_totals.items())):
         return None
-    return {"limit": limit, "rows": [list(row) for row in sorted(witnesses)]}
+    result={"limit": limit, "rows": [list(row) for row in sorted(witnesses)]}
+    if model!="route-locality-v2":result["cost_model"]=model
+    return result
 
 
 def _generation_samples(report, sizes, complete):
@@ -221,6 +227,8 @@ def _compare_generation_work(adaptive, control, timing, stamps, evidence):
         "control": control["candidate"], "expansion_checkpoints": [first, last],
         "transferred_source_depths": sorted(active), "transfers": len(transfers),
         "measured_transfers": transfers,
+        **({"generation_cost_model": adaptive["generation_transfers"]["cost_model"]}
+           if "cost_model" in adaptive["generation_transfers"] else {}),
         "parents": sum(row[3] for row in transfers), "expanded_parents": sum(sizes[first:last]),
         "transfer_layer_seconds": active_times, "other_layer_seconds": idle_times,
         "timing_basis": timing, "adaptive_seconds": adaptive[timing], "control_seconds": control[timing],
@@ -239,7 +247,11 @@ def _confirm_generation_work(comparison, report, sizes, complete, first, last, *
     start, end = checkpoints
     if not first <= start < end <= last:
         return None
-    transfers = _generation_window(_generation_transfers(report, sizes, complete, dense=dense), start, end)
+    receipt=_generation_transfers(report, sizes, complete, dense=dense)
+    if receipt is None or receipt.get("cost_model","route-locality-v2") != comparison.get(
+            "generation_cost_model","route-locality-v2"):
+        return None
+    transfers = _generation_window(receipt, start, end)
     if transfers is None:
         return None
     actual_rows = {tuple(row[:3]): row[3] for row in transfers}

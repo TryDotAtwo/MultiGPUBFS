@@ -2981,7 +2981,8 @@ def _dense_generation_arms(graph, materialized, domain, product, capabilities, e
             or workers.dense_owner_adaptation not in (None, "0")
             or workers.generation_transfer is not None):
         return {}
-    adaptive = replace(memory, workers=replace(workers, generation_transfer="auto"))
+    adaptive = replace(memory, workers=replace(workers, generation_transfer="auto",
+        generation_serialized=_serialized_generation_setting(capabilities)))
     return {DENSE_GENERATION_ARM: RankedDenseArm(adaptive, domain)}
 
 
@@ -3198,6 +3199,7 @@ def _dense_mixed_interval_arms(graph, product, capabilities, env, world, same_ho
         overlap = capabilities.get(BITMAP_MIXED_INTERVAL_GENERATION_OVERLAP_ABI) is True
         delegated = replace(interval, workers=replace(
             interval.workers, generation_transfer="auto", generation_overlap="1" if overlap else None,
+            generation_serialized=_serialized_generation_setting(capabilities),
         ))
         arms[DENSE_INTERVAL_GENERATION_ARM] = RankedDenseArm(delegated, product.domain)
     return arms
@@ -3242,7 +3244,8 @@ def _dense_joint_arms(graph, owners, capabilities):
         return {}
     return {
         name: replace(owners[owner], memory=replace(
-            owners[owner].memory, workers=replace(owners[owner].memory.workers, generation_transfer="auto"),
+            owners[owner].memory, workers=replace(owners[owner].memory.workers, generation_transfer="auto",
+                generation_serialized=_serialized_generation_setting(capabilities)),
         ))
         for name, owner in ((DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_OWNER_CONTROL),
                             (DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_OWNER_ARM))
@@ -3469,6 +3472,7 @@ _WORKER_ENVIRONMENT_FIELDS = (
     (DENSE_PULL_SPARSE_ENV, "xor_pull_sparse_exchange"),
     ("MGBFS_SEGMENT_DENSE_OWNER_ADAPT", "dense_owner_adaptation"),
     ("MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "generation_transfer"),
+    ("MGBFS_SEGMENT_GENERATION_SERIALIZED", "generation_serialized"),
     ("MGBFS_SEGMENT_GENERATION_OVERLAP", "generation_overlap"),
     ("MGBFS_SEGMENT_REDUCE_GENERATORS", "reduce_generators"),
     ("MGBFS_SEGMENT_LOOP_FREE_ROUTE", "loop_free_route"),
@@ -3532,6 +3536,7 @@ class WorkerPlan:
     xor_pull_sparse_exchange: Literal["1"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
     generation_transfer: str | None = None
+    generation_serialized: Literal["1"] | None = None
     generation_overlap: Literal["1"] | None = None
     reduce_generators: Literal["1"] | None = None
     loop_free_route: Literal["1"] | None = None
@@ -3611,6 +3616,12 @@ def alternate_hash_dedup(memory, capabilities, env, *, save_all_states):
     return replace(memory, strategy=strategy)
 
 
+def _serialized_generation_setting(capabilities):
+    # The caller uses the intersection of actual rank capabilities. Older
+    # native workers retain their original planner and protocol.
+    return "1" if capabilities.get("segmented_generation_serialized_v1") is True else None
+
+
 def adaptive_hash_generation(memory, capabilities, env, *, compact_allowed, save_all_states):
     """Compile matched hash plans that differ only in generation delegation."""
     if (memory.backend != "segmented24" or not compact_allowed or save_all_states
@@ -3622,7 +3633,8 @@ def adaptive_hash_generation(memory, capabilities, env, *, compact_allowed, save
         transfers["hash_generation_adaptive"] = "auto"
     return {
         name: replace(memory, launch_options=dict(memory.launch_options, transport="compact"),
-                      workers=replace(memory.workers, generation_transfer=transfer))
+                      workers=replace(memory.workers, generation_transfer=transfer,
+                          generation_serialized=_serialized_generation_setting(capabilities) if transfer=="auto" else None))
         for name, transfer in transfers.items()
     }
 

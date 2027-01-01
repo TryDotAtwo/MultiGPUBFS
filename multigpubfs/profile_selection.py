@@ -181,6 +181,7 @@ def _compatible_recipe(profile, env, capabilities, packet_address, *, graph=None
             "MGBFS_SEGMENT_HISTORY_DISK_BYTES",
         )) or any(env.get(key, "0") != "0" for key in (
             "MGBFS_SEGMENT_GENERATION_TRANSFER_ROWS", "MGBFS_SEGMENT_GENERATION_OVERLAP",
+            "MGBFS_SEGMENT_GENERATION_SERIALIZED",
             "MGBFS_SEGMENT_REDUCE_GENERATORS",
             "MGBFS_SEGMENT_WIDE_SENDER_FILTER",
             "MGBFS_SEGMENT_BITMAP_OWNER_ORDER", "MGBFS_SEGMENT_DENSE_RANK_PREFILTER",

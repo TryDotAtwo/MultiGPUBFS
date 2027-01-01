@@ -69,6 +69,16 @@ pub(super) fn generation_transfer_cap() -> u32 {
         })
         .unwrap_or(0)
 }
+/// Negotiated protocol: old/new ranks must not independently choose
+/// different leases. The arena agreement binds the selected cost model.
+pub(super) fn generation_serialized_requested() -> Result<bool> {
+    match std::env::var("MGBFS_SEGMENT_GENERATION_SERIALIZED") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "0" => Ok(false),
+        Ok(value) if value == "1" => Ok(true),
+        _ => Err("SEGMENTED_GENERATION_SERIALIZED_INVALID".into()),
+    }
+}
 /// Override the link estimate with startup ns and ns per transferred row.
 pub(super) fn generation_link_cost() -> Option<(u64, u64)> {
     let value = std::env::var("MGBFS_SEGMENT_GENERATION_LINK_NS").ok()?;
@@ -172,6 +182,10 @@ struct GenerationDecision {
     rate_ns_per_parent: u32,
     // First directed quote considered for this donor, including return traffic.
     first_quote: Option<(usize, u64, u64)>,
+    selector_ns: u64,
+    predicted_baseline_ns: Option<u64>,
+    predicted_legacy_ns: Option<u64>,
+    predicted_selected_ns: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -348,6 +362,11 @@ impl GenerationStaging {
     pub(super) fn report(&self, plan: &Plan, out: &mut serde_json::Value) {
         let row_bytes = self.format.row_bytes(plan);
         out["generation_parent_format"] = self.format.name().into();
+        out["generation_cost_model"] = if generation_serialized_requested().unwrap_or(false) {
+            "route-locality-serialized-v3"
+        } else {
+            "route-locality-v2"
+        }.into();
         out["generation_parent_overlap"] = self.ready.is_some().into();
         out["generation_parent_row_bytes"] = row_bytes.into();
         out["generation_delegated_parents_sent"] = self.committed.sent.into();
@@ -575,6 +594,7 @@ struct GenerationTransferPlan {
     transfers: Vec<GenerationTransfer>,
     baseline: u128,
     estimated: u128,
+    legacy_estimated: u128,
 }
 
 fn generation_transfer_plan(
@@ -592,6 +612,16 @@ fn generation_transfer_forecast(
     measured_rates: &[u32],
     peers: &[GenerationPeer],
     link_cost: impl Fn(usize, usize) -> Option<(u64, u64)>,
+) -> Option<GenerationTransferPlan> {
+    generation_transfer_forecast_mode(counts, measured_rates, peers, link_cost, true)
+}
+
+fn generation_transfer_forecast_mode(
+    counts: &[u64],
+    measured_rates: &[u32],
+    peers: &[GenerationPeer],
+    link_cost: impl Fn(usize, usize) -> Option<(u64, u64)>,
+    serialized: bool,
 ) -> Option<GenerationTransferPlan> {
     if counts.len() != measured_rates.len()
         || counts.len() != peers.len()
@@ -613,6 +643,7 @@ fn generation_transfer_forecast(
             transfers: Vec::new(),
             baseline,
             estimated: baseline,
+            legacy_estimated: baseline,
         });
     }
     let mut slowest = 0u64;
@@ -636,23 +667,31 @@ fn generation_transfer_forecast(
             }
         })
         .collect();
-    let quote = |source: usize, helper: usize| {
+    use crate::segmented_strategy::generation_serialized::{self, Lease};
+    // All challengers use precisely the same already acquired quote. Cache
+    // both successful and absent ordered links within this boundary decision.
+    let cached = std::cell::RefCell::new(BTreeMap::<(usize, usize), Option<Lease>>::new());
+    let lease = |source: usize, helper: usize| {
+        if let Some(value)=cached.borrow().get(&(source,helper)).copied() { return value; }
         let cap = peers[source].rows.min(peers[helper].rows);
         let cap = u64::from(cap).min(counts[source].saturating_sub(1));
-        if cap == 0 || helper_rate[helper] == 0 || rank_time[helper] >= rank_time[source] {
-            return None;
-        }
-        let (startup, wire_row) = link_cost(source, helper)?;
-        let (time, wire, rows) = crate::segmented_strategy::generation_transfer_rows(
-            counts[source],
-            u64::from(measured_rates[source]),
-            rank_time[helper],
-            helper_rate[helper],
-            startup,
-            wire_row,
-            cap,
-        )?;
-        Some((time, wire, rows as u32))
+        let found = if cap == 0 || helper_rate[helper] == 0 || rank_time[helper] >= rank_time[source] {
+            None
+        } else {
+            link_cost(source,helper).map(|(startup,wire_row)|Lease{
+                donor_rows:counts[source],donor_rate:u64::from(measured_rates[source]),
+                helper_time:rank_time[helper],helper_rate:helper_rate[helper],
+                startup,wire_row,cap:cap as u32,
+            })
+        };
+        cached.borrow_mut().insert((source,helper),found);
+        found
+    };
+    let quote = |source: usize, helper: usize| {
+        let e=lease(source,helper)?;
+        let (time,wire,rows)=crate::segmented_strategy::generation_transfer_rows(
+            e.donor_rows,e.donor_rate,e.helper_time,e.helper_rate,e.startup,e.wire_row,u64::from(e.cap))?;
+        Some((time,wire,rows as u32))
     };
     let mut by_time: Vec<_> = (0..counts.len()).collect();
     by_time.sort_unstable_by_key(|&rank| (std::cmp::Reverse(rank_time[rank]), rank));
@@ -700,11 +739,20 @@ fn generation_transfer_forecast(
             best_count = transfers.len();
         }
     }
+    // Preserve the full greedy assignment even when its independently
+    // optimized pair sizes lost after serialized traffic was charged.
+    let to_pairs=|rows:&[GenerationTransfer]|rows.iter().map(|t|(t.source,t.helper,t.rows)).collect::<Vec<_>>();
+    let mut seeds=Vec::new();
+    if !transfers.is_empty(){seeds.push(to_pairs(&transfers));}
     transfers.truncate(best_count);
+    if !transfers.is_empty() && seeds.first().map_or(true,|p|p.len()!=transfers.len()){
+        seeds.push(to_pairs(&transfers));
+    }
     if let Some((estimate, pairs)) =
         crate::segmented_strategy::generation_matching(&rank_time, best_time, quote)
     {
         best_time = estimate;
+        seeds.push(pairs.clone());
         transfers = pairs
             .into_iter()
             .map(|(source, helper, rows)| GenerationTransfer {
@@ -714,10 +762,18 @@ fn generation_transfer_forecast(
             })
             .collect();
     }
+    let legacy_estimated=best_time;
+    if serialized {
+        if let Some((estimate,pairs))=generation_serialized::refine(&rank_time,best_time,&seeds,lease){
+            best_time=estimate;
+            transfers=pairs.into_iter().map(|(source,helper,rows)|GenerationTransfer{source,helper,rows}).collect();
+        }
+    }
     Some(GenerationTransferPlan {
         transfers,
         baseline,
         estimated: best_time,
+        legacy_estimated,
     })
 }
 
@@ -796,6 +852,22 @@ fn explicit_dense_generation_staging_can_span_producer_tiles() {
     assert!(
         generation_transfer_plan(&counts, &rates, &peers, |_, _| Some((100_000, 30))).is_empty()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn generation_serialized_protocol_improves_global_wire_not_pair_time() {
+    let peers=[GenerationPeer{rows:99,lanes:1},GenerationPeer{rows:89,lanes:1},
+               GenerationPeer{rows:99,lanes:1},GenerationPeer{rows:89,lanes:1}];
+    let counts=[100,90,0,0];let rates=[10,10,10,1];
+    let quote=|i,j|match(i,j){(0,2)=>Some((0,1)),(1,3)=>Some((0,5)),_=>None};
+    let old=generation_transfer_forecast_mode(&counts,&rates,&peers,quote,false).unwrap();
+    let new=generation_transfer_forecast_mode(&counts,&rates,&peers,quote,true).unwrap();
+    assert_eq!(old.estimated,900);
+    assert_eq!(new.legacy_estimated,old.estimated);
+    assert_eq!(new.estimated,750);
+    assert_eq!(new.transfers,vec![GenerationTransfer{source:0,helper:2,rows:50},
+                                  GenerationTransfer{source:1,helper:3,rows:40}]);
 }
 
 #[cfg(test)]
@@ -3687,10 +3759,11 @@ impl SegmentedDistributedBfs {
             .saturating_add(packet.wire_payload_bytes) as u64;
         let pinned = generation_link_cost();
         let mut ceiling = 0;
+        let serialized=generation_serialized_requested().ok()?;
         for counts in [self.counts.as_slice(), previous_counts] {
             for rates in recent_rates {
                 let missing_link = std::cell::Cell::new(false);
-                let forecast = generation_transfer_forecast(
+                let forecast = generation_transfer_forecast_mode(
                     counts,
                     rates,
                     &staging.peers,
@@ -3709,6 +3782,7 @@ impl SegmentedDistributedBfs {
                         }
                         cost
                     },
+                    serialized,
                 )?;
                 // An absent link observation is not evidence that delegation
                 // loses. Keep the existing fixed-owner path in that case.
@@ -3734,6 +3808,7 @@ impl SegmentedDistributedBfs {
         staging.decision = GenerationDecision {
             rate_ns_per_parent: self.generation_rates.get(rank).copied().unwrap_or_default(),
             first_quote: None,
+            ..GenerationDecision::default()
         };
         if staging.owner_cutover_depth == Some(self.depth) {
             // This boundary already paid for an ownership change. Expand the
@@ -3752,7 +3827,9 @@ impl SegmentedDistributedBfs {
             .saturating_add(packet.wire_payload_bytes) as u64;
         let pinned = generation_link_cost();
         let first_quote = std::cell::Cell::new(None);
-        let transfers = generation_transfer_plan(
+        let selector_started=Instant::now();
+        let serialized=generation_serialized_requested()?;
+        let forecast = generation_transfer_forecast_mode(
             &self.counts,
             &self.generation_rates,
             &staging.peers,
@@ -3771,8 +3848,16 @@ impl SegmentedDistributedBfs {
                 }
                 quote
             },
+            serialized,
         );
         staging.decision.first_quote = first_quote.get();
+        staging.decision.selector_ns=selector_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let transfers=if let Some(plan)=forecast {
+            staging.decision.predicted_baseline_ns=u64::try_from(plan.baseline).ok();
+            staging.decision.predicted_legacy_ns=u64::try_from(plan.legacy_estimated).ok();
+            staging.decision.predicted_selected_ns=u64::try_from(plan.estimated).ok();
+            plan.transfers
+        } else { Vec::new() };
         if transfers.is_empty() {
             return Ok(None);
         }

@@ -882,7 +882,8 @@ def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes
             comparison = "MATCHED_JOINT_CONTROL_UNAVAILABLE"
         elif (joint.get("dense_joint_shape") != joint_control.get("dense_joint_shape")
               or joint.get("dense_joint_policy") is None
-              or joint.get("generation_parent_overlap") != joint_control.get("generation_parent_overlap")):
+              or joint.get("generation_parent_overlap") != joint_control.get("generation_parent_overlap")
+              or joint.get("generation_transfers",{}).get("cost_model") != joint_control.get("generation_transfers",{}).get("cost_model")):
             comparison = "JOINT_PIPELINE_GEOMETRY_UNVERIFIED"
         elif any(_seconds(row.get(whole)) is None for row in (joint, joint_control, joint_scalar)):
             comparison = "JOINT_WHOLE_WORK_TIMING_UNAVAILABLE"
@@ -900,6 +901,8 @@ def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes
                 whole_work_comparison=dict(timing_basis=whole, adaptive_seconds=joint[whole],
                                            control_seconds=joint_control[whole], scalar_seconds=joint_scalar[whole]),
             )
+            if "cost_model" in joint["generation_transfers"]:
+                comparison["generation_cost_model"]=joint["generation_transfers"]["cost_model"]
             if comparison["measured_transfers"] is None:
                 comparison = "JOINT_DELEGATION_SCOPE_UNVERIFIED"
         evidence["dense_direct_joint_comparison"] = comparison
@@ -3735,8 +3738,10 @@ def confirms_execution(selection, report):
         ranks = report.get("segment_memory_by_rank", ())
         depths = _dense_owner_migration_depths(ranks, len(actual) - 1) if observed is not None else None
         pairs = _dense_owner_swap_pairs(ranks, depths) if depths is not None else None
-        transfers = _generation_window(_generation_transfers(report, actual, complete, dense=True), first, last)
-        matched = (isinstance(comparison, dict) and comparison.get("control") == DENSE_DIRECT_JOINT_CONTROL
+        generation_receipt=_generation_transfers(report, actual, complete, dense=True)
+        transfers = _generation_window(generation_receipt, first, last)
+        matched = (isinstance(comparison, dict) and generation_receipt is not None
+                   and generation_receipt.get("cost_model","route-locality-v2")==comparison.get("generation_cost_model","route-locality-v2") and comparison.get("control") == DENSE_DIRECT_JOINT_CONTROL
                    and comparison.get("scalar_control") == DENSE_DIRECT_OWNER_CONTROL
                    and observed is not None and observed[0] == selection.get("selected_dense_joint_shape")
                    and _generation_parent_overlap(report) is comparison.get("parent_overlap")
