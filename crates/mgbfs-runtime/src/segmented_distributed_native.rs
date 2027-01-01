@@ -1078,10 +1078,10 @@ impl Queue {
             counts: self.counts.ptr.cast(),
         }
     }
-    fn compact(plan: &Plan, rows: u32, device: i32) -> Result<Self> {
+    fn compact(plan: &Plan, rows: u32, peer_words: usize, device: i32) -> Result<Self> {
         let rows = rows as usize;
         let counts = plan.world as usize * plan.shards as usize * std::mem::size_of::<u32>()
-            + PACKET_ROUTE_STATUS_BYTES;
+            + PACKET_ROUTE_STATUS_BYTES + peer_words * std::mem::size_of::<u32>();
         let payload_bytes = if plan.dense_local_direct_rank {
             0
         } else {

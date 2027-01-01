@@ -616,32 +616,66 @@ struct DenseRoutePrefilter {
     uint32_t source = 0;
     uint32_t* removed = nullptr;
     bool premarked = false;
+    uint32_t* removed_by_peer = nullptr;
 };
 
+template<bool PeerCounts>
 __global__ void prefilter_dense_remote_ranks(
     uint32_t rows, uint32_t shards, uint32_t buckets, uint32_t source,
     uint32_t cache_mask, unsigned long long* cache, uint32_t* keys,
-    const uint64_t* identities, uint32_t* removed, const uint32_t* error) {
+    const uint64_t* identities, uint32_t* removed, uint32_t* removed_by_peer,
+    const uint32_t* error) {
     if (*error) return;
-    uint32_t skipped = 0;
-    for (uint64_t row = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
-         row += uint64_t(blockDim.x) * gridDim.x) {
-        if (keys[row] / shards == source) continue;
-        const uint64_t id = identities[row];
-        // A bounded u64 domain has valid ranks strictly below its size.
-        if (id == UINT64_MAX) continue;
-        const auto previous = atomicCAS(cache + (mix64(id) & cache_mask), ~0ull,
-                                        static_cast<unsigned long long>(id));
-        if (previous == id) {
-            keys[row] = buckets;
-            ++skipped;
+    if constexpr (PeerCounts) {
+        // Every lane of a launched complete warp has the same base and
+        // grid-stride iteration count. Even tail lanes participate in the
+        // ballot; the named duplicate lanes alone enter match_any_sync.
+        const uint32_t lane = threadIdx.x % warpSize;
+        for (uint64_t base = uint64_t(blockIdx.x)*blockDim.x + threadIdx.x-lane;
+             base < rows; base += uint64_t(blockDim.x)*gridDim.x) {
+            const uint64_t row = base+lane;
+            bool duplicate = false;
+            uint32_t peer = 0;
+            if (row < rows && keys[row] < buckets) {
+                peer = keys[row]/shards;
+                const uint64_t id = identities[row];
+                if (peer != source && id != UINT64_MAX) {
+                    const auto previous = atomicCAS(cache+(mix64(id)&cache_mask),
+                        ~0ull,static_cast<unsigned long long>(id));
+                    duplicate = previous == id;
+                    if (duplicate) keys[row] = buckets;
+                }
+            }
+#if __CUDA_ARCH__ >= 700
+            const unsigned active = __ballot_sync(0xffffffffu,duplicate);
+            if (duplicate) {
+                const unsigned peers = __match_any_sync(active,peer);
+                if (int(lane) == __ffs(peers)-1)
+                    atomicAdd(removed_by_peer+peer,__popc(peers));
+            }
+#else
+            if (duplicate) atomicAdd(removed_by_peer+peer,1u);
+#endif
         }
+    } else {
+        // Legacy deployment has no peer attribution or extra metadata.
+        uint32_t skipped = 0;
+        for (uint64_t row = uint64_t(blockIdx.x)*blockDim.x + threadIdx.x; row < rows;
+             row += uint64_t(blockDim.x)*gridDim.x) {
+            if (keys[row]/shards == source) continue;
+            const uint64_t id = identities[row];
+            if (id == UINT64_MAX) continue;
+            const auto previous = atomicCAS(cache+(mix64(id)&cache_mask),~0ull,
+                static_cast<unsigned long long>(id));
+            if (previous == id) {
+                keys[row] = buckets;
+                ++skipped;
+            }
+        }
+        for (uint32_t stride = warpSize/2; stride; stride >>= 1)
+            skipped += __shfl_down_sync(0xffffffffu,skipped,stride);
+        if (threadIdx.x % warpSize == 0 && skipped) atomicAdd(removed,skipped);
     }
-    // The launcher guarantees complete warps, including the grid tail.
-    // A warp owns a disjoint subset of the bounded candidate count.
-    for (uint32_t stride = warpSize / 2; stride; stride >>= 1)
-        skipped += __shfl_down_sync(0xffffffffu, skipped, stride);
-    if (threadIdx.x % warpSize == 0 && skipped) atomicAdd(removed, skipped);
 }
 
 template<bool Filtered>
@@ -1973,13 +2007,22 @@ int launch_dense_rank_route(DenseAdjacentRankArgs args, uint32_t generators, voi
         auto* cache = reinterpret_cast<unsigned long long*>(sorted_keys);
         status = cudaMemsetAsync(cache, 0xff, slots * sizeof(*cache), stream);
         if (status != cudaSuccess) return int(status);
-        static thread_local EndpointResources filter_table;
         EndpointLaunchV1 filter_shape{};
-        status = route_shape(prefilter_dense_remote_ranks, filter_table, uint32_t(children), filter_shape);
-        if (status != cudaSuccess) return int(status);
-        prefilter_dense_remote_ranks<<<filter_shape.blocks, filter_shape.threads, 0, stream>>>(
-            uint32_t(children), args.shards, buckets, prefilter.source, slots - 1,
-            cache, keys, identities, prefilter.removed, args.error);
+        if (prefilter.removed_by_peer) {
+            static thread_local EndpointResources peer_table;
+            status = route_shape(prefilter_dense_remote_ranks<true>, peer_table, uint32_t(children), filter_shape);
+            if (status != cudaSuccess) return int(status);
+            prefilter_dense_remote_ranks<true><<<filter_shape.blocks, filter_shape.threads, 0, stream>>>(
+                uint32_t(children), args.shards, buckets, prefilter.source, slots - 1,
+                cache, keys, identities, prefilter.removed, prefilter.removed_by_peer, args.error);
+        } else {
+            static thread_local EndpointResources filter_table;
+            status = route_shape(prefilter_dense_remote_ranks<false>, filter_table, uint32_t(children), filter_shape);
+            if (status != cudaSuccess) return int(status);
+            prefilter_dense_remote_ranks<false><<<filter_shape.blocks, filter_shape.threads, 0, stream>>>(
+                uint32_t(children), args.shards, buckets, prefilter.source, slots - 1,
+                cache, keys, identities, prefilter.removed, nullptr, args.error);
+        }
         if ((status = cudaGetLastError()) != cudaSuccess) return int(status);
     }
     status = cub::DeviceRadixSort::SortPairs(base + workspace.temp, workspace.temp_bytes,
@@ -2546,12 +2589,17 @@ struct DenseRankPrefilterArgs {
 };
 static_assert(sizeof(DenseRankPrefilterArgs) == 120);
 
-extern "C" int mgbfs_segmented_compact_rank_prefilter_v1(
+static int dispatch_rank_prefilter(
     const DenseRankPrefilterArgs* input, void* scratch, size_t scratch_bytes,
-    uint32_t max_output_rows, void* stream) {
+    uint32_t max_output_rows, void* stream, uint32_t* removed_by_peer) {
     if (!input || !input->removed || input->source >= input->route.base.world)
         return int(cudaErrorInvalidValue);
-    const DenseRoutePrefilter prefilter{input->source, input->removed};
+    if (removed_by_peer) {
+        auto status = cudaMemsetAsync(removed_by_peer, 0,
+            size_t(input->route.base.world)*sizeof(uint32_t), static_cast<cudaStream_t>(stream));
+        if (status != cudaSuccess) return int(status);
+    }
+    const DenseRoutePrefilter prefilter{input->source, input->removed, false, removed_by_peer};
     const auto& route = input->route;
     switch (input->action) {
         case 0: return route_dense_adjacent<false>(&route.base, scratch, scratch_bytes, max_output_rows, stream, prefilter);
@@ -2560,6 +2608,28 @@ extern "C" int mgbfs_segmented_compact_rank_prefilter_v1(
         case 3: return route_dense_product<true>(&route, scratch, scratch_bytes, max_output_rows, stream, prefilter);
         default: return int(cudaErrorInvalidValue);
     }
+}
+
+extern "C" int mgbfs_segmented_compact_rank_prefilter_v1(
+    const DenseRankPrefilterArgs* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    return dispatch_rank_prefilter(input,scratch,scratch_bytes,max_output_rows,stream,nullptr);
+}
+
+struct DenseRankPrefilterArgsV2 {
+    DenseRankPrefilterArgs base;
+    uint32_t* removed_by_peer;
+};
+static_assert(sizeof(DenseRankPrefilterArgsV2) == 128);
+
+extern "C" int mgbfs_segmented_compact_rank_prefilter_v2(
+    const DenseRankPrefilterArgsV2* input, void* scratch, size_t scratch_bytes,
+    uint32_t max_output_rows, void* stream) {
+    if (!input || !input->removed_by_peer || input->base.route.base.world < 3 ||
+        input->base.route.base.world > 128)
+        return int(cudaErrorInvalidValue);
+    return dispatch_rank_prefilter(&input->base,scratch,scratch_bytes,
+        max_output_rows,stream,input->removed_by_peer);
 }
 
 namespace {

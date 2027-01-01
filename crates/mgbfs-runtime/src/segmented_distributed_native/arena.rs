@@ -2004,7 +2004,7 @@ impl SegmentedDistributedBfs {
                 .or_else(|| primary.and_then(|side| side.packet.as_ref()));
             let (send, recv) = if let Some(transport) = transport {
                 let alternate = if transport.route_lookahead {
-                    Queue::compact(&p, transport.producer_rows, d)?
+                    Queue::compact(&p, transport.producer_rows, transport.prefilter_peer_words(p.world), d)?
                 } else {
                     Queue::control_only(0, d)?
                 };
@@ -2014,7 +2014,7 @@ impl SegmentedDistributedBfs {
                     p.world as usize * 4
                 };
                 (
-                    [Queue::compact(&p, transport.producer_rows, d)?, alternate],
+                    [Queue::compact(&p, transport.producer_rows, transport.prefilter_peer_words(p.world), d)?, alternate],
                     Queue::control_only(receive_counts, d)?,
                 )
             } else {

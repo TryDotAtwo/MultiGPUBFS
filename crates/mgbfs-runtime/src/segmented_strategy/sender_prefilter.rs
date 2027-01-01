@@ -46,6 +46,8 @@ impl Choice {
 pub(crate) struct Work {
     pub(crate) local: u64,
     pub(crate) removed: u64,
+    // Present only for the v2 sampled route; indexed by physical rank.
+    pub(crate) removed_by_peer: Option<Vec<u32>>,
     // Sorted by physical destination. Each retained queue contains at
     // least one exact identity, so empty and singleton queues cannot
     // benefit from a per-tile duplicate filter.
@@ -81,8 +83,9 @@ impl Work {
 
     // For a common nonnegative setup and nonnegative marginal local and
     // per-peer row costs, this lower-bounds the scale of control work on
-    // B's input. We do not know which peer owned a removed row unless
-    // exactly one peer was active. In particular we never impute a rate
+    // B's input. A sampled v2 route supplies exact per-peer removals;
+    // older routes only know their total, attributable with one peer.
+    // In particular we never impute a rate
     // from a different peer. Nonlinear contention can violate this model.
     fn control_scale(&self, other: &Self) -> Option<f64> {
         if self.remote.is_empty() || !self.same_peers(other) {
@@ -97,8 +100,12 @@ impl Work {
         } else {
             0
         };
-        for ((_, a), (_, b)) in self.remote.iter().zip(&other.remote) {
-            scale = scale.min((b + known) as f64 / *a as f64);
+        for ((peer, a), (_, b)) in self.remote.iter().zip(&other.remote) {
+            let removed = match &other.removed_by_peer {
+                Some(rows) => u64::from(*rows.get(*peer as usize)?),
+                None => known,
+            };
+            scale = scale.min((b + removed) as f64 / *a as f64);
         }
         Some(scale)
     }
@@ -248,6 +255,7 @@ struct Comparison {
     issue_to_retirement_ns: [u64; CROSS.len()],
     paired_saving_ns: [f64; PAIRS],
     removed_rows: u64,
+    peer_attributed_removed_rows: u64,
     deployment_review_ns: u64,
     order_mean_lower_ns: f64,
     remaining_unissued_full_tiles: u64,
@@ -440,6 +448,8 @@ impl AutoSenderPrefilter {
                 issue_to_retirement_ns: [a.elapsed, b.elapsed, c.elapsed, d.elapsed],
                 paired_saving_ns: gaps,
                 removed_rows: removed,
+                peer_attributed_removed_rows: [&b.work,&c.work].into_iter()
+                    .filter(|work|work.removed_by_peer.is_some()).map(|work|work.removed).sum(),
                 deployment_review_ns: s.capture_ns,
                 order_mean_lower_ns: gain,
                 remaining_unissued_full_tiles: full,
@@ -631,6 +641,24 @@ mod tests {
         assert_eq!(s.committed_policy_removed_rows, 1);
         assert_eq!(s.first_removal, Some(1));
         assert!(!s.choose(2, 11, 195, route).filtered);
+    }
+
+    #[test]
+    fn sender_prefilter_uses_exact_peer_attribution_instead_of_imputing() {
+        let mut a=Work::default();
+        a.add_queue(1,100);
+        a.add_queue(2,100);
+        let mut b=Work::default();
+        b.add_queue(1,20);
+        b.add_queue(2,100);
+        b.removed=80;
+        // Legacy bound assumes none of the 80 removals belong to peer1.
+        assert_eq!(a.control_scale(&b),Some(0.2));
+        b.removed_by_peer=Some(vec![0,80,0]);
+        assert_eq!(a.control_scale(&b),Some(1.0));
+        let control=Sample{elapsed:1000,service:1000,work:a};
+        let filtered=Sample{elapsed:500,service:500,work:b};
+        assert_eq!(control.saving(&filtered),Some(500.0));
     }
 
     #[test]

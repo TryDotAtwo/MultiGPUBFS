@@ -1491,8 +1491,9 @@ def test_dense_pull_must_run_before_it_can_win_a_comparison(candidate, action, p
     ("ranked_dense_product", "ranked_dense_product_prefilter"),
     ("ranked_dense", "ranked_dense_adjacent_prefilter"),
 ])
-def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(direct, prefilter):
-    plan = dict(world=2, shards=1, batch=512, queue_capacity=16384, capacity=1 << 20, state_bytes=1)
+@pytest.mark.parametrize("world",[2,3])
+def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(direct, prefilter,world):
+    plan = dict(world=world, shards=1, batch=512, queue_capacity=16384, capacity=1 << 20, state_bytes=1)
     domain = 1 << 20
     policy_removed = 64
     adaptive_seconds = 1.0
@@ -1510,10 +1511,13 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
                       "committed_policy_removed_rows": policy_removed,
                       "first_committed_policy_removal_depth": depth - 1 if policy_removed else None,
                   }}
-        return dict(report, world=2, rank_plans=[plan, plan], segment_memory_by_rank=[
+        if adaptive and world==3:
+            packet.update(rank_prefilter_evidence_model="sampled-peer-v2",
+                          rank_prefilter_peer_sampled_waves=2,rank_prefilter_peer_sampled_removed=32)
+        return dict(report, world=world, rank_plans=[plan]*world, segment_memory_by_rank=[
             dict(bitmap_domain=domain, bitmap_owner_page=0, product_route_generators=2, admitted_batch=512,
                  packet_transport=dict(packet))
-            for _ in range(2)
+            for _ in range(world)
         ])
 
     def choose():
@@ -1524,9 +1528,17 @@ def test_sender_prefilter_requires_committed_policy_and_matched_direct_rank(dire
 
     selected, evidence = choose()
     assert selected == prefilter and evidence["status"] == "MEASURED"
-    assert evidence["attempts"][1]["rank_prefilter_committed_removed_by_rank"] == [64, 64]
+    assert evidence["attempts"][1]["rank_prefilter_committed_removed_by_rank"] == [64]*world
     production = launch(prefilter, None, evidence["matched_depth"], None)
     assert confirms_execution(evidence, production)
+    if world==3:
+        packet=production["segment_memory_by_rank"][1]["packet_transport"]
+        packet["rank_prefilter_evidence_model"]="total-v1"
+        assert not confirms_execution(evidence,production)
+        packet["rank_prefilter_evidence_model"]="sampled-peer-v2"
+        packet["rank_prefilter_peer_sampled_waves"]=0
+        assert not confirms_execution(evidence,production)
+        packet["rank_prefilter_peer_sampled_waves"]=2
     if direct == "ranked_dense":
         packet = production["segment_memory_by_rank"][1]["packet_transport"]
         packet["adjacent_rank_action"] = False

@@ -1424,6 +1424,40 @@ struct RouteSpan {
     tile_begin: u32,
 }
 
+fn peer_removed_total(rows:&[u32],world:u32,source:u32,legacy_total:u32)->Result<u32>{
+    if rows.len()!=world as usize || rows.get(source as usize)!=Some(&0) || legacy_total!=0 {
+        return Err("SEGMENT_PACKET_PEER_REMOVAL_METADATA".into());
+    }
+    rows.iter().try_fold(0u32,|sum,&n|sum.checked_add(n))
+        .ok_or_else(||"SEGMENT_PACKET_PEER_REMOVAL_OVERFLOW".into())
+}
+fn validate_peer_removal_support(rows:&[u32],shards:u32,spans:&[RouteSpan])->Result<()>{
+    // Every removed identity has a retained representative at the same
+    // physical owner. Counts inconsistent with that support are not usable.
+    let mut i=0;
+    for (peer,&removed) in rows.iter().enumerate(){
+        while i<spans.len() && spans[i].queue/shards < peer as u32 {i+=1;}
+        if removed!=0 && (i==spans.len() || spans[i].queue/shards!=peer as u32){
+            return Err("SEGMENT_PACKET_PEER_REMOVAL_SUPPORT".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn sender_prefilter_peer_metadata_must_match_actual_physical_support() {
+    let rows=[0,7,0,3];
+    let spans=[RouteSpan{queue:2,rows:1,tile_begin:0},RouteSpan{queue:7,rows:2,tile_begin:1}];
+    assert_eq!(peer_removed_total(&rows,4,0,0).unwrap(),10);
+    assert!(validate_peer_removal_support(&rows,2,&spans).is_ok());
+    assert!(peer_removed_total(&rows,4,1,0).is_err());
+    assert!(peer_removed_total(&rows,4,0,10).is_err());
+    assert!(peer_removed_total(&rows[..3],4,0,0).is_err());
+    assert!(peer_removed_total(&[0,u32::MAX,1,0],4,0,0).is_err());
+    assert!(validate_peer_removal_support(&[0,7,1,3],2,&spans).is_err());
+}
+
 fn read_route_counts(counts: &[u32], upper: u32, spans: &mut Vec<RouteSpan>) -> Result<(u32, u32)> {
     let (mut produced, mut maximum) = (0u32, 0);
     for (queue, &rows) in counts.iter().enumerate() {
@@ -1675,11 +1709,21 @@ type DenseRankPrefilterFn = unsafe extern "C" fn(
     u32,
     *mut c_void,
 ) -> i32;
+#[repr(C)]
+struct DenseRankPrefilterArgsV2 {
+    base: DenseRankPrefilterArgs,
+    removed_by_peer: *mut u32,
+}
+const _: [(); 128] = [(); std::mem::size_of::<DenseRankPrefilterArgsV2>()];
+type DenseRankPrefilterFnV2 = unsafe extern "C" fn(
+    *const DenseRankPrefilterArgsV2, *mut c_void, usize, u32, *mut c_void,
+) -> i32;
 type PrefilterScratchFn = unsafe extern "C" fn(u32, u32, *mut usize) -> i32;
 
 #[derive(Clone, Copy)]
 struct DenseRankPrefilter {
     route: DenseRankPrefilterFn,
+    peer_route: Option<DenseRankPrefilterFnV2>,
     scratch: PrefilterScratchFn,
     action: DenseRankAction,
     adaptive: bool,
@@ -2203,6 +2247,14 @@ impl PacketConfig {
                     route: unsafe {
                         std::mem::transmute::<*mut c_void, DenseRankPrefilterFn>(route)
                     },
+                    peer_route: if adaptive && matches!(action, DenseRankAction::Adjacent |
+                        DenseRankAction::RelativeAdjacent | DenseRankAction::Binary | DenseRankAction::Mixed) {
+                        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT,
+                            b"mgbfs_segmented_compact_rank_prefilter_v2\0".as_ptr().cast()) };
+                        (!symbol.is_null()).then(|| unsafe {
+                            std::mem::transmute::<*mut c_void,DenseRankPrefilterFnV2>(symbol)
+                        })
+                    } else { None },
                     scratch: unsafe {
                         std::mem::transmute::<*mut c_void, PrefilterScratchFn>(scratch)
                     },
@@ -2213,6 +2265,12 @@ impl PacketConfig {
             }
         }
         Ok(Some(config))
+    }
+
+    fn prefilter_peer_words(self, world:u32)->usize {
+        if world>2 && self.rank_prefilter.is_some_and(|f|f.adaptive && f.peer_route.is_some()) {
+            world as usize
+        } else { 0 }
     }
 
     pub(super) fn rank_prefilter_enabled(self) -> bool {
@@ -2683,6 +2741,8 @@ pub(super) struct PacketRuntime {
     rank_route_candidates: u64,
     product_launch: Option<endpoint::Dispatch>,
     rank_prefilter_removed: u64,
+    peer_sampled_waves: u64,
+    peer_sampled_removed: u64,
     wide_sender_filter_removed: u64,
     wide_sender_committed: Option<Vec<[u64; 4]>>,
     auto_prefilter: Option<AutoSenderPrefilter>,
@@ -2691,6 +2751,7 @@ pub(super) struct PacketRuntime {
     csr: Option<csr::Producer>,
     csr_batch: Option<csr::CsrPacketBatch>,
     route_metadata: Option<PinnedStatus>,
+    peer_metadata_words: usize,
     route_prefetch: Option<RoutePrefetch>,
     route_receive_progress: bool,
     pub(super) producer_rows: u32,
@@ -2808,6 +2869,7 @@ impl PacketRuntime {
         let metadata_words = (plan.world as usize)
             .checked_mul(plan.shards as usize)
             .and_then(|words| words.checked_add(PACKET_ROUTE_STATUS_WORDS))
+            .and_then(|words| words.checked_add(config.prefilter_peer_words(plan.world)))
             .ok_or("SEGMENT_PACKET_METADATA_SIZE")?;
         let metadata_bytes = metadata_words
             .checked_mul(std::mem::size_of::<u32>())
@@ -2853,6 +2915,7 @@ impl PacketRuntime {
             device,
         )?;
         transport.route_metadata = route_metadata;
+        transport.peer_metadata_words = config.prefilter_peer_words(plan.world);
         transport.route_prefetch = route_prefetch;
         if config.product_rank_route.is_some() {
             // One or two spans have known exterior endpoints. With any
@@ -2998,6 +3061,8 @@ impl PacketRuntime {
             rank_route_candidates: 0,
             product_launch: None,
             rank_prefilter_removed: 0,
+            peer_sampled_waves: 0,
+            peer_sampled_removed: 0,
             wide_sender_filter_removed: 0,
             wide_sender_committed: config.wide_sender_checkpoints.then(|| vec![[0; 4]]),
             auto_prefilter: config
@@ -3012,6 +3077,7 @@ impl PacketRuntime {
                 })
                 .map(AutoSenderPrefilter::new),
             route_metadata: None,
+            peer_metadata_words: 0,
             route_prefetch: None,
             producer_rows: 0,
             route_receive_progress: false,
@@ -3230,6 +3296,18 @@ impl PacketRuntime {
         self.sent_packets
     }
 
+    pub(super) fn prefilter_peer_words(&self,world:u32)->usize {
+        debug_assert!(self.peer_metadata_words==0 || self.peer_metadata_words==world as usize);
+        self.peer_metadata_words
+    }
+    fn peer_evidence(&self,choice:FilterChoice,world:u32)->bool {
+        choice.filtered && choice.sampled() && self.prefilter_peer_words(world)!=0
+    }
+    fn source_metadata_words(&self,plan:&Plan,choice:FilterChoice)->usize {
+        plan.world as usize * plan.shards as usize + PACKET_ROUTE_STATUS_WORDS
+            + if self.peer_evidence(choice,plan.world) { plan.world as usize } else { 0 }
+    }
+
     pub(super) fn diagnostics(&self, producer_queue_bytes: usize) -> serde_json::Value {
         let rank_prefilter_auto = self
             .auto_prefilter
@@ -3272,6 +3350,11 @@ impl PacketRuntime {
             "mixed_rank_action": self.config.mixed_rank_action,
             "rank_prefilter_enabled": self.config.rank_prefilter_enabled(),
             "rank_prefilter_policy": self.config.rank_prefilter_policy().0,
+            "rank_prefilter_evidence_model": if self.peer_metadata_words!=0 {
+                "sampled-peer-v2"
+            } else { "total-v1" },
+            "rank_prefilter_peer_sampled_waves": self.peer_sampled_waves,
+            "rank_prefilter_peer_sampled_removed": self.peer_sampled_removed,
             "rank_prefilter_auto": rank_prefilter_auto,
             "rank_route_candidates": self.rank_route_candidates,
             "product_launch": self.product_launch.as_ref().map(endpoint::Dispatch::report),
@@ -3520,6 +3603,7 @@ impl PacketRuntime {
         shards: u32,
         local: u64,
         removed: u32,
+        removed_by_peer: Option<&[u32]>,
         last: Option<(u64, u64)>,
     ) {
         let Some(auto) = &mut self.auto_prefilter else {
@@ -3541,6 +3625,7 @@ impl PacketRuntime {
         let mut work = FilterWork::default();
         work.local = local;
         work.removed = u64::from(removed);
+        work.removed_by_peer = removed_by_peer.map(<[u32]>::to_vec);
         for span in spans {
             work.active_queues.push(span.queue);
             let peer = span.queue / shards;
@@ -4172,12 +4257,13 @@ impl SegmentedDistributedBfs {
         received: Option<ReceivedGeneration<'_>>,
         timing: Option<&RouteTiming>,
         reserved: Option<&FullTileRouteSamples>,
-        use_sender_prefilter: bool,
+        choice: FilterChoice,
         future: u32,
     ) -> Result<()> {
         let stream = self.route_stream.ptr;
         let p = &self.plan;
         let output = &self.send[slot];
+        let use_sender_prefilter=choice.filtered;
         if let Some(ring) = &transport.carousel {
             ring.source_read[slot].wait_on(&self.route_stream)?;
         }
@@ -4187,11 +4273,11 @@ impl SegmentedDistributedBfs {
         if let Some(timing) = timing {
             timing.begin.record(&self.route_stream)?;
         }
-        // The route kernel writes only its world*shards counts. Keeping the
-        // status at the tail lets the host read the whole tile metadata together.
+        // Queue words, followed by the unchanged two status words and
+        // optional sampled peer counts. Old routes read only the prefix.
         let error = output
             .counts
-            .at::<u32>(output.counts.bytes - PACKET_ROUTE_STATUS_BYTES);
+            .at::<u32>(p.world as usize*p.shards as usize*std::mem::size_of::<u32>());
         crate::generic_native::checked!(cudaMemsetAsync, unsafe {
             cudaMemsetAsync(error.cast(), 0, PACKET_ROUTE_STATUS_BYTES, stream)
         })?;
@@ -4281,18 +4367,19 @@ impl SegmentedDistributedBfs {
                     // carries its removed-row count instead.
                     removed: unsafe { error.add(1) },
                 };
-                crate::generic_native::checked!(
-                    mgbfs_segmented_compact_rank_prefilter_v1,
-                    unsafe {
-                        (prefilter.route)(
-                            &filtered,
-                            scratch.ptr,
-                            scratch.bytes,
-                            transport.producer_rows,
-                            stream,
-                        )
-                    }
-                )?;
+                if transport.peer_evidence(choice,p.world) {
+                    let v2=DenseRankPrefilterArgsV2{
+                        base:filtered,removed_by_peer:unsafe{error.add(PACKET_ROUTE_STATUS_WORDS)},
+                    };
+                    let route=prefilter.peer_route.ok_or("SEGMENT_PACKET_PEER_EVIDENCE_ABI")?;
+                    crate::generic_native::checked!(mgbfs_segmented_compact_rank_prefilter_v2,unsafe{
+                        route(&v2,scratch.ptr,scratch.bytes,transport.producer_rows,stream)
+                    })?;
+                } else {
+                    crate::generic_native::checked!(mgbfs_segmented_compact_rank_prefilter_v1,unsafe{
+                        (prefilter.route)(&filtered,scratch.ptr,scratch.bytes,transport.producer_rows,stream)
+                    })?;
+                }
             } else if let Some(route) = transport.config.product_rank_route {
                 let (program, generators) = bitmap
                     .product_program
@@ -5262,7 +5349,8 @@ impl SegmentedDistributedBfs {
         let p = self.plan.clone();
         let queues = p.world * p.shards;
         let queue_count = queues as usize;
-        let metadata_words = queue_count + PACKET_ROUTE_STATUS_WORDS;
+        let metadata_words = queue_count + PACKET_ROUTE_STATUS_WORDS
+            + transport.prefilter_peer_words(p.world);
         let overlap_local_owner =
             std::env::var("MGBFS_SEGMENT_PACKET_OVERLAP_LOCAL").as_deref() != Ok("0");
         // Capacity enables locality sampling on every layer. The event covers
@@ -5475,7 +5563,7 @@ impl SegmentedDistributedBfs {
                             received,
                             timer.or(sample.and(timing.as_ref())),
                             full_samples.as_ref(),
-                            choice.filtered,
+                            choice,
                             future,
                         )?;
                         (0, choice)
@@ -5483,7 +5571,8 @@ impl SegmentedDistributedBfs {
                 };
                 let filtered = choice.filtered;
                 if previous_prefetch.is_none() || !eager_route {
-                    self.copy_route_metadata(transport, slot, metadata[slot], metadata_words)?;
+                    self.copy_route_metadata(transport,slot,metadata[slot],
+                        transport.source_metadata_words(&p,choice))?;
                 }
                 let next_slot = 1 - slot;
                 let issue_next = next_cursor < range.end && !self.packet_resource;
@@ -5509,14 +5598,14 @@ impl SegmentedDistributedBfs {
                         received,
                         next_sample_timing,
                         full_samples.as_ref(),
-                        next_choice.filtered,
+                        next_choice,
                         future,
                     )?;
                     self.copy_route_metadata(
                         transport,
                         next_slot,
                         metadata[next_slot],
-                        metadata_words,
+                        transport.source_metadata_words(&p,next_choice),
                     )?;
                 }
                 self.wait_for_source_route(
@@ -5533,14 +5622,17 @@ impl SegmentedDistributedBfs {
                     .as_ref()
                     .and_then(|diagnostics| diagnostics.collect_route(slot));
                 let published =
-                    unsafe { std::slice::from_raw_parts(metadata[slot], metadata_words) };
+                    unsafe { std::slice::from_raw_parts(metadata[slot], transport.source_metadata_words(&p,choice)) };
                 let (counts, errors) = published.split_at(queue_count);
                 let claimed = !filtered
                     && transport
                         .product_launch
                         .as_ref()
                         .is_some_and(|d| d.claimed(slot));
-                let (regeneration_error, removed, local_winners) = if filtered {
+                let peer_removed = if transport.peer_evidence(choice,p.world) {
+                    Some(&errors[PACKET_ROUTE_STATUS_WORDS..])
+                } else { None };
+                let (regeneration_error, legacy_removed, local_winners) = if filtered {
                     (0, errors[1], 0)
                 } else if claimed {
                     (0, 0, errors[1])
@@ -5579,6 +5671,9 @@ impl SegmentedDistributedBfs {
                     }
                     status => return Err(format!("SEGMENTED_ROUTE_{status}").into()),
                 }
+                let removed=if let Some(peers)=peer_removed {
+                    peer_removed_total(peers,p.world,self.rank,legacy_removed)?
+                } else { legacy_removed };
                 if let Some(timing) = timer {
                     let elapsed = timing.elapsed_ns()?;
                     stats.generation_rate = generation_rate_sample(elapsed, parents);
@@ -5596,6 +5691,9 @@ impl SegmentedDistributedBfs {
                 let upper = bounded_rows.min(u64::from(p.queue_capacity)) as u32;
                 spans.clear();
                 let (produced, max_bucket) = read_route_counts(counts, upper, spans)?;
+                if let Some(peers)=peer_removed {
+                    validate_peer_removal_support(peers,p.shards,spans)?;
+                }
                 let attempted = parents * u64::from(route_generators);
                 let generated = u64::from(produced) + u64::from(removed);
                 let within_contract = if self.loop_free_route.is_some() {
@@ -5606,6 +5704,12 @@ impl SegmentedDistributedBfs {
                 };
                 if produced > transport.producer_rows || !within_contract {
                     return Err("SEGMENT_PACKET_PRODUCER_COUNT".into());
+                }
+                if peer_removed.is_some() {
+                    transport.peer_sampled_waves=transport.peer_sampled_waves
+                        .checked_add(1).ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
+                    transport.peer_sampled_removed=transport.peer_sampled_removed
+                        .checked_add(u64::from(removed)).ok_or("SEGMENT_PACKET_COUNTER_OVERFLOW")?;
                 }
                 if let Some(dispatch) = &transport.product_launch {
                     let unissued = if eager_route && issue_next {
@@ -5657,7 +5761,7 @@ impl SegmentedDistributedBfs {
                             received,
                             next_sample_timing,
                             full_samples.as_ref(),
-                            next_choice.filtered,
+                            next_choice,
                             future,
                         )?;
                     }
@@ -5753,7 +5857,7 @@ impl SegmentedDistributedBfs {
                 )?;
                 let last = transport.outstanding_tail(first_sequence, sequence);
                 transport.observe_sender_filter(
-                    choice, spans, rank, p.shards, local_rows, removed, last,
+                    choice, spans, rank, p.shards, local_rows, removed, peer_removed, last,
                 );
                 if let Some(dispatch) = transport.product_launch.as_ref().filter(|_| !filtered) {
                     if dispatch.delivered(

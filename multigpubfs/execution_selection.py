@@ -812,7 +812,8 @@ def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes
             continue
         control = next((row for row in comparable if row["candidate"] == control_key), None)
         end = prefilter["last_depth"] + int(prefilter["scope"] == "FULL_BFS")
-        exercised = prefilter.get("rank_prefilter_first_removal_depth", end) < end
+        models = prefilter.get("rank_prefilter_evidence_models")
+        exercised = prefilter.get("rank_prefilter_first_removal_depth", end) < end and models is not None
         matched = (_matched_rank_geometry(prefilter, control)
                    and prefilter.get("admitted_batches") is not None
                    and prefilter.get("admitted_batches") == control.get("admitted_batches"))
@@ -825,6 +826,7 @@ def _choose_measured(preset, reports, evidence, stamps=None, *, timed_out_pushes
         else:
             comparison = {
                 "first_filtered_depth": prefilter["rank_prefilter_first_removal_depth"],
+                "evidence_models": models,
                 "timing_basis": timing, "adaptive_seconds": prefilter[timing], "control_seconds": control[timing],
             }
         evidence.setdefault("rank_prefilter_comparisons", {})[candidate] = comparison
@@ -2396,6 +2398,21 @@ def _dense_direct_owner_codec(report, domain, *, active):
     return signatures
 
 
+def _rank_prefilter_models(report):
+    models=[]
+    for rank in report.get("segment_memory_by_rank",()):
+        packet=rank.get("packet_transport") if isinstance(rank,dict) else None
+        if not isinstance(packet,dict):
+            return None
+        model=packet.get("rank_prefilter_evidence_model","total-v1")
+        if model not in ("total-v1","sampled-peer-v2"):
+            return None
+        if model=="sampled-peer-v2" and len(report.get("segment_memory_by_rank",()))<3:
+            return None
+        models.append(model)
+    return models or None
+
+
 def _rank_prefilter_evidence(report):
     ranks = report.get("segment_memory_by_rank") or ()
     if not ranks or len(ranks) != report.get("world", len(ranks)):
@@ -2415,6 +2432,12 @@ def _rank_prefilter_evidence(report):
         # Total removals also include calibration and work that never committed.
         if type(total) is not int or type(count) is not int or not 0 <= count <= total:
             return None
+        if packet.get("rank_prefilter_evidence_model")=="sampled-peer-v2":
+            waves=packet.get("rank_prefilter_peer_sampled_waves")
+            attributed=packet.get("rank_prefilter_peer_sampled_removed")
+            if (type(waves) is not int or waves<0 or type(attributed) is not int
+                    or not 0<=attributed<=total or count and (not waves or not attributed)):
+                return None
         if count:
             first = policy.get("first_committed_policy_depth")
             if type(first) is not int or type(depth) is not int or not 0 <= first <= depth < expanded_depths:
@@ -3799,7 +3822,14 @@ def confirms_execution(selection, report):
         selection["production_hash_generation_parents"] = sum(row[3] for row in transfers)
     if selected in _RANK_PREFILTER_CONTROLS:
         prefilter = _rank_prefilter_evidence(report)
-        confirmed = prefilter is not None and first <= prefilter[0] < last
+        comparison=selection.get("rank_prefilter_comparisons",{}).get(selected)
+        if not isinstance(comparison,dict) and selected=="ranked_dense_product_prefilter":
+            comparison=selection.get("rank_prefilter_comparison")
+        models=_rank_prefilter_models(report)
+        expected=(comparison or {}).get("evidence_models") if isinstance(comparison,dict) else None
+        # Historical cached receipts represent total-only acquisition.
+        confirmed = (prefilter is not None and first <= prefilter[0] < last
+                     and models is not None and models==(expected if expected is not None else ["total-v1"]*len(models)))
         if confirmed and selected == CYCLIC_ADJACENT_PREFILTER_ARM:
             confirmed = _observed_cyclic_adjacent_rank(report, selection.get("cyclic_adjacent_rank_domain"), "auto")
         selection["production_adaptation_confirmed"] = confirmed
@@ -5421,7 +5451,12 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 if prefilter is None:
                     attempt["comparison_excluded"] = "SENDER_PREFILTER_NOT_EXERCISED"
                     continue
+                models=_rank_prefilter_models(report)
+                if models is None:
+                    attempt["comparison_excluded"]="SENDER_PREFILTER_EVIDENCE_MODEL_UNVERIFIED"
+                    continue
                 attempt["rank_prefilter_first_removal_depth"], attempt["rank_prefilter_committed_removed_by_rank"] = prefilter
+                attempt["rank_prefilter_evidence_models"]=models
             if _partial_admission(report):
                 attempt["comparison_excluded"] = "PARTIAL_RANK_ADMISSION"
                 continue

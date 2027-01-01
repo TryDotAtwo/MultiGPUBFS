@@ -388,7 +388,8 @@ def _compact_carousel_shape(report, slots):
                    "batch_hash_merge_rows", "batch_hash_prefix_probe", "candidate_route",
                    "boundary_moves_per_parent_bound")
     packet_fields = ("producer_rows", "wire_record_bytes_per_row", "wire_state_bytes_per_row", "pack4_direct_owner",
-                     "byte_direct_owner", "wide_sender_filter_policy", "rank_prefilter_policy")
+                     "byte_direct_owner", "wide_sender_filter_policy", "rank_prefilter_policy",
+                     "rank_prefilter_evidence_model")
     pin_requested = any("owner_weights_pinned" in rank for rank in ranks)
     cuts = report.get("owner_cuts")
     if pin_requested:
@@ -417,7 +418,8 @@ def _compact_carousel_shape(report, slots):
                 or packet.get("rx_unpack_stream_separate") is not ring):
             return None
         shape.append(dict({key: rank.get(key) for key in rank_fields},
-                          **{key: packet.get(key) for key in packet_fields}))
+                          **{key: packet.get(key,"total-v1" if key=="rank_prefilter_evidence_model" else None)
+                             for key in packet_fields}))
     result = {"owner_cuts": cuts, "ranks": shape}
     if pin_requested:
         result["owner_weights_pinned"] = True

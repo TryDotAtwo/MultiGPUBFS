@@ -126,7 +126,11 @@ def test_exact_cold_history_keeps_directed_layers_and_stops_at_disk_limit(tmp_pa
     not os.environ.get("MGBFS_TEST_NATIVE_COMPACT_BINARY"),
     reason="requires rebuilt native CUDA executable and two GPUs",
 )
-def test_adaptive_rank_prefilter_preserves_exact_layers_and_removes_only_remote_rows(tmp_path, record_property):
+@pytest.mark.parametrize("world",[2,3,5])
+def test_adaptive_rank_prefilter_preserves_exact_layers_and_removes_only_remote_rows(tmp_path, record_property,world):
+    if world>int(os.environ.get("MGBFS_TEST_NATIVE_COMPACT_MAX_WORLD","2")):
+        pytest.skip("requested physical rank count is not provisioned")
+    devices=tuple(range(world))
     executable, env = native_runtime(os.environ["MGBFS_TEST_NATIVE_COMPACT_BINARY"])
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
@@ -142,7 +146,7 @@ def test_adaptive_rank_prefilter_preserves_exact_layers_and_removes_only_remote_
             generators.append(move)
     graph = GraphDefinition.permutation(generators, start)
     warm_graph = GraphDefinition.permutation(generators[:12], start)
-    options = dict(devices=(0, 1), shards=1, _batch=512, queue_capacity=16384,
+    options = dict(devices=devices, shards=1, _batch=512, queue_capacity=16384,
                    executable=executable, autotune=False, memory_backend="permutation_bitmap",
                    segment_strategy="atomic", bitmap_frontier="dense", bitmap_owner_layout="cyclic",
                    bitmap_pack4=True, save_all_states=True)
@@ -168,21 +172,24 @@ def test_adaptive_rank_prefilter_preserves_exact_layers_and_removes_only_remote_
             warm = run_graph(warm_graph, tmp_path / (output.name + "-warm"), _native_env=arm_env, **options)
             assert warm["status"] == "COMPLETE"
             started = time.monotonic()
-            with sample_local_peak((0, 1), arm_env) as peak:
+            with sample_local_peak(devices, arm_env) as peak:
                 report = run_graph(graph, output, _native_env=arm_env, **options)
             elapsed = time.monotonic() - started
             assert report["status"] == "COMPLETE"
-            assert len(report["rank_worker_pids"]) == 2 and report["rank_worker_pids"] == warm["rank_worker_pids"]
+            assert len(report["rank_worker_pids"]) == world and report["rank_worker_pids"] == warm["rank_worker_pids"]
             assert len(report["layer_sizes"]) == components * (width - 1) + 1
             ranks = report["segment_memory_by_rank"]
             packets = [rank["packet_transport"] for rank in ranks]
-            assert len(packets) == 2
+            assert len(packets) == world
             assert all(packet["mixed_rank_action"] for packet in packets)
             assert all(rank["dense_rank_domain_exhausted"] for rank in ranks)
             assert all(packet["rank_prefilter_policy"] == policy for packet in packets)
             adaptive = [packet["rank_prefilter_auto"] for packet in packets]
             if policy == "auto":
                 assert any(rank["trial_attempts"] > 0 for rank in adaptive)
+                if world>=3 and all(packet.get("rank_prefilter_evidence_model")=="sampled-peer-v2" for packet in packets):
+                    assert sum(packet["rank_prefilter_peer_sampled_waves"] for packet in packets)>0
+                    assert sum(packet["rank_prefilter_peer_sampled_removed"] for packet in packets)>0
             attempted = sum(packet["rank_route_candidates"] for packet in packets)
             removed = sum(packet["rank_prefilter_removed_remote_rows"] for packet in packets)
             sent = sum(rank["remote_records_sent"] for rank in ranks)

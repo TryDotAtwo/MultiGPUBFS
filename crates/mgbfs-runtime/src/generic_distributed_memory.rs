@@ -209,7 +209,11 @@ fn compact_exchange_bytes(
         .checked_add(wire_headers)
 }
 fn compact_producer_bytes(world: u32, shards: u32, rows: u64, row_bytes: u64) -> Option<u64> {
-    let counts_and_status = 4 * u64::from(world) * u64::from(shards) + 8;
+    // Conservative reservation: the optional sampled peer-attribution ABI
+    // needs one u32 per physical rank, only when two remote peers can exist.
+    // Old libraries and non-filtering routes can allocate less.
+    let peer_evidence = if world > 2 { 4*u64::from(world) } else { 0 };
+    let counts_and_status = 4 * u64::from(world) * u64::from(shards) + 8 + peer_evidence;
     rows.checked_mul(u64::from(compact_producer_factor(world)))?
         .checked_mul(row_bytes)?
         .checked_add(counts_and_status)
@@ -1599,9 +1603,21 @@ mod packet_plan_tests {
         assert_eq!(compact.queue_capacity, 4096);
         assert_eq!(
             compact.transport_bytes(),
-            6 * 4096 * 32 + 16 * 4096 + 4 * 128 * 4096 + 8 + 4 * 128 + 3
+            6 * 4096 * 32 + 16 * 4096 + 4 * 128 * 4096 + 8 + 2 * 4 * 128 + 3
         );
         compact.validate(4096).unwrap();
+    }
+
+    #[test]
+    fn peer_evidence_reservation_is_one_word_per_rank_per_producer() {
+        for world in [1u32,2,3,5,128] {
+            let rows=31u64;
+            let shards=7;
+            let bytes=super::compact_producer_bytes(world,shards,rows,32).unwrap();
+            let previous=rows*u64::from(super::compact_producer_factor(world))*32
+                +4*u64::from(world)*u64::from(shards)+8;
+            assert_eq!(bytes-previous,if world>2{4*u64::from(world)}else{0});
+        }
     }
 
     #[test]
@@ -1627,7 +1643,7 @@ mod packet_plan_tests {
         let slot_bytes =
             4 * u64::from(single.queue_capacity) * (32 + single.queue_payload_bytes() as u64)
                 + 4 * 8 * 16
-                + 8;
+                + 8 + 4*8;
         assert_eq!(double.queue_capacity, single.queue_capacity);
         assert_eq!(double.device_bytes - single.device_bytes, slot_bytes);
         let serialized = serde_json::to_string(&double).unwrap();

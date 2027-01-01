@@ -1596,6 +1596,16 @@ pub fn bitmap_dense_rank_prefilter_abi_ready() -> bool {
     false
 }
 
+pub fn bitmap_dense_rank_prefilter_peer_evidence_abi_ready() -> bool {
+    #[cfg(all(feature="cuda",target_os="linux"))]
+    {
+        bitmap_dense_rank_prefilter_abi_ready() && !unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_segmented_compact_rank_prefilter_v2\0".as_ptr().cast())
+        }.is_null()
+    }
+    #[cfg(not(all(feature="cuda",target_os="linux")))]
+    false
+}
 pub fn bitmap_dense_mixed_rank_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
