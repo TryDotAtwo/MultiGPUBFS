@@ -7540,8 +7540,11 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
                     if a != b:
                         parent[a] = b
                         rank += 1
-            # On equal observable yield retain the larger upside.
-            # This is an interval, not a probability of activation.
+            # A wholly conditional chain has no identified intervention
+            # to anchor a larger bundle. It cannot outrank a standalone
+            # observation merely by adding untriggered modes.
+            if not rank:
+                return (0, 0)
             return Fraction(rank, len(bundle)), Fraction(len(group)-1, len(bundle))
 
         order = sorted(candidates, key=initial_information, reverse=True)
