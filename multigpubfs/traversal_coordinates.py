@@ -58,6 +58,7 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             or deadline is not None and monotonic() >= deadline):
         return graph, None
     native, proof = graph, None
+    pending_word = None
     if graph.action_kind == "permutation":
         native, proof = compile_synchronized(graph, deadline=deadline)
     elif graph.action_kind == "matrix" and preset == "maxmemory":
@@ -130,10 +131,35 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
                 # No larger raw fallback. For equal widths only add a
                 # genuinely new checked packed-word option; live native
                 # admission and the usual capacity selector still govern.
-                if terms <= work and (width < raw or width == raw and
-                        enables_existing_word_packing(native, affine.graph, deadline)):
+                if terms <= work and width < raw:
                     native, proof = affine.graph, _ModuleProof(affine)
-    if proof is None or deadline is not None and monotonic() >= deadline:
+                elif (terms <= work and width == raw and old_word
+                      and affine.graph._data["action"]["generators"][0]["modulo"]):
+                    if deferred_projection is not None:
+                        # A modulus change at equal raw width is not a
+                        # physical capacity win until a real worker catalog
+                        # supports the new encoding. Keep the old graph
+                        # until that one live check; do not compile twice.
+                        pending_word = (affine.graph, _ModuleProof(affine))
+                    elif enables_existing_word_packing(native, affine.graph, deadline):
+                        # Pure host API: expose the independently checked
+                        # proposal without claiming device admission.
+                        native, proof = affine.graph, _ModuleProof(affine)
+    if (preset == "maxmemory" and graph.action_kind == "matrix"
+            and not isinstance(proof, _OrbitProof) and pending_word is None
+            and (deadline is None or monotonic() < deadline)):
+        # Physical equality survives arbitrary signed wrapping and mixed
+        # final moduli. Do not treat the uniform-ring refusal as a graph
+        # obstruction. The ordinary path chart remains an exact alternative.
+        from .tied_matrix_rows import compile_tied_matrix_graph
+        tied = compile_tied_matrix_graph(
+            graph, deadline=deadline, maximum_elements=native.state_elements-1,
+            maximum_terms=native._data["action"]["rows"]*native.state_elements)
+        if (tied is not None and tied.graph.state_elements < native.state_elements
+                and tied.graph._data["action"]["rows"] * tied.graph.state_elements
+                    <= native._data["action"]["rows"] * native.state_elements):
+            native, proof = tied.graph, _ModuleProof(tied)
+    if (proof is None and pending_word is None) or deadline is not None and monotonic() >= deadline:
         return graph, None
     if output is not None:
         # The workers transfer compact vectors. Only the coordinator needs
@@ -144,6 +170,11 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             return graph, None
         if deadline is not None and monotonic() >= deadline:
             return graph, None
+    if pending_word is not None:
+        deferred_projection.append(pending_word)
+        if orbit_bounds is not None:
+            # Only the identity is known here, not a reachable count.
+            orbit_bounds["graph_digest"] = native.digest()
     # Smaller vectors alone do not justify changing the balanced GPU plan.
     if preset == "balanced" and isinstance(proof, _OrbitProof):
         if orbit_bounds is not None:
@@ -169,8 +200,9 @@ def _recovers_width(proof):
     return proof["native_state_elements"] <= AFFINE_DENSE_PHYSICAL_ELEMENTS < baseline
 
 
-def capacity_projection(candidate, inventory, capabilities, env, deadline, save_all_states, *, topology=None):
-    """Recover a dense option excluded by physical width or three-plane storage.
+def capacity_projection(candidate, inventory, capabilities, env, deadline, save_all_states, *,
+                        topology=None, baseline=None, preset="balanced", diagnostics=None):
+    """Recover a certified packed option or a previously excluded dense option.
 
     A visited plane and two frontier planes need three uint64 words
     per 64 positions even without metadata. Allow arbitrary owner cuts
@@ -179,18 +211,53 @@ def capacity_projection(candidate, inventory, capabilities, env, deadline, save_
     from .memory_admission import _dense_rank_budgets, automatic_affine_coordinates
 
     native, proof = candidate
+    def outcome(status, reason, **fields):
+        if diagnostics is not None:
+            diagnostics.update(outcome=status, reason=reason, **fields)
+        return status=="CANDIDATE"
     if not inventory or any(k.startswith("MGBFS_DENSE_") for k in env):
-        return False
+        return outcome("RETAINED_BASELINE","LIVE_INVENTORY_OR_EXPLICIT_COORDINATES")
+    if isinstance(proof, _ModuleProof):
+        # This path is created only for equal-width word->residue
+        # transformations. Recheck the *actual* baseline and native ABI.
+        if (preset != "maxmemory" or baseline is None
+                or baseline.action_kind != "matrix" or native.action_kind != "matrix"
+                or baseline._data["action"]["generators"][0]["modulo"] != 0
+                or not native._data["action"]["generators"][0]["modulo"]
+                or native.state_elements != baseline.state_elements
+                or native._data["action"]["rows"] > baseline._data["action"]["rows"]
+                or deadline is not None and monotonic() >= deadline):
+            return outcome("RETAINED_BASELINE","WORD_PROJECTION_CONTRACT")
+        from .memory_admission import automatic_packed_affine_hash
+        # Both adapters use the ordinary native catalog, including archive
+        # and packet capability gating. Return only a checked candidate;
+        # the later normal selector still performs actual native admission.
+        attempts=[]
+        for adapter in ("matrix", "matrix-residue"):
+            detail={}
+            arm = automatic_packed_affine_hash(
+                native, preset, capabilities, env, {}, lambda: inventory,
+                adapter=adapter, compact_allowed=len(inventory)>1,
+                save_all_states=save_all_states, deadline=deadline, diagnostics=detail)
+            attempts.append(dict(adapter=adapter,status=detail.get("status"),reason=detail.get("reason")))
+            if arm is not None and arm.recipe.certificate["key_bytes"] < 8*baseline.state_elements:
+                certificate=arm.recipe.certificate
+                return outcome("CANDIDATE","LIVE_PACKED_CATALOG_CERTIFIED",
+                    adapter=adapter,key_bytes=certificate["key_bytes"],program_digest=certificate["program_digest"],
+                    native_admission_required=True,attempts=attempts)
+        return outcome("RETAINED_BASELINE","NO_PACKED_CANDIDATE",attempts=attempts)
     capacity = sum((budget // (3 * 8)) * 64 for budget in _dense_rank_budgets(inventory))
     if proof["reachable_states"] > capacity:
-        return False
+        return outcome("RETAINED_BASELINE","DENSE_FLOOR_EXCEEDS_CAPACITY")
     if capacity >= proof["hull_states"] and not _recovers_width(proof):
-        return False
+        return outcome("RETAINED_BASELINE","NO_CERTIFIED_DENSE_CAPACITY_ADVANTAGE")
     arm = automatic_affine_coordinates(
         native, "balanced", capabilities, env, {}, lambda: inventory, adapter="matrix",
         compact_allowed=len(inventory) > 1, save_all_states=save_all_states, deadline=deadline, topology=topology,
     )
-    return arm is not None and arm.rank_domain == proof["reachable_states"]
+    if arm is not None and arm.rank_domain == proof["reachable_states"]:
+        return outcome("CANDIDATE","CERTIFIED_DENSE_CAPACITY",native_admission_required=True)
+    return outcome("RETAINED_BASELINE","NO_DENSE_CANDIDATE")
 
 
 def _decode_samples(original, native, proof, raw, sizes, *, analytic_sample_timeout=False):

@@ -1471,6 +1471,7 @@ class BfsSession:
                 projected_plan = analytic(candidate)
                 return projected_plan is not None
 
+            coordinate_started = time.perf_counter()
             graph, coordinates = compile_traversal_coordinates(
                 public_graph, preset=preset, save_all_states=save_all_states,
                 tune=self._tune, native_options=manual, registry=self._profile_registry,
@@ -1478,6 +1479,10 @@ class BfsSession:
                 certify_projection=certify_projection if analytic is not None else None,
                 orbit_bounds=orbit_bounds, deferred_projection=deferred_projection,
             )
+            structural_attempts.append({"scope":"coordinates","stage":"chart_preparation",
+                "outcome":"CANDIDATE" if coordinates is not None else "DEFERRED" if deferred_projection else "NONE",
+                "seconds":time.perf_counter()-coordinate_started,
+                "physical_elements":public_graph.state_elements,"candidate_elements":graph.state_elements})
             if swap_evidence:
                 # A verified coordinate change preserves distances and
                 # counts. Bind only to the graph actually sent to workers.
@@ -1548,8 +1553,14 @@ class BfsSession:
                 nonlocal graph, coordinates, output, release_publication_reserve
                 from .traversal_coordinates import capacity_projection
 
-                if capacity_projection(deferred_projection[0], inventory, capabilities, env,
-                                       cutoff, save_all_states, topology=topology):
+                started_projection=time.perf_counter()
+                diagnostic={"scope":"coordinates","stage":"live_projection"}
+                accepted=capacity_projection(deferred_projection[0], inventory, capabilities, env,
+                                       cutoff, save_all_states, topology=topology,
+                                       baseline=graph, preset=preset, diagnostics=diagnostic)
+                diagnostic["seconds"]=time.perf_counter()-started_projection
+                structural_attempts.append(diagnostic)
+                if accepted:
                     graph, coordinates = deferred_projection[0]
                     orbit_bounds["graph_digest"] = graph.digest()
                     output, release_publication_reserve = select_output(graph, coordinates)

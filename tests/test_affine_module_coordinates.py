@@ -136,3 +136,75 @@ def test_two_independent_bias_rows_not_one_per_physical_column():
     assert [set(map(tuple,l)) for l in g.exact_layers(100)]==[
         {tuple(p.decode(x)) for x in l} for l in p.graph.exact_layers(100)]
     assert compile_affine_module_graph(g,max_native_rows=3) is None
+
+
+def test_equal_width_projection_requires_live_packed_capabilities():
+    from pathlib import Path
+    from multigpubfs.traversal_coordinates import capacity_projection
+    from multigpubfs.affine_packed import PACKED_RESIDUE_ABI,PACKED_AFFINE_ARCHIVE_ABI
+    from tests.test_affine_packed import _features
+    fixture=json.loads((Path(__file__).parent/"fixtures/affine_module_word_packed.json").read_text())
+    graph=GraphDefinition.from_dict(fixture["original"])
+    pending=[];bounds={}
+    original,proof=compile_traversal_coordinates(graph,preset="maxmemory",env={},
+                    deferred_projection=pending,orbit_bounds=bounds)
+    assert original is graph and proof is None and len(pending)==1
+    assert bounds=={"graph_digest":graph.digest()}
+    projected,certificate=pending[0]
+    assert projected.to_dict()==fixture["native"]
+    inventory=[{"free_bytes":1<<30}]
+    caps=_features()
+    def admit(features,archive=False,ranks=inventory,env={}):
+        return capacity_projection(pending[0],ranks,features,env,None,archive,
+                                   baseline=graph,preset="maxmemory")
+    assert not admit(caps)
+    caps[PACKED_RESIDUE_ABI]=True
+    assert admit(caps)
+    assert not admit(caps,archive=True)
+    caps.update({PACKED_AFFINE_ARCHIVE_ABI:True,"graph_save_all_states_v1":True})
+    assert admit(caps,archive=True)
+    assert admit(caps,ranks=inventory*3)
+    assert not admit(dict(caps,segmented_packet_transport_v1=False),ranks=inventory*3)
+    assert not admit(caps,env={"MGBFS_SEGMENT_HASH_SERIES":"0"})
+
+
+@pytest.mark.parametrize("supported",[False,True])
+def test_public_cluster_deferred_word_projection(tmp_path,monkeypatch,supported):
+    from pathlib import Path
+    from multigpubfs import api,cluster
+    from multigpubfs.affine_packed import PACKED_RESIDUE_ABI
+    from tests.test_affine_packed import _features
+    fixture=json.loads((Path(__file__).parent/"fixtures/affine_module_word_packed.json").read_text())
+    original=GraphDefinition.from_dict(fixture["original"])
+    projected=GraphDefinition.from_dict(fixture["native"])
+    monkeypatch.setattr(api,"_analytic_plan",lambda *_a,**_kw:None)
+    caps=_features()
+    if supported:caps[PACKED_RESIDUE_ABI]=True
+    def remote(session,graph,output,preset,seconds,**options):
+        assert graph.digest()==original.digest()
+        assert options["_orbit_bounds"]=={"graph_digest":original.digest()}
+        selected=options["_choose_projection"]([{"free_bytes":1<<30}]*2,caps,{},None,
+                                               topology=(True,("node","node")))
+        if supported:
+            assert selected is not None
+            graph,output=selected
+            assert graph.digest()==projected.digest()
+        else:
+            assert selected is None
+        output.mkdir()
+        layers=graph.exact_layers(100)
+        report=_write_native(output,graph,list(map(len,layers)),layers[-1],layers[-2])
+        return dict(report,cluster_memory_backend="segmented24")
+    peer=SimpleNamespace(traverse=remote,_validate_session=lambda _:None)
+    monkeypatch.setattr(cluster,"current_cluster",lambda:peer)
+    public=tmp_path/"result"
+    with api.open_session(gpus=2) as session:
+        result=session.bfs(original,preset="maxmemory",output=public)
+    assert result.output==public and result.layer_sizes==fixture["layer_sizes"]
+    assert result.report["graph_digest"]==original.digest()
+    assert ("native_traversal_coordinates" in result.report)==supported
+    attempts=result.report["session_policy"]["structural_selection_attempts"]
+    live=next(a for a in attempts if a["stage"]=="live_projection")
+    assert live["outcome"]==("CANDIDATE" if supported else "RETAINED_BASELINE")
+    if supported:assert live["native_admission_required"] and live["key_bytes"]==1
+    assert sorted(result.get_layer(result.completed_depth))==original.exact_layers(100)[-1]

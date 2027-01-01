@@ -858,7 +858,7 @@ class Cluster:
                 if graph.digest() != decision["digest"]:
                     raise RuntimeError("CLUSTER_PROJECTION_DIGEST_MISMATCH")
                 job = dict(job, graph=decision["graph"],
-                           orbit_bounds=dict(job["orbit_bounds"], graph_digest=graph.digest()))
+                           orbit_bounds=dict(job.get("orbit_bounds", {}), graph_digest=graph.digest()))
 
         if explicit_orbit is not None:
             from ._topspin import admit_frontier
