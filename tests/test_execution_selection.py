@@ -5784,16 +5784,24 @@ def test_joint_probe_needs_persistent_saturation_and_room_for_both_controls():
 
 @pytest.mark.parametrize("proof", ["active", "dormant", "foreign-geometry", "wrong-decoder", "missing-peer",
                                    "missing-model", "incomplete", "forced", "producer-policy", "whole-loss"])
-def test_joint_public_selection_requires_actual_joint_work_and_matched_delegation(proof):
+@pytest.mark.parametrize("model", ["one-layer-whole-owner-heuristic-v1", "one-layer-whole-owner-bottleneck-bound-v2"])
+def test_joint_public_selection_requires_actual_joint_work_and_matched_delegation(proof, model):
     from copy import deepcopy
     from multigpubfs.memory_admission import (
         DENSE_DIRECT_JOINT_ARM, DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_OWNER_CONTROL,
     )
 
     candidates = (DENSE_DIRECT_OWNER_CONTROL, DENSE_DIRECT_JOINT_CONTROL, DENSE_DIRECT_JOINT_ARM)
+    def report(candidate, depth=16, proof="active"):
+        result = _joint_dense_report(candidate, depth, proof)
+        for rank in result["segment_memory_by_rank"]:
+            if "dense_joint_adaptation_model" in rank:
+                rank["dense_joint_adaptation_model"] = model
+        return result
+
     chosen, evidence = choose_execution(
         _binary_graph(), candidates, "balanced", monotonic() + 3,
-        lambda candidate, _target, depth, _deadline: _joint_dense_report(candidate, depth, proof),
+        lambda candidate, _target, depth, _deadline: report(candidate, depth, proof),
         dense_domains=dict.fromkeys(candidates, 3**11), pilot_depth=16,
     )
     assert chosen == (DENSE_DIRECT_JOINT_ARM if proof == "active" else DENSE_DIRECT_JOINT_CONTROL)
@@ -5803,12 +5811,19 @@ def test_joint_public_selection_requires_actual_joint_work_and_matched_delegatio
         return
     assert evidence["dense_direct_joint_comparison"]["pairs"] == [[0, 1]]
     assert evidence["dense_direct_joint_comparison"]["policy"]["dense_joint_adaptation_depth"] == 15
-    assert confirms_execution(evidence, _joint_dense_report(chosen))
+    assert confirms_execution(evidence, report(chosen))
     assert evidence["production_adaptation_confirmed"] is True
     for mismatch in ("dormant", "foreign-geometry", "wrong-decoder", "missing-peer", "incomplete"):
         changed = deepcopy(evidence)
-        assert not confirms_execution(changed, _joint_dense_report(chosen, proof=mismatch))
+        assert not confirms_execution(changed, report(chosen, proof=mismatch))
         assert changed["production_adaptation_confirmed"] is False
+    changed = deepcopy(evidence)
+    different = report(chosen)
+    alternate = "one-layer-whole-owner-bottleneck-bound-v2" if model.endswith("v1") else "one-layer-whole-owner-heuristic-v1"
+    for rank in different["segment_memory_by_rank"]:
+        rank["dense_joint_adaptation_model"] = alternate
+    assert not confirms_execution(changed, different)
+    assert changed["production_adaptation_confirmed"] is False
 
 
 @pytest.mark.parametrize("control_layout,sequential,expected", [

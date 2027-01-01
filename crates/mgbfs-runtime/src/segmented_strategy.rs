@@ -889,6 +889,37 @@ pub(crate) fn generation_matching(
     incumbent: u128,
     quote: impl Fn(usize, usize) -> Option<(u128, u128, u32)>,
 ) -> Option<(u128, Vec<(usize, usize, u32)>)> {
+    let (_, selected) = generation_bottleneck_matching(times, incumbent, quote)?;
+    let mut transfers = Vec::new();
+    let mut total = 0u128;
+    let mut peak = 0;
+    let mut untouched = 0;
+    let mut busy = vec![false; times.len()];
+    for (i, (time, wire, j, rows)) in selected {
+        transfers.push((i, j, rows));
+        busy[i] = true;
+        busy[j] = true;
+        total = total.checked_add(wire)?;
+        peak = peak.max(time.checked_sub(wire)?);
+    }
+    for (i, &time) in times.iter().enumerate() {
+        if !busy[i] {
+            untouched = untouched.max(time);
+        }
+    }
+    let estimate = untouched.max(peak.checked_add(total)?);
+    (estimate < incumbent).then_some((estimate, transfers))
+}
+
+/// Exact minimum of the relaxed bottleneck: each disjoint lease pays its
+/// own wire, but not other leases' wire. Every serialized plan has cost
+/// at least this optimum. None means no strict improvement on the incumbent.
+#[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
+pub(crate) fn generation_bottleneck_matching(
+    times: &[u128],
+    incumbent: u128,
+    quote: impl Fn(usize, usize) -> Option<(u128, u128, u32)>,
+) -> Option<(u128, Vec<(usize, (u128, u128, usize, u32))>)> {
     let n = times.len();
     let mut order: Vec<_> = (0..n).collect();
     order.sort_unstable_by_key(|&i| (std::cmp::Reverse(times[i]), i));
@@ -962,23 +993,7 @@ pub(crate) fn generation_matching(
     let index = levels.partition_point(|&limit| assign(limit).is_none());
     let limit = *levels.get(index)?;
     let selected = assign(limit)?;
-    let mut transfers = Vec::new();
-    let mut total = 0u128;
-    let mut peak = 0;
-    let mut untouched = 0;
-    let mut busy = vec![false; n];
-    for i in order {
-        if let Some((time, wire, j, rows)) = selected[i] {
-            transfers.push((i, j, rows));
-            busy[j] = true;
-            total = total.checked_add(wire)?;
-            peak = peak.max(time.checked_sub(wire)?);
-        } else if !busy[i] {
-            untouched = untouched.max(times[i]);
-        }
-    }
-    let estimate = untouched.max(peak.checked_add(total)?);
-    (estimate < incumbent).then_some((estimate, transfers))
+    Some((limit, order.into_iter().filter_map(|i| selected[i].map(|edge| (i, edge))).collect()))
 }
 
 #[cfg(test)]

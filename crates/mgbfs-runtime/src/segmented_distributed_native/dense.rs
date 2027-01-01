@@ -137,7 +137,7 @@ impl OwnerMigrations {
     pub(super) fn report(&self, report: &mut serde_json::Value, enabled: bool, map: &[u32]) {
         if let Some(status) = self.joint_status {
             report["dense_joint_adaptation_status"] = status.into();
-            report["dense_joint_adaptation_model"] = "one-layer-whole-owner-heuristic-v1".into();
+            report["dense_joint_adaptation_model"] = "one-layer-whole-owner-bottleneck-bound-v2".into();
             report["dense_joint_adaptation_depth"] = serde_json::json!(self.joint_decision_depth);
             report["dense_joint_delegation_max_model_saving_ns"] =
                 serde_json::json!(self.joint_delegation_saving_ns);
@@ -2531,7 +2531,7 @@ impl SegmentedDistributedBfs {
                 .is_some_and(|staging| staging.owner_cutover_ready());
             let saving = ready
                 .then(|| {
-                    self.fixed_visited_delegation_saving(
+                    self.fixed_visited_delegation_saving_upper_bound(
                         &self.dense_owner_previous_counts,
                         &self.dense_owner_migrations.joint_rates,
                     )

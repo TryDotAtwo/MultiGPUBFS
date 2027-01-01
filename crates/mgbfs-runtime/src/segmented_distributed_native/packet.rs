@@ -655,6 +655,61 @@ fn generation_transfer_forecast_mode(
     generation_transfer_forecast_budgeted(counts,measured_rates,peers,link_cost,serialized,None)
 }
 
+fn generation_helper_rates(measured_rates: &[u32], peers: &[GenerationPeer]) -> Vec<u64> {
+    let mut slowest = 0u64;
+    let mut slowest_normalized = 0u64;
+    for (&rate, peer) in measured_rates.iter().zip(peers) {
+        let rate = u64::from(rate);
+        slowest = slowest.max(rate);
+        slowest_normalized = slowest_normalized.max(rate * u64::from(peer.lanes));
+    }
+    measured_rates
+        .iter()
+        .zip(peers)
+        .map(|(&rate, peer)| {
+            let rate = u64::from(rate);
+            if rate == 0 && peer.lanes != 0 {
+                // The rank has no local frontier sample yet. Use pessimistic
+                // measured latency, scaled down only in capacity on smaller GPUs.
+                slowest.max(slowest_normalized.div_ceil(u64::from(peer.lanes)))
+            } else {
+                rate
+            }
+        })
+        .collect()
+}
+
+/// Upper bound on all legal disjoint leases' saving, even if the exact
+/// serialized solver was never run or exhausted its budget. Known pair
+/// prices are retained; unknown link prices are relaxed to zero, never
+/// mistaken for evidence that delegation cannot help.
+fn generation_transfer_saving_upper_bound(
+    counts: &[u64],
+    rates: &[u32],
+    peers: &[GenerationPeer],
+    link: impl Fn(usize, usize) -> Option<(u64, u64)>,
+) -> Option<u128> {
+    if counts.len() != rates.len() || counts.len() != peers.len()
+        || counts.iter().zip(rates).any(|(&rows, &rate)| rows != 0 && rate == 0) {
+        return None;
+    }
+    let times: Vec<_> = counts.iter().zip(rates)
+        .map(|(&rows, &rate)| u128::from(rows) * u128::from(rate)).collect();
+    let baseline = times.iter().copied().max().unwrap_or(0);
+    let helper = generation_helper_rates(rates, peers);
+    let best = crate::segmented_strategy::generation_bottleneck_matching(
+        &times, baseline, |i, j| {
+            let capacity = u64::from(peers[i].rows.min(peers[j].rows))
+                .min(counts[i].saturating_sub(1));
+            if capacity == 0 || helper[j] == 0 || times[j] >= times[i] { return None; }
+            let (startup, row) = link(i, j).unwrap_or((0, 0));
+            crate::segmented_strategy::generation_transfer_rows(
+                counts[i], u64::from(rates[i]), times[j], helper[j], startup, row, capacity,
+            ).map(|(time, wire, rows)| (time, wire, rows as u32))
+        }).map_or(baseline, |(lower, _)| lower);
+    Some(baseline - best)
+}
+
 fn generation_transfer_forecast_budgeted(
     counts:&[u64],measured_rates:&[u32],peers:&[GenerationPeer],
     link_cost:impl Fn(usize,usize)->Option<(u64,u64)>,
@@ -685,27 +740,7 @@ fn generation_transfer_forecast_budgeted(
             exact_search_calls:0,exact_search_work_units:0,exact_search_budget:0,exact_search_optimal:false,
         });
     }
-    let mut slowest = 0u64;
-    let mut slowest_normalized = 0u64;
-    for (&rate, peer) in measured_rates.iter().zip(peers) {
-        let rate = u64::from(rate);
-        slowest = slowest.max(rate);
-        slowest_normalized = slowest_normalized.max(rate * u64::from(peer.lanes));
-    }
-    let helper_rate: Vec<_> = measured_rates
-        .iter()
-        .zip(peers)
-        .map(|(&rate, peer)| {
-            let rate = u64::from(rate);
-            if rate == 0 && peer.lanes != 0 {
-                // The rank has no local frontier sample yet. Use pessimistic
-                // measured latency, scaled down only in capacity on smaller GPUs.
-                slowest.max(slowest_normalized.div_ceil(u64::from(peer.lanes)))
-            } else {
-                rate
-            }
-        })
-        .collect();
+    let helper_rate = generation_helper_rates(measured_rates, peers);
     use crate::segmented_strategy::generation_serialized::{self, Lease};
     // All challengers use precisely the same already acquired quote. Cache
     // both successful and absent ordered links within this boundary decision.
@@ -939,6 +974,74 @@ fn generation_serialized_protocol_improves_global_wire_not_pair_time() {
     assert_eq!(new.estimated,750);
     assert_eq!(new.transfers,vec![GenerationTransfer{source:0,helper:2,rows:50},
                                   GenerationTransfer{source:1,helper:3,rows:40}]);
+}
+
+#[cfg(test)]
+#[test]
+fn generation_owner_alternative_bottleneck_is_not_a_feasible_plan_saving() {
+    let peers = [GenerationPeer{rows:99, lanes:1};4];
+    let counts = [100,90,0,0];
+    let rates = [10,10,10,1];
+    let quote = |i,j| match (i,j) {
+        (0,2) => Some((0,1)), (1,3) => Some((0,5)),
+        _ => Some((1000,100)),
+    };
+    let old = generation_transfer_forecast_mode(&counts,&rates,&peers,quote,false).unwrap();
+    let new = generation_transfer_forecast_mode(&counts,&rates,&peers,quote,true).unwrap();
+    let bound = generation_transfer_saving_upper_bound(&counts,&rates,&peers,quote).unwrap();
+    assert_eq!(old.baseline-old.estimated,100);
+    assert_eq!(new.baseline-new.estimated,250);
+    assert_eq!(bound,450);
+    // An unknown link may be free; it cannot justify a more aggressive move.
+    let absent = generation_transfer_saving_upper_bound(&counts,&rates,&peers,|i,j|
+        if (i,j)==(0,3) { None } else { quote(i,j) }).unwrap();
+    assert!(absent >= bound);
+    // Two equally slow mandatory donors compete for one available helper.
+    // Independent per-rank minima would credit an impossible reduction.
+    let peers = [GenerationPeer{rows:20, lanes:1};3];
+    assert_eq!(generation_transfer_saving_upper_bound(&[10,10,0],&[10,10,1],&peers,
+        |_,_| Some((0,0))), Some(0));
+}
+
+#[cfg(test)]
+#[test]
+fn generation_owner_bottleneck_matches_independent_disjoint_enumeration() {
+    fn enumerate(times:&[u128], counts:&[u64], rates:&[u32], peers:&[GenerationPeer],
+        links:&[Option<(u64,u64)>], mask:u32) -> u128 {
+        let n=times.len();
+        let Some(i)=(0..n).find(|&i|mask&(1<<i)==0) else {return 0};
+        let rest=mask|(1<<i);
+        let mut best=times[i].max(enumerate(times,counts,rates,peers,links,rest));
+        for j in 0..n {
+            if rest&(1<<j)!=0 {continue;}
+            let tail=enumerate(times,counts,rates,peers,links,rest|(1<<j));
+            // Enumerate either direction and all integral row counts.
+            for (d,h) in [(i,j),(j,i)] {
+                let (startup,slope)=links[d*n+h].unwrap_or((0,0));
+                let cap=u64::from(peers[d].rows.min(peers[h].rows)).min(counts[d].saturating_sub(1));
+                for x in 1..=cap {
+                    let p=(u128::from(counts[d]-x)*u128::from(rates[d]))
+                        .max(times[h]+u128::from(x)*u128::from(rates[h]))
+                        +u128::from(startup)+u128::from(x)*u128::from(slope);
+                    best=best.min(tail.max(p));
+                }
+            }
+        }
+        best
+    }
+    let mut seed=173u64;
+    let mut rng=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed>>32};
+    for n in 2..=5 {
+        for _ in 0..100 {
+            let counts:Vec<_>=(0..n).map(|_|rng()%9).collect();
+            let rates:Vec<_>=(0..n).map(|_|1+(rng()%8) as u32).collect();
+            let peers:Vec<_>=(0..n).map(|_|GenerationPeer{rows:(rng()%9) as u32,lanes:1}).collect();
+            let links:Vec<_>=(0..n*n).map(|_|(rng()%3!=0).then(||(rng()%8,rng()%8))).collect();
+            let times:Vec<_>=counts.iter().zip(&rates).map(|(&c,&r)|u128::from(c)*u128::from(r)).collect();
+            let expected=times.iter().copied().max().unwrap()-enumerate(&times,&counts,&rates,&peers,&links,0);
+            assert_eq!(generation_transfer_saving_upper_bound(&counts,&rates,&peers,|i,j|links[i*n+j]),Some(expected));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3849,7 +3952,7 @@ impl SegmentedDistributedBfs {
         })
     }
 
-    pub(super) fn fixed_visited_delegation_saving(
+    pub(super) fn fixed_visited_delegation_saving_upper_bound(
         &self,
         previous_counts: &[u64],
         recent_rates: &[Vec<u32>; 2],
@@ -3865,37 +3968,16 @@ impl SegmentedDistributedBfs {
             .saturating_add(packet.wire_payload_bytes) as u64;
         let pinned = generation_link_cost();
         let mut ceiling = 0;
-        let mode=generation_serialized_mode().ok()?;
         for counts in [self.counts.as_slice(), previous_counts] {
             for rates in recent_rates {
-                let missing_link = std::cell::Cell::new(false);
-                let forecast = generation_transfer_forecast_budgeted(
-                    counts,
-                    rates,
-                    &staging.peers,
-                    |source, helper| {
-                        let cost = pinned.or_else(|| {
-                            staging.automatic_link_cost(
-                                self.depth,
-                                source,
-                                helper,
-                                row_bytes,
-                                candidate_bytes,
-                            )
-                        });
-                        if cost.is_none() {
-                            missing_link.set(true);
-                        }
-                        cost
+                let bound = generation_transfer_saving_upper_bound(
+                    counts, rates, &staging.peers, |source, helper| {
+                        pinned.or_else(|| staging.automatic_link_cost(
+                            self.depth, source, helper, row_bytes, candidate_bytes,
+                        ))
                     },
-                    mode!=0, if mode==2{staging.search_price}else{None},
                 )?;
-                // An absent link observation is not evidence that delegation
-                // loses. Keep the existing fixed-owner path in that case.
-                if missing_link.get() {
-                    return None;
-                }
-                ceiling = ceiling.max(forecast.baseline.saturating_sub(forecast.estimated));
+                ceiling = ceiling.max(bound);
             }
         }
         Some(ceiling)

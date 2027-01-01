@@ -1750,6 +1750,10 @@ impl SegmentedDistributedBfs {
             descriptor["dense_owner_link_ns"] = serde_json::json!(dense::owner_swap_link_cost());
             descriptor["dense_owner_adapt"] = serde_json::json!(dense::adaptive_owner_swap());
             if dense::adaptive_owner_swap() {
+                if generation_transfer_rows != 0 {
+                    descriptor["dense_joint_adaptation_model"] =
+                        "one-layer-whole-owner-bottleneck-bound-v2".into();
+                }
                 descriptor["dense_owner_pipeline_policy"] = dense::owner_pipeline_policy().into();
                 descriptor["dense_owner_pipeline_gather"] =
                     dense::owner_boundary_gather().is_some().into();

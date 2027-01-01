@@ -2519,7 +2519,8 @@ def _dense_joint_evidence(report, domain, *, active):
               "dense_joint_adaptation_depth", "dense_joint_delegation_max_model_saving_ns")
     policy = {field: ranks[0].get(field) for field in fields}
     depth, saving = policy[fields[2]], policy[fields[3]]
-    if (policy[fields[0]] != "one-layer-whole-owner-heuristic-v1"
+    if (policy[fields[0]] not in {"one-layer-whole-owner-heuristic-v1",
+                                "one-layer-whole-owner-bottleneck-bound-v2"}
             or policy[fields[1]] not in {"FIXED_VISITED_RETAINED", "OWNER_MIGRATION_SELECTED",
                                         "OWNER_MIGRATION_MEMORY_REFUSED"}
             or type(depth) is not int or not 0 < depth < len(report["layer_sizes"])
@@ -3744,6 +3745,8 @@ def confirms_execution(selection, report):
                    and generation_receipt.get("cost_model","route-locality-v2")==comparison.get("generation_cost_model","route-locality-v2") and comparison.get("control") == DENSE_DIRECT_JOINT_CONTROL
                    and comparison.get("scalar_control") == DENSE_DIRECT_OWNER_CONTROL
                    and observed is not None and observed[0] == selection.get("selected_dense_joint_shape")
+                   and observed[1].get("dense_joint_adaptation_model") == (
+                       comparison.get("policy") or {}).get("dense_joint_adaptation_model")
                    and _generation_parent_overlap(report) is comparison.get("parent_overlap")
                    and depths is not None and pairs is not None and transfers is not None)
         if matched:
