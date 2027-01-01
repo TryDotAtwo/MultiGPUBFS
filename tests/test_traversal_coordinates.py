@@ -407,3 +407,37 @@ def test_exchange_classes_large_connected_orbit():
                     for z in range(left[3]+1):
                         expected += 0 <= 20-x-y-z <= left[1]
     assert sum(map(len, plan.components[0].plan.layers)) == expected
+
+
+def test_exchange_projection_bound_respects_unbalanced_margins():
+    from multigpubfs.workload_geometry import _exchange_projection_bound
+
+    # Exact enumeration of projected histograms with uneven caps.
+    from itertools import product
+    for caps in ((1, 2, 5), (3, 3, 3, 1), (1, 1, 1, 1, 8)):
+        counts = [0] * (sum(caps) + 1)
+        for row in product(*(range(c+1) for c in caps)):
+            counts[sum(row)] += 1
+        for k, count in enumerate(counts):
+            assert 1 <= _exchange_projection_bound((k, sum(caps)-k), caps) <= count
+
+    # The raw group-order bound rounds to one here.
+    widths = (40,) * 12
+    assert _exchange_projection_bound((240, 240), widths) == (41**12 + 480) // 481
+
+
+def test_exchange_table_declines_before_expansion(monkeypatch):
+    from multigpubfs import workload_geometry as geometry
+
+    # Four independent twin classes joined along a path. Binary
+    # projection proves at least ceil(5**4 / 17) distinct rows.
+    seed = (0, 1, 0, 1) * 4
+    moves = []
+    for i in range(len(seed)):
+        for j in range(i):
+            if abs(i % 4 - j % 4) == 1:
+                move = list(range(len(seed)))
+                move[i], move[j] = j, i
+                moves.append((tuple(move), len(moves)))
+    monkeypatch.setattr(geometry, "LocalTable", lambda *a, **kw: pytest.fail("started BFS"))
+    assert geometry._ExchangeClasses.compile(seed, moves, 36, None) is None

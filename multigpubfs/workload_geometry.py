@@ -2593,6 +2593,35 @@ class _IndependentProductLayers(_IndependentProductPaths):
         yield from _rows(visit(0, depth))
 
 
+def _exchange_projection_bound(margins, capacities, check=None):
+    """Lower bound on nonnegative integer tables with these margins.
+
+    Merge rows into two bins. Every binary allocation across columns
+    lifts: distribute each bin's column totals among its original rows
+    greedily, since there are no forbidden cells. Truncate capacities
+    to twice the smaller bin and put all surplus in the larger one.
+    The central coefficient of prod(1 + ... + x**cap) is maximal
+    (convolution of symmetric unimodal sequences), hence at least
+    the average. No table enumeration or probability model is needed.
+    """
+    bins = [0, 0]
+    for size in sorted(margins, reverse=True):
+        if check:
+            check()
+        bins[0 if bins[0] <= bins[1] else 1] += size
+    degree = remaining = 2 * min(bins)
+    choices = 1
+    # Equalize retained capacities subject to their original bounds.
+    # Moving one unit from b to a increases (a+1)(b+1) if b > a+1.
+    for count, cap in zip(range(len(capacities), 0, -1), sorted(capacities)):
+        if check:
+            check()
+        used = min(cap, remaining // count)
+        choices *= used + 1
+        remaining -= used
+    return (choices + degree) // (degree + 1)
+
+
 @dataclass(frozen=True)
 class _ExchangeClasses:
     """Root stabilizer quotient for connected swaps with optional directed moves.
@@ -2682,9 +2711,16 @@ class _ExchangeClasses:
                         for j in row if owner[i] < owner[j]})
         # Connected swaps generate the full multiset orbit. No fiber
         # contains more than the size of the acting stabilizer subgroup.
-        domain = multiset_domain(Counter(seed).values(), check=check)
-        bound = prod(factorial(len(group)) for group in groups)
-        minimum = (domain + bound - 1) // bound
+        symbols = tuple(Counter(seed).values())
+        widths = tuple(map(len, groups))
+        domain = multiset_domain(symbols, check=check)
+        # Each orbit is exactly a class-by-symbol contingency table.
+        # Transposition of this table preserves its number of solutions.
+        # Both orientations therefore give valid independent lower bounds.
+        bound = prod(map(factorial, widths))
+        minimum = max((domain + bound - 1) // bound,
+                      _exchange_projection_bound(symbols, widths, check),
+                      _exchange_projection_bound(widths, symbols, check))
         if minimum > limit:
             return None
         table = LocalTable(check, total=minimum)
