@@ -48,7 +48,7 @@ class TreeFrame:
         from .workload_geometry import (IndependentPermutationLayers, StarTranspositionLayers,
                                         TranspositionPathLayers)
 
-        action = graph.action
+        action = graph._data["action"]
         if action["kind"] != "matrix":
             return None
         tick = check if check is not None else lambda: None

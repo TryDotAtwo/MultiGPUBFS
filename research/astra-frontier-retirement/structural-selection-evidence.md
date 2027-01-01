@@ -1,0 +1,22 @@
+# Structural portfolio cost receipts and safe replay
+
+The regular analytic traversal records actual elapsed time, candidate stage, physical/projected scope, certificate outcome, and the total portfolio time in its existing session-policy receipt. NO_CERTIFICATE is not a proof of impossibility; an optional local deferral no longer abandons the entire independent portfolio, while the global caller deadline still ends it. A completed certificate, including its backend/domain, records evidence without repeating any computation. The receipts bind to the exact graph and output contract already recorded by the traversal.
+
+A session remembers one previously certified compiler for the exact semantic graph digest and archive contract. On a matching subsequent call it is tried first; every original candidate remains available if that attempt fails. This stores only a stage identifier, not a potentially unbounded host table, does not trust old resource admission, and never transfers latency to a different graph or device. The exact proof is done anew. The cache is reset on closing the session; explicit native options still override analytic selection. Cold calls retain the inherited order until there is evidence for a different choice. This is exact evidence reuse, not an assertion of globally optimal or calibrated Bayesian cold scheduling.
+
+Within one analytic call the cyclic and modular-product candidates reuse the identical completed physical matrix-phase certificate, including a complete negative result; exceptions/partial computations never become negative cache entries. It is bound to the source action and start. Audited internal read-only matrix structural consumers borrow the original private action instead of repeatedly deep-copying it; public defensive copies and actual graph immutability are unchanged.
+
+## Observed evidence
+The ordinary 20-coordinate binary graph (1,048,575 states, 39 representatives) was executed twice in one remote CPU session. Cold proof cascade: 2.339 seconds complete API (2.306 structural), with nine unsuccessful earlier candidate probes; successful row normalizer stage 0.547 seconds. Exact-request replay retried only the row normalizer, reverified all layer counts and returned in 0.548 seconds complete API (0.534 structural). This is a single observed 4.27x full-call ratio on the same CPU, not a physical GPU benchmark or a universal rate. On an earlier 12-coordinate ternary experiment, the repeat had fewer candidates but was slower because its actual successful stage time varied; lower candidate count alone does not prove lower wall time.
+
+Tests: 87 passed in the focused cloud CPU suite (new receipts, archive, exact prior winner refusal/fallback, proof-local deferral/global expiry, interrupted vs finished phase memo, all earlier structural controls and traversal coordinates). A second suite reported 12 passed, 1 skipped. Total 99 passed, 1 skipped across those commands, not the entire repository CI. No GPU rental.
+
+## Next mathematical step for cold acquisition
+
+For two independent optional proofs A,B, conditional on a fixed lawful prefix and common compatible resources, let C_A,C_B be their complete incremental costs, S_A,S_B indicators of producing the required certificate. Under order-invariant costs/observations and a common continuation when neither succeeds,
+
+  E[T_AB - T_BA] = E[S_B C_A - S_A C_B].
+
+No independence assumption between outcome and cost is used. A Bayesian bootstrap over genuinely paired observations can estimate this with joint weights. Sequential receipts are censored: a first success hides the other candidate. Do not treat unobserved outcomes as failure, nor substitute a noncomparable cost. Use bounds only if a real caller lease bounds the missing incremental cost and the unchanged dependency/pressure conditions are verified. When paired evidence is insufficient, keep alternatives and do not manufacture odds. Shared phase work and stateful caches break the order-invariance premise and must be charged jointly or treated as dependent. This is a decision-theoretic starting point, not a claimed measured cold policy.
+
+Next investigate exact reusable pre-admission certificates and a joint, costed structural candidate portfolio without shuffling graphs by identity. Continue arbitrary root-compatible matrix symmetries and directed credit retirement if they offer a larger verified step.

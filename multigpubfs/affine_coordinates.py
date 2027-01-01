@@ -474,7 +474,7 @@ def _matrix_field(graph, budget, maximum_dimension):
     """Validate the actual action arithmetic before any matrix representation."""
     from .graph_definition import I64_MAX
 
-    action, start = graph.action, tuple(graph.start)
+    action, start = graph._data["action"], tuple(graph.start)
     if action["kind"] != "matrix":
         return None
     prime = action["generators"][0]["modulo"]

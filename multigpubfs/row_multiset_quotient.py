@@ -178,7 +178,7 @@ class RowMultisetLayers:
     @optional_proof
     def compile(cls, graph, check, *, limit=None, reachable_lower=1):
         tick = check if check is not None else lambda: None
-        action = graph.action
+        action = graph._data["action"]
         n = action["degree"] if action["kind"] == "permutation" else action["rows"]
         width = 1 if action["kind"] == "permutation" else action["cols"]
         start = tuple(graph.start)

@@ -956,7 +956,7 @@ class XorOrbit:
         from .workload_geometry import _INDEPENDENT_MAX_WIDTH, _INDEPENDENT_SCAN_WORK
 
         width = graph.state_elements
-        action = graph.action
+        action = graph._data["action"]
         if action["kind"] != "matrix" or width > _INDEPENDENT_MAX_WIDTH:
             return None
         start = tuple(graph.start)

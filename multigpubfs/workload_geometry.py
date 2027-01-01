@@ -3508,15 +3508,15 @@ class CyclicTranslationLayers:
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, *, check=None, _budget=None):
+    def compile(cls, graph, *, check=None, _budget=None, _phase_memo=None):
         width = graph.state_elements
-        action = graph.action
+        action = graph._data["action"]
         start = tuple(graph.start)
         matrix = action["kind"] == "matrix"
         if action["kind"] == "permutation":
             phases = _cyclic_phase_actions(start, action["generators"], check)
         elif matrix and not cls._prime_only:
-            phases = _matrix_translation_phases(start, action, check)
+            phases = _matrix_translation_certificate(start, action, check, _phase_memo)
         else:
             return None
         if phases is None:
@@ -3740,14 +3740,14 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, *, check=None):
+    def compile(cls, graph, *, check=None, _phase_memo=None):
         width = graph.state_elements
-        action = graph.action
+        action = graph._data["action"]
         if action["kind"] != "matrix" or action["generators"][0]["modulo"] <= 2:
             return None
         modulus = action["generators"][0]["modulo"]
         start = tuple(graph.start)
-        phases = _matrix_translation_phases(start, action, check)
+        phases = _matrix_translation_certificate(start, action, check, _phase_memo)
         if phases is None:
             return None
         cycles, vectors = phases
@@ -3881,7 +3881,7 @@ class MatrixRowCoordinates:
     def compile(cls, graph, *, check=None, evidence=None):
         from .graph_definition import GraphDefinition, I64_MAX
 
-        action = graph.action
+        action = graph._data["action"]
         if action["kind"] != "matrix":
             return None
         n, cols = action["rows"], action["cols"]
@@ -3966,7 +3966,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
     @optional_proof
     def compile(cls, graph, *, check=None, traversal=False):
         width = graph.state_elements
-        action = graph.action
+        action = graph._data["action"]
         if action["kind"] != "matrix":
             return None
         generators = action["generators"]
@@ -4452,6 +4452,20 @@ def _cyclic_phase_actions(start, generators, check):
             vectors[label].append(shift % period)
         cycles.append((tuple(positions), rotations))
     return tuple(cycles), tuple(map(tuple, vectors))
+
+
+def _matrix_translation_certificate(start, action, check, memo):
+    """Reuse only a finished physical phase proof in one analytic call."""
+    if memo is None:
+        return _matrix_translation_phases(start, action, check)
+    # Bind even an accidentally reused memo to the exact physical action
+    # object and root. A partial or interrupted result is never stored.
+    entry = memo.get("matrix_translation_phases")
+    if entry is None or entry[0] is not action or entry[1] != start:
+        result = _matrix_translation_phases(start, action, check)
+        memo["matrix_translation_phases"] = action, start, result
+        return result
+    return entry[2]
 
 
 def _matrix_translation_phases(start, action, check):
