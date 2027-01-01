@@ -92,6 +92,7 @@ def test_interrupted_group_search_uses_certified_subgroup_only(monkeypatch):
 
     class Interrupted:
         permutation_upper=6
+        rows=3
         tested=2
         def __init__(self,*args): pass
         def __iter__(self):

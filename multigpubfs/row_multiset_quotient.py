@@ -151,6 +151,9 @@ class RowMultisetLayers:
     operator_grouping_seconds: float = 0.0
     operator_map_count: int = 0
     operator_decisions: tuple = ()
+    block_cosets: object = None
+    coset_active_from: int | None = None
+    coset_receipt: dict | None = None
 
     backend = "analytic_root_row_multiset"
 
@@ -164,11 +167,14 @@ class RowMultisetLayers:
     def iter_layer_states(self, depth):
         if 0 <= depth < len(self.layers):
             for representative in self.layers[depth]:
-                yield from _lifts(representative, self.blocks)
+                if self.block_cosets is not None and depth >= self.coset_active_from:
+                    yield from self.block_cosets.lifts(representative)
+                else:
+                    yield from _lifts(representative, self.blocks)
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, check, *, limit=None, reachable_lower=1, operator_orbits=True):
+    def compile(cls, graph, check, *, limit=None, reachable_lower=1, operator_orbits=True, block_extensions=True):
         tick = check if check is not None else lambda: None
         action = graph._data["action"]
         n = action["degree"] if action["kind"] == "permutation" else action["rows"]
@@ -216,9 +222,43 @@ class RowMultisetLayers:
         if group_order == 1:
             return None
         lower = (reachable_lower-1)//group_order + 1
+        extension=None
+        active_from=None
+        coset_receipt={"decision":"disabled" if not block_extensions else "no_certificate"}
+        if block_extensions:
+            from .block_normalizer_extension import discover_block_cosets
+            began=perf_counter()
+            try:
+                extension=discover_block_cosets(root,blocks,moves,action["kind"],check)
+            except (ProofUnavailable,MemoryError):
+                coset_receipt["decision"]="discovery_deferred"
+            coset_receipt["discovery_seconds"]=perf_counter()-began
+        if extension is not None:
+            coset_receipt.update(order=extension.order,full=extension.full,
+                                 search_tested=extension.tested,decision="pending")
         if lower > limit:
-            return None
+            # Capacity is a separate objective from runtime. A larger
+            # proved group weakens the necessary representative lower
+            # bound; it does not prove the entire traversal fits.
+            if extension is None:
+                return None
+            lower=(reachable_lower-1)//(group_order*extension.order)+1
+            if lower>limit:
+                return None
+            active_from=0
+            coset_receipt["decision"]="capacity"
+
         upper = _quotient_upper(alphabet, blocks, limit, tick)
+        if upper>limit and extension is not None and (action["kind"]=="permutation" or alphabet<=limit):
+            # A truncated power sentinel is not an actual alphabet size.
+            extended_upper=extension.ambient_upper(alphabet,limit,tick)
+            coset_receipt["extended_ambient_upper"]=extended_upper
+            if extended_upper<=limit:
+                active_from=0
+                lower=(reachable_lower-1)//(group_order*extension.order)+1
+                upper=extended_upper
+                coset_receipt["decision"]="capacity"
+                coset_receipt["activated_depth"]=0
         # No unbounded speculative host traversal in a cold unlimited call.
         # A fitting proved finite upper bound is different from an unknown
         # orbit; the latter needs the caller lease or measured continuation.
@@ -272,39 +312,114 @@ class RowMultisetLayers:
         table = LocalTable(check, total=lower)
         table.storage.fits(lower*table.storage.tuple_bytes(n))
         seed = _canonical(root, blocks)
+        if active_from == 0:
+            seed=extension.canonical(seed,tick)[0]
         layers, sizes, seen = [(seed,)], [], {seed}
         try:
             dispatch = StabilizerDispatch(stabilizer,check) if stabilizer is not None else None
         except (ProofUnavailable,MemoryError):
             dispatch = None
         applications = direct_equivalent = 0
+        extra_rate=None
+        factors={seed:1} if active_from is not None else {}
         while True:
             following, count = [], 0
+            following_factors={}
+            layer_started=perf_counter()
+            before_applications=applications
             for rows in layers[-1]:
                 tick()
-                count += _multiplicity(rows, blocks, tick)
+                multiplicity=_multiplicity(rows, blocks, tick)
+                if active_from is not None:
+                    multiplicity*=factors[rows]
+                count += multiplicity
                 labels = dispatch.choose(rows) if dispatch is not None else range(len(moves))
                 direct_equivalent += len(moves)
                 applications += len(labels)
                 entered = perf_counter() if dispatch is not None else None
                 for child in successors(rows,labels):
                     key = _canonical(child, blocks)
+                    factor=1
+                    if active_from is not None:
+                        key,factor=extension.canonical(key,tick)
                     if key not in seen:
                         if len(seen) >= limit:
                             raise ProofUnavailable("ROW_MULTISET_TABLE_FULL")
                         table.add(key, *key)
                         seen.add(key)
                         following.append(key)
+                        if active_from is not None:
+                            following_factors[key]=factor
                 if dispatch is not None:
                     dispatch.observe(len(labels),perf_counter()-entered)
             sizes.append(count)
             table.advance(seen, len(layers[-1]))
             if not following:
                 break
+            if extension is not None and active_from is None:
+                # Conditional price estimate at an actual completed layer:
+                # one expansion batch per source representative. The next
+                # layer can eliminate no more than floor((1-1/|L|)*N)
+                # of its K representatives, so avoid repeatedly sampling
+                # when even that benefit cannot pay observed conversion.
+                elapsed=perf_counter()-layer_started
+                per_rep=elapsed/len(layers[-1])
+                labels_per_rep=(applications-before_applications)/len(layers[-1])
+                nnext=len(following)
+                upper_saved=nnext-(nnext+extension.order-1)//extension.order
+                prior=len(seen)-nnext
+                if upper_saved and (extra_rate is None or
+                        upper_saved*per_rep>extra_rate*(prior+nnext)):
+                    started=perf_counter()
+                    try:
+                        table.storage.refresh()
+                        table.storage.fits(nnext*(table.storage.tuple_bytes(n)+n*table.storage.tuple_bytes(width)))
+                        trial={key:extension.canonical(key,tick) for key in following}
+                        extra=perf_counter()-started
+                        extra_rate=extra/nnext
+                        merged_factors=dict(trial.values())
+                        merged=tuple(merged_factors)
+                        saved=nnext-len(merged)
+                        # The completed probe is sunk. Account for old
+                        # visited-key conversion and added canonicalization
+                        # on the next expansion, using observed prices only.
+                        base_price=nnext*per_rep
+                        new_price=(len(merged)*(per_rep+labels_per_rep*extra_rate)
+                                   +prior*extra_rate)
+                        coset_receipt.update(decision="price_deferred",base_frontier=nnext,
+                                             extended_frontier=len(merged),probe_seconds=extra,
+                                             observed_rep_seconds=per_rep,
+                                             estimated_base_seconds=base_price,
+                                             estimated_extension_seconds=new_price)
+                        if saved and new_price<base_price:
+                            # Need both old and new seen sets during the
+                            # atomic conversion; no mutation of the old set
+                            # before complete verification of the new keys.
+                            table.storage.refresh()
+                            table.storage.fits(len(seen)*(table.storage.tuple_bytes(n)
+                                               +sum(table.storage.tuple_bytes(width) for _ in range(n))))
+                            new_seen=set()
+                            for key in seen:
+                                tick()
+                                new_seen.add(trial[key][0] if key in trial else extension.canonical(key,tick)[0])
+                            merged_list=list(merged)
+                            new_table=LocalTable(check,total=0)
+                            new_table.done=len(new_seen)-len(merged_list)
+                            seen,following,table=new_seen,merged_list,new_table
+                            following_factors=merged_factors
+                            active_from=len(layers)
+                            coset_receipt["decision"]="observed_price"
+                            coset_receipt["activated_depth"]=active_from
+                    except (ProofUnavailable,MemoryError):
+                        coset_receipt["decision"]="conversion_deferred"
+                else:
+                    coset_receipt["decision"]="price_deferred"
             layers.append(tuple(following))
+            factors=following_factors
         if sum(sizes) < reachable_lower:
             raise RuntimeError("ROW_MULTISET_ORBIT_MISMATCH")
         return cls(blocks,tuple(layers),tuple(sizes),applications,direct_equivalent,
                    dispatch.group_seconds if dispatch is not None else 0.0,
                    len(stabilizer.anchor_maps) if stabilizer is not None else 0,
-                   tuple(sorted(dispatch.decisions.items())) if dispatch is not None else ())
+                   tuple(sorted(dispatch.decisions.items())) if dispatch is not None else (),
+                   extension if active_from is not None else None,active_from,coset_receipt)

@@ -30,6 +30,59 @@ def _powers(p):
         current=tuple(p[i] for i in current)
 
 
+
+def select_position_group(search,storage,limit,check):
+    """Exhaust an admitted search or return a whole certified cyclic subgroup."""
+    tick=check if check is not None else lambda:None
+    leased=(getattr(check,"remaining_seconds",None) is not None or
+            getattr(check,"continuation",None) is not None)
+    full=search.permutation_upper<=limit
+    if not full and not leased:
+        raise ProofUnavailable("MATRIX_NORMALIZER_SEARCH_LEASE")
+    identity=tuple(range(search.rows))
+    positions=[]
+    storage.refresh()
+    if full:
+        try:
+            for p in search:
+                storage.retain(getsizeof(p)+sum(map(getsizeof,p)))
+                positions.append(p)
+        except ProofUnavailable as exc:
+            # Incomplete verified results are not a group. Preserve a
+            # cyclic subgroup only if it can independently be admitted.
+            full=False
+            generator=next((p for p in positions if p!=identity and _permutation_order(p)<=limit),None)
+            positions=[]
+            storage.refresh()
+            if generator is None:
+                raise exc
+            else:
+                for q in _powers(generator):
+                    tick()
+                    storage.retain(getsizeof(q)+sum(map(getsizeof,q)))
+                    positions.append(q)
+        else:
+            full=search.completed
+    else:
+        # An incomplete enumeration is not a group. Accept only the
+        # whole cyclic subgroup of a certified nonidentity generator.
+        search.exhaustive=False
+        declined=False
+        for p in search:
+            if p==identity:
+                continue
+            degree=_permutation_order(p)
+            if degree<=limit:
+                for q in _powers(p):
+                    tick()
+                    storage.retain(getsizeof(q)+sum(map(getsizeof,q)))
+                    positions.append(q)
+                break
+            declined=True
+        if not positions and declined:
+            raise ProofUnavailable("MATRIX_NORMALIZER_SUBGROUP_STORAGE")
+    return tuple(positions),full
+
 def _action_map(root,n,m,moves,index,p,tick):
     # p maps output rows to old row indexes. For each target root
     # column find an old column with identical projected vector. Equal
@@ -168,53 +221,9 @@ class ExplicitCoordinateLayers:
         if storage.remaining is not None:
             limit=min(limit,storage.remaining//max(1,item))
         search=make_search()
-        full=search.permutation_upper<=limit
         leased=(getattr(check,"remaining_seconds",None) is not None or
                 getattr(check,"continuation",None) is not None)
-        if not full and not leased:
-            raise ProofUnavailable("MATRIX_NORMALIZER_SEARCH_LEASE")
-        identity=tuple(range(n))
-        positions=[]
-        storage.refresh()
-        if full:
-            try:
-                for p in search:
-                    storage.retain(getsizeof(p)+sum(map(getsizeof,p)))
-                    positions.append(p)
-            except ProofUnavailable as exc:
-                # Incomplete verified results are not a group. Preserve a
-                # cyclic subgroup only if it can independently be admitted.
-                full=False
-                generator=next((p for p in positions if p!=identity and _permutation_order(p)<=limit),None)
-                positions=[]
-                storage.refresh()
-                if generator is None:
-                    raise exc
-                else:
-                    for q in _powers(generator):
-                        tick()
-                        storage.retain(getsizeof(q)+sum(map(getsizeof,q)))
-                        positions.append(q)
-            else:
-                full=search.completed
-        else:
-            # An incomplete enumeration is not a group. Accept only the
-            # whole cyclic subgroup of a certified nonidentity generator.
-            search.exhaustive=False
-            declined=False
-            for p in search:
-                if p==identity:
-                    continue
-                degree=_permutation_order(p)
-                if degree<=limit:
-                    for q in _powers(p):
-                        tick()
-                        storage.retain(getsizeof(q)+sum(map(getsizeof,q)))
-                        positions.append(q)
-                    break
-                declined=True
-            if not positions and declined:
-                raise ProofUnavailable("MATRIX_NORMALIZER_SUBGROUP_STORAGE")
+        positions,full=select_position_group(search,storage,limit,check)
         if len(positions)<2:
             return None
         # Quotient work still needs its own finite capacity or lease.

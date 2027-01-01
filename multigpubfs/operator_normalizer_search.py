@@ -49,7 +49,7 @@ class CoordinateNormalizerSearch:
     directions of every edge to previous vertices. Palette identifiers
     are local, shared between reference and candidate; no hash-only match.
     """
-    def __init__(self, root, rows, columns, moves, check=None):
+    def __init__(self, root, rows, columns, moves, check=None, *, blocks=None):
         self.root,self.rows,self.columns=root,rows,columns
         self.moves=tuple(dict.fromkeys(moves))
         self.check=check
@@ -64,30 +64,60 @@ class CoordinateNormalizerSearch:
         vertices=tuple(range(rows))
         # Cheap necessary one-coordinate colors make ordering independent
         # of graph names, dimensions and hardware-specific policy.
+        self.anchor_depth=None
+        if blocks is None:
+            blocks=tuple((i,) for i in vertices)
+        else:
+            blocks=tuple(tuple(sorted(part)) for part in blocks)
+            if sorted(i for part in blocks for i in part)!=list(vertices) or any(not p for p in blocks):
+                raise ValueError("NORMALIZER_BLOCK_PARTITION")
+        # For a certified transposition-generated normal subgroup, any
+        # block bijection has a unique order-preserving coset representative.
+        # Restrict the search to these representatives, not all permutations
+        # of coordinates within every block.
         groups={}
-        for i in vertices:
+        self.owner={}
+        for part in blocks:
             self.tick()
-            key=self.vertex_key(i)
-            groups.setdefault(key,[]).append(i)
-        candidate_lists=[None]*rows
-        parts=tuple(tuple(v) for v in groups.values())
-        for part in parts:
+            key=self.vertex_key(part[0])
+            if any(self.vertex_key(i)!=key for i in part[1:]):
+                raise ValueError("NORMALIZER_BLOCK_INVARIANTS")
+            groups.setdefault((len(part),key),[]).append(part)
             for i in part:
-                candidate_lists[i]=part
+                self.owner[i]=part[0]
+        candidate_lists=[None]*rows
+        ordered=[]
+        anchor_depth=[]
+        choices=sorted(groups.values(),key=len)
+        for group in choices:
+            by_rank=tuple(tuple(part[r] for part in group) for r in range(len(group[0])))
+            for part in group:
+                anchor=len(ordered)
+                for i,valid in zip(part,by_rank):
+                    candidate_lists[i]=valid
+                    ordered.append(i)
+                    anchor_depth.append(anchor)
         self.candidates=tuple(candidate_lists)
-        self.order=tuple(sorted(vertices,key=lambda i:len(self.candidates[i])))
-        self.storage.retain(sum(getsizeof(x) for x in parts)+getsizeof(self.candidates))
-        # Each class's bijections are a safe explicit search upper bound.
-        self.permutation_upper=prod(factorial(len(part)) for part in parts)
+        self.order=tuple(ordered)
+        self.anchor_depth=tuple(anchor_depth)
+        self.storage.retain(sum(getsizeof(x) for x in set(self.candidates))+getsizeof(self.candidates)
+                            +getsizeof(self.order)+getsizeof(self.anchor_depth)+getsizeof(self.owner))
+        # A safe upper bound counts block assignments only.
+        self.permutation_upper=prod(factorial(len(group)) for group in groups.values())
+        self.steps=None
+
+    def _prepare(self):
+        if self.steps is not None:
+            return
+        columns=self.columns
         self.root_colors=(0,)*columns
         _,self.operator_colors,_=_palette(mod for mod,_ in self.moves)
-        self.steps=[]
+        self.storage.refresh()
+        steps=[]
         rc,oc=self.root_colors,self.operator_colors
         for i,vertex in enumerate(self.order):
             self.tick()
             prefix=self.order[:i]
-            # Reserve the tuple payload actually used by this level before
-            # creating it. No retained O(n^2) submatrix per operator.
             self.storage.fits(len(self.moves)*self.storage.tuple_bytes(2+2*i)
                               +columns*self.storage.tuple_bytes(2))
             rp,rc,rn=_palette(self.root_keys(rc,vertex))
@@ -95,7 +125,8 @@ class CoordinateNormalizerSearch:
             step=ProjectionStep(rp,ap,rn,an)
             self.storage.retain(sum(getsizeof(x)+sum(map(getsizeof,x)) for x in (rp,ap,rn,an))
                                 +getsizeof(step))
-            self.steps.append(step)
+            steps.append(step)
+        self.steps=steps
 
     def _price(self,depth,seconds,pending):
         # A complete enumeration must inspect these remaining siblings
@@ -124,6 +155,11 @@ class CoordinateNormalizerSearch:
         if not n:
             self.completed=True
             return
+        if self.permutation_upper==1:
+            self.completed=True
+            yield tuple(range(n))
+            return
+        self._prepare()
         prefix=[]
         used=set()
         stack=[[self.candidates[self.order[0]],0]]
@@ -145,9 +181,10 @@ class CoordinateNormalizerSearch:
                 continue
             j=choices[cursor]
             frame[1]+=1
-            if j in used:
-                continue
             d=len(prefix)
+            anchor=self.anchor_depth[d]
+            if j in used or (anchor!=d and self.owner[j]!=prefix[anchor]):
+                continue
             self.tested+=1
             step=self.steps[d]
             oldr,olda=colors[-1]
@@ -156,7 +193,8 @@ class CoordinateNormalizerSearch:
             oc=None if rc is None else _match(
                 self.operator_keys(olda,prefix,j),step.operator_palette,step.operator_counts)
             if self.exhaustive and (self.remaining is not None or self.continuation is not None):
-                pending=sum(v not in used for v in choices[frame[1]:])
+                pending=sum(v not in used and (anchor==d or self.owner[v]==prefix[anchor])
+                            for v in choices[frame[1]:])
                 self._price(d,perf_counter()-began,pending)
             if oc is None:
                 continue
@@ -198,12 +236,12 @@ class PermutationNormalizerSearch(CoordinateNormalizerSearch):
     Root columns are one-hot symbol membership; column permutations
     correspond to consistent symbol relabeling.
     """
-    def __init__(self,root,moves,check=None):
+    def __init__(self,root,moves,check=None,*,blocks=None):
         symbols={}
         normalized=tuple(symbols.setdefault(x,len(symbols)) for x in root)
         self.multiplicity=Counter(normalized)
         super().__init__(normalized,len(root),len(symbols),
-                         tuple((None,tuple(move)) for move in moves),check)
+                         tuple((None,tuple(move)) for move in moves),check,blocks=blocks)
 
     def vertex_key(self,i):
         return (self.multiplicity[self.root[i]],

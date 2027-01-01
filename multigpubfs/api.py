@@ -765,7 +765,11 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           row_multiset_operator_direct_equivalent=orbit.operator_direct_equivalent,
                           row_multiset_operator_grouping_seconds=orbit.operator_grouping_seconds,
                           row_multiset_operator_map_count=orbit.operator_map_count,
-                          row_multiset_operator_decisions=dict(orbit.operator_decisions))
+                          row_multiset_operator_decisions=dict(orbit.operator_decisions),
+                          row_multiset_block_coset_receipt=orbit.coset_receipt,
+                          row_multiset_block_coset_active_from=orbit.coset_active_from,
+                          row_multiset_block_coset_lift_receipt=(dict(orbit.block_cosets.lift_receipt)
+                               if orbit.block_cosets is not None else {}))
         if backend == "analytic_root_matrix_conjugation":
             report.update(matrix_conjugation_representatives=sum(map(len, orbit.layers)),
                           matrix_conjugation_blocks=[len(block) for block in orbit.blocks],
