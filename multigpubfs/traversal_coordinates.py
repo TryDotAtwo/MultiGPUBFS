@@ -18,7 +18,11 @@ from .path_coordinates import compile_path_coordinates, restore_path_state
 from .synchronized_coordinates import compile_synchronized, restore_synchronized, verified_synchronized_graph
 
 
-class _OrbitProof(dict):
+class _EncodedProof(dict):
+    """A certified decoder with a source and native graph binding."""
+
+
+class _OrbitProof(_EncodedProof):
     """Keep the decoder local. Only graph identities enter public JSON."""
     def __init__(self, plan):
         super().__init__(schema=1, kind="unitriangular-orbit-v1",
@@ -32,6 +36,12 @@ class _OrbitProof(dict):
         decoder = (plan.orbit.prime, plan.orbit.inverse, plan.orbit.witnesses,
                    plan.coordinates.origin, plan.coordinates.basis)
         self["decoder_sha256"] = sha256(json.dumps(decoder, separators=(",", ":")).encode()).hexdigest()
+
+class _ModuleProof(_EncodedProof):
+    """Reversible module chart with a bound, not an orbit-size claim."""
+    def __init__(self, plan):
+        dict.__init__(self, plan.proof())
+        self.plan = plan
 
 
 def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune="auto",
@@ -67,6 +77,20 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             if proof is not None:
                 plan = plan.compose_synchronized(proof)
             native, proof = plan.graph, _OrbitProof(plan)
+    if (preset == "maxmemory" and graph.action_kind == "matrix"
+            and not isinstance(proof, _OrbitProof)
+            and native.state_elements > graph._data["action"]["cols"]
+            and (deadline is None or monotonic() < deadline)):
+        # A common invariant row module may exist even over composite rings
+        # and for wrapping words, where the free-span/Dense codecs decline.
+        # The capacity proposal reduces key width and dense dot-product work;
+        # this is not a measured speed claim and does not alter balanced.
+        from .root_module_coordinates import compile_root_module_graph
+        module = compile_root_module_graph(graph, deadline=deadline)
+        if (module is not None and module.graph.state_elements < native.state_elements
+                and module.graph._data["action"]["rows"] * module.graph.state_elements
+                    <= native._data["action"]["rows"] * native.state_elements):
+            native, proof = module.graph, _ModuleProof(module)
     if proof is None or deadline is not None and monotonic() >= deadline:
         return graph, None
     if output is not None:
@@ -136,7 +160,7 @@ def _decode_samples(original, native, proof, raw, sizes, *, analytic_sample_time
             or any(type(size) is not int or size < 1 for size in sizes)):
         raise RuntimeError("TRAVERSAL_COORDINATES_SNAPSHOT")
     previous = sizes[-2] if len(sizes) > 1 and sizes[-2] < 1000 else 0
-    if isinstance(proof, _OrbitProof):
+    if isinstance(proof, _EncodedProof):
         decode = lambda row, receipt: receipt.plan.decode(row)
     elif original.action_kind == "permutation":
         positions = proof["representative_positions"]
@@ -164,7 +188,7 @@ def _decode_samples(original, native, proof, raw, sizes, *, analytic_sample_time
             seen.add(tuple(row))
             full = decode(row, proof)
             if (len(full) != original.state_elements
-                    or (proof.plan.encode(full) if isinstance(proof, _OrbitProof) else [full[i] for i in positions]) != row
+                    or (proof.plan.encode(full) if isinstance(proof, _EncodedProof) else [full[i] for i in positions]) != row
                     or depth == 0 and full != original_seed
                     or depth > 0 and row == seed):
                 raise RuntimeError("TRAVERSAL_COORDINATES_ROUND_TRIP")
@@ -204,15 +228,19 @@ def _restore(original, native, output, report, proof, *, persist_report, save_al
     original_action, native_action = original.action, native.action
     columns = proof.get("representative_columns")
     synchronized = original.action_kind == "permutation"
-    orbit = isinstance(proof, _OrbitProof)
+    orbit = isinstance(proof, _EncodedProof)
     if orbit:
-        if (proof != _OrbitProof(proof.plan)
+        if (proof != type(proof)(proof.plan)
                 or original_digest != proof.plan.source_digest or native_digest != proof.plan.graph.digest()
                 or proof.plan.decode(native.start) != original.start):
             raise RuntimeError("TRAVERSAL_COORDINATES_IDENTITY")
         reached = sum(report.get("layer_sizes") or ())
-        if reached > proof.plan.orbit.domain or (report.get("status") == "COMPLETE"
-                                                 and reached != proof.plan.orbit.domain):
+        # A closed module is only a cardinality upper bound. Never require
+        # its entire domain to be reached by a complete traversal.
+        exact = proof.get("reachable_states")
+        bound = proof.plan.hull_size if exact is None else exact
+        if reached > bound or (exact is not None and report.get("status") == "COMPLETE"
+                              and reached != exact):
             raise RuntimeError("INCONSISTENT_PREFIX_REACHABILITY")
     elif synchronized:
         lowered = verified_synchronized_graph(original, proof)

@@ -16,6 +16,7 @@ _RANK_MANIFEST = "states-all/manifest.json"
 _STATE_ENCODING = "signed_int64_le_vectors"
 _COLUMN_ENCODING = "matrix_columns_i64_le_v1"
 _ORBIT_ENCODING = "unitriangular_orbit_i64_le_v1"
+_ROOT_MODULE_ENCODING = "matrix_root_module_i64_le_v1"
 _SYNC_ENCODING = "synchronized_permutation_i64_le_v1"
 _RANK_FILES = {"states": "states.bin", "layers": "layers.jsonl"}
 _STATUSES = ("COMPLETE", "INCOMPLETE")
@@ -492,6 +493,16 @@ def _column_graph(original, manifest, *, decoders=None):
         native, proof, encoding = plan.graph, _OrbitProof(plan), _ORBIT_ENCODING
         if decoders is not None:
             decoders.append(lambda row: tuple(plan.decode(row)))
+    elif manifest.get("state_encoding") == _ROOT_MODULE_ENCODING:
+        from .root_module_coordinates import restore_root_module_graph
+        from .traversal_coordinates import _ModuleProof
+
+        plan = restore_root_module_graph(original, manifest.get("coordinates"))
+        if plan is None:
+            raise RuntimeError("STATE_ARCHIVE_COLUMN_CERTIFICATE")
+        native, proof, encoding = plan.graph, _ModuleProof(plan), _ROOT_MODULE_ENCODING
+        if decoders is not None:
+            decoders.append(lambda row: tuple(plan.decode(row)))
     elif original.action_kind == "permutation":
         from .synchronized_coordinates import verified_synchronized_graph
 
@@ -566,6 +577,7 @@ def wrap_projected_archive(output, original, native, report, proof):
     storage = report.get("state_archive")
     _verified_locator(output, storage)
     encoding = (_ORBIT_ENCODING if proof.get("kind") == "unitriangular-orbit-v1" else
+                _ROOT_MODULE_ENCODING if proof.get("kind") == "matrix-root-module-v1" else
                 _SYNC_ENCODING if original.action_kind == "permutation" else _COLUMN_ENCODING)
     manifest = dict(schema=2, graph_digest=original.digest(), state_width=original.state_elements,
                     state_encoding=encoding, coordinates=proof, storage=storage)
