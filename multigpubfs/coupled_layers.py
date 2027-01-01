@@ -48,7 +48,8 @@ def _factor(seed, private, common, storage):
     rows = [seed]
     index = {seed: 0}
     storage.retain(entry)
-    for row in rows:
+    progress=ProofProgress(storage.check)
+    for i,row in enumerate(rows):
         storage.check()
         for move in moves:
             storage.check()
@@ -61,6 +62,7 @@ def _factor(seed, private, common, storage):
                 if getsizeof(index) != size:
                     storage.refresh()
                     storage.fits(len(rows) * (len(private) + len(common)) * storage.pointer)
+        progress.advance(len(moves),(len(rows)-i-1)*len(moves))
     storage.refresh()
     storage.fits(len(rows) * (len(private) + len(common)) * storage.pointer)
     edges, actions = [], []
@@ -148,19 +150,21 @@ def _central_permutation(start, blocks, moves, storage):
     check=storage.check
     roots=tuple(tuple(start[i] for i in b) for b in blocks)
     # Distinct complete root images certify distinct effective maps.
-    # If each factor already witnesses multiple such maps, no exclusive
-    # output can survive distance-only duplicate-map coalescing.
+    # Root witnesses for every nontrivial program on every factor
+    # rule out ownership by a proper commutation component.
     images=set()
     degree=[0]*len(blocks)
+    universal=True
     for move in moves:
         check()
         image=tuple(_image(r,m) for r,m in zip(roots,move))
+        universal &= all(root!=other for root,other in zip(roots,image))
         if image not in images:
             storage.retain(getsizeof(image)+sum(map(getsizeof,image))+storage.pointer)
             images.add(image)
             for f,(root,other) in enumerate(zip(roots,image)):
                 degree[f]+=root!=other
-    if all(d>=2 for d in degree):
+    if universal and all(d>=2 for d in degree):
         return None
     del images
     states=[]
@@ -193,6 +197,9 @@ class _ProjectedCentralPermutation:
         self.central_labels=plan.central_labels
         self.exponent_transitions=plan.exponent_transitions
         self.label_applications=plan.label_applications
+        self.component_count=plan.component_count
+        self.component_states=plan.component_states
+        self.component_applications=plan.component_applications
 
     def layer_sizes(self):
         return self.plan.layer_sizes()

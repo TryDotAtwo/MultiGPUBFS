@@ -137,9 +137,10 @@ def _partition(graph, storage):
                 distinct.add(image)
                 for i in witnessed:
                     root_degree[i] += 1
-        if all(d >= 2 for d in root_degree):
-            # Every factor is witnessed shared, every label synchronized
-            # and the witness graph connected. No exclusive factor.
+        if all(d >= 2 for d in root_degree) and all(not w or len(w)==len(blocks) for w in witnesses):
+            # Every effective nonidentity label is witnessed on every
+            # factor (root-static unresolved maps were excluded above).
+            # No proper commutation component can own a factor.
             return None
     if modulus and identity_domain and max(active) <= 1:
         return None
@@ -380,6 +381,9 @@ class _IndependentCoupledLayers:
         self.group_exponent_transitions = tuple(getattr(plan,"exponent_transitions",0) for _,plan in components)
         self.group_core_states = tuple(getattr(plan,"core_states",0) for _,plan in components)
         self.group_central_labels = tuple(getattr(plan,"central_labels",0) for _,plan in components)
+        self.group_commutation_components = tuple(getattr(plan,"component_count",0) for _,plan in components)
+        self.group_component_states = tuple(getattr(plan,"component_states",0) for _,plan in components)
+        self.group_component_applications = tuple(getattr(plan,"component_applications",0) for _,plan in components)
         self.profile_count = sum(self.group_profile_counts)
         self.profile_distance_upper_bound = sum(plan.profile_distance_upper_bound for _,plan in components)
         self.domain = prod(self.group_state_counts)

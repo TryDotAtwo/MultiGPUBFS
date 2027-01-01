@@ -77,6 +77,98 @@ def _core_profile(moves, shared, storage):
     return tuple(sorted(distance.items())),work
 
 
+def _commuting_components(cert,check):
+    """Connected components of the complement of a verified relation.
+
+    Unknown pairs are conflicts here. Different components therefore
+    commute pairwise, without assuming anything about internal edges.
+    """
+    n=len(cert)
+    all_labels=(1<<n)-1
+    remaining=all_labels
+    groups=[]
+    while remaining:
+        check()
+        todo=remaining & -remaining
+        remaining ^= todo
+        group=[]
+        while todo:
+            check()
+            bit=todo & -todo
+            todo ^= bit
+            g=bit.bit_length()-1
+            group.append(g)
+            new=remaining & ~cert[g]
+            remaining ^= new
+            todo |= new
+        groups.append(tuple(sorted(group)))
+    return tuple(groups)
+
+
+def _extract_components(cert, active, check):
+    groups=_commuting_components(cert,check)
+    owner={g:i for i,group in enumerate(groups) for g in group}
+    private=[[] for _ in groups]
+    for f,labels in enumerate(active):
+        check()
+        if labels and all(owner[g]==owner[labels[0]] for g in labels):
+            private[owner[labels[0]]].append(f)
+    if len(groups)<2:
+        return ()
+    noncentral=sum(len(g)>1 and bool(p) for g,p in zip(groups,private))
+    central_private=any(len(g)==1 and p for g,p in zip(groups,private))
+    # With one noncentral component, existing central/core extraction
+    # visits it once without building another representative circuit.
+    # If central extraction cannot help, a noncentral exclusive factor
+    # can still be separated from another (possibly shared-only) core.
+    partition=noncentral>=2 or (not central_private and noncentral>0)
+    selected=tuple((g,tuple(p)) for g,p in zip(groups,private)
+                   if len(g)==1 or (partition and p))
+    return selected if any(p for _,p in selected) else ()
+
+
+def _word_choices(moves, exclusive, storage):
+    """Shortest root representative for every local component vertex.
+
+    The predecessor table is also a circuit for replaying all chosen
+    words on an arbitrary incoming shared-interface state.
+    """
+    check=storage.check
+    root=(0,)*len(moves[0])
+    seen={root:0}
+    states=[root]
+    costs=[0]
+    parents=[None]
+    classes=defaultdict(list)
+    progress=ProofProgress(check)
+    previous_size=getsizeof(seen)
+    work=0
+    for i,state in enumerate(states):
+        check()
+        private=tuple(state[f] for f in exclusive)
+        if private not in classes:
+            storage.retain(getsizeof(private)+getsizeof([])+2*storage.pointer)
+        storage.retain(storage.pointer)
+        classes[private].append(i)
+        for g,move in enumerate(moves):
+            check()
+            child=tuple(m[x] for m,x in zip(move,state))
+            if child not in seen:
+                d=costs[i]+1
+                parent=(i,g)
+                storage.retain(getsizeof(child)+getsizeof(d)+getsizeof(parent)+5*storage.pointer)
+                seen[child]=len(states)
+                states.append(child)
+                costs.append(d)
+                parents.append(parent)
+                if getsizeof(seen)!=previous_size:
+                    storage.refresh()
+                    previous_size=getsizeof(seen)
+        work+=len(moves)
+        progress.advance(len(moves),(len(states)-i-1)*len(moves))
+    return tuple((v,tuple(ids)) for v,ids in classes.items()),costs,parents,work
+
+
 def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_local_orbits=False):
     """One exact sparse min-plus interface per distinct private assignment.
 
@@ -97,38 +189,58 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
     active=[tuple(g for g,m in enumerate(moves) if m[f]!=identity)
             for f,identity in enumerate(identities)]
     shared_candidates=tuple(f for f,a in enumerate(active) if len(a)>1)
-    exclusive=tuple(tuple(f for f,a in enumerate(active) if a==(g,))
-                    for g in range(n))
-    if not shared_candidates or not any(exclusive):
+    if not shared_candidates:
         return None
     if independence is None:
         independence=alias_independence(moves,storage)
-    all_labels=(1<<n)-1
     if len(independence)!=n:
         return None
-    def central_labels(cert):
-        return tuple(g for g,mask in enumerate(cert) if mask==(all_labels^(1<<g)))
-    central=central_labels(independence)
-    if not any(exclusive[g] for g in central):
-        # Even without commutativity, exclusive factors witness at least
-        # this many physical tuples: each label independently attains all
-        # values of its largest exclusive projection. To generate them
-        # a full explicit closure must apply at least Q-1 transitions.
-        def orbit_size(g,f):
+    selected=_extract_components(independence,active,check)
+    if not selected:
+        # Any family of factors with pairwise disjoint active-label
+        # sets witnesses a Cartesian lower bound, even when all actual
+        # labels fail to commute on other factors. For each requested
+        # factor value use a word in its active labels; the other
+        # chosen factors stay invariant. Greedy packing is a bound,
+        # not an assertion of maximum packing or a probability.
+        sizes={}
+        def reachable_size(f):
+            if f in sizes:
+                return sizes[f]
             if exact_local_orbits:
-                return len(rows[f])
-            # Standalone callers may supply a closed superset. Count only
-            # actual root powers to certify the private lower bound.
-            seen=set()
-            x=0
-            while x not in seen:
+                size=len(rows[f])
+            else:
+                seen={0}
+                todo=[0]
+                for x in todo:
+                    check()
+                    for g in active[f]:
+                        y=moves[g][f][x]
+                        if y not in seen:
+                            storage.retain(getsizeof(y)+3*storage.pointer)
+                            seen.add(y)
+                            todo.append(y)
+                size=len(seen)
+            sizes[f]=size
+            return size
+        def packing(order):
+            occupied=set()
+            size=1
+            for f in order:
                 check()
-                storage.retain(2*storage.pointer+getsizeof(x))
-                seen.add(x)
-                x=moves[g][f][x]
-            return len(seen)
-        private_floor=prod(max((orbit_size(g,f) for f in only),default=1)
-                           for g,only in enumerate(exclusive))
+                labels=active[f]
+                if labels and not occupied.intersection(labels):
+                    size*=reachable_size(f)
+                    occupied.update(labels)
+            return size
+        factors=tuple(f for f,a in enumerate(active) if a)
+        # Two unweighted priority orders: larger closed domains first,
+        # and fewer conflicting labels first. The latter retains the
+        # earlier exclusive-label product floor; neither is a maximum
+        # packing claim. Take the better *certified* lower bound.
+        private_floor=max(
+            packing(sorted(factors,key=lambda f:(-len(rows[f]),len(active[f])))),
+            packing(sorted(factors,key=lambda f:(len(active[f]),-len(rows[f])))))
         unresolved=sum(n-1-mask.bit_count() for mask in independence)//2
         # Four local integer map reads per composition comparison.
         # This is a conservative *work allowance*, not a wall-time
@@ -138,44 +250,56 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
         if proof_reads > direct_reads:
             return None
         independence=certified_independence(moves,storage,initial=independence)
-        central=central_labels(independence)
-        if not any(exclusive[g] for g in central):
+        selected=_extract_components(independence,active,check)
+        if not selected:
             return None
-    # Unresolved/noncentral labels are never discarded. They form a
-    # general exact projected core, independent of the chosen private
-    # outputs. Proven central labels commute with *all* original moves.
-    central_set=set(central)
-    core=tuple(move for g,move in enumerate(moves) if g not in central_set)
-    extracted={f for g in central for f in exclusive[g]}
+    # Every extracted group commutes with every other group and core
+    # label. Unselected labels still form the complete exact core.
+    extracted_labels={g for group,_ in selected for g in group}
+    core=tuple(move for g,move in enumerate(moves) if g not in extracted_labels)
+    extracted={f for _,only in selected for f in only}
     shared=tuple(f for f,a in enumerate(active) if a and f not in extracted)
-    support=tuple(tuple(f for f,a in enumerate(active) if g in a) for g in range(n))
     initial,core_work=_core_profile(core,shared,storage)
     core_states=len(initial)
     counts={initial:Counter({0:1})}
     parents=[]
     max_profiles=1
     transition_count=0
-    for g in central:
+    component_states=component_work=singleton_count=0
+    for group,only in selected:
         check()
-        move=moves[g]
-        # Inactive factors are identity throughout their domain; root
-        # power equality needs only the actual support, not all rows.
-        support_ids=support[g]
+        group_set=set(group)
+        support_ids=tuple(f for f,a in enumerate(active) if group_set.intersection(a))
         local={f:i for i,f in enumerate(support_ids)}
-        classes,period=_choices(tuple(move[f] for f in support_ids),
-                                tuple(local[f] for f in exclusive[g]),
-                                (0,)*len(support_ids),storage)
-        # Cache only shared states that actually occur in the preceding
-        # sparse profiles. Compute the entire admitted exponent chain
-        # once per such state, not per private assignment.
+        projected=tuple(tuple(moves[g][f] for f in support_ids) for g in group)
+        shared_moves=tuple(tuple(moves[g][f] for f in shared) for g in group)
+        if len(group)==1:
+            singleton_count+=1
+            classes,period=_choices(projected[0],tuple(local[f] for f in only),
+                                    (0,)*len(support_ids),storage)
+            costs=range(period)
+            predecessors=None
+        else:
+            classes,costs,predecessors,work=_word_choices(
+                projected,tuple(local[f] for f in only),storage)
+            period=len(costs)
+            component_states+=period
+            component_work+=work
+        # Cache the exact shared image of each shortest root word for
+        # the actual incoming shared tuple. Parent paths share prefixes.
         powers={}
         def exponent_chain(s):
             if s in powers:
                 return powers[s]
             chain=[s]
-            for _ in range(1,period):
+            for i in range(1,period):
                 check()
-                child=tuple(move[f][v] for f,v in zip(shared,chain[-1]))
+                if predecessors is None:
+                    prior,move=chain[-1],shared_moves[0]
+                else:
+                    parent,g=predecessors[i]
+                    prior,move=chain[parent],shared_moves[g]
+                child=tuple(m[v] for m,v in zip(move,prior))
                 storage.retain(getsizeof(child)+storage.pointer)
                 chain.append(child)
             storage.retain(getsizeof(chain)+getsizeof(s)+storage.pointer)
@@ -196,7 +320,7 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
                     for a in exponents:
                         check()
                         target=chain[a]
-                        cost=d+a
+                        cost=d+costs[a]
                         if target not in value:
                             storage.retain(getsizeof(target)+getsizeof(cost)+2*storage.pointer)
                             value[target]=cost
@@ -231,13 +355,16 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
                 check()
                 histogram[off+d]+=weight
     storage.fits(storage.tuple_bytes(max(histogram)+1))
-    plan=_CommutingProfiles(rows,shared,tuple(exclusive[g] for g in central),parents,counts,
+    plan=_CommutingProfiles(rows,shared,tuple(only for _,only in selected),parents,counts,
                             tuple(histogram[d] for d in range(max(histogram)+1)))
     plan.profile_count=max_profiles
     plan.exponent_transitions=transition_count
     plan.label_applications=core_work
     plan.core_states=core_states
-    plan.central_labels=len(central)
+    plan.central_labels=singleton_count
+    plan.component_count=sum(len(group)>1 for group,_ in selected)
+    plan.component_states=component_states
+    plan.component_applications=component_work
     return plan
 
 
