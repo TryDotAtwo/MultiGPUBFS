@@ -3964,7 +3964,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, *, check=None, traversal=False):
+    def compile(cls, graph, *, check=None, traversal=False, coupled_probe=None):
         width = graph.state_elements
         action = graph._data["action"]
         if action["kind"] != "matrix":
@@ -4029,6 +4029,14 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
                                        formulas_only=True)
             if plan is not None:
                 return plan
+            if traversal and coupled_probe is not None:
+                # An incomplete synchronization catalogue can hide a
+                # huge joined orbit even before the affine product's
+                # materialized fallback. The proof itself first checks
+                # for genuinely separate dependency blocks.
+                plan = coupled_probe()
+                if plan is not None:
+                    return plan
             check()
             plan = compile_affine_product(graph, check, traversal=traversal)
             if plan is not None or len(groups) == 1:

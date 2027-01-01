@@ -549,6 +549,14 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         except MemoryError as exc:
             raise ProofUnavailable("MATRIX_NORMALIZER_STORAGE") from exc
 
+    def coupled_matrix():
+        # Both the block compiler's pre-enumeration branch and independent
+        # portfolio stage can ask. One proof acquisition per actual request.
+        if "coupled_matrix" not in phase_memo:
+            from .matrix_coupled_layers import compile_coupled_matrix_layers
+            phase_memo["coupled_matrix"] = compile_coupled_matrix_layers(graph,check)
+        return phase_memo["coupled_matrix"], None
+
     def candidates():
         # Third item: independent candidate can move before a prefix. Stages
         # sharing phase memo, persistent radix state or swap bounds are not
@@ -577,9 +585,8 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         if graph.action_kind == "matrix":
             yield "matrix_radix", radix, False
             yield "matrix_block_product", lambda: (MatrixBlockProductLayers.compile(
-                graph, check=check, traversal=True), None), True
-            yield "coupled_matrix", deferred(".matrix_coupled_layers", "compile_coupled_matrix_layers",
-                method=None, kwargs=dict(check=check)), True
+                graph, check=check, traversal=True,coupled_probe=lambda:coupled_matrix()[0]), None), False
+            yield "coupled_matrix", coupled_matrix, False
         yield "affine_phase_product", deferred(".affine_product", "compile_affine_phase_product",
             method=None, kwargs=dict(check=check, traversal=True)), True
         if not archive and graph.action_kind == "permutation":
@@ -790,7 +797,10 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
         if backend == "analytic_coupled_matrix":
             report.update(coupled_matrix_profiles=orbit.profile_count,
                           coupled_matrix_distance_upper_bound=orbit.profile_distance_upper_bound,
-                          coupled_matrix_factor_states=list(orbit.factor_state_counts))
+                          coupled_matrix_factor_states=list(orbit.factor_state_counts),
+                          coupled_matrix_group_states=list(orbit.group_state_counts),
+                          coupled_matrix_group_profiles=list(orbit.group_profile_counts),
+                          coupled_matrix_group_enumerated_states=list(orbit.group_enumerated_state_counts))
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,

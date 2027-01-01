@@ -90,6 +90,9 @@ def test_mixed_modulus_and_exceptional_root():
         ],start)
         plan = compile_coupled_matrix_layers(graph)
         assert plan is not None
+        # The label's actual reachable support, not just its root change,
+        # connects the two factors.
+        assert len(plan.group_state_counts) == 1
         _oracle(graph, plan, 30)
 
 
@@ -216,3 +219,127 @@ def test_witnessed_all_shared_labels_decline_before_local_enumeration(monkeypatc
         raise AssertionError("local orbit should not be enumerated")
     monkeypatch.setattr("multigpubfs.matrix_coupled_layers._local_maps",inadmissible)
     assert compile_coupled_matrix_layers(g) is None
+
+
+def _reset_groups(groups,q=5):
+    n=sum(groups)
+    m=n+1
+    identity=[int(i==j) for i in range(m) for j in range(m)]
+    moves=[]
+    offset=0
+    for width in groups:
+        for i in range(offset,offset+width):
+            a=identity.copy()
+            a[i*m+n]=1
+            moves.append((a,q))
+        a=identity.copy()
+        for i in range(offset,offset+width):
+            a[i*m+i]=0
+            a[i*m+n]=q-1
+        moves.append((a,q))
+        offset+=width
+    return GraphDefinition.matrix(m,1,moves,[0]*n+[1])
+
+
+def _reset_group_histogram(width,q):
+    pairs=Counter({(0,0):1})
+    for _ in range(width):
+        new=Counter()
+        for (a,b),weight in pairs.items():
+            for x in range(q):
+                new[a+x,b+(x-q+1)%q]+=weight
+        pairs=new
+    counts=Counter()
+    for (a,b),weight in pairs.items():
+        counts[min(a,b+1)]+=weight
+    return counts
+
+
+def test_independent_shared_catalogues_never_multiply_profiles(tmp_path,monkeypatch):
+    q=5
+    groups=[8,8,8,8]
+    graph=_reset_groups(groups,q)
+    counts=Counter({0:1})
+    for width in groups:
+        expected=_reset_group_histogram(width,q)
+        new=Counter()
+        for i,a in counts.items():
+            for j,b in expected.items():
+                new[i+j]+=a*b
+        counts=new
+    import multigpubfs.matrix_coupled_layers as module
+    original=module.compile_coupled_matrix_layers
+    calls=[]
+    def counted(*args,**kwargs):
+        calls.append(1)
+        return original(*args,**kwargs)
+    monkeypatch.setattr(module,"compile_coupled_matrix_layers",counted)
+    with open_session(gpus=1,output_root=tmp_path) as session:
+        result=session.bfs(graph)
+    assert len(calls)==1
+    assert result.execution_backend=="analytic_coupled_matrix"
+    assert result.layer_sizes==[counts[i] for i in range(max(counts)+1)]
+    assert sum(counts.values())==q**sum(groups)
+    assert result.report["coupled_matrix_group_profiles"]==[2]*len(groups)
+    assert result.report["coupled_matrix_group_enumerated_states"]==[0]*len(groups)
+    assert result.report["coupled_matrix_profiles"]==2*len(groups)
+
+
+def test_exact_group_archive_iterates_original_interleaved_positions(tmp_path):
+    graph=_reset_groups([2,3],3)
+    # Scramble physical rows (and the constant anchor) without changing
+    # labels. The report's state decoder cannot assume contiguous groups.
+    order=[4,0,5,2,1,3]
+    start=[graph.start[i] for i in order]
+    gens=[([g["matrix"][i*6+j] for i in order for j in order],g["modulo"])
+          for g in graph.action["generators"]]
+    graph=GraphDefinition.matrix(6,1,gens,start)
+    plan=compile_coupled_matrix_layers(graph)
+    assert plan.group_profile_counts==(2,2)
+    _oracle(graph,plan,3**5)
+    with open_session(gpus=1,output_root=tmp_path) as session:
+        result=session.bfs(graph,save_all_states=True)
+    assert result.execution_backend=="analytic_coupled_matrix"
+    assert result.layer_sizes==list(plan.layer_sizes())
+    for d in range(len(result.layer_sizes)):
+        assert set(result.iter_states(d))==set(plan.iter_layer_states(d))
+
+
+def test_pure_synchronized_groups_are_independent_even_without_private_moves():
+    # Two disjoint shared steps, no label is private on an individual
+    # dependency factor. Synchronized pairs are not a Cartesian product
+    # *within* each pair. Word arithmetic is intentionally non-field.
+    graph=GraphDefinition.matrix(4,1,[
+        ([-1,0,0,0, 0,-1,0,0, 0,0,1,0, 0,0,0,1],0),
+        ([1,0,0,0, 0,1,0,0, 0,0,0,0, 0,0,0,0],0),
+    ],[1,2,3,4])
+    plan=compile_coupled_matrix_layers(graph)
+    assert plan.group_state_counts==(2,2)
+    assert plan.factor_state_counts==(2,2,2,2)
+    assert plan.group_enumerated_state_counts==(2,2)
+    assert plan.group_profile_counts==(0,0)
+    assert plan.layer_sizes()==(1,2,1)
+    _oracle(graph,plan,4)
+
+
+def test_pure_and_profile_components_compose_without_global_enumeration():
+    # Four active rows plus a frozen anchor. One partial-synchrony group
+    # and one pure shared group. The second is locally enumerated exactly.
+    n=5
+    I=[int(i==j) for i in range(n) for j in range(n)]
+    moves=[]
+    for i in (0,1):
+        a=I.copy();a[i*n+i]=-1;moves.append((a,0))
+    a=I.copy()
+    for i in (0,1):
+        a[i*n+i]=0;a[i*n+4]=0
+    moves.append((a,0))
+    a=I.copy()
+    for i in (2,3):
+        a[i*n+i]=-1
+    moves.append((a,0))
+    graph=GraphDefinition.matrix(n,1,moves,[1,2,3,4,1])
+    plan=compile_coupled_matrix_layers(graph)
+    assert plan.group_state_counts==(5,2)
+    assert plan.group_enumerated_state_counts==(0,2)
+    _oracle(graph,plan,18)

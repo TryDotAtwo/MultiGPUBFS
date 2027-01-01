@@ -5,11 +5,32 @@ the physical signed-word semantics. Local maps can be noninvertible and
 each label may use its own modulus. No global Cartesian orbit is built.
 """
 from collections import deque
+from math import prod
 from sys import getsizeof
 
 from .coupled_layers import _close, _profile_product
 from .graph_definition import wrap_i64
 from .structural_storage import ProofStorage, ProofProgress, optional_proof
+
+
+def _support_groups(n, supports, check):
+    parent = list(range(n))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for support in supports:
+        check()
+        if support:
+            for i in support[1:]:
+                parent[root(i)] = root(support[0])
+    groups = {}
+    for i in range(n):
+        groups.setdefault(root(i), []).append(i)
+    return tuple(tuple(group) for group in groups.values())
 
 
 def _partition(graph, storage):
@@ -83,18 +104,22 @@ def _partition(graph, storage):
     identity_domain = (all(q == modulus for _, q in matrices)
                        and (not modulus or all(0 <= x < modulus for x in seed)))
     possible_private = False
-    active = []
+    active, witnesses = [], []
     for (rows, _), changed in zip(matrices, root_changed):
         check()
         written = sum(any(rows[i] != ((i,1),) for i in block) for block in blocks)
-        witnessed = sum(any(i in changed for i in block) for block in blocks)
+        witnessed = tuple(j for j,block in enumerate(blocks) if any(i in changed for i in block))
         active.append(written)
+        witnesses.append(witnessed)
         # Two actual root changes already witness a shared label. A true
         # identity is useless. Everything else is unresolved until local
         # maps are closed; no estimated probability of a private move.
-        if witnessed < 2 and (not identity_domain or written != 0):
+        if len(witnessed) < 2 and (not identity_domain or written != 0):
             possible_private = True
-    if not possible_private:
+    if not possible_private and len(_support_groups(len(blocks),witnesses,check)) == 1:
+        # All labels are witnessed shared and the witnesses already connect
+        # every factor. Otherwise independent synchronized components might
+        # still justify separate exact closures even without private labels.
         return None
     if modulus and identity_domain and max(active) <= 1:
         return None
@@ -185,32 +210,183 @@ def compile_coupled_matrix_layers(graph, check=None):
             maps.append(transitions)
     if len(states) < 2:
         return None
-    identities = [tuple(range(len(rows))) for rows in states]
-    private = [set() for _ in states]
-    shared = set()
+    identities = tuple(tuple(range(len(rows))) for rows in states)
+    by_label = []
     for label in range(len(matrices)):
         check()
-        projected = tuple(m[label] for m in maps)
-        active = [i for i,p in enumerate(projected) if p != identities[i]]
-        if len(active) == 1:
-            j = active[0]
-            private[j].add(projected[j])
-        elif active:
-            shared.add(projected)
-    if shared and not any(private):
-        # No private closure would buy compression: one profile per
-        # reachable global tuple. Leave ordinary traversal available.
+        active = tuple(i for i,m in enumerate(maps) if m[label] != identities[i])
+        by_label.append(active)
+
+    # A label is one unit step. Join every factor that it actually changes
+    # on its closed local orbit, not only the written row dependencies.
+    # Different support components can concatenate their shortest words.
+    groups = _support_groups(len(states),by_label,check)
+    owner = {factor:g for g,group in enumerate(groups) for factor in group}
+    group_labels = [[] for _ in groups]
+    for label, active in enumerate(by_label):
+        if active:
+            group_labels[owner[active[0]]].append(label)
+    if len(groups)==1 and not any(len(s)==1 for s in by_label):
+        # All steps synchronize the one connected group. Its profile
+        # closure would just enumerate the joined graph.
         return None
-    # Shared actions need not be invertible or form a Cartesian catalogue.
-    # With no shared actions this is just a certified independent product.
-    shared = tuple(sorted(shared))
-    edges, actions, root = [], [], []
-    for i, rows in enumerate(states):
+    components = []
+    for factors, labels in zip(groups,group_labels):
         check()
-        local = tuple(sorted(private[i]))
-        edges.append(tuple(tuple(m[j] for m in local) for j in range(len(rows))))
-        actions.append(tuple(p[i] for p in shared))
-        root.append(_close([0]+[float("inf")]*(len(rows)-1),edges[-1],check))
-    plan = _profile_product(seed, positions, states, edges, actions, tuple(root), storage,len(shared))
-    plan.backend = "analytic_coupled_matrix"
-    return plan
+        component = _compile_group(factors, labels, positions, states, maps,
+                                   identities, by_label, storage)
+        components.append(component)
+    return _IndependentCoupledLayers(seed,components,tuple(map(len,states)),storage)
+
+
+def _compile_group(factors,labels,positions,states,maps,identities,by_label,storage):
+    check = storage.check
+    local = {factor:i for i,factor in enumerate(factors)}
+    rows = [states[f] for f in factors]
+    group_positions = tuple(p for f in factors for p in positions[f])
+    blocks, offset = [], 0
+    for f in factors:
+        width = len(positions[f])
+        blocks.append(tuple(range(offset,offset+width)))
+        offset += width
+    seed = tuple(v for row in rows for v in row[0])
+    private = [set() for _ in factors]
+    shared = set()
+    for label in labels:
+        check()
+        active = by_label[label]
+        if len(active)==1:
+            f = active[0]
+            private[local[f]].add(maps[f][label])
+        else:
+            shared.add(tuple(maps[f][label] for f in factors))
+    if not any(private) or len(factors)==1:
+        # A pure synchronized group can be traversed directly, but only
+        # inside this independent component. It does not multiply the
+        # other components' profile search.
+        plan = _JoinedLocalLayers(rows, [tuple(maps[f][label] for f in factors)
+                                        for label in labels], storage)
+    else:
+        shared = tuple(sorted(shared))
+        edges, actions, root = [], [], []
+        for i, state_rows in enumerate(rows):
+            check()
+            own = tuple(sorted(private[i]))
+            edges.append(tuple(tuple(m[j] for m in own) for j in range(len(state_rows))))
+            actions.append(tuple(p[i] for p in shared))
+            root.append(_close([0]+[float("inf")]*(len(state_rows)-1),edges[-1],check))
+        plan = _profile_product(seed, blocks, rows, edges, actions, tuple(root), storage,len(shared))
+        plan.enumerated_states = 0
+    return group_positions, plan
+
+
+class _JoinedLocalLayers:
+    """Direct exact local closure when other disjoint groups still compress."""
+    def __init__(self,rows,maps,storage):
+        self.rows = rows
+        check = storage.check
+        moves = tuple(dict.fromkeys(maps))
+        root = (0,)*len(rows)
+        seen = {root}
+        layers = [(root,)]
+        storage.retain(getsizeof(root)+storage.pointer)
+        progress = ProofProgress(check)
+        while True:
+            following = []
+            previous_size = getsizeof(seen)
+            for index, state in enumerate(layers[-1]):
+                check()
+                for move in moves:
+                    check()
+                    child = tuple(m[x] for m,x in zip(move,state))
+                    if child not in seen:
+                        storage.retain(getsizeof(child)+2*storage.pointer)
+                        seen.add(child)
+                        following.append(child)
+                        if getsizeof(seen) != previous_size:
+                            storage.refresh()
+                            previous_size = getsizeof(seen)
+                progress.advance(len(moves),(len(layers[-1])-index-1+len(following))*len(moves))
+            if not following:
+                break
+            storage.fits(storage.tuple_bytes(len(following)))
+            layers.append(tuple(following))
+        self.layers = tuple(layers)
+        self.sizes = tuple(map(len,layers))
+        self.domain = self.enumerated_states = len(seen)
+        self.profile_count = 0
+        self.profile_distance_upper_bound = len(layers)-1
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if 0 <= depth < len(self.layers):
+            for state in self.layers[depth]:
+                yield tuple(v for rows,x in zip(self.rows,state) for v in rows[x])
+
+
+class _IndependentCoupledLayers:
+    backend = "analytic_coupled_matrix"
+
+    def __init__(self,seed,components,factor_sizes,storage):
+        self.start, self.components = seed, tuple(components)
+        self.factor_state_counts = factor_sizes
+        self.group_profile_counts = tuple(plan.profile_count for _,plan in components)
+        self.group_enumerated_state_counts = tuple(plan.enumerated_states for _,plan in components)
+        self.group_state_counts = tuple(plan.domain for _,plan in components)
+        self.profile_count = sum(self.group_profile_counts)
+        self.profile_distance_upper_bound = sum(plan.profile_distance_upper_bound for _,plan in components)
+        self.domain = prod(self.group_state_counts)
+        sizes = (1,)
+        storage.refresh()
+        check = storage.check
+        for _,plan in components:
+            counts = plan.layer_sizes()
+            width = len(sizes)+len(counts)-1
+            # Each coefficient is bounded by the certified whole product
+            # domain. Price list/tuple plus integer storage before allocation.
+            storage.fits(2*storage.tuple_bytes(width)+width*getsizeof(self.domain))
+            new = [0]*width
+            progress = ProofProgress(check)
+            for i,a in enumerate(sizes):
+                check()
+                for j,b in enumerate(counts):
+                    new[i+j] += a*b
+                progress.advance(len(counts),(len(sizes)-i-1)*len(counts))
+            sizes = tuple(new)
+            storage.refresh()
+        self.sizes = sizes
+        if sum(sizes) != self.domain:
+            raise RuntimeError("COUPLED_MATRIX_PRODUCT_COUNT")
+        self.suffix = [0]*(len(components)+1)
+        for i in range(len(components)-1,-1,-1):
+            self.suffix[i] = self.suffix[i+1]+len(components[i][1].layer_sizes())-1
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self,depth):
+        if not 0 <= depth < len(self.sizes):
+            return
+        state = list(self.start)
+        def choices(i,remaining):
+            positions,plan = self.components[i]
+            lo = max(0,remaining-self.suffix[i+1])
+            hi = min(remaining,len(plan.layer_sizes())-1)
+            for d in range(lo,hi+1):
+                for row in plan.iter_layer_states(d):
+                    yield remaining-d,positions,row
+        stack = [choices(0,depth)]
+        while stack:
+            item = next(stack[-1],None)
+            if item is None:
+                stack.pop()
+                continue
+            remaining,positions,row = item
+            for p,v in zip(positions,row):
+                state[p] = v
+            if len(stack)==len(self.components):
+                yield tuple(state)
+            else:
+                stack.append(choices(len(stack),remaining))
