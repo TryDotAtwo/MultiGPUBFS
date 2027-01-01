@@ -61,6 +61,10 @@ class CreditPageEnvelope:
             raise ValueError("CREDIT_FUTURE_DEPTH")
         if len(self.anchor)!=step.rows*step.columns:
             raise ValueError("CREDIT_PAGE_IMAGE_SHAPE")
+        branches=getattr(step,"target_branches",None)
+        if branches is not None:
+            return all((bound and any(hi<0 or lo>=bound for lo,hi in zip(self.minimum,self.maximum)))
+                       or self.excludes(im,step.columns,check) for bound,im in branches)
         if not step.word_ring and any(hi<0 or lo>=step.ring
                                      for lo,hi in zip(self.minimum,self.maximum)):
             return True

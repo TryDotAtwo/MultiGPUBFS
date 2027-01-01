@@ -21,7 +21,9 @@ pub(crate) struct Inclusion {
 pub(crate) struct CheckedCover {
     rows: usize,
     cols: usize,
-    q: u64, // zero denotes 2^64
+    q: u64,              // zero denotes 2^64
+    physical_bound: u64, // zero denotes signed full word
+    range_exclusion: bool,
     earliest_depth: u64,
     fixed_span: bool,
     images: Vec<Image>,
@@ -34,7 +36,7 @@ impl CheckedCover {
         self.earliest_depth
     }
     pub(crate) fn informative(&self) -> bool {
-        self.images.iter().all(|im| !im.constraints.is_empty())
+        self.range_exclusion || self.images.iter().all(|im| !im.constraints.is_empty())
     }
     pub(crate) fn shape(&self) -> (usize, usize, u64) {
         (self.rows, self.cols, self.q)
@@ -93,6 +95,8 @@ pub(crate) struct CoverVerifier {
     rows: usize,
     cols: usize,
     q: u64,
+    physical_bound: u64,
+    range_exclusion: bool,
     offset: u64,
     level: u64,
     exact_span_chain: bool,
@@ -102,45 +106,74 @@ pub(crate) struct CoverVerifier {
     bases: Vec<Image>,
 }
 impl CoverVerifier {
-    /// Call only with the graph's actual physical matrix action and root;
-    /// mixed moduli, uncertified wrap, and other resident codecs decline.
+    /// Derive a common quotient of the actual physical graph, not a
+    /// uniform-modulus assumption. For every positive modulus m,
+    /// reduction modulo q commutes with reduction modulo m when q|m.
+    /// Word overflow commutes with q|2^64; an odd factor instead
+    /// requires a no-wrap proof over the post-action physical domain.
     pub(crate) fn new(
         rows: usize,
         cols: usize,
         root: &[i64],
         operators: &[(u32, &[i64])],
     ) -> Option<Self> {
-        let q = operators.first()?.0;
         if rows == 0
             || cols == 0
-            || q == 1
-            || q > 1 << 31
+            || operators.is_empty()
             || root.len() != rows.checked_mul(cols)?
             || root.len() > u32::MAX as usize
         {
             return None;
         }
         let square = rows.checked_mul(rows)?;
+        let mut common = 0u64;
+        let mut maximum = 0u32;
+        let mut has_word = false;
         for &(p, a) in operators {
-            if p != q
-                || a.len() != square
-                || (q != 0 && !q.is_power_of_two() && !no_wrap(a, rows, q))
-            {
+            if p == 1 || p > 1 << 31 || a.len() != square {
                 return None;
             }
+            if p == 0 {
+                has_word = true
+            } else {
+                common = gcd(u128::from(common), u128::from(p)) as u64;
+                maximum = maximum.max(p);
+            }
         }
-        let q = u64::from(q);
-        // Conservatively discard the first physical step from the
-        // linear suffix if the root is exceptional. After it, all
-        // positive-modulus states are canonical, even on int64 wrap.
-        let offset = u64::from(q != 0 && root.iter().any(|&x| x < 0 || x as u64 >= q));
-        let columns = (0..rows)
-            .map(|i| (0..rows).map(|j| u64::from(i == j)).collect())
-            .collect();
+        let physical_bound = if has_word { 0 } else { u64::from(maximum) };
+        let range_exclusion =
+            physical_bound != 0 && root.iter().any(|&x| x < 0 || x as u64 >= physical_bound);
+        let q = if common == 0 {
+            0
+        } else if common.is_power_of_two()
+            || (!has_word && operators.iter().all(|(_, a)| no_wrap(a, rows, maximum)))
+        {
+            common
+        } else {
+            // Largest power of two dividing the common modulus:
+            // all signed-word wrapping is preserved exactly.
+            common & common.wrapping_neg()
+        };
+        // No nontrivial quotient or physical range exclusion.
+        if q == 1 && !range_exclusion {
+            return None;
+        }
+        // A noncanonical root need not obey a no-wrap proof. Drop the
+        // first physical edge only for a quotient with an odd factor.
+        let offset = u64::from(range_exclusion && q != 0 && !q.is_power_of_two());
+        let columns = if q == 1 {
+            Vec::new()
+        } else {
+            (0..rows)
+                .map(|i| (0..rows).map(|j| u64::from(i == j)).collect())
+                .collect()
+        };
         Some(Self {
             rows,
             cols,
             q,
+            physical_bound,
+            range_exclusion,
             offset,
             level: 0,
             exact_span_chain: true,
@@ -229,6 +262,8 @@ impl CoverVerifier {
             rows: self.rows,
             cols: self.cols,
             q: self.q,
+            physical_bound: self.physical_bound,
+            range_exclusion: self.range_exclusion,
             earliest_depth,
             fixed_span,
             images: target,
@@ -813,6 +848,7 @@ pub(crate) struct WireImage {
 }
 pub(crate) struct WireCover {
     pub modulus: u64,
+    pub physical_bound: u64,
     pub rows: u32,
     pub cols: u32,
     pub images: Vec<WireImage>,
@@ -843,6 +879,7 @@ impl CheckedCover {
         }
         let mut out = WireCover {
             modulus: self.q,
+            physical_bound: self.physical_bound,
             rows: u32::try_from(self.rows).ok()?,
             cols: u32::try_from(self.cols).ok()?,
             images: vec![],
@@ -898,5 +935,124 @@ mod wire_tests {
             (w.terms[0].row, w.terms[0].reserved, w.terms[0].coefficient),
             (0, 0, 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    fn member(c: &CheckedCover, x: &[i64], depth: u64) -> bool {
+        if c.physical_bound != 0 && x.iter().any(|&v| v < 0 || v as u64 >= c.physical_bound) {
+            return false;
+        }
+        c.at_depth(depth).unwrap().iter().any(|im| {
+            im.constraints.iter().all(|(d, terms)| {
+                (0..c.cols).all(|col| {
+                    terms.iter().fold(0, |s, &(row, a)| {
+                        plus_prod(s, residue(x[row * c.cols + col], *d), a, *d)
+                    }) == 0
+                })
+            })
+        })
+    }
+    fn physical(a: &[i64], x: &[i64], n: usize, m: usize, q: u32) -> Vec<i64> {
+        (0..n)
+            .flat_map(|i| {
+                (0..m).map(move |j| {
+                    let s = (0..n).fold(0i64, |s, k| {
+                        s.wrapping_add(a[i * n + k].wrapping_mul(x[k * m + j]))
+                    });
+                    if q == 0 {
+                        s
+                    } else {
+                        s.rem_euclid(i64::from(q))
+                    }
+                })
+            })
+            .collect()
+    }
+    #[test]
+    fn mixed_modulus_projection_never_excludes_physical_successors() {
+        let mut seed = 91u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for (qa, qb) in [
+            (4, 6),
+            (6, 9),
+            (4, 8),
+            (3, 6),
+            (6, 10),
+            (0, 6),
+            (0, 8),
+            (6, 6),
+        ] {
+            for trial in 0..50 {
+                let a: Vec<_> = (0..4)
+                    .map(|_| {
+                        if trial % 2 == 0 {
+                            (random() % 11) as i64 - 5
+                        } else {
+                            random() as i64
+                        }
+                    })
+                    .collect();
+                let b: Vec<_> = (0..4)
+                    .map(|_| {
+                        if trial % 2 == 0 {
+                            (random() % 11) as i64 - 5
+                        } else {
+                            random() as i64
+                        }
+                    })
+                    .collect();
+                let root = vec![i64::MAX, i64::MIN, 13, -2];
+                let ops = [(qa, a.as_slice()), (qb, b.as_slice())];
+                let Some(mut v) = CoverVerifier::new(2, 2, &root, &ops) else {
+                    continue;
+                };
+                let mut states = vec![root];
+                // Covers are for future targets; after the optional
+                // exceptional root edge the exact physical expansion
+                // is independently evaluated, including signed wrap.
+                for step in 1..=5 {
+                    let next: Vec<_> = states
+                        .iter()
+                        .flat_map(|x| ops.iter().map(|&(q, a)| physical(a, x, 2, 2, q)))
+                        .collect();
+                    states = next;
+                    let c = v.advance_span().unwrap();
+                    let extra_states = if c.earliest_depth() >= step as u64 {
+                        states
+                            .iter()
+                            .flat_map(|x| ops.iter().map(|&(q, a)| physical(a, x, 2, 2, q)))
+                            .collect::<Vec<_>>()
+                    } else {
+                        states.clone()
+                    };
+                    let depth = c.earliest_depth().max(step as u64 - 1);
+                    for x in &extra_states {
+                        assert!(member(&c, x, depth), "{qa} {qb} {trial} {step}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn mixed_quotient_range_is_not_the_quotient_modulus() {
+        let a = [0, 0, 1, 0];
+        let mut v = CoverVerifier::new(2, 1, &[1, 0], &[(6, &a), (9, &a)]).unwrap();
+        let c = v.advance_span().unwrap();
+        assert_eq!(c.shape(), (2, 1, 3));
+        assert_eq!(c.physical_bound, 9);
+        assert!(member(&c, &[3, 8], 1)); // residues (0,2) are in the quotient image
+        assert!(!member(&c, &[1, 8], 1));
+        assert!(!member(&c, &[0, 9], 1));
+        let mut v = CoverVerifier::new(1, 1, &[-5], &[(2, &[1]), (3, &[1])]).unwrap();
+        let c = v.advance_span().unwrap();
+        assert!(c.informative());
+        assert!(member(&c, &[2], 1));
+        assert!(!member(&c, &[-5], 1));
     }
 }

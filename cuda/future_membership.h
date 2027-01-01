@@ -42,15 +42,22 @@ MGBFS_FUTURE_HD inline uint64_t mgbfs_future_add(uint64_t acc,int64_t value,
     return (acc+(uint64_t(residue)*coefficient)%d)%d;
 }
 
+// The projected ring and physical output bound are distinct. Zero
+// physical bound permits every signed word; a positive bound contains
+// all post-action outputs of the certified graph.
+MGBFS_FUTURE_HD inline bool mgbfs_future_physical_shape(const MgbfsFutureCover& c,uint64_t bound) {
+    return mgbfs_future_shape(c)&&bound<=UINT32_MAX&&
+           (!bound||(c.modulus&&bound%c.modulus==0));
+}
 // Getter(element) returns exact physical int64 state value.
 template<class Getter>
-MGBFS_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_membership(
-        const MgbfsFutureCover& cover,const Getter& get) {
-    if(!mgbfs_future_shape(cover))return MgbfsFutureMembership::Invalid;
-    if(cover.modulus) {
+MGBFS_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_membership_projected(
+        const MgbfsFutureCover& cover,uint64_t physical_bound,const Getter& get) {
+    if(!mgbfs_future_physical_shape(cover,physical_bound))return MgbfsFutureMembership::Invalid;
+    if(physical_bound) {
         for(uint32_t e=0;e<uint64_t(cover.rows)*cover.cols;++e){
             const int64_t v=get(e);
-            if(v<0||uint64_t(v)>=cover.modulus)return MgbfsFutureMembership::Excluded;
+            if(v<0||uint64_t(v)>=physical_bound)return MgbfsFutureMembership::Excluded;
         }
     }
     for(uint32_t i=0;i<cover.image_count;++i) {
@@ -76,6 +83,12 @@ MGBFS_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_membership(
         if(member)return MgbfsFutureMembership::Member;
     }
     return MgbfsFutureMembership::Excluded;
+}
+// v1 compatibility: the physical domain is the residue ring itself.
+template<class Getter>
+MGBFS_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_membership(
+        const MgbfsFutureCover& cover,const Getter& get) {
+    return mgbfs_future_membership_projected(cover,cover.modulus,get);
 }
 #undef MGBFS_FUTURE_HD
 #undef MGBFS_FUTURE_QUERY

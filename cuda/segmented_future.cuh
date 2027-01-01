@@ -25,3 +25,7 @@ enum : uint32_t {
 // independent frontier/archive/lookup lease release.
 extern "C" int mgbfs_future_scan_pages(uint32_t state_bytes,MgbfsFutureCover cover,
     const MgbfsFuturePage* pages,uint32_t page_count,uint32_t* error,void* stream);
+
+// v2 distinguishes a common quotient ring from the physical domain.
+extern "C" int mgbfs_future_scan_pages_v2(uint32_t state_bytes,MgbfsFutureCover cover,
+    uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t page_count,uint32_t* error,void* stream);

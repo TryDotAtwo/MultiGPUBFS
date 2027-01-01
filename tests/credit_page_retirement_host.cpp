@@ -235,6 +235,21 @@ static void membership_controls(){
     }
     auto outside=[](uint32_t i){return i?int64_t(0):int64_t(-1);};
     assert(mgbfs_future_membership(cover,outside)==MgbfsFutureMembership::Excluded);
+    // A quotient mod 2 can describe physical outputs mod 6. Values
+    // outside the quotient ring remain valid when they satisfy residues.
+    for(int64_t a=0;a<6;++a)for(int64_t b=0;b<6;++b){
+        auto get=[&](uint32_t i){return i?b:a;};
+        auto expected=(a+b)%2==0?MgbfsFutureMembership::Member:MgbfsFutureMembership::Excluded;
+        assert(mgbfs_future_membership_projected(cover,6,get)==expected);
+    }
+    auto signed_pair=[](uint32_t i){return i?INT64_MAX:INT64_MIN+1;};
+    assert(mgbfs_future_membership_projected(cover,0,signed_pair)==MgbfsFutureMembership::Member);
+    assert(mgbfs_future_membership_projected(cover,3,signed_pair)==MgbfsFutureMembership::Invalid);
+    auto range_only=cover;range_only.modulus=1;images[0].count=0;
+    assert(mgbfs_future_membership_projected(range_only,3,outside)==MgbfsFutureMembership::Excluded);
+    auto range_valid=[](uint32_t){return int64_t(2);};
+    assert(mgbfs_future_membership_projected(range_only,3,range_valid)==MgbfsFutureMembership::Member);
+    images[0].count=1;
     // Word-ring constraint d=2^64: exact wrap of INT64_MIN+INT64_MIN.
     cover.modulus=0;constraints[0].divisor=0;
     auto word=[](uint32_t){return INT64_MIN;};

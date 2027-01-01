@@ -122,6 +122,14 @@ static void future_cursor(){
     CUDA_OK((cudaError_t)mgbfs_future_scan_pages(1,cover,pages,1,error,nullptr));
     CUDA_OK(cudaDeviceSynchronize());
     require(read(error)==0&&read(p.cursor)==3,"future cursor certified dead");
+    // Reset the independent fixture. In the common quotient ring mod 2,
+    // the physically valid row (2,5) is a member, not an out-of-range key.
+    CUDA_OK(cudaMemset(p.cursor,0,8));
+    write(states,std::vector<uint8_t>{1,2,4,0,5,3});
+    write(images,std::vector<MgbfsFutureImage>{{0,1}});
+    CUDA_OK((cudaError_t)mgbfs_future_scan_pages_v2(1,cover,6,pages,1,error,nullptr));
+    CUDA_OK(cudaDeviceSynchronize());
+    require(read(error)==0&&read(p.cursor)==1,"projected future cursor");
     CUDA_OK(cudaFree(terms));CUDA_OK(cudaFree(constraints));CUDA_OK(cudaFree(images));
     CUDA_OK(cudaFree(pages));CUDA_OK(cudaFree(p.scan_suffix));CUDA_OK(cudaFree(p.proposed_cursor));
     CUDA_OK(cudaFree(p.cursor));CUDA_OK(cudaFree(states));CUDA_OK(cudaFree(error));

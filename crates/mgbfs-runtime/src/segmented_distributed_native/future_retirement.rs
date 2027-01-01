@@ -32,13 +32,20 @@ struct DevicePage {
 }
 const _: [(); 56] = [(); size_of::<DeviceCover>()];
 const _: [(); 80] = [(); size_of::<DevicePage>()];
-type ScanFn =
-    unsafe extern "C" fn(u32, DeviceCover, *const DevicePage, u32, *mut u32, *mut c_void) -> i32;
+type ScanFn = unsafe extern "C" fn(
+    u32,
+    DeviceCover,
+    u64,
+    *const DevicePage,
+    u32,
+    *mut u32,
+    *mut c_void,
+) -> i32;
 fn scan_symbol() -> Option<ScanFn> {
     let p = unsafe {
         libc::dlsym(
             libc::RTLD_DEFAULT,
-            b"mgbfs_future_scan_pages\0".as_ptr().cast(),
+            b"mgbfs_future_scan_pages_v2\0".as_ptr().cast(),
         )
     };
     if p.is_null() {
@@ -552,10 +559,11 @@ impl SegmentedDistributedBfs {
             }));
             upload(&buffer, layout.pages, &pages)?;
             upload(&buffer, layout.error, &[0u32])?;
-            crate::generic_native::checked!(mgbfs_future_scan_pages, unsafe {
+            crate::generic_native::checked!(mgbfs_future_scan_pages_v2, unsafe {
                 (history.scan)(
                     self.plan.state_bytes,
                     c,
+                    wire.physical_bound,
                     buffer.at(layout.pages),
                     chunk.len() as u32,
                     buffer.at(layout.error),

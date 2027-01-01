@@ -8,6 +8,8 @@ from dataclasses import dataclass,field
 from time import perf_counter
 from .graph_definition import GraphDefinition
 from .future_image_credit import NestedImageCover,LinearModuleEnvelope
+from .incoming_image_credit import _uniform_ring
+from .label_lift_cover import LabelLiftCover
 from .credit_page_envelope import MonotonePageProof
 from .structural_storage import ProofUnavailable
 
@@ -53,7 +55,7 @@ def traverse_algebraic_pages(graph,check=None,*,page_extent,max_pages=None,
     """
     if page_extent<1 or max_pages is not None and max_pages<1 or archive_lag<0:
         raise ValueError("ALGEBRAIC_PAGE_CAPACITY")
-    if seal not in ("layer","fill") or cover not in ("auto","span","union"):
+    if seal not in ("layer","fill") or cover not in ("auto","span","union","lift"):
         raise ValueError("ALGEBRAIC_PAGE_POLICY")
     if proof_strategy not in ("scan","gcd","affine"):
         raise ValueError("ALGEBRAIC_PAGE_PROOF")
@@ -61,7 +63,8 @@ def traverse_algebraic_pages(graph,check=None,*,page_extent,max_pages=None,
     if action["kind"]!="matrix":raise ValueError("ALGEBRAIC_PAGE_MATRIX")
     n,m=action["rows"],action["cols"]
     moves=tuple((tuple(g["matrix"]),g["modulo"]) for g in action["generators"])
-    if cover=="auto" and len(set(moves))==1:cover="union"
+    if cover=="auto" and _uniform_ring(graph) is None:cover="lift"
+    elif cover=="auto" and len(set(moves))==1:cover="union"
     tick=check if check is not None else lambda:None
     began=perf_counter()
     pages={};detector={};active=None;next_page=0
@@ -181,7 +184,7 @@ def traverse_algebraic_pages(graph,check=None,*,page_extent,max_pages=None,
                 if builder is None:
                     try:
                         t=perf_counter()
-                        builder=(LinearModuleEnvelope if kind=="span" else NestedImageCover)(graph,check)
+                        builder=({"span":LinearModuleEnvelope,"union":NestedImageCover,"lift":LabelLiftCover}[kind])(graph,check)
                         prep+=perf_counter()-t;builders[kind]=builder
                     except (ProofUnavailable,MemoryError):
                         unavailable.add(kind);continue
