@@ -196,6 +196,9 @@ impl CoverVerifier {
         })
     }
 
+    pub(crate) fn next_earliest_depth(&self) -> Option<u64> {
+        Some(self.level.checked_add(self.offset)?.max(1))
+    }
     fn check_images(&self, target: &[Image]) -> Option<()> {
         if target.is_empty() {
             return None;
@@ -1311,6 +1314,9 @@ impl LiftVerifier {
                 form: ambient,
             }],
         })
+    }
+    pub(crate) fn next_earliest_depth(&self) -> Option<u64> {
+        Some(self.level.checked_add(self.offset)?.max(1))
     }
     /// Cheaper common quotient of the same immutable physical proof.
     /// The ring already certifies wrap/no-wrap; reduce the retained

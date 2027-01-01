@@ -291,6 +291,48 @@ mod native_cover_contract {
         out
     }
     #[test]
+    fn late_rank_pressure_catches_up_only_to_committed_expansion() {
+        let n = 16;
+        let a: Vec<i64> = (0..n)
+            .flat_map(|i| (0..n).map(move |j| i64::from(i == j + 1)))
+            .collect();
+        let root: Vec<_> = (0..n).map(|i| i64::from(i == 0)).collect();
+        let mut v = LiftVerifier::new(n, 1, &root, &[(2, &a), (3, &a)]).unwrap();
+        // A rank first hits its local limit after global depth 12.
+        // It never owned earlier keys; a one-step proof cannot help.
+        let pages: Vec<Vec<i64>> = (8..=12)
+            .map(|j| (0..n).map(|i| i64::from(i == j)).collect())
+            .collect();
+        let leases = [PageId(0, 3), PageId(0, 4)];
+        let mut steps = 0;
+        while v.next_earliest_depth().is_some_and(|d| d <= 12) {
+            let c = v.advance_with(usize::MAX, &|| true).unwrap();
+            steps += 1;
+            let wire = c.wire_v3(12, usize::MAX).unwrap();
+            let scans: Vec<_> = pages
+                .iter()
+                .enumerate()
+                .map(|(i, x)| PageScan {
+                    shard: 0,
+                    segment: i,
+                    initialized: 1,
+                    cursor: u64::from(!member(&wire, x)),
+                    bytes: 1,
+                })
+                .collect();
+            let p = plan(&scans, &leases, 12, c.earliest_depth(), true).unwrap();
+            if p.rows != 0 {
+                assert_eq!(p.remove, vec![PageId(0, 0)]);
+                break;
+            }
+        }
+        assert_eq!(steps, 9);
+        let mut v = LiftVerifier::new(1, 1, &[-1], &[(2, &[1]), (3, &[1])]).unwrap();
+        assert_eq!(v.next_earliest_depth(), Some(1));
+        let _ = v.advance_with(usize::MAX, &|| true).unwrap();
+        assert_eq!(v.next_earliest_depth(), Some(2));
+    }
+    #[test]
     fn native_receipt_remap_and_cumulative_limit() {
         let n = 32;
         let a: Vec<i64> = (0..n)

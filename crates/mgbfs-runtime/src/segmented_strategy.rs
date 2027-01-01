@@ -2189,6 +2189,16 @@ pub fn segmented_window_abi_ready(_: bool) -> bool {
     false
 }
 
+/// The opt-in history kernel version is identified by its exact
+/// symbol. Availability is not GPU acceptance or a guarantee of a
+/// particular graph's live resource admission.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub fn future_history_abi_ready()->bool{
+    !unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_future_scan_pages_v3\0".as_ptr().cast())}.is_null()
+}
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+pub fn future_history_abi_ready()->bool{false}
+
 /// The hash warp path must never silently run a library with reusable
 /// pending slots; atomic and batch remain compatible with earlier bundles.
 #[cfg(all(feature = "cuda", target_os = "linux"))]

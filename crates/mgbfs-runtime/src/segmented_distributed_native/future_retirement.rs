@@ -80,7 +80,7 @@ fn proof_payload_bound(n: usize, g: usize) -> Option<usize> {
         .checked_add(n.checked_mul(2)?.checked_mul(size_of::<u64>())?)?
         // Lifted output/source row classes use two index vectors and
         // one zero-row bitmap, not a dense table of row signatures.
-        .checked_add(n.checked_mul(size_of::<usize>()*2+size_of::<bool>())?)?;
+        .checked_add(n.checked_mul(size_of::<usize>() * 2 + size_of::<bool>())?)?;
     // Old checked cover can coexist during the next proposal.
     persistent.checked_add(temporaries.checked_add(image)?.checked_mul(2)?)
 }
@@ -94,6 +94,13 @@ enum ProofBuilder {
     Lift(LiftVerifier),
 }
 impl ProofBuilder {
+    fn next_due(&self, depth: u64) -> bool {
+        match self {
+            Self::Common(v) => v.next_earliest_depth(),
+            Self::Lift(v) => v.next_earliest_depth(),
+        }
+        .is_some_and(|d| d <= depth)
+    }
     fn advance(
         &mut self,
         budget: usize,
@@ -126,9 +133,20 @@ pub(super) struct FutureHistory {
     host_payload: usize,
     generation: u64,
     disabled: bool,
+    catchup: bool,
+    total_ns: u64,
+    proof_ns: u64,
+    proof_attempts: u64,
+    proof_declines: u64,
+    attempted_pages: u64,
+    completed_pages: u64,
+    borrowed_peak: u64,
+    owned_peak: u64,
+    scratch_source: Option<&'static str>,
 }
 impl FutureHistory {
     pub(super) fn new(g: &GraphDefinitionV2, p: &Plan) -> Option<Self> {
+        let started = std::time::Instant::now();
         let scan = scan_symbol()?;
         let GraphAction::Matrix {
             rows,
@@ -167,6 +185,7 @@ impl FutureHistory {
         } else {
             ProofBuilder::Lift(LiftVerifier::new(n, *cols as usize, &g.start, &operators)?)
         };
+        let initial_ns = elapsed_ns(started);
         Some(Self {
             proof,
             cover: None,
@@ -174,8 +193,28 @@ impl FutureHistory {
             host_payload: payload,
             generation: 0,
             disabled: false,
+            catchup: false,
+            total_ns: initial_ns,
+            proof_ns: initial_ns,
+            proof_attempts: 0,
+            proof_declines: 0,
+            attempted_pages: 0,
+            completed_pages: 0,
+            borrowed_peak: 0,
+            owned_peak: 0,
+            scratch_source: None,
         })
     }
+    pub(super) fn diagnostics(&self) -> serde_json::Value {
+        serde_json::json!({"optional_total_ns":self.total_ns,"proof_prepare_ns":self.proof_ns,
+            "proof_attempts":self.proof_attempts,"proof_declines":self.proof_declines,
+            "attempted_pages":self.attempted_pages,"completed_pages":self.completed_pages,
+            "borrowed_peak_bytes":self.borrowed_peak,"owned_peak_bytes":self.owned_peak,
+            "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled})
+    }
+}
+fn elapsed_ns(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug)]
@@ -224,10 +263,24 @@ impl ScanLayout {
 struct ScratchView {
     ptr: *mut c_void,
     bytes: usize,
+    source: &'static str,
 }
 impl ScratchView {
     fn at<T>(&self, offset: usize) -> *mut T {
         unsafe { self.ptr.cast::<u8>().add(offset).cast() }
+    }
+}
+fn offer_scratch(
+    best: &mut Option<ScratchView>,
+    ptr: *mut c_void,
+    bytes: usize,
+    source: &'static str,
+) {
+    if !ptr.is_null()
+        && (ptr as usize) % std::mem::align_of::<DevicePage>() == 0
+        && best.map_or(true, |b| bytes > b.bytes)
+    {
+        *best = Some(ScratchView { ptr, bytes, source })
     }
 }
 fn upload<T>(b: &ScratchView, offset: usize, rows: &[T]) -> Result<()> {
@@ -259,7 +312,24 @@ impl SegmentedDistributedBfs {
         let Some(mut state) = self.future_history.take() else {
             return Ok(0);
         };
-        let result = self.try_future_pages(&mut state, boundary_stop);
+        let started = std::time::Instant::now();
+        let result = loop {
+            let generation = state.generation;
+            let result = self.try_future_pages(&mut state, boundary_stop);
+            if !matches!(result, Ok(0))
+                || !state.catchup
+                || state.generation == generation
+                || state.cover.as_ref().is_some_and(CheckedCover::fixed_span)
+                || !state.proof.next_due(self.depth)
+                || boundary_stop() != 0
+            {
+                break result;
+            }
+            // Only an actual inability to admit even the minimum extent
+            // justifies catching up more than one suffix step here.
+            // Re-read actual headroom and leases after every retirement.
+        };
+        state.total_ns = state.total_ns.saturating_add(elapsed_ns(started));
         self.future_history = Some(state);
         result
     }
@@ -269,6 +339,7 @@ impl SegmentedDistributedBfs {
         history: &mut FutureHistory,
         boundary_stop: &impl Fn() -> u32,
     ) -> Result<u32> {
+        history.catchup = false;
         // Only ordinary traversal with immutable private hash tables.
         // All other representations (including Batch's shared directory)
         // retain the established path. Recheck the actual runtime state.
@@ -305,11 +376,11 @@ impl SegmentedDistributedBfs {
         let available = self
             .remaining_bytes
             .min((free as u64).saturating_sub(self.reserve_bytes));
-        let preferred = self
+        let descriptor_peak = self
             .segments
             .iter()
             .enumerate()
-            .try_fold(self.layout.device_bytes, |largest, (shard, bucket)| {
+            .try_fold(0u64, |largest, (shard, bucket)| {
                 let n = bucket.len().checked_add(1)?;
                 let bytes = n.checked_mul(size_of::<SegmentDescriptor>())?;
                 let descriptor = if n > 1
@@ -321,9 +392,35 @@ impl SegmentedDistributedBfs {
                 } else {
                     0
                 };
-                Some(largest.max(self.layout.device_bytes.checked_add(descriptor)?))
+                Some(largest.max(descriptor))
             })
             .unwrap_or(u64::MAX);
+        let spare_matches = self
+            .spare_hash_segment
+            .as_ref()
+            .is_some_and(|s| s.desc.capacity == self.layout.rows_per_bank);
+        let preferred = descriptor_peak.saturating_add(if spare_matches {
+            0
+        } else {
+            self.layout.device_bytes
+        });
+        let minimum_layout = fit_segment_layout_compact(
+            false,
+            self.plan.elements,
+            self.plan.state_bytes,
+            1,
+            1,
+            u64::MAX,
+            self.compact_positions,
+        )
+        .map_err(str::to_owned)?
+        .ok_or("FUTURE_MINIMUM_EXTENT")?;
+        let minimum = descriptor_peak.saturating_add(if spare_matches {
+            0
+        } else {
+            minimum_layout.device_bytes
+        });
+        let hard_pressure = available < minimum;
         if available >= preferred
             || self
                 .capacity_limit
@@ -416,11 +513,16 @@ impl SegmentedDistributedBfs {
         }
         // One new structural step per pressured committed boundary;
         // a fixed module is reused, not repeatedly recomputed.
-        if !history.cover.as_ref().is_some_and(CheckedCover::fixed_span) {
-            if let Some((c, changed_builder)) = history
+        if !history.cover.as_ref().is_some_and(CheckedCover::fixed_span)
+            && history.proof.next_due(self.depth)
+        {
+            let start = std::time::Instant::now();
+            history.proof_attempts = history.proof_attempts.saturating_add(1);
+            let proposal = history
                 .proof
-                .advance(host_remaining, &|| boundary_stop() == 0)
-            {
+                .advance(host_remaining, &|| boundary_stop() == 0);
+            history.proof_ns = history.proof_ns.saturating_add(elapsed_ns(start));
+            if let Some((c, changed_builder)) = proposal {
                 // A proved fixed span equals the previous exact span.
                 // Do not rescan known witnesses in an unchanged set.
                 if changed_builder || history.cover.is_none() || !c.fixed_span() {
@@ -430,6 +532,8 @@ impl SegmentedDistributedBfs {
                         .ok_or("FUTURE_COVER_GENERATION")?;
                 }
                 history.cover = Some(c);
+            } else {
+                history.proof_declines = history.proof_declines.saturating_add(1);
             }
         }
         if boundary_stop() != 0 {
@@ -445,29 +549,35 @@ impl SegmentedDistributedBfs {
             return Ok(0);
         }
         if !cover.informative() || cover.at_depth(self.depth).is_none() {
+            history.catchup = hard_pressure && !cover.fixed_span();
             return Ok(0);
         }
-        // The legacy producer metadata queue is a pure scratch lease:
-        // source/owner/route streams are drained at this committed
-        // boundary, and the next route writes its own metadata. Avoid
-        // allocating new memory precisely when the device is full.
-        // Peer packet/carousel queues have additional leases and are
-        // excluded; an isolated local rank may reuse the same metadata.
-        let borrowed = if self
+        // Reuse existing *temporary* workspaces, never a resident
+        // state or packet payload. The route workspace is used only by
+        // kernels on route_stream; owner spill arrays are used only by
+        // owner-lane passes. These streams are drained before upload.
+        // Packet carousels retain their own payload leases, which are
+        // not among the candidate scratch allocations.
+        let mut borrowed = None;
+        if let Some(route) = &self.route_scratch {
+            offer_scratch(&mut borrowed, route.ptr, route.bytes, "route_workspace");
+        }
+        for lane in &self.lanes {
+            for spill in &lane.spill {
+                offer_scratch(&mut borrowed, spill.ptr, spill.bytes, "owner_spill");
+            }
+        }
+        // The legacy or isolated local producer metadata queue is
+        // also safe after its explicitly drained no-lookahead lease.
+        if self
             .packet
             .as_ref()
             .map_or(true, |p| p.future_scratch_reusable())
             && !self.plan.compact_route_lookahead
         {
             let b = &self.send[0].records;
-            (!b.ptr.is_null() && (b.ptr as usize) % std::mem::align_of::<DevicePage>() == 0)
-                .then_some(ScratchView {
-                    ptr: b.ptr,
-                    bytes: b.bytes,
-                })
-        } else {
-            None
-        };
+            offer_scratch(&mut borrowed, b.ptr, b.bytes, "producer_metadata");
+        }
         let allocation = usize::try_from(available).unwrap_or(usize::MAX);
         // Prefer an existing lease when it is large enough to host one
         // page; otherwise retain the fallible allocation fallback.
@@ -523,6 +633,7 @@ impl SegmentedDistributedBfs {
                     let buffer = ScratchView {
                         ptr: allocation.ptr,
                         bytes: allocation.bytes,
+                        source: "owned",
                     };
                     break (layout, buffer, lo, Some(allocation));
                 }
@@ -533,11 +644,15 @@ impl SegmentedDistributedBfs {
             }
         };
         self.future_scan_peak_bytes = self.future_scan_peak_bytes.max(layout.bytes as u64);
+        history.scratch_source = Some(buffer.source);
         if let Some(allocation) = owned.as_ref() {
+            history.owned_peak = history.owned_peak.max(allocation.bytes as u64);
             self.storage_peak_requested = self.storage_peak_requested.max(
                 (self.storage_budget - self.remaining_bytes)
                     .saturating_add(allocation.bytes as u64),
             );
+        } else {
+            history.borrowed_peak = history.borrowed_peak.max(layout.bytes as u64);
         }
         upload(&buffer, layout.images, &wire.images)?;
         upload(&buffer, layout.constraints, &wire.constraints)?;
@@ -579,6 +694,7 @@ impl SegmentedDistributedBfs {
             }));
             upload(&buffer, layout.pages, &pages)?;
             upload(&buffer, layout.error, &[0u32])?;
+            history.attempted_pages = history.attempted_pages.saturating_add(chunk.len() as u64);
             crate::generic_native::checked!(mgbfs_future_scan_pages_v3, unsafe {
                 (history.scan)(
                     self.plan.state_bytes,
@@ -626,6 +742,7 @@ impl SegmentedDistributedBfs {
                 s.cursor = cursor;
             }
             processed += chunk.len();
+            history.completed_pages = history.completed_pages.saturating_add(chunk.len() as u64);
         }
         scans.truncate(processed);
         // The host must validate the entire receipt before making a
@@ -670,6 +787,7 @@ impl SegmentedDistributedBfs {
             self.future_retired_rows = retired;
             self.future_retired_extent_bytes = retired_bytes;
         }
+        history.catchup = hard_pressure;
         Ok(0)
     }
 }
