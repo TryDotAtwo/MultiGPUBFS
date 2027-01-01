@@ -547,6 +547,12 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
 
             check()
             yield compile_coupled_layers(graph, check), "analytic_coupled_permutation"
+        # Independent exact fallback: rooted row normalizers also cover
+        # noninvertible matrix actions and directed permutation supports.
+        from .row_multiset_quotient import RowMultisetLayers
+
+        check()
+        yield RowMultisetLayers.compile(graph, check), None
 
     try:
         check()
@@ -639,6 +645,9 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
         report.update(xor_rank_domain=orbit.domain, xor_maximum_generator_weight=orbit.maximum_weight)
     else:
         report["rank_domain"] = orbit.domain
+        if backend == "analytic_root_row_multiset":
+            report.update(row_multiset_representatives=sum(map(len, orbit.layers)),
+                          row_multiset_blocks=[len(block) for block in orbit.blocks])
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,
@@ -666,6 +675,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",
             "analytic_matrix_translation_product": "CERTIFIED_MODULAR_TRANSLATION_PRODUCT",
             "analytic_matrix_block_product": "CERTIFIED_INDEPENDENT_MATRIX_BLOCKS",
+            "analytic_root_row_multiset": "CERTIFIED_ROOT_ROW_NORMALIZER",
             "analytic_matrix_tree_frame": "CERTIFIED_TREE_INCIDENCE_FRAME",
             "analytic_matrix_row_coordinates": "CERTIFIED_DIAGONAL_ROW_CONJUGACY",
             "analytic_matrix_phased_radix": "CERTIFIED_PERIODIC_RADIX_PRODUCT",

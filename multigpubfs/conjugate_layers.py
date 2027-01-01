@@ -161,10 +161,19 @@ class ConjugateLayers:
                 position_group = _group(moves, tick)
             except ProofUnavailable:
                 position_group = ()
-        if not position_group and len(representative) == n:
-            from .symmetric_cycle_quotient import SymmetricCycleLayers
+        if not position_group:
+            if len(representative) == n:
+                from .symmetric_cycle_quotient import SymmetricCycleLayers
 
-            return SymmetricCycleLayers.compile(seed, moves, limit, check, reachable_lower)
+                return SymmetricCycleLayers.compile(seed, moves, limit, check, reachable_lower)
+            from .graph_definition import GraphDefinition
+            from .row_multiset_quotient import RowMultisetLayers
+
+            # This candidate is not limited by a discrete-arc group size or
+            # the presence of transpositions in the original action set.
+            graph = GraphDefinition.permutation([list(m) for m in moves], list(seed))
+            return RowMultisetLayers.compile(graph, check, limit=limit,
+                                             reachable_lower=reachable_lower)
         storage.refresh()
         compatible, symbol_actions = [], []
         for p, inv, pi in position_group:
