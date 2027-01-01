@@ -57,8 +57,11 @@ pub(crate) fn profile_worthwhile(query: (f64, f64), direct: Option<(f64, f64)>) 
 }
 
 pub(crate) fn passes(pair: [u64; SUPPORT], deploy: u64, charge: u64) -> bool {
-    let (gain, cost) = offer(pair, deploy, charge);
-    pair.iter().all(|&t| t != 0) && gain > cost
+    // Cold sensitivity bound, not a probability of a faster width.
+    // Even eliminating the incumbent's entire measured tile time
+    // must pay for instrumentation at both observed operating points.
+    // The span of one program says nothing about another program.
+    u128::from(pair[0].min(pair[1])) * u128::from(deploy) > u128::from(charge)
 }
 
 pub(crate) fn choose_challenger(times: [u64; CROSS.len()]) -> bool {
@@ -96,33 +99,50 @@ pub(crate) fn widths(
 pub(crate) struct WidthRisk {
     pub(crate) loss_ns: u128,
     pub(crate) loss_pairs: u32,
+    pub(crate) saving_ns: u128,
+    pub(crate) wins: u64,
 }
 
 impl WidthRisk {
     pub(crate) fn update(&mut self, cross: [u64; CROSS.len()], promoted: bool) {
         if promoted {
-            self.loss_ns = 0;
-            self.loss_pairs = 0;
+            *self = Self::default();
         } else if !cross.contains(&0) {
             let [a, b, c, d] = cross;
-            self.loss_ns += u128::from(b.saturating_sub(a)) + u128::from(c.saturating_sub(d));
+            for (control, challenger) in [(a, b), (d, c)] {
+                self.loss_ns += u128::from(challenger.saturating_sub(control));
+                self.saving_ns += u128::from(control.saturating_sub(challenger));
+                self.wins += u64::from(challenger < control);
+            }
             self.loss_pairs += 1;
         }
     }
 
     pub(crate) fn funds(&self, control: [u64; SUPPORT], deploy: u64, cost: u64) -> bool {
-        // Two sensitivity models, no prior odds. The original endpoint
-        // model prices an unseen width. Under exchangeable paired losses
-        // against this incumbent, the Bayesian bootstrap predictive mean
-        // is the average positive loss per ABBA experiment. Use the larger
-        // risk, never add the same opportunity cost twice.
-        let (gain, base) = offer(control, deploy, cost);
-        let observed = if self.loss_pairs == 0 {
-            0.0
-        } else {
-            self.loss_ns as f64 / self.loss_pairs as f64
-        };
-        !control.contains(&0) && gain > base.max(cost as f64 + observed)
+        if !passes(control, deploy, cost) {
+            return false;
+        }
+        if self.loss_pairs == 0 {
+            return true;
+        }
+        // Conditional on exchangeable signed control-minus-challenger
+        // differences within this incumbent/range. Bootstrap the observed
+        // differences, not the two control times. Under Dirichlet(1,...,1)
+        // weights the predictive chance of two strict wins is
+        // w(w+1)/[n(n+1)]. Given those wins the posterior expected signed
+        // saving adds two observations at the mean of the winning subset.
+        // Charge adverse B tiles even if the width is never promoted.
+        let w = self.wins as f64;
+        if w == 0.0 {
+            return false;
+        }
+        let n = f64::from(self.loss_pairs) * SUPPORT as f64;
+        let gain = self.saving_ns as f64;
+        let loss = self.loss_ns as f64;
+        let promotion = (w / n) * ((w + 1.0) / (n + 1.0));
+        let conditional = (gain - loss + SUPPORT as f64 * gain / w) / (n + SUPPORT as f64);
+        let exposure = SUPPORT as f64 * loss / n;
+        deploy as f64 * promotion * conditional > cost as f64 + exposure
     }
 }
 
@@ -155,7 +175,7 @@ mod tests {
         let mut risk = WidthRisk::default();
         risk.update([100, 200, 218, 118], false);
         assert!(!risk.funds([100, 118], 200, 0));
-        assert!(risk.funds([100, 118], 201, 0));
+        assert!(!risk.funds([100, 118], u64::MAX, 0));
         risk.update([100, 80, 90, 118], true);
         assert!(risk.funds([80, 90], 200, 0));
     }
@@ -163,11 +183,25 @@ mod tests {
     #[test]
     fn observation_value_pays_for_both_orders_and_the_unissued_horizon() {
         let pair = [100, 118];
-        // One ns per future tile, nine ns expected opportunity cost.
-        assert!(!passes(pair, 16, 7));
-        assert!(passes(pair, 17, 7));
-        assert!(!passes([100, 100], u64::MAX, 0));
+        assert!(!passes(pair, 1, 100));
+        assert!(passes(pair, 1, 99));
+        assert!(passes([100, 100], 1, 99));
+        assert!(!passes([100, 10000], 1, 100));
         assert!(!passes([0, 100], u64::MAX, 0));
+    }
+
+    #[test]
+    fn paired_outcomes_price_deployment_even_when_controls_are_identical() {
+        // Differences +12 and -4: P(promote)=1/3, conditional mean=8,
+        // trial downside=4. Three tiles pay eight, including four overhead.
+        for cross in [[100, 88, 104, 100], [100, 104, 88, 100]] {
+            let mut risk = WidthRisk::default();
+            risk.update(cross, false);
+            assert!(!risk.funds([100, 100], 3, 4));
+            assert!(risk.funds([100, 100], 4, 4));
+            risk.update([100, 200, 200, 100], false);
+            assert!(!risk.funds([100, 10000], u64::MAX, 4));
+        }
     }
 
     #[test]

@@ -1413,6 +1413,12 @@ impl Dispatch {
                     "incumbent": old, "challenger": other,
                     "tried_in_range": r.widths.tested, "blocks_per_sm_by_warps": r.widths.active,
                     "paired_loss_ns": r.risk.loss_ns as f64, "paired_loss_count": r.risk.loss_pairs,
+                    "paired_saving_ns": r.risk.saving_ns as f64, "paired_wins": r.risk.wins,
+                    "next_width_model": if r.risk.loss_pairs == 0 {
+                        "COLD_BREAK_EVEN"
+                    } else {
+                        "PAIRED_SIGNED_BOOTSTRAP"
+                    },
                     "chosen_threads": selected,
                     "chosen_blocks": (1 + (p.work - 1) / selected).min(p.geometry.max_grid),
                     "counting_partition": p.partitioned,
@@ -1570,14 +1576,16 @@ mod tests {
         round.control = [100, 118];
         round.cross = [100, 200, 218, 118];
         round.risk.update(round.cross, false);
-        // One ns per deployable tile against two observed 100 ns losses.
+        // Noise on A cannot fund more probes after two losses on B.
         let horizon = CROSS.len() as u64 + 200;
         round.propose(horizon, 0);
         assert!(round.phase == Phase::Fixed);
         round.propose(horizon + 1, 0);
-        assert!(round.phase == Phase::Cross);
-        round.risk.update(round.cross, true);
+        assert!(round.phase == Phase::Fixed);
+        round.risk.update([100, 80, 90, 118], true);
+        round.control = [80, 80];
         round.propose(horizon, 0);
-        assert_eq!(round.widths.challenger, 128);
+        assert!(round.phase == Phase::Cross);
+        assert_eq!(round.widths.challenger, 64);
     }
 }
