@@ -118,6 +118,10 @@ pub mod native_fault;
 
 /// Checked contracts for the in-progress segmented history backend.
 pub mod segmented_history;
+// Experimental checked proof builder, not yet enabled in native dispatch.
+#[cfg(any(test, feature = "cuda"))]
+#[allow(dead_code)]
+mod future_cover_certificate;
 pub mod segmented_strategy;
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
