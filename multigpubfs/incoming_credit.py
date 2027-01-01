@@ -27,34 +27,36 @@ def _bezout(a,b):
     return old_r,old_s,old_t
 
 
-def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False):
-    """Exact kernel cardinality over Z/modulus using invertible operations.
+def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False,
+                    columns=None,basis=False):
+    """Rectangular diagonalization with optional left map and inverse.
 
-    A divisibility-ordered Smith form is unnecessary: any diagonal form
-    reached by unimodular row/column operations preserves kernel size.
-    Every non-divisible elimination strictly decreases the positive pivot.
-    Entries are reduced modulo the modulus after every operation.
+    Only invertible row and column operations are used. Smith ordering
+    is unnecessary for the image or kernel. A positive pivot strictly
+    decreases on every non-divisible elimination.
     """
-    if modulus<1 or len(matrix)!=n*n:
+    c=n if columns is None else columns
+    if modulus<1 or n<0 or c<0 or len(matrix)!=n*c:
         raise ValueError("CREDIT_KERNEL_SHAPE")
     tick=check if check is not None else lambda:None
     storage=ProofStorage(check)
-    storage.fits((1+int(transform))*n*(storage.tuple_bytes(n)+n*getsizeof(modulus)))
-    a=[[matrix[i*n+j]%modulus for j in range(n)] for i in range(n)]
+    storage.fits(n*(storage.tuple_bytes(c)+c*getsizeof(modulus))+
+                 (int(transform)+int(basis))*n*(storage.tuple_bytes(n)+n*getsizeof(modulus)))
+    a=[[matrix[i*c+j]%modulus for j in range(c)] for i in range(n)]
     u=[[int(i==j) for j in range(n)] for i in range(n)] if transform else None
+    w=[[int(i==j) for j in range(n)] for i in range(n)] if basis else None
     diagonal=[]
     result=1
-    for k in range(n):
+    for k in range(min(n,c)):
         tick()
-        pivot=next(((i,j) for i in range(k,n) for j in range(k,n) if a[i][j]),None)
+        pivot=next(((i,j) for i in range(k,n) for j in range(k,c) if a[i][j]),None)
         if pivot is None:
-            result=(result*modulus**(n-k) if limit is None else
-                    _mul(result,_bounded_power(modulus,n-k,limit),limit))
-            diagonal.extend([0]*(n-k))
             break
         i,j=pivot
         a[k],a[i]=a[i],a[k]
         if u is not None:u[k],u[i]=u[i],u[k]
+        if w is not None:
+            for row in w:row[k],row[i]=row[i],row[k]
         for row in a:
             row[k],row[j]=row[j],row[k]
         while True:
@@ -67,6 +69,8 @@ def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False):
                     quotient=b//p
                     a[i]=[(x-quotient*y)%modulus for x,y in zip(a[i],a[k])]
                     if u is not None:u[i]=[(x-quotient*y)%modulus for x,y in zip(u[i],u[k])]
+                    if w is not None:
+                        for row in w:row[k]=(row[k]+quotient*row[i])%modulus
                 else:
                     g,s,t=_bezout(p,b)
                     old,new=a[k],a[i]
@@ -76,8 +80,13 @@ def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False):
                         old,new=u[k],u[i]
                         u[k]=[(s*x+t*y)%modulus for x,y in zip(old,new)]
                         u[i]=[((-b//g)*x+(p//g)*y)%modulus for x,y in zip(old,new)]
+                    if w is not None:
+                        for row in w:
+                            x,y=row[k],row[i]
+                            row[k]=((p//g)*x+(b//g)*y)%modulus
+                            row[i]=(-t*x+s*y)%modulus
             reduced=False
-            for j in range(k+1,n):
+            for j in range(k+1,c):
                 b,p=a[k][j],a[k][k]
                 if not b:
                     continue
@@ -98,8 +107,13 @@ def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False):
         diagonal.append(a[k][k])
         result*=gcd(a[k][k],modulus)
         if limit is not None and result>limit:
-            return limit+1,(),None
-    return result,tuple(diagonal),None if u is None else tuple(tuple(row) for row in u)
+            return limit+1,(),None,None
+    pivots=len(diagonal)
+    free=c-pivots
+    result=result*modulus**free if limit is None else _mul(result,_bounded_power(modulus,free,limit),limit)
+    diagonal.extend([0]*(n-pivots))
+    return (result,tuple(diagonal),None if u is None else tuple(tuple(row) for row in u),
+            None if w is None else tuple(tuple(row) for row in w))
 
 
 def modular_kernel_size(matrix,n,modulus,check=None,*,limit=None):

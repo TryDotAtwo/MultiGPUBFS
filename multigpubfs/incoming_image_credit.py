@@ -1,7 +1,7 @@
 """Target-dependent credit certificates over a certified uniform residue ring."""
 from dataclasses import dataclass
 from collections import Counter
-from math import gcd
+from math import gcd,prod
 from time import perf_counter
 from .graph_definition import GraphDefinition
 from .incoming_credit import _modular_reduce,_no_wrap,_WORD
@@ -13,30 +13,53 @@ from sys import getsizeof
 class ResidueImage:
     q: int
     rows: int
-    transform: tuple
-    divisors: tuple
+    constraints: tuple
     kernel: int
 
     @classmethod
     def compile(cls,matrix,n,q,check=None):
-        count,diagonal,u=_modular_reduce(matrix,n,q,check,transform=True)
-        return cls(q,n,u,tuple(gcd(d,q) for d in diagonal),count)
+        _,diagonal,u,_=_modular_reduce(matrix,n,q,check,transform=True)
+        return cls.from_reduction(n,q,diagonal,u,check)
+
+    @classmethod
+    def from_reduction(cls,n,q,diagonal,u,check=None):
+        constraints=[]
+        storage=ProofStorage(check)
+        for row,d0 in zip(u,diagonal):
+            d=gcd(d0,q)
+            if d==1:
+                continue  # a unit diagonal imposes no membership condition
+            dense=tuple(v%d for v in row)
+            nz=tuple(i for i,v in enumerate(dense) if v)
+            # Same congruence, choose the smaller actual coefficient
+            # representation; no hard-coded density cutoff.
+            if 2*storage.tuple_bytes(len(nz))<storage.tuple_bytes(n):
+                values=tuple(dense[i] for i in nz)
+                constraints.append((d,nz,values))
+            else:
+                constraints.append((d,None,dense))
+        return cls(q,n,tuple(constraints),prod(gcd(d,q) for d in diagonal))
 
     def contains(self,target,columns,check=None):
         if len(target)!=self.rows*columns:
             raise ValueError("CREDIT_IMAGE_SHAPE")
         tick=check if check is not None else lambda:None
-        for row,d in zip(self.transform,self.divisors):
+        for d,indices,values in self.constraints:
             tick()
             for j in range(columns):
-                # d divides q, so reduction mod q does not alter divisibility.
-                if sum(v*target[i*columns+j] for i,v in enumerate(row))%d:
+                terms=enumerate(values) if indices is None else zip(indices,values)
+                if sum(v*target[i*columns+j] for i,v in terms)%d:
                     return False
         return True
 
     @property
     def cardinality(self):
         return self.q**self.rows//self.kernel
+
+    def retained_bytes(self):
+        return (getsizeof(self)+getsizeof(self.constraints)+
+                sum(getsizeof(row)+getsizeof(row[1])+getsizeof(row[2])
+                    for row in self.constraints))
 
 
 def _uniform_ring(graph):
@@ -58,7 +81,8 @@ def _multiply(a,b,n,q,check):
     rows=[]
     for i in range(n):
         if check:check()
-        rows.extend(sum(a[i*n+k]*b[k*n+j] for k in range(n))%q for j in range(n))
+        terms=tuple((k,a[i*n+k]%q) for k in range(n) if a[i*n+k]%q)
+        rows.extend(sum(value*b[k*n+j] for k,value in terms)%q for j in range(n))
     return tuple(rows)
 
 
@@ -130,7 +154,7 @@ def compile_image_credit(graph,check=None,*,pair_products=True):
         required=storage.tuple_bytes(n*n)+n*(storage.tuple_bytes(n)+n*getsizeof(q))
         storage.fits(required)
         im=ResidueImage.compile(a,n,q,check)
-        storage.retain(required+getsizeof(im)+getsizeof(im.divisors))
+        storage.retain(getsizeof(a)+im.retained_bytes())
         images[a]=im
         return im
     cover=[]
