@@ -371,6 +371,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_binary_orbit_generator_reduction_v1", Value::from(segmented_abi_ready())),
         ("segmented_generation_transfer_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_generation_serialized_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
+        ("segmented_generation_serialized_budget_v1", Value::from(mgbfs_runtime::segmented_strategy::generation_serialized_budget_abi_ready())),
         ("segmented_hash_generation_receipt_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_packet_transport_v1", Value::from(mgbfs_runtime::segmented_strategy::packet_transport_abi_ready())),
         ("segmented_explicit_csr_v1", Value::from(explicit_csr_ready(false))),

@@ -180,26 +180,118 @@ fn min_assignment(cost: &[Vec<Option<u128>>]) -> Option<Vec<usize>> {
     out.iter().all(|&j| j < m).then_some(out)
 }
 
-// Exact best serialized-wire matching at one prescribed compute peak and
-// strict completion target. Donors with time >= target are compulsory;
-// optional transfers cannot make a feasible solution to this target worse
-// by being removed. The remaining ranks are available as helpers.
-fn at_target(
+/// Measured calls, not an invented timing prior. Only the actually
+/// observed rectangular shape and the slowest call are reusable.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MatchingEvidence {
+    pub(crate) calls: u64,
+    pub(crate) max_ns: u64,
+    pub(crate) donors: u32,
+    pub(crate) helpers: u32,
+}
+impl MatchingEvidence {
+    fn observe(&mut self, d: usize, h: usize, elapsed: u64) {
+        self.calls = self.calls.saturating_add(1);
+        self.max_ns = self.max_ns.max(elapsed);
+        let shape = (d as u32, h as u32);
+        let work = |(a, b): (u32, u32)| (u128::from(a) * u128::from(a) * u128::from(b), a, b);
+        if work(shape) > work((self.donors, self.helpers)) {
+            (self.donors, self.helpers) = shape;
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchPrice {
+    pub(crate) ns_per_call: u64,
+    pub(crate) donors: u32,
+    pub(crate) helpers: u32,
+    pub(crate) net_gain_ns: u64,
+    pub(crate) calls: u32,
+}
+impl SearchPrice {
+    pub(crate) fn budget(self, possible_gain: u128) -> u64 {
+        let credit = u128::from(self.net_gain_ns).min(possible_gain);
+        if self.ns_per_call == 0 {
+            return 0;
+        }
+        // Strictly less than the previous observed positive net model
+        // gain, bounded also by that committed layer's actual call count.
+        ((credit.saturating_sub(1) / u128::from(self.ns_per_call)).min(u128::from(self.calls)))
+            as u64
+    }
+}
+impl MatchingEvidence {
+    pub(crate) fn feedback(self, net: u64) -> [u64; 3] {
+        [
+            self.max_ns,
+            (u64::from(self.donors) << 48)
+                | (u64::from(self.helpers) << 32)
+                | self.calls.min(u64::from(u32::MAX)),
+            net,
+        ]
+    }
+}
+pub(crate) fn common_price(rows: &[[u64; 3]]) -> Option<SearchPrice> {
+    let shape = rows.first()?[1];
+    if rows.iter().any(|r| r[1] != shape || r[0] == 0 || r[2] == 0) {
+        return None;
+    }
+    let donors = (shape >> 48) as u32;
+    let helpers = ((shape >> 32) & 0xffff) as u32;
+    let calls = shape as u32;
+    if donors == 0 || helpers == 0 || calls == 0 {
+        return None;
+    }
+    Some(SearchPrice {
+        ns_per_call: rows.iter().map(|r| r[0]).max()?,
+        donors,
+        helpers,
+        calls,
+        net_gain_ns: rows.iter().map(|r| r[2]).min()?,
+    })
+}
+#[derive(Clone, Copy, Debug)]
+struct CallBudget {
+    remaining: u64,
+    donors: u32,
+    helpers: u32,
+}
+enum Match {
+    Feasible(Vec<Pair>, u128),
+    Impossible,
+    Unverified,
+}
+
+// Exact minimum wire at a prescribed compute peak and strict completion
+// target. No forbidden or unpriced edge is manufactured.
+fn matching_at_peak(
     times: &[u128],
     target: u128,
     peak: u128,
     quote: &impl Fn(usize, usize) -> Option<Lease>,
-) -> Option<Vec<Pair>> {
+    stats: &mut MatchingEvidence,
+    budget: Option<&mut CallBudget>,
+) -> Match {
     if peak >= target {
-        return None;
+        return Match::Impossible;
     }
     let donors: Vec<_> = (0..times.len()).filter(|&i| times[i] >= target).collect();
     let helpers: Vec<_> = (0..times.len())
         .filter(|&i| times[i] < target && times[i] < peak)
         .collect();
     if donors.is_empty() || donors.len() > helpers.len() {
-        return None;
+        return Match::Impossible;
     }
+    if let Some(b) = budget {
+        if b.remaining == 0
+            || donors.len() > b.donors as usize
+            || helpers.len() > b.helpers as usize
+        {
+            return Match::Unverified;
+        }
+        b.remaining -= 1;
+    }
+    let started = std::time::Instant::now();
     let offers: Vec<Vec<_>> = donors
         .iter()
         .map(|&i| {
@@ -213,15 +305,51 @@ fn at_target(
         .iter()
         .map(|row| row.iter().map(|o| o.map(|(_, w)| w)).collect())
         .collect();
-    let assignment = min_assignment(&costs)?;
-    let mut out = Vec::new();
-    for (i, j) in assignment.into_iter().enumerate() {
-        out.push((donors[i], helpers[j], offers[i][j]?.0));
+    // On the native domain n<=128 and wire<=u64::MAX*(u32::MAX+1).
+    // Also guard non-native callers: bound every potential/reduced-cost
+    // operation by a conservative quadratic multiple of maximum edge cost.
+    let max = costs.iter().flatten().filter_map(|x| *x).max().unwrap_or(0);
+    let dim = (donors.len() + helpers.len() + 1) as u128;
+    if max
+        .checked_mul(dim)
+        .and_then(|v| v.checked_mul(dim))
+        .map_or(true, |v| v > i128::MAX as u128)
+    {
+        return Match::Unverified;
     }
-    let estimate = price(times, &out, quote)?.0;
-    (estimate < target).then_some(out)
+    let assignment = min_assignment(&costs);
+    let ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    stats.observe(donors.len(), helpers.len(), ns);
+    let Some(assignment) = assignment else {
+        return Match::Impossible;
+    };
+    let mut out = Vec::new();
+    let mut total = 0u128;
+    for (i, j) in assignment.into_iter().enumerate() {
+        let Some((rows, wire)) = offers[i][j] else {
+            return Match::Unverified;
+        };
+        let Some(next) = total.checked_add(wire) else {
+            return Match::Unverified;
+        };
+        total = next;
+        out.push((donors[i], helpers[j], rows));
+    }
+    Match::Feasible(out, total)
 }
 
+fn at_target(
+    times: &[u128],
+    target: u128,
+    peak: u128,
+    quote: &impl Fn(usize, usize) -> Option<Lease>,
+    stats: &mut MatchingEvidence,
+) -> Option<Vec<Pair>> {
+    match matching_at_peak(times, target, peak, quote, stats, None) {
+        Match::Feasible(pairs, _) if price(times, &pairs, quote)?.0 < target => Some(pairs),
+        _ => None,
+    }
+}
 // Fixed-assignment candidates: the continuous relaxation is convex piecewise
 // linear, with breakpoints where a donor reaches its compulsory one row.
 // The integer feasible minimum compute peak is another endpoint. Rounding
@@ -253,6 +381,22 @@ pub(crate) fn refine(
     incumbent: u128,
     seeds: &[Vec<Pair>],
     quote: impl Fn(usize, usize) -> Option<Lease>,
+) -> Option<(u128, Vec<Pair>)> {
+    refine_measured(
+        times,
+        incumbent,
+        seeds,
+        quote,
+        &mut MatchingEvidence::default(),
+    )
+}
+
+pub(crate) fn refine_measured(
+    times: &[u128],
+    incumbent: u128,
+    seeds: &[Vec<Pair>],
+    quote: impl Fn(usize, usize) -> Option<Lease>,
+    stats: &mut MatchingEvidence,
 ) -> Option<(u128, Vec<Pair>)> {
     if times.len() < 3 || incumbent == 0 {
         return None;
@@ -322,7 +466,7 @@ pub(crate) fn refine(
             break;
         }
         previous_donors = donors;
-        let Some(pairs) = at_target(times, best, peak, &quote) else {
+        let Some(pairs) = at_target(times, best, peak, &quote, stats) else {
             break;
         };
         let Some((time, _, _)) = price(times, &pairs, &quote) else {
@@ -337,9 +481,288 @@ pub(crate) fn refine(
     winner.map(|w| (best, w))
 }
 
+/// Result of a bounded exact search. A certified optimum is relative to
+/// the disjoint-lease model and available directed quotes, not hardware.
+#[derive(Debug)]
+pub(crate) struct ExactSearch {
+    pub(crate) estimate: u128,
+    pub(crate) pairs: Vec<Pair>,
+    pub(crate) optimal: bool,
+    pub(crate) calls: u64,
+    pub(crate) work_units: u64,
+}
+enum Target {
+    Improvement(u128, Vec<Pair>),
+    Impossible,
+    Unverified,
+}
+
+// At the upper endpoint U every edge feasible anywhere in [L,U] is
+// feasible, with no larger wire than at a smaller peak. Thus the minimum
+// wire W(U) lower bounds every plan in the interval. L+W(U)>=H excludes
+// the entire interval. No matching at U excludes the interval as well.
+fn search_target(
+    times: &[u128],
+    target: u128,
+    quote: &impl Fn(usize, usize) -> Option<Lease>,
+    stats: &mut MatchingEvidence,
+    budget: &mut CallBudget,
+) -> Target {
+    if target == 0 {
+        return Target::Impossible;
+    }
+    let required: Vec<_> = (0..times.len()).filter(|&i| times[i] >= target).collect();
+    if required.is_empty() || required.len() > times.len() - required.len() {
+        return Target::Impossible;
+    }
+    // Even constructing the quote matrix must lie inside the observed
+    // comparable rectangle. An unpriced larger scan is unverified.
+    if required.len() > budget.donors as usize
+        || times.len() - required.len() > budget.helpers as usize
+    {
+        return Target::Unverified;
+    }
+    if budget.remaining == 0 {
+        return Target::Unverified;
+    }
+    // One full rectangular quote scan is charged as a matching-call
+    // equivalent. It is no larger than constructing and solving that
+    // same priced rectangle, and is not silently free.
+    budget.remaining -= 1;
+    let mut lower = 0u128;
+    // Bound away all peaks below the largest individual minimum.
+    for i in required {
+        let p = (0..times.len())
+            .filter(|&j| times[j] < target)
+            .filter_map(|j| quote(i, j)?.minimum_peak())
+            .min();
+        let Some(p) = p else {
+            return Target::Impossible;
+        };
+        lower = lower.max(p);
+    }
+    if lower >= target {
+        return Target::Impossible;
+    }
+    let mut intervals = vec![(lower, target - 1)];
+    while let Some((l, u)) = intervals.pop() {
+        // Each nontrivial interval needs one paid assignment. Geometry and
+        // available-call budget are checked before any matrix is built.
+        match matching_at_peak(times, target, u, quote, stats, Some(budget)) {
+            Match::Impossible => continue,
+            Match::Unverified => return Target::Unverified,
+            Match::Feasible(pairs, w) => {
+                let Some((actual, realized_peak, actual_wire)) = price(times, &pairs, quote) else {
+                    return Target::Unverified;
+                };
+                if actual_wire != w || realized_peak > u {
+                    return Target::Unverified;
+                }
+                if actual < target {
+                    return Target::Improvement(actual, pairs);
+                }
+                if l.checked_add(w).map_or(true, |v| v >= target) {
+                    continue;
+                }
+                // This same minimum-wire matching remains feasible at every
+                // peak >= its realized compute peak. Monotonicity proves
+                // W(P)=W(U) over that whole interval. Since its exact price
+                // did not improve, discharge that plateau without another
+                // assignment. Only the interval below it can still win.
+                if realized_peak <= l {
+                    continue;
+                }
+                let upper = realized_peak - 1;
+                if upper < l {
+                    continue;
+                }
+                if upper == l {
+                    intervals.push((l, l));
+                    continue;
+                }
+                let mid = l + (upper - l) / 2;
+                intervals.push((mid + 1, upper));
+                intervals.push((l, mid));
+            }
+        }
+    }
+    Target::Impossible
+}
+
+pub(crate) fn exact_bounded(
+    times: &[u128],
+    incumbent: u128,
+    pairs: Vec<Pair>,
+    quote: impl Fn(usize, usize) -> Option<Lease>,
+    calls: u64,
+    donors: u32,
+    helpers: u32,
+    stats: &mut MatchingEvidence,
+) -> ExactSearch {
+    let mut result = ExactSearch {
+        estimate: incumbent,
+        pairs,
+        optimal: false,
+        calls: 0,
+        work_units: 0,
+    };
+    let calls_before = stats.calls;
+    let mut budget = CallBudget {
+        remaining: calls,
+        donors,
+        helpers,
+    };
+    loop {
+        match search_target(times, result.estimate, &quote, stats, &mut budget) {
+            Target::Improvement(estimate, pairs) => {
+                result.estimate = estimate;
+                result.pairs = pairs;
+            }
+            Target::Impossible => {
+                result.optimal = true;
+                break;
+            }
+            Target::Unverified => break,
+        }
+    }
+    result.work_units = calls - budget.remaining;
+    result.calls = stats.calls - calls_before;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn common_feedback_uses_slowest_price_smallest_net_and_actual_call_budget() {
+        let e = MatchingEvidence {
+            calls: 4,
+            max_ns: 12,
+            donors: 2,
+            helpers: 3,
+        };
+        let mut f = e.feedback(100);
+        f[0] = 20;
+        f[2] = 90;
+        let price = common_price(&[e.feedback(100), f]).unwrap();
+        assert_eq!(price.ns_per_call, 20);
+        assert_eq!(price.budget(1000), 4);
+        assert_eq!(price.budget(40), 1);
+        assert_eq!(price.budget(20), 0);
+        assert!(common_price(&[e.feedback(100), [20, f[1] + 1, 90]]).is_none());
+        assert!(common_price(&[e.feedback(100), [20, f[1], 0]]).is_none());
+    }
+
+    #[test]
+    fn exact_intervals_match_independent_disjoint_enumeration() {
+        // Deterministic test instances vary rates, capacities and missing
+        // directed links. The optimizer sees only the physical quote.
+        let mut seed = 7u64;
+        let mut rng = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for n in [3usize, 4, 5] {
+            for _ in 0..150 {
+                let counts: Vec<_> = (0..n).map(|_| 2 + rng() % 7).collect();
+                let rates: Vec<_> = (0..n).map(|_| 1 + rng() % 5).collect();
+                let times: Vec<_> = (0..n).map(|i| u128::from(counts[i] * rates[i])).collect();
+                let mut quotes = vec![vec![None; n]; n];
+                for i in 0..n {
+                    for j in 0..n {
+                        if times[i] > times[j] && rng() % 4 != 0 {
+                            quotes[i][j] = Some(Lease {
+                                donor_rows: counts[i],
+                                donor_rate: rates[i],
+                                helper_time: times[j],
+                                helper_rate: rates[j],
+                                startup: rng() % 5,
+                                wire_row: rng() % rates[i],
+                                cap: (1 + rng() % (counts[i] - 1)) as u32,
+                            });
+                        }
+                    }
+                }
+                let quote = |i: usize, j: usize| quotes[i][j];
+                fn brute(
+                    times: &[u128],
+                    quote: &impl Fn(usize, usize) -> Option<Lease>,
+                    used: &mut [bool],
+                    pairs: &mut Vec<Pair>,
+                    best: &mut u128,
+                ) {
+                    *best = (*best).min(price(times, pairs, quote).unwrap().0);
+                    let Some(i) = used.iter().position(|x| !*x) else {
+                        return;
+                    };
+                    used[i] = true;
+                    brute(times, quote, used, pairs, best);
+                    for j in 0..times.len() {
+                        if used[j] {
+                            continue;
+                        }
+                        for (a, b) in [(i, j), (j, i)] {
+                            if let Some(e) = quote(a, b) {
+                                if !e.valid() {
+                                    continue;
+                                }
+                                used[j] = true;
+                                for x in 1..=e.cap {
+                                    pairs.push((a, b, x));
+                                    brute(times, quote, used, pairs, best);
+                                    pairs.pop();
+                                }
+                                used[j] = false;
+                            }
+                        }
+                    }
+                    used[i] = false;
+                }
+                let baseline = *times.iter().max().unwrap();
+                let mut best = baseline;
+                brute(
+                    &times,
+                    &quote,
+                    &mut vec![false; n],
+                    &mut Vec::new(),
+                    &mut best,
+                );
+                let mut stats = MatchingEvidence::default();
+                let actual = exact_bounded(
+                    &times,
+                    baseline,
+                    vec![],
+                    quote,
+                    u64::MAX,
+                    n as u32,
+                    n as u32,
+                    &mut stats,
+                );
+                assert!(actual.optimal);
+                assert_eq!(actual.estimate, best);
+                let limited = exact_bounded(
+                    &times,
+                    baseline,
+                    vec![],
+                    quote,
+                    1,
+                    n as u32,
+                    n as u32,
+                    &mut stats,
+                );
+                assert!(
+                    limited.work_units <= 1
+                        && limited.calls <= limited.work_units
+                        && limited.estimate >= best
+                        && limited.estimate <= baseline
+                );
+                if limited.optimal {
+                    assert_eq!(limited.estimate, best);
+                }
+            }
+        }
+    }
+
     #[test]
     fn global_sizes_reduce_serialized_wire() {
         let times = [1000, 900, 0, 0];

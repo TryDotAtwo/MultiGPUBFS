@@ -71,13 +71,21 @@ pub(super) fn generation_transfer_cap() -> u32 {
 }
 /// Negotiated protocol: old/new ranks must not independently choose
 /// different leases. The arena agreement binds the selected cost model.
-pub(super) fn generation_serialized_requested() -> Result<bool> {
+pub(super) fn generation_serialized_mode() -> Result<u8> {
     match std::env::var("MGBFS_SEGMENT_GENERATION_SERIALIZED") {
-        Err(std::env::VarError::NotPresent) => Ok(false),
-        Ok(value) if value == "0" => Ok(false),
-        Ok(value) if value == "1" => Ok(true),
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Ok(value) if value == "0" => Ok(0),
+        Ok(value) if value == "1" => Ok(1),
+        Ok(value) if value == "2" => Ok(2),
         _ => Err("SEGMENTED_GENERATION_SERIALIZED_INVALID".into()),
     }
+}
+pub(super) fn generation_cost_model()->Result<&'static str>{
+    Ok(match generation_serialized_mode()?{
+        0=>"route-locality-v2",
+        1=>"route-locality-serialized-v3",
+        _=>"route-locality-serialized-budget-v4",
+    })
 }
 /// Override the link estimate with startup ns and ns per transferred row.
 pub(super) fn generation_link_cost() -> Option<(u64, u64)> {
@@ -186,6 +194,12 @@ struct GenerationDecision {
     predicted_baseline_ns: Option<u64>,
     predicted_legacy_ns: Option<u64>,
     predicted_selected_ns: Option<u64>,
+    refinement_ns:u64,
+    matching_feedback:[u64;3],
+    exact_search_calls:u64,
+    exact_search_work_units:u64,
+    exact_search_budget:u64,
+    exact_search_optimal:bool,
 }
 
 #[derive(serde::Serialize)]
@@ -266,6 +280,7 @@ pub(super) struct GenerationStaging {
     max_pairs_per_layer: usize,
     committed: CommittedGeneration,
     owner_cutover_depth: Option<u64>,
+    search_price: Option<crate::segmented_strategy::generation_serialized::SearchPrice>,
 }
 
 impl GenerationStaging {
@@ -321,6 +336,7 @@ impl GenerationStaging {
             committed: CommittedGeneration::default(),
             decision: GenerationDecision::default(),
             owner_cutover_depth: None,
+            search_price:None,
         })
     }
 
@@ -362,11 +378,11 @@ impl GenerationStaging {
     pub(super) fn report(&self, plan: &Plan, out: &mut serde_json::Value) {
         let row_bytes = self.format.row_bytes(plan);
         out["generation_parent_format"] = self.format.name().into();
-        out["generation_cost_model"] = if generation_serialized_requested().unwrap_or(false) {
-            "route-locality-serialized-v3"
-        } else {
-            "route-locality-v2"
-        }.into();
+        out["generation_cost_model"] = generation_cost_model().unwrap_or("INVALID").into();
+        if self.peers.len()>=3 && generation_serialized_mode().unwrap_or(0)==2{
+            out["generation_budget_boundary_extra_words"]=3.into();
+            out["generation_budget_boundary_payload_bytes_per_rank"]=24.into();
+        }
         out["generation_parent_overlap"] = self.ready.is_some().into();
         out["generation_parent_row_bytes"] = row_bytes.into();
         out["generation_delegated_parents_sent"] = self.committed.sent.into();
@@ -446,6 +462,8 @@ impl GenerationStaging {
             })
     }
 
+    pub(super) fn matching_feedback(&self)->[u64;3]{self.decision.matching_feedback}
+
     pub(super) fn boundary_sample(&self, stop: u32, link_ns: u64) -> u64 {
         // Staged traversal uses stop codes 0 through 3. An unexpected code
         // must reach every rank before rejecting the boundary.
@@ -472,10 +490,14 @@ impl GenerationStaging {
         boundary: &[u64],
         stride: usize,
     ) {
-        debug_assert!(matches!(stride, 2 | super::layer::OWNER_BOUNDARY_WORDS));
+        debug_assert!(matches!(stride, 2 | super::layer::OWNER_BOUNDARY_WORDS | super::layer::GENERATION_BUDGET_BOUNDARY_WORDS));
         debug_assert_eq!(boundary.len(), self.peers.len() * stride);
         self.endpoint_prices.clear();
-        if stride == super::layer::OWNER_BOUNDARY_WORDS {
+        self.search_price=if stride==super::layer::GENERATION_BUDGET_BOUNDARY_WORDS{
+            let feedback:Vec<_>=boundary.chunks_exact(stride).map(|w|[w[6],w[7],w[8]]).collect();
+            crate::segmented_strategy::generation_serialized::common_price(&feedback)
+        }else{None};
+        if stride >= super::layer::OWNER_BOUNDARY_WORDS {
             self.endpoint_prices.extend(
                 boundary
                     .chunks_exact(stride)
@@ -543,6 +565,7 @@ impl GenerationStaging {
         self.route_samples.fill(None);
         self.local_route_sample = 0;
         self.owner_cutover_depth = Some(depth);
+        self.search_price=None;
     }
 
     fn link_cost(
@@ -595,6 +618,12 @@ struct GenerationTransferPlan {
     baseline: u128,
     estimated: u128,
     legacy_estimated: u128,
+    refinement_ns:u64,
+    matching_feedback:[u64;3],
+    exact_search_calls:u64,
+    exact_search_work_units:u64,
+    exact_search_budget:u64,
+    exact_search_optimal:bool,
 }
 
 fn generation_transfer_plan(
@@ -623,6 +652,14 @@ fn generation_transfer_forecast_mode(
     link_cost: impl Fn(usize, usize) -> Option<(u64, u64)>,
     serialized: bool,
 ) -> Option<GenerationTransferPlan> {
+    generation_transfer_forecast_budgeted(counts,measured_rates,peers,link_cost,serialized,None)
+}
+
+fn generation_transfer_forecast_budgeted(
+    counts:&[u64],measured_rates:&[u32],peers:&[GenerationPeer],
+    link_cost:impl Fn(usize,usize)->Option<(u64,u64)>,
+    serialized:bool,search_price:Option<crate::segmented_strategy::generation_serialized::SearchPrice>,
+)->Option<GenerationTransferPlan>{
     if counts.len() != measured_rates.len()
         || counts.len() != peers.len()
         || counts
@@ -644,6 +681,8 @@ fn generation_transfer_forecast_mode(
             baseline,
             estimated: baseline,
             legacy_estimated: baseline,
+            refinement_ns:0,matching_feedback:[0;3],
+            exact_search_calls:0,exact_search_work_units:0,exact_search_budget:0,exact_search_optimal:false,
         });
     }
     let mut slowest = 0u64;
@@ -763,17 +802,49 @@ fn generation_transfer_forecast_mode(
             .collect();
     }
     let legacy_estimated=best_time;
+    let started=Instant::now();
+    let mut matching= generation_serialized::MatchingEvidence::default();
+    let mut exact_search_calls=0;
+    let mut exact_search_work_units=0;
+    let mut exact_search_budget=0;
+    let mut exact_search_optimal=false;
     if serialized {
-        if let Some((estimate,pairs))=generation_serialized::refine(&rank_time,best_time,&seeds,lease){
+        if let Some((estimate,pairs))=generation_serialized::refine_measured(&rank_time,best_time,&seeds,&lease,&mut matching){
             best_time=estimate;
             transfers=pairs.into_iter().map(|(source,helper,rows)|GenerationTransfer{source,helper,rows}).collect();
         }
+        if let Some(price)=search_price{
+            // A prior positive net MODEL gain is merely a conservative
+            // spending cap. All ranks use the same committed observations.
+            // Capacity-only lower bound on every rank's remaining own work:
+            // even a free helper cannot receive more than the two admitted
+            // staging capacities or all but one parent. It bounds possible
+            // additional gain before buying any assignment.
+            let lower=(0..counts.len()).map(|i|{
+                let cap=(0..counts.len()).filter(|&j|j!=i && rank_time[j]<rank_time[i])
+                    .map(|j|peers[i].rows.min(peers[j].rows)).max().unwrap_or(0) as u64;
+                u128::from(counts[i].saturating_sub(cap.min(counts[i].saturating_sub(1))))
+                    *u128::from(measured_rates[i])
+            }).max().unwrap_or(0);
+            exact_search_budget=price.budget(best_time.saturating_sub(lower));
+            // The first full quote scan and a matching are both required
+            // to find an improvement. A one-unit budget cannot buy that.
+            if exact_search_budget>=2{
+                let result=generation_serialized::exact_bounded(&rank_time,best_time,to_pairs(&transfers),
+                    &lease,exact_search_budget,price.donors,price.helpers,&mut matching);
+                exact_search_calls=result.calls;
+                exact_search_work_units=result.work_units;
+                exact_search_optimal=result.optimal;
+                best_time=result.estimate;
+                transfers=result.pairs.into_iter().map(|(source,helper,rows)|GenerationTransfer{source,helper,rows}).collect();
+            }
+        }
     }
-    Some(GenerationTransferPlan {
-        transfers,
-        baseline,
-        estimated: best_time,
-        legacy_estimated,
+    let refinement_ns=if serialized{started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64}else{0};
+    let net=legacy_estimated.saturating_sub(best_time).saturating_sub(u128::from(refinement_ns)).min(u128::from(u64::MAX)) as u64;
+    Some(GenerationTransferPlan{
+        transfers,baseline,estimated:best_time,legacy_estimated,refinement_ns,
+        matching_feedback:matching.feedback(net),exact_search_calls,exact_search_work_units,exact_search_budget,exact_search_optimal,
     })
 }
 
@@ -868,6 +939,38 @@ fn generation_serialized_protocol_improves_global_wire_not_pair_time() {
     assert_eq!(new.estimated,750);
     assert_eq!(new.transfers,vec![GenerationTransfer{source:0,helper:2,rows:50},
                                   GenerationTransfer{source:1,helper:3,rows:40}]);
+}
+
+#[cfg(test)]
+#[test]
+fn generation_budget_feedback_is_committed_and_shared(){
+    use crate::segmented_strategy::generation_serialized::{MatchingEvidence,SearchPrice};
+    let peer=GenerationPeer{rows:99,lanes:1};
+    let mut staging=GenerationStaging{
+        buffer:None,ready:None,format:GenerationParentFormat::StateRows,local:peer,
+        peers:vec![peer;4],pending_transfers:Vec::new(),decision:GenerationDecision::default(),
+        endpoint_prices:Vec::new(),links:BTreeMap::new(),route_samples:vec![None;4],
+        local_route_sample:0,max_pairs_per_layer:0,committed:CommittedGeneration::default(),
+        owner_cutover_depth:None,search_price:None,
+    };
+    let e=MatchingEvidence{calls:100,max_ns:1,donors:2,helpers:2};
+    let f=e.feedback(1000);
+    let mut boundary=vec![0;4*9];
+    for rank in 0..4{boundary[rank*9+6..rank*9+9].copy_from_slice(&f);}
+    staging.record_committed_observations(0,1,&boundary,9);
+    let price=staging.search_price.unwrap();
+    assert_eq!(price.budget(1000),100);
+    let counts=[100,90,0,0];let rates=[10,10,10,1];
+    let quote=|i,j|match(i,j){(0,2)=>Some((0,1)),(1,3)=>Some((0,5)),_=>None};
+    let plan=generation_transfer_forecast_budgeted(&counts,&rates,&staging.peers,quote,true,Some(price)).unwrap();
+    assert_eq!(plan.estimated,750);
+    assert!(plan.exact_search_optimal && plan.exact_search_calls<=plan.exact_search_work_units && plan.exact_search_work_units<=plan.exact_search_budget);
+    boundary[3*9+8]=0;
+    staging.record_committed_observations(0,2,&boundary,9);
+    assert!(staging.search_price.is_none());
+    let absent=SearchPrice{ns_per_call:1000,donors:2,helpers:2,net_gain_ns:1,calls:100};
+    let plan=generation_transfer_forecast_budgeted(&counts,&rates,&staging.peers,quote,true,Some(absent)).unwrap();
+    assert_eq!(plan.exact_search_budget,0);
 }
 
 #[cfg(test)]
@@ -983,6 +1086,7 @@ fn generation_transfer_calibrates_only_the_committed_ordered_pair() {
         committed: CommittedGeneration::default(),
         decision: GenerationDecision::default(),
         owner_cutover_depth: None,
+            search_price:None,
     };
     let counts = [100, 0, 0];
     let rates = [10_000, 10_000, 10_000];
@@ -1068,6 +1172,7 @@ fn raw_generation_witnesses_match_both_endpoints_and_bound_report_size() {
             committed: CommittedGeneration::default(),
             decision: GenerationDecision::default(),
             owner_cutover_depth: None,
+            search_price:None,
         };
         assert!(staging.committed.transfers.is_empty());
         staging.record_committed_observations(rank, last, &[0; 6], 2);
@@ -1112,6 +1217,7 @@ fn automatic_generation_transfer_prices_new_remote_candidates() {
         committed: CommittedGeneration::default(),
         decision: GenerationDecision::default(),
         owner_cutover_depth: None,
+            search_price:None,
     };
     let choose = |depth, staging: &GenerationStaging| {
         generation_transfer_plan(
@@ -3759,11 +3865,11 @@ impl SegmentedDistributedBfs {
             .saturating_add(packet.wire_payload_bytes) as u64;
         let pinned = generation_link_cost();
         let mut ceiling = 0;
-        let serialized=generation_serialized_requested().ok()?;
+        let mode=generation_serialized_mode().ok()?;
         for counts in [self.counts.as_slice(), previous_counts] {
             for rates in recent_rates {
                 let missing_link = std::cell::Cell::new(false);
-                let forecast = generation_transfer_forecast_mode(
+                let forecast = generation_transfer_forecast_budgeted(
                     counts,
                     rates,
                     &staging.peers,
@@ -3782,7 +3888,7 @@ impl SegmentedDistributedBfs {
                         }
                         cost
                     },
-                    serialized,
+                    mode!=0, if mode==2{staging.search_price}else{None},
                 )?;
                 // An absent link observation is not evidence that delegation
                 // loses. Keep the existing fixed-owner path in that case.
@@ -3828,8 +3934,8 @@ impl SegmentedDistributedBfs {
         let pinned = generation_link_cost();
         let first_quote = std::cell::Cell::new(None);
         let selector_started=Instant::now();
-        let serialized=generation_serialized_requested()?;
-        let forecast = generation_transfer_forecast_mode(
+        let mode=generation_serialized_mode()?;
+        let forecast = generation_transfer_forecast_budgeted(
             &self.counts,
             &self.generation_rates,
             &staging.peers,
@@ -3848,7 +3954,7 @@ impl SegmentedDistributedBfs {
                 }
                 quote
             },
-            serialized,
+            mode!=0,if mode==2{staging.search_price}else{None},
         );
         staging.decision.first_quote = first_quote.get();
         staging.decision.selector_ns=selector_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
@@ -3856,6 +3962,12 @@ impl SegmentedDistributedBfs {
             staging.decision.predicted_baseline_ns=u64::try_from(plan.baseline).ok();
             staging.decision.predicted_legacy_ns=u64::try_from(plan.legacy_estimated).ok();
             staging.decision.predicted_selected_ns=u64::try_from(plan.estimated).ok();
+            staging.decision.refinement_ns=plan.refinement_ns;
+            staging.decision.matching_feedback=plan.matching_feedback;
+            staging.decision.exact_search_calls=plan.exact_search_calls;
+            staging.decision.exact_search_work_units=plan.exact_search_work_units;
+            staging.decision.exact_search_budget=plan.exact_search_budget;
+            staging.decision.exact_search_optimal=plan.exact_search_optimal;
             plan.transfers
         } else { Vec::new() };
         if transfers.is_empty() {

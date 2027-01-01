@@ -99,7 +99,7 @@ def _generation_transfers(report, sizes, complete, *, dense):
         return None
     parent_format = "dense-local-rank-u64" if dense else "state-soa"
     model = ranks[0].get("generation_cost_model", "route-locality-v2")
-    if model not in ("route-locality-v2","route-locality-serialized-v3"):
+    if model not in ("route-locality-v2","route-locality-serialized-v3","route-locality-serialized-budget-v4"):
         return None
     witnesses, depth_totals = {}, {}
     sent_total, received_total = 0, 0

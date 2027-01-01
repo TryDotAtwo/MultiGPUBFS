@@ -12,6 +12,9 @@ def test_serialized_generation_uses_only_common_capability():
     env=new["hash_generation_adaptive"].compile_launch({})[1]
     assert env[key]=="1" and traversal_policy_environment(env)[key]=="1"
     assert key not in new["hash_generation_control"].compile_launch({})[1]
+    caps["segmented_generation_serialized_budget_v1"]=True
+    budgeted=adaptive_hash_generation(base,caps,{},compact_allowed=True,save_all_states=False)
+    assert budgeted["hash_generation_adaptive"].compile_launch({})[1][key]=="2"
 
 
 def _report(model):
@@ -41,3 +44,11 @@ def test_model_receipt_binds_pilot_and_production():
     assert _confirm_generation_work(comparison,_report(None),[2,3],False,0,1,dense=False) is None
     report["segment_memory_by_rank"][1]["generation_cost_model"]="route-locality-v2"
     assert _generation_transfers(report,[2,3],False,dense=False) is None
+
+def test_v4_receipt_does_not_reuse_v3_timing():
+    model="route-locality-serialized-budget-v4"
+    report=_report(model)
+    transfer=_generation_transfers(report,[2,3],False,dense=False)
+    comparison=dict(expansion_checkpoints=[0,1],measured_transfers=transfer["rows"],generation_cost_model=model)
+    assert _confirm_generation_work(comparison,report,[2,3],False,0,1,dense=False)
+    assert _confirm_generation_work(comparison,_report("route-locality-serialized-v3"),[2,3],False,0,1,dense=False) is None

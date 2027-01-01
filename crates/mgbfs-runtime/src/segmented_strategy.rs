@@ -1901,6 +1901,15 @@ pub fn packet_transport_abi_ready() -> bool {
     false
 }
 
+pub fn generation_serialized_budget_abi_ready()->bool{
+    #[cfg(all(feature="cuda",target_os="linux"))]
+    {packet_transport_abi_ready() && unsafe{
+        !libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_nccl_all_gather_words_v1\0".as_ptr().cast()).is_null()
+    }}
+    #[cfg(not(all(feature="cuda",target_os="linux")))]
+    {false}
+}
+
 pub fn bitmap_dense_binary_matrix_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

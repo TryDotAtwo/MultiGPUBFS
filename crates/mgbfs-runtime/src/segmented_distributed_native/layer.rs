@@ -1,6 +1,7 @@
 // Source time, wall time, submitted bytes and packet count accompany
 // the two existing count/status words in one collective.
 pub(super) const OWNER_BOUNDARY_WORDS: usize = 6;
+pub(super) const GENERATION_BUDGET_BOUNDARY_WORDS:usize=9;
 // The completed-layer boundary after either candidate transport has drained.
 
 use super::{packet::GenerationStaging, Range, SegmentedDistributedBfs};
@@ -134,6 +135,9 @@ impl SegmentedDistributedBfs {
         let pipeline_gather = (packet && (self.dense_owner_adaptation_enabled || staged))
             .then(super::dense::owner_boundary_gather)
             .flatten();
+        let budgeted=staged && world>=3 && super::packet::generation_serialized_mode()?==2;
+        if budgeted && pipeline_gather.is_none(){return Err("GENERATION_BUDGET_GATHER_UNAVAILABLE".into());}
+        let feedback=self.generation_staging.as_ref().map_or([0;3],|x|x.matching_feedback());
         let boundary = [
             local,
             if packet {
@@ -157,8 +161,11 @@ impl SegmentedDistributedBfs {
             owner_pipeline_times[1],
             owner_pipeline_times[2],
             owner_pipeline_times[3],
+            feedback[0],feedback[1],feedback[2],
         ];
-        let words = if pipeline_gather.is_some() {
+        let words = if budgeted {
+            GENERATION_BUDGET_BOUNDARY_WORDS
+        } else if pipeline_gather.is_some() {
             OWNER_BOUNDARY_WORDS
         } else if packet {
             2
@@ -167,7 +174,7 @@ impl SegmentedDistributedBfs {
         };
         // Keep input at byte 32 disjoint from all gather destinations.
         let output_offset = if pipeline_gather.is_some() {
-            32 + OWNER_BOUNDARY_WORDS * 8
+            32 + words * 8
         } else {
             64
         };

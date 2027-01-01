@@ -3536,7 +3536,7 @@ class WorkerPlan:
     xor_pull_sparse_exchange: Literal["1"] | None = None
     dense_owner_adaptation: Literal["0", "1"] | None = None
     generation_transfer: str | None = None
-    generation_serialized: Literal["1"] | None = None
+    generation_serialized: Literal["1","2"] | None = None
     generation_overlap: Literal["1"] | None = None
     reduce_generators: Literal["1"] | None = None
     loop_free_route: Literal["1"] | None = None
@@ -3619,6 +3619,8 @@ def alternate_hash_dedup(memory, capabilities, env, *, save_all_states):
 def _serialized_generation_setting(capabilities):
     # The caller uses the intersection of actual rank capabilities. Older
     # native workers retain their original planner and protocol.
+    if capabilities.get("segmented_generation_serialized_budget_v1") is True:
+        return "2"
     return "1" if capabilities.get("segmented_generation_serialized_v1") is True else None
 
 

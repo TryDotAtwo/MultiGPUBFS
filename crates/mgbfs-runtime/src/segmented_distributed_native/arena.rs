@@ -1740,11 +1740,10 @@ impl SegmentedDistributedBfs {
                 .into();
             descriptor["generation_link_ns"] = serde_json::json!(packet::generation_link_cost());
             if generation_transfer_rows != 0 {
-                descriptor["generation_cost_model"] = if packet::generation_serialized_requested()? {
-                    "route-locality-serialized-v3"
-                } else {
-                    "route-locality-v2"
-                }.into();
+                descriptor["generation_cost_model"] = packet::generation_cost_model()?.into();
+                if p.world>=3 && packet::generation_serialized_mode()?==2 && dense::owner_boundary_gather().is_none(){
+                    return Err("GENERATION_BUDGET_GATHER_UNAVAILABLE".into());
+                }
                 descriptor["generation_parent_overlap"] = generation_parent_overlap.into();
             }
             descriptor["dense_owner_swap_depths"] = serde_json::json!(dense::owner_swap_depths());
@@ -2025,7 +2024,9 @@ impl SegmentedDistributedBfs {
             let route_stream = Stream::new(d)?;
             let route_errors = [Buffer::new(12, d)?, Buffer::new(12, d)?];
             let staged = generation_parent_format.is_some();
-            let boundary_words = if dense::adaptive_owner_swap() || staged {
+            let boundary_words = if staged && p.world>=3 && packet::generation_serialized_mode()?==2 {
+                super::layer::GENERATION_BUDGET_BOUNDARY_WORDS
+            } else if dense::adaptive_owner_swap() || staged {
                 super::layer::OWNER_BOUNDARY_WORDS
             } else {
                 2
