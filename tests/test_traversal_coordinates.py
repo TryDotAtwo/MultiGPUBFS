@@ -348,3 +348,50 @@ def test_large_lift_orbit_proof_without_enumeration():
         seen |= frontier
         layers.append(list(frontier))
     fixture["verify"]("lifted", facts, list(map(len, layers)), False, dict(enumerate(layers)))
+
+
+def _exchange_graph(seed, complete):
+    moves = []
+    for i in range(len(seed)):
+        for j in range(i):
+            if complete or i % 2 != j % 2:
+                move = list(range(len(seed)))
+                move[i], move[j] = j, i
+                moves.append(move)
+    moves.append(moves[0])
+    return GraphDefinition.permutation(moves, list(seed)), moves
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_exchange_classes_lift_every_layer(complete):
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    seed = (0, 1, 0, 2, 3, 1)
+    graph, moves = _exchange_graph(seed, complete)
+    plan = IndependentPermutationLayers.compile(graph, traversal=True)
+    assert not hasattr(plan, "decode_path")
+    assert IndependentPermutationLayers.compile(graph) is None
+    seen = frontier = {seed}
+    for depth, size in enumerate(plan.layer_sizes()):
+        lifted = list(plan.iter_layer_states(depth))
+        assert len(lifted) == size == len(frontier)
+        assert set(lifted) == frontier
+        frontier = {tuple(s[i] for i in m) for s in frontier for m in moves} - seen
+        seen = seen | frontier
+    assert not frontier
+    assert sum(map(len, plan.components[0].plan.layers)) < len(seen)
+
+
+def test_exchange_classes_large_connected_orbit():
+    from math import factorial
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    graph, _ = _exchange_graph((0, 1) * 20 + (2, 3), False)
+    plan = IndependentPermutationLayers.compile(graph, traversal=True)
+    assert sum(plan.layer_sizes()) == factorial(42) // factorial(20)**2
+    # Each rare symbol chooses a class. Each singleton has four
+    # possible values. The zero count in the first large class
+    # then determines all remaining counts.
+    rows = sum(map(len, plan.components[0].plan.layers))
+    print("exchange classes", rows, plan.domain)
+    assert rows <= 4**2 * 4**2 * 21

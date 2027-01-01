@@ -2594,6 +2594,133 @@ class _IndependentProductLayers(_IndependentProductPaths):
 
 
 @dataclass(frozen=True)
+class _ExchangeClasses:
+    """Root stabilizer quotient for a connected graph of allowed swaps.
+
+    Equal open (respectively closed) neighborhoods give independent
+    (respectively clique) twins. Permuting each equal-seed twin class
+    fixes the root and conjugates the set of swaps to itself. Thus all
+    lifts have equal distance. Between classes an edge implies a complete
+    bipartite cut, so one representative per symbol pair suffices.
+    Only unlabelled distance layers are exposed, never word counts.
+    """
+    groups: tuple
+    layers: tuple
+    sizes: tuple
+
+    @classmethod
+    def compile(cls, seed, moves, limit, check):
+        from .permutation_coordinates import multiset_domain
+
+        neighbors = [set() for _ in seed]
+        for move, _ in moves:
+            if check:
+                check()
+            changed = [i for i, j in enumerate(move) if i != j]
+            if not changed:
+                continue
+            if len(changed) != 2:
+                return None
+            a, b = changed
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+        # A nontrivial true twin cannot have a false twin: the edge
+        # distinguishing the latter would contradict closed equality.
+        closed = Counter((seed[i], frozenset(row | {i})) for i, row in enumerate(neighbors))
+        parts = {}
+        for i, row in enumerate(neighbors):
+            key = seed[i], frozenset(row | {i})
+            parts.setdefault((True, key) if closed[key] > 1 else (False, seed[i], frozenset(row)), []).append(i)
+        groups = tuple(map(tuple, parts.values()))
+        if len(groups) == len(seed) or limit < 1:
+            return None
+        owner = {i: k for k, group in enumerate(groups) for i in group}
+        edges = sorted({(owner[i], owner[j]) for i, row in enumerate(neighbors)
+                        for j in row if owner[i] < owner[j]})
+        # Connected swaps generate the full multiset orbit. No fiber
+        # contains more than the size of the acting stabilizer subgroup.
+        domain = multiset_domain(Counter(seed).values(), check=check)
+        bound = prod(factorial(len(group)) for group in groups)
+        minimum = (domain + bound - 1) // bound
+        if minimum > limit:
+            return None
+        table = LocalTable(check, total=minimum)
+        table.storage.fits(minimum * table.storage.tuple_bytes(len(seed)))
+        seen = {seed}
+        layers, sizes = [(seed,)], []
+        while True:
+            following, count = [], 0
+            for state in layers[-1]:
+                if check:
+                    check()
+                reps, ways = [], 1
+                for group in groups:
+                    reps.append({state[i]: i for i in group})
+                    ways *= multiset_domain(Counter(state[i] for i in group).values(), check=check)
+                count += ways
+                for a, b in edges:
+                    if check:
+                        check()
+                    for x, i in reps[a].items():
+                        for y, j in reps[b].items():
+                            if x == y:
+                                continue
+                            if check:
+                                check()
+                            child = list(state)
+                            child[i], child[j] = y, x
+                            for k in (a, b):
+                                group = groups[k]
+                                for position, value in zip(group, sorted(child[p] for p in group)):
+                                    child[position] = value
+                            child = tuple(child)
+                            if child not in seen:
+                                if len(seen) >= limit:
+                                    return None
+                                table.add(child)
+                                seen.add(child)
+                                following.append(child)
+            sizes.append(count)
+            table.advance(seen, len(layers[-1]))
+            if not following:
+                break
+            layers.append(tuple(following))
+        if sum(sizes) != domain:
+            raise RuntimeError("EXCHANGE_CLASS_ORBIT_MISMATCH")
+        return cls(groups, tuple(layers), tuple(sizes))
+
+    def layer_sizes(self):
+        return self.sizes
+
+    def iter_layer_states(self, depth):
+        if not 0 <= depth < len(self.layers):
+            return
+        for representative in self.layers[depth]:
+            state = list(representative)
+            # Lexicographic successor on each multiset, carrying into
+            # the next class. No factorial list or recursion stack.
+            while True:
+                yield tuple(state)
+                for group in self.groups:
+                    values = [state[i] for i in group]
+                    i = len(values) - 2
+                    while i >= 0 and values[i] >= values[i+1]:
+                        i -= 1
+                    if i >= 0:
+                        j = len(values) - 1
+                        while values[j] <= values[i]:
+                            j -= 1
+                        values[i], values[j] = values[j], values[i]
+                    values[i+1:] = reversed(values[i+1:])
+                    for p, x in zip(group, values):
+                        state[p] = x
+                    if i >= 0:
+                        break
+                else:
+                    break
+
+
+@dataclass(frozen=True)
 class _ProjectedCounts:
     """A local layer certificate. It makes no assertion about shortest words."""
     positions: tuple
@@ -2701,6 +2828,14 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                         return cls.compile_paths(graph, check=check)
                     remaining_states -= states
                     remaining_elements -= elements
+            if (factor is None and traversal and not paths_only and not coupled
+                    and not complete_transpositions_only):
+                quotient = _ExchangeClasses.compile(seed, moves, state_limit, check)
+                if quotient is not None:
+                    rows = sum(map(len, quotient.layers))
+                    remaining_states -= rows
+                    remaining_elements -= width * rows
+                    factor = _ProjectedCounts(positions, quotient)
             # For a lone component require a structural certificate. A bounded
             # local BFS on an arbitrary connected graph is still only a probe.
             if factor is None and (complete_transpositions_only or len(projected) == 1):
@@ -2762,7 +2897,7 @@ class IndependentPermutationLayers(_IndependentProductLayers):
                     moves_by_label[label] = len(components), move
             components.append(factor)
 
-        standalone_factors = (_CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor,
+        standalone_factors = (_ProjectedCounts, _CompleteTranspositionFactor, _BinaryCompleteTranspositionFactor,
                               _TernaryCompleteTranspositionFactor,
                               _BinaryTreeTranspositionFactor, _BinaryBipartiteFactor, _BinaryTransportFactor,
                               _BinaryTranspositionWindowFactor)
