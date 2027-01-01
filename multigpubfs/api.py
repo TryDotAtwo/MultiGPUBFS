@@ -483,7 +483,10 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
                                     MatrixBlockProductLayers, MatrixTranslationProductLayers,
                                     StarTranspositionLayers, TranspositionPathLayers, XorRelationLayers)
     from .structural_storage import ProofUnavailable, timed_check
+    from .structural_selection import ColdStructuralPortfolio
 
+    lease = getattr(check, "structural_lease", None)
+    preset = getattr(check, "structural_preset", None)
     evidence = getattr(check, "swap_evidence", None)
     if attempts is None:
         attempts = getattr(check, "structural_attempts", None)
@@ -498,96 +501,158 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
             return orbit, "analytic_xor"
         return XorRelationLayers.compile(orbit, check), None
 
-    def candidates():
-        if graph.action_kind == "permutation":
-            yield "permutation_xor", lambda: xor_result(graph.xor_orbit(check=check))
-            yield "transposition_paths", lambda: (TranspositionPathLayers.compile(graph, check=check),
-                                                   "analytic_transposition_paths")
-            yield "star_transpositions", lambda: (StarTranspositionLayers.compile(graph, check=check), None)
-            yield "independent_permutation", lambda: (IndependentPermutationLayers.compile(
-                graph, check=check, traversal=True), None)
-            if evidence is not None:
-                from .workload_geometry import record_swap_bounds
-                yield "swap_bounds", lambda: (record_swap_bounds(
-                    graph.start, graph.action["generators"], evidence, check), None)
-        yield "cyclic_translation", lambda: (CyclicTranslationLayers.compile(
-            graph, check=check, _phase_memo=phase_memo), None)
-        if graph.action_kind == "matrix":
-            from .permutation_coordinates import XorOrbit
-            from .radix_layers import session_radix_layers
-            from .workload_geometry import MatrixRowCoordinates
-            from .tree_frame import TreeFrame
+    def deferred(module, target, name=None, *, method="compile", kwargs=None):
+        # Build the registry without importing unused optional candidates.
+        def run():
+            from importlib import import_module
+            obj = getattr(import_module(module, __package__), target)
+            compiler = getattr(obj, method) if method else obj
+            return compiler(graph, **(kwargs or {})), name
+        return run
 
-            yield "matrix_binary_xor", lambda: xor_result(XorOrbit.compile_binary_matrix(graph, check=check))
-            yield "matrix_translation_product", lambda: (MatrixTranslationProductLayers.compile(
-                graph, check=check, _phase_memo=phase_memo), None)
-            yield "matrix_row_coordinates", lambda: (MatrixRowCoordinates.compile(graph, check=check, evidence=evidence), None)
-            yield "tree_frame", lambda: (TreeFrame.compile(graph, check=check, evidence=evidence), None)
-        if not archive:
-            from .central_traversal import compile_central_traversal
-            yield "central_traversal", lambda: (compile_central_traversal(
-                graph, check, selection_deadline, deadline), None)
-        if graph.action_kind == "matrix":
-            yield "matrix_radix", lambda: (session_radix_layers(graph, check, session, traversal=True), None)
-            yield "matrix_block_product", lambda: (MatrixBlockProductLayers.compile(graph, check=check, traversal=True), None)
-        from .affine_product import compile_affine_phase_product
-        yield "affine_phase_product", lambda: (compile_affine_phase_product(graph, check=check, traversal=True), None)
-        if not archive and graph.action_kind == "permutation":
-            from .coupled_layers import compile_coupled_layers
-            yield "coupled_permutation", lambda: (compile_coupled_layers(graph, check), "analytic_coupled_permutation")
+    def matrix_xor():
+        from .permutation_coordinates import XorOrbit
+        return xor_result(XorOrbit.compile_binary_matrix(graph, check=check))
+
+    def central():
+        from .central_traversal import compile_central_traversal
+        return compile_central_traversal(graph, check, selection_deadline, deadline), None
+
+    def radix():
+        from .radix_layers import session_radix_layers
+        return session_radix_layers(graph, check, session, traversal=True), None
+
+    def phases():
+        return CyclicTranslationLayers.compile(graph, check=check, _phase_memo=phase_memo), None
+
+    def swap_bounds():
+        from .workload_geometry import record_swap_bounds
+        record_swap_bounds(graph.start, graph._data["action"]["generators"], evidence, check)
+        return None, None
+
+    def root_row():
         from .row_multiset_quotient import RowMultisetLayers
-        yield "root_row_multiset", lambda: (RowMultisetLayers.compile(graph, check), None)
+        return RowMultisetLayers.compile(graph, check), None
+
+    def candidates():
+        # Third item: independent candidate can move before a prefix. Stages
+        # sharing phase memo, persistent radix state or swap bounds are not
+        # moved by the cold comparison. This is a dependency contract, not a
+        # performance ranking or a graph-family rule.
+        if graph.action_kind == "permutation":
+            yield "permutation_xor", lambda: xor_result(graph.xor_orbit(check=check)), False
+            yield "transposition_paths", lambda: (TranspositionPathLayers.compile(graph, check=check),
+                                                   "analytic_transposition_paths"), True
+            yield "star_transpositions", lambda: (StarTranspositionLayers.compile(graph, check=check), None), True
+            yield "independent_permutation", lambda: (IndependentPermutationLayers.compile(
+                graph, check=check, traversal=True), None), True
+            if evidence is not None:
+                yield "swap_bounds", swap_bounds, False
+        yield "cyclic_translation", phases, graph.action_kind == "permutation"
+        if graph.action_kind == "matrix":
+            yield "matrix_binary_xor", matrix_xor, True
+            yield "matrix_translation_product", lambda: (MatrixTranslationProductLayers.compile(
+                graph, check=check, _phase_memo=phase_memo), None), False
+            yield "matrix_row_coordinates", deferred(".workload_geometry", "MatrixRowCoordinates",
+                kwargs=dict(check=check, evidence=evidence)), False
+            yield "tree_frame", deferred(".tree_frame", "TreeFrame",
+                kwargs=dict(check=check, evidence=evidence)), False
+        if not archive:
+            yield "central_traversal", central, True
+        if graph.action_kind == "matrix":
+            yield "matrix_radix", radix, False
+            yield "matrix_block_product", lambda: (MatrixBlockProductLayers.compile(
+                graph, check=check, traversal=True), None), True
+        yield "affine_phase_product", deferred(".affine_product", "compile_affine_phase_product",
+            method=None, kwargs=dict(check=check, traversal=True)), True
+        if not archive and graph.action_kind == "permutation":
+            yield "coupled_permutation", deferred(".coupled_layers", "compile_coupled_layers",
+                "analytic_coupled_permutation", method=None, kwargs=dict(check=check)), True
+        yield "root_row_multiset", root_row, True
 
     key = (graph.digest(), archive) if session is not None else None
     prior = getattr(session, "_analytic_winner", None)
     preferred = prior[1] if prior is not None and prior[0] == key else None
-    portfolio = candidates()
-    if preferred is not None:
+    portfolio = list(candidates())
+    order = tuple(stage for stage, _, _ in portfolio)
+    eligible = frozenset(stage for stage, _, independent in portfolio if independent)
+    chosen, available, estimates, model = None, None, {}, None
+    if (session is not None and preferred is None and scope == "physical"
+            and getattr(check, "continuation", None) is None):
+        started_context = time.perf_counter()
+        model = getattr(session, "_cold_structural_portfolio", None)
+        if model is None:
+            model = session._cold_structural_portfolio = ColdStructuralPortfolio()
+        try:
+            check()
+            chosen, available, estimates = model.prepare(
+                graph, archive, lease, preset, order, eligible, check)
+        except ProfileBudgetExpired:
+            if attempts is not None:
+                attempts.append({"scope": scope, "stage": "cold_order_decision",
+                                 "outcome": "DEADLINE",
+                                 "seconds": time.perf_counter() - started_context})
+            return None
+        if attempts is not None:
+            attempts.append({"scope": scope, "stage": "cold_order_decision",
+                             "outcome": "ORDER_CHANGED" if chosen else "INHERITED_ORDER",
+                             "chosen": chosen, "estimates": estimates,
+                             "available_host_bytes": available,
+                             "replay_prior_winner": False,
+                             "seconds": time.perf_counter() - started_context})
+    hoisted = preferred or chosen
+    if hoisted is not None:
         # Stable reorder, no candidate is deleted. Only replay a compiler,
         # never trust an old proof or an old resource/latency estimate.
-        portfolio = sorted(portfolio, key=lambda row: row[0] != preferred)
+        portfolio.sort(key=lambda row: row[0] != hoisted)
+    trace = []
     try:
         check()
     except (ProfileBudgetExpired, ProofUnavailable):
         return None
-    for stage, compile_candidate in portfolio:
-        started = time.perf_counter()
-        item = {"scope": scope, "stage": stage, "replay_prior_winner": stage == preferred}
-        try:
-            check()
-            plan, name = compile_candidate()
-            check()
-            if stage == "swap_bounds":
-                # The side effect is evidence for later native admission,
-                # never a layer certificate.
-                item["outcome"] = "EVIDENCE_ONLY"
+    try:
+        for stage, compile_candidate, _ in portfolio:
+            started = time.perf_counter()
+            item = {"scope": scope, "stage": stage, "replay_prior_winner": stage == preferred}
+            try:
+                check()
+                plan, name = compile_candidate()
+                check()
+                if stage == "swap_bounds":
+                    # The side effect is evidence for later native admission,
+                    # never a layer certificate.
+                    item["outcome"] = "EVIDENCE_ONLY"
+                    continue
+                if plan is None:
+                    item["outcome"] = "NO_CERTIFICATE"
+                    continue
+                if archive and plan.domain * graph.state_elements * 8 >= 1 << 64:
+                    item["outcome"] = "ARCHIVE_OFFSET_LIMIT"
+                    continue
+                backend = name or getattr(plan, "backend", "analytic_xor")
+                item.update(outcome="CERTIFIED", backend=backend, domain=plan.domain)
+                if session is not None:
+                    session._analytic_winner = key, stage
+                return plan, backend
+            except ProfileBudgetExpired:
+                item["outcome"] = "DEADLINE"
+                return None
+            except ProofUnavailable:
+                item["outcome"] = "DEFERRED"
+                # One optional proof may be unaffordable while an independent
+                # certificate is cheap. The shared deadline still governs all.
                 continue
-            if plan is None:
-                item["outcome"] = "NO_CERTIFICATE"
-                continue
-            if archive and plan.domain * graph.state_elements * 8 >= 1 << 64:
-                item["outcome"] = "ARCHIVE_OFFSET_LIMIT"
-                continue
-            backend = name or getattr(plan, "backend", "analytic_xor")
-            item.update(outcome="CERTIFIED", backend=backend, domain=plan.domain)
-            if session is not None:
-                session._analytic_winner = key, stage
-            return plan, backend
-        except ProfileBudgetExpired:
-            item["outcome"] = "DEADLINE"
-            return None
-        except ProofUnavailable:
-            item["outcome"] = "DEFERRED"
-            # One optional proof may be unaffordable while an independent
-            # certificate is cheap. The shared deadline still governs all.
-            continue
-        finally:
-            item["seconds"] = time.perf_counter() - started
-            if attempts is not None:
-                attempts.append(item)
-    if session is not None and preferred is not None:
-        session._analytic_winner = None
-    return None
+            finally:
+                item["seconds"] = time.perf_counter() - started
+                if attempts is not None:
+                    attempts.append(item)
+                trace.append(item)
+        if session is not None and preferred is not None:
+            session._analytic_winner = None
+        return None
+    finally:
+        if model is not None and trace:
+            model.observe(order, eligible, chosen, available, trace)
 
 
 def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save_all_states,
@@ -799,6 +864,7 @@ class BfsSession:
         self._execution_profiles = {}
         self._warm_continuation = None
         self._analytic_winner = None
+        self._cold_structural_portfolio = None
         self._radix_certificate = None
         self._resident_bfs_preset = None
 
@@ -832,6 +898,7 @@ class BfsSession:
             self._execution_profiles.clear()
             self._warm_continuation = None
             self._analytic_winner = None
+            self._cold_structural_portfolio = None
             self._radix_certificate = None
             self._resident_bfs_preset = None
             try:
@@ -1292,6 +1359,8 @@ class BfsSession:
                     scope = "physical" if candidate is original_analytic_graph else "projection"
                     check_analysis.structural_attempts = structural_attempts
                     check_analysis.structural_scope = scope
+                    check_analysis.structural_lease = max_seconds
+                    check_analysis.structural_preset = preset
                     entered_analysis = time.perf_counter()
                     try:
                         return _analytic_plan(self, candidate, check_analysis, selection_deadline,
