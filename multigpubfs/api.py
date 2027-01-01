@@ -516,6 +516,10 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive)
                     yield XorRelationLayers.compile(binary, check), None
             check()
             yield MatrixTranslationProductLayers.compile(graph, check=check), None
+            from .workload_geometry import MatrixRowCoordinates
+
+            check()
+            yield MatrixRowCoordinates.compile(graph, check=check), None
         if not archive:
             from .central_traversal import compile_central_traversal
 

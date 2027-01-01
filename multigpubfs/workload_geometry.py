@@ -3814,6 +3814,110 @@ class MatrixTranslationProductLayers(_IndependentProductLayers):
 
 
 @dataclass(frozen=True)
+class MatrixRowCoordinates:
+    """Diagonal conjugacy to a permutation action on whole row vectors.
+
+    For every labelled edge j -> i require w_ij * d_j = d_i with
+    invertible d. Then x_i = d_i * y_i intertwines the original
+    operator with a gather on y, including every directed word.
+    """
+    plan: object
+    scales: tuple
+    alphabet: tuple
+    modulus: int
+
+    backend = "analytic_matrix_row_coordinates"
+
+    @property
+    def domain(self):
+        return self.plan.domain
+
+    def layer_sizes(self):
+        return self.plan.layer_sizes()
+
+    def iter_layer_states(self, depth):
+        for row in self.plan.iter_layer_states(depth):
+            yield tuple((d * v) % self.modulus if self.modulus else wrap_i64(d * v)
+                        for d, token in zip(self.scales, row) for v in self.alphabet[token])
+
+    @classmethod
+    @optional_proof
+    def compile(cls, graph, *, check=None):
+        from .graph_definition import GraphDefinition, I64_MAX
+
+        action = graph.action
+        if action["kind"] != "matrix":
+            return None
+        n, cols = action["rows"], action["cols"]
+        modulus = action["generators"][0]["modulo"]
+        ring = modulus or (1 << 64)
+        seed = graph.start
+        if modulus and any(not 0 <= x < modulus for x in seed):
+            return None
+        tick = check if check is not None else lambda: None
+        edges = [set() for _ in range(n)]
+        moves = []
+        for gen in action["generators"]:
+            if gen["modulo"] != modulus:
+                return None
+            move = []
+            for i in range(n):
+                tick()
+                row = gen["matrix"][i*n:(i+1)*n]
+                # Signed wrap commutes with reduction only if the
+                # modulus divides 2**64, or wrap cannot occur.
+                if (modulus and (1 << 64) % modulus
+                        and sum(map(abs, row)) * (modulus - 1) > I64_MAX):
+                    return None
+                terms = [(j, w % ring) for j, w in enumerate(row) if w % ring]
+                if len(terms) != 1:
+                    return None
+                j, weight = terms[0]
+                if gcd(weight, ring) != 1:
+                    return None
+                move.append(j)
+                edges[j].add((i, weight))
+            if len(set(move)) != n:
+                return None
+            moves.append(move)
+
+        # Each forward component is strongly connected: the inverse
+        # of each finite permutation is a nonnegative power of it.
+        scales = [None] * n
+        for root in range(n):
+            if scales[root] is not None:
+                continue
+            scales[root] = 1
+            pending = [root]
+            while pending:
+                tick()
+                j = pending.pop()
+                for i, weight in edges[j]:
+                    d = weight * scales[j] % ring
+                    if scales[i] is None:
+                        scales[i] = d
+                        pending.append(i)
+                    elif scales[i] != d:
+                        return None
+
+        alphabet, tokens = {}, []
+        for i, d in enumerate(scales):
+            tick()
+            inverse = pow(d, -1, ring)
+            key = tuple(inverse * x % ring for x in seed[i*cols:(i+1)*cols])
+            tokens.append(alphabet.setdefault(key, len(alphabet)))
+        reduced = GraphDefinition.permutation(moves, tokens)
+        for compiler in (TranspositionPathLayers, StarTranspositionLayers, IndependentPermutationLayers,
+                         CyclicTranslationLayers):
+            tick()
+            plan = (compiler.compile(reduced, check=check, traversal=True)
+                    if compiler is IndependentPermutationLayers else compiler.compile(reduced, check=check))
+            if plan is not None:
+                return cls(plan, tuple(scales), tuple(alphabet), modulus)
+        return None
+
+
+@dataclass(frozen=True)
 class MatrixBlockProductLayers(_IndependentProductLayers):
     """Independent and synchronized directed factors under the original int64 action."""
 

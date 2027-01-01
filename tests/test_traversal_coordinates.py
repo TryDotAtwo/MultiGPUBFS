@@ -538,3 +538,58 @@ def test_global_conjugation_exact_lifts_and_directed_support():
     assert sum(map(len, quotient.layers)) < plan.domain
     directed = moves + ((1, 2, 0, 3, 4, 5),)
     assert len(_group(directed, check)) <= 1
+
+
+def _weighted_swaps(n, modulus):
+    from multigpubfs.graph_definition import wrap_i64
+
+    ring = modulus or 1 << 64
+    scales = [pow(3, i, ring) for i in range(n)]
+    operators = []
+    for i in range(1, n):
+        order = list(range(n))
+        order[i-1], order[i] = i, i-1
+        matrix = [0] * (n*n)
+        for a, b in enumerate(order):
+            matrix[a*n+b] = wrap_i64(scales[a] * pow(scales[b], -1, ring) % ring)
+        operators.append((matrix, modulus))
+    start = [wrap_i64(scales[i] * v % ring) for i in range(n) for v in (i, 1)]
+    return GraphDefinition.matrix(n, 2, operators, start)
+
+
+@pytest.mark.parametrize("modulus", [0, 16, 35])
+def test_row_coordinates_restore_signed_and_modular_layers(modulus):
+    from multigpubfs.workload_geometry import MatrixRowCoordinates
+
+    graph = _weighted_swaps(5, modulus)
+    plan = MatrixRowCoordinates.compile(graph)
+    frontier = seen = {tuple(graph.start)}
+    for depth, size in enumerate(plan.layer_sizes()):
+        rows = list(plan.iter_layer_states(depth))
+        assert size == len(rows) == len(frontier)
+        assert set(rows) == frontier
+        frontier = {tuple(graph.successor(list(row), i)) for row in frontier
+                    for i in range(graph.generator_count)} - seen
+        seen = seen | frontier
+    assert not frontier
+
+
+def test_row_coordinates_require_cycle_consistency_and_wrap_safety():
+    from multigpubfs.workload_geometry import MatrixRowCoordinates
+
+    for weight in (2, (1 << 63) - 1):
+        graph = GraphDefinition.matrix(2, 1, [([0, weight, 1, 0], 3)], [1, 2])
+        assert MatrixRowCoordinates.compile(graph) is None
+
+
+def test_row_coordinates_large_session(tmp_path, monkeypatch):
+    from math import factorial
+    from multigpubfs.api import BfsSession, open_session
+
+    graph = _weighted_swaps(24, 101)
+    monkeypatch.setattr(BfsSession, "_native_runtime", lambda *a, **k: pytest.fail("missed row action"))
+    with open_session(output_root=tmp_path) as session:
+        result = session.bfs(graph)
+    assert result.bfs_completed
+    assert sum(result.layer_sizes) == factorial(24)
+    assert result.layer_sizes[1] == 23
