@@ -1,11 +1,11 @@
 """Exact coupled permutation factors with shared labels and private words."""
 
 from collections import Counter, defaultdict, deque
-from math import inf
+from math import inf, prod
 from sys import getsizeof
 
 from .permutation_coordinates import multiset_domain, position_components
-from .structural_storage import ProofStorage, ProofStorageExceeded
+from .structural_storage import ProofStorage, ProofStorageExceeded, ProofProgress
 
 
 def _image(row, move):
@@ -29,7 +29,7 @@ def _close(cost, edges, check):
 def _advance(profile, move, edges, check):
     cost = [inf] * len(move)
     for source, dest in enumerate(move):
-        cost[dest] = profile[source]
+        cost[dest] = min(cost[dest], profile[source])
     return _close(cost, edges, check)
 
 
@@ -136,31 +136,63 @@ def _compile(graph, storage):
         actions.append(action)
         root.append(_close([0] + [inf] * (len(rows) - 1), edge, check))
 
-    # For a fixed ordered shared word, independent private minima add.
-    # Each profile contains the exact private cost at every factor state.
-    # Transport a local path to the final coordinate frame using the
-    # remaining shared permutations. A repeated vertex there permits
-    # deleting the intervening private edges while keeping the shared word.
-    # Thus each finite minimum is below the factor size. Equal profiles
-    # have identical continuations, so their first shared depth suffices.
-    root = tuple(root)
+    return _profile_product(start, blocks, states, edges, actions, tuple(root), storage,
+                            len(shared), invertible=True)
+
+
+def _profile_product(start, blocks, states, edges, actions, root, storage, shared_count, *,
+                     invertible=False):
+    """Exact distances for deterministic finite factors with private/shared labels.
+
+    For a fixed ordered shared word, private minima add. A local factor
+    can have merging transitions: pull back via min over ALL preimages.
+    Any reachable global tuple has a simple shortest path of at most
+    product(local orbit sizes)-1 edges, whether or not actions are invertible.
+    Thus no longer shared word or private cost can be necessary.
+    """
+    check = storage.check
+    max_distance = prod(map(len, states)) - 1
+
+    def covering_bound(profile, depth):
+        # One shared word whose local private closures cover every factor
+        # certifies a path to every Cartesian tuple. Its largest additive
+        # cost is a much tighter bound than the ambient product size.
+        maxima = tuple(map(max, profile))
+        return depth + sum(maxima) if all(v != inf for v in maxima) else max_distance
+
+    max_distance = min(max_distance, covering_bound(root, 0))
     profiles = {root: 0}
     queue = deque([root])
     storage.refresh()
     size = getsizeof(root) + sum(map(getsizeof, root))
+    progress = ProofProgress(check)
     while queue:
         current = queue.popleft()
-        for g in range(len(shared)):
+        depth = profiles[current] + 1
+        if depth > max_distance:
+            continue
+        for g in range(shared_count):
             check()
-            child = tuple(_advance(row, actions[j][g], edges[j], check) for j, row in enumerate(current))
-            depth = profiles[current] + 1
+            child = tuple(_advance(row, actions[j][g], edges[j], check)
+                          for j, row in enumerate(current))
+            if not invertible:
+                # A globally shortest witness has every private subtotal
+                # <= D-depth. Costs above this cannot participate in such
+                # a witness, even after any continuation.
+                remaining = max_distance - depth
+                child = tuple(tuple(v if v <= remaining else inf for v in row)
+                              for row in child)
+                if any(min(row) == inf for row in child):
+                    continue
+            max_distance = min(max_distance, covering_bound(child, depth))
             if child not in profiles and not _dominates(root, child, depth, check):
-                storage.retain(size)
+                storage.retain(size + sum(getsizeof(v) for row in child for v in row if v != inf))
                 previous_size = getsizeof(profiles)
                 profiles[child] = depth
                 queue.append(child)
                 if getsizeof(profiles) != previous_size:
                     storage.refresh()
+        progress.advance(shared_count, len(queue)*shared_count)
 
     # Translation of every profile cost by the same amount commutes with
     # future additions and minima. Keep one normalized vector and a
@@ -212,7 +244,11 @@ def _compile(graph, storage):
         check()
         histogram.update(depths)
     storage.fits(storage.tuple_bytes(max(histogram) + 1))
-    return _CoupledLayers(start, blocks, parents, tuple(histogram[d] for d in range(max(histogram) + 1)))
+    plan = _CoupledLayers(start, blocks, parents, tuple(histogram[d] for d in range(max(histogram) + 1)))
+    plan.profile_count = len(profiles)
+    plan.profile_distance_upper_bound = max_distance
+    plan.factor_state_counts = tuple(map(len, states))
+    return plan
 
 
 class _CoupledLayers:

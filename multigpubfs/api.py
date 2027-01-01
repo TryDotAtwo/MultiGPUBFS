@@ -578,6 +578,8 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
             yield "matrix_radix", radix, False
             yield "matrix_block_product", lambda: (MatrixBlockProductLayers.compile(
                 graph, check=check, traversal=True), None), True
+            yield "coupled_matrix", deferred(".matrix_coupled_layers", "compile_coupled_matrix_layers",
+                method=None, kwargs=dict(check=check)), True
         yield "affine_phase_product", deferred(".affine_product", "compile_affine_phase_product",
             method=None, kwargs=dict(check=check, traversal=True)), True
         if not archive and graph.action_kind == "permutation":
@@ -785,6 +787,10 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                 full_group=orbit.full_group, search_tested=orbit.search_tested,
                 operator_applications=orbit.applications, lift_memo=orbit.lift_memo,
                 lift_receipt=dict(orbit.lift_receipt)).items()})
+        if backend == "analytic_coupled_matrix":
+            report.update(coupled_matrix_profiles=orbit.profile_count,
+                          coupled_matrix_distance_upper_bound=orbit.profile_distance_upper_bound,
+                          coupled_matrix_factor_states=list(orbit.factor_state_counts))
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,
@@ -807,6 +813,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_star_transpositions": "CERTIFIED_STAR_TRANSPOSITIONS",
             "analytic_independent_permutation": "CERTIFIED_INDEPENDENT_PERMUTATION_FACTORS",
             "analytic_coupled_permutation": "CERTIFIED_SHARED_GENERATOR_DISTANCES",
+            "analytic_coupled_matrix": "CERTIFIED_DETERMINISTIC_SHARED_FACTOR_DISTANCES",
             "analytic_prime_translation": "CERTIFIED_PRIME_TRANSLATION_FACTORS",
             "analytic_cyclic_translation": "CERTIFIED_CYCLIC_TRANSLATION_FACTORS",
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",
