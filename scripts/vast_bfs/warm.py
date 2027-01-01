@@ -9,6 +9,17 @@ from pathlib import Path
 from provider import REPO, seconds
 from transport import PYTHON, COLLECT, MAX_RESULT, write_evidence
 
+CHECK_REUSE = """
+import json, os, sys
+os.chdir(sys.argv[1])
+sys.path.insert(0, os.getcwd())
+import worker
+saved = json.loads((worker.OUT / 'comparison.json').read_text())
+machine = json.loads((worker.OUT / 'hardware.json').read_text())
+worker.reusable_base(saved, machine, float(sys.argv[2]))
+print('READY')
+"""
+
 APPLY = """
 import json, os, pathlib, sys
 os.chdir(sys.argv[1])
@@ -52,6 +63,14 @@ def follow(gh, client, stage, output, label, binding, end, *, live=None):
     latest = end - binding["seconds"]
     if latest <= time.time():
         return dict(status="NO_WORK_WINDOW")
+    # Check a failed observer before spending idle rent. The guest
+    # repeats the check at apply time, after any wait for a build.
+    if live is not None:
+        rows = json.loads((output / "paired.json").read_text())
+        if any(r.get("status") not in ("COMPLETE", "INCOMPLETE") for r in rows.values()):
+            ready = client.call([PYTHON, "-c", CHECK_REUSE, "/tmp/" + label, str(latest)], latest)
+            if ready.strip() != b"READY":
+                return dict(status="BASE_NOT_REUSABLE")
     listing = gh.call("artifacts?name=" + name, latest)
     for artifact in listing["artifacts"]:
         if artifact["expired"] or artifact["name"] != name:

@@ -123,6 +123,18 @@ def experiment(name, row, end):
         if target.is_file():
             row.update(json.loads(target.read_text()))
         row["exit"] = code
+        row.pop("observer_retired", None)
+        # wait() reaped the observer. A surviving descendant still owns
+        # the process group and makes this installation unsafe to reuse.
+        if code > 0 and not row.get("supervisor_kill"):
+            try:
+                os.killpg(worker.pid, 0)
+            except ProcessLookupError:
+                row["observer_retired"] = True
+            except OSError:
+                pass
+            if row.get("status") == "INTERRUPTED":
+                row["status"] = "ERROR"
         row["external_remaining_s"] = max(0, end - time.time())
         row["monitor"] = samples
 
@@ -153,15 +165,33 @@ def update_installation(machine, end):
     record("hardware", machine)
 
 
+def reusable_base(saved, machine, end):
+    """A failed measurement is evidence, never a request to rerun it."""
+    if set(saved) != set(CONFIG["cases"]):
+        raise ValueError("incomplete base")
+    failures = [row for row in saved.values() if row.get("status") not in ("COMPLETE", "INCOMPLETE")]
+    if not failures:
+        return
+    if (machine.get("failed_stage") or "dependency_seconds" not in machine
+            or any(row.get("status") != "ERROR" or row.get("observer_retired") is not True
+                   or row.get("supervisor_kill") or row.get("exit", 0) <= 0
+                   or row.get("source") != CONFIG["source"]
+                   or row.get("wheel_sha256") != CONFIG["wheel_sha256"] for row in failures)):
+        raise ValueError("unconfirmed observer retirement")
+    current = hardware(end)
+    if any(machine.get(k) != current[k] for k in ("gpus", "topology")):
+        raise ValueError("changed host after observation error")
+    if run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"], end).strip():
+        raise ValueError("GPU still in use")
+
+
 def resume(binding, end):
     """Consume one pre-authorized delta without repeating base jobs."""
     if not CONFIG.get("accept_update") or CONFIG.get("next_revision"):
         raise ValueError("not a reusable installation")
     saved = json.loads((OUT / "comparison.json").read_text())
     machine = json.loads((OUT / "hardware.json").read_text())
-    if set(saved) != set(CONFIG["cases"]) or any(
-            row.get("status") not in ("COMPLETE", "INCOMPLETE") for row in saved.values()):
-        raise ValueError("incomplete base")
+    reusable_base(saved, machine, end)
     pending = [key for key in binding["cases"] if key not in saved]
     CONFIG.update(binding)
     update_installation(machine, end)

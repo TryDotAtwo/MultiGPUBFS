@@ -3730,3 +3730,34 @@ def test_arena_placement_uses_required_bytes_instead_of_seed_floor(monkeypatch, 
         monkeypatch.setattr("multigpubfs.native_assets.same_prepared_image", lambda *args: False)
         monkeypatch.setattr(api, "native_runtime", lambda *a, **kw: pytest.fail("unexpected asset preparation"))
         assert propose(85) is None
+
+
+def test_portability_reuses_retired_failure_only_for_new_revision(tmp_path, monkeypatch):
+    import runpy
+
+    script = Path(__file__).resolve().parents[1] / "benchmarks" / "portability" / "worker.py"
+    monkeypatch.chdir(tmp_path)
+    base = dict(accept_update=True, cases=["old"], source="base", wheel_sha256="old-wheel")
+    Path("inputs.json").write_text(json.dumps(base))
+    worker = runpy.run_path(str(script))
+    env = worker["resume"].__globals__
+    machine = dict(gpus=[{"index": 0}], topology=[], dependency_seconds=1.)
+    failed = dict(status="ERROR", exit=1, observer_retired=True, source="base", wheel_sha256="old-wheel")
+    worker["record"]("comparison", {"old": failed})
+    worker["record"]("hardware", machine)
+    monkeypatch.setitem(env, "hardware", lambda end: machine)
+    monkeypatch.setitem(env, "run", lambda command, end: "123")
+    with pytest.raises(ValueError, match="GPU still in use"):
+        worker["reusable_base"]({"old": failed}, machine, 10)
+    monkeypatch.setitem(env, "run", lambda command, end: "")
+    for change in (dict(observer_retired=False), dict(supervisor_kill="timeout"),
+                   dict(source="different"), dict(status="INTERRUPTED")):
+        with pytest.raises(ValueError, match="unconfirmed"):
+            worker["reusable_base"]({"old": dict(failed, **change)}, machine, 10)
+    launched = []
+    monkeypatch.setitem(env, "update_installation", lambda machine, end: None)
+    monkeypatch.setitem(env, "experiment", lambda key, row, end: launched.append(key))
+    worker["resume"](dict(cases=["old", "new"], case_plan={"new": {}}, seconds=10,
+                          next_revision=dict(source="next", wheel_sha256="new-wheel")), 10)
+    assert launched == ["new"]
+    assert json.loads(Path("evidence/comparison.json").read_text())["old"] == failed
