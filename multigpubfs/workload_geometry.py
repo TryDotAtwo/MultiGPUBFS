@@ -3010,6 +3010,16 @@ class IndependentPermutationLayers(_IndependentProductLayers):
             if (factor is None and traversal and not paths_only and not coupled
                     and not complete_transpositions_only):
                 quotient = _ExchangeClasses.compile(seed, moves, state_limit, check)
+                # A single speculative host traversal competes with the
+                # native route. Price its exact remaining orbit count only
+                # against an available lease. Within a product the fallback
+                # already builds a local table for this entire component.
+                if quotient is None and (len(projected) > 1 or
+                                         getattr(check, "remaining_seconds", None) is not None):
+                    from .conjugate_layers import ConjugateLayers
+                    quotient = ConjugateLayers.compile(
+                        seed, tuple(m for m, _ in moves), state_limit, check,
+                    )
                 if quotient is not None:
                     rows = sum(map(len, quotient.layers))
                     remaining_states -= rows

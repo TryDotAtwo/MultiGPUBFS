@@ -491,3 +491,50 @@ def test_joint_symbol_planes_large_public_certificate():
     assert plan.domain == factorial(width)
     assert plan.layer_sizes()[1] == len(moves)
     assert set(plan.iter_layer_states(1)) == {tuple(seed[i] for i in m) for m in moves}
+
+
+def _grid_actions(height, width):
+    moves = []
+    for i in range(height * width):
+        for j in (i-1 if i % width else -1, i-width):
+            if j >= 0:
+                move = list(range(height * width))
+                move[i], move[j] = j, i
+                moves.append(tuple(move))
+    return tuple(moves)
+
+
+def test_global_conjugation_burnside_and_transition_orbits():
+    from multigpubfs.conjugate_layers import _group, _centralizer
+
+    group = _group(_grid_actions(3, 3), lambda: None)
+    assert len(group) == 8
+    assert sum(_centralizer(p) for p, _, _ in group) == 45560 * len(group)
+    assert sorted({len({pi[i] for _, _, pi in group}) for i in range(12)}) == [4, 8]
+
+
+def test_global_conjugation_exact_lifts_and_directed_support():
+    from multigpubfs.conjugate_layers import ConjugateLayers, _group
+    from multigpubfs.workload_geometry import IndependentPermutationLayers
+
+    moves = _grid_actions(2, 3)
+    seed = (43, -5, 10, 8, 15, 2)
+    graph = GraphDefinition.permutation([list(m) for m in moves], list(seed))
+    def check():
+        pass
+    check.remaining_seconds = lambda: float("inf")
+    plan = IndependentPermutationLayers.compile(graph, traversal=True, check=check)
+    quotient = plan.components[0].plan
+    assert isinstance(quotient, ConjugateLayers)
+    assert len(quotient.group) == 4
+    frontier = seen = {seed}
+    for depth, count in enumerate(plan.layer_sizes()):
+        rows = list(plan.iter_layer_states(depth))
+        assert len(rows) == count == len(frontier)
+        assert set(rows) == frontier
+        frontier = {tuple(x[i] for i in m) for x in frontier for m in moves} - seen
+        seen = seen | frontier
+    assert not frontier
+    assert sum(map(len, quotient.layers)) < plan.domain
+    directed = moves + ((1, 2, 0, 3, 4, 5),)
+    assert len(_group(directed, check)) <= 1
