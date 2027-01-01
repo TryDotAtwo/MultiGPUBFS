@@ -695,10 +695,12 @@ def test_warm_continuation_prices_only_unfinished_work():
     def check():
         pass
     check.continuation = history.estimate()
-    clock = iter([0., 1., 6.])
-    measured = timed_check(check, 100., query_clock=lambda: next(clock))
+    now = 0.
+    measured = timed_check(check, 100., query_clock=lambda: now)
     progress = ProofProgress(measured)
+    now = 1.
     progress.advance(1, 3)
+    now = 6.
     # The fastest batch still predicts a win. The posterior mean
     # prices two unfinished units at six seconds against four.
     with pytest.raises(ProofUnavailable, match="WARM_CONTINUATION"):
