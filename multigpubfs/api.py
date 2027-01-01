@@ -736,7 +736,12 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
         report["rank_domain"] = orbit.domain
         if backend == "analytic_root_row_multiset":
             report.update(row_multiset_representatives=sum(map(len, orbit.layers)),
-                          row_multiset_blocks=[len(block) for block in orbit.blocks])
+                          row_multiset_blocks=[len(block) for block in orbit.blocks],
+                          row_multiset_operator_applications=orbit.operator_applications,
+                          row_multiset_operator_direct_equivalent=orbit.operator_direct_equivalent,
+                          row_multiset_operator_grouping_seconds=orbit.operator_grouping_seconds,
+                          row_multiset_operator_map_count=orbit.operator_map_count,
+                          row_multiset_operator_decisions=dict(orbit.operator_decisions))
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,

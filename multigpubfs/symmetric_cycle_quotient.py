@@ -6,7 +6,7 @@ from math import factorial, prod
 from .structural_storage import LocalTable, ProofStorage, ProofUnavailable, optional_proof
 
 
-def _blocks(moves, check):
+def _blocks(moves, check, *, root=None, capture=False):
     """Equivalence classes of certified normalizing position transpositions.
 
     If (i j) and (j k) normalize the operator support then so does (i k).
@@ -14,7 +14,7 @@ def _blocks(moves, check):
     """
     n = len(moves[0])
     profiles = [Counter() for _ in range(n)]
-    support = set(moves)
+    support = tuple(dict.fromkeys(moves))
     for move in support:
         check()
         seen = set()
@@ -30,29 +30,24 @@ def _blocks(moves, check):
                 profiles[j][len(cycle)] += 1
     buckets = {}
     for i, profile in enumerate(profiles):
-        buckets.setdefault(tuple(sorted(profile.items())), []).append(i)
+        buckets.setdefault((None if root is None else root[i],
+                            tuple(sorted(profile.items()))), []).append(i)
 
-    def normalizes(i, j):
-        for move in support:
-            check()
-            image = [j if x == i else i if x == j else x for x in move]
-            image[i], image[j] = image[j], image[i]
-            if tuple(image) not in support:
-                return False
-        return True
-
+    from .operator_stabilizer import AnchorMaps
+    verifier = AnchorMaps(support,n,"permutation",check,capture=capture)
     groups = []
     for bucket in buckets.values():
         local = []
         for i in bucket:
             for part in local:
-                if normalizes(part[0], i):
+                if verifier.verify(part[0], i):
                     part.append(i)
                     break
             else:
                 local.append([i])
         groups.extend(local)
-    return tuple(tuple(row) for row in groups)
+    blocks = tuple(tuple(row) for row in groups)
+    return (blocks, verifier.finish(blocks)) if root is not None else blocks
 
 
 def _necklace(row):

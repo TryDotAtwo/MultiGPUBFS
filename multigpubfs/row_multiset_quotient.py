@@ -3,11 +3,13 @@ from collections import Counter
 from dataclasses import dataclass
 from math import factorial, prod
 from sys import maxsize
+from time import perf_counter
 
 from .graph_definition import GraphDefinition, wrap_i64
 from .permutation_coordinates import multiset_domain
 from .structural_storage import LocalTable, ProofStorage, ProofUnavailable, optional_proof
 from .symmetric_cycle_quotient import _blocks as _permutation_normalizer_blocks
+from .operator_stabilizer import AnchorMaps, StabilizerDispatch
 
 
 def _root_groups(rows):
@@ -17,10 +19,9 @@ def _root_groups(rows):
     return tuple(tuple(row) for row in buckets.values())
 
 
-def _matrix_blocks(root, actions, n, check):
+def _matrix_blocks(root, actions, n, check, *, capture=True):
     """Generate swap-normalizing classes, preserving full physical operators."""
     support = tuple(dict.fromkeys(actions))
-    known = set(support)
     # The root must be fixed. A similarity by a row swap must preserve each
     # operator's modulus and its diagonal plus incoming/outgoing weights.
     groups = _root_groups(root)
@@ -47,39 +48,25 @@ def _matrix_blocks(root, actions, n, check):
                 profile[signature] += 1
             buckets.setdefault((group, frozenset(profile.items())), []).append(i)
 
-    def normalizes(i, j):
-        order = list(range(n))
-        order[i], order[j] = j, i
-        for mod, matrix in support:
-            if check:
-                check()
-            conj = tuple(matrix[a*n+b] for a in order for b in order)
-            if (mod, conj) not in known:
-                return False
-        return True
+    verifier = AnchorMaps(support,n,"matrix",check,capture=capture)
 
     blocks = []
     for bucket in buckets.values():
         local = []
         for i in bucket:
             for part in local:
-                if normalizes(part[0], i):
+                if verifier.verify(part[0], i):
                     part.append(i)
                     break
             else:
                 local.append([i])
         blocks.extend(local)
-    return tuple(tuple(row) for row in blocks)
+    blocks = tuple(tuple(row) for row in blocks)
+    return blocks, verifier.finish(blocks)
 
 
-def _permutation_blocks(root, moves, check):
-    blocks = []
-    for group in _permutation_normalizer_blocks(moves, check):
-        parts = {}
-        for i in group:
-            parts.setdefault(root[i], []).append(i)
-        blocks.extend(tuple(row) for row in parts.values())
-    return tuple(blocks)
+def _permutation_blocks(root, moves, check, *, capture=True):
+    return _permutation_normalizer_blocks(moves,check,root=root,capture=capture)
 
 
 def _canonical(rows, blocks):
@@ -159,6 +146,11 @@ class RowMultisetLayers:
     blocks: tuple
     layers: tuple
     sizes: tuple
+    operator_applications: int = 0
+    operator_direct_equivalent: int = 0
+    operator_grouping_seconds: float = 0.0
+    operator_map_count: int = 0
+    operator_decisions: tuple = ()
 
     backend = "analytic_root_row_multiset"
 
@@ -176,7 +168,7 @@ class RowMultisetLayers:
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, check, *, limit=None, reachable_lower=1):
+    def compile(cls, graph, check, *, limit=None, reachable_lower=1, operator_orbits=True):
         tick = check if check is not None else lambda: None
         action = graph._data["action"]
         n = action["degree"] if action["kind"] == "permutation" else action["rows"]
@@ -195,18 +187,18 @@ class RowMultisetLayers:
             return None
         if action["kind"] == "permutation":
             moves = tuple(dict.fromkeys(tuple(m) for m in action["generators"]))
-            blocks = _permutation_blocks(root, moves, tick)
+            blocks, stabilizer = _permutation_blocks(root, moves, tick,capture=operator_orbits)
             alphabet = len(set(root))
 
-            def successors(rows):
-                for move in moves:
+            def successors(rows, labels):
+                for label in labels:
                     tick()
-                    yield tuple(rows[i] for i in move)
+                    yield tuple(rows[i] for i in moves[label])
 
         else:
             moves = tuple(dict.fromkeys((g["modulo"], tuple(g["matrix"]))
                                         for g in action["generators"]))
-            blocks = _matrix_blocks(root, moves, n, tick)
+            blocks, stabilizer = _matrix_blocks(root, moves, n, tick,capture=operator_orbits)
             # For a nonzero modulus every post-transition entry belongs to
             # [0, max(modulus)). Any start-only row outside is also allowed.
             # Modulo zero uses the complete signed-64 state space.
@@ -259,10 +251,11 @@ class RowMultisetLayers:
                 else:
                     programs.append((mod, None, matrix))
 
-            def successors(rows):
+            def successors(rows, labels):
                 state = None
-                for mod, sparse, matrix in programs:
+                for label in labels:
                     tick()
+                    mod,sparse,matrix = programs[label]
                     if sparse is None:
                         if state is None:
                             state = tuple(v for row in rows for v in row)
@@ -280,12 +273,21 @@ class RowMultisetLayers:
         table.storage.fits(lower*table.storage.tuple_bytes(n))
         seed = _canonical(root, blocks)
         layers, sizes, seen = [(seed,)], [], {seed}
+        try:
+            dispatch = StabilizerDispatch(stabilizer,check) if stabilizer is not None else None
+        except (ProofUnavailable,MemoryError):
+            dispatch = None
+        applications = direct_equivalent = 0
         while True:
             following, count = [], 0
             for rows in layers[-1]:
                 tick()
                 count += _multiplicity(rows, blocks, tick)
-                for child in successors(rows):
+                labels = dispatch.choose(rows) if dispatch is not None else range(len(moves))
+                direct_equivalent += len(moves)
+                applications += len(labels)
+                entered = perf_counter() if dispatch is not None else None
+                for child in successors(rows,labels):
                     key = _canonical(child, blocks)
                     if key not in seen:
                         if len(seen) >= limit:
@@ -293,6 +295,8 @@ class RowMultisetLayers:
                         table.add(key, *key)
                         seen.add(key)
                         following.append(key)
+                if dispatch is not None:
+                    dispatch.observe(len(labels),perf_counter()-entered)
             sizes.append(count)
             table.advance(seen, len(layers[-1]))
             if not following:
@@ -300,4 +304,7 @@ class RowMultisetLayers:
             layers.append(tuple(following))
         if sum(sizes) < reachable_lower:
             raise RuntimeError("ROW_MULTISET_ORBIT_MISMATCH")
-        return cls(blocks, tuple(layers), tuple(sizes))
+        return cls(blocks,tuple(layers),tuple(sizes),applications,direct_equivalent,
+                   dispatch.group_seconds if dispatch is not None else 0.0,
+                   len(stabilizer.anchor_maps) if stabilizer is not None else 0,
+                   tuple(sorted(dispatch.decisions.items())) if dispatch is not None else ())
