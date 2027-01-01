@@ -756,3 +756,36 @@ def test_swap_evidence_requires_invariant_blocks():
     crossed = {}
     record_swap_bounds(seed, moves + [[0, 1, 3, 4, 2]], crossed, lambda: None)
     assert not crossed
+
+
+def test_orbit_bound_reaches_first_screen_without_changing_rank_space(monkeypatch):
+    from time import monotonic
+    from multigpubfs import execution_selection as selection
+
+    graph = GraphDefinition.permutation([[1, 0, 2], [0, 2, 1], [2, 1, 0]], [0, 0, 1])
+    prefix = {"layer_sizes": [1], "stop": "TIME_LIMIT"}
+    bounds = dict(graph_digest=graph.digest(), certified_reachable_states=3,
+                  certified_diameter_bound=1)
+    arms = ("current", "alternative", "other")
+    domains = dict.fromkeys(arms, 81)
+    recorded = []
+
+    def compare(graph, keys, preset, deadline, launch, **options):
+        recorded.append(options["pilot_depth"])
+        assert options["reference_prefix"] == prefix
+        assert options["dense_domains"] == domains
+        return keys[0], dict(attempts=[], screen_plan={}, final_round_skipped="RETAINED_EXACT_COUNTS")
+
+    monkeypatch.setattr(selection, "_compare_execution", compare)
+    _, result = selection._choose_execution_rounds(
+        graph, arms, "balanced", monotonic()+60, None, reference_prefix=prefix,
+        orbit_bounds=bounds, dense_domains=domains)
+    assert recorded == [2]
+    assert result["screen_plan"]["work_ceiling"] == 3
+    assert result["screen_plan"]["rank_domain_ceiling"] == 81
+    assert set(prefix) == {"layer_sizes", "stop"}
+    with pytest.raises(RuntimeError, match="ORBIT_BOUNDS_GRAPH_MISMATCH"):
+        selection._choose_execution_rounds(
+            graph, arms, "balanced", monotonic()+60, None, reference_prefix=prefix,
+            orbit_bounds=dict(bounds, graph_digest="different"), dense_domains=domains)
+    assert recorded == [2]

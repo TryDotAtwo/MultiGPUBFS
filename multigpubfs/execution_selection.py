@@ -451,6 +451,17 @@ def _merge_graph_bounds(current, inherited):
     return merged
 
 
+def _priced_prefix(graph, prefix, inherited):
+    """Attach exact work facts before scheduling, without altering the CPU receipt."""
+    if not inherited:
+        return prefix
+    if "graph_digest" in inherited and inherited["graph_digest"] != graph.digest():
+        raise RuntimeError("ORBIT_BOUNDS_GRAPH_MISMATCH")
+    result = _merge_graph_bounds(prefix, inherited)
+    _check_graph_bounds(result.get("layer_sizes") or (), result.get("stop") == "EXHAUSTED", result)
+    return result
+
+
 def _check_graph_bounds(sizes, complete, proof):
     """A capacity estimate cannot certify the cardinality of a component."""
     count = proof.get("certified_reachable_states")
@@ -4092,6 +4103,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     if (len(candidates) < 2 and not single_export) or deadline <= started:
         return finish()
     cpu = evidence["cpu_prefix"] = reference_prefix if reference_prefix is not None else startup_prefix(graph, deadline)
+    priced = _priced_prefix(graph, cpu, inherited_bounds)
     known = tuple(cpu["layer_sizes"])
     cpu_full = cpu["stop"] == "EXHAUSTED"
     if (direct_enumerated and not single_export and preset == "balanced" and not admitted_fallback
@@ -4115,6 +4127,8 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # One extra allowed expansion observes the empty frontier when the CPU
     # proved the exhaustion depth.
     requested_depth = pilot_depth if pilot_depth is not None else _PILOT_DEPTH
+    if inherited_bounds and not cpu_full and pilot_depth is None:
+        requested_depth = min(requested_depth, _cold_horizon(priced, None)[0])
     depth = evidence["pilot_depth"] = min(len(known), requested_depth) if cpu_full else requested_depth
     order = candidates if first_probe not in candidates else (first_probe, *(c for c in candidates if c != first_probe))
     external_admission = False
@@ -4214,8 +4228,6 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
     # certified cardinality independently of its physical witness, never
     # a device price, allocation or extrapolated layer curve.
     if inherited_bounds:
-        if "graph_digest" in inherited_bounds and inherited_bounds["graph_digest"] != graph.digest():
-            raise RuntimeError("ORBIT_BOUNDS_GRAPH_MISMATCH")
         work_proof = _merge_graph_bounds(work_proof, inherited_bounds)
         _check_graph_bounds(known, cpu_full, work_proof)
         evidence["graph_bounds"] = dict(work_proof)
@@ -6261,6 +6273,9 @@ def _cold_horizon(prefix, domain):
     ceiling = min(bounds, default=None)
     if ceiling is not None:
         horizon = min(horizon, len(sizes) + ceiling - seen)
+    layers = prefix.get("certified_layer_count")
+    if type(layers) is int and layers >= max(1, len(sizes)):
+        horizon = min(horizon, layers)
     diameter = prefix.get("certified_diameter_bound")
     if type(diameter) is int and diameter >= max(0, len(sizes)-1):
         horizon = min(horizon, diameter + 1)
@@ -8454,9 +8469,11 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
     # Compute the bounded oracle once and reuse it in both rounds.
     if reference_prefix is None:
         options["reference_prefix"] = reference_prefix = startup_prefix(graph, deadline)
+    priced = _priced_prefix(graph, reference_prefix, orbit_bounds)
+    horizon, work_ceiling = _cold_horizon(priced, domain_floor)
     cap = pilot_depth if pilot_depth is not None else _PILOT_DEPTH
     screen_depth = cap if has_certified_extension else _observation_depth(
-        reference_prefix, cap, degree=graph.generator_count, domain=domain_floor)
+        priced, cap, degree=graph.generator_count, domain=domain_floor)
     # Fitting a logical successor wave is a capacity fact, not evidence
     # that extending every trial to the record limit pays for itself.
     # Retain any exact completion at the selected depth as usual.
@@ -8512,8 +8529,13 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                          "COLD_COST_RATIO_ENVELOPE" if reference_prefix.get("layer_sizes") else "NO_PREFIX"),
             degree=graph.generator_count, rank_domain_ceiling=domain_floor,
             reference_layers=len(reference_prefix.get("layer_sizes", [])), allowed_expansions=cap,
-            observation_horizon=(cap if has_certified_extension else _cold_horizon(reference_prefix, domain_floor)[0]),
+            observation_horizon=(cap if has_certified_extension else horizon),
+            work_ceiling=work_ceiling,
             measurable_candidates=comparable)
+    # Screening may itself prove a smaller orbit. Price remaining
+    # transitions with it, never shrink an allocation or a required control.
+    learned = _priced_prefix(graph, priced, screening.get("graph_bounds"))
+    work_horizon, work_ceiling = _cold_horizon(learned, domain_floor)
     tried = {row["candidate"] for row in screening["attempts"]}
     deferred = [k for k in candidates if k not in tried]
     bounded_screen = bool(deferred) or bool(product_screen)
@@ -8761,7 +8783,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         # Every admitted injective rank codec bounds the same reachable
         # states, even when the timing leader stores them in a hash table.
         # Keep this local to pricing. Never claim a fixed allocation for it.
-        pricing_domains = {winner: domain_floor} if domain_floor is not None else {}
+        pricing_domains = {winner: work_ceiling} if work_ceiling is not None else {}
         opportunity = _replay_opportunity(screening["attempts"], pricing_domains, winner=winner,
                                            matched=screening.get("matched_layer_sizes"))
         if opportunity is not None and not fixed_orbits:
@@ -8786,7 +8808,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         slot = max(0., available - reserved) if slots else 0.
         scores = rank_challengers(screening["attempts"], winner, optional,
                                   screening.get("matched_layer_sizes"), slot,
-                                  domain=domain_floor)
+                                  domain=work_ceiling)
         if scores:
             # Keep the measured order if either the phase model or frontier
             # growth changes the preference. Both trials can hit the same cap.
@@ -9064,7 +9086,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
         if _seconds(anchor.get("wall_seconds")) and len(sizes) > 1 and sum(sizes[:-1]) > 0:
             reserve = anchor["wall_seconds"] + (anchor.get("native_seconds") or anchor["wall_seconds"]) * max(
                 1 / (len(sizes) - 1), sizes[-1] / sum(sizes[:-1]))
-            offer = _joint_next_wave(screening, winner, final_order, controls, domain_floor,
+            offer = _joint_next_wave(screening, winner, final_order, controls, work_ceiling,
                                      deadline - monotonic() - reserve)
             if offer:
                 screening["joint_next_wave"] = offer
@@ -9087,7 +9109,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
             and not options.get("fixed_trial") and not options.get("first_probe")
             and screening.get("scope") == "MATCHED_PREFIX" and screening.get("status") == "MEASURED"):
         extension = _priced_prefix_extension(screening, winner, finalists, graph.generator_count,
-                                             domain_floor, cap, deadline - monotonic(),
+                                             work_ceiling, min(cap, work_horizon), deadline - monotonic(),
                                              can_retain=capture_counts is not None or retained_counts is not None,
                                              known_layers=reference_prefix.get("layer_sizes") or ())
         if extension:
@@ -9098,7 +9120,7 @@ def _choose_execution_rounds(graph, candidates, preset, deadline, launch, *, fir
                     and not screening.get("joint_delegation_probe")
                     and not screening.get("deferred_final_probe") and not extension["proxy_arms"]
                     and screening.get("timing_basis") in ("native_seconds", "commit_seconds")):
-                offer = _joint_next_wave(screening, winner, final_order, controls, domain_floor,
+                offer = _joint_next_wave(screening, winner, final_order, controls, work_ceiling,
                                          deadline - monotonic() - extension["production_prefix_seconds"])
                 if offer:
                     screening["joint_next_wave"] = offer
