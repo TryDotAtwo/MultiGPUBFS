@@ -52,7 +52,7 @@ def alias_independence(moves, storage):
                  for g,conflict in enumerate(conflicts))
 
 
-def certified_independence(moves, storage):
+def certified_independence(moves, storage, *, initial=None):
     """Prove pairwise commutation by exact local composition.
 
     A factor's identical maps, or an identity, commute without composing.
@@ -63,7 +63,7 @@ def certified_independence(moves, storage):
     n = len(moves)
     if not n:
         return ()
-    masks = [0] * n
+    masks = [0] * n if initial is None else list(initial)
     cache = {}
     maxmask = (1 << n)-1
     storage.retain(getsizeof(masks) + n * getsizeof(maxmask)
@@ -73,6 +73,8 @@ def certified_independence(moves, storage):
     for i, a in enumerate(moves):
         for j in range(i):
             check()
+            if masks[i] & (1<<j):
+                continue
             b = moves[j]
             independent = True
             for f, (p, q) in enumerate(zip(a, b)):

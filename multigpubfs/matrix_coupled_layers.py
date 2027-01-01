@@ -10,6 +10,7 @@ from sys import getsizeof
 
 from .coupled_layers import _close, _profile_product
 from .commuting_layers import alias_independence, exact_joined_layers
+from .commuting_profiles import compile_commuting_profiles
 from .graph_definition import wrap_i64
 from .structural_storage import ProofStorage, ProofProgress, optional_proof
 
@@ -40,6 +41,7 @@ def _partition(graph, storage):
     check = storage.check
     matrices = []
     root_changed = []
+    root_images = []
     fixed = set(range(n))
     for gen in a["generators"]:
         check()
@@ -55,14 +57,19 @@ def _partition(graph, storage):
         rows = tuple(rows)
         matrices.append((rows, mod))
         changed = set()
+        image = []
         for i in range(n):
             check()
             value = tuple(_residue(sum(w*seed[j*cols+c] for j,w in rows[i]), mod)
                           for c in range(cols))
             if value != seed[i*cols:(i+1)*cols]:
                 changed.add(i)
+                image.append((i,value))
         fixed.difference_update(changed)
         root_changed.append(changed)
+        image=tuple(image)
+        storage.retain(getsizeof(image)+sum(getsizeof(pair)+getsizeof(pair[1])+sum(map(getsizeof,pair[1])) for pair in image))
+        root_images.append(image)
     # A fixed row must read only fixed rows. Conservative support is safe
     # even when a nonzero coefficient happens to vanish modulo a label.
     readers = [set() for _ in range(n)]
@@ -117,11 +124,23 @@ def _partition(graph, storage):
         # maps are closed; no estimated probability of a private move.
         if len(witnessed) < 2 and (not identity_domain or written != 0):
             possible_private = True
+    # Count distinct effective actions using distinct root images.
+    # Duplicate labels are coalesced for the distance-only contract;
+    # repeated identical images cannot certify two distinct active maps.
     if not possible_private and len(_support_groups(len(blocks),witnesses,check)) == 1:
-        # All labels are witnessed shared and the witnesses already connect
-        # every factor. Otherwise independent synchronized components might
-        # still justify separate exact closures even without private labels.
-        return None
+        distinct = set()
+        root_degree=[0]*len(blocks)
+        for image,witnessed in zip(root_images,witnesses):
+            check()
+            if image not in distinct:
+                storage.retain(getsizeof(image)+storage.pointer)
+                distinct.add(image)
+                for i in witnessed:
+                    root_degree[i] += 1
+        if all(d >= 2 for d in root_degree):
+            # Every factor is witnessed shared, every label synchronized
+            # and the witness graph connected. No exclusive factor.
+            return None
     if modulus and identity_domain and max(active) <= 1:
         return None
     storage.refresh()
@@ -227,20 +246,18 @@ def compile_coupled_matrix_layers(graph, check=None):
     for label, active in enumerate(by_label):
         if active:
             group_labels[owner[active[0]]].append(label)
-    if len(groups)==1 and not any(len(s)==1 for s in by_label):
-        # All steps synchronize the one connected group. Its profile
-        # closure would just enumerate the joined graph.
-        return None
     components = []
     for factors, labels in zip(groups,group_labels):
         check()
         component = _compile_group(factors, labels, positions, states, maps,
-                                   identities, by_label, storage)
+                                   identities, by_label, storage, allow_joined=len(groups)>1)
+        if component is None:
+            return None
         components.append(component)
     return _IndependentCoupledLayers(seed,components,tuple(map(len,states)),storage)
 
 
-def _compile_group(factors,labels,positions,states,maps,identities,by_label,storage):
+def _compile_group(factors,labels,positions,states,maps,identities,by_label,storage, *, allow_joined):
     check = storage.check
     local = {factor:i for i,factor in enumerate(factors)}
     rows = [states[f] for f in factors]
@@ -265,8 +282,17 @@ def _compile_group(factors,labels,positions,states,maps,identities,by_label,stor
         # A pure synchronized group can be traversed directly, but only
         # inside this independent component. It does not multiply the
         # other components' profile search.
-        plan = _JoinedLocalLayers(rows, [tuple(maps[f][label] for f in factors)
-                                        for label in labels], storage)
+        moves = tuple(dict.fromkeys(tuple(maps[f][label] for f in factors)
+                                    for label in labels))
+        independence = alias_independence(moves,storage)
+        plan = compile_commuting_profiles(rows,moves,check,independence,exact_local_orbits=True)
+        if plan is None:
+            if not allow_joined:
+                # A single joined closure offers no structural
+                # compression. Let the ordinary exact portfolio decide.
+                return None
+            storage.refresh()
+            plan = _JoinedLocalLayers(rows,moves,storage,independence)
     else:
         shared = tuple(sorted(shared))
         edges, actions, root = [], [], []
@@ -283,7 +309,7 @@ def _compile_group(factors,labels,positions,states,maps,identities,by_label,stor
 
 class _JoinedLocalLayers:
     """Direct exact local closure when other disjoint groups still compress."""
-    def __init__(self,rows,maps,storage):
+    def __init__(self,rows,maps,storage,independence=None):
         self.rows = rows
         check = storage.check
         moves = tuple(dict.fromkeys(maps))
@@ -292,7 +318,8 @@ class _JoinedLocalLayers:
         # certificate. No pairwise compositions are bought by default.
         # This route already has to materialize this independent component.
         # Keep ordinary closure if no label can be skipped.
-        independence = alias_independence(moves,storage)
+        if independence is None:
+            independence = alias_independence(moves,storage)
         if any(independence):
             self.layers,self.label_applications = exact_joined_layers(moves,root,storage,independence)
             self.sizes = tuple(map(len,self.layers))
@@ -350,6 +377,7 @@ class _IndependentCoupledLayers:
         self.group_enumerated_state_counts = tuple(plan.enumerated_states for _,plan in components)
         self.group_state_counts = tuple(plan.domain for _,plan in components)
         self.group_label_applications = tuple(getattr(plan,"label_applications",0) for _,plan in components)
+        self.group_exponent_transitions = tuple(getattr(plan,"exponent_transitions",0) for _,plan in components)
         self.profile_count = sum(self.group_profile_counts)
         self.profile_distance_upper_bound = sum(plan.profile_distance_upper_bound for _,plan in components)
         self.domain = prod(self.group_state_counts)
