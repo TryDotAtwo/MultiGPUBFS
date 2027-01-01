@@ -294,6 +294,17 @@ impl SegmentedDistributedBfs {
         if let Some(nearest) = &mut self.nearest {
             nearest.publish(&mut layer.current, &self.segments, self.depth + 1);
         }
+        if self.return_history.is_some() {
+            let birth=self.depth.checked_add(1).ok_or("RETURN_HISTORY_DEPTH_OVERFLOW")?;
+            for r in &layer.current {
+                let page=self.segments.get_mut(r.shard).and_then(|bucket|bucket.get_mut(r.segment))
+                    .ok_or("RETURN_HISTORY_BIRTH_PAGE")?;
+                if r.bank!=0 || r.end!=page.banks[0] || r.begin>=r.end {
+                    return Err("RETURN_HISTORY_BIRTH_RANGE".into());
+                }
+                page.last_committed_birth=birth;
+            }
+        }
         self.current = layer.current;
         self.number_window_roots()?;
         self.previous_snapshot_valid = false;

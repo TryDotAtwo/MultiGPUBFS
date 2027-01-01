@@ -90,6 +90,11 @@ impl SegmentedDistributedBfs {
                 "all_time_distinct_rows":self.bank_totals[0],"cost":history.diagnostics()});
         }
 
+        if let Some(history)=&self.return_history{
+            out["return_radius_history"]=serde_json::json!({"retired_rows":self.future_retired_rows,
+                "retired_extent_bytes":self.future_retired_extent_bytes,"all_time_distinct_rows":self.bank_totals[0],
+                "certificate":history.diagnostics()});
+        }
         if self.packet_resource && !self.comm.aborted.get() {
             out["packet_capacity_drained"] = true.into();
         }

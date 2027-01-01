@@ -3534,12 +3534,17 @@ impl SegmentedDistributedBfs {
         // Only the ordinary private hash traversal can opt into the
         // experimental symbol. Path/window/checkpoint/shared-directory
         // and resident-codec contracts remain unchanged.
-        let future_history = if !save_all_states && !route_provenance &&
+        let private_history = !save_all_states && !route_provenance &&
             matches!(roots, RootSpec::Single) && strategy != SegmentStrategy::Batch &&
             layout.banks == 1 && bitmap.is_none() && pack4.is_none() &&
             affine_packed.is_none() && cold_history.is_none() &&
-            generation_staging.is_none() && !p.parent_transport {
+            generation_staging.is_none() && !p.parent_transport &&
+            std::env::var("MGBFS_SEGMENT_FULL_HISTORY").as_deref()!=Ok("1");
+        let future_history = if private_history {
             g.and_then(|graph| super::future_retirement::FutureHistory::new(graph,&p))
+        } else {None};
+        let return_history = if private_history {
+            g.and_then(|graph| super::future_retirement::ReturnHistory::new(graph,&p))
         } else {None};
         let mut result = Self {
             nearest,
@@ -3593,6 +3598,7 @@ impl SegmentedDistributedBfs {
             configured_rows,
             bank_totals: [0; 3],
             future_history,
+            return_history,
             future_retired_rows: 0,
             future_retired_extent_bytes: 0,
             future_scan_peak_bytes: 0,

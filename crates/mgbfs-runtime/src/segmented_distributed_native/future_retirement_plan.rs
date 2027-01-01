@@ -72,6 +72,22 @@ pub(super) fn plan(
     })
 }
 
+/// A completed page is eligible only if its newest birth is strictly
+/// earlier than the lowest depth any present/future edge may reach.
+pub(super) fn age_plan(
+    pages:&[(u64,PageScan)],leases:&[PageId],depth:u64,radius:u64,committed:bool,
+)->Result<RetirementPlan,&'static str>{
+    if !committed{return Err("RETURN_HISTORY_UNCOMMITTED");}
+    let cutoff=depth.saturating_sub(radius);
+    let mut scans=Vec::new();
+    scans.try_reserve_exact(pages.len()).map_err(|_|"RETURN_HISTORY_PLAN_MEMORY")?;
+    for &(birth,p) in pages{
+        if birth>depth{return Err("RETURN_HISTORY_FUTURE_BIRTH");}
+        scans.push(PageScan{cursor:if birth<cutoff{p.initialized}else{0},..p});
+    }
+    plan(&scans,leases,depth,depth,true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +389,98 @@ mod native_cover_contract {
                         && r.logical == expected.iter().map(|x| x.len() as u64).sum::<u64>()
                 );
                 assert!(r.peak <= cap);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod return_age_tests{
+    use super::*;
+    use crate::return_radius::ReturnRadius;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn age_plan_strict_boundary_and_latest_birth_contract(){
+        let pages=[
+            (1,PageScan{shard:0,segment:0,initialized:6,cursor:0,bytes:100}),
+            (2,PageScan{shard:0,segment:1,initialized:6,cursor:6,bytes:100}),
+            (0,PageScan{shard:0,segment:2,initialized:6,cursor:0,bytes:100}),
+        ];
+        // A depth-2 hit from depth4 is possible with radius2.
+        let p=age_plan(&pages,&[PageId(0,2)],4,2,true).unwrap();
+        assert_eq!(p.remove,vec![PageId(0,0)]);
+        assert_eq!(age_plan(&pages,&[],4,4,true).unwrap().rows,0);
+        assert!(age_plan(&pages,&[],4,2,false).is_err());
+        assert!(age_plan(&[(5,pages[0].1)],&[],4,2,true).is_err());
+    }
+
+    #[test]
+    fn return_age_page_contract_matches_full_directed_bfs_on_mixed_pages(){
+        let n=8usize;
+        let root:Vec<u32>=(0..(3*n) as u32).collect();
+        let mut moves=Vec::new();
+        for i in 0..n{
+            let mut g=root.clone();
+            let x=3*i;g[x]=root[x+1];g[x+1]=root[x+2];g[x+2]=root[x];
+            moves.push(g);
+        }
+        let radius=ReturnRadius::new(&moves,usize::MAX).unwrap().bound().unwrap();
+        assert_eq!(radius,2);
+        let children=|x:&Vec<u32>|moves.iter().map(|g|g.iter().map(|&i|x[i as usize]).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let mut full_seen=BTreeSet::from([root.clone()]);
+        let mut frontier=BTreeSet::from([root.clone()]);
+        let mut exact=Vec::new();
+        while !frontier.is_empty(){
+            let mut new=BTreeSet::new();
+            for x in &frontier{for y in children(x){if full_seen.insert(y.clone()){new.insert(y);}}}
+            exact.push(frontier);frontier=new;
+        }
+        assert_eq!(full_seen.len(),6561);
+        for width in [7usize,31,128]{
+            for ranks in [1usize,2,3,5]{
+                // Page birth is updated whenever a committed new layer
+                // appends into a partial physical extent.
+                let mut pages:Vec<Vec<(u64,Vec<Vec<u32>>)>>=vec![Vec::new();ranks];
+                pages[0].push((0,vec![root.clone()]));
+                let mut resident=BTreeSet::from([root.clone()]);
+                let mut frontier=BTreeSet::from([root.clone()]);
+                let mut peak=1usize;
+                let mut retired=0usize;
+                for (depth,expected) in exact.iter().enumerate(){
+                    assert_eq!(&frontier,expected);
+                    let depth=depth as u64;
+                    let mut scans=Vec::new();
+                    let mut leases=Vec::new();
+                    for (s,bucket) in pages.iter().enumerate(){
+                        for (j,(birth,rows)) in bucket.iter().enumerate(){
+                            if rows.len()==width{
+                                scans.push((*birth,PageScan{shard:s,segment:j,initialized:width as u64,cursor:0,bytes:width as u64}));
+                            }
+                            if *birth>=depth.saturating_sub(1){leases.push(PageId(s,j));}
+                        }
+                    }
+                    let plan=age_plan(&scans,&leases,depth,radius,true).unwrap();
+                    for PageId(s,j) in plan.remove.into_iter().rev(){
+                        let (_,rows)=pages[s].remove(j);retired+=rows.len();
+                        for x in rows{assert!(resident.remove(&x));}
+                    }
+                    let mut new=BTreeSet::new();
+                    for x in &frontier{for y in children(x){
+                        if resident.insert(y.clone()){
+                            let h=y.iter().fold(0usize,|v,&a|v.wrapping_mul(31).wrapping_add(a as usize))%ranks;
+                            let bucket=&mut pages[h];
+                            if bucket.last().map_or(true,|(_,r)|r.len()==width){bucket.push((depth+1,Vec::new()));}
+                            let (birth,rows)=bucket.last_mut().unwrap();
+                            *birth=depth+1;rows.push(y.clone());new.insert(y);
+                        }
+                    }}
+                    peak=peak.max(resident.len());
+                    frontier=new;
+                }
+                assert!(frontier.is_empty());
+                assert!(retired>0 && peak<full_seen.len());
+                eprintln!("return-age model ranks={ranks} page={width} peak={peak} retired={retired}");
             }
         }
     }

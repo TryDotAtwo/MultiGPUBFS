@@ -927,6 +927,7 @@ struct Segment {
     retired: u64,
     future_cursor: u64,
     future_scan_generation: u64,
+    last_committed_birth: u64,
     device_bytes: u64,
 }
 impl Segment {
@@ -950,6 +951,7 @@ impl Segment {
         self.retired = 0;
         self.future_cursor = 0;
         self.future_scan_generation = 0;
+        self.last_committed_birth = 0;
         Ok(())
     }
     fn try_new(
@@ -1043,6 +1045,7 @@ impl Segment {
             retired: 0,
             future_cursor: 0,
             future_scan_generation: 0,
+            last_committed_birth: 0,
             device_bytes: layout.device_bytes,
         }))
     }
@@ -2037,6 +2040,7 @@ pub struct SegmentedDistributedBfs {
     configured_rows: u64,
     bank_totals: [u64; 3],
     future_history: Option<future_retirement::FutureHistory>,
+    return_history: Option<future_retirement::ReturnHistory>,
     future_retired_rows: u64,
     future_retired_extent_bytes: u64,
     future_scan_peak_bytes: u64,
@@ -2617,6 +2621,8 @@ impl SegmentedDistributedBfs {
             }
             let code = self.maintain(future, prepared_pull.is_some())?;
             if code == 0 {
+                let code=self.maintain_return_pages(&boundary_stop)?;
+                if code != 0{return Ok(code)}
                 let code=self.maintain_future_pages(&boundary_stop)?;
                 if code != 0{return Ok(code)}
                 if prepared_pull.is_none() {

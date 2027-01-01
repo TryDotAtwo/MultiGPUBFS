@@ -213,6 +213,31 @@ impl FutureHistory {
             "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled})
     }
 }
+pub(super) struct ReturnHistory{
+    verifier:crate::return_radius::ReturnRadius,
+    proof_ns:u64,
+    total_ns:u64,
+    proof_attempts:u64,
+    retired_pages:u64,
+}
+impl ReturnHistory{
+    pub(super) fn new(g:&GraphDefinitionV2,p:&Plan)->Option<Self>{
+        let started=std::time::Instant::now();
+        let GraphAction::Permutation{degree,generators}=&g.action else{return None;};
+        if *degree!=p.elements || p.history_layers!=1{return None;}
+        let host=usize::try_from(host_headroom()?.checked_div(u64::from(p.world))?).ok()?;
+        let verifier=crate::return_radius::ReturnRadius::new(generators,host)?;
+        let ns=elapsed_ns(started);
+        Some(Self{verifier,proof_ns:ns,total_ns:ns,proof_attempts:0,retired_pages:0})
+    }
+    pub(super) fn diagnostics(&self)->serde_json::Value{
+        serde_json::json!({"model":"positive-return-word-v1","radius":self.verifier.bound(),
+            "per_distinct_label_bounds":self.verifier.certificate_bounds(),
+            "proof_attempts":self.proof_attempts,"compositions":self.verifier.compositions(),
+            "proof_ns":self.proof_ns,"optional_total_ns":self.total_ns,"retired_pages":self.retired_pages})
+    }
+}
+
 fn elapsed_ns(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -334,38 +359,16 @@ impl SegmentedDistributedBfs {
         result
     }
 
-    fn try_future_pages(
-        &mut self,
-        history: &mut FutureHistory,
-        boundary_stop: &impl Fn() -> u32,
-    ) -> Result<u32> {
-        history.catchup = false;
-        // Only ordinary traversal with immutable private hash tables.
-        // All other representations (including Batch's shared directory)
-        // retain the established path. Recheck the actual runtime state.
-        if boundary_stop() != 0
-            || history.disabled
-            || history
-                .cover
-                .as_ref()
-                .is_some_and(|c| c.fixed_span() && !c.informative())
-            || self.depth == 0
-            || self.layout.banks != 1
-            || self.strategy == SegmentStrategy::Batch
-            || self.bitmap.is_some()
-            || self.pack4.is_some()
-            || self.affine_packed.is_some()
-            || self.nearest.is_some()
-            || self.window.is_some()
-            || self.ownership.is_some()
-            || self.cold_history.is_some()
-            || self.generation_staging.is_some()
-            || self.plan.parent_transport
-            || self.packet_resource
-            || self.hash_shards.iter().any(Option::is_some)
-        {
-            return Ok(0);
-        }
+    fn private_retirement_allowed(&self)->bool {
+        self.depth!=0 && self.layout.banks==1 && self.strategy!=SegmentStrategy::Batch
+            && self.bitmap.is_none() && self.pack4.is_none() && self.affine_packed.is_none()
+            && self.nearest.is_none() && self.window.is_none() && self.ownership.is_none()
+            && self.cold_history.is_none() && self.generation_staging.is_none()
+            && !self.plan.parent_transport && !self.packet_resource
+            && self.hash_shards.iter().all(Option::is_none)
+    }
+
+    fn private_history_pressure(&self)->Result<Option<(u64,bool)>> {
         // Do not pay for a scan when the next complete extent is readily
         // affordable. When it is not, the existing allocator may shrink
         // the extent, so an attempt can improve actual storage geometry.
@@ -426,7 +429,7 @@ impl SegmentedDistributedBfs {
                 .capacity_limit
                 .is_some_and(|limit| self.bank_totals[0] >= limit)
         {
-            return Ok(0);
+            return Ok(None);
         }
         // If all possible routed edges fit each shard's existing free rows,
         // the next expansion cannot require any additional extent.
@@ -440,8 +443,108 @@ impl SegmentedDistributedBfs {
                 s.saturating_add(p.desc.capacity.saturating_sub(p.banks[0]))
             }) >= upper
         }) {
+            return Ok(None);
+        }
+        Ok(Some((available,hard_pressure)))
+    }
+
+    pub(super) fn maintain_return_pages(&mut self,boundary_stop:&impl Fn()->u32)->Result<u32>{
+        let Some(mut history)=self.return_history.take() else{return Ok(0)};
+        let start=std::time::Instant::now();
+        let result=loop{
+            let before=self.future_retired_rows;
+            let result=self.try_return_pages(&mut history,boundary_stop);
+            if !matches!(result,Ok(0)) || self.future_retired_rows==before || boundary_stop()!=0 {
+                break result
+            }
+            match self.private_history_pressure(){
+                Ok(Some((_,true)))=>{},
+                Ok(_)=>break result,
+                Err(error)=>break Err(error),
+            }
+            // Actual minimum-extent pressure remains after a completed
+            // retirement: another tighter return certificate can free
+            // additional pages. Stop if no progress.
+        };
+        history.total_ns=history.total_ns.saturating_add(elapsed_ns(start));
+        self.return_history=Some(history);
+        result
+    }
+
+    fn try_return_pages(&mut self,history:&mut ReturnHistory,boundary_stop:&impl Fn()->u32)->Result<u32>{
+        if boundary_stop()!=0 || !self.private_retirement_allowed(){return Ok(0);}
+        let Some((_,hard_pressure))=self.private_history_pressure()? else{return Ok(0);};
+        let host=host_headroom().and_then(|v|v.checked_div(u64::from(self.plan.world)))
+            .and_then(|v|usize::try_from(v).ok()).unwrap_or(0);
+        let pages=self.segments.iter().try_fold(0usize,|n,b|n.checked_add(b.len())).unwrap_or(usize::MAX);
+        let leases_n=self.current.len().saturating_add(self.previous.len());
+        let metadata=pages.saturating_mul(size_of::<(u64,PageScan)>()+size_of::<PageScan>()
+            +size_of::<PageId>()+size_of::<[u64;3]>()+size_of::<u32>())
+            .saturating_add(leases_n.saturating_mul(size_of::<PageId>()));
+        if host<metadata{return Ok(0);}
+        let mut leases=Vec::new();
+        if leases.try_reserve_exact(leases_n).is_err(){return Ok(0);}
+        leases.extend(self.current.iter().chain(&self.previous).map(|r|PageId(r.shard,r.segment)));
+        leases.sort_unstable();leases.dedup();
+        let mut eligible=Vec::new();
+        if eligible.try_reserve_exact(pages).is_err(){return Ok(0);}
+        for (shard,bucket) in self.segments.iter().enumerate(){
+            for (segment,p) in bucket.iter().enumerate(){
+                if p.banks[0]!=0 && p.banks[0]==p.desc.capacity
+                    && leases.binary_search(&PageId(shard,segment)).is_err()
+                    && p.last_committed_birth<self.depth {
+                    eligible.push((p.last_committed_birth,PageScan{shard,segment,
+                        initialized:p.banks[0],cursor:p.banks[0],bytes:p.device_bytes}));
+                }
+            }
+        }
+        let Some(oldest)=eligible.iter().map(|(birth,_)|*birth).min() else{return Ok(0)};
+        let target=self.depth-oldest-1;
+        if !history.verifier.bound().is_some_and(|r|r<=target) && hard_pressure {
+            let start=std::time::Instant::now();
+            history.proof_attempts=history.proof_attempts.saturating_add(1);
+            history.verifier.refine(target,host-metadata,||boundary_stop()==0);
+            history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(start));
+        }
+        let Some(radius)=history.verifier.bound() else{return Ok(0)};
+        if boundary_stop()!=0 || radius>target{return Ok(0);}
+        let plan=super::future_retirement_plan::age_plan(&eligible,&leases,self.depth,radius,true)
+            .map_err(str::to_owned)?;
+        if plan.remove.is_empty(){return Ok(0);}
+        let rows=self.future_retired_rows.checked_add(plan.rows).filter(|&n|n<=self.bank_totals[0])
+            .ok_or("RETURN_HISTORY_LOGICAL_COUNT")?;
+        let bytes=self.future_retired_extent_bytes.checked_add(plan.bytes).ok_or("RETURN_HISTORY_BYTES")?;
+        // No device state scan or scratch allocation; the proof is over
+        // exact positive return words and immutable committed birth ages.
+        self.quiesce()?;
+        if let Some(stream)=self.packet.as_ref().and_then(|p|p.stream.as_ref()){
+            crate::generic_native::checked!(cudaStreamSynchronize,unsafe{cudaStreamSynchronize(stream.ptr)})?;
+        }
+        for id in &plan.remove{
+            let p=&self.segments[id.0][id.1];
+            if p.banks[0]!=p.desc.capacity || p.last_committed_birth>=self.depth-radius{
+                return Err("RETURN_HISTORY_PAGE_CHANGED".into());
+            }
+        }
+        let removed=plan.remove.len() as u64;
+        for id in plan.remove{self.segments[id.0][id.1].banks=[0;3];}
+        let status=self.reclaim_empty_hash_segments()?;
+        if status==0{
+            self.future_retired_rows=rows;self.future_retired_extent_bytes=bytes;
+            history.retired_pages=history.retired_pages.saturating_add(removed);
+        }
+        Ok(status)
+    }
+
+    fn try_future_pages(
+        &mut self, history:&mut FutureHistory, boundary_stop:&impl Fn()->u32,
+    )->Result<u32>{
+        history.catchup=false;
+        if boundary_stop()!=0 || history.disabled || !self.private_retirement_allowed()
+            || history.cover.as_ref().is_some_and(|c|c.fixed_span()&&!c.informative()){
             return Ok(0);
         }
+        let Some((available,hard_pressure))=self.private_history_pressure()? else{return Ok(0);};
         let host = host_headroom()
             .and_then(|v| v.checked_div(u64::from(self.plan.world)))
             .and_then(|v| usize::try_from(v).ok())

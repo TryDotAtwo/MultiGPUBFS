@@ -122,6 +122,8 @@ pub mod segmented_history;
 #[cfg(any(test, feature = "cuda"))]
 #[allow(dead_code)]
 mod future_cover_certificate;
+#[cfg(any(test, all(feature="cuda",target_os="linux")))]
+mod return_radius;
 #[cfg(all(target_os = "linux", any(test, feature = "cuda")))]
 mod future_host_memory;
 #[cfg(all(test, not(all(feature = "cuda", target_os = "linux"))))]
