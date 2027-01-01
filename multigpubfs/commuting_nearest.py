@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from math import prod
 from sys import getsizeof
 
-from .commuting_layers import alias_independence
+from .commuting_layers import alias_independence,ClassCommutation
 from .commuting_profiles import _choices, _commuting_components, _separator_order, _word_choices
 from .structural_storage import ProofStorage, ProofProgress, optional_proof
 
@@ -294,11 +294,28 @@ def _prepare_model(graph,targets,storage):
     active=tuple(tuple(g for g,m in enumerate(moves) if m[f]!=identities[f])
                  for f in range(len(rows)))
     cert=alias_independence(moves,storage)
+    def usable(cert):
+        groups=_commuting_components(cert,check)
+        if len(groups)<2:
+            return False
+        owner={g:i for i,group in enumerate(groups) for g in group}
+        # Some factor must finish before the last group in a possible
+        # order. The scheduler can enforce this when greedy fails.
+        return any(a and len({owner[g] for g in a})<len(groups) for a in active)
+    class_facts={}
+    if not usable(cert):
+        # Do not price a point query by the full BFS orbit floor.
+        # Missing certificates can be checked once per *local map
+        # class pair*, under one pass over the actual nonidentity
+        # catalogue's entries. Admit only a structurally useful proof.
+        if all(not a or len(a)==len(moves) for a in active):
+            return None
+        classes=ClassCommutation(moves,storage,cert,bounded_catalogue=True)
+        cert=classes.refine(max_reads=classes.input_reads,accept=usable)
+        class_facts=classes.evidence()
+        if not usable(cert):
+            return None
     groups=_commuting_components(cert,check)
-    if len(groups)<2:
-        # The lower bound for a full traversal does not price a nearest
-        # query. Do not buy all-pair state scans on that unrelated premise.
-        return None
     schedule=_separator_order(groups,active,rows,check)
     if not any(stage[4] for stage in schedule[:-1]):
         return None
@@ -324,6 +341,7 @@ def _prepare_model(graph,targets,storage):
                commuting_path_peak_domain=max(prod(len(rows[f]) for f in stage[3]) for stage in schedule),
                commuting_path_projected_targets=len(eligible),
                commuting_path_requested_targets=len(targets))
+    facts.update(class_facts)
     return rows,moves,labels,aliases,tuple(identity_labels),schedule,eligible,facts
 
 

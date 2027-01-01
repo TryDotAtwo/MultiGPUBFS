@@ -7,7 +7,7 @@ persists after every other generator by commutativity.
 from collections import Counter, defaultdict
 from math import prod
 from sys import getsizeof
-from .commuting_layers import alias_independence, certified_independence
+from .commuting_layers import alias_independence, ClassCommutation
 from .structural_storage import ProofProgress, ProofStorage
 
 
@@ -417,15 +417,15 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
         private_floor=max(
             packing(sorted(factors,key=lambda f:(-len(rows[f]),len(active[f])))),
             packing(sorted(factors,key=lambda f:(len(active[f]),-len(rows[f])))))
-        unresolved=sum(n-1-mask.bit_count() for mask in independence)//2
+        certificate=ClassCommutation(moves,storage,independence)
         # Four local integer map reads per composition comparison.
         # This is a conservative *work allowance*, not a wall-time
         # prediction or a claim the subsequent DP will be cheap.
-        proof_reads=4*unresolved*sum(map(len,rows))
+        proof_reads=certificate.read_bound
         direct_reads=(private_floor-1)*len(rows)
         if proof_reads > direct_reads:
             return None
-        independence=certified_independence(moves,storage,initial=independence)
+        independence=certificate.refine()
         selected=_extract_components(independence,active,check)
         if not selected:
             return _separator_profiles(rows,moves,active,independence,storage)
