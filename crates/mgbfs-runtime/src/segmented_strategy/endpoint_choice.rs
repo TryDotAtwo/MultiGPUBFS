@@ -290,12 +290,12 @@ pub(crate) struct WidthScore {
 }
 
 impl WidthScore {
-    pub(crate) fn record(&mut self, local: WidthRisk, pooled: WidthRisk, cross: [u64; CROSS.len()]) {
+    pub(crate) fn record(&mut self, local: WidthRisk, pool: WidthRisk, cross: [u64; CROSS.len()]) {
         if cross.contains(&0) {
             self.unresolved += 1;
             return;
         }
-        let (Some(p), Some(q)) = (local.win_probability(), pooled.win_probability()) else {
+        let (Some(p), Some(q)) = (local.win_probability(), pool.win_probability()) else {
             self.cold += 1;
             return;
         };
