@@ -1,4 +1,4 @@
-"""Exact exponent profiles for commuting deterministic factor actions.
+"""Exact exponent profiles for central deterministic factor actions.
 
 No inverses, group structure or cyclic period assumptions are needed.
 Each generator has a finite root tail and cycle. A root-power equality
@@ -41,8 +41,46 @@ def _choices(move, exclusive, root, storage):
     return tuple((state,tuple(exponents)) for state,exponents in classes.items()),a
 
 
+def _core_profile(moves, shared, storage):
+    """Exact projected BFS of labels not proved central.
+
+    All selected central-exclusive factors are invariant under these
+    moves, so the projected root orbit is the complete core orbit.
+    """
+    check=storage.check
+    root=(0,)*len(shared)
+    distance={root:0}
+    frontier=[root]
+    transforms=tuple(dict.fromkeys(tuple(move[f] for f in shared) for move in moves))
+    work=0
+    progress=ProofProgress(check)
+    previous_size=getsizeof(distance)
+    while frontier:
+        following=[]
+        for i,state in enumerate(frontier):
+            check()
+            d=distance[state]+1
+            for move in transforms:
+                check()
+                child=tuple(m[v] for m,v in zip(move,state))
+                if child not in distance:
+                    storage.retain(getsizeof(child)+getsizeof(d)+3*storage.pointer)
+                    distance[child]=d
+                    following.append(child)
+                    if getsizeof(distance)!=previous_size:
+                        storage.refresh()
+                        previous_size=getsizeof(distance)
+            work+=len(transforms)
+            progress.advance(len(transforms),(len(frontier)-i-1+len(following))*len(transforms))
+        frontier=following
+    storage.fits(2*storage.tuple_bytes(len(distance))+len(distance)*storage.tuple_bytes(2))
+    return tuple(sorted(distance.items())),work
+
+
 def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_local_orbits=False):
     """One exact sparse min-plus interface per distinct private assignment.
+
+    A certified central subset can be separated from an arbitrary core.
 
     Call only with closed factor maps and a fixed label ordering. An optional
     exact independence certificate can cover non-alias local commutations.
@@ -58,17 +96,20 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
     identities=tuple(tuple(range(len(r))) for r in rows)
     active=[tuple(g for g,m in enumerate(moves) if m[f]!=identity)
             for f,identity in enumerate(identities)]
-    shared=tuple(f for f,a in enumerate(active) if len(a)>1)
+    shared_candidates=tuple(f for f,a in enumerate(active) if len(a)>1)
     exclusive=tuple(tuple(f for f,a in enumerate(active) if a==(g,))
                     for g in range(n))
-    if not shared or not any(exclusive):
+    if not shared_candidates or not any(exclusive):
         return None
     if independence is None:
         independence=alias_independence(moves,storage)
     all_labels=(1<<n)-1
     if len(independence)!=n:
         return None
-    if any(mask!=(all_labels^(1<<g)) for g,mask in enumerate(independence)):
+    def central_labels(cert):
+        return tuple(g for g,mask in enumerate(cert) if mask==(all_labels^(1<<g)))
+    central=central_labels(independence)
+    if not any(exclusive[g] for g in central):
         # Even without commutativity, exclusive factors witness at least
         # this many physical tuples: each label independently attains all
         # values of its largest exclusive projection. To generate them
@@ -97,16 +138,26 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
         if proof_reads > direct_reads:
             return None
         independence=certified_independence(moves,storage,initial=independence)
-        if any(mask!=(all_labels^(1<<g)) for g,mask in enumerate(independence)):
+        central=central_labels(independence)
+        if not any(exclusive[g] for g in central):
             return None
+    # Unresolved/noncentral labels are never discarded. They form a
+    # general exact projected core, independent of the chosen private
+    # outputs. Proven central labels commute with *all* original moves.
+    central_set=set(central)
+    core=tuple(move for g,move in enumerate(moves) if g not in central_set)
+    extracted={f for g in central for f in exclusive[g]}
+    shared=tuple(f for f,a in enumerate(active) if a and f not in extracted)
     support=tuple(tuple(f for f,a in enumerate(active) if g in a) for g in range(n))
-    initial=(((0,)*len(shared),0),)
+    initial,core_work=_core_profile(core,shared,storage)
+    core_states=len(initial)
     counts={initial:Counter({0:1})}
     parents=[]
     max_profiles=1
     transition_count=0
-    for g,move in enumerate(moves):
+    for g in central:
         check()
+        move=moves[g]
         # Inactive factors are identity throughout their domain; root
         # power equality needs only the actual support, not all rows.
         support_ids=support[g]
@@ -180,10 +231,13 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
                 check()
                 histogram[off+d]+=weight
     storage.fits(storage.tuple_bytes(max(histogram)+1))
-    plan=_CommutingProfiles(rows,shared,exclusive,parents,counts,
+    plan=_CommutingProfiles(rows,shared,tuple(exclusive[g] for g in central),parents,counts,
                             tuple(histogram[d] for d in range(max(histogram)+1)))
     plan.profile_count=max_profiles
     plan.exponent_transitions=transition_count
+    plan.label_applications=core_work
+    plan.core_states=core_states
+    plan.central_labels=len(central)
     return plan
 
 

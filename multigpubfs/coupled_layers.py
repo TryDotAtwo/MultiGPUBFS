@@ -122,11 +122,13 @@ def _compile(graph, storage):
             local[active[0]].add(parts[active[0]])
         elif active:
             shared.add(parts)
-    # With no private move the profile graph is the original joined BFS.
-    # A single shared-only factor is fine if another factor admits closure.
-    if not shared or not any(local):
+    if not shared:
         return None
     shared = sorted(shared)
+    if not any(local):
+        # A central label with an exclusive factor need not itself be
+        # private: it may also move the arbitrary synchronized core.
+        return _central_permutation(start,blocks,shared,storage)
     states, edges, actions, root = [], [], [], []
     for j, block in enumerate(blocks):
         rows, edge, action = _factor(tuple(start[i] for i in block), sorted(local[j]),
@@ -138,6 +140,69 @@ def _compile(graph, storage):
 
     return _profile_product(start, blocks, states, edges, actions, tuple(root), storage,
                             len(shared), invertible=True)
+
+
+def _central_permutation(start, blocks, moves, storage):
+    from .commuting_profiles import compile_commuting_profiles
+
+    check=storage.check
+    roots=tuple(tuple(start[i] for i in b) for b in blocks)
+    # Distinct complete root images certify distinct effective maps.
+    # If each factor already witnesses multiple such maps, no exclusive
+    # output can survive distance-only duplicate-map coalescing.
+    images=set()
+    degree=[0]*len(blocks)
+    for move in moves:
+        check()
+        image=tuple(_image(r,m) for r,m in zip(roots,move))
+        if image not in images:
+            storage.retain(getsizeof(image)+sum(map(getsizeof,image))+storage.pointer)
+            images.add(image)
+            for f,(root,other) in enumerate(zip(roots,image)):
+                degree[f]+=root!=other
+    if all(d>=2 for d in degree):
+        return None
+    del images
+    states=[]
+    by_factor=[]
+    for f,root in enumerate(roots):
+        check()
+        programs=tuple(m[f] for m in moves)
+        unique=tuple(dict.fromkeys(programs))
+        index={m:i for i,m in enumerate(unique)}
+        rows,_,actions=_factor(root,[],list(unique),storage)
+        states.append(rows)
+        by_factor.append(tuple(actions[index[p]] for p in programs))
+    joined=tuple(dict.fromkeys(zip(*by_factor)))
+    plan=compile_commuting_profiles(states,joined,check,exact_local_orbits=True)
+    if plan is None:
+        return None
+    return _ProjectedCentralPermutation(start,blocks,plan)
+
+
+class _ProjectedCentralPermutation:
+    """Restore original positions (including invariant monochrome blocks)."""
+    def __init__(self,start,blocks,plan):
+        self.start=tuple(start)
+        self.positions=tuple(i for block in blocks for i in block)
+        self.plan=plan
+        self.domain=plan.domain
+        self.profile_count=plan.profile_count
+        self.profile_distance_upper_bound=plan.profile_distance_upper_bound
+        self.core_states=plan.core_states
+        self.central_labels=plan.central_labels
+        self.exponent_transitions=plan.exponent_transitions
+        self.label_applications=plan.label_applications
+
+    def layer_sizes(self):
+        return self.plan.layer_sizes()
+
+    def iter_layer_states(self,depth):
+        for row in self.plan.iter_layer_states(depth):
+            state=list(self.start)
+            for position,value in zip(self.positions,row):
+                state[position]=value
+            yield tuple(state)
 
 
 def _profile_product(start, blocks, states, edges, actions, root, storage, shared_count, *,

@@ -589,7 +589,7 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
             yield "coupled_matrix", coupled_matrix, False
         yield "affine_phase_product", deferred(".affine_product", "compile_affine_phase_product",
             method=None, kwargs=dict(check=check, traversal=True)), True
-        if not archive and graph.action_kind == "permutation":
+        if graph.action_kind == "permutation":
             yield "coupled_permutation", deferred(".coupled_layers", "compile_coupled_layers",
                 "analytic_coupled_permutation", method=None, kwargs=dict(check=check)), True
         yield "root_row_multiset", root_row, True
@@ -794,6 +794,11 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                 full_group=orbit.full_group, search_tested=orbit.search_tested,
                 operator_applications=orbit.applications, lift_memo=orbit.lift_memo,
                 lift_receipt=dict(orbit.lift_receipt)).items()})
+        if backend == "analytic_coupled_permutation" and hasattr(orbit,"central_labels"):
+            report.update(coupled_permutation_central_labels=orbit.central_labels,
+                          coupled_permutation_core_states=orbit.core_states,
+                          coupled_permutation_exponent_transitions=orbit.exponent_transitions,
+                          coupled_permutation_core_label_applications=orbit.label_applications)
         if backend == "analytic_coupled_matrix":
             report.update(coupled_matrix_profiles=orbit.profile_count,
                           coupled_matrix_distance_upper_bound=orbit.profile_distance_upper_bound,
@@ -802,7 +807,9 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_matrix_group_profiles=list(orbit.group_profile_counts),
                           coupled_matrix_group_enumerated_states=list(orbit.group_enumerated_state_counts),
                           coupled_matrix_group_label_applications=list(orbit.group_label_applications),
-                          coupled_matrix_group_exponent_transitions=list(orbit.group_exponent_transitions))
+                          coupled_matrix_group_exponent_transitions=list(orbit.group_exponent_transitions),
+                          coupled_matrix_group_core_states=list(orbit.group_core_states),
+                          coupled_matrix_group_central_labels=list(orbit.group_central_labels))
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,

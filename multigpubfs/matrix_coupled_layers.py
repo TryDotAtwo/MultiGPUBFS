@@ -378,6 +378,8 @@ class _IndependentCoupledLayers:
         self.group_state_counts = tuple(plan.domain for _,plan in components)
         self.group_label_applications = tuple(getattr(plan,"label_applications",0) for _,plan in components)
         self.group_exponent_transitions = tuple(getattr(plan,"exponent_transitions",0) for _,plan in components)
+        self.group_core_states = tuple(getattr(plan,"core_states",0) for _,plan in components)
+        self.group_central_labels = tuple(getattr(plan,"central_labels",0) for _,plan in components)
         self.profile_count = sum(self.group_profile_counts)
         self.profile_distance_upper_bound = sum(plan.profile_distance_upper_bound for _,plan in components)
         self.domain = prod(self.group_state_counts)
