@@ -88,3 +88,26 @@ only one), packing torsion digits instead of retaining raw residue slots, and
 proof-driven physical cost admission. Exact mixed-modulus physical row charts
 require a separate closure proof; a common modular overapproximation is not
 an exact graph coordinate. Do not conflate either with history retirement.
+
+## Joint row/column chart
+
+Instead of fitting the row module on the full physical root, first use the
+existing column candidate (Y=X[:,J]). Certify an affine reconstruction
+(X=YC+K): the selected columns of C must be identity, K must vanish at
+these columns, every label must fix K, and the root must reconstruct exactly.
+Then independently derive the row module on Y. This handles fixed columns and
+fixed residuals outside the moving submodule, not only copied/dependent columns.
+The two decoders compose and the original graph's distances and label counts
+remain unchanged. Store both explicit certificates; neither selection search
+runs during archive reopening.
+
+Four arbitrary-basis controls (field, composite moduli, signed words) reduced
+45 physical elements to two, beyond either individual chart. An affine-offset
+sixteen-element control also reduced to two and verified every original archive
+layer, including rejection of a corrupt offset. 89 related tests passed (the
+same pre-existing permutation archive test was excluded). For the CUDA
+diagnostic, serial Release compilation was also killed in the unchanged
+generic sorted translation unit. The existing CMake option
+MGBFS_SORTED_FAST_COMPILE=max compiled that unit successfully; remaining
+translation units and link are underway. This option changes optimization
+and is not acceptable as a Release-performance benchmark.

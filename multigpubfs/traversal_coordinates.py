@@ -79,14 +79,17 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             native, proof = plan.graph, _OrbitProof(plan)
     if (preset == "maxmemory" and graph.action_kind == "matrix"
             and not isinstance(proof, _OrbitProof)
-            and native.state_elements > graph._data["action"]["cols"]
+            and native.state_elements > native._data["action"]["cols"]
             and (deadline is None or monotonic() < deadline)):
         # A common invariant row module may exist even over composite rings
         # and for wrapping words, where the free-span/Dense codecs decline.
         # The capacity proposal reduces key width and dense dot-product work;
         # this is not a measured speed claim and does not alter balanced.
-        from .root_module_coordinates import compile_root_module_graph
-        module = compile_root_module_graph(graph, deadline=deadline)
+        from .root_module_coordinates import compile_joint_root_module_graph, compile_root_module_graph
+        module = (compile_joint_root_module_graph(graph, native, proof, deadline=deadline)
+                  if proof is not None else None)
+        if module is None:
+            module = compile_root_module_graph(graph, deadline=deadline)
         if (module is not None and module.graph.state_elements < native.state_elements
                 and module.graph._data["action"]["rows"] * module.graph.state_elements
                     <= native._data["action"]["rows"] * native.state_elements):

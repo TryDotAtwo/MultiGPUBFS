@@ -197,8 +197,152 @@ def restore_root_module_graph(graph, supplied):
     """Revalidate the exact archived chart, never rerun its search policy."""
     if not isinstance(supplied,dict) or supplied.get("kind")!="matrix-root-module-v1":
         return None
+    if "column_chart" in supplied:
+        return _restore_joint(graph,supplied)
     fields=("projection","reconstruction","divisors")
     if any(not isinstance(supplied.get(k),list) for k in fields):
         return None
     plan=_certify(graph,*(tuple(supplied[k]) for k in fields),_Budget(None,None,None))
     return plan if plan is not None and plan.proof()==supplied else None
+
+
+@dataclass(frozen=True)
+class _ColumnChart:
+    """Certified row-linear reconstruction with a fixed physical offset."""
+    graph: GraphDefinition
+    source_digest: str
+    selected: tuple
+    coefficient: tuple
+    offset: tuple
+    modulus: int
+    rows: int
+    columns: int
+
+    def expand(self, state):
+        q=self.modulus or _WORD
+        if not _canonical(state,self.modulus,self.rows*len(self.selected)):
+            raise ValueError("ROOT_MODULE_COLUMN_DOMAIN")
+        values=_apply(state,self.coefficient,self.rows,len(self.selected),self.columns,q)
+        return _physical(tuple((x+y)%q for x,y in zip(values,self.offset)),self.modulus)
+
+    def project(self,state):
+        if not _canonical(state,self.modulus,self.rows*self.columns):
+            raise ValueError("ROOT_MODULE_COLUMN_DOMAIN")
+        reduced=[state[i*self.columns+j] for i in range(self.rows) for j in self.selected]
+        if self.expand(reduced)!=list(state):
+            raise ValueError("ROOT_MODULE_COLUMN_DOMAIN")
+        return reduced
+
+    def proof(self):
+        return dict(selected=list(self.selected),coefficient=list(self.coefficient),offset=list(self.offset))
+
+
+def _certify_columns(graph, selected, coefficient, offset, budget):
+    q=_uniform_ring(graph)
+    if q is None:
+        return None
+    action=graph._data["action"]
+    n,c=action["rows"],action["cols"]
+    mod=action["generators"][0]["modulo"]
+    k=len(selected)
+    if (not 0<k<c or any(type(j) is not int or not 0<=j<c for j in selected)
+            or len(set(selected))!=k or len(coefficient)!=k*c or len(offset)!=n*c
+            or any(type(x) is not int or not 0<=x<q for row in (coefficient,offset) for x in row)
+            or not _canonical(graph.start,mod,n*c)):
+        return None
+    # X -> X[:,J] must be a left inverse for the entire affine chart.
+    if any(coefficient[i*c+j]!=int(i==t) for i in range(k) for t,j in enumerate(selected)):
+        return None
+    if any(offset[i*c+j] for i in range(n) for j in selected):
+        return None
+    tick=lambda:budget.charge(0)
+    storage=ProofStorage(tick)
+    storage.fits((3*n*c+2*n*k+k*c)*(storage.pointer+getsizeof(q)))
+    for g in action["generators"]:
+        if _apply(g["matrix"],offset,n,n,c,q,tick)!=tuple(offset):
+            return None
+    definition=graph.to_dict()
+    definition["start"]=[definition["start"][i*c+j] for i in range(n) for j in selected]
+    definition["action"]["cols"]=k
+    reduced=GraphDefinition.from_dict(definition)
+    chart=_ColumnChart(reduced,graph.digest(),tuple(selected),tuple(coefficient),tuple(offset),mod,n,c)
+    if chart.expand(reduced.start)!=graph.start:
+        return None
+    return chart
+
+
+@dataclass(frozen=True)
+class JointRootModuleGraph:
+    column: _ColumnChart
+    module: RootModuleGraph
+
+    @property
+    def graph(self):return self.module.graph
+
+    @property
+    def source_digest(self):return self.column.source_digest
+
+    @property
+    def hull_size(self):return self.module.hull_size
+
+    def encode(self,state):return self.module.encode(self.column.project(state))
+
+    def decode(self,state):return self.column.expand(self.module.decode(state))
+
+    def proof(self):
+        bound=self.hull_size
+        return dict(schema=1,kind="matrix-root-module-v1",original_graph_sha256=self.source_digest,
+                    native_graph_sha256=self.graph.digest(),
+                    original_state_elements=self.column.rows*self.column.columns,
+                    native_state_elements=self.graph.state_elements,
+                    hull_states=bound if bound<_WORD else None,
+                    column_chart=self.column.proof(),module_chart=self.module.proof())
+
+
+@optional_proof
+def compile_joint_root_module_graph(graph, projected, column_proof, *, deadline=None, check=None):
+    """Compose two independently verified charts instead of choosing only one.
+
+    Extract an affine column candidate from the existing decoder, then verify
+    explicit algebraic identities from the original graph. Archive replay does
+    not depend on the original column search or decoder implementation.
+    """
+    from .path_coordinates import restore_path_state
+    budget=_Budget(None,deadline,check)
+    try:
+        q=_uniform_ring(graph)
+        if q is None:return None
+        n,c=graph._data["action"]["rows"],graph._data["action"]["cols"]
+        selected=tuple(column_proof["representative_columns"])
+        k=len(selected)
+        if not 0<k<c:return None
+        storage=ProofStorage(lambda:budget.charge(0))
+        storage.fits((3*n*c+2*n*k+k*c)*(storage.pointer+getsizeof(q)))
+        base=tuple(x%q for x in restore_path_state([0]*(n*k),column_proof))
+        coeff=[]
+        for j in range(k):
+            budget.charge(0)
+            sample=[0]*(n*k);sample[j]=1
+            row=restore_path_state(sample,column_proof)
+            coeff.extend((row[t]-base[t])%q for t in range(c))
+        column=_certify_columns(graph,selected,tuple(coeff),base,budget)
+        if column is None or column.graph.to_dict()!=projected.to_dict():
+            return None
+        module=compile_root_module_graph(column.graph,deadline=deadline,check=check)
+        return None if module is None else JointRootModuleGraph(column,module)
+    except AffineBudgetExceeded:
+        return None
+
+
+def _restore_joint(graph, supplied):
+    c=supplied.get("column_chart")
+    if not isinstance(c,dict) or any(not isinstance(c.get(k),list) for k in ("selected","coefficient","offset")):
+        return None
+    column=_certify_columns(graph,*(tuple(c[k]) for k in ("selected","coefficient","offset")),_Budget(None,None,None))
+    if column is None:return None
+    inner=supplied.get("module_chart")
+    if not isinstance(inner,dict) or "column_chart" in inner:return None
+    module=restore_root_module_graph(column.graph,inner)
+    if module is None or not isinstance(module,RootModuleGraph):return None
+    plan=JointRootModuleGraph(column,module)
+    return plan if plan.proof()==supplied else None
