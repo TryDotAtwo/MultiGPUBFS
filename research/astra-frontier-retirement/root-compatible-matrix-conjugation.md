@@ -1,0 +1,19 @@
+# Root-compatible coupled row and column symmetries
+
+The root row multiset method fixes equal root rows. This excludes even the identity matrix, where every root row is distinct. A stronger structural certificate lets column permutations compensate row permutations. For every physical left operator F_(A,m), any row and column permutations P,Q satisfy
+
+    P F_(A,m)(X) Q^-1 = F_(P A P^-1,m)(P X Q^-1).
+
+Only summand order is changed and column indexing is transported. This identity holds for the actual signed wrapping and modulus contract, including singular and mixed-modulus operators. It does not require arbitrary linear right transformations (those would need separate arithmetic proofs).
+
+Choose row transpositions that normalize the full operator support and preserve the multiset of *root column vectors* under their row action. The second property is invariant under composition, so the pairwise relation again defines product-symmetric row blocks H. For each p in H, a compatible column q exists; columns of the same root-vector type can be matched in a fixed occurrence order to produce a consistent action. The whole root-stabilizing row/column group G_root has order |H| times the product of factorials of repeated root-column multiplicities. The kernel of permutations of identical root columns acts trivially on every reachable matrix, because all left operations preserve equality of these columns.
+
+For a physical state X, consider its combined colored bipartite graph: row vertices colored by H blocks, column vertices of a separate type, and edge color (root_ij, X_ij). Canonical isomorphism of two such colored graphs is *exactly* equivalence under G_root. No need to materialize H or its orbit. An exact individualization/refinement search splits cells by incident colored-edge multiplicities; at a discrete leaf use the lexicographically least combined adjacency signature. The number of leaves achieving that signature equals the combined graph automorphism order: automorphisms act freely on discrete orders and equivariantly on the invariant branch tree. Genuine identical vertices can be fixed in arbitrary deterministic order multiplying by their cell factorial. Thus the physical orbit size is |G_root| / |Aut(root,X)|.
+
+Expand one actual physical representative per canonical key. Distances are preserved by the root-fixing intertwining argument; summing orbit sizes over completed quotient layers gives exact physical counts. This is a general graph canonization subproblem, not a claim that all cases admit polynomial time. A proof failure or exhausted budget would keep the ordinary exact path. The reference implementation currently computes completed counts only and has no public dispatch or full archive restoration yet. Unique orbit streaming/coset enumeration and bounded terminal sampling need separate acceptance proofs, as does productive acquisition versus native fallback.
+
+## Remote CPU controls
+
+- Exhausted all 512 binary 3×3 states with identity root: canonical signatures partitioned exactly as brute simultaneous row/column conjugation; multiplicity from automorphism order matched every orbit.
+- Exhausted binary rectangular states with duplicated root columns, compared against the full independently enumerated compatible row/column group.
+- Actual 3×3 identity-root binary transvection BFS: 168 physical states, 33 representatives, layer counts (1,6,24,51,60,24,2) exactly matched the ordinary append-only oracle. The previous equal-root-row quotient cannot apply at this root. Three reference tests passed. No measured speedup, no GPU execution, no production selector claim. Next derive and test bounded restoration and native/analytic acquisition; replace reference memory estimates with explicit real storage admissions before public dispatch.
