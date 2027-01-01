@@ -200,6 +200,9 @@ class _ProjectedCentralPermutation:
         self.component_count=plan.component_count
         self.component_states=plan.component_states
         self.component_applications=plan.component_applications
+        self.separator_peak_factors=getattr(plan,"separator_peak_factors",0)
+        self.separator_peak_domain=getattr(plan,"separator_peak_domain",0)
+        self.separator_profile_entries=getattr(plan,"separator_profile_entries",0)
 
     def layer_sizes(self):
         return self.plan.layer_sizes()

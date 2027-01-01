@@ -169,6 +169,179 @@ def _word_choices(moves, exclusive, storage):
     return tuple((v,tuple(ids)) for v,ids in classes.items()),costs,parents,work
 
 
+def _separator_order(groups,active,rows,check,*,last=None):
+    """Greedy variable-finish order priced by actual live-domain capacity.
+
+    This is a structural upper bound on physical interface tuples,
+    not a calibrated prediction of profile count or running time.
+    """
+    supports=[]
+    for group in groups:
+        check()
+        labels=set(group)
+        supports.append({f for f,a in enumerate(active) if labels.intersection(a)})
+    remaining=[sum(f in support for support in supports) for f in range(len(rows))]
+    todo=set(range(len(groups)))
+    live=set()
+    schedule=[]
+    while todo:
+        best=None
+        for i in todo:
+            check()
+            if i==last and len(todo)>1:
+                continue
+            support=supports[i]
+            after={f for f in live|support if remaining[f]>(f in support)}
+            price=(prod(len(rows[f]) for f in after),
+                   prod(len(rows[f]) for f in support),i)
+            if best is None or price<best[0]:
+                best=price,i,after
+        _,i,after=best
+        support=supports[i]
+        finished=tuple(sorted(f for f in support if remaining[f]==1))
+        schedule.append((groups[i],tuple(sorted(support)),tuple(sorted(live)),
+                         tuple(sorted(after)),finished))
+        for f in support:
+            remaining[f]-=1
+        live=after
+        todo.remove(i)
+    schedule=tuple(schedule)
+    if last is None and not any(stage[4] for stage in schedule[:-1]):
+        all_active={f for f,a in enumerate(active) if a}
+        candidates=[i for i,support in enumerate(supports) if support!=all_active]
+        if candidates:
+            reserve=min(candidates,key=lambda i:(prod(len(rows[f]) for f in supports[i]),i))
+            return _separator_order(groups,active,rows,check,last=reserve)
+    return schedule
+
+
+def _separator_profiles(rows,moves,active,cert,storage,*,schedule=None):
+    """Exact moving-interface profiles; no exclusive-factor hypothesis.
+
+    A factor is published into the completed assignment only after its
+    last touching commutation component. No later word can change it.
+    """
+    check=storage.check
+    groups=_commuting_components(cert,check)
+    if len(groups)<2:
+        return None
+    if schedule is None:
+        schedule=_separator_order(groups,active,rows,check)
+    if not any(stage[4] for stage in schedule[:-1]):
+        # No early observable output: this proof would retain the entire
+        # physical interface until its last move group.
+        return None
+    counts={(((),0),):Counter({0:1})}
+    parents=[]
+    max_profiles=1
+    transitions=component_states=component_work=singletons=0
+    max_entries=1
+    for group,support,before_live,after_live,finished in schedule:
+        check()
+        before_index={f:i for i,f in enumerate(before_live)}
+        support_index={f:i for i,f in enumerate(support)}
+        projected=tuple(tuple(moves[g][f] for f in support) for g in group)
+        if len(group)==1:
+            singletons+=1
+            _,period=_choices(projected[0],(),(0,)*len(support),storage)
+            costs=range(period)
+            predecessors=None
+        else:
+            _,costs,predecessors,work=_word_choices(projected,(),storage)
+            period=len(costs)
+            component_states+=period
+            component_work+=work
+        # One evaluation for each *input on this support*, even when
+        # unrelated still-live factors differ.
+        replay={}
+        def chain(s):
+            state=tuple(s[before_index[f]] if f in before_index else 0 for f in support)
+            if state in replay:
+                return replay[state]
+            result=[state]
+            for i in range(1,period):
+                check()
+                if predecessors is None:
+                    prior,move=result[-1],projected[0]
+                else:
+                    parent,g=predecessors[i]
+                    prior,move=result[parent],projected[g]
+                child=tuple(m[v] for m,v in zip(move,prior))
+                storage.retain(getsizeof(child)+storage.pointer)
+                result.append(child)
+            storage.retain(getsizeof(result)+getsizeof(state)+storage.pointer)
+            replay[state]=result
+            return result
+        next_counts=defaultdict(Counter)
+        links=defaultdict(list)
+        progress=ProofProgress(check)
+        pending=sum(len(before)*period for before in counts)
+        for before,histogram in counts.items():
+            # Different representatives can yield the same observable
+            # output; minimize jointly across all of them and all live
+            # inputs before counting an assignment once.
+            by_finished=defaultdict(dict)
+            for s,d in before:
+                for a,child in enumerate(chain(s)):
+                    check()
+                    final=tuple(child[support_index[f]] for f in finished)
+                    live=tuple(child[support_index[f]] if f in support_index
+                               else s[before_index[f]] for f in after_live)
+                    cost=d+costs[a]
+                    if final not in by_finished:
+                        storage.retain(getsizeof(final)+getsizeof({})+storage.pointer)
+                    value=by_finished[final]
+                    if live not in value:
+                        storage.retain(getsizeof(live)+getsizeof(cost)+2*storage.pointer)
+                        value[live]=cost
+                    elif cost<value[live]:
+                        value[live]=cost
+                    transitions+=1
+            for final,value in by_finished.items():
+                check()
+                after,delta=_profile(value)
+                max_entries=max(max_entries,len(after))
+                if after not in next_counts:
+                    storage.retain(getsizeof(after)+sum(getsizeof(x)+getsizeof(x[1]) for x in after))
+                target=next_counts[after]
+                for off,weight in histogram.items():
+                    check()
+                    offset=off+delta
+                    prev=getsizeof(target)
+                    target[offset]+=weight
+                    storage.retain(getsizeof(target)-prev+getsizeof(target[offset]))
+                link=(before,final,delta,histogram)
+                storage.retain(getsizeof(link)+storage.pointer)
+                links[after].append(link)
+            completed=len(before)*period
+            pending-=completed
+            progress.advance(completed,pending)
+        parents.append(dict(links))
+        counts=dict(next_counts)
+        max_profiles=max(max_profiles,len(counts))
+        del replay
+        storage.refresh()
+    # Every active factor has been finalized; no live coordinate remains.
+    if set(counts)!={(((),0),)}:
+        raise RuntimeError("SEPARATOR_FINAL_INTERFACE")
+    histogram=counts[(((),0),)]
+    storage.fits(storage.tuple_bytes(max(histogram)+1))
+    plan=_CommutingProfiles(rows,(),tuple(stage[4] for stage in schedule),
+                            parents,counts,tuple(histogram[d] for d in range(max(histogram)+1)))
+    plan.profile_count=max_profiles
+    plan.exponent_transitions=transitions
+    plan.label_applications=0
+    plan.core_states=1
+    plan.central_labels=singletons
+    plan.component_count=sum(len(group)>1 for group in groups)
+    plan.component_states=component_states
+    plan.component_applications=component_work
+    plan.separator_peak_factors=max(len(stage[3]) for stage in schedule)
+    plan.separator_peak_domain=max(prod(len(rows[f]) for f in stage[3]) for stage in schedule)
+    plan.separator_profile_entries=max_entries
+    return plan
+
+
 def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_local_orbits=False):
     """One exact sparse min-plus interface per distinct private assignment.
 
@@ -197,6 +370,9 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
         return None
     selected=_extract_components(independence,active,check)
     if not selected:
+        separator=_separator_profiles(rows,moves,active,independence,storage)
+        if separator is not None:
+            return separator
         # Any family of factors with pairwise disjoint active-label
         # sets witnesses a Cartesian lower bound, even when all actual
         # labels fail to commute on other factors. For each requested
@@ -252,7 +428,31 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
         independence=certified_independence(moves,storage,initial=independence)
         selected=_extract_components(independence,active,check)
         if not selected:
-            return None
+            return _separator_profiles(rows,moves,active,independence,storage)
+    # The previous fixed-interface method remains preferable unless an
+    # actual interaction factor of multiple extracted groups can be
+    # finalized early and the moving interface has a strictly smaller
+    # live-domain capacity. This addresses a genuine shared-interface
+    # bottleneck, not merely a different description of a tiny core.
+    extracted_factors={f for _,only in selected for f in only}
+    fixed_shared={f for f,a in enumerate(active) if a and f not in extracted_factors}
+    interacting={f for f in fixed_shared
+                 if sum(any(g in active[f] for g in group) for group,_ in selected)>1}
+    if interacting:
+        groups=_commuting_components(independence,check)
+        owner={g:i for i,group in enumerate(groups) for g in group}
+        # A factor touched by every group is never finalized early,
+        # irrespective of the scheduling heuristic; avoid order search.
+        interacting={f for f in interacting
+                     if len({owner[g] for g in active[f]})<len(groups)}
+        if interacting:
+            schedule=_separator_order(groups,active,rows,check)
+            early={f for stage in schedule[:-1] for f in stage[4]}
+            moving_peak=max(prod(len(rows[f]) for f in stage[3]) for stage in schedule)
+            if interacting.intersection(early) and moving_peak<prod(len(rows[f]) for f in fixed_shared):
+                separator=_separator_profiles(rows,moves,active,independence,storage,schedule=schedule)
+                if separator is not None:
+                    return separator
     # Every extracted group commutes with every other group and core
     # label. Unselected labels still form the complete exact core.
     extracted_labels={g for group,_ in selected for g in group}

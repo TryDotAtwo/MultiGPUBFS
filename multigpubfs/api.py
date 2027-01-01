@@ -801,7 +801,10 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_permutation_core_label_applications=orbit.label_applications,
                           coupled_permutation_commutation_components=orbit.component_count,
                           coupled_permutation_component_states=orbit.component_states,
-                          coupled_permutation_component_applications=orbit.component_applications)
+                          coupled_permutation_component_applications=orbit.component_applications,
+                          coupled_permutation_separator_peak_factors=orbit.separator_peak_factors,
+                          coupled_permutation_separator_peak_domain=orbit.separator_peak_domain,
+                          coupled_permutation_separator_profile_entries=orbit.separator_profile_entries)
         if backend == "analytic_coupled_matrix":
             report.update(coupled_matrix_profiles=orbit.profile_count,
                           coupled_matrix_distance_upper_bound=orbit.profile_distance_upper_bound,
@@ -815,7 +818,10 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_matrix_group_central_labels=list(orbit.group_central_labels),
                           coupled_matrix_group_commutation_components=list(orbit.group_commutation_components),
                           coupled_matrix_group_component_states=list(orbit.group_component_states),
-                          coupled_matrix_group_component_applications=list(orbit.group_component_applications))
+                          coupled_matrix_group_component_applications=list(orbit.group_component_applications),
+                          coupled_matrix_group_separator_peak_factors=list(orbit.group_separator_peak_factors),
+                          coupled_matrix_group_separator_peak_domain=list(orbit.group_separator_peak_domain),
+                          coupled_matrix_group_separator_profile_entries=list(orbit.group_separator_profile_entries))
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,
