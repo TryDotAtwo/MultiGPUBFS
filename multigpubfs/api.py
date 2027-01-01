@@ -800,7 +800,8 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_matrix_factor_states=list(orbit.factor_state_counts),
                           coupled_matrix_group_states=list(orbit.group_state_counts),
                           coupled_matrix_group_profiles=list(orbit.group_profile_counts),
-                          coupled_matrix_group_enumerated_states=list(orbit.group_enumerated_state_counts))
+                          coupled_matrix_group_enumerated_states=list(orbit.group_enumerated_state_counts),
+                          coupled_matrix_group_label_applications=list(orbit.group_label_applications))
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,

@@ -9,6 +9,7 @@ from math import prod
 from sys import getsizeof
 
 from .coupled_layers import _close, _profile_product
+from .commuting_layers import alias_independence, exact_joined_layers
 from .graph_definition import wrap_i64
 from .structural_storage import ProofStorage, ProofProgress, optional_proof
 
@@ -287,6 +288,18 @@ class _JoinedLocalLayers:
         check = storage.check
         moves = tuple(dict.fromkeys(maps))
         root = (0,)*len(rows)
+        # Existing exact map classes yield a cheap partial commutation
+        # certificate. No pairwise compositions are bought by default.
+        # This route already has to materialize this independent component.
+        # Keep ordinary closure if no label can be skipped.
+        independence = alias_independence(moves,storage)
+        if any(independence):
+            self.layers,self.label_applications = exact_joined_layers(moves,root,storage,independence)
+            self.sizes = tuple(map(len,self.layers))
+            self.domain = self.enumerated_states = sum(self.sizes)
+            self.profile_count = 0
+            self.profile_distance_upper_bound = len(self.layers)-1
+            return
         seen = {root}
         layers = [(root,)]
         storage.retain(getsizeof(root)+storage.pointer)
@@ -314,6 +327,7 @@ class _JoinedLocalLayers:
         self.layers = tuple(layers)
         self.sizes = tuple(map(len,layers))
         self.domain = self.enumerated_states = len(seen)
+        self.label_applications = len(moves)*len(seen)
         self.profile_count = 0
         self.profile_distance_upper_bound = len(layers)-1
 
@@ -335,6 +349,7 @@ class _IndependentCoupledLayers:
         self.group_profile_counts = tuple(plan.profile_count for _,plan in components)
         self.group_enumerated_state_counts = tuple(plan.enumerated_states for _,plan in components)
         self.group_state_counts = tuple(plan.domain for _,plan in components)
+        self.group_label_applications = tuple(getattr(plan,"label_applications",0) for _,plan in components)
         self.profile_count = sum(self.group_profile_counts)
         self.profile_distance_upper_bound = sum(plan.profile_distance_upper_bound for _,plan in components)
         self.domain = prod(self.group_state_counts)
