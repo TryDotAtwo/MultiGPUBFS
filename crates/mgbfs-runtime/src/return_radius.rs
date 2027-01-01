@@ -1,8 +1,10 @@
-//! Certified positive return words for arbitrary finite permutation actions.
+//! Certified positive return words for finite permutation and uniform-ring linear actions.
 //! The radius is an upper bound, never an estimate of the actual diameter.
 
 use std::collections::{HashSet, VecDeque};
 use std::mem::size_of;
+use std::hash::Hash;
+use mgbfs_core::graph_definition::{GraphAction, GraphDefinitionV2};
 
 fn gcd(mut a:u64,mut b:u64)->u64{
     while b!=0{let r=a%b;a=b;b=r;}a
@@ -26,16 +28,16 @@ fn inverse_and_order(g:&[u32])->Option<(Vec<u32>,Option<u64>)>{
     Some((inverse,order))
 }
 
-struct Search {
-    seen:HashSet<Vec<u32>>,
-    frontier:VecDeque<(Vec<u32>,u64)>,
+struct Search<T> {
+    seen:HashSet<Vec<T>>,
+    frontier:VecDeque<(Vec<T>,u64)>,
     next_label:usize,
 }
 pub(crate) struct ReturnRadius {
     generators:Vec<Vec<u32>>,
     inverses:Vec<Vec<u32>>,
     bounds:Vec<Option<u64>>,
-    search:Option<Search>,
+    search:Option<Search<u32>>,
     compositions:u64,
 }
 impl ReturnRadius {
@@ -75,49 +77,189 @@ impl ReturnRadius {
     /// from the oldest retireable page, not a magic word length.
     /// Resume the same exact operator BFS on later pressured boundaries.
     pub(crate) fn refine(&mut self,target:u64,budget:usize,proceed:impl Fn()->bool){
-        if self.bound().is_some_and(|r|r<=target) || target==0{return;}
-        let n=self.generators[0].len();
-        // Two owned state vectors, hash bucket/queue growth and metadata.
-        let Some(entry)=n.checked_mul(8).and_then(|x|x.checked_add(size_of::<Vec<u32>>()+size_of::<(Vec<u32>,u64)>()+size_of::<u8>())) else{return};
-        let mut remaining=budget;
-        if self.search.is_none(){
-            if entry>remaining{return;}
-            let root:Vec<_>=(0..n as u32).collect();
-            let mut seen=HashSet::new();let mut frontier=VecDeque::new();
-            if seen.try_reserve(1).is_err()||frontier.try_reserve(1).is_err(){return;}
-            seen.insert(root.clone());frontier.push_back((root,0));
-            self.search=Some(Search{seen,frontier,next_label:0});
+        refine_products(&self.generators,&self.inverses,&mut self.bounds,
+            &mut self.search,&mut self.compositions,target,budget,proceed,
+            |n| (0..n as u32).collect(),
+            |generator,current,child| child.extend(generator.iter().map(|&x|current[x as usize])));
+    }
+}
+
+fn radius(bounds:&[Option<u64>])->Option<u64>{
+    bounds.iter().try_fold(0u64,|a,&b|Some(a.max(b?)))
+}
+
+fn refine_products<T: Copy+Eq+Hash>(
+    generators:&[Vec<T>],inverses:&[Vec<T>],bounds:&mut [Option<u64>],
+    search:&mut Option<Search<T>>,compositions:&mut u64,target:u64,budget:usize,
+    proceed:impl Fn()->bool,root:impl FnOnce(usize)->Vec<T>,
+    compose:impl Fn(&[T],&[T],&mut Vec<T>),
+){
+    if radius(bounds).is_some_and(|r|r<=target) || target==0{return;}
+    let n=generators[0].len();
+    // Two state vectors and public hash/queue metadata; use actual element width.
+    let Some(entry)=n.checked_mul(2*size_of::<T>()).and_then(|x|x.checked_add(
+        size_of::<Vec<T>>()+size_of::<(Vec<T>,u64)>()+size_of::<u8>())) else{return};
+    let mut remaining=budget;
+    if search.is_none(){
+        if entry>remaining || !proceed(){return;}
+        let root=root(n);
+        let mut seen=HashSet::new();let mut frontier=VecDeque::new();
+        if seen.try_reserve(1).is_err()||frontier.try_reserve(1).is_err(){return;}
+        seen.insert(root.clone());frontier.push_back((root,0));
+        *search=Some(Search{seen,frontier,next_label:0});
+        remaining-=entry;
+    }
+    while proceed() && !radius(bounds).is_some_and(|r|r<=target){
+        let q=search.as_mut().unwrap();
+        let Some((current,depth))=q.frontier.front() else{break};
+        let Some(next_depth)=depth.checked_add(1) else{break};
+        if next_depth>target||remaining<entry{break;}
+        let generator=&generators[q.next_label];
+        let mut child=Vec::new();
+        if child.try_reserve_exact(n).is_err(){break;}
+        compose(generator,current,&mut child);
+        *compositions=compositions.saturating_add(1);
+        for (inv,bound) in inverses.iter().zip(bounds.iter_mut()){
+            if *inv==child && bound.map_or(true,|b|next_depth<b){*bound=Some(next_depth);}
+        }
+        if !q.seen.contains(&child){
+            if q.seen.try_reserve(1).is_err()||q.frontier.try_reserve(1).is_err(){break;}
+            q.seen.insert(child.clone());q.frontier.push_back((child,next_depth));
             remaining-=entry;
         }
-        while proceed() && !self.bound().is_some_and(|r|r<=target){
-            let q=self.search.as_mut().unwrap();
-            let Some((current,depth))=q.frontier.front() else{break};
-            let Some(next_depth)=depth.checked_add(1) else{break};
-            if next_depth>target{break;}
-            // A composition can discover a bound without retaining the
-            // operator. Reserve before doing work so interruption is exact.
-            if remaining<entry{break;}
-            let generator=&self.generators[q.next_label];
-            let mut child=Vec::new();
-            if child.try_reserve_exact(n).is_err(){break;}
-            child.extend(generator.iter().map(|&x|current[x as usize]));
-            self.compositions=self.compositions.saturating_add(1);
-            for (inv,bound) in self.inverses.iter().zip(&mut self.bounds){
-                if *inv==child && bound.map_or(true,|b| next_depth<b){
-                    *bound=Some(next_depth);
-                }
-            }
-            if !q.seen.contains(&child){
-                if q.seen.try_reserve(1).is_err()||q.frontier.try_reserve(1).is_err(){break;}
-                q.seen.insert(child.clone());q.frontier.push_back((child,next_depth));
-                remaining-=entry;
-            }
-            q.next_label+=1;
-            if q.next_label==self.generators.len(){
-                q.frontier.pop_front();q.next_label=0;
+        q.next_label+=1;
+        if q.next_label==generators.len(){q.frontier.pop_front();q.next_label=0;}
+    }
+}
+
+// Exact ring composition of normalized coefficient arrays. These are proof
+// operators, not submitted CUDA generators. Only admitted original maps
+// need the signed-dot-product contract of GraphDefinitionV2.
+fn matrix_product(a:&[u64],b:&[u64],out:&mut Vec<u64>,n:usize,q:u64){
+    out.resize(a.len(),0);
+    for i in 0..n{
+        for k in 0..n{
+            let x=a[i*n+k];if x==0{continue;}
+            for j in 0..n{
+                let v=&mut out[i*n+j];
+                if q==0{*v=v.wrapping_add(x.wrapping_mul(b[k*n+j]));}
+                else{*v=(*v+x*b[k*n+j])%q;}
             }
         }
     }
+}
+
+pub(crate) struct MatrixReturnRadius{
+    n:usize,q:u64,
+    generators:Vec<Vec<u64>>,inverses:Vec<Vec<u64>>,
+    bounds:Vec<Option<u64>>,search:Option<Search<u64>>,compositions:u64,
+}
+impl MatrixReturnRadius{
+    // Budget counts simultaneously live matrix payloads, not allocator-private
+    // bookkeeping. The inverse routine uses augmented 2n^2 rows, identity,
+    // current inverse, canonical operand and product; also returns cloned
+    // metadata and action, then normalized matrices coexist during conversion.
+    fn preparation_bytes(g:&GraphDefinitionV2)->Option<usize>{
+        let GraphAction::Matrix{rows,generators,..}=&g.action else{return None};
+        let square=(*rows as usize).checked_mul(*rows as usize)?;
+        let array=square.checked_mul(size_of::<u64>())?;
+        let metadata=g.start.len().checked_mul(size_of::<i64>())?
+            .checked_add(g.name.len())?.checked_add(g.generator_names.iter().try_fold(0usize,
+                |a,s|a.checked_add(s.len().checked_add(size_of::<String>())?))?)?;
+        let group=generators.len().checked_mul(array.checked_add(
+            size_of::<mgbfs_core::graph_definition::MatrixGeneratorV2>())?)?;
+        let normalized=generators.len().checked_mul(array.checked_mul(2)?
+            .checked_add(2*size_of::<Vec<u64>>()+size_of::<Option<u64>>()
+                +2*size_of::<&[u64]>())?)?;
+        // Inverse list + temporary clone of original action + normalized
+        // lists; seven explicit square arrays (inverse solve and verification).
+        group.checked_mul(2)?.checked_add(normalized)?
+            .checked_add(array.checked_mul(7)?)?.checked_add(metadata.checked_mul(2)?)
+    }
+    pub(crate) fn new(g:&GraphDefinitionV2,budget:usize)->Option<Self>{
+        if Self::preparation_bytes(g)?>budget{return None;}
+        let GraphAction::Matrix{rows,generators,..}=&g.action else{return None};
+        let n=*rows as usize;
+        let q=u64::from(generators.first()?.modulo);
+        let reverse=g.reversed_for_paths(&[g.start.clone()]).ok()?;
+        let GraphAction::Matrix{generators:reversed,..}=reverse.action else{return None};
+        let norm=|a:&[i64]| a.iter().map(|&x|if q==0{x as u64}else{x.rem_euclid(q as i64) as u64}).collect::<Vec<_>>();
+        let eye=(0..n*n).map(|i|u64::from(i/n==i%n)).collect::<Vec<_>>();
+        let all=generators.iter().map(|g|norm(&g.matrix)).collect::<Vec<_>>();
+        let available:HashSet<&[u64]>=all.iter().map(Vec::as_slice).collect();
+        let mut seen=HashSet::new();let mut gs=Vec::new();let mut inverses=Vec::new();let mut bounds=Vec::new();
+        for (g,inv) in all.iter().zip(reversed){
+            if !seen.insert(g.as_slice()){continue;}
+            let inverse=norm(&inv.matrix);
+            bounds.push(if inverse==eye{Some(0)}else if available.contains(inverse.as_slice()){Some(1)}else{None});
+            gs.push(g.clone());inverses.push(inverse);
+        }
+        Some(Self{n,q,generators:gs,inverses,bounds,search:None,compositions:0})
+    }
+    fn bound(&self)->Option<u64>{radius(&self.bounds)}
+    fn refine(&mut self,target:u64,budget:usize,proceed:impl Fn()->bool){
+        let n=self.n;let q=self.q;
+        refine_products(&self.generators,&self.inverses,&mut self.bounds,
+            &mut self.search,&mut self.compositions,target,budget,proceed,
+            |len|(0..len).map(|i|u64::from(i/n==i%n)).collect(),
+            |g,current,child|matrix_product(g,current,child,n,q));
+    }
+}
+
+// Optional matrix inverse certification is deferred until minimum-extent
+// pressure. Never buy a cubic inversion just to traverse an ample graph.
+pub(crate) enum ReturnVerifier{
+    Permutation(ReturnRadius),
+    MatrixPending(GraphDefinitionV2),
+    Matrix(MatrixReturnRadius),
+    MatrixDeclined,
+}
+impl ReturnVerifier{
+    pub(crate) fn new(g:&GraphDefinitionV2,budget:usize)->Option<Self>{
+        match &g.action{
+            GraphAction::Permutation{generators,..}=>Some(Self::Permutation(ReturnRadius::new(generators,budget)?)),
+            GraphAction::Matrix{generators,..}=>{
+                let q=generators.first()?.modulo;
+                if generators.iter().any(|g|g.modulo!=q)||
+                    (q!=0&&g.start.iter().any(|&x|x<0||x>=i64::from(q))){
+                    return None;
+                }
+                // The pending clone is smaller than the complete preparation bound.
+                if MatrixReturnRadius::preparation_bytes(g)?>budget{return None;}
+                Some(Self::MatrixPending(g.clone()))
+            }
+        }
+    }
+    pub(crate) fn model(&self)->&'static str{
+        match self{Self::Permutation(_)=>"positive-return-word-v1",_=>"positive-return-matrix-ring-v1"}
+    }
+    pub(crate) fn bound(&self)->Option<u64>{
+        match self{Self::Permutation(r)=>r.bound(),Self::Matrix(r)=>r.bound(),_=>None}
+    }
+    pub(crate) fn certificate_bounds(&self)->&[Option<u64>]{
+        match self{Self::Permutation(r)=>r.certificate_bounds(),Self::Matrix(r)=>&r.bounds,_=>&[]}
+    }
+    pub(crate) fn compositions(&self)->u64{
+        match self{Self::Permutation(r)=>r.compositions(),Self::Matrix(r)=>r.compositions,_=>0}
+    }
+    pub(crate) fn refine(&mut self,target:u64,budget:usize,proceed:impl Fn()->bool){
+        let mut remaining=budget;
+        if let Self::MatrixPending(g)=self{
+            if target==0||!proceed(){return;}
+            let Some(required)=MatrixReturnRadius::preparation_bytes(g) else{return};
+            if required>remaining{return;}
+            let prepared=MatrixReturnRadius::new(g,required);
+            *self=prepared.map(Self::Matrix).unwrap_or(Self::MatrixDeclined);
+            // Conservatively debit full peak, even though inverse scratch is freed.
+            remaining-=required;
+        }
+        match self{
+            Self::Permutation(r)=>r.refine(target,remaining,proceed),
+            Self::Matrix(r)=>r.refine(target,remaining,proceed),
+            _=>{}
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -139,6 +281,95 @@ mod tests{
         r.refine(2,0,||true);assert_eq!(r.bound(),Some(4));
         r.refine(2,usize::MAX,||true);assert_eq!(r.bound(),Some(2));
         assert!(r.compositions()>0);
+    }
+    fn matrix_graph(q:u32,n:u32,matrices:Vec<Vec<i64>>,start:Vec<i64>)->GraphDefinitionV2{
+        use mgbfs_core::graph_definition::MatrixGeneratorV2;
+        GraphDefinitionV2{schema:2,name:"return matrix proof".into(),
+            generator_names:(0..matrices.len()).map(|i|i.to_string()).collect(),
+            action:GraphAction::Matrix{rows:n,cols:1,generators:matrices.into_iter()
+                .map(|matrix|MatrixGeneratorV2{matrix,modulo:q}).collect()},
+            start,expected_max_unique_states:None}
+    }
+    fn assert_edges(g:&GraphDefinitionV2,radius:u64){
+        let layers=g.exact_layers(10000).unwrap();
+        let d:std::collections::HashMap<_,_>=layers.into_iter().enumerate()
+            .flat_map(|(i,l)|l.into_iter().map(move |x|(x,i as u64))).collect();
+        for (x,&depth) in &d{
+            for j in 0..g.generator_count(){
+                assert!(depth<=d[&g.successor(x,j).unwrap()]+radius);
+            }
+        }
+    }
+    #[test]
+    fn return_radius_matrix_pressure_and_actual_edges(){
+        let g=matrix_graph(7,2,vec![vec![2,0,0,1],vec![1,0,0,2]],vec![1,1]);
+        let required=MatrixReturnRadius::preparation_bytes(&g).unwrap();
+        assert!(ReturnVerifier::new(&g,required-1).is_none());
+        let mut r=ReturnVerifier::new(&g,required).unwrap();
+        assert_eq!(r.model(),"positive-return-matrix-ring-v1");
+        assert_eq!(r.bound(),None);
+        r.refine(2,required-1,||true);assert!(matches!(r,ReturnVerifier::MatrixPending(_)));
+        r.refine(2,usize::MAX,||false);assert!(matches!(r,ReturnVerifier::MatrixPending(_)));
+        r.refine(1,usize::MAX,||true);assert_eq!(r.bound(),None);
+        let before=r.compositions();
+        r.refine(2,0,||true);assert_eq!(r.compositions(),before);
+        r.refine(2,usize::MAX,||true);
+        assert_eq!(r.bound(),Some(2));assert!(r.compositions()>before);
+        assert_edges(&g,2);
+    }
+    #[test]
+    fn return_radius_matrix_composite_and_word_rings(){
+        for (q,matrices,start,expected) in [
+            (3,vec![vec![1,1,0,1]],vec![0,1],2),
+            (6,vec![vec![2,3,3,2]],vec![1,0],1),
+            (8,vec![vec![3]],vec![1],1),
+            (0,vec![vec![-1]],vec![1],1),
+            (0,vec![vec![i64::MIN+1]],vec![1],1),
+            (7,vec![vec![2],vec![4],vec![8]],vec![1],1),
+        ]{
+            let g=matrix_graph(q,start.len() as u32,matrices,start);
+            let mut r=ReturnVerifier::new(&g,usize::MAX).unwrap();
+            r.refine(2,usize::MAX,||true);
+            assert_eq!(r.bound(),Some(expected));
+            assert_edges(&g,expected);
+        }
+    }
+    #[test]
+    fn return_radius_matrix_refuses_unsupported_not_global_impossibility(){
+        for g in [
+            matrix_graph(6,1,vec![vec![2]],vec![1]),
+            matrix_graph(7,1,vec![vec![i64::MAX]],vec![1]),
+        ]{
+            let mut r=ReturnVerifier::new(&g,usize::MAX).unwrap();
+            r.refine(8,usize::MAX,||true);assert!(matches!(r,ReturnVerifier::MatrixDeclined));
+            assert_eq!(r.bound(),None);
+        }
+        let mut g=matrix_graph(7,1,vec![vec![2],vec![4]],vec![1]);
+        if let GraphAction::Matrix{generators,..}=&mut g.action{generators[1].modulo=5;}
+        assert!(ReturnVerifier::new(&g,usize::MAX).is_none());
+        assert!(ReturnVerifier::new(&matrix_graph(7,1,vec![vec![2]],vec![-1]),usize::MAX).is_none());
+    }
+    #[test]
+    fn return_radius_matrix_random_actual_edges(){
+        let mut seed=13u64;
+        let mut rng=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed>>32};
+        let mut certified=0;
+        for q in [2,3,4,5,6,7,8]{
+            for _ in 0..15{
+                // Products of elementary shears are invertible over every tested ring.
+                let matrices=(0..3).map(|_|{
+                    let a=(rng()%q as u64) as i64;
+                    let b=(rng()%q as u64) as i64;
+                    vec![1+a*b,a,b,1]
+                }).collect();
+                let g=matrix_graph(q,2,matrices,vec![0,1]);
+                let mut r=ReturnVerifier::new(&g,usize::MAX).unwrap();
+                r.refine(12,usize::MAX,||true);
+                if let Some(radius)=r.bound(){assert_edges(&g,radius);certified+=1;}
+            }
+        }
+        println!("matrix random certified: {certified}/105");
+        assert_eq!(certified,105);
     }
     #[test]
     fn return_radius_bound_holds_for_random_directed_orbits(){

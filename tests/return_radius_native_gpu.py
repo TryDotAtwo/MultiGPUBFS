@@ -21,6 +21,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--devices",default="0")
     p.add_argument("--worlds",default="1,2,3,5")
+    p.add_argument("--action",choices=("permutation","matrix"),default="permutation")
     p.add_argument("--strategies",default="atomic,warp,batch")
     p.add_argument("--seconds",type=float,default=180)
     p.add_argument("--output",type=Path)
@@ -38,7 +39,15 @@ def main():
     moves=[]
     for j in range(0,3*n,3):
         g=start.copy();g[j:j+3]=[j+1,j+2,j];moves.append(g)
-    graph=GraphDefinition.permutation(moves,start)
+    if a.action=="matrix":
+        # Directed order-three diagonal factors over Z/7Z; no inverse label.
+        matrices=[]
+        for i in range(n):
+            matrices.append(([2 if r==c==i else int(r==c)
+                              for r in range(n) for c in range(n)],7))
+        graph=GraphDefinition.matrix(n,1,matrices,[1]*n)
+    else:
+        graph=GraphDefinition.permutation(moves,start)
     expected=graph.exact_layers(3**n)
     width=7
     radius=2
@@ -58,7 +67,7 @@ def main():
         for strategy in a.strategies.split(","):
             if strategy=="batch" and not capabilities.get("segmented_batch_return_radius_history_v1"):
                 print("UNVERIFIED_BATCH_RETURN_ABI");return 77
-            name=f"w{world}-{strategy}"
+            name=f"{a.action}-w{world}-{strategy}"
             # Raw-directory physical control independently of timing and
             # snapshot rebuild. Bounded snapshot subsets have a separate
             # exhaustive host oracle; no claim of their GPU acceptance.
@@ -105,7 +114,11 @@ def main():
             assert sum(r["retired_rows"] for r in histories)>0
             assert sum(r["all_time_distinct_rows"] for r in histories)==sum(map(len,expected))
             assert all(r["storage_allocated_bytes"]<=budget for r in after)
-            assert all(r["certificate"]["radius"]==radius for r in histories)
+            # A rank that never encounters hard pressure need not buy matrix inversion.
+            assert all(r["certificate"]["radius"] in (None,radius) for r in histories)
+            assert all(r["certificate"]["radius"]==radius for r in histories if r["retired_rows"])
+            if a.action=="matrix":
+                assert all(r["certificate"]["model"]=="positive-return-matrix-ring-v1" for r in histories)
             if strategy=="batch":
                 assert sum(r["certificate"]["batch_removed_runs"] for r in histories)>0
                 assert sum(r["certificate"]["batch_readback_bytes"] for r in histories)>0

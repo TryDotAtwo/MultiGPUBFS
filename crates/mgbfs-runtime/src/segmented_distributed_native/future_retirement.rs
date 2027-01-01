@@ -214,7 +214,7 @@ impl FutureHistory {
     }
 }
 pub(super) struct ReturnHistory{
-    verifier:crate::return_radius::ReturnRadius,
+    verifier:crate::return_radius::ReturnVerifier,
     proof_ns:u64,
     total_ns:u64,
     proof_attempts:u64,
@@ -228,16 +228,19 @@ pub(super) struct ReturnHistory{
 impl ReturnHistory{
     pub(super) fn new(g:&GraphDefinitionV2,p:&Plan)->Option<Self>{
         let started=std::time::Instant::now();
-        let GraphAction::Permutation{degree,generators}=&g.action else{return None;};
-        if *degree!=p.elements || p.history_layers!=1{return None;}
+        let elements=match &g.action{
+            GraphAction::Permutation{degree,..}=>*degree,
+            GraphAction::Matrix{rows,cols,..}=>rows.checked_mul(*cols)?,
+        };
+        if elements!=p.elements || p.history_layers!=1 || p.resident_state.is_some(){return None;}
         let host=usize::try_from(host_headroom()?.checked_div(u64::from(p.world))?).ok()?;
-        let verifier=crate::return_radius::ReturnRadius::new(generators,host)?;
+        let verifier=crate::return_radius::ReturnVerifier::new(g,host)?;
         let ns=elapsed_ns(started);
         Some(Self{verifier,proof_ns:ns,total_ns:ns,proof_attempts:0,retired_pages:0,batch_removed_runs:0,
             batch_released_snapshot_bytes:0,batch_deferred_shards:0,batch_readback_bytes:0,batch_upload_bytes:0})
     }
     pub(super) fn diagnostics(&self)->serde_json::Value{
-        serde_json::json!({"model":"positive-return-word-v1","radius":self.verifier.bound(),
+        serde_json::json!({"model":self.verifier.model(),"radius":self.verifier.bound(),
             "per_distinct_label_bounds":self.verifier.certificate_bounds(),
             "proof_attempts":self.proof_attempts,"compositions":self.verifier.compositions(),
             "proof_ns":self.proof_ns,"optional_total_ns":self.total_ns,"retired_pages":self.retired_pages,
