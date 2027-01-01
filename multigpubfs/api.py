@@ -541,6 +541,14 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         except MemoryError as exc:
             raise ProofUnavailable("MATRIX_CONJUGATE_STORAGE") from exc
 
+    def explicit_matrix():
+        from .explicit_matrix_normalizer import ExplicitMatrixLayers
+        try:
+            return ExplicitMatrixLayers.compile(
+                graph,check,archive=archive,sample_limit=_ANALYTIC_SAMPLE_LIMIT),None
+        except MemoryError as exc:
+            raise ProofUnavailable("MATRIX_NORMALIZER_STORAGE") from exc
+
     def candidates():
         # Third item: independent candidate can move before a prefix. Stages
         # sharing phase memo, persistent radix state or swap bounds are not
@@ -576,8 +584,10 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
             yield "coupled_permutation", deferred(".coupled_layers", "compile_coupled_layers",
                 "analytic_coupled_permutation", method=None, kwargs=dict(check=check)), True
         yield "root_row_multiset", root_row, True
-        if not archive and graph.action_kind == "matrix":
-            yield "root_matrix_conjugation", root_matrix, True
+        if graph.action_kind == "matrix":
+            if not archive:
+                yield "root_matrix_conjugation", root_matrix, True
+            yield "explicit_matrix_normalizer", explicit_matrix, True
 
     key = (graph.digest(), archive) if session is not None else None
     prior = getattr(session, "_analytic_winner", None)
@@ -762,6 +772,14 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           matrix_conjugation_witness_stats=dict(orbit.witness_stats),
                           matrix_conjugation_witness_overhead_seconds=orbit.witness_overhead,
                           matrix_conjugation_witness_estimated_saved_seconds=orbit.witness_estimated_saved)
+        if backend == "analytic_explicit_matrix_normalizer":
+            report.update(explicit_matrix_representatives=sum(map(len,orbit.layers)),
+                          explicit_matrix_group_order=len(orbit.group),
+                          explicit_matrix_full_group=orbit.full_group,
+                          explicit_matrix_search_tested=orbit.search_tested,
+                          explicit_matrix_operator_applications=orbit.applications,
+                          explicit_matrix_lift_memo=orbit.lift_memo,
+                          explicit_matrix_lift_receipt=dict(orbit.lift_receipt))
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,
@@ -791,6 +809,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_matrix_block_product": "CERTIFIED_INDEPENDENT_MATRIX_BLOCKS",
             "analytic_root_row_multiset": "CERTIFIED_ROOT_ROW_NORMALIZER",
             "analytic_root_matrix_conjugation": "CERTIFIED_ROOT_COMPATIBLE_MATRIX_CONJUGATION",
+            "analytic_explicit_matrix_normalizer": "CERTIFIED_ROOT_COMPATIBLE_EXPLICIT_GROUP",
             "analytic_matrix_tree_frame": "CERTIFIED_TREE_INCIDENCE_FRAME",
             "analytic_matrix_row_coordinates": "CERTIFIED_DIAGONAL_ROW_CONJUGACY",
             "analytic_matrix_phased_radix": "CERTIFIED_PERIODIC_RADIX_PRODUCT",
