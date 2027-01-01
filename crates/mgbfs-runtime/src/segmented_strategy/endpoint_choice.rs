@@ -117,7 +117,12 @@ pub(crate) struct Regime {
 
 impl Supply {
     pub(crate) fn new(parents: u32, warp: u32, sm: u32, grid: u32) -> Self {
-        Self { parents, warp, sm, grid }
+        Self {
+            parents,
+            warp,
+            sm,
+            grid,
+        }
     }
 
     fn limits(self, threads: u32, active: u32) -> (u64, u64, u64) {
@@ -130,7 +135,10 @@ impl Supply {
     fn parallelism(self, threads: u32, active: u32) -> (u64, u32) {
         let (work, grid, resident) = self.limits(threads, active);
         let blocks = work.min(grid).min(resident);
-        ((blocks * u64::from(threads)).min(u64::from(self.parents)), self.sm.min(blocks as u32))
+        (
+            (blocks * u64::from(threads)).min(u64::from(self.parents)),
+            self.sm.min(blocks as u32),
+        )
     }
 
     pub(crate) fn regime(self, active: &[u32], leader: u32, other: u32) -> Option<Regime> {
@@ -192,12 +200,17 @@ impl WidthBook {
         deploy: u64,
         cost: u64,
     ) -> Option<usize> {
-        pending.iter().rposition(|&t| self.risk(classify(t)).funds(control, deploy, cost))
+        pending
+            .iter()
+            .rposition(|&t| self.risk(classify(t)).funds(control, deploy, cost))
     }
 
     pub(crate) fn risk(&self, regime: Option<Regime>) -> WidthRisk {
-        self.observations.iter().find(|(k, _)| Some(*k) == regime)
-            .map(|(_, risk)| *risk).unwrap_or_default()
+        self.observations
+            .iter()
+            .find(|(k, _)| Some(*k) == regime)
+            .map(|(_, risk)| *risk)
+            .unwrap_or_default()
     }
 }
 
