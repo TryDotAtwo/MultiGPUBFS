@@ -79,21 +79,60 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             native, proof = plan.graph, _OrbitProof(plan)
     if (preset == "maxmemory" and graph.action_kind == "matrix"
             and not isinstance(proof, _OrbitProof)
-            and native.state_elements > native._data["action"]["cols"]
             and (deadline is None or monotonic() < deadline)):
-        # A common invariant row module may exist even over composite rings
-        # and for wrapping words, where the free-span/Dense codecs decline.
-        # The capacity proposal reduces key width and dense dot-product work;
-        # this is not a measured speed claim and does not alter balanced.
-        from .root_module_coordinates import compile_joint_root_module_graph, compile_root_module_graph
-        module = (compile_joint_root_module_graph(graph, native, proof, deadline=deadline)
-                  if proof is not None else None)
-        if module is None:
-            module = compile_root_module_graph(graph, deadline=deadline)
-        if (module is not None and module.graph.state_elements < native.state_elements
-                and module.graph._data["action"]["rows"] * module.graph.state_elements
-                    <= native._data["action"]["rows"] * native.state_elements):
-            native, proof = module.graph, _ModuleProof(module)
+        # Both row proposals share the same independently verified column
+        # witness. Do not repeat its extraction or the old column search.
+        from .affine_coordinates import _Budget, AffineBudgetExceeded
+        from .root_module_coordinates import (compile_root_module_graph,
+            compile_column_chart, JointRootModuleGraph)
+        from .affine_module_coordinates import (compile_affine_module_graph,
+            JointAffineModuleGraph, enables_existing_word_packing)
+        from .structural_storage import ProofUnavailable
+        from math import isqrt
+        base, column_proof = fallback
+        chart = None
+        if column_proof is not None:
+            try:
+                chart = compile_column_chart(graph, base, column_proof, _Budget(None, deadline, None))
+            except (AffineBudgetExceeded, ProofUnavailable, MemoryError):
+                pass
+        source = chart.graph if chart is not None else graph
+        columns = source._data["action"]["cols"]
+
+        def geometry(candidate):
+            return (candidate.state_elements,
+                    candidate._data["action"]["rows"] * candidate.state_elements)
+
+        raw, work = geometry(native)
+        if raw > columns:
+            module = compile_root_module_graph(source, deadline=deadline)
+            if module is not None:
+                if chart is not None:
+                    module = JointRootModuleGraph(chart, module)
+                width, terms = geometry(module.graph)
+                if width < raw and terms <= work:
+                    native, proof = module.graph, _ModuleProof(module)
+                    raw, work = width, terms
+
+        # A nontrivial affine module needs at least one variable and one
+        # fixed anchor row. Derive the row budget from the already admitted
+        # alternative, not a magic dimension or graph family.
+        max_rows = min(raw // columns, isqrt(work // columns))
+        old_word = native._data["action"]["generators"][0]["modulo"] == 0
+        if max_rows * columns == raw and not old_word:
+            max_rows -= 1
+        if max_rows >= 2 and (deadline is None or monotonic() < deadline):
+            affine = compile_affine_module_graph(source, deadline=deadline, max_native_rows=max_rows)
+            if affine is not None:
+                if chart is not None:
+                    affine = JointAffineModuleGraph(chart, affine)
+                width, terms = geometry(affine.graph)
+                # No larger raw fallback. For equal widths only add a
+                # genuinely new checked packed-word option; live native
+                # admission and the usual capacity selector still govern.
+                if terms <= work and (width < raw or width == raw and
+                        enables_existing_word_packing(native, affine.graph, deadline)):
+                    native, proof = affine.graph, _ModuleProof(affine)
     if proof is None or deadline is not None and monotonic() >= deadline:
         return graph, None
     if output is not None:

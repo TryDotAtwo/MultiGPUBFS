@@ -1,0 +1,238 @@
+{
+  "chart": {
+    "anchor_projection": [
+      1
+    ],
+    "anchors": [
+      1
+    ],
+    "divisors": [
+      4611686018427387904,
+      4611686018427387904,
+      4611686018427387904
+    ],
+    "hull_states": 64,
+    "kind": "matrix-affine-module-v1",
+    "native_graph_sha256": "a8ecb73b7efe7462fd54fe0ca76f4faafcf9f803d24f3b9238acc7a78e9daa61",
+    "native_state_elements": 4,
+    "original_graph_sha256": "2a96a3e81ee715807a04d56fd4ef508b81331cc8a7cf37ec118a90431f9c053d",
+    "original_state_elements": 4,
+    "projection": [
+      1,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0
+    ],
+    "reconstruction": [
+      1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0
+    ],
+    "scale": 4611686018427387904,
+    "schema": 1,
+    "source_modulus": 0
+  },
+  "key_bytes": 1,
+  "layer_sizes": [
+    1,
+    3,
+    6,
+    10,
+    12,
+    12,
+    10,
+    6,
+    3,
+    1
+  ],
+  "native": {
+    "action": {
+      "cols": 1,
+      "generators": [
+        {
+          "matrix": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1
+          ],
+          "modulo": 4
+        },
+        {
+          "matrix": [
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1
+          ],
+          "modulo": 4
+        },
+        {
+          "matrix": [
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            0,
+            1
+          ],
+          "modulo": 4
+        }
+      ],
+      "kind": "matrix",
+      "rows": 4
+    },
+    "expected_max_unique_states": 64,
+    "generator_names": [
+      "0",
+      "1",
+      "2"
+    ],
+    "name": "",
+    "schema": 2,
+    "start": [
+      0,
+      0,
+      0,
+      1
+    ]
+  },
+  "original": {
+    "action": {
+      "cols": 1,
+      "generators": [
+        {
+          "matrix": [
+            1,
+            0,
+            0,
+            4611686018427387904,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1
+          ],
+          "modulo": 0
+        },
+        {
+          "matrix": [
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            4611686018427387904,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1
+          ],
+          "modulo": 0
+        },
+        {
+          "matrix": [
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            4611686018427387904,
+            0,
+            0,
+            0,
+            1
+          ],
+          "modulo": 0
+        }
+      ],
+      "kind": "matrix",
+      "rows": 4
+    },
+    "expected_max_unique_states": null,
+    "generator_names": [
+      "0",
+      "1",
+      "2"
+    ],
+    "name": "",
+    "schema": 2,
+    "start": [
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  "program_digest": "acdc2b9fd7568ceeb54808180ffbcbca650838a0b13b4757f47ef285db9906f0"
+}

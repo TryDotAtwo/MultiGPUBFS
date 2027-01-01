@@ -333,6 +333,40 @@ mod tests {
             .collect()
     }
     #[test]
+    fn affine_word_module_lowering_matches_native_residue_program() {
+        use std::collections::BTreeSet;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/affine_module_word_packed.json"
+        )).unwrap();
+        let graph: GraphDefinitionV2 = serde_json::from_value(fixture["native"].clone()).unwrap();
+        let codec = PackedAffine::compile(&graph, "matrix-residue").unwrap();
+        assert_eq!(serde_json::json!(codec.digest), fixture["program_digest"]);
+        assert_eq!(serde_json::json!(codec.key_bytes), fixture["key_bytes"]);
+        let seed = codec.seed();
+        let mut frontier = BTreeSet::from([seed.clone()]);
+        let mut seen = frontier.clone();
+        let mut counts = Vec::new();
+        while !frontier.is_empty() {
+            counts.push(frontier.len());
+            let mut next = BTreeSet::new();
+            for key in &frontier {
+                let state = program_decode(&codec, key);
+                let canonical = codec.pack(&codec.coordinates.encode_digits(&state).unwrap()).unwrap();
+                assert_eq!(&canonical, key);
+                for label in 0..graph.generator_names.len() {
+                    let child = program_step(&codec, label, key);
+                    assert_eq!(program_decode(&codec, &child),
+                               graph.successor(&state, label).unwrap());
+                    if seen.insert(child.clone()) { next.insert(child); }
+                }
+            }
+            frontier=next;
+        }
+        assert_eq!(seen.len(),64);
+        assert_eq!(serde_json::json!(counts),fixture["layer_sizes"]);
+    }
+
+    #[test]
     fn packed_keys_above_u64_preserve_source_states_and_reject_padding() {
         let mut start = vec![0; 67];
         start[0] = 1;

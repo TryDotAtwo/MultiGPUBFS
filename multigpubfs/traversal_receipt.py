@@ -495,9 +495,13 @@ def _column_graph(original, manifest, *, decoders=None):
             decoders.append(lambda row: tuple(plan.decode(row)))
     elif manifest.get("state_encoding") == _ROOT_MODULE_ENCODING:
         from .root_module_coordinates import restore_root_module_graph
+        from .affine_module_coordinates import restore_affine_module_graph
         from .traversal_coordinates import _ModuleProof
 
-        plan = restore_root_module_graph(original, manifest.get("coordinates"))
+        supplied = manifest.get("coordinates")
+        restore = (restore_affine_module_graph if isinstance(supplied, dict)
+                   and supplied.get("kind") == "matrix-affine-module-v1" else restore_root_module_graph)
+        plan = restore(original, supplied)
         if plan is None:
             raise RuntimeError("STATE_ARCHIVE_COLUMN_CERTIFICATE")
         native, proof, encoding = plan.graph, _ModuleProof(plan), _ROOT_MODULE_ENCODING
@@ -577,7 +581,7 @@ def wrap_projected_archive(output, original, native, report, proof):
     storage = report.get("state_archive")
     _verified_locator(output, storage)
     encoding = (_ORBIT_ENCODING if proof.get("kind") == "unitriangular-orbit-v1" else
-                _ROOT_MODULE_ENCODING if proof.get("kind") == "matrix-root-module-v1" else
+                _ROOT_MODULE_ENCODING if proof.get("kind") in ("matrix-root-module-v1", "matrix-affine-module-v1") else
                 _SYNC_ENCODING if original.action_kind == "permutation" else _COLUMN_ENCODING)
     manifest = dict(schema=2, graph_digest=original.digest(), state_width=original.state_elements,
                     state_encoding=encoding, coordinates=proof, storage=storage)

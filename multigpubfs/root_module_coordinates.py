@@ -299,35 +299,35 @@ class JointRootModuleGraph:
                     column_chart=self.column.proof(),module_chart=self.module.proof())
 
 
+def compile_column_chart(graph, projected, column_proof, budget):
+    """Extract the candidate column map and verify it independently."""
+    from .path_coordinates import restore_path_state
+    q=_uniform_ring(graph)
+    if q is None:return None
+    n,c=graph._data["action"]["rows"],graph._data["action"]["cols"]
+    selected=tuple(column_proof["representative_columns"])
+    k=len(selected)
+    if not 0<k<c:return None
+    storage=ProofStorage(lambda:budget.charge(0))
+    storage.fits((3*n*c+2*n*k+k*c)*(storage.pointer+getsizeof(q)))
+    base=tuple(x%q for x in restore_path_state([0]*(n*k),column_proof))
+    coeff=[]
+    for j in range(k):
+        budget.charge(0)
+        sample=[0]*(n*k);sample[j]=1
+        row=restore_path_state(sample,column_proof)
+        coeff.extend((row[t]-base[t])%q for t in range(c))
+    column=_certify_columns(graph,selected,tuple(coeff),base,budget)
+    return column if column is not None and column.graph.to_dict()==projected.to_dict() else None
+
+
 @optional_proof
 def compile_joint_root_module_graph(graph, projected, column_proof, *, deadline=None, check=None):
-    """Compose two independently verified charts instead of choosing only one.
-
-    Extract an affine column candidate from the existing decoder, then verify
-    explicit algebraic identities from the original graph. Archive replay does
-    not depend on the original column search or decoder implementation.
-    """
-    from .path_coordinates import restore_path_state
+    """Compose exact column and invariant linear row charts."""
     budget=_Budget(None,deadline,check)
     try:
-        q=_uniform_ring(graph)
-        if q is None:return None
-        n,c=graph._data["action"]["rows"],graph._data["action"]["cols"]
-        selected=tuple(column_proof["representative_columns"])
-        k=len(selected)
-        if not 0<k<c:return None
-        storage=ProofStorage(lambda:budget.charge(0))
-        storage.fits((3*n*c+2*n*k+k*c)*(storage.pointer+getsizeof(q)))
-        base=tuple(x%q for x in restore_path_state([0]*(n*k),column_proof))
-        coeff=[]
-        for j in range(k):
-            budget.charge(0)
-            sample=[0]*(n*k);sample[j]=1
-            row=restore_path_state(sample,column_proof)
-            coeff.extend((row[t]-base[t])%q for t in range(c))
-        column=_certify_columns(graph,selected,tuple(coeff),base,budget)
-        if column is None or column.graph.to_dict()!=projected.to_dict():
-            return None
+        column=compile_column_chart(graph,projected,column_proof,budget)
+        if column is None:return None
         module=compile_root_module_graph(column.graph,deadline=deadline,check=check)
         return None if module is None else JointRootModuleGraph(column,module)
     except AffineBudgetExceeded:
