@@ -1128,6 +1128,79 @@ fn exact_reconstruct(form: &BasisForm, x: &[u64], q: u64) -> bool {
             })
     })
 }
+/// Construct a sound invariant module containing all root columns. If every
+/// actual operator maps this finite module onto itself, a right return word
+/// is also a left return word. Reuse the existing exact modular basis and
+/// independently reconstruct every root/image column before admitting it.
+/// None means interruption or unsuitable proof; Err denotes a certified
+/// non-surjective restriction or unsupported original ring semantics.
+pub(crate) fn return_root_module(
+    n:usize,cols:usize,start:&[i64],operators:&[(u32,&[i64])],
+    proceed:&impl Fn()->bool,
+)->Result<Option<(Vec<Vec<u64>>,Vec<Vec<u64>>,u64)>,()>{
+    let q=u64::from(operators.first().ok_or(())?.0);
+    if n==0||cols==0||start.len()!=n.checked_mul(cols).ok_or(())?||
+        operators.iter().any(|(m,a)|u64::from(*m)!=q||a.len()!=n.checked_mul(n).unwrap_or(0))||
+        (q!=0&&start.iter().any(|&x|x<0||x as u64>=q))||
+        (q!=0&&!q.is_power_of_two()&&operators.iter().any(|(_,a)|!no_wrap(a,n,q as u32))){
+        return Err(());
+    }
+    let moves:Vec<Vec<u64>>=operators.iter().map(|(_,a)|a.iter().map(|&x|residue(x,q)).collect()).collect();
+    let build=||->Option<BasisForm>{
+        let mut form=BasisForm::compile_checked(&[],n,q,proceed)?;
+        for j in 0..cols{
+            if !proceed(){return None;}
+            let x=(0..n).map(|i|residue(start[i*cols+j],q)).collect::<Vec<_>>();
+            if !exact_reconstruct(&form,&x,q){
+                let mut union=form.image.columns.clone();union.push(x);
+                form=BasisForm::compile_checked(&union,n,q,proceed)?;
+            }
+        }
+        loop{
+            let mut changed=false;
+            for a in &moves{
+                if !proceed(){return None;}
+                let mut union=form.image.columns.clone();
+                for x in &form.image.columns{
+                    if !proceed(){return None;}
+                    let y=applied(a,x,n,q);
+                    if !exact_reconstruct(&form,&y,q){union.push(y);changed=true;}
+                }
+                if union.len()>form.image.columns.len(){
+                    let next=BasisForm::compile_checked(&union,n,q,proceed)?;
+                    if !union.iter().all(|x|exact_reconstruct(&next,x,q)){return None;}
+                    form=next;
+                }
+            }
+            if !changed{break;}
+        }
+        // Independent sufficient induction: actual root membership and all
+        // actual labelled images in the returned module.
+        for j in 0..cols{
+            if !proceed(){return None;}
+            let x=(0..n).map(|i|residue(start[i*cols+j],q)).collect::<Vec<_>>();
+            if !exact_reconstruct(&form,&x,q){return None;}
+        }
+        for a in &moves{
+            for x in &form.image.columns{
+                if !proceed()||!exact_reconstruct(&form,&applied(a,x,n,q),q){return None;}
+            }
+        }
+        Some(form)
+    };
+    let Some(form)=build() else{return Ok(None)};
+    for a in &moves{
+        if !proceed(){return Ok(None);}
+        let image=form.image.columns.iter().map(|x|applied(a,x,n,q)).collect::<Vec<_>>();
+        let Some(dst)=BasisForm::compile_checked(&image,n,q,proceed) else{return Ok(None)};
+        // The source basis and image basis are exact spans. If the image
+        // does not span the source, no uniform positive inverse on this
+        // invariant module can be found by this method.
+        if !form.image.columns.iter().all(|x|exact_reconstruct(&dst,x,q)){return Err(());}
+    }
+    Ok(Some((moves,form.image.columns,q)))
+}
+
 fn verified_lift_image(im: &Image, n: usize, q: u64, proceed: &impl Fn() -> bool) -> bool {
     if !im
         .columns

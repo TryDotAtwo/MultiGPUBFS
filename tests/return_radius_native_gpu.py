@@ -21,7 +21,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--devices",default="0")
     p.add_argument("--worlds",default="1,2,3,5")
-    p.add_argument("--action",choices=("permutation","matrix"),default="permutation")
+    p.add_argument("--action",choices=("permutation","matrix","restricted-matrix"),default="permutation")
     p.add_argument("--strategies",default="atomic,warp,batch")
     p.add_argument("--seconds",type=float,default=180)
     p.add_argument("--output",type=Path)
@@ -39,13 +39,14 @@ def main():
     moves=[]
     for j in range(0,3*n,3):
         g=start.copy();g[j:j+3]=[j+1,j+2,j];moves.append(g)
-    if a.action=="matrix":
+    if a.action in ("matrix","restricted-matrix"):
         # Directed order-three diagonal factors over Z/7Z; no inverse label.
+        rows=n+int(a.action=="restricted-matrix")
         matrices=[]
         for i in range(n):
-            matrices.append(([2 if r==c==i else int(r==c)
-                              for r in range(n) for c in range(n)],7))
-        graph=GraphDefinition.matrix(n,1,matrices,[1]*n)
+            matrices.append(([2 if r==c==i else int(r==c and r<n)
+                              for r in range(rows) for c in range(rows)],7))
+        graph=GraphDefinition.matrix(rows,1,matrices,[1]*n+[0]*(rows-n))
     else:
         graph=GraphDefinition.permutation(moves,start)
     expected=graph.exact_layers(3**n)
@@ -119,6 +120,10 @@ def main():
             assert all(r["certificate"]["radius"]==radius for r in histories if r["retired_rows"])
             if a.action=="matrix":
                 assert all(r["certificate"]["model"]=="positive-return-matrix-ring-v1" for r in histories)
+            elif a.action=="restricted-matrix":
+                if not any(r["certificate"]["model"]=="positive-return-matrix-module-v1"
+                           and r["retired_rows"] for r in histories):
+                    print("UNVERIFIED_RESTRICTED_RETURN_LIVE_ADMISSION",name);return 77
             if strategy=="batch":
                 assert sum(r["certificate"]["batch_removed_runs"] for r in histories)>0
                 assert sum(r["certificate"]["batch_readback_bytes"] for r in histories)>0

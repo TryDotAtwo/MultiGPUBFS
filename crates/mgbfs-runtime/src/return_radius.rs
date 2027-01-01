@@ -206,12 +206,106 @@ impl MatrixReturnRadius{
     }
 }
 
+pub(crate) struct ModuleReturnRadius{
+    n:usize,q:u64,root:Vec<u64>,generators:Vec<Vec<u64>>,
+    bounds:Vec<Option<u64>>,search:Option<Search<u64>>,compositions:u64,
+}
+fn apply_module(a:&[u64],x:&[u64],out:&mut Vec<u64>,n:usize,q:u64){
+    // Column-major images of a spanning set: no ambient n*n product.
+    out.resize(x.len(),0);
+    for (v,y) in x.chunks_exact(n).zip(out.chunks_exact_mut(n)){
+        for (row,z) in a.chunks_exact(n).zip(y){
+            *z=row.iter().zip(v).fold(0u64,|acc,(&a,&b)|{
+                if q==0{acc.wrapping_add(a.wrapping_mul(b))}
+                else{(acc+a*b)%q}
+            });
+        }
+    }
+}
+impl ModuleReturnRadius{
+    fn preparation_bytes(g:&GraphDefinitionV2)->Option<usize>{
+        let GraphAction::Matrix{rows,generators,..}=&g.action else{return None};
+        let n=*rows as usize;
+        let form=n.checked_mul(size_of::<Vec<u64>>())?.checked_add(
+            n.checked_mul(n)?.checked_mul(size_of::<u64>())?)?;
+        let constraint=n.checked_mul(size_of::<(u64,Vec<(usize,u64)>)>())?
+            .checked_add(n.checked_mul(n)?.checked_mul(size_of::<(usize,u64)>())?)?;
+        let basis=form.checked_mul(2)?.checked_add(constraint)?
+            .checked_add(n.checked_mul(size_of::<u128>())?)?;
+        // Two live basis forms, union up to 2n columns, elimination
+        // matrix up to 2n columns, U/W and image/verification scratch.
+        let scratch=basis.checked_mul(2)?.checked_add(form.checked_mul(8)?)?;
+        let moves=generators.len().checked_mul(
+            form.checked_add(size_of::<Vec<u64>>()+size_of::<Option<u64>>()+size_of::<&[u64]>())?)?;
+        scratch.checked_add(moves)?.checked_add(form.checked_mul(2)?)
+    }
+    fn new(g:&GraphDefinitionV2,budget:usize,proceed:&impl Fn()->bool)->Result<Option<Self>,()>{
+        if Self::preparation_bytes(g).ok_or(())?>budget||!proceed(){return Ok(None);}
+        let GraphAction::Matrix{rows,cols,generators}=&g.action else{return Err(())};
+        let n=*rows as usize;
+        let ops=generators.iter().map(|g|(g.modulo,g.matrix.as_slice())).collect::<Vec<_>>();
+        let Some((mut moves,basis,q))=crate::future_cover_certificate::return_root_module(
+            n,*cols as usize,&g.start,&ops,proceed)? else{return Ok(None)};
+        // Deduplicate exact normalized maps, preserve first-occurrence order.
+        let mut seen=HashSet::new();
+        let keep=moves.iter().map(|g|seen.insert(g.as_slice())).collect::<Vec<_>>();
+        drop(seen);let mut i=0;moves.retain(|_|{let k=keep[i];i+=1;k});
+        let root=basis.into_iter().flatten().collect::<Vec<_>>();
+        let mut child=Vec::new();
+        let bounds=moves.iter().map(|g|{
+            child.clear();apply_module(g,&root,&mut child,n,q);
+            (child==root).then_some(0)
+        }).collect();
+        Ok(Some(Self{n,q,root,generators:moves,bounds,search:None,compositions:0}))
+    }
+    fn refine(&mut self,target:u64,budget:usize,proceed:impl Fn()->bool){
+        if radius(&self.bounds).is_some_and(|r|r<=target)||target==0{return;}
+        let n=self.root.len();
+        let Some(entry)=n.checked_mul(2*size_of::<u64>()).and_then(|x|x.checked_add(
+            size_of::<Vec<u64>>()+size_of::<(Vec<u64>,u64)>()+size_of::<u8>())) else{return};
+        let mut remaining=budget;
+        if self.search.is_none(){
+            if entry>remaining||!proceed(){return;}
+            let mut seen=HashSet::new();let mut frontier=VecDeque::new();
+            if seen.try_reserve(1).is_err()||frontier.try_reserve(1).is_err(){return;}
+            seen.insert(self.root.clone());frontier.push_back((self.root.clone(),0));
+            self.search=Some(Search{seen,frontier,next_label:0});remaining-=entry;
+        }
+        while proceed()&&!radius(&self.bounds).is_some_and(|r|r<=target){
+            let search=self.search.as_mut().unwrap();
+            let Some((current,depth))=search.frontier.front() else{break};
+            if *depth>target||remaining<entry{break;}
+            let Some(next)=depth.checked_add(1) else{break};
+            let label=search.next_label;
+            let mut child=Vec::new();if child.try_reserve_exact(n).is_err(){break;}
+            apply_module(&self.generators[label],current,&mut child,self.n,self.q);
+            self.compositions=self.compositions.saturating_add(1);
+            // For a finite invariant module G*W=I implies W*G=I.
+            // W is the frontier word of length depth, not depth+1.
+            if child==self.root && self.bounds[label].map_or(true,|b|*depth<b){
+                self.bounds[label]=Some(*depth);
+            }
+            // Retain even the next level when at the horizon: a later
+            // larger pressure horizon can resume without losing any word.
+            if !search.seen.contains(&child){
+                if search.seen.try_reserve(1).is_err()||search.frontier.try_reserve(1).is_err(){break;}
+                search.seen.insert(child.clone());search.frontier.push_back((child,next));
+                remaining-=entry;
+            }
+            search.next_label+=1;
+            if search.next_label==self.generators.len(){search.frontier.pop_front();search.next_label=0;}
+        }
+    }
+}
+
 // Optional matrix inverse certification is deferred until minimum-extent
 // pressure. Never buy a cubic inversion just to traverse an ample graph.
 pub(crate) enum ReturnVerifier{
     Permutation(ReturnRadius),
     MatrixPending(GraphDefinitionV2),
     Matrix(MatrixReturnRadius),
+    MatrixModulePending(GraphDefinitionV2),
+    MatrixModule(ModuleReturnRadius),
     MatrixDeclined,
 }
 impl ReturnVerifier{
@@ -231,16 +325,16 @@ impl ReturnVerifier{
         }
     }
     pub(crate) fn model(&self)->&'static str{
-        match self{Self::Permutation(_)=>"positive-return-word-v1",_=>"positive-return-matrix-ring-v1"}
+        match self{Self::Permutation(_)=>"positive-return-word-v1",Self::MatrixModule(_)=>"positive-return-matrix-module-v1",_=>"positive-return-matrix-ring-v1"}
     }
     pub(crate) fn bound(&self)->Option<u64>{
-        match self{Self::Permutation(r)=>r.bound(),Self::Matrix(r)=>r.bound(),_=>None}
+        match self{Self::Permutation(r)=>r.bound(),Self::Matrix(r)=>r.bound(),Self::MatrixModule(r)=>radius(&r.bounds),_=>None}
     }
     pub(crate) fn certificate_bounds(&self)->&[Option<u64>]{
-        match self{Self::Permutation(r)=>r.certificate_bounds(),Self::Matrix(r)=>&r.bounds,_=>&[]}
+        match self{Self::Permutation(r)=>r.certificate_bounds(),Self::Matrix(r)=>&r.bounds,Self::MatrixModule(r)=>&r.bounds,_=>&[]}
     }
     pub(crate) fn compositions(&self)->u64{
-        match self{Self::Permutation(r)=>r.compositions(),Self::Matrix(r)=>r.compositions,_=>0}
+        match self{Self::Permutation(r)=>r.compositions(),Self::Matrix(r)=>r.compositions,Self::MatrixModule(r)=>r.compositions,_=>0}
     }
     pub(crate) fn refine(&mut self,target:u64,budget:usize,proceed:impl Fn()->bool){
         let mut remaining=budget;
@@ -249,13 +343,25 @@ impl ReturnVerifier{
             let Some(required)=MatrixReturnRadius::preparation_bytes(g) else{return};
             if required>remaining{return;}
             let prepared=MatrixReturnRadius::new(g,required);
-            *self=prepared.map(Self::Matrix).unwrap_or(Self::MatrixDeclined);
-            // Conservatively debit full peak, even though inverse scratch is freed.
+            if let Some(r)=prepared{*self=Self::Matrix(r);}
+            else if let Self::MatrixPending(g)=std::mem::replace(self,Self::MatrixDeclined){
+                *self=Self::MatrixModulePending(g);
+            }
             remaining-=required;
+        }
+        if let Self::MatrixModulePending(g)=self{
+            let Some(required)=ModuleReturnRadius::preparation_bytes(g) else{return};
+            if required>remaining||!proceed(){return;}
+            match ModuleReturnRadius::new(g,required,&proceed){
+                Ok(Some(r))=>{*self=Self::MatrixModule(r);remaining-=required;}
+                Ok(None)=>return,
+                Err(())=>{*self=Self::MatrixDeclined;return;}
+            }
         }
         match self{
             Self::Permutation(r)=>r.refine(target,remaining,proceed),
             Self::Matrix(r)=>r.refine(target,remaining,proceed),
+            Self::MatrixModule(r)=>r.refine(target,remaining,proceed),
             _=>{}
         }
     }
@@ -348,6 +454,52 @@ mod tests{
         if let GraphAction::Matrix{generators,..}=&mut g.action{generators[1].modulo=5;}
         assert!(ReturnVerifier::new(&g,usize::MAX).is_none());
         assert!(ReturnVerifier::new(&matrix_graph(7,1,vec![vec![2]],vec![-1]),usize::MAX).is_none());
+    }
+    #[test]
+    fn return_radius_matrix_singular_ambient_invariant_module(){
+        for (q,matrices,start,expected) in [
+            (7,vec![vec![2,0,0,0]],vec![1,0],2),
+            (8,vec![vec![3,0,0,2]],vec![2,0],1),
+            (6,vec![vec![2,0,0,0]],vec![2,0],1),
+            (0,vec![vec![-1,0,0,0]],vec![1,0],1),
+            (7,vec![vec![2,0,0,0],vec![4,0,0,0]],vec![1,0],1),
+        ]{
+            let g=matrix_graph(q,2,matrices,start);
+            let mut r=ReturnVerifier::new(&g,usize::MAX).unwrap();
+            r.refine(2,usize::MAX,||true);
+            assert_eq!(r.model(),"positive-return-matrix-module-v1");
+            assert_eq!(r.bound(),Some(expected));
+            assert_edges(&g,expected);
+        }
+    }
+    #[test]
+    fn return_radius_matrix_restricted_random_and_resumable(){
+        let mut seed=17u64;
+        let mut rng=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed>>32};
+        let mut certified=0;
+        for q in [2,3,4,5,6,7,8]{
+            for _ in 0..10{
+                let matrices=(0..3).map(|_|{
+                    let a=(rng()%q as u64) as i64;
+                    let b=(rng()%q as u64) as i64;
+                    let c=(rng()%q as u64) as i64;
+                    vec![1+a*b,a,c,b,1,c,0,0,0]
+                }).collect();
+                let g=matrix_graph(q,3,matrices,vec![0,1,0]);
+                let mut r=ReturnVerifier::new(&g,usize::MAX).unwrap();
+                // Only the ambient inverse budget was admitted here; retain
+                // pending module work, then resume without repeating inversion.
+                let budget=MatrixReturnRadius::preparation_bytes(&g).unwrap();
+                r.refine(3,budget,||true);
+                assert!(matches!(r,ReturnVerifier::MatrixModulePending(_)));
+                r.refine(3,usize::MAX,||true);
+                assert!(matches!(r,ReturnVerifier::MatrixModule(_)));
+                r.refine(12,usize::MAX,||true);
+                if let Some(radius)=r.bound(){assert_edges(&g,radius);certified+=1;}
+            }
+        }
+        println!("restricted matrix random certified: {certified}/70");
+        assert_eq!(certified,70);
     }
     #[test]
     fn return_radius_matrix_random_actual_edges(){
