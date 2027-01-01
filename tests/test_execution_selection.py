@@ -7819,3 +7819,22 @@ def test_external_opening_counts_dependent_contrasts_without_launching_them(monk
         schedule = _external_launch_schedule([{}, {}], ("reference", *order), dict.fromkeys(plans, 100),
                                              recipes, {}, rank_nodes=(0, 1))
         assert schedule["candidates"] == ["reference", "anchor"]
+
+
+def test_cold_screen_charges_dormant_controls_without_counting_them_as_contrasts(monkeypatch):
+    from multigpubfs import execution_selection as selection
+
+    controls = {"layout": ("control",), "conditional": ("layout",),
+                "conditional2": ("conditional",), "joint": ("first", "second"),
+                "second": ("first",)}
+    monkeypatch.setattr(selection, "_comparison_controls", lambda *args, **kw: controls)
+    monkeypatch.setattr(selection, "_contingent_arms", lambda: {"conditional", "conditional2"})
+    alternatives = ("control", "layout", "conditional", "conditional2", "joint", "first", "second")
+    for tail in (alternatives, alternatives[::-1]):
+        pool = ("current", *tail)
+        chosen = selection._screening_cohort(pool, len(pool), "balanced")
+        # The triangle identifies two differences. Adding two dormant
+        # treatments to the layout gives only one unconditional difference.
+        assert chosen[:4] == ("current", "first", "second", "joint")
+        assert set(chosen) == set(pool)
+        assert chosen.index("layout") < chosen.index("conditional") < chosen.index("conditional2")

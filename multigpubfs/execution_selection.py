@@ -7506,30 +7506,43 @@ def _screening_cohort(candidates, slots, preset, *, placement=None, excluded=Non
     controls = _comparison_controls(candidates, excluded=excluded)
     order = candidates
     if preset == "balanced":
-        # No timing prior exists on a fresh invocation. A connected closure
-        # with n plans identifies n-1 independent within-group contrasts.
-        # Cover the most such contrasts per fresh launch in the first
-        # indivisible experiment. Ties carry no speed claim. Once costs
-        # arrive the catalogue is reordered by current-call observations.
+        # Before timing, rank interventions per required launch. A
+        # conditional treatment may act exactly like its control. Drop
+        # its outgoing comparisons, but charge the entire dependency
+        # closure. Each connected component of the remaining difference
+        # graph contributes |V|-1 independent contrasts (incidence rank).
         from fractions import Fraction
         reference = {candidates[0]}
         available = set(candidates)
-        # A policy that is only armed may perform exactly its control's
-        # work through the entire prefix. Such a closure alone cannot
-        # guarantee a new contrast. A layout or representation inside
-        # the same closure is independently observable.
         contingent = _contingent_arms()
 
         def initial_information(arm):
-            group = set(_comparison_group(arm, controls))
-            bundle = group | reference
+            group = _comparison_group(arm, controls)
+            bundle = reference.union(group)
             if placement is not None:
                 bundle.add(placement)
             if not bundle <= available or len(bundle) > slots:
-                return -1
-            if not any(controls.get(k) and k not in contingent for k in group):
-                return 0
-            return Fraction(len(group) - 1, len(bundle))
+                return (-1, 0)
+            parent = {k: k for k in group}
+
+            def root(k):
+                while parent[k] != k:
+                    parent[k] = parent[parent[k]]
+                    k = parent[k]
+                return k
+
+            rank = 0
+            for key in group:
+                if key in contingent:
+                    continue
+                for control in controls.get(key, ()):
+                    a, b = root(key), root(control)
+                    if a != b:
+                        parent[a] = b
+                        rank += 1
+            # On equal observable yield retain the larger upside.
+            # This is an interval, not a probability of activation.
+            return Fraction(rank, len(bundle)), Fraction(len(group)-1, len(bundle))
 
         order = sorted(candidates, key=initial_information, reverse=True)
     if speed_probe is not None:
