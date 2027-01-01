@@ -130,6 +130,15 @@ static void future_cursor(){
     CUDA_OK((cudaError_t)mgbfs_future_scan_pages_v2(1,cover,6,pages,1,error,nullptr));
     CUDA_OK(cudaDeviceSynchronize());
     require(read(error)==0&&read(p.cursor)==1,"projected future cursor");
+    CUDA_OK(cudaMemset(p.cursor,0,8));
+    write(states,std::vector<uint8_t>{3,2,4,0,5,3});
+    auto* branches=device<MgbfsFutureBranch>(2);
+    write(branches,std::vector<MgbfsFutureBranch>{{2,0,0},{6,0,1}});
+    MgbfsFutureCoverV3 lifted{12,2,1,2,2,2,branches,constraints,terms};
+    CUDA_OK((cudaError_t)mgbfs_future_scan_pages_v3(1,lifted,pages,1,error,nullptr));
+    CUDA_OK(cudaDeviceSynchronize());
+    require(read(error)==0&&read(p.cursor)==1,"label-separated future cursor");
+    CUDA_OK(cudaFree(branches));
     CUDA_OK(cudaFree(terms));CUDA_OK(cudaFree(constraints));CUDA_OK(cudaFree(images));
     CUDA_OK(cudaFree(pages));CUDA_OK(cudaFree(p.scan_suffix));CUDA_OK(cudaFree(p.proposed_cursor));
     CUDA_OK(cudaFree(p.cursor));CUDA_OK(cudaFree(states));CUDA_OK(cudaFree(error));

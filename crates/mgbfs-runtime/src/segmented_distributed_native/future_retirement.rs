@@ -4,7 +4,7 @@
 use super::future_retirement_plan::{PageId, PageScan};
 use super::*;
 use crate::future_cover_certificate::{
-    CheckedCover, CoverVerifier, WireConstraint, WireImage, WireTerm,
+    CheckedCover, CoverVerifier, LiftVerifier, WireBranch, WireConstraint, WireTerm,
 };
 use mgbfs_core::graph_definition::GraphAction;
 
@@ -17,7 +17,7 @@ struct DeviceCover {
     image_count: u32,
     constraint_count: u32,
     term_count: u32,
-    images: *const WireImage,
+    images: *const WireBranch,
     constraints: *const WireConstraint,
     terms: *const WireTerm,
 }
@@ -32,20 +32,13 @@ struct DevicePage {
 }
 const _: [(); 56] = [(); size_of::<DeviceCover>()];
 const _: [(); 80] = [(); size_of::<DevicePage>()];
-type ScanFn = unsafe extern "C" fn(
-    u32,
-    DeviceCover,
-    u64,
-    *const DevicePage,
-    u32,
-    *mut u32,
-    *mut c_void,
-) -> i32;
+type ScanFn =
+    unsafe extern "C" fn(u32, DeviceCover, *const DevicePage, u32, *mut u32, *mut c_void) -> i32;
 fn scan_symbol() -> Option<ScanFn> {
     let p = unsafe {
         libc::dlsym(
             libc::RTLD_DEFAULT,
-            b"mgbfs_future_scan_pages_v2\0".as_ptr().cast(),
+            b"mgbfs_future_scan_pages_v3\0".as_ptr().cast(),
         )
     };
     if p.is_null() {
@@ -84,36 +77,50 @@ fn proof_payload_bound(n: usize, g: usize) -> Option<usize> {
         .checked_add(merge)?
         .checked_add(transforms)?
         .checked_add(image)?
-        .checked_add(n.checked_mul(2)?.checked_mul(size_of::<u64>())?)?;
+        .checked_add(n.checked_mul(2)?.checked_mul(size_of::<u64>())?)?
+        // Lifted output/source row classes use two index vectors and
+        // one zero-row bitmap, not a dense table of row signatures.
+        .checked_add(n.checked_mul(size_of::<usize>()*2+size_of::<bool>())?)?;
     // Old checked cover can coexist during the next proposal.
     persistent.checked_add(temporaries.checked_add(image)?.checked_mul(2)?)
 }
 
 fn host_headroom() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let available = info
-        .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))?
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(1024)?;
-    let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
-    if limit.trim() == "max" {
-        return Some(available);
-    }
-    let cap = limit.trim().parse::<u64>().ok()?;
-    let used = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(available.min(cap.saturating_sub(used)))
+    crate::future_host_memory::live_headroom()
 }
 
+enum ProofBuilder {
+    Common(CoverVerifier),
+    Lift(LiftVerifier),
+}
+impl ProofBuilder {
+    fn advance(
+        &mut self,
+        budget: usize,
+        proceed: &impl Fn() -> bool,
+    ) -> Option<(CheckedCover, bool)> {
+        match self {
+            Self::Common(v) => v.advance_span_with(proceed).map(|c| (c, false)),
+            Self::Lift(v) => {
+                if let Some(c) = v.advance_with(budget, proceed) {
+                    return Some((c, false));
+                }
+                if !proceed() {
+                    return None;
+                }
+                // Under real proof-storage pressure, try the cheaper
+                // common quotient, if one exists. This is an exact
+                // fallback, not an assumption that the lift failed.
+                let mut fallback = v.common_fallback()?;
+                let c = fallback.advance_span_with(proceed)?;
+                *self = Self::Common(fallback);
+                Some((c, true))
+            }
+        }
+    }
+}
 pub(super) struct FutureHistory {
-    proof: CoverVerifier,
+    proof: ProofBuilder,
     cover: Option<CheckedCover>,
     scan: ScanFn,
     host_payload: usize,
@@ -149,7 +156,17 @@ impl FutureHistory {
             .iter()
             .map(|a| (a.modulo, a.matrix.as_slice()))
             .collect();
-        let proof = CoverVerifier::new(n, *cols as usize, &g.start, &operators)?;
+        let uniform = operators.iter().all(|(p, _)| *p == operators[0].0);
+        let common = if uniform {
+            CoverVerifier::new(n, *cols as usize, &g.start, &operators)
+        } else {
+            None
+        };
+        let proof = if let Some(v) = common {
+            ProofBuilder::Common(v)
+        } else {
+            ProofBuilder::Lift(LiftVerifier::new(n, *cols as usize, &g.start, &operators)?)
+        };
         Some(Self {
             proof,
             cover: None,
@@ -182,7 +199,7 @@ fn region<T>(end: &mut usize, n: usize) -> Option<usize> {
 impl ScanLayout {
     fn new(ni: usize, nc: usize, nt: usize, np: usize) -> Option<Self> {
         let mut free = 0usize;
-        let images = region::<WireImage>(&mut free, ni)?;
+        let images = region::<WireBranch>(&mut free, ni)?;
         let constraints = region::<WireConstraint>(&mut free, nc)?;
         let terms = region::<WireTerm>(&mut free, nt)?;
         let cursors = region::<u64>(&mut free, np)?;
@@ -400,10 +417,13 @@ impl SegmentedDistributedBfs {
         // One new structural step per pressured committed boundary;
         // a fixed module is reused, not repeatedly recomputed.
         if !history.cover.as_ref().is_some_and(CheckedCover::fixed_span) {
-            if let Some(c) = history.proof.advance_span_with(&|| boundary_stop() == 0) {
+            if let Some((c, changed_builder)) = history
+                .proof
+                .advance(host_remaining, &|| boundary_stop() == 0)
+            {
                 // A proved fixed span equals the previous exact span.
                 // Do not rescan known witnesses in an unchanged set.
-                if history.cover.is_none() || !c.fixed_span() {
+                if changed_builder || history.cover.is_none() || !c.fixed_span() {
                     history.generation = history
                         .generation
                         .checked_add(1)
@@ -451,7 +471,7 @@ impl SegmentedDistributedBfs {
         let allocation = usize::try_from(available).unwrap_or(usize::MAX);
         // Prefer an existing lease when it is large enough to host one
         // page; otherwise retain the fallible allocation fallback.
-        let wire_min = cover.wire(self.depth, host_remaining.saturating_mul(2));
+        let wire_min = cover.wire_v3(self.depth, host_remaining.saturating_mul(2));
         let Some(wire) = wire_min else { return Ok(0) };
         let min = ScanLayout::new(
             wire.images.len(),
@@ -559,11 +579,10 @@ impl SegmentedDistributedBfs {
             }));
             upload(&buffer, layout.pages, &pages)?;
             upload(&buffer, layout.error, &[0u32])?;
-            crate::generic_native::checked!(mgbfs_future_scan_pages_v2, unsafe {
+            crate::generic_native::checked!(mgbfs_future_scan_pages_v3, unsafe {
                 (history.scan)(
                     self.plan.state_bytes,
                     c,
-                    wire.physical_bound,
                     buffer.at(layout.pages),
                     chunk.len() as u32,
                     buffer.at(layout.error),

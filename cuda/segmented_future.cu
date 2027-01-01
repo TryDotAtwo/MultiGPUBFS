@@ -2,6 +2,7 @@
 #include <cuda/atomic>
 #include <cuda_runtime.h>
 static_assert(sizeof(MgbfsFutureCover)==56, "future cover ABI");
+static_assert(sizeof(MgbfsFutureCoverV3)==56 && sizeof(MgbfsFutureBranch)==16, "future v3 ABI");
 static_assert(sizeof(MgbfsFuturePage)==80, "future page ABI");
 
 namespace {
@@ -25,7 +26,12 @@ __device__ MgbfsFutureMembership member(const MgbfsFuturePage& p,const MgbfsFutu
 }
 
 template<class State>
-__global__ void witness(MgbfsFutureCover cover,uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t count,uint32_t* error){
+__device__ MgbfsFutureMembership member(const MgbfsFuturePage& p,const MgbfsFutureCoverV3& c,uint64_t,uint64_t row){
+    return mgbfs_future_membership_v3(c,PageGetter<State>{
+        static_cast<const State*>(p.history.states),p.history.capacity,row});
+}
+template<class State,class Cover>
+__global__ void witness(Cover cover,uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t count,uint32_t* error){
     for(uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=uint64_t(blockDim.x)*gridDim.x){
         if(failed(error))return;
         auto p=pages[i];
@@ -43,8 +49,8 @@ __global__ void witness(MgbfsFutureCover cover,uint64_t physical_bound,const Mgb
     }
 }
 
-template<class State>
-__global__ void suffix(MgbfsFutureCover cover,uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t count,uint32_t* error){
+template<class State,class Cover>
+__global__ void suffix(Cover cover,uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t count,uint32_t* error){
     // Only pages whose earlier witness failed need a parallel suffix.
     for(uint64_t i=blockIdx.x;i<count;i+=gridDim.x){
         if(failed(error))return;
@@ -70,12 +76,12 @@ __global__ void finish(const MgbfsFuturePage* pages,uint32_t count,uint32_t* err
         *p.cursor=next;
     }
 }
-template<class State>
-int scan(MgbfsFutureCover cover,uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t count,uint32_t* error,void* stream){
+template<class State,class Cover>
+int scan(Cover cover,uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t count,uint32_t* error,void* stream){
     auto st=static_cast<cudaStream_t>(stream);
-    witness<State><<<blocks(count),256,0,st>>>(cover,physical_bound,pages,count,error);
+    witness<State,Cover><<<blocks(count),256,0,st>>>(cover,physical_bound,pages,count,error);
     auto rc=cudaGetLastError();if(rc!=cudaSuccess)return int(rc);
-    suffix<State><<<count>65535?65535:count,256,0,st>>>(cover,physical_bound,pages,count,error);
+    suffix<State,Cover><<<count>65535?65535:count,256,0,st>>>(cover,physical_bound,pages,count,error);
     rc=cudaGetLastError();if(rc!=cudaSuccess)return int(rc);
     finish<<<blocks(count),256,0,st>>>(pages,count,error);
     return int(cudaGetLastError());
@@ -92,4 +98,13 @@ extern "C" int mgbfs_future_scan_pages_v2(uint32_t bytes,MgbfsFutureCover cover,
 extern "C" int mgbfs_future_scan_pages(uint32_t bytes,MgbfsFutureCover cover,
     const MgbfsFuturePage* pages,uint32_t count,uint32_t* error,void* stream){
     return mgbfs_future_scan_pages_v2(bytes,cover,cover.modulus,pages,count,error,stream);
+}
+
+extern "C" int mgbfs_future_scan_pages_v3(uint32_t bytes,MgbfsFutureCoverV3 cover,
+    const MgbfsFuturePage* pages,uint32_t count,uint32_t* error,void* stream){
+    if(!mgbfs_future_shape_v3(cover)||!error||(count&&!pages)||(bytes!=1&&bytes!=8))
+        return int(cudaErrorInvalidValue);
+    if(!count)return int(cudaSuccess);
+    return bytes==1?scan<uint8_t>(cover,0,pages,count,error,stream):
+                    scan<int64_t>(cover,0,pages,count,error,stream);
 }

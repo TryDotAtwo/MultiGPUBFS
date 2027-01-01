@@ -35,16 +35,29 @@ def _zero_rows(basis,bound,n,q):
     return tuple(i for i in range(n) if gcd(q,*basis.values[i*basis.columns:(i+1)*basis.columns])>=bound)
 
 
+def _classes(values,n,columns,modulus):
+    representatives={};reps=[]
+    for i in range(n):
+        row=values[i*columns:(i+1)*columns]
+        signature=tuple(v%modulus for v in row) if modulus else row
+        reps.append(representatives.setdefault(signature,i))
+    return tuple(reps)
+
+
 def _refine(branch,n,q,check,storage):
-    rows=_zero_rows(branch.basis,branch.bound,n,q)
-    if not rows:return branch.basis
-    zeros=set(rows);b=branch.basis
+    if not branch.bound:return branch.basis
+    b=branch.basis
+    rows=set(_zero_rows(b,branch.bound,n,q))
     storage.refresh()
-    storage.fits(n*(storage.tuple_bytes(b.columns)+b.columns*getsizeof(q)))
-    # Project the certified-zero coordinates away. Every feasible
-    # physical source is fixed by this projection, so no source is lost.
-    values=tuple(0 if i in zeros else b.values[i*b.columns+j]
+    storage.fits(2*n*(storage.tuple_bytes(b.columns)+b.columns*getsizeof(q)))
+    values=tuple(0 if i in rows else b.values[i*b.columns+j]
                  for i in range(n) for j in range(b.columns))
+    # The physical interval turns a congruent row into an equal row.
+    # In the word ring use the smallest covering power of two.
+    divisor=1<<(branch.bound-1).bit_length() if q==_WORD else branch.bound
+    reps=_classes(values,n,b.columns,divisor)
+    values=tuple(values[reps[i]*b.columns+j] for i in range(n) for j in range(b.columns))
+    if values==b.values:return b
     return ModuleBasis.compile(values,n,b.columns,q,check)
 
 
@@ -122,23 +135,24 @@ class LabelLiftCover:
             for a,mod in self.moves:
                 if check:check()
                 storage.refresh()
-                storage.fits(n*(storage.tuple_bytes(b.columns)+b.columns*getsizeof(q)))
+                storage.fits(2*n*(storage.tuple_bytes(b.columns)+b.columns*getsizeof(q)))
                 product=_left_product(a,b.values,n,b.columns,q,check)
                 products+=1
                 if mod:
-                    # If row AB vanishes in the containing ring, the
-                    # physical dot product reduces to zero for this
-                    # label (q is a multiple of m, or the word ring).
-                    active=tuple(i for i in range(n) if any(product[i*b.columns:(i+1)*b.columns]))
+                    compare=0 if q==_WORD else mod
+                    reps=_classes(product,n,b.columns,compare)
+                    zero=tuple(not any(v%compare if compare else v for v in product[i*b.columns:(i+1)*b.columns]) for i in range(n))
+                    product=tuple(0 if zero[reps[i]] else product[reps[i]*b.columns+j]
+                                  for i in range(n) for j in range(b.columns))
                     d=gcd(mod,q)
-                    residual=active if d<q else ()
-                else:d=0;residual=()
+                    residual=tuple(i for i in range(n) if reps[i]==i and not zero[i]) if d<q else ()
+                else:d=0;residual=();reps=tuple(range(n))
                 columns=b.columns+len(residual)
                 storage.refresh()
                 storage.fits(n*(storage.tuple_bytes(columns)+columns*getsizeof(q)))
                 matrix=tuple(x for i in range(n) for x in
                     (*product[i*b.columns:(i+1)*b.columns],
-                     *(d if i==j else 0 for j in residual)))
+                     *(d if reps[i]==j else 0 for j in residual)))
                 basis=ModuleBasis.compile(matrix,n,columns,q,check)
                 # Canonical output ranges can certify more zeros before
                 # the next operation. The current branch retains range.

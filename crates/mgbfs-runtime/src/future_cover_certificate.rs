@@ -27,6 +27,7 @@ pub(crate) struct CheckedCover {
     earliest_depth: u64,
     fixed_span: bool,
     images: Vec<Image>,
+    branch_bounds: Option<Vec<u64>>,
 }
 impl CheckedCover {
     pub(crate) fn fixed_span(&self) -> bool {
@@ -36,7 +37,14 @@ impl CheckedCover {
         self.earliest_depth
     }
     pub(crate) fn informative(&self) -> bool {
-        self.range_exclusion || self.images.iter().all(|im| !im.constraints.is_empty())
+        self.range_exclusion
+            || self.images.iter().enumerate().all(|(i, im)| {
+                !im.constraints.is_empty()
+                    || self
+                        .branch_bounds
+                        .as_ref()
+                        .is_some_and(|b| b[i] != self.physical_bound)
+            })
     }
     pub(crate) fn shape(&self) -> (usize, usize, u64) {
         (self.rows, self.cols, self.q)
@@ -267,6 +275,7 @@ impl CoverVerifier {
             earliest_depth,
             fixed_span,
             images: target,
+            branch_bounds: None,
         })
     }
     /// One forward induction. A failed proposal cannot mutate the source
@@ -857,6 +866,9 @@ pub(crate) struct WireCover {
 }
 impl CheckedCover {
     pub(crate) fn wire(&self, depth: u64, budget: usize) -> Option<WireCover> {
+        if self.branch_bounds.is_some() {
+            return None;
+        }
         let images = self.at_depth(depth)?;
         let terms_count = images.iter().try_fold(0usize, |sum, im| {
             im.constraints
@@ -1054,5 +1066,743 @@ mod projection_tests {
         assert!(c.informative());
         assert!(member(&c, &[2], 1));
         assert!(!member(&c, &[-5], 1));
+    }
+}
+
+// Label-separated image lifts. All certificate construction stays in
+// the same exact modular arithmetic as the common-quotient verifier.
+struct LiftBranch {
+    bound: u64,
+    form: BasisForm,
+}
+fn vec_matrix_bytes(a: &Vec<Vec<u64>>) -> Option<usize> {
+    a.iter().try_fold(
+        a.capacity().checked_mul(std::mem::size_of::<Vec<u64>>())?,
+        |s, r| s.checked_add(r.capacity().checked_mul(std::mem::size_of::<u64>())?),
+    )
+}
+fn image_payload(im: &Image) -> Option<usize> {
+    let mut size = vec_matrix_bytes(&im.columns)?.checked_add(
+        im.constraints
+            .capacity()
+            .checked_mul(std::mem::size_of::<(u64, Vec<(usize, u64)>)>())?,
+    )?;
+    for (_, terms) in &im.constraints {
+        size = size.checked_add(
+            terms
+                .capacity()
+                .checked_mul(std::mem::size_of::<(usize, u64)>())?,
+        )?;
+    }
+    Some(size)
+}
+fn lift_branch_charge(b: &LiftBranch) -> Option<usize> {
+    // Candidate form and retained receipt coexist. Include their
+    // vector headers and two branch slots during Vec relocation.
+    image_payload(&b.form.image)?
+        .checked_mul(2)?
+        .checked_add(vec_matrix_bytes(&b.form.u)?)?
+        .checked_add(
+            b.form
+                .divisors
+                .capacity()
+                .checked_mul(std::mem::size_of::<u128>())?,
+        )?
+        .checked_add(std::mem::size_of::<LiftBranch>().checked_mul(2)?)?
+        .checked_add(std::mem::size_of::<Image>())?
+        .checked_add(std::mem::size_of::<u64>())
+}
+fn exact_reconstruct(form: &BasisForm, x: &[u64], q: u64) -> bool {
+    form.coefficients(x, q).is_some_and(|c| {
+        c.len() == form.image.columns.len()
+            && x.iter().enumerate().all(|(i, &v)| {
+                form.image
+                    .columns
+                    .iter()
+                    .zip(&c)
+                    .fold(0, |s, (y, &a)| plus_prod(s, y[i], a, q))
+                    == v
+            })
+    })
+}
+fn verified_lift_image(im: &Image, n: usize, q: u64, proceed: &impl Fn() -> bool) -> bool {
+    if !im
+        .columns
+        .iter()
+        .all(|x| x.len() == n && x.iter().all(|&v| canonical(v, q)))
+    {
+        return false;
+    }
+    for (d, terms) in &im.constraints {
+        if !proceed()
+            || !valid_divisor(q, *d)
+            || terms
+                .iter()
+                .any(|&(i, a)| i >= n || a == 0 || !canonical(a, *d))
+        {
+            return false;
+        }
+        for col in &im.columns {
+            let s = terms.iter().fold(0, |s, &(i, a)| {
+                let x = if *d == 0 { col[i] } else { col[i] % *d };
+                plus_prod(s, x, a, *d)
+            });
+            if s != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+fn lift_contains(
+    outer: &LiftBranch,
+    inner: &LiftBranch,
+    q: u64,
+    proceed: &impl Fn() -> bool,
+) -> Option<bool> {
+    if !(outer.bound == 0 || inner.bound != 0 && inner.bound <= outer.bound) {
+        return Some(false);
+    }
+    for x in &inner.form.image.columns {
+        if !proceed() {
+            return None;
+        }
+        if !exact_reconstruct(&outer.form, x, q) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+fn lift_covered(
+    inner: &LiftBranch,
+    outer: &[LiftBranch],
+    q: u64,
+    proceed: &impl Fn() -> bool,
+) -> Option<bool> {
+    for branch in outer {
+        if lift_contains(branch, inner, q, proceed)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+// Exact equality of coefficient rows in a certified quotient. Sort
+// indices, not materialized signatures: O(n) extra index storage.
+fn row_classes(
+    columns: &[Vec<u64>],
+    n: usize,
+    modulus: u64,
+    proceed: &impl Fn() -> bool,
+) -> Option<Vec<usize>> {
+    if !proceed() {
+        return None;
+    }
+    let value = |x: u64| if modulus == 0 { x } else { x % modulus };
+    let cmp = |i: usize, j: usize| {
+        columns
+            .iter()
+            .map(|x| value(x[i]))
+            .cmp(columns.iter().map(|x| value(x[j])))
+    };
+    let mut order: Vec<_> = (0..n).collect();
+    order.sort_unstable_by(|&i, &j| cmp(i, j).then(i.cmp(&j)));
+    let mut reps = vec![0; n];
+    let mut prev = None;
+    let mut rep = 0;
+    for i in order {
+        if !proceed() {
+            return None;
+        }
+        if prev.map_or(true, |j| cmp(i, j) != std::cmp::Ordering::Equal) {
+            rep = i
+        }
+        reps[i] = rep;
+        prev = Some(i);
+    }
+    Some(reps)
+}
+
+pub(crate) struct LiftVerifier {
+    n: usize,
+    m: usize,
+    q: u64,
+    global_bound: u64,
+    no_wrap_all: bool,
+    range_exclusion: bool,
+    offset: u64,
+    level: u64,
+    moves: Vec<(u64, Vec<u64>)>,
+    branches: Vec<LiftBranch>,
+}
+impl LiftVerifier {
+    /// Word ring is universally valid. When every positive action has
+    /// a signed no-wrap proof, use the lcm if it fits the native modulus
+    /// representation; otherwise retain the exact word-ring fallback.
+    pub(crate) fn new(
+        n: usize,
+        m: usize,
+        root: &[i64],
+        operators: &[(u32, &[i64])],
+    ) -> Option<Self> {
+        if n == 0
+            || m == 0
+            || operators.is_empty()
+            || root.len() != n.checked_mul(m)?
+            || root.len() > u32::MAX as usize
+        {
+            return None;
+        }
+        let square = n.checked_mul(n)?;
+        if operators
+            .iter()
+            .any(|(p, a)| *p == 1 || *p > 1 << 31 || a.len() != square)
+        {
+            return None;
+        }
+        let maximum = operators.iter().map(|(p, _)| *p).max()?;
+        let has_word = operators.iter().any(|(p, _)| *p == 0);
+        let global_bound = if has_word { 0 } else { u64::from(maximum) };
+        let range_exclusion =
+            global_bound != 0 && root.iter().any(|&x| x < 0 || x as u64 >= global_bound);
+        let mut q = 0u64;
+        let no_wrap_all = !has_word && operators.iter().all(|(_, a)| no_wrap(a, n, maximum));
+        if no_wrap_all {
+            let mut lcm = 1u128;
+            for &(p, _) in operators {
+                lcm = (lcm / gcd(lcm, u128::from(p))) * u128::from(p);
+                if lcm > u128::from(u32::MAX) {
+                    lcm = 0;
+                    break;
+                }
+            }
+            q = lcm as u64;
+        }
+        let offset = u64::from(q != 0 && !q.is_power_of_two() && range_exclusion);
+        let identity = identity(n);
+        let ambient = BasisForm {
+            u: identity.clone(),
+            divisors: vec![1; n],
+            image: Image {
+                columns: identity,
+                constraints: vec![],
+            },
+        };
+        let mut moves: Vec<(u64, Vec<u64>)> = operators
+            .iter()
+            .map(|(p, a)| (u64::from(*p), a.iter().map(|&x| residue(x, q)).collect()))
+            .collect();
+        // Exact projection aliases have identical cover implications;
+        // actual BFS retains every labelled generator occurrence.
+        moves.sort_unstable();
+        moves.dedup();
+        Some(Self {
+            n,
+            m,
+            q,
+            global_bound,
+            no_wrap_all,
+            range_exclusion,
+            offset,
+            level: 0,
+            moves,
+            branches: vec![LiftBranch {
+                bound: 0,
+                form: ambient,
+            }],
+        })
+    }
+    /// Cheaper common quotient of the same immutable physical proof.
+    /// The ring already certifies wrap/no-wrap; reduce the retained
+    /// coefficients again, without copying the original physical graph.
+    pub(crate) fn common_fallback(&self) -> Option<CoverVerifier> {
+        let mut common = 0u64;
+        for (p, _) in &self.moves {
+            if *p != 0 {
+                common = gcd(u128::from(common), u128::from(*p)) as u64;
+            }
+        }
+        let q = if self.q == 0 && common != 0 && !self.no_wrap_all {
+            common & common.wrapping_neg()
+        } else {
+            common
+        };
+        if q == 1 && !self.range_exclusion {
+            return None;
+        }
+        let offset = u64::from(self.range_exclusion && q != 0 && !q.is_power_of_two());
+        let columns = if q == 1 { vec![] } else { identity(self.n) };
+        Some(CoverVerifier {
+            rows: self.n,
+            cols: self.m,
+            q,
+            physical_bound: self.global_bound,
+            range_exclusion: self.range_exclusion,
+            offset,
+            level: 0,
+            exact_span_chain: true,
+            moves: self
+                .moves
+                .iter()
+                .map(|(_, a)| {
+                    a.iter()
+                        .map(|&v| {
+                            if q == 0 {
+                                v
+                            } else if self.q == 0 && !q.is_power_of_two() {
+                                residue(v as i64, q)
+                            } else {
+                                v % q
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+            bases: vec![Image {
+                columns,
+                constraints: vec![],
+            }],
+        })
+    }
+    pub(crate) fn advance_with(
+        &mut self,
+        budget: usize,
+        proceed: &impl Fn() -> bool,
+    ) -> Option<CheckedCover> {
+        let n = self.n;
+        let q = self.q;
+        let modulus = if q == 0 { 1u128 << 64 } else { u128::from(q) };
+        let mut target: Vec<LiftBranch> = Vec::new();
+        let mut retained = 0usize;
+        for source in &self.branches {
+            if !proceed() {
+                return None;
+            }
+            let mut projected = source.form.image.columns.clone();
+            if source.bound != 0 {
+                for i in 0..n {
+                    if !proceed() {
+                        return None;
+                    }
+                    // All values in that coordinate are multiples of
+                    // this ideal divisor. Canonical physical bound
+                    // forces zero whenever the divisor reaches it.
+                    let d = projected
+                        .iter()
+                        .fold(modulus, |d, x| gcd(d, u128::from(x[i])));
+                    if d >= u128::from(source.bound) {
+                        for x in &mut projected {
+                            x[i] = 0
+                        }
+                    }
+                }
+                // On the actual positive physical interval, equality
+                // modulo any divisor at least the bound is exact.
+                // The lcm admits the bound itself; the word ring
+                // admits the smallest covering power of two.
+                let d = if q == 0 {
+                    source.bound.next_power_of_two()
+                } else {
+                    source.bound
+                };
+                let reps = row_classes(&projected, n, d, proceed)?;
+                for col in &mut projected {
+                    for i in 0..n {
+                        col[i] = col[reps[i]]
+                    }
+                }
+            }
+            for (bound, a) in &self.moves {
+                if !proceed() {
+                    return None;
+                }
+                let mut generated = Vec::with_capacity(projected.len());
+                for x in &projected {
+                    if !proceed() {
+                        return None;
+                    }
+                    generated.push(applied(a, x, n, q));
+                }
+                if *bound != 0 {
+                    let d = gcd(modulus, u128::from(*bound));
+                    // Equality of projected dot rows in the word
+                    // ring (or mod m under the no-wrap lcm) proves
+                    // exact equality of their physical outputs.
+                    let comparison = if q == 0 { 0 } else { *bound };
+                    let reps = row_classes(&generated, n, comparison, proceed)?;
+                    let zero: Vec<_> = (0..n)
+                        .map(|i| {
+                            generated.iter().all(|x| {
+                                if comparison == 0 {
+                                    x[i] == 0
+                                } else {
+                                    x[i] % comparison == 0
+                                }
+                            })
+                        })
+                        .collect();
+                    // Every physical output is fixed by copying its
+                    // representative, and by zeroing proven zeros.
+                    for col in &mut generated {
+                        for i in 0..n {
+                            col[i] = if zero[reps[i]] { 0 } else { col[reps[i]] };
+                        }
+                    }
+                    if d < modulus {
+                        for i in 0..n {
+                            if !proceed() {
+                                return None;
+                            }
+                            if reps[i] == i && !zero[i] {
+                                let v = (0..n)
+                                    .map(|j| if reps[j] == i { d as u64 } else { 0 })
+                                    .collect();
+                                generated.push(v);
+                            }
+                        }
+                    }
+                }
+                let form = BasisForm::compile_checked(&generated, n, q, proceed)?;
+                if !verified_lift_image(&form.image, n, q, proceed)
+                    || !generated
+                        .iter()
+                        .all(|x| proceed() && exact_reconstruct(&form, x, q))
+                {
+                    return None;
+                }
+                let candidate = LiftBranch {
+                    bound: *bound,
+                    form,
+                };
+                if lift_covered(&candidate, &target, q, proceed)? {
+                    continue;
+                }
+                // Discard only a fully witnessed inclusion, never a
+                // heuristic score or a partial algebraic preparation.
+                let mut i = 0;
+                while i < target.len() {
+                    if lift_contains(&candidate, &target[i], q, proceed)? {
+                        retained = retained.checked_sub(lift_branch_charge(&target[i])?)?;
+                        target.remove(i);
+                    } else {
+                        i += 1
+                    }
+                }
+                let next = retained.checked_add(lift_branch_charge(&candidate)?)?;
+                // The vector's high-water capacity survives removals.
+                // Account separately for old/new slot allocations.
+                let slots = target
+                    .capacity()
+                    .max(target.len().checked_add(1)?)
+                    .checked_mul(std::mem::size_of::<LiftBranch>() * 2)?;
+                if next.checked_add(slots)? > budget {
+                    return None;
+                }
+                target.try_reserve_exact(1).ok()?;
+                let actual_slots = target
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<LiftBranch>() * 2)?;
+                if next.checked_add(actual_slots)? > budget {
+                    return None;
+                }
+                target.push(candidate);
+                retained = next;
+            }
+        }
+        if target.is_empty() || !proceed() {
+            return None;
+        }
+        let mut fixed = true;
+        for source in &self.branches {
+            if !lift_covered(source, &target, q, proceed)? {
+                fixed = false;
+                break;
+            }
+        }
+        if fixed {
+            for t in &target {
+                if !lift_covered(t, &self.branches, q, proceed)? {
+                    fixed = false;
+                    break;
+                }
+            }
+        }
+        let earliest_depth = self.level.checked_add(self.offset)?.max(1);
+        let level = self.level.checked_add(1)?;
+        let images = target.iter().map(|b| b.form.image.clone()).collect();
+        let bounds = target.iter().map(|b| b.bound).collect();
+        if !proceed() {
+            return None;
+        }
+        self.level = level;
+        self.branches = target;
+        Some(CheckedCover {
+            rows: n,
+            cols: self.m,
+            q,
+            physical_bound: self.global_bound,
+            range_exclusion: self.range_exclusion,
+            earliest_depth,
+            fixed_span: fixed,
+            images,
+            branch_bounds: Some(bounds),
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WireBranch {
+    pub physical_bound: u64,
+    pub begin: u32,
+    pub count: u32,
+}
+pub(crate) struct WireCoverV3 {
+    pub modulus: u64,
+    pub rows: u32,
+    pub cols: u32,
+    pub images: Vec<WireBranch>,
+    pub constraints: Vec<WireConstraint>,
+    pub terms: Vec<WireTerm>,
+}
+impl CheckedCover {
+    // The native v3 ABI covers both uniform and label-specific receipts.
+    pub(crate) fn wire_v3(&self, depth: u64, budget: usize) -> Option<WireCoverV3> {
+        let images = self.at_depth(depth)?;
+        let nk = images
+            .iter()
+            .try_fold(0usize, |s, im| s.checked_add(im.constraints.len()))?;
+        let nt = images.iter().try_fold(0usize, |sum, im| {
+            im.constraints
+                .iter()
+                .try_fold(sum, |s, (_, f)| s.checked_add(f.len()))
+        })?;
+        u32::try_from(images.len()).ok()?;
+        u32::try_from(nk).ok()?;
+        u32::try_from(nt).ok()?;
+        let bytes = images
+            .len()
+            .checked_mul(std::mem::size_of::<WireBranch>())?
+            .checked_add(nk.checked_mul(std::mem::size_of::<WireConstraint>())?)?
+            .checked_add(nt.checked_mul(std::mem::size_of::<WireTerm>())?)?;
+        if bytes.checked_mul(2)? > budget {
+            return None;
+        }
+        let mut w = WireCoverV3 {
+            modulus: self.q,
+            rows: u32::try_from(self.rows).ok()?,
+            cols: u32::try_from(self.cols).ok()?,
+            images: vec![],
+            constraints: vec![],
+            terms: vec![],
+        };
+        w.images.try_reserve_exact(images.len()).ok()?;
+        w.constraints.try_reserve_exact(nk).ok()?;
+        w.terms.try_reserve_exact(nt).ok()?;
+        for (i, im) in images.iter().enumerate() {
+            let begin = w.constraints.len() as u32;
+            let bound = self
+                .branch_bounds
+                .as_ref()
+                .map_or(self.physical_bound, |b| b[i]);
+            for (d, form) in &im.constraints {
+                let tbegin = w.terms.len() as u32;
+                for &(row, coefficient) in form {
+                    w.terms.push(WireTerm {
+                        row: u32::try_from(row).ok()?,
+                        reserved: 0,
+                        coefficient,
+                    });
+                }
+                w.constraints.push(WireConstraint {
+                    divisor: *d,
+                    begin: tbegin,
+                    count: form.len() as u32,
+                });
+            }
+            w.images.push(WireBranch {
+                physical_bound: bound,
+                begin,
+                count: im.constraints.len() as u32,
+            });
+        }
+        Some(w)
+    }
+}
+
+#[cfg(test)]
+mod lift_tests {
+    use super::*;
+    fn member(c: &CheckedCover, x: &[i64], depth: u64) -> bool {
+        c.at_depth(depth)
+            .unwrap()
+            .iter()
+            .enumerate()
+            .any(|(i, im)| {
+                let bound = c.branch_bounds.as_ref().map_or(c.physical_bound, |b| b[i]);
+                (bound == 0 || x.iter().all(|&v| v >= 0 && (v as u64) < bound))
+                    && im.constraints.iter().all(|(d, terms)| {
+                        (0..c.cols).all(|col| {
+                            terms.iter().fold(0, |s, &(r, a)| {
+                                plus_prod(s, residue(x[r * c.cols + col], *d), a, *d)
+                            }) == 0
+                        })
+                    })
+            })
+    }
+    fn physical(a: &[i64], x: &[i64], n: usize, m: usize, q: u32) -> Vec<i64> {
+        (0..n)
+            .flat_map(|i| {
+                (0..m).map(move |j| {
+                    let value = (0..n).fold(0i64, |s, k| {
+                        s.wrapping_add(a[i * n + k].wrapping_mul(x[k * m + j]))
+                    });
+                    if q == 0 {
+                        value
+                    } else {
+                        value.rem_euclid(i64::from(q))
+                    }
+                })
+            })
+            .collect()
+    }
+    #[test]
+    fn coprime_shift_proves_all_dead_prefixes_and_range() {
+        let n = 32;
+        let a: Vec<i64> = (0..n)
+            .flat_map(|i| (0..n).map(move |j| i64::from(i == j + 1)))
+            .collect();
+        let mut root = vec![0; n];
+        root[0] = 1;
+        let mut v = LiftVerifier::new(n, 1, &root, &[(2, &a), (3, &a)]).unwrap();
+        assert!(v.common_fallback().is_none());
+        for k in 0..n {
+            let c = v.advance_with(usize::MAX, &|| true).unwrap();
+            for j in 0..=k {
+                let mut old = vec![0; n];
+                old[j] = 1;
+                assert!(!member(&c, &old, c.earliest_depth()));
+            }
+            if k + 1 < n {
+                let mut next = vec![0; n];
+                next[k + 1] = 1;
+                assert!(member(&c, &next, c.earliest_depth()));
+            }
+            let w = c.wire_v3(c.earliest_depth(), usize::MAX).unwrap();
+            assert_eq!(w.modulus, 6);
+            assert!(w
+                .images
+                .iter()
+                .all(|b| b.physical_bound == 2 || b.physical_bound == 3));
+        }
+        let mut v = LiftVerifier::new(1, 1, &[3], &[(3, &[1]), (4, &[2])]).unwrap();
+        let c = v.advance_with(usize::MAX, &|| true).unwrap();
+        assert!(!member(&c, &[3], 1));
+        assert!(member(&c, &[2], 1));
+        assert!(member(&c, &[1], 1));
+        assert!(c.wire(1, usize::MAX).is_none());
+        assert_eq!(std::mem::size_of::<WireBranch>(), 16);
+    }
+    #[test]
+    fn lifted_physical_word_oracle_and_budget_abort() {
+        let mut seed = 941u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for (qa, qb) in [
+            (2, 3),
+            (3, 4),
+            (4, 6),
+            (5, 7),
+            (0, 3),
+            (0, 4),
+            (6, 9),
+            (0, 0),
+            (2147483647, 2147483629),
+        ] {
+            for trial in 0..30 {
+                let a: Vec<_> = (0..4)
+                    .map(|_| {
+                        if trial % 2 == 0 {
+                            (random() % 9) as i64 - 4
+                        } else {
+                            random() as i64
+                        }
+                    })
+                    .collect();
+                let b: Vec<_> = (0..4)
+                    .map(|_| {
+                        if trial % 2 == 0 {
+                            (random() % 9) as i64 - 4
+                        } else {
+                            random() as i64
+                        }
+                    })
+                    .collect();
+                let root = vec![i64::MAX, i64::MIN, 13, -2];
+                let ops = [(qa, a.as_slice()), (qb, b.as_slice())];
+                let mut v = LiftVerifier::new(2, 2, &root, &ops).unwrap();
+                assert!(v.advance_with(0, &|| true).is_none());
+                assert_eq!(v.level, 0);
+                let mut states = vec![root];
+                for step in 1..=5 {
+                    states = states
+                        .iter()
+                        .flat_map(|x| ops.iter().map(|&(q, a)| physical(a, x, 2, 2, q)))
+                        .collect();
+                    let c = v.advance_with(usize::MAX, &|| true).unwrap();
+                    let targets = if c.earliest_depth() >= step as u64 {
+                        states
+                            .iter()
+                            .flat_map(|x| ops.iter().map(|&(q, a)| physical(a, x, 2, 2, q)))
+                            .collect::<Vec<_>>()
+                    } else {
+                        states.clone()
+                    };
+                    let depth = c.earliest_depth().max(step as u64 - 1);
+                    assert!(
+                        targets.iter().all(|x| member(&c, x, depth)),
+                        "{qa} {qb} {trial} {step}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn tied_physical_rows_survive_coprime_reduction() {
+        // A duplicates the physical output rows. Its modulo two
+        // correction is shared, not independent. D annihilates that
+        // equality modulo three even though the moduli are coprime.
+        let mut v =
+            LiftVerifier::new(2, 1, &[1, 0], &[(2, &[1, 0, 1, 0]), (3, &[1, -1, 1, -1])]).unwrap();
+        let c = v.advance_with(usize::MAX, &|| true).unwrap();
+        for a in 0..3 {
+            for b in 0..3 {
+                if a != b {
+                    assert!(!member(&c, &[a, b], 1))
+                }
+            }
+        }
+        let c = v.advance_with(usize::MAX, &|| true).unwrap();
+        // All physical rows remain equal, including signed coefficients.
+        assert!(!member(&c, &[0, 1], 1));
+    }
+    #[test]
+    fn fallback_common_reuses_certified_ring_without_raw_graph() {
+        let a = [0, 0, 1, 0];
+        let mut v = LiftVerifier::new(2, 1, &[1, 0], &[(6, &a), (9, &a)])
+            .unwrap()
+            .common_fallback()
+            .unwrap();
+        let c = v.advance_span().unwrap();
+        assert_eq!(c.shape(), (2, 1, 3));
+        assert!(member(&c, &[3, 8], 1));
+        let a = [0, i64::MAX, 1, 0];
+        let mut v = LiftVerifier::new(2, 1, &[1, 0], &[(6, &a), (10, &a)])
+            .unwrap()
+            .common_fallback()
+            .unwrap();
+        assert_eq!(v.advance_span().unwrap().shape(), (2, 1, 2));
     }
 }

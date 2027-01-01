@@ -250,6 +250,16 @@ static void membership_controls(){
     auto range_valid=[](uint32_t){return int64_t(2);};
     assert(mgbfs_future_membership_projected(range_only,3,range_valid)==MgbfsFutureMembership::Member);
     images[0].count=1;
+    // Coprime physical labels: a full [0,3) branch, plus even [0,4).
+    // The union excludes 3 although the global physical bound is 4.
+    MgbfsFutureBranch branches[]={{3,0,0},{4,0,1}};
+    MgbfsFutureConstraint even[]={{2,0,1}};
+    MgbfsFutureCoverV3 lift{12,1,1,2,1,1,branches,even,terms};
+    for(int64_t x=-1;x<=5;++x){
+        auto get=[&](uint32_t){return x;};
+        assert((mgbfs_future_membership_v3(lift,get)==MgbfsFutureMembership::Member)==
+               (x>=0&&x<3));
+    }
     // Word-ring constraint d=2^64: exact wrap of INT64_MIN+INT64_MIN.
     cover.modulus=0;constraints[0].divisor=0;
     auto word=[](uint32_t){return INT64_MIN;};

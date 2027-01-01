@@ -29,3 +29,7 @@ extern "C" int mgbfs_future_scan_pages(uint32_t state_bytes,MgbfsFutureCover cov
 // v2 distinguishes a common quotient ring from the physical domain.
 extern "C" int mgbfs_future_scan_pages_v2(uint32_t state_bytes,MgbfsFutureCover cover,
     uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t page_count,uint32_t* error,void* stream);
+
+// v3: branch-specific physical ranges with checked common-ring constraints.
+extern "C" int mgbfs_future_scan_pages_v3(uint32_t state_bytes,MgbfsFutureCoverV3 cover,
+    const MgbfsFuturePage* pages,uint32_t page_count,uint32_t* error,void* stream);
