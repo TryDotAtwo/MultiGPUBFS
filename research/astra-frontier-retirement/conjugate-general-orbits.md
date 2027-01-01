@@ -1,0 +1,19 @@
+# Root-compatible symmetry on arbitrary permutation orbits
+
+This revision extends the ordinary ConjugateLayers analytic candidate, rather than selecting a benchmark-specific algorithm. Prior implementation required distinct start symbols and transpositions generating the entire symmetric group. Neither assumption is needed for the distance quotient.
+
+Let g act by index permutation, let H be a certified subgroup of position permutations normalizing the directed generating set, and let r be the start word. Retain the subgroup H_r of position permutations p that preserve the equality partition of r, allowing permutations of the partition classes. Each p induces a bijection q_p of symbols determined by q_p(r_i)=r_{p(i)}. The root-compatible action is T_p(x)_i=q_p(x_{p^{-1}(i)}). It fixes r and conjugates each original transition into a transition in the same generator set. Hence H_r acts on the actual reachable set, not just on the ambient multiset domain. Distances are invariant and each quotient transition lifts from every member of its source orbit. At a representative, the stabilizer permutes labels, so one representative of each label orbit suffices for distance layers, never for counting labeled words. The size of a reached orbit is |H_r|/|Stab(x)|. The sum over a completed quotient layer is exactly its physical state count; decoding uses the same action. Exhaustion proves reachability without knowing the ambient orbit a priori.
+
+For the swap-generated components, the multinomial product is a rigorous lower bound on reachable states. The ambient multiset count is an upper bound. When equal, exact reachability cardinality is known. Divide the lower bound by the proved group-size bound before admission. For distinct symbols with a full symmetric domain retain the previous Burnside count; in all other cases use a lower bound, enforce actual table capacity, and only publish completed quotient BFS. The current group finder still needs a discrete anchored arc, so the n(n-1) cardinality bound is legitimate only under this unchanged assumption. A more general group finder must change the bound. If memory/time/limit bars the proof, return the ordinary fallback. No change to GPU kernels, nearest/window path semantics or user-selected options.
+
+## Evidence (remote cloud CPU, current checkout)
+
+- Actual ordinary open_session, a directed action with a proper eight-vertex orbit and no individual transpositions: exact layers [1,4,3], five representatives. Previous analytic selector on identical input returned None.
+- Actual ordinary open_session, distinct class values with repeated symbols on a 2×3 adjacency graph: exact layers [1,6,25,46,12], 28 representatives for 90 states, four automorphisms. Previous analytic selector returned None. An independent exact enumeration matched every restored layer.
+- A second repeated-symbol input: [1,7,9,3], ten representatives for 20 states; prior analytic selector returned None.
+- Exhaustively checked all unordered pairs of permutations of four positions, with three different seed equality patterns, against append-only exact layer sets whenever the compiler admitted the plan. All admitted cases agreed; checks include capacity refusal and generator order reversal.
+- Existing two global-conjugation tests passed unchanged. Evidence is CPU reference and ordinary analytic API execution, not a physical GPU speed comparison; the no-GPU baseline had no analytic plan, not a time measurement.
+
+## Next decisions
+
+Broaden the still-incomplete anchored-arc group finder via bounded individualization/refinement or certified subgroup construction. The current exact quotient needs only a subgroup, not a full automorphism group. Compare such a search against existing direct twin classes, certified coordinate methods, and the cost of native fallback. Do not equate symmetry cardinality with speed. Update the lower bound and proof budget when changing group-finder assumptions.

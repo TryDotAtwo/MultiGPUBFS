@@ -1,10 +1,10 @@
-"""Exact conjugation on permutations with a regular action on rooted arcs."""
+"""Exact root-stabilizing conjugation for permutation actions."""
 
 from collections import Counter
 from dataclasses import dataclass
 from math import factorial, prod
 
-from .structural_storage import LocalTable, ProofStorage
+from .structural_storage import LocalTable, ProofStorage, ProofUnavailable, optional_proof
 
 
 def _group(moves, tick):
@@ -103,6 +103,7 @@ class ConjugateLayers:
     group: tuple
     layers: tuple
     sizes: tuple
+    symbol_actions: tuple
 
     def layer_sizes(self):
         return self.sizes
@@ -110,47 +111,80 @@ class ConjugateLayers:
     def iter_layer_states(self, depth):
         if 0 <= depth < len(self.layers):
             for state in self.layers[depth]:
-                for row in sorted({_image(state, p, inv) for p, inv, _ in self.group}):
+                for row in sorted({_image(state, q, inv)
+                                   for (_, inv, _), q in zip(self.group, self.symbol_actions)}):
                     yield tuple(self.seed[j] for j in row)
 
     @classmethod
+    @optional_proof
     def compile(cls, seed, moves, limit, check):
-        from .permutation_coordinates import position_components
+        from .permutation_coordinates import multiset_domain, position_components
 
         tick = check if check is not None else lambda: None
-        if len(set(seed)) != len(seed):
+        if limit < 1 or not moves:
             return None
+        n = len(seed)
+        if n < 2:
+            return None
+
+        # Normalize symbols by their first position. A position automorphism
+        # is root-compatible exactly when it preserves this equality relation,
+        # not necessarily the individual symbol names. The induced label
+        # renaming then compensates the position permutation at the root.
+        representative = {}
+        root = tuple(representative.setdefault(x, i) for i, x in enumerate(seed))
+
         swaps = []
         for m in moves:
             tick()
             if sum(i != j for i, j in enumerate(m)) == 2:
                 swaps.append(m)
-        # This hypothesis gives the full symmetric domain for Burnside.
-        if not swaps or len(tuple(position_components(len(seed), swaps, check=tick))) != 1:
-            return None
-        n = len(seed)
-        domain = factorial(n)
-        # The image of the distinguished arc fixes the automorphism.
-        lower = (domain-1) // (n*(n-1)) + 1
+        # Connected transpositions certify the full multiset orbit. Without
+        # that hypothesis, only a lower bound follows from swap components.
+        # Neither the quotient nor the distance proof requires a full domain.
+        blocks = tuple(position_components(n, swaps, check=tick))
+        reachable_lower = prod(multiset_domain(Counter(seed[i] for i in block).values(), check=tick)
+                               for block in blocks)
+        domain_upper = multiset_domain(Counter(seed).values(), check=tick)
+        full_domain = reachable_lower == domain_upper
+
+        # The current group finder certifies a discrete anchored arc, so
+        # each valid automorphism is determined by its image of that arc.
+        lower = (reachable_lower-1) // (n*(n-1)) + 1
         if lower > limit:
             return None
         storage = ProofStorage(check)
         storage.fits(lower * storage.tuple_bytes(n))
-        group = _group(moves, tick)
+        position_group = _group(moves, tick)
+        storage.refresh()
+        compatible, symbol_actions = [], []
+        for p, inv, pi in position_group:
+            tick()
+            q = tuple(root[p[i]] for i in range(n))
+            if all(q[root[i]] == root[p[i]] for i in range(n)):
+                storage.retain(storage.tuple_bytes(n) + 2*storage.pointer)
+                compatible.append((p, inv, pi))
+                symbol_actions.append(q)
+        group, symbol_actions = tuple(compatible), tuple(symbol_actions)
         if len(group) < 2:
             return None
-        total = sum(_centralizer(p) for p, _, _ in group) // len(group)
-        if total > limit:
+
+        # Orbit-stabilizer gives a lower bound even if the orbit is unknown.
+        # For the distinct, full symmetric domain Burnside gives exact size.
+        lower = (reachable_lower-1) // len(group) + 1
+        total = (sum(_centralizer(p) for p, _, _ in group) // len(group)
+                 if full_domain and len(representative) == n else None)
+        if lower > limit or total is not None and total > limit:
             return None
-        table = LocalTable(check, total=total)
-        table.storage.fits(total * storage.tuple_bytes(n))
-        root = tuple(range(n))
+        table = LocalTable(check, total=total if total is not None else lower)
+        table.storage.fits((total if total is not None else lower) * storage.tuple_bytes(n))
         layers, sizes, seen = [(root,)], [], {root}
         while True:
             following, count = [], 0
             for state in layers[-1]:
                 tick()
-                stabilizer = [pi for p, inv, pi in group if _image(state, p, inv) == state]
+                stabilizer = [pi for (_, inv, pi), q in zip(group, symbol_actions)
+                              if _image(state, q, inv) == state]
                 count += len(group) // len(stabilizer)
                 covered = set()
                 for i, m in enumerate(moves):
@@ -159,8 +193,11 @@ class ConjugateLayers:
                     tick()
                     covered.update(pi[i] for pi in stabilizer)
                     child = tuple(state[j] for j in m)
-                    child = min(_image(child, p, inv) for p, inv, _ in group)
+                    child = min(_image(child, q, inv)
+                                for (_, inv, _), q in zip(group, symbol_actions))
                     if child not in seen:
+                        if len(seen) >= limit:
+                            raise ProofUnavailable("CONJUGATE_QUOTIENT_TABLE_FULL")
                         table.add(child)
                         seen.add(child)
                         following.append(child)
@@ -169,6 +206,10 @@ class ConjugateLayers:
             if not following:
                 break
             layers.append(tuple(following))
-        if len(seen) != total or sum(sizes) != domain:
+        # The exact reachability certificate is completion of quotient BFS,
+        # not equality with the possibly much larger ambient multiset domain.
+        if (total is not None and len(seen) != total
+                or not reachable_lower <= sum(sizes) <= domain_upper
+                or full_domain and sum(sizes) != domain_upper):
             raise RuntimeError("CONJUGATE_ORBIT_MISMATCH")
-        return cls(seed, group, tuple(layers), tuple(sizes))
+        return cls(seed, group, tuple(layers), tuple(sizes), symbol_actions)
