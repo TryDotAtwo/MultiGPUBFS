@@ -102,14 +102,14 @@ def compile_lifted_tuple_grade(sizes,moves,storage,*,lease,receipt=None):
     A refusal is not a theorem of nonexistence; receipt period=1 after a
     completed lift is the actual obstruction.
     """
-    if type(lease) is not int or lease<0:raise ValueError("LIFTED_GRADE_LEASE")
+    if lease is not None and (type(lease) is not int or lease<0):raise ValueError("LIFTED_GRADE_LEASE")
     sizes=tuple(sizes);moves=tuple(tuple(m) for m in moves)
     if not sizes or any(type(s) is not int or s<=0 for s in sizes) or not moves:return None
     work=0;status="DEFERRED";period=None;modulus=None;proof_receipt={}
     def add(n):
         nonlocal work
         storage.check()
-        if work+n>lease:raise ProofUnavailable("LIFTED_GRADE_WORK_LEASE")
+        if lease is not None and work+n>lease:raise ProofUnavailable("LIFTED_GRADE_WORK_LEASE")
         work+=n
     def retain(value):
         storage.retain(getsizeof(value))
@@ -162,7 +162,7 @@ def compile_lifted_tuple_grade(sizes,moves,storage,*,lease,receipt=None):
         # Rows need only their lengths; range keeps the phase payload
         # separate from the explicit permutation map.
         cert=compile_tuple_orbit(tuple(range(len(v)) for v in values)+(range(M),),lifted,storage,
-                               lease=lease-work,receipt=proof_receipt)
+                               lease=None if lease is None else lease-work,receipt=proof_receipt)
         work+=proof_receipt.get("work",0)
         if cert is None:return None
         # Last conditional orbit is precisely the phase subgroup in the
@@ -235,7 +235,7 @@ class GradedDigitMachine:
     def native_payload(self):
         """Flat device-ready arrays; no graph-sized lookup tables."""
         g=self.grade;radices=g.radices
-        if g.domain>=2**64 or g.period>=2**32 or len(radices)>63:return None
+        if g.domain>=2**64 or g.period>=2**32 or not 1<=g.history<2**32-1 or len(radices)>63:return None
         if any(r>=2**32 for r in radices) or len(self.levels)>=2**32 or len(self.edges)>=2**32:return None
         phase_offsets=[0]
         for r in radices:phase_offsets.append(phase_offsets[-1]+r)
@@ -259,12 +259,12 @@ def compile_graded_digit_machine(grade,storage,*,lease,receipt=None):
     """
     from .factor_stabilizers import TupleOrbitCertificate
     from .schreier_digits import SchreierDigits,DigitCarries
-    if type(lease) is not int or lease<0:raise ValueError("GRADED_DIGIT_LEASE")
+    if lease is not None and (type(lease) is not int or lease<0):raise ValueError("GRADED_DIGIT_LEASE")
     work=0;status="DEFERRED"
     def add(n):
         nonlocal work
         storage.check()
-        if work+n>lease:raise ProofUnavailable("GRADED_DIGIT_WORK_LEASE")
+        if lease is not None and work+n>lease:raise ProofUnavailable("GRADED_DIGIT_WORK_LEASE")
         work+=n
     try:
         cert=grade.certificate
@@ -354,6 +354,41 @@ class PermutationGradeChart:
         return self.decode(tuple(reversed(digits)))
 
 
+    def decoder_payload(self):
+        g=self.grade;c=g.certificate
+        return dict(source_digest=self.source_digest,start=self.start,components=self.components,
+                    omitted=self.omitted,factors=self.factors,subsets=self.subsets,
+                    local_values=g.local_values,digit_values=g.digit_values,
+                    forward=tuple(tuple(c.forwards[i][x][:-1] for x in values)
+                                  for i,values in enumerate(g.digit_values)),maps=c.maps)
+
+
+def decode_lifted_ordinal(decoder,ordinal):
+    values=decoder["digit_values"];digits=[]
+    for row in reversed(values):
+        ordinal,d=divmod(ordinal,len(row));digits.append(d)
+    if ordinal:raise ValueError("LIFTED_GRADE_ORDINAL")
+    tail=()
+    for i,d in enumerate(digits):
+        k=len(digits)-1-i;x=values[k][d];fwd=decoder["forward"][k][d]
+        tail=(x,)+tuple(decoder["maps"][j][v] for j,v in zip(fwd,tail))
+    local=tuple(values[v] for values,v in zip(decoder["local_values"],tail))
+    state=list(decoder["start"])
+    for comp,token in zip(decoder["components"],decoder["omitted"]):
+        for p in comp:state[p]=token
+    for (positions,token),catalog,code in zip(decoder["factors"],decoder["subsets"],local):
+        for i in catalog[code]:state[positions[i]]=token
+    return state
+
+
+def machine_witnesses(machine):
+    g=machine.grade;actual={row:i for i,row in enumerate(g.moves)};out=[]
+    for i,bound in enumerate(g.return_bounds):
+        if bound==1 and g.inverse_moves[i] in actual:out.extend((1,actual[g.inverse_moves[i]]))
+        else:out.extend((0,bound))
+    return tuple(out)
+
+
 @optional_proof
 def compile_permutation_grade(graph,storage,*,lease,receipt=None):
     """Use occupancies of actual symbols in position components.
@@ -367,13 +402,13 @@ def compile_permutation_grade(graph,storage,*,lease,receipt=None):
     from math import comb
     from .permutation_coordinates import position_components,_inverse_sources
     if graph.action_kind!="permutation":return None
-    if type(lease) is not int or lease<0:raise ValueError("PERMUTATION_GRADE_LEASE")
+    if lease is not None and (type(lease) is not int or lease<0):raise ValueError("PERMUTATION_GRADE_LEASE")
     start=tuple(graph.start);rows=graph.action["generators"];check=storage.check
     work=0;status="DEFERRED";inner={}
     def add(n):
         nonlocal work
         check()
-        if work+n>lease:raise ProofUnavailable("PERMUTATION_GRADE_WORK_LEASE")
+        if lease is not None and work+n>lease:raise ProofUnavailable("PERMUTATION_GRADE_WORK_LEASE")
         work+=n
     try:
         add(len(start)*len(rows))
@@ -407,7 +442,7 @@ def compile_permutation_grade(graph,storage,*,lease,receipt=None):
         if not factors:status="TRIVIAL_ROOT_ORBIT";return None
         storage.refresh()
         grade=compile_lifted_tuple_grade(tuple(map(len,catalogs)),tuple(zip(*factor_moves)),storage,
-                                    lease=lease-work,receipt=inner)
+                                    lease=None if lease is None else lease-work,receipt=inner)
         work+=inner.get("work",0)
         if grade is None:
             status=inner.get("status","DEFERRED");return None

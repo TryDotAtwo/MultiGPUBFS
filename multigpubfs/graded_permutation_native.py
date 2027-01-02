@@ -7,8 +7,9 @@ import time
 def native_call(request, library, result_type, cancel_type, terminal_capacity, layer_capacity):
     ternary = bool(request.get("ternary_permutation") or request.get("probe_ternary_peers") or request.get("probe_ternary_modes"))
     affine=bool(request.get("graded_affine"))
+    lifted=bool(request.get("lifted_tuple_grade"))
     rolling=bool(request.get("rolling_graded"))
-    prefix="mgbfs_rolling_graded_affine" if rolling and affine else "mgbfs_rolling_graded_permutation" if rolling else "mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
+    prefix="mgbfs_lifted_tuple_grade" if lifted else "mgbfs_rolling_graded_affine" if rolling and affine else "mgbfs_rolling_graded_permutation" if rolling else "mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
     mark_fn=getattr(library,prefix+"_pull_v1",None)
     function=getattr(library,prefix+"_traverse_v1",None)
     if mark_fn is None or function is None or mark_fn()!=1:
@@ -34,7 +35,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         return {"atomic_peer_access":[list(map(bool,matrix[i*world:(i+1)*world])) for i in range(world)]}
     n=request["n"];rows=request["rotation_moves"];world=len(request["devices"])
     devices=(u32*world)(*request["devices"]);ends=(u64*world)(*request["owner_word_ends"])
-    moves=(u32*(len(rows)*n*(n+1) if affine else len(rows)*n))(*(v for row in rows for v in row))
+    moves=None if lifted else (u32*(len(rows)*n*(n+1) if affine else len(rows)*n))(*(v for row in rows for v in row))
     layers=(u64*request.get("pilot_layers",layer_capacity))()
     previous,terminal=(u64*terminal_capacity)(),(u64*terminal_capacity)()
     allocated=(u64*world)()
@@ -197,7 +198,15 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 graded_args.extend([(u64*world)(*request["graded_push_auxiliary"]),graded_aux,compact_rows])
     if rolling:
         graded_types.append(u32);graded_args.append(request["rolling_history"])
-    if affine:
+    if lifted:
+        program=request["lifted_program"];suffix=request["lifted_suffix"];witnesses=request["lifted_witnesses"]
+        initial_types=[u32,u32,u32,u32,u32,u32,u64,ct.POINTER(u32),u64,ct.POINTER(u64),u64,
+                       ct.POINTER(u64),u64,u64,u64]
+        initial_args=[request["lifted_period"],n,request["lifted_labels"],request["lifted_states"],
+            request["lifted_edges"],request["lifted_phases"],request["rank_domain"],
+            (u32*len(program))(*program),len(program),(u64*len(suffix))(*suffix),len(suffix),
+            (u64*len(witnesses))(*witnesses),len(witnesses),request["lifted_return_work"],request["lifted_return_nodes"]]
+    elif affine:
         initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u64 if rolling else u32)]
         initial_args=[request["affine_modulus"],request["affine_period"],n,
             (u32*n)(*request["affine_divisors"]),(u32*n)(*request["affine_coefficients"]),
@@ -222,7 +231,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     if code:
         message=error.value.decode(errors="replace")
         if ("out of memory" in message.lower() or "peer access" in message.lower() or "peer atomics" in message.lower() or
-                message.startswith(("cudaDeviceEnablePeerAccess","graded pull warp geometry","ternary pull warp geometry"))):
+                message.startswith(("lifted return proof deferred","cudaDeviceEnablePeerAccess","graded pull warp geometry","ternary pull warp geometry"))):
             return {"unavailable":message}
         raise RuntimeError(f"GRADED_PERMUTATION_NATIVE_FAILURE {code}: {message}")
     if result.layer_count>len(layers):raise RuntimeError("GRADED_PERMUTATION_INVALID_LAYER_COUNT")
@@ -297,7 +306,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
                 ternary_dihedral_local_generators=actual_local.value if dihedral else None,
-                graded_permutation=not ternary and not affine,rolling_history=request["rolling_history"] if rolling else None,graded_affine=affine,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
+                graded_permutation=not ternary and not affine and not lifted,lifted_tuple_grade=lifted,rolling_history=request["rolling_history"] if rolling else None,graded_affine=affine,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
                 wall_ns=result.wall_ns,frontier_peak_bytes=result.frontier_peak_bytes,
                 previous_ids=ids(previous,result.penultimate_count),terminal_ids=ids(terminal,result.terminal_count),
                 sent_bytes=result.sent_bytes,sent_messages=result.sent_messages,

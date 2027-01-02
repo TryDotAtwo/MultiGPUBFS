@@ -416,6 +416,7 @@ fn key_info() -> serde_json::Value {
         ("dihedral_frontier_v2", Value::from(mgbfs_runtime::segmented_strategy::dihedral_frontier_abi_ready())),
         ("graded_permutation_pull_v1", Value::from(mgbfs_runtime::segmented_strategy::graded_permutation_pull_abi_ready())),
         ("rolling_graded_permutation_pull_v1", Value::from(mgbfs_runtime::segmented_strategy::rolling_graded_permutation_pull_abi_ready())),
+        ("lifted_tuple_grade_pull_v1", Value::from(mgbfs_runtime::segmented_strategy::lifted_tuple_grade_pull_abi_ready())),
         ("rolling_graded_affine_pull_v1", Value::from(mgbfs_runtime::segmented_strategy::rolling_graded_affine_pull_abi_ready())),
         ("graded_permutation_push_metadata_bytes", Value::from(mgbfs_runtime::segmented_strategy::graded_permutation_push_metadata_bytes())),
         ("graded_permutation_compact_push_metadata_bytes", Value::from(mgbfs_runtime::segmented_strategy::graded_permutation_compact_push_metadata_bytes())),

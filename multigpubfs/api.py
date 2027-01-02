@@ -2437,7 +2437,10 @@ class BfsSession:
                             )
                     if (prepare_registry_recovery or candidate is not None or orbit is not None or rotations or graded_structural
                             or automatic and (preset == "maxmemory" or len(configurations) > 1 or geometry_arms)
-                            or "hash_index_mapped" in configurations):
+                            or "hash_index_mapped" in configurations
+                            or (automatic and self._tune=="auto" and not save_all_states and candidate is None
+                                and graph.action_kind=="permutation" and capabilities.get("lifted_tuple_grade_pull_v1") is True
+                                and not explicit_frontier_environment(env))):
                         if probe_inventory is None:
                             probe_inventory = _cold_profile_inventory(load_inventory())
                         owner_evidence = None
@@ -2594,6 +2597,11 @@ class BfsSession:
                                         rolling=rolling_graded_permutation_capacity_request(graph,max_seconds,
                                             capabilities,env,devices,load_inventory(),reachable=graded_reachable,deadline=phase_limit)
                                         if rolling is not None:orbit_requests["rolling_graded_permutation_dense"]=rolling
+                                        else:
+                                            from ._topspin import lifted_tuple_grade_capacity_request
+                                            lifted=lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,
+                                                devices,load_inventory(),deadline=phase_limit)
+                                            if lifted is not None:orbit_requests["lifted_tuple_grade_dense"]=lifted
                         # Dihedral frontiers passed their own live ABI/memory admission;
                         # rotation descriptors still require execution comparison.
                         admitted.update({key: True for key in orbit_requests if key not in rotations})
@@ -3431,10 +3439,11 @@ class BfsSession:
                                  or capabilities.get("ternary_permutation_pull_v1") is True
                                  or capabilities.get("graded_affine_pull_v1") is True
                                  or capabilities.get("rolling_graded_permutation_pull_v1") is True
-                                 or capabilities.get("rolling_graded_affine_pull_v1") is True)):
+                                 or capabilities.get("rolling_graded_affine_pull_v1") is True
+                                 or capabilities.get("lifted_tuple_grade_pull_v1") is True)):
                         from .capacity_recovery import late_low_bit_recovery
                         from ._topspin import (graded_permutation_capacity_request,
-                                              ternary_permutation_capacity_request,graded_affine_capacity_request,rolling_graded_permutation_capacity_request,
+                                              ternary_permutation_capacity_request,graded_affine_capacity_request,rolling_graded_permutation_capacity_request,lifted_tuple_grade_capacity_request,
                                               traverse as low_bit_traverse)
                         def offer_low_bit():
                             try:
@@ -3455,7 +3464,10 @@ class BfsSession:
                                     if candidate is not None:return candidate["orbit_kind"]+"_dense",candidate
                                     candidate=rolling_graded_permutation_capacity_request(graph,None,capabilities,env,
                                         devices,live,reachable=graded_reachable,deadline=end,witnessed_capacity_stop=True)
-                                    return ("rolling_graded_permutation_dense",candidate) if candidate is not None else None
+                                    if candidate is not None:return "rolling_graded_permutation_dense",candidate
+                                    candidate=lifted_tuple_grade_capacity_request(graph,None,capabilities,env,devices,live,
+                                        deadline=end,witnessed_capacity_stop=True)
+                                    return ("lifted_tuple_grade_dense",candidate) if candidate is not None else None
                             except (ProfileBudgetExpired,subprocess.TimeoutExpired):
                                 return None
                         def launch_low_bit(request,target):

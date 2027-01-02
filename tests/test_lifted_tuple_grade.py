@@ -164,3 +164,112 @@ def test_large_correlated_permutation_grade_without_global_enumeration():
         for label,row in enumerate(rows):
             target=tuple(state[i] for i in row)
             assert machine.predecessor(chart.encode(target),label)==digits
+
+
+def test_symbolic_machine_return_witnesses_are_exact():
+    from multigpubfs.graded_digit_return import verify_machine_returns
+    from multigpubfs.lifted_tuple_grade import compile_graded_digit_machine
+    rng=Random(37041);controls=0
+    for _ in range(80):
+        sizes=tuple(rng.randrange(2,7) for _ in range(rng.randrange(1,5)))
+        moves=[tuple(tuple(rng.sample(range(s),s)) for s in sizes) for _ in range(rng.randrange(1,4))]
+        grade=compile_lifted_tuple_grade(sizes,moves,ProofStorage(lambda:None),lease=10**7)
+        if grade is None:continue
+        machine=compile_graded_digit_machine(grade,ProofStorage(lambda:None),lease=10**7)
+        r={}
+        assert verify_machine_returns(machine,ProofStorage(lambda:None),lease=10**7,receipt=r) is True
+        assert r["status"]=="CERTIFIED"
+        controls+=1
+    assert controls>10
+
+
+def _small_grade_graph():
+    from multigpubfs import GraphDefinition
+    return GraphDefinition.permutation([[1,2,0,3],[3,0,2,1]],[17,-2,8,13])
+
+
+def test_lifted_normal_capacity_plan_and_physical_decode():
+    from multigpubfs import _topspin
+    from time import monotonic
+    graph=_small_grade_graph();caps={"lifted_tuple_grade_pull_v1":True};inv=[dict(free_bytes=1<<30)]
+    assert _topspin.lifted_tuple_grade_capacity_request(graph,None,caps,{},[0],inv,deadline=None,
+                                                       witnessed_capacity_stop=True) is None
+    assert _topspin.lifted_tuple_grade_capacity_request(graph,None,caps,{},[0],inv,deadline=monotonic()+10) is None
+    r=_topspin.lifted_tuple_grade_capacity_request(graph,None,caps,{},[0],inv,deadline=monotonic()+10,
+                                                witnessed_capacity_stop=True)
+    assert r and r["rank_domain"]==12 and r["lifted_period"]==3 and r["rolling_history"]==1
+    assert r["rotation_full_domain"] and r["orbit_reachable_states"]==12
+    exact=set(tuple(v) for layer in graph.exact_layers(12) for v in layer)
+    restored=_topspin._decode_ids(list(range(12)),12,graph.start,r["rank_layout"],12,r)
+    assert set(map(tuple,restored))==exact
+    plan=r["graded_plan"];arena=4*r["lifted_period"]*plan["owner_word_ends"][0]
+    receipt=dict(lifted_tuple_grade=True,rolling_history=1,frontier_peak_bytes=arena,
+                 allocated_bytes=list(plan["allocation_bytes"]))
+    assert _topspin._observed_allocation(r,receipt,1)["bits"]==1
+    assert _topspin.lifted_tuple_grade_capacity_request(graph,None,caps,{"MGBFS_ORBIT_BITS":"2"},[0],inv,
+                                                       deadline=monotonic()+10,witnessed_capacity_stop=True) is None
+
+
+def test_initial_capacity_on_large_proved_orbit():
+    from multigpubfs import GraphDefinition,_topspin
+    from time import monotonic
+    blocks=10;n=4*blocks;rows=[]
+    for b in range(blocks):
+        for action in ([1,2,0,3],[3,0,2,1]):
+            row=list(range(n));row[4*b:4*b+4]=[4*b+x for x in action];rows.append(row)
+    graph=GraphDefinition.permutation(rows,list(range(n)))
+    cap={"lifted_tuple_grade_pull_v1":True};inv=[dict(free_bytes=8<<30)]
+    r=_topspin.lifted_tuple_grade_capacity_request(graph,None,cap,{},[0],inv,deadline=monotonic()+20)
+    assert r and r["rank_domain"]==12**blocks and r["graded_plan"]["guarded_bytes"][0]<=8<<30
+    assert r["graded_plan"]["bits_per_state"]==1 and r["lifted_period"]==3
+
+
+def test_actual_native_lifted_positive_return_receipt():
+    import os,ctypes as ct,pytest
+    from pathlib import Path
+    from time import monotonic
+    from multigpubfs import _topspin
+    path=Path(os.environ.get("MGBFS_CUDA_LIB_DIR",""))/"libmgbfs_cuda.so"
+    if not path.is_file():pytest.skip("native build absent")
+    lib=ct.CDLL(str(path))
+    if not hasattr(lib,"mgbfs_lifted_tuple_grade_pull_v1"):pytest.skip("lifted ABI absent")
+    assert lib.mgbfs_lifted_tuple_grade_pull_v1()==1
+    graph=_small_grade_graph();caps={"lifted_tuple_grade_pull_v1":True};inv=[dict(free_bytes=1<<30)]
+    r=_topspin.lifted_tuple_grade_capacity_request(graph,None,caps,{},[0],inv,deadline=monotonic()+10,
+                                                witnessed_capacity_stop=True)
+    r.update(library=str(path),devices=[2**32-1])
+    with pytest.raises(RuntimeError,match="cudaGetDevice|invalid graded pull device"):
+        _topspin._native_call(r)
+    with pytest.raises(RuntimeError,match="invalid lifted positive return witness"):
+        _topspin._native_call(dict(r,lifted_witnesses=(0,1,0,2)))
+    with pytest.raises(RuntimeError,match="invalid lifted program geometry"):
+        _topspin._native_call(dict(r,lifted_program=r["lifted_program"][:-1]))
+    assert _topspin._native_call(dict(r,lifted_return_work=0))["unavailable"]=="lifted return proof deferred"
+
+
+def test_lifted_report_uses_verified_original_state_samples(monkeypatch,tmp_path):
+    from multigpubfs import _topspin
+    from time import monotonic
+    graph=_small_grade_graph();caps={"lifted_tuple_grade_pull_v1":True};inv=[dict(free_bytes=1<<30)]
+    r=_topspin.lifted_tuple_grade_capacity_request(graph,None,caps,{},[0],inv,deadline=monotonic()+10,
+                                                witnessed_capacity_stop=True)
+    exact=graph.exact_layers(12)
+    from multigpubfs.lifted_tuple_grade import decode_lifted_ordinal
+    ordinal={tuple(decode_lifted_ordinal(r["lifted_decoder"],i)):i for i in range(12)}
+    result=dict(lifted_tuple_grade=True,rolling_history=1,
+                frontier_peak_bytes=12,allocated_bytes=list(r["graded_plan"]["allocation_bytes"]),
+                sampled_used_bytes=list(r["graded_plan"]["allocation_bytes"]),
+                layers=list(map(len,exact)),states=12,status=0,wall_ns=100,
+                previous_ids=[ordinal[tuple(x)] for x in exact[-2]],
+                terminal_ids=[ordinal[tuple(x)] for x in exact[-1]],sent_bytes=0,sent_messages=0,peer_bytes=None)
+    def invoke(request,*args):
+        assert "lifted_decoder" not in request
+        return result
+    monkeypatch.setattr(_topspin,"_frontier_dependency",lambda *a:({"cuda_library_sha256":"mock"},"mock"))
+    monkeypatch.setattr(_topspin,"_invoke",invoke)
+    report=_topspin.traverse(graph,tmp_path/"out","mock",{},[0],r)
+    assert report["backend"]=="lifted_tuple_grade_dense_frontier"
+    assert report["lifted_period"]==3 and report["orbit_storage_bits_per_state"]==1
+    import json
+    states=json.loads((tmp_path/"out"/"states.json").read_text())
+    assert set(map(tuple,states["current"]))==set(map(tuple,exact[-1]))

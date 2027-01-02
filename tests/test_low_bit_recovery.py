@@ -62,9 +62,9 @@ def test_layer_count_limit_is_not_a_memory_witness(tmp_path):
     result,execution,done=late_low_bit_recovery(output,record,selection(),nope,nope,deadline=None)
     assert not done and result is record
 
-@pytest.mark.parametrize("kind",["permutation","affine","rolling","rolling_affine"])
+@pytest.mark.parametrize("kind",["permutation","affine","rolling","rolling_affine","lifted"])
 def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,tmp_path,kind):
-    affine=kind=="affine";rolling=kind in ("rolling","rolling_affine")
+    affine=kind=="affine";rolling=kind in ("rolling","rolling_affine","lifted")
     import json
     import multigpubfs.api as api
     from multigpubfs import GraphDefinition,open_session,_topspin,distributed_launch,memory_admission,profile_selection
@@ -73,6 +73,9 @@ def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,
     if affine:
         q=5;g=GraphDefinition.matrix(3,1,[([1,0,1,0,1,1,0,0,1],q),([1,0,1,1,1,0,0,0,1],q)],[0,0,1])
         flag="graded_affine";domain=25
+    elif kind=="lifted":
+        g=GraphDefinition.permutation([[1,2,0,3],[3,0,2,1]],list(range(4)))
+        flag="lifted_tuple_grade";domain=12
     elif kind=="rolling_affine":
         q=4;g=GraphDefinition.matrix(3,1,[([1,0,1,1,1,0,0,0,1],q),([1,0,1,1,1,1,0,0,1],q)],[0,0,1])
         flag="rolling_graded_affine";domain=16
@@ -116,7 +119,7 @@ def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,
     def lowbit(actual,output,native,env,devices,request):
         assert request["rank_domain"]==domain
         if rolling:
-            assert request["rolling_graded"] and request["rolling_history"]==2
+            assert request["rolling_graded"] and request["rolling_history"]==(1 if kind=="lifted" else 2)
             assert "graded_push_core" not in request
         else:
             assert request[flag]

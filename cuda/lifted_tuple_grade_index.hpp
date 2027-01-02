@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include <stdexcept>
 #ifdef __CUDACC__
 #define LIFTED_HD __host__ __device__
 #else
@@ -57,7 +58,8 @@ LIFTED_HD inline uint64_t predecessor_rank(const Chart& c,const uint32_t* digits
 // Validate the finite transducer and arithmetic layout independently.
 // Source-to-chart equivalence and positive return witnesses are separate
 // host algebraic proofs; this function does not claim them from a table.
-inline bool validate(const Chart& c){
+inline bool validate(const Chart& c,bool (*stop)(void*)=nullptr,void* context=nullptr){
+    auto check=[&](){if(stop&&stop(context))throw std::runtime_error("lifted return proof deferred");};
     if(c.n==0||c.n>max_digits||c.m<2||!c.labels||!c.states||!c.domain||!c.class_size||
        !c.radices||!c.phase_offsets||!c.phases||!c.starts||!c.offsets||
        !c.levels||!c.shifts||!c.edges||!c.suffix)return false;
@@ -65,7 +67,7 @@ inline bool validate(const Chart& c){
        c.offsets[0]!=0||c.shifts[0]!=0)return false;
     uint64_t D=1,off=0;
     for(unsigned i=0;i<c.n;++i){
-        auto r=c.radices[i];
+        check();auto r=c.radices[i];
         if(!r||D>UINT64_MAX/r||off+r>c.phase_count)return false;
         D*=r;off+=r;
         if(c.phase_offsets[i+1]!=off||phase(c,i,0)!=0)return false;
@@ -77,7 +79,7 @@ inline bool validate(const Chart& c){
     for(unsigned k=c.n;k;--k){
         unsigned i=k-1;suffix_domain*=c.radices[i];
         for(unsigned g=0;g<c.m;++g){
-            uint64_t count=0;
+            check();uint64_t count=0;
             for(unsigned d=0;d<c.radices[i];++d){
                 auto n=suffix(c,i+1,sub(g,phase(c,i,d),c.m));
                 if(n>suffix_domain-count)return false;count+=n;
@@ -88,7 +90,7 @@ inline bool validate(const Chart& c){
     for(unsigned g=0;g<c.m;++g)if(suffix(c,0,g)!=c.class_size)return false;
     off=0;
     for(unsigned s=1;s<c.states;++s){
-        auto i=c.levels[s],shift=c.shifts[s];
+        check();auto i=c.levels[s],shift=c.shifts[s];
         if(i>=c.n||shift>=c.m||c.offsets[s]!=off)return false;
         auto r=c.radices[i];if(off+r>c.edges_count)return false;
         std::vector<uint8_t> seen(r);

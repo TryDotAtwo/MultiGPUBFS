@@ -67,11 +67,10 @@ does not establish those facts.
 A finite proof lease and actual host memory can decline the
 proposal; this is not a proof that no grade or compact transducer
 exists. A completed lift with m=1 proves this cyclic grading is
-impossible on the actual rooted orbit. The current revision
-provides the independently verified proof, source chart,
-transducer and portable index. It is not yet an admitted GPU BFS
-backend or a measured acceleration. It does not change the
-current selector or fallback behavior.
+impossible on the actual rooted orbit. The current revision integrates the exact source chart and inverse
+transducer into a native CUDA count-only capacity arm. Ordinary
+admitted exact plans remain ahead of it. No archive or explicit
+memory override changes. No physical GPU throughput is claimed.
 
 ## Reproducible controls
 
@@ -85,3 +84,53 @@ host-side mathematical/representation result, not a traversal
 or a GPU throughput result. The same construction is general,
 and different label choices on the same components can instead
 give maximal period one.
+
+
+## Native rolling grade pull and admission
+
+The available positive return lengths are obtained from the actual
+local action orders or actual inverse labels. A second symbolic
+checker composes the compiled digit transducer itself: canonical
+residual rows are interned and finite powers are composed by repeated
+squaring, with no enumeration of all digit words. The same independent
+verification is performed by native host code before device allocation,
+bounded by the exact node/work receipt from the host proof and the
+existing cancellation deadline. An identity power or offered inverse
+composition certifies the positive return bound on the entire chart.
+The maximum retained history is J=floor((K+1)/m). The exact radix
+geometry packs floor(log base (J+1) of 2^32) digits per word (computed
+by integer multiplication). For J=1 the capacity is one bit/state
+before per-plane alignment; for J>1 use the exact larger radix.
+
+Each rank owns disjoint words in each grade plane. The source and
+target grades are different, so one full warp can replace a target
+word while reading an immutable source plane on a directly readable
+peer. A nonzero digit blocks discovery and is retired only when its
+cyclic age is reused. The kernel computes the predecessor in the
+previous grade directly with the verified inverse digit machine and
+uses a packed source membership test. Terminal samples return exact
+raw physical digit ordinals restored through the verified source
+decoder, which remains on the host.
+
+The owner planner charges all native program words and suffix counts,
+counter and sample storage, plus existing context headroom. The
+ordinary selector considers this capacity arm only when other exact
+arms refuse, and the full-domain two-bit floor exceeds aggregate
+memory; after an actual unbounded ordinary capacity stop, an exact
+private restart can be accepted only if it preserves and extends the
+old prefix. The optional proof shares the existing finite selection
+deadline and live host memory, rather than an added guessed work
+threshold. Direct peer access is checked independently. Finite
+production uses the cooperative chunk deadline; no speculative
+speedup is assumed.
+
+On the graph of ten independent four-position components with the
+same actual directed labels, the compiler proves 12^10=61,917,364,224
+vertices, maximal grade three, and J=1. The inverse transducer has
+340 states, 936 edges, and 12,956 bytes of native metadata. An
+illustrative single-rank 8 GiB inventory admits 7,739,716,260 bytes
+of calculated allocations and 7,806,825,124 bytes with context
+guard; these are host capacity calculations, not physical allocation
+or traversal measurements. The native test exercises both the
+independent symbolic return verifier and packed grade sweeps against
+actual explicit control graph layers.

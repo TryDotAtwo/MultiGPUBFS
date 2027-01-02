@@ -1666,6 +1666,21 @@ pub fn rolling_graded_permutation_pull_abi_ready() -> bool {
     false
 }
 
+pub fn lifted_tuple_grade_pull_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,
+            b"mgbfs_lifted_tuple_grade_pull_v1\0".as_ptr().cast()) };
+        let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,
+            b"mgbfs_lifted_tuple_grade_traverse_v1\0".as_ptr().cast()) };
+        if marker.is_null() || traverse.is_null() { return false; }
+        let version: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(marker) };
+        (unsafe { version() }) == 1
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn rolling_graded_affine_pull_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

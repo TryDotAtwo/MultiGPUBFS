@@ -93,7 +93,7 @@ def compile_tuple_orbit(rows,moves,storage,*,lease,geometry_unit=0,witness_floor
     def add(n):
         nonlocal work
         check()
-        if work+n>lease+floor*geometry_unit:raise ProofUnavailable("TUPLE_STABILIZER_WORK_LEASE")
+        if lease is not None and work+n>lease+floor*geometry_unit:raise ProofUnavailable("TUPLE_STABILIZER_WORK_LEASE")
         work+=n
     def retain_tuple(x):
         storage.retain(getsizeof(x)+3*storage.pointer)
