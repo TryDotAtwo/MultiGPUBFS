@@ -342,10 +342,14 @@ def compile_commuting_window(graph,targets,extra,check=None):
     if not targets:
         proof=CommutingNearest(None,{"commuting_path_method":"empty_active_targets"})
         return CommutingWindow(proof,(),(),0,{})
-    model=_prepare_model(graph,targets,storage)
+    model=_prepare_model(graph,targets,storage,split_nearest=True,rectangle_nearest=True)
     if model is None:
         return None
     rows,moves,labels,aliases,identity_labels,schedule,eligible,facts=model
+    if schedule[0] in ("split","rectangle"):
+        from .factor_word_window import compile_factor_word_window
+        return compile_factor_word_window(rows,moves,labels,aliases,identity_labels,
+                                          schedule,eligible,facts,extra,storage)
     if not eligible:
         proof=CommutingNearest(None,facts)
         return CommutingWindow(proof,(),(),0,{})

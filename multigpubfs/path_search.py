@@ -1361,17 +1361,18 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
-    if product.backend in ("analytic_marker_window", "analytic_reversal_window",
-                           "analytic_commuting_separator_window"):
+    counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
+                     "analytic_rectangular_word_window")
+    if product.backend in ("analytic_marker_window", "analytic_reversal_window",*counted_windows):
         proof = product.proof
         witness=proof.nearest(targets, check)
         if witness is None:
             report.update(status="UNREACHABLE",distance_backend=proof.backend)
-            if product.backend=="analytic_commuting_separator_window":
+            if product.backend in counted_windows:
                 report["exact_window_word_count"]=0
             return
         distance, _, _, _ = witness
-        if product.backend=="analytic_commuting_separator_window":
+        if product.backend in counted_windows:
             report.update(product.evidence())
         report.update(proof.evidence(), projected_word_count=product.count,
                       distance_backend=proof.backend)
@@ -1380,7 +1381,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
         _prepare_analytic_path_output(distance, report, writer)
         ids = {target: index for index, target in targets}
         exact_lengths=({row["length"]:row["count"] for row in product.facts["commuting_window_lengths"]}
-                       if product.backend=="analytic_commuting_separator_window" else None)
+                       if product.backend in counted_windows else None)
         for length in range(distance, report["max_length"] + 1):
             check()
             emitted=0

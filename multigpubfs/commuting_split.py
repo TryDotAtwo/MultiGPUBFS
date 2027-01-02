@@ -64,7 +64,7 @@ def _split(rows,moves,groups,reversible,targets,storage):
     return tuple(sorted(left)),tuple(sorted(right)),a,min(domain,nt*b)
 
 
-def split_nearest(rows,moves,labels,groups,reversible,eligible,storage):
+def split_nearest(rows,moves,labels,groups,reversible,eligible,storage,*,capture=None):
     check=storage.check
     if not eligible:return None,{"commuting_split_left_states":0,"commuting_split_right_states":0}
     targets={}
@@ -88,6 +88,7 @@ def split_nearest(rows,moves,labels,groups,reversible,eligible,storage):
             storage.retain(storage.tuple_bytes(len(inv)))
             local.append(tuple(inv))
         inverse[g]=tuple(local)
+    if capture is not None:capture.update(A=A,B=B,inverse=inverse)
     root=(0,)*len(rows)
     # Left: shortest A word from root. Right: shortest B word to any
     # target, with ties ordered by original target index. Cross
@@ -100,10 +101,14 @@ def split_nearest(rows,moves,labels,groups,reversible,eligible,storage):
     left=[root];right=sorted(R,key=lambda x:R[x][1])
     dl=dr=0;best=None
     transitions=0
+    min_left=min_right=None
     def meet(x):
-        nonlocal best
+        nonlocal best,min_left,min_right
         if x in L and x in R:
-            candidate=(L[x][0]+R[x][0],R[x][1],x)
+            a,b=L[x][0],R[x][0]
+            min_left=a if min_left is None else min(min_left,a)
+            min_right=b if min_right is None else min(min_right,b)
+            candidate=(a+b,R[x][1],x)
             if best is None or candidate[:2]<best[:2]:best=candidate
     meet(root)
     progress=ProofProgress(check)
@@ -144,6 +149,15 @@ def split_nearest(rows,moves,labels,groups,reversible,eligible,storage):
               commuting_split_left_states=len(L),commuting_split_right_states=len(R),
               commuting_split_transitions=transitions)
     if best is None:return None,info
+    if capture is not None:
+        # To bound one length, the OTHER orbit must be completely
+        # closed. Any as-yet undiscovered state on this side has
+        # larger distance than every observed meeting on this side.
+        # An incomplete opposite orbit certifies no such bound.
+        capture["minimum_A"]=min_left if not right else 0
+        capture["minimum_B"]=min_right if not left else 0
+        capture["A_closed"]=not left
+        capture["B_closed"]=not right
     distance,idx,x=best
     storage.fits(2*storage.tuple_bytes(distance))
     a=[];y=x

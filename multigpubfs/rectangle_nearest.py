@@ -119,8 +119,8 @@ class _Containment:
             if not candidates:return None
         return (candidates&-candidates).bit_length()-1
 
-    def region(self,rect,n):
-        """Least prior POINT ID in this rectangle (one value per factor)."""
+    def region_mask(self,rect,n):
+        """All prior POINT IDs in this rectangle (one value per factor)."""
         candidates=(1<<n)-1
         for mask,post in zip(rect,self.posts):
             self.storage.check()
@@ -136,8 +136,12 @@ class _Containment:
                 allowed|=p
             self.work.spend(_digits(candidates)+_digits(allowed))
             candidates &= ~allowed if complement else allowed
-            if not candidates:return None
-        return (candidates&-candidates).bit_length()-1
+            if not candidates:return 0
+        return candidates
+
+    def region(self,rect,n):
+        candidates=self.region_mask(rect,n)
+        return (candidates&-candidates).bit_length()-1 if candidates else None
 
     def add(self,rect,index):
         self.storage.fits(index//8+getsizeof(0))
@@ -153,7 +157,7 @@ class _Containment:
                 post[v]=new
 
 
-def rectangle_nearest(rows,moves,labels,eligible,storage,*,work_guard=True,bidirectional=True):
+def rectangle_nearest(rows,moves,labels,eligible,storage,*,work_guard=True,bidirectional=True,capture=None):
     """Complete exact result, or ProofUnavailable for optional selection.
 
     work_guard=False is the unbounded finite CPU oracle route used to
@@ -181,6 +185,8 @@ def rectangle_nearest(rows,moves,labels,eligible,storage,*,work_guard=True,bidir
             tables.append(cache[id(m)])
         inverse.append(tuple(tables))
     catalogue_entries=sum(t.n for t in cache.values())
+    if capture is not None:
+        capture["inverse"]=tuple(inverse)
     storage.refresh()
     index=_Containment(sizes,storage,work)
     nodes=[];seen={}
