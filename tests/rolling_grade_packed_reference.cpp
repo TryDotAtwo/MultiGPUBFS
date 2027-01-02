@@ -16,7 +16,7 @@ static unsigned sign(const State& s,unsigned n){
     unsigned v=0;for(unsigned i=0;i<n;++i)for(unsigned j=i+1;j<n;++j)v^=s[i]>s[j];return v;
 }
 int main(){
-    std::mt19937 gen(20270102);uint64_t cases=0,checks=0;
+    std::mt19937 gen(20270102);uint64_t cases=0,checks=0,forward_checks=0,push_layers=0,mixed_layers=0,reused=0;
     for(unsigned n=4;n<=7;++n)for(unsigned trial=0;trial<40;++trial){
         State id{};for(unsigned i=0;i<max_degree;++i)if(i<n)id[i]=uint8_t(i);
         std::vector<State> labels;
@@ -49,7 +49,32 @@ int main(){
             }
             auto grade=t%2,target=1-grade,slot=1+(t/2)%J,reuse=1+((t+1)/2)%J;
             std::vector<uint64_t> found,expected;
+            auto old_plane=plane[target];bool pushed=false,pulled=false;
+            auto push_word=[&](uint64_t word){return ((word+t)%3)!=0;};
             for(uint64_t w=0;w<W;++w){
+                const auto mask=age_mask(r,plane[grade][w],slot,w,half);
+                for(unsigned lane=0;lane<r.slots;++lane)if(mask&(1u<<lane)){
+                    State z{};decode(n,w*r.slots+lane,grade,z.data());
+                    for(const auto& a:labels){
+                        auto idx=encode(n,z.data(),a.data());State v{},restore{};
+                        for(unsigned i=0;i<n;++i)v[i]=z[a[i]];
+                        decode(n,idx,target,restore.data());assert(v==restore);++forward_checks;
+                        if(!push_word(idx/r.slots))continue;
+                        auto& value=plane[target][idx/r.slots];const auto k=idx%r.slots;
+                        if(!r.digit(value,k)){
+                            value+=reuse*r.powers[k];found.push_back(physical_rank(n,v.data()));
+                        }
+                    }
+                }
+            }
+            for(uint64_t w=0;w<W;++w)if(push_word(w)){
+                pushed=true;auto mask=age_mask(r,old_plane[w],reuse,w,half);
+                assert((mask&age_mask(r,plane[target][w],reuse,w,half))==mask);
+                reused+=__builtin_popcount(mask);
+                plane[target][w]=clear_age_mask(r,plane[target][w],reuse,mask);
+            }
+            for(uint64_t w=0;w<W;++w){
+                if(push_word(w))continue;pulled=true;
                 const uint32_t old=plane[target][w];uint64_t sum=0;
                 for(unsigned lane=0;lane<r.slots;++lane){
                     const auto idx=w*r.slots+lane;if(idx>=half)break;
@@ -67,6 +92,7 @@ int main(){
                 assert(sum<=UINT32_MAX);plane[target][w]=uint32_t(sum);
             }
             for(const auto& v:next)expected.push_back(physical_rank(n,v.data()));
+            push_layers+=pushed;mixed_layers+=pushed&&pulled;
             std::sort(found.begin(),found.end());std::sort(expected.begin(),expected.end());
             assert(found==expected);
             if(next.empty())break;
@@ -74,6 +100,7 @@ int main(){
         }
         ++cases;
     }
-    std::printf("directed packed graph controls=%llu inverse checks=%llu\n",
-                (unsigned long long)cases,(unsigned long long)checks);
+    std::printf("directed packed graph controls=%llu inverse checks=%llu forward=%llu push=%llu mixed=%llu retired=%llu\n",
+                (unsigned long long)cases,(unsigned long long)checks,(unsigned long long)forward_checks,(unsigned long long)push_layers,(unsigned long long)mixed_layers,(unsigned long long)reused);
+    assert(forward_checks&&push_layers&&mixed_layers&&reused);
 }

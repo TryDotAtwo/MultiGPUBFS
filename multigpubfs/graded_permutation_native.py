@@ -218,7 +218,28 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         graded_args.extend([(u32*len(fwd))(*fwd),len(fwd),request["lifted_forward_states"],
                             request["lifted_forward_edges"],request["lifted_pair_work"],request["lifted_pair_nodes"]])
     graded_costs=None
-    if compact_rows is not None and graded_native:
+    rolling_sparse=False
+    if rolling and not lifted and graded_request and not bounded:
+        marker=getattr(library,prefix+"_rolling_push_v1",None)
+        arm=getattr(library,prefix+"_traverse_rolling_push_v1",None)
+        if marker is not None and arm is not None and marker()==request["graded_push_compact_metadata_bytes"]:
+            if __package__:
+                from .graded_layer_cost import FIELDS as graded_cost_fields
+            else:
+                from graded_layer_cost import FIELDS as graded_cost_fields
+            try:
+                compact_rows=(u64*((len(layers)+1)*world*4))()
+                graded_costs=(u64*((len(layers)+1)*len(graded_cost_fields)))()
+            except (MemoryError,OverflowError):compact_rows=graded_costs=None
+            if compact_rows is not None:
+                rolling_sparse=True;graded_native=True;function=arm
+                graded_types.extend([ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),
+                                     ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u32),
+                                     ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64)])
+                graded_args.extend([(u64*world)(*request["graded_push_core"]),(u64*world)(*request["graded_push_auxiliary"]),
+                    (u64*world)(*request["graded_push_headroom"]),graded_core,graded_aux,ct.byref(graded_flags),
+                    graded_stats,compact_rows,graded_costs])
+    if compact_rows is not None and graded_native and not rolling_sparse:
         cost_marker=getattr(library,prefix+"_compact_cost_v1",None)
         cost_function=getattr(library,prefix+"_traverse_compact_cost_v1",None)
         if __package__:

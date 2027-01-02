@@ -3,6 +3,7 @@
 #include "graded_affine_index.hpp"
 #include "rolling_grade_radix.hpp"
 #include "low_bit_deadline.hpp"
+#include "rolling_grade_advance.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
@@ -82,12 +83,30 @@ __global__ void collect(Chart chart,unsigned grade,unsigned color,Radix radix,
         }
     }
 }
+template<bool Distributed>
+__global__ void push_rolling(Chart c,unsigned grade,unsigned slot,uint64_t begin,uint64_t words,
+    const uint32_t* current,const uint32_t* rows,unsigned labels,mgbfs::rolling_grade_push::View target){
+    const auto radix=target.radix;const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
+    for(uint64_t w=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;w<words;w+=stride){
+        uint32_t bits=age_mask(radix,current[w],slot,begin+w,c.class_size);
+        while(bits){
+            unsigned lane=__ffs(bits)-1;bits&=bits-1;
+            uint32_t z[max_digits];decode(c,grade,(begin+w)*radix.slots+lane,z);
+            for(unsigned j=0;j<labels;++j)
+                mgbfs::rolling_grade_push::discover<Distributed>(target,predecessor_rank(c,z,rows+size_t(j)*c.n*(c.n+1)));
+        }
+    }
+}
 struct Rank {
     int device=-1;
     uint64_t begin=0,words=0;
     uint32_t* arena=nullptr;
     uint32_t* plane(unsigned grade)const{return arena+uint64_t(grade)*words;}
-    uint32_t* rows=nullptr;
+    uint32_t* rows=nullptr,*push_forward=nullptr;
+    uint32_t* push_previous=nullptr;
+    mgbfs::graded_plane_push::Meta* push_meta=nullptr;
+    mgbfs::rolling_grade_push::Launches age_launch;
+    int push_blocks=0,push_threads=0;
     Counter* count=nullptr;
     uint64_t* sample=nullptr;
     unsigned blocks=0,threads=0,collect_blocks=0,collect_threads=0;
@@ -98,6 +117,7 @@ struct Rank {
         cudaSetDevice(device);cudaDeviceSynchronize();
         if(arena)cudaFree(arena);
         if(rows)cudaFree(rows);
+        if(push_forward)cudaFree(push_forward);if(push_previous)cudaFree(push_previous);if(push_meta)cudaFree(push_meta);
         if(count)cudaFree(count);
         if(sample)cudaFree(sample);
         for(auto other:enabled)cudaDeviceDisablePeerAccess(other);
@@ -111,21 +131,31 @@ struct Restore {int device=-1;~Restore(){if(device>=0)cudaSetDevice(device);}};
 uint64_t ns(Clock::time_point start){return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();}
 }
 extern "C" uint32_t mgbfs_rolling_graded_affine_pull_v1(void){return 1;}
-extern "C" int mgbfs_rolling_graded_affine_traverse_v1(
+static int traverse_rolling(
     uint32_t q,uint32_t period,uint32_t n,const uint32_t* divisors,const uint32_t* coefficients,
     const uint32_t* moves,uint32_t move_count,const uint64_t* witnesses,const uint32_t* devices,
     uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
     uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
     uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
     void* context,char* error,size_t error_capacity,uint64_t* allocated,
-    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected){
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
+    const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
     mgbfs::low_bit_deadline::Budget budget(budget_ns);if(scan_stop)*scan_stop=0;
 
     if(error&&error_capacity)error[0]=0;
+    if(flags)*flags=0;if(stats)std::fill_n(stats,8,uint64_t{0});
     try{
         if(!result||!devices||!owner_ends||!layers||!layer_capacity||!allocated||
            !device_count||device_count>max_ranks||(cap&&(!penultimate_ids||!terminal_ids)))
             throw std::invalid_argument("invalid graded pull buffers");
+        if(owner_rows){
+            if(!requested_core||!requested_aux||!headroom||!actual_core||!actual_aux||!flags||!stats||!costs||budget.finite())
+                throw std::invalid_argument("invalid rolling sparse resources");
+            std::fill_n(actual_core,device_count,uint64_t{0});std::fill_n(actual_aux,device_count,uint64_t{0});
+            std::fill_n(owner_rows,size_t(device_count)*4,uint64_t{0});
+            std::fill_n(costs,mgbfs::graded_layer_cost::WIDTH,uint64_t{0});
+        }
         *result={};result->terminal_count=result->penultimate_count=UINT32_MAX;
         const unsigned history=history_expected;
         Chart chart{};std::vector<uint32_t> rows;
@@ -181,9 +211,16 @@ extern "C" int mgbfs_rolling_graded_affine_traverse_v1(
             allocated[i]=bytes+rows.size()*sizeof(uint32_t)+sizeof(Counter)+uint64_t(cap)*sizeof(uint64_t);
             result->frontier_peak_bytes+=bytes;
             if(i<2)result->allocated_bytes[i]=result->sampled_used_bytes[i]=allocated[i];
-            if(r.begin==0){uint32_t root=1;CHECK(cudaMemcpy(r.plane(0),&root,sizeof(root),cudaMemcpyHostToDevice));}
+            if(r.begin==0){if(owner_rows)owner_rows[i*4+3]=1;uint32_t root=1;CHECK(cudaMemcpy(r.plane(0),&root,sizeof(root),cudaMemcpyHostToDevice));}
         }
         for(unsigned i=0;i<device_count;++i)if(ranks[i].words){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());}
+        bool core_ready=false;
+        const unsigned labels=unsigned(rows.size()/(n*(n+1)));
+        if(owner_rows){
+            core_ready=mgbfs::rolling_grade_advance::initialize(ranks,device_count,moves,rows.size()*sizeof(uint32_t),
+                push_rolling<false>,push_rolling<true>,requested_core,requested_aux,headroom,actual_core,actual_aux,allocated,result);
+            *flags=core_ready?1:0;
+        }
         auto snapshot=[&](unsigned color,unsigned slot,uint64_t* out,uint64_t expected)->bool{
             if(expected>cap)throw std::logic_error("graded pull snapshot capacity");
             if(result->layer_count==1&&expected==1){out[0]=0;return true;}
@@ -239,7 +276,11 @@ extern "C" int mgbfs_rolling_graded_affine_traverse_v1(
             for(unsigned i=0;i<device_count;++i){source.words[i]=ranks[i].plane(color);source.ends[i]=owner_ends[i];}
             // Capture before advancing only if needed for a possible terminal pair.
             // Keep the previous layer sample until nonemptiness is known.
+            namespace gc=mgbfs::graded_layer_cost;
+            gc::Row cost(owner_rows?costs+uint64_t(result->layer_count)*gc::WIDTH:nullptr);
+            cost.restart();
             const bool sampled=current<=cap&&snapshot(color,slot,terminal_ids,current);
+            cost.phase(gc::SAMPLE);
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 CHECK(cudaMemset(r.count,0,sizeof(Counter)));
@@ -250,6 +291,20 @@ extern "C" int mgbfs_rolling_graded_affine_traverse_v1(
                     unsigned(rows.size()/(n*(n+1))),source,r.plane(target_color)+offset,r.count);
                 CHECK(cudaGetLastError());
             };
+            uint64_t following=0;uint32_t expansion_mode=1;
+            if(owner_rows){
+                auto push=[&](unsigned i,bool distributed,unsigned grade,unsigned source_slot,mgbfs::rolling_grade_push::View view){
+                    auto& r=ranks[i];
+                    if(distributed)push_rolling<true><<<r.push_blocks,r.push_threads>>>(chart,grade,source_slot,r.begin,r.words,r.plane(grade),r.push_forward,labels,view);
+                    else push_rolling<false><<<r.push_blocks,r.push_threads>>>(chart,grade,source_slot,r.begin,r.words,r.plane(grade),r.push_forward,labels,view);
+                    CHECK(cudaGetLastError());
+                };
+                auto out=mgbfs::rolling_grade_advance::advance(ranks,device_count,owner_ends,chart.class_size,radix,
+                    period,history,color,slot,target_color,target_slot,result->layer_count,current,labels,
+                    layers,owner_rows,actual_aux,core_ready,cost,push,launch);
+                following=out.next;expansion_mode=out.mode;
+                if(!following)stats[7]=expansion_mode;
+            }else{
             auto sync=[&](unsigned i){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());};
             if(budget.finite()){
                 const auto stopped=mgbfs::low_bit_deadline::bounded_scan(ranks,device_count,budget,cancel,context,false,launch,sync);
@@ -267,10 +322,11 @@ extern "C" int mgbfs_rolling_graded_affine_traverse_v1(
                 for(unsigned i=0;i<device_count;++i)if(ranks[i].words)sync(i);
             }
 
-            uint64_t following=0;
+            following=0;
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));Counter got=0;
                 CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));following+=got;
+            }
             }
             if(!following){
                 if(sampled)result->terminal_count=uint32_t(current);
@@ -279,9 +335,34 @@ extern "C" int mgbfs_rolling_graded_affine_traverse_v1(
             }
             previous_count=UINT32_MAX;previous_sample.clear();
             if(sampled){previous_sample.assign(terminal_ids,terminal_ids+current);previous_count=uint32_t(current);}
-            last_mode=1;current=following;color=target_color;slot=target_slot;
+            last_mode=expansion_mode;current=following;color=target_color;slot=target_slot;
         }
         result->wall_ns=ns(start);
         return 0;
     }catch(const std::exception& e){if(error&&error_capacity)std::snprintf(error,error_capacity,"%s",e.what());return 1;}
+}
+
+extern "C" int mgbfs_rolling_graded_affine_traverse_v1(
+    uint32_t q,uint32_t period,uint32_t n,const uint32_t* divisors,const uint32_t* coefficients,
+    const uint32_t* moves,uint32_t move_count,const uint64_t* witnesses,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected){
+    return traverse_rolling(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr);
+}
+extern "C" uint32_t mgbfs_rolling_graded_affine_rolling_push_v1(void){return sizeof(mgbfs::graded_plane_push::Meta);}
+extern "C" int mgbfs_rolling_graded_affine_traverse_rolling_push_v1(
+    uint32_t q,uint32_t period,uint32_t n,const uint32_t* divisors,const uint32_t* coefficients,
+    const uint32_t* moves,uint32_t move_count,const uint64_t* witnesses,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
+    const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
+    if(!owner_rows)return 1;
+    return traverse_rolling(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs);
 }

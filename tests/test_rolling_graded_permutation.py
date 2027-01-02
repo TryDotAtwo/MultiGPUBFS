@@ -130,3 +130,70 @@ def test_worker_receipt_distinguishes_rolling_history(monkeypatch,tmp_path):
     result["rolling_history"]=3
     with pytest.raises(RuntimeError,match="ALLOCATION_RECEIPT"):
         _topspin.traverse(g,tmp_path/"invalid","mock",{},[0],req)
+
+
+def test_rolling_native_sparse_normal_plan_receipt_and_fallback():
+    from multigpubfs import _topspin
+    from multigpubfs.graded_permutation_native import native_call
+    from multigpubfs.graded_layer_cost import FIELDS
+    from types import SimpleNamespace
+    import ctypes as ct,os
+    from pathlib import Path
+    g=GraphDefinition.permutation([[1,2,3,0],[1,0,2,3]],list(range(4)))
+    cap={"rolling_graded_permutation_pull_v1":True,"rolling_graded_permutation_push_metadata_bytes":32}
+    plan=_topspin.rolling_graded_permutation_capacity_request(g,None,cap,{},[0],
+        [dict(free_bytes=1<<30)],reachable=None,deadline=None,witnessed_capacity_stop=True)
+    assert plan["graded_push_core"]==[8] and plan["graded_push_auxiliary"]==[4]
+    finite=_topspin.rolling_graded_permutation_capacity_request(g,10,cap,{},[0],
+        [dict(free_bytes=1<<30)],reachable=None,deadline=None,witnessed_capacity_stop=True)
+    assert "graded_push_core" not in finite
+    plan["devices"]=[0]
+    # Actual independent forward BFS supplies exact layer counts; fake
+    # receipts only test ABI argument layout and native result validation.
+    sizes=list(map(len,reference(plan["rotation_moves"],tuple(range(4)))))
+    n=len(sizes);assert sum(sizes)==24
+    def base(a):
+        layers=a[6];res=ct.cast(a[11],ct.POINTER(_topspin._Result)).contents
+        commits,modes=a[17:19]
+        for i,v in enumerate(sizes):layers[i]=v;commits[i]=i*100;modes[i]=0 if not i else 1
+        res.layer_count=n;res.states=sum(sizes);res.wall_ns=n*100;res.status=0
+        res.terminal_count=res.penultimate_count=2**32-1
+        a[16][0]=plan["graded_plan"]["allocation_bytes"][0];res.frontier_peak_bytes=8
+        return res,modes
+    def pure(*a):base(a);return 0
+    def hybrid(*a):
+        res,modes=base(a);core,aux,head,actual_core,actual_aux,flags,stats,owner_rows,cost=a[-9:]
+        assert a[-10]==2
+        actual_core[0]=core[0];actual_aux[0]=aux[0];ct.cast(flags,ct.POINTER(ct.c_uint32))[0]=1
+        a[16][0]+=core[0]+aux[0];res.frontier_peak_bytes+=core[0]+aux[0]
+        owner_rows[3]=1
+        for i in range(1,n):
+            p=sum(sizes[i-2*j] for j in range(1,min(2,i//2)+1));f=sizes[i-1]
+            kind=2 if i in (1,2) else 1
+            if 2*f>=12-p:kind=1
+            owner_rows[4*i:4*i+4]=[kind,p,f,sizes[i]];modes[i]=2 if kind==2 else 1
+            r=dict.fromkeys(FIELDS,0);r.update(old=p,current=f,following=sizes[i],mode=modes[i],kind=kind if kind==2 else 0)
+            if kind==2:r.update(source_scan_words=1,push_edges=2*f)
+            else:r.update(pull_words=1,pull_neutral=12-p)
+            cost[i*len(FIELDS):(i+1)*len(FIELDS)]=[r[k] for k in FIELDS]
+        return 0
+    lib=SimpleNamespace(mgbfs_rolling_graded_permutation_pull_v1=lambda:1,
+        mgbfs_rolling_graded_permutation_traverse_v1=pure,
+        mgbfs_rolling_graded_permutation_rolling_push_v1=lambda:32,
+        mgbfs_rolling_graded_permutation_traverse_rolling_push_v1=hybrid)
+    out=native_call(plan,lib,_topspin._Result,_topspin._Cancel,8,32)
+    assert out["graded_plane_push"]["core_admitted"] and out["layer_commit_modes"][1]==2
+    assert out["graded_layer_phase_costs"][1]["old"]==1
+    assert _topspin._observed_allocation(plan,out,1)["scratch_bytes_by_rank"]==[12]
+    lib.mgbfs_rolling_graded_permutation_rolling_push_v1=lambda:0
+    out=native_call(plan,lib,_topspin._Result,_topspin._Cancel,8,32)
+    assert not out["graded_plane_push"]["core_admitted"] and out["layer_commit_modes"][1]==1
+    path=Path(os.environ.get("MGBFS_CUDA_LIB_DIR",""))/"libmgbfs_cuda.so"
+    if path.is_file():
+        lib=ct.CDLL(str(path))
+        assert lib.mgbfs_rolling_graded_permutation_rolling_push_v1()==32
+        req=dict(plan,library=str(path))
+        with pytest.raises(RuntimeError,match="cudaGetDevice|invalid graded pull device"):
+            _topspin._native_call(req)
+        with pytest.raises(RuntimeError,match="rolling history receipt mismatch"):
+            _topspin._native_call(dict(req,rolling_history=3))

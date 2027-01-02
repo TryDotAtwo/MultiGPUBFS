@@ -636,6 +636,9 @@ def rolling_graded_permutation_capacity_request(graph, max_seconds, capabilities
                                context_guard=_DENSE_CONTEXT_GUARD)
     if plan is None:
         return None
+    from .graded_plane_push import lease
+    marker=capabilities.get("rolling_graded_permutation_push_metadata_bytes",0)
+    push=lease(plan,inventory,marker,len(proof.coordinates)*len(proof.moves),_DENSE_CONTEXT_GUARD,marker) if normalize(max_seconds) is None and len(proof.moves)<proof.domain//2 else {}
     return dict(graded_permutation=True,rolling_graded=True,rolling_history=proof.history,rolling_slots=proof.slots, low_bit_bounded_finite=max_seconds is not None,n=len(proof.coordinates), mode="dense",
                 rank_layout="graded_lex", rank_domain=proof.domain,
                 allocated_rank_domain=proof.domain, rotation_moves=proof.moves,
@@ -643,7 +646,7 @@ def rolling_graded_permutation_capacity_request(graph, max_seconds, capabilities
                 orbit_reachable_states=reachable, orbit_kind="rolling_graded_permutation",
                 coordinates=proof.coordinates, ring_capacity=0,
                 max_seconds=normalize(max_seconds), owner_word_ends=plan["owner_word_ends"],
-                graded_plan=plan)
+                graded_plan=plan,**push)
 
 
 def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,inventory,
@@ -707,6 +710,9 @@ def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,in
     from .graded_plane_push import lease
     push=lease(plan,inventory,capabilities.get("graded_affine_push_metadata_bytes",0),row_bytes,
                _DENSE_CONTEXT_GUARD,capabilities.get("graded_affine_compact_push_metadata_bytes",0)) if not rolling and normalize(max_seconds) is None else {}
+    if rolling and normalize(max_seconds) is None and len(extra["rotation_moves"])<g.class_size:
+        marker=capabilities.get("rolling_graded_affine_push_metadata_bytes",0)
+        push=lease(plan,inventory,marker,row_bytes,_DENSE_CONTEXT_GUARD,marker)
     rolling_fields=dict(rolling_graded=True,rolling_history=cert.history,rolling_slots=slots) if rolling else {}
     return dict(graded_affine=True,low_bit_bounded_finite=max_seconds is not None,mode="dense",rank_layout="graded_affine_ideal",
                 rank_domain=domain,allocated_rank_domain=domain,rotation_shifts=0,

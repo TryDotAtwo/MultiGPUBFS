@@ -65,7 +65,7 @@ __device__ inline void discover(View view,uint64_t id){
 }
 // Full snapshot is the old packed words, retained only until generation
 // ends. Unique writing threads remove exactly the reused old age.
-__global__ void clear_full(Radix radix,unsigned age,uint64_t domain,uint64_t words,
+static __global__ void clear_full(Radix radix,unsigned age,uint64_t domain,uint64_t words,
                            const uint32_t* old,uint32_t* arena,Counter* errors){
     const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
     for(uint64_t w=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;w<words;w+=stride){

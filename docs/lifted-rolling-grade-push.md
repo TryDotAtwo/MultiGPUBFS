@@ -78,3 +78,43 @@ retirement of 18,077,945,669 old IDs, plus communication/atomics.
 These are exact histogram-based conditional work counts under the
 illustrative lease, not device allocation or throughput measurements.
 Compression launch geometry or actual memory can still refuse.
+
+## Shared directed permutation and affine paths
+
+The same unbounded multi-age advance controller now serves the lifted
+tuple, direct parity-ranked permutation, and rooted affine rolling
+backends. The new direct backends use the same old owner rows, exact
+membership codec, peer requirements, per-owner choice and phase receipt.
+For the parity path the forward rows are obtained by inverting each
+already independently validated inverse row, preserving label order.
+For affine actions the original forward rows have already passed the
+native ideal-box closure, grade-shift, and both-order inverse checks.
+The forward data's actual size is charged separately. The ordinary
+inverse-only ABI remains compatible, and the new ABI advertises a
+separate marker only when both exported symbols exist. No extra
+proof search is necessary for these two forward maps.
+
+Portable mixed-path tests exercise arbitrary disjoint word-owner
+assignments independent of production selection: 143 directed
+permutation graphs, 715,102 inverse and 476,498 forward comparisons,
+1,055 mixed layers, 10,087 retired IDs; 1,000 directed affine graphs,
+119,784 inverse and 222,141 forward comparisons, 12,584 mixed layers,
+874 retired IDs. Each layer's complete physical vertex set matches
+an independent forward BFS; forced mixed masks in these controls
+are not a claimed profitable selection policy.
+
+As an independent affine example, eight independent pairs of coordinates
+over Z/4Z have local actions (x,y) -> (x+1,y+x+k), k in {0,1}.
+Every complete action on the product advances the sum of x coordinates
+by one modulo four. Independent local BFS has histogram 1,2,3,4,3,2,1;
+the product has 4,294,967,296 vertices and its histogram is the eighth
+convolution. The normal capacity planner on a synthetic 960 MiB rank
+admits period 4, J=2, 20 slots per word, 859,043,656 base bytes plus
+17,408 forward bytes and an 80,463,032-byte auxiliary lease.
+Conditional logical selection on the exact histogram allows 7
+zero-reused-age and 19 compressed-snapshot pushes in 48 expansions.
+It removes 27,545,243,271 neutral decodings (42,949,903,582 to
+15,404,660,311), in exchange for 1,999,141,776 generated labeled
+edges, 1,395,864,392 source words, retirements of 315,201,388 old
+IDs, snapshot scans and transport. This is a work accounting control,
+not an observed GPU memory allocation or timing.

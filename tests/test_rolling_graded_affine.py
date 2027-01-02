@@ -114,3 +114,26 @@ def test_packed_normal_plan_and_native_witness_refusal():
     req.update(rolling_history=2,affine_witnesses=(0,3,0,7))
     with pytest.raises(RuntimeError,match="positive return witness"):
         _topspin._native_call(req)
+
+
+def test_rolling_affine_sparse_plan_and_actual_native_proof():
+    from multigpubfs import GraphDefinition,_topspin
+    from multigpubfs.rooted_sparse_packed import compile_rooted_sparse_certificate
+    import os,ctypes as ct
+    from pathlib import Path
+    q=4;a=([1,0,1,1,1,0,0,0,1],q);b=([1,0,1,1,1,1,0,0,1],q)
+    graph=GraphDefinition.matrix(3,1,[a,b],[0,0,1])
+    proof=compile_rooted_sparse_certificate(graph)
+    cap={"rolling_graded_affine_pull_v1":True,"rolling_graded_affine_push_metadata_bytes":32}
+    req=_topspin.graded_affine_capacity_request(graph,None,cap,{},[0],[dict(free_bytes=1<<30)],deadline=None,
+                                                witnessed_capacity_stop=True,proof=proof)
+    assert req and req["rolling_history"]==2 and req["graded_push_core"]==[48]
+    assert req["graded_push_auxiliary"]==[4]
+    path=Path(os.environ.get("MGBFS_CUDA_LIB_DIR",""))/"libmgbfs_cuda.so"
+    if path.is_file():
+        lib=ct.CDLL(str(path));assert lib.mgbfs_rolling_graded_affine_rolling_push_v1()==32
+        req.update(library=str(path),devices=[2**32-1])
+        with pytest.raises(RuntimeError,match="cudaGetDevice|invalid graded pull device"):
+            _topspin._native_call(req)
+        with pytest.raises(RuntimeError,match="positive return witness"):
+            _topspin._native_call(dict(req,affine_witnesses=(0,3,0,7)))

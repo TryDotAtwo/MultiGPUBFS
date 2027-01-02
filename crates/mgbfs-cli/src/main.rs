@@ -423,6 +423,8 @@ fn key_info() -> serde_json::Value {
         ("graded_permutation_compact_cost_width", Value::from(mgbfs_runtime::segmented_strategy::graded_permutation_compact_cost_width())),
         ("lifted_tuple_grade_compact_push_metadata_bytes", Value::from(mgbfs_runtime::segmented_strategy::lifted_tuple_grade_compact_push_metadata_bytes())),
         ("lifted_tuple_grade_rolling_push_metadata_bytes", Value::from(mgbfs_runtime::segmented_strategy::lifted_tuple_grade_rolling_push_metadata_bytes())),
+        ("rolling_graded_permutation_push_metadata_bytes", Value::from(mgbfs_runtime::segmented_strategy::rolling_graded_permutation_push_metadata_bytes())),
+        ("rolling_graded_affine_push_metadata_bytes", Value::from(mgbfs_runtime::segmented_strategy::rolling_graded_affine_push_metadata_bytes())),
         ("lifted_tuple_grade_compact_cost_width", Value::from(mgbfs_runtime::segmented_strategy::lifted_tuple_grade_compact_cost_width())),
         ("graded_affine_pull_v1", Value::from(mgbfs_runtime::segmented_strategy::graded_affine_pull_abi_ready())),
         ("graded_affine_push_metadata_bytes", Value::from(mgbfs_runtime::segmented_strategy::graded_affine_push_metadata_bytes())),

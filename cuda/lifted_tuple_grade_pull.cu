@@ -7,7 +7,7 @@
 #include "graded_plane_push.hpp"
 #include "graded_compact_snapshot.hpp"
 #include "graded_layer_cost.hpp"
-#include "rolling_grade_push.hpp"
+#include "rolling_grade_advance.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
@@ -427,6 +427,25 @@ static int traverse_lifted(
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 CHECK(cudaMemset(r.count,0,sizeof(Counter)));
             }
+            uint64_t following=0;uint32_t actual_mode=0;
+            if(history>1&&owner_rows&&!budget.finite()){
+                auto launch_push=[&](unsigned i,bool distributed,unsigned grade,unsigned source_slot,mgbfs::rolling_grade_push::View view){
+                    auto& r=ranks[i];
+                    if(distributed)push_rolling<true><<<r.push_blocks,r.push_threads>>>(r.forward_chart,grade,source_slot,r.begin,r.words,r.plane(grade),view);
+                    else push_rolling<false><<<r.push_blocks,r.push_threads>>>(r.forward_chart,grade,source_slot,r.begin,r.words,r.plane(grade),view);
+                    CHECK(cudaGetLastError());
+                };
+                auto launch_pull=[&](unsigned i,uint64_t offset,uint64_t length){
+                    auto& r=ranks[i];CHECK(cudaSetDevice(r.device));
+                    step<<<r.blocks,r.threads>>>(r.chart,target_color,target_slot,r.begin+offset,length,source,r.plane(target_color)+offset,r.count);
+                    CHECK(cudaGetLastError());
+                };
+                auto out=mgbfs::rolling_grade_advance::advance(ranks,device_count,owner_ends,chart.class_size,radix,
+                    period,history,color,slot,target_color,target_slot,result->layer_count,current,chart.labels,
+                    layers,owner_rows,actual_aux,core_ready,cost,launch_push,launch_pull);
+                following=out.next;actual_mode=out.mode;
+                if(!following)push_stats[7]=actual_mode;
+            }else{
             const uint64_t next_layer=result->layer_count;
             const uint64_t ages=std::min<uint64_t>(history,next_layer/period);
             uint64_t old_count=0;
@@ -438,10 +457,8 @@ static int traverse_lifted(
             std::array<unsigned,max_ranks> owner_mode{};
             std::array<uint64_t,max_ranks> old_by_owner{},reused_by_owner{},current_by_owner{},next_by_owner{},neutral_by_owner{};
             std::array<mgbfs::graded_compact_snapshot::Plan,max_ranks> compact{};
-            std::array<mgbfs::rolling_grade_push::Plan,max_ranks> age_compact{};
-            const mgbfs::rolling_grade_push::AgeCodec age_codec{radix,radix.slots};
             uint64_t relevant=0,check_old=0,check_current=0;
-            const bool globally_useful=core_ready&&num_labels&&neutral&&current<=(neutral-1)/num_labels;
+            const bool globally_useful=history==1&&core_ready&&num_labels&&neutral&&current<=(neutral-1)/num_labels;
             if(owner_rows){
                 for(unsigned i=0;i<device_count;++i){
                     auto& r=ranks[i];if(!r.words)continue;
@@ -455,8 +472,7 @@ static int traverse_lifted(
                     if(!globally_useful)continue;
                     if(!reused_by_owner[i])owner_mode[i]=2;
                     else if(actual_aux[i]==r.words*sizeof(uint32_t))owner_mode[i]=3;
-                    else if(actual_aux[i]&&(history==1?compact[i].admit(owned,reused_by_owner[i],r.words,actual_aux[i],r.compact_launch):
-                            age_compact[i].admit(owned,reused_by_owner[i],r.words,actual_aux[i],r.age_launch)))
+                    else if(actual_aux[i]&&compact[i].admit(owned,reused_by_owner[i],r.words,actual_aux[i],r.compact_launch))
                         owner_mode[i]=4;
                     if(owner_mode[i]>1)relevant+=neutral_by_owner[i];
                 }
@@ -477,10 +493,9 @@ static int traverse_lifted(
                 for(unsigned i=0;i<device_count;++i)if(owner_mode[i]==4){
                     auto& r=ranks[i];CHECK(cudaSetDevice(r.device));
                     try{
-                        if(history==1)compact[i].prepare(r.push_previous,actual_aux[i],r.plane(target_color),r.words,r.count,r.compact_launch);
-                        else age_compact[i].prepare(r.push_previous,actual_aux[i],r.plane(target_color),r.words,r.count,r.age_launch,target_slot,age_codec);
-                        const auto& chunk=history==1?compact[i].chunk:age_compact[i].chunk;
-                        const auto& geometry=history==1?compact[i].geometry:age_compact[i].geometry;
+                        compact[i].prepare(r.push_previous,actual_aux[i],r.plane(target_color),r.words,r.count,r.compact_launch);
+                        const auto& chunk=compact[i].chunk;
+                        const auto& geometry=compact[i].geometry;
                         if(chunk.geometry.chunks)owner_mode[i]=5;
                         cost.mask(gc::PREP_MASK_LO,i);
                         const bool chunks=chunk.geometry.chunks!=0;
@@ -524,14 +539,8 @@ static int traverse_lifted(
                     cost.inc(gc::SOURCE_WORDS,r.words);
                     mgbfs::graded_plane_push::View view{r.plane(target_color),owner_mode[i]==3?r.push_previous:nullptr,
                         r.count,r.begin,r.push_meta,device_count};
-                    if(history==1){
-                        if(active>1)push_plane<true><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,r.begin,r.words,r.plane(color),view);
-                        else push_plane<false><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,r.begin,r.words,r.plane(color),view);
-                    }else{
-                        mgbfs::rolling_grade_push::View rolling{view,radix,target_slot};
-                        if(active>1)push_rolling<true><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,slot,r.begin,r.words,r.plane(color),rolling);
-                        else push_rolling<false><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,slot,r.begin,r.words,r.plane(color),rolling);
-                    }
+                    if(active>1)push_plane<true><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,r.begin,r.words,r.plane(color),view);
+                    else push_plane<false><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,r.begin,r.words,r.plane(color),view);
                     CHECK(cudaGetLastError());
                 }
                 for(unsigned i=0;i<device_count;++i)if(ranks[i].words){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());}
@@ -543,16 +552,7 @@ static int traverse_lifted(
                     auto& r=ranks[i];CHECK(cudaSetDevice(r.device));Counter got=0;
                     CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));next_by_owner[i]=got;
                     if(owner_mode[i]>=4){
-                        if(history==1)compact[i].clear(r.push_previous,r.plane(target_color),r.words,r.count,r.compact_launch);
-                        else age_compact[i].clear(r.push_previous,r.plane(target_color),r.words,r.count,r.age_launch,target_slot,age_codec);
-                        cost.inc(gc::CLEAR_OLD,reused_by_owner[i]);
-                    }else if(history>1&&owner_mode[i]==3){
-                        CHECK(cudaMemset(r.count,0,sizeof(Counter)));
-                        const uint64_t owned=std::min(chart.class_size,(r.begin+r.words)*radix.slots)-r.begin*radix.slots;
-                        mgbfs::rolling_grade_push::clear_full<<<r.collect_blocks,r.collect_threads>>>(radix,target_slot,owned,r.words,r.push_previous,r.plane(target_color),r.count);
-                        CHECK(cudaGetLastError());Counter errors=0;
-                        CHECK(cudaMemcpy(&errors,r.count,sizeof(errors),cudaMemcpyDeviceToHost));
-                        if(errors)throw std::runtime_error("rolling full snapshot mismatch");
+                        compact[i].clear(r.push_previous,r.plane(target_color),r.words,r.count,r.compact_launch);
                         cost.inc(gc::CLEAR_OLD,reused_by_owner[i]);
                     }
                 }
@@ -582,7 +582,7 @@ static int traverse_lifted(
             }
             }
             if(use_pull)cost.phase(gc::PULL);
-            uint64_t following=0;uint32_t actual_mode=(use_pull?1u:0u)|(use_push?2u:0u);
+            following=0;actual_mode=(use_pull?1u:0u)|(use_push?2u:0u);
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];
                 if(owner_mode[i]==1){
@@ -608,6 +608,7 @@ static int traverse_lifted(
                 cost.v[gc::MODE]=actual_mode;
                 if(active==1&&use_push)for(unsigned r=0;r<device_count;++r)if(ranks[r].words){cost.v[gc::KIND]=owner_mode[r];break;}
                 cost.finish();
+            }
             }
             if(!following){
                 if(sampled)result->terminal_count=uint32_t(current);
