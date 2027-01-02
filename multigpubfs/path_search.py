@@ -208,7 +208,7 @@ def _active_path_targets(graph, targets, direction):
     return list(enumerate(targets))
 
 
-def _native_path_inputs(graph, states, active, *, preset="balanced", bidirectional=False, deadline=None):
+def _native_path_inputs(graph, states, active, *, preset="balanced", bidirectional=False, deadline=None, allow_binary_hull=True):
     """Keep the public order and target IDs while lowering the native problem."""
     from .path_coordinates import compile_native_path_coordinates
 
@@ -216,7 +216,7 @@ def _native_path_inputs(graph, states, active, *, preset="balanced", bidirection
     budget_end = None if deadline is None else monotonic() + max(0.0, deadline - perf_counter())
     native_graph, native_states, evidence = compile_native_path_coordinates(
         graph, states, byte_planes=preset in ("maxmemory", "max_capacity"),
-        bidirectional=bidirectional, deadline=budget_end)
+        bidirectional=bidirectional, deadline=budget_end, allow_binary_hull=allow_binary_hull)
     return native_graph, [native_states[index] for index, _ in active], evidence
 
 
@@ -1143,7 +1143,16 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
         try:
             indexed=_active_path_targets(graph,targets,direction)
             checked=timed_check(check,deadline,query_clock=perf_counter)
-            witness=None
+            witness=None;binary_chart=None;binary_attempted=False
+            if graph.action_kind=="permutation":
+                from .permutation_binary_hull import compile_permutation_binary_hull,raw_path_geometry_dominates
+                from .permutation_binary_paths import compile_binary_hull_path
+                binary_chart=compile_permutation_binary_hull(graph,check=checked)
+                if binary_chart is not None and raw_path_geometry_dominates(binary_chart,graph):
+                    binary_attempted=True
+                    projected=compile_binary_hull_path(binary_chart,indexed,mode,max_seconds,started,
+                        extra_steps=extra_steps,direction=direction,output_bounded=output_bounded)
+                    if projected:return deadline,projected,None
             if graph.action_kind=="matrix":
                 # Hidden invariant factors with private closures can
                 # avoid a much larger physical synchronized catalogue.
@@ -1165,6 +1174,10 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                     require_hidden=False,output_bounded=output_bounded)
             if witness is not None:
                 options={"_analytic_product":witness}
+            elif binary_chart is not None and not binary_attempted:
+                projected=compile_binary_hull_path(binary_chart,indexed,mode,max_seconds,started,
+                    extra_steps=extra_steps,direction=direction,output_bounded=output_bounded)
+                if projected:return deadline,projected,None
         except _Stopped:
             return deadline, {"_selection_timed_out":True}, None
     if not options and deferred_clock:
@@ -1410,6 +1423,8 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
+    receipt=getattr(product,"binary_hull_receipt",None)
+    if receipt is not None:report["binary_permutation_hull"]=receipt
     counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
                      "analytic_rectangular_word_window","analytic_component_quotient_window","analytic_symbolic_product_window",
                      "analytic_reversible_tuple_stabilizer_window")
@@ -1665,6 +1680,8 @@ def _write_swap_words(start, moves, targets, length, check, add):
 
 
 def _run_analytic_xor(orbit, graph, targets, check, report, writer):
+    receipt=getattr(orbit,"binary_hull_receipt",None)
+    if receipt is not None:report["binary_permutation_hull"]=receipt
     ranks = {}
     check()
     for index, state in targets:

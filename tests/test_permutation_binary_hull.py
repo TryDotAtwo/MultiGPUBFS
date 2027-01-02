@@ -128,3 +128,59 @@ def test_projected_archive_revalidates_original_binary_witness(tmp_path,monkeypa
     archive["coordinates"]["generation_witnesses"][0]=[0,0]
     with pytest.raises(RuntimeError,match="STATE_ARCHIVE_COLUMN_CERTIFICATE"):
         _column_graph(graph,archive)
+
+def test_native_path_projection_all_target_roots_and_reverse():
+    from multigpubfs.path_coordinates import compile_native_path_coordinates,restore_path_state
+    from multigpubfs.path_search import inverse_action
+    graph=truth_table_graph(6,symbols=(-1000,7000));targets=[graph.successor(graph.start,0),graph.successor(graph.start,6)]
+    for reverse in (False,True):
+        native,roots,proof=compile_native_path_coordinates(graph,targets,deadline=None,byte_planes=True,bidirectional=reverse)
+        assert proof["kind"]=="permutation-rooted-binary-span-v1"
+        assert [restore_path_state(row,proof) for row in roots]==targets
+        assert native.state_elements==7
+        if reverse:assert inverse_action(native)
+        for target,row in zip(targets,roots):
+            for label in range(graph.generator_count):
+                assert restore_path_state(native.successor(list(row),label),proof)==graph.successor(target,label)
+    _,_,proof=compile_native_path_coordinates(graph,targets,deadline=None,byte_planes=True,bidirectional=False,allow_binary_hull=False)
+    assert proof is None or proof["kind"]!="permutation-rooted-binary-span-v1"
+    invalid=targets[0].copy();invalid[0]=999
+    _,_,proof=compile_native_path_coordinates(graph,[*targets,invalid],deadline=None,byte_planes=True,bidirectional=False)
+    assert proof is None or proof["kind"]!="permutation-rooted-binary-span-v1"
+    # A wider coefficient catalogue can trade static memory against
+    # row width. Do not guess a native path timing/capacity benefit.
+    graph=truth_table_graph(5,blocks=6)
+    _,_,proof=compile_native_path_coordinates(graph,[graph.start],deadline=None,byte_planes=True,bidirectional=False)
+    assert proof is None or proof["kind"]!="permutation-rooted-binary-span-v1"
+
+def test_public_binary_hull_path_target_indices_and_complete_window(tmp_path):
+    from multigpubfs.api import open_session
+    from collections import Counter
+    graph=truth_table_graph(6,symbols=(-1000,7000))
+    targets=[graph.successor(graph.start,0),graph.successor(graph.start,6)]
+    # Off-hull target retains the public ID and cannot alias a valid root.
+    invalid=targets[0].copy();invalid[0]=999
+    targets.insert(0,invalid)
+    expected=Counter()
+    for length in (1,2,3):
+        for word in product(range(graph.generator_count),repeat=length):
+            state=graph.start
+            for label in word:state=graph.successor(state,label)
+            if state in targets:expected[targets.index(state),word]+=1
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        nearest=s.solve(graph,targets=targets)
+        window=s.solve(graph,targets=targets,goal_mode="window",extra_steps=2)
+    for result in (nearest,window):
+        assert result.report["d_min"]==1
+        assert result.report["binary_permutation_hull"]["rank"]==6
+    records=lambda r:Counter((row["target_index"],tuple(row["generator_ids"])) for row in r.iter_paths())
+    assert records(nearest)<=expected and sum(records(nearest).values())==1
+    assert records(window)==expected
+
+
+def test_all_targets_outside_binary_hull_exact_exclusion(tmp_path):
+    from multigpubfs.api import open_session
+    graph=truth_table_graph(6);bad=graph.start.copy();bad[0]=9
+    with open_session(gpus=1,output_root=tmp_path) as s:r=s.solve(graph,targets=[bad])
+    assert r.report["status"]=="UNREACHABLE"
+    assert r.report["domain_exclusion"]["method"]=="CERTIFIED_BINARY_PERMUTATION_HULL"

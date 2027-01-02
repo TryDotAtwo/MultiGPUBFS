@@ -84,6 +84,9 @@ def restore_path_state(state, evidence):
     if evidence.get("kind") == "synchronized_permutation":
         row = restore_path_state(state, evidence.get("storage_coordinates"))
         return restore_synchronized(row, evidence)
+    if evidence.get("kind") == "permutation-rooted-binary-span-v1":
+        from .permutation_binary_hull import decode_binary_hull_state
+        return decode_binary_hull_state(state,evidence)
     if evidence.get("kind") == "permutation_byte_planes":
         n, digits, symbols = evidence["original_state_elements"], evidence["planes"], evidence["alphabet"]
         if (evidence["schema"] != 1 or type(n) is not int or n <= 0
@@ -289,13 +292,15 @@ def _linear_projection(graph, targets, action, start, distinct, budget):
     return list(selected), projected, dict(layout, coefficients=[list(row) for row in coefficients])
 
 
-def compile_native_path_coordinates(graph, targets, *, deadline, byte_planes, bidirectional):
-    """Only project when every root lies in the same equivariant image.
+def compile_native_path_coordinates(graph, targets, *, deadline, byte_planes, bidirectional, allow_binary_hull=True):
+    """Only project when every target lies in the same equivariant image.
 
-    A gather commutes with the copy maps, as does its inverse. Checking
-    just the seed could alias an incompatible target to a reachable one.
+    The invariant binary offer is optional in maxmemory. Raw native
+    path memory has no packed-hull live comparison here, so require
+    a strict resident row-byte gain with no immutable map expansion.
     """
     options = dict(deadline=deadline, byte_planes=byte_planes, bidirectional=bidirectional)
+    baseline=None
     if graph.action_kind == "permutation":
         reduced, proof = compile_synchronized(graph, deadline)
         if proof is not None:
@@ -318,9 +323,23 @@ def compile_native_path_coordinates(graph, targets, *, deadline, byte_planes, bi
                     proof.update(storage_coordinates=storage,
                                  native_graph_sha256=storage["native_graph_sha256"],
                                  native_state_elements=native.state_elements)
-                return native, roots, proof
-    return compile_path_coordinates(graph, targets, **options)
-
+                baseline=native,roots,proof
+    if baseline is None:baseline=compile_path_coordinates(graph, targets, **options)
+    if allow_binary_hull and graph.action_kind=="permutation" and byte_planes and (deadline is None or monotonic()<deadline):
+        from .permutation_binary_hull import compile_permutation_binary_hull,raw_path_geometry_dominates
+        chart=compile_permutation_binary_hull(graph,deadline)
+        if chart is not None and raw_path_geometry_dominates(chart,baseline[0]):
+            roots=[]
+            for target in targets:
+                if deadline is not None and monotonic()>=deadline:return baseline
+                try:roots.append(tuple(chart.encode(target)))
+                except ValueError:break
+            else:
+                # The original label permutations are finite bijections
+                # on the certified invariant hull, so every reduced
+                # linear part is invertible, including reverse paths.
+                return chart.graph,roots,chart.proof()
+    return baseline
 
 def _omit_fixed_columns(graph, targets, representatives, mapping, best, budget):
     """Each left action preserves a column fixed by every individual label."""

@@ -63,6 +63,48 @@ def _reduce(value,basis,pivots):
     return coefficients
 
 
+
+def _decode_symbols(value,symbols,n,planes):
+    raw=value.to_bytes((n*planes+7)//8,"little");out=[]
+    for i in range(n):
+        code=0
+        for p in range(planes):
+            j=p*n+i;code|=((raw[j>>3]>>(j&7))&1)<<p
+        if code>=len(symbols):raise ValueError("BINARY_PERMUTATION_UNUSED_SYMBOL")
+        out.append(symbols[code])
+    return out
+
+
+def decode_binary_hull_state(state,proof):
+    """Decode a previously verified path certificate's compact row."""
+    if proof.get("schema")!=1 or proof.get("kind")!="permutation-rooted-binary-span-v1":
+        raise ValueError("BINARY_PERMUTATION_PATH_PROOF")
+    symbols=tuple(proof["symbols"]);n=proof["original_state_elements"];planes=proof["planes"]
+    basis=tuple(int(v,16) for v in proof["basis"]);origin=int(proof["origin"],16)
+    r=len(basis)
+    if (type(n) is not int or n<=0 or planes!=(len(symbols)-1).bit_length()
+            or len(state)!=r+1 or proof["native_state_elements"]!=len(state)
+            or any(type(x) is not int or x not in (0,1) for x in state) or state[-1]!=1
+            or len(symbols)!=len(set(symbols)) or not 0<=origin<1<<(n*planes)
+            or any(not 0<v<1<<(n*planes) for v in basis)):
+        raise ValueError("BINARY_PERMUTATION_PATH_LAYOUT")
+    mask=sum(x<<i for i,x in enumerate(state[:-1]))
+    return _decode_symbols(origin^_xor_columns(mask,basis),symbols,n,planes)
+
+
+def raw_path_geometry_dominates(chart,baseline):
+    """Strict raw row-byte gain and no immutable descriptor expansion.
+
+    Mirrors Rust generic_distributed_run::graph_bytes and
+    generic_memory::preferred_state_bytes. This is a static memory
+    comparison, not a device admission or throughput prediction.
+    """
+    if baseline.action_kind!="permutation":return False
+    from .memory_admission import permutation_state_bytes
+    old=baseline.state_elements;new=chart.graph.state_elements
+    return (8*new<old*permutation_state_bytes(baseline)
+            and 8*new*new+4<=4*old)
+
 @dataclass(frozen=True)
 class PermutationBinaryHull:
     source_digest:str
@@ -107,16 +149,7 @@ class PermutationBinaryHull:
                 or state[-1]!=1):raise ValueError("BINARY_PERMUTATION_KEY")
         mask=sum(x<<i for i,x in enumerate(state[:-1]))
         value=self.origin^_xor_columns(mask,self.basis)
-        raw=value.to_bytes((self.original_width*self.planes+7)//8,"little")
-        out=[]
-        for i in range(self.original_width):
-            code=0
-            for p in range(self.planes):
-                j=p*self.original_width+i
-                code|=((raw[j>>3]>>(j&7))&1)<<p
-            if code>=len(self.symbols):raise ValueError("BINARY_PERMUTATION_UNUSED_SYMBOL")
-            out.append(self.symbols[code])
-        return out
+        return _decode_symbols(value,self.symbols,self.original_width,self.planes)
 
     def project(self,state):return self.encode(state)
     def expand(self,state):return self.decode(state)

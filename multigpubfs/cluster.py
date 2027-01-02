@@ -2236,9 +2236,13 @@ class Cluster:
         if capabilities.get(capability) is not True:
             raise RuntimeError("CLUSTER_NATIVE_DISTRIBUTED_NEAREST_UNAVAILABLE")
         graph, targets = _graph_and_targets(graph, None, options["targets"])
+        # Binary hull acquisition has rank-local resource admission. Until
+        # a common proof and unanimous admission are negotiated, preserve
+        # the existing identical per-rank coordinate lowering.
         native_graph, roots, coordinates = _native_path_inputs(
             graph, targets, _active_path_targets(graph, targets, direction),
-            preset=options.get("preset"), bidirectional=direction == "bidirectional")
+            preset=options.get("preset"), bidirectional=direction == "bidirectional",
+            allow_binary_hull=False)
         deadline = _deadline(options.get("max_seconds"), started)
         key = f"job/{self.sequence}/nearest-budget"
         if self.placement.rank == 0:
@@ -2305,9 +2309,13 @@ class Cluster:
         elif capabilities.get(f"graph_path_window_{direction}_v1") is not True:
             raise RuntimeError("CLUSTER_NATIVE_WINDOW_UNAVAILABLE")
         graph, targets = _graph_and_targets(graph, None, options["targets"])
+        # Binary hull acquisition has rank-local resource admission. Until
+        # a common proof and unanimous admission are negotiated, preserve
+        # the existing identical per-rank coordinate lowering.
         native_graph, roots, coordinates = _native_path_inputs(
             graph, targets, _active_path_targets(graph, targets, direction),
-            preset=options.get("preset"), bidirectional=direction == "bidirectional")
+            preset=options.get("preset"), bidirectional=direction == "bidirectional",
+            allow_binary_hull=False)
         deadline = _deadline(options.get("max_seconds"), started)
         prefix = f"job/{self.sequence}/window/"
 
