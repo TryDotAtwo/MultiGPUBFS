@@ -6,7 +6,8 @@ import time
 
 def native_call(request, library, result_type, cancel_type, terminal_capacity, layer_capacity):
     ternary = bool(request.get("ternary_permutation") or request.get("probe_ternary_peers") or request.get("probe_ternary_modes"))
-    prefix="mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
+    affine=bool(request.get("graded_affine"))
+    prefix="mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
     mark_fn=getattr(library,prefix+"_pull_v1",None)
     function=getattr(library,prefix+"_traverse_v1",None)
     if mark_fn is None or function is None or mark_fn()!=1:
@@ -32,7 +33,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         return {"atomic_peer_access":[list(map(bool,matrix[i*world:(i+1)*world])) for i in range(world)]}
     n=request["n"];rows=request["rotation_moves"];world=len(request["devices"])
     devices=(u32*world)(*request["devices"]);ends=(u64*world)(*request["owner_word_ends"])
-    moves=(u32*(len(rows)*n))(*(v for row in rows for v in row))
+    moves=(u32*(len(rows)*n*(n+1) if affine else len(rows)*n))(*(v for row in rows for v in row))
     layers=(u64*request.get("pilot_layers",layer_capacity))()
     previous,terminal=(u64*terminal_capacity)(),(u64*terminal_capacity)()
     allocated=(u64*world)()
@@ -131,12 +132,19 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                               u32,ct.POINTER(u32),ct.POINTER(u32)]
                 hybrid_args=[(u64*world)(*requested_owned),(u64*world)(*request["ternary_sparse_headroom_by_rank"]),
                              actual_owned,statistics,int(dihedral),ct.byref(peer_mode),ct.byref(actual_local)]
-    function.argtypes=[u32,*token_types,ct.POINTER(u32),u32,ct.POINTER(u32),u32,ct.POINTER(u64),
+    if affine:
+        initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u32)]
+        initial_args=[request["affine_modulus"],request["affine_period"],n,
+            (u32*n)(*request["affine_divisors"]),(u32*n)(*request["affine_coefficients"]),
+            moves,len(rows),(u32*len(rows))(*request["affine_witnesses"])]
+    else:
+        initial_types=[u32,*token_types,ct.POINTER(u32),u32];initial_args=[n,*token_args,moves,len(rows)]
+    function.argtypes=[*initial_types,ct.POINTER(u32),u32,ct.POINTER(u64),
                        ct.POINTER(u64),u32,ct.POINTER(u64),ct.POINTER(u64),u32,
                        ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64),*hybrid_types]
     function.restype=ct.c_int
     mark("READY",0)
-    code=function(n,*token_args,moves,len(rows),devices,world,ends,layers,len(layers),
+    code=function(*initial_args,devices,world,ends,layers,len(layers),
                   previous,terminal,terminal_capacity,ct.byref(result),cancel,None,error,len(error),allocated,*hybrid_args)
     mark("RETURNED",result.layer_count)
     if code:
@@ -169,7 +177,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
                 ternary_dihedral_local_generators=actual_local.value if dihedral else None,
-                graded_permutation=not ternary,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
+                graded_permutation=not ternary and not affine,graded_affine=affine,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
                 wall_ns=result.wall_ns,frontier_peak_bytes=result.frontier_peak_bytes,
                 previous_ids=ids(previous,result.penultimate_count),terminal_ids=ids(terminal,result.terminal_count),
                 sent_bytes=result.sent_bytes,sent_messages=result.sent_messages,

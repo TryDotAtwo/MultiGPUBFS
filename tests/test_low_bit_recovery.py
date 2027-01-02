@@ -62,18 +62,24 @@ def test_layer_count_limit_is_not_a_memory_witness(tmp_path):
     result,execution,done=late_low_bit_recovery(output,record,selection(),nope,nope,deadline=None)
     assert not done and result is record
 
-def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,tmp_path):
+@pytest.mark.parametrize("affine",[False,True])
+def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,tmp_path,affine):
     import json
     import multigpubfs.api as api
     from multigpubfs import GraphDefinition,open_session,_topspin,distributed_launch,memory_admission,profile_selection
     from multigpubfs import capacity_recovery
     from multigpubfs.memory_admission import TraversalMemory
-    g=GraphDefinition.permutation([[1,0,2,3],[1,2,3,0],[3,0,1,2]],list(range(4)))
-    exact=g.exact_layers(24);sizes=list(map(len,exact))
+    if affine:
+        q=5;g=GraphDefinition.matrix(3,1,[([1,0,1,0,1,1,0,0,1],q),([1,0,1,1,1,0,0,0,1],q)],[0,0,1])
+        flag="graded_affine";domain=25
+    else:
+        g=GraphDefinition.permutation([[1,0,2,3],[1,2,3,0],[3,0,1,2]],list(range(4)))
+        flag="graded_permutation";domain=24
+    exact=g.exact_layers(domain);sizes=list(map(len,exact))
     generic=TraversalMemory("segmented24","batch","DEFAULT_HASH",{})
     inventory=[dict(device=0,free_bytes=8<<30,physical_free_bytes=8<<30,
                     cold_additional_reserve_bytes=0,additional_reserve_bytes=0)]
-    caps={"graded_permutation_pull_v1":True}
+    caps={flag+"_pull_v1":True}
     calls=[]
     monkeypatch.setattr(api,"native_runtime",lambda *_a,**_k:("native",{}))
     monkeypatch.setattr(api,"_analytic_plan",lambda *_a,**_k:None)
@@ -101,15 +107,15 @@ def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,
                                    speed_status="UNVERIFIED",attempts=[])
     monkeypatch.setattr(execution_selection,"choose_execution",choose)
     def lowbit(actual,output,native,env,devices,request):
-        assert request["graded_permutation"] and request["rank_domain"]==24
+        assert request[flag] and request["rank_domain"]==domain
         calls.append("lowbit")
         output.mkdir()
         (output/"states.json").write_text(json.dumps({"current":sorted(exact[-1]),"previous_small":sorted(exact[-2])}))
-        return dict(backend="graded_permutation_dense_frontier",status="COMPLETE",reason="FRONTIER_EXHAUSTED",
+        return dict(backend=flag+"_dense_frontier",status="COMPLETE",reason="FRONTIER_EXHAUSTED",
                     layer_sizes=sizes,graph_digest=actual.digest(),bfs_seconds=2.)
     monkeypatch.setattr(_topspin,"traverse",lowbit)
     with open_session(devices=(0,),output_root=tmp_path,tune="auto") as session:
         result=session.bfs(g,preset="maxmemory",max_seconds=None)
     assert result.bfs_completed and calls==["ordinary","lowbit"]
-    assert result.report["execution_selection"]["selected"]=="graded_permutation_dense"
+    assert result.report["execution_selection"]["selected"]==flag+"_dense"
     assert result.report["capacity_recovery"]["low_bit_restart"]["status"]=="PUBLISHED"

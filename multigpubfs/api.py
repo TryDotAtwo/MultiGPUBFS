@@ -2570,6 +2570,11 @@ class BfsSession:
                                     reachable=graded_reachable,deadline=phase_limit,native=native)
                                 if ternary is not None:
                                     orbit_requests["ternary_permutation_dense"]=ternary
+                                else:
+                                    from ._topspin import graded_affine_capacity_request
+                                    affine_grade=graded_affine_capacity_request(graph,max_seconds,capabilities,env,
+                                        devices,load_inventory(),deadline=phase_limit)
+                                    if affine_grade is not None:orbit_requests["graded_affine_dense"]=affine_grade
                         # Dihedral frontiers passed their own live ABI/memory admission;
                         # rotation descriptors still require execution comparison.
                         admitted.update({key: True for key in orbit_requests if key not in rotations})
@@ -3404,10 +3409,11 @@ class BfsSession:
                             and not self._pool.poisoned
                             and "MGBFS_ORBIT_BITS" not in env and "MGBFS_DIHEDRAL_BITS" not in env
                             and (capabilities.get("graded_permutation_pull_v1") is True
-                                 or capabilities.get("ternary_permutation_pull_v1") is True)):
+                                 or capabilities.get("ternary_permutation_pull_v1") is True
+                                 or capabilities.get("graded_affine_pull_v1") is True)):
                         from .capacity_recovery import late_low_bit_recovery
                         from ._topspin import (graded_permutation_capacity_request,
-                                              ternary_permutation_capacity_request,
+                                              ternary_permutation_capacity_request,graded_affine_capacity_request,
                                               traverse as low_bit_traverse)
                         def offer_low_bit():
                             try:
@@ -3422,7 +3428,10 @@ class BfsSession:
                                     candidate=ternary_permutation_capacity_request(
                                         graph,None,capabilities,env,devices,live,reachable=graded_reachable,
                                         deadline=end,native=native,witnessed_capacity_stop=True)
-                                    return ("ternary_permutation_dense",candidate) if candidate is not None else None
+                                    if candidate is not None:return "ternary_permutation_dense",candidate
+                                    candidate=graded_affine_capacity_request(graph,None,capabilities,env,devices,live,
+                                        deadline=end,witnessed_capacity_stop=True)
+                                    return ("graded_affine_dense",candidate) if candidate is not None else None
                             except (ProfileBudgetExpired,subprocess.TimeoutExpired):
                                 return None
                         def launch_low_bit(request,target):

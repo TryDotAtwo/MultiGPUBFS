@@ -589,6 +589,56 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
                 graded_plan=plan)
 
 
+def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,inventory,
+                                   *,deadline,witnessed_capacity_stop=False,proof=None):
+    """Exact capacity arm for rooted affine cyclic-grade certificates."""
+    from .memory_admission import explicit_frontier_environment
+    from .work_limits import normalize
+    from .rooted_sparse_packed import compile_rooted_sparse_certificate
+    from .rooted_ideal_key import idealize_rooted_certificate
+    from .rooted_cyclic_grade import packed_grade,native_payload
+    from .graded_permutation import estimate_word_arena
+    from .affine_coordinates import AffineBudgetExceeded
+    from .structural_storage import ProofUnavailable
+    if (capabilities.get("graded_affine_pull_v1") is not True or graph.action_kind!="matrix"
+            or explicit_frontier_environment(env) or _ORBIT_BITS_ENV in env or _DIHEDRAL_BITS_ENV in env
+            or not inventory or len(devices)!=len(inventory)):
+        return None
+    try:
+        if proof is None:
+            proof=compile_rooted_sparse_certificate(graph,deadline)
+            if proof is not None:proof=idealize_rooted_certificate(proof,deadline) or proof
+        if proof is None or proof.get("source_graph_digest")!=graph.digest():return None
+        cert=packed_grade(proof,deadline)
+        if cert is None:return None
+        extra=native_payload(cert,proof)
+        if extra is None:return None
+    except (AffineBudgetExceeded,ProofUnavailable,MemoryError):return None
+    g=cert.grade;domain=g.domain
+    if any(type(row.get("free_bytes")) is not int or row["free_bytes"]<0
+           or type(row.get("additional_reserve_bytes",0)) is not int
+           or row.get("additional_reserve_bytes",0)<0 for row in inventory):return None
+    available=sum(max(0,row["free_bytes"]-row.get("additional_reserve_bytes",0)) for row in inventory)
+    if available<g.bitmap_bytes or (not witnessed_capacity_stop and available>=(2*domain+7)//8):return None
+    n=extra["n"];row_bytes=4*len(extra["rotation_moves"])*n*(n+1)
+    def estimate(peers):
+        return estimate_word_arena(g.plane_words,4*g.period,row_bytes,domain,1,inventory,peers,
+                                   _TERMINAL_CAPACITY,_DENSE_CONTEXT_GUARD)
+    plan=estimate([[i==j for j in range(len(devices))] for i in range(len(devices))])
+    if plan is None and len(devices)>1:
+        from .gpu_memory import discover_arena_peers
+        edges=discover_arena_peers(devices,env,deadline)
+        if edges is None:return None
+        plan=estimate([[i==j or edges.get((devices[i],devices[j]))==1 for j in range(len(devices))]
+                       for i in range(len(devices))])
+    if plan is None:return None
+    return dict(graded_affine=True,mode="dense",rank_layout="graded_affine_ideal",
+                rank_domain=domain,allocated_rank_domain=domain,rotation_shifts=0,
+                rotation_full_domain=False,orbit_reachable_states=None,orbit_kind="graded_affine",
+                coordinates=tuple(range(graph.state_elements)),ring_capacity=0,
+                max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],graded_plan=plan,**extra)
+
+
 def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, devices, inventory,
                                          *, reachable, deadline, native, witnessed_capacity_stop=False):
     """The same capacity-only alternative for inverse-closed multiset actions."""
@@ -1008,7 +1058,7 @@ def _native_call(request):
         library = ct.CDLL(request["library"])
     except OSError as error:
         raise FrontierUnavailable("TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild the CUDA library") from error
-    if request.get("graded_permutation") or request.get("ternary_permutation") or request.get("probe_ternary_peers") or request.get("probe_ternary_modes"):
+    if request.get("graded_permutation") or request.get("graded_affine") or request.get("ternary_permutation") or request.get("probe_ternary_peers") or request.get("probe_ternary_modes"):
         if __package__:
             from .graded_permutation_native import native_call
         else:
@@ -1406,6 +1456,14 @@ def _decode_ids(ids, count, labels, rank_layout, rank_domain, request=None):
         raise RuntimeError("TOPSPIN_FRONTIER_INVALID_TERMINAL_IDS")
     states = []
     for identifier in ids:
+        if rank_layout == "graded_affine_ideal":
+            q=request["affine_modulus"];z=[]
+            for d in request["affine_divisors"]:
+                identifier,x=divmod(identifier,q//d);z.append(x*d)
+            if identifier:raise RuntimeError("GRADED_AFFINE_ORDINAL")
+            states.append([(b+sum(a*z[j] for j,a in row))%q for b,row in
+                           zip(request["affine_origin"],request["affine_decoder"])])
+            continue
         if rank_layout == "graded_lex":
             state,_ = _unrank(identifier,labels)
             states.append(state)
@@ -1518,9 +1576,9 @@ def _fixed_dihedral_allocation(request, native_result, world):
 
 def _observed_allocation(request, native_result, world):
     """Validate resident Dense storage separately from any orbit certificate."""
-    if request.get("graded_permutation") or request.get("ternary_permutation"):
+    if request.get("graded_permutation") or request.get("graded_affine") or request.get("ternary_permutation"):
         ternary=bool(request.get("ternary_permutation"))
-        flag="ternary_permutation" if ternary else "graded_permutation"
+        flag="ternary_permutation" if ternary else "graded_affine" if request.get("graded_affine") else "graded_permutation"
         plan=request["graded_plan"]
         if request.get("ternary_serial_peer") and native_result.get("ternary_peer_mode") not in (2,3):
             raise RuntimeError("TERNARY_PEER_MODE_RECEIPT")
@@ -1599,11 +1657,11 @@ def _observed_allocation(request, native_result, world):
                 or tuple(request["owner_word_ends"])!=tuple(plan["owner_word_ends"])):
             raise RuntimeError("GRADED_PERMUTATION_ALLOCATION_RECEIPT")
         ends=plan["owner_word_ends"]
-        arena=[(4 if ternary else 8)*(end-begin) for begin,end in zip((0,*ends),ends)]
+        arena=[(4 if ternary else 4*request["affine_period"] if request.get("graded_affine") else 8)*(end-begin) for begin,end in zip((0,*ends),ends)]
         if native_result.get("frontier_peak_bytes")!=sum(arena)+sum(scratch):
             raise RuntimeError("GRADED_PERMUTATION_ARENA_RECEIPT")
         return dict(scope="FIXED_DEVICE_ARENAS",domain=request["rank_domain"],bits=1.6 if ternary else 1,
-                    owner_ends=list(ends),owner_units="ternary_words" if ternary else "parity_plane_words",
+                    owner_ends=list(ends),owner_units="ternary_words" if ternary else "cyclic_grade_plane_words" if request.get("graded_affine") else "parity_plane_words",
                     arena_bytes_by_rank=arena,scratch_bytes_by_rank=scratch,allocated_bytes_by_rank=list(allocation))
     storage = native_result.get("rank_storage")
     if storage is None:
@@ -1696,7 +1754,7 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     # Its allocation alone gives no independent reachable-size certificate.
     require_full = "arena" in request or request.get("rotation_full_domain", False)
     dihedral = request.get("orbit_kind") == "dihedral"
-    period = 1 if (request.get("graded_permutation") or request.get("ternary_permutation")) else request["n"] * (2 if dihedral else 1)
+    period = 1 if (request.get("graded_permutation") or request.get("graded_affine") or request.get("ternary_permutation")) else request["n"] * (2 if dihedral else 1)
     if status == "COMPLETE" and (total % period or (require_full and total != rank_domain)):
         raise RuntimeError("TOPSPIN_FRONTIER_INCOMPLETE_ROTATION_ORBIT")
     reachable = _certified_reachability(request)
@@ -1767,11 +1825,15 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
                 (request.get("live_budget") or {}).get("commit_layers") and len(sizes) == _LAYER_CAPACITY)):
             raise RuntimeError("ORBIT_INVALID_COMMIT_LIMIT")
         report.update(native_stop_reason=reason, reason="PROFILE_LAYER_LIMIT", layer_limit_at_commit=True)
-    if ((request.get("graded_permutation") or request.get("ternary_permutation")) and "pilot_layers" in request
+    if ((request.get("graded_permutation") or request.get("graded_affine") or request.get("ternary_permutation")) and "pilot_layers" in request
             and reason=="LAYER_CAPACITY_LIMIT" and len(sizes)==request["pilot_layers"]):
         report.update(native_stop_reason=reason, reason="PROFILE_LAYER_LIMIT", layer_limit_at_commit=True)
-    if request.get("graded_permutation") or request.get("ternary_permutation"):
-        report["ternary_permutation_full_domain_scan" if request.get("ternary_permutation") else "graded_permutation_full_domain_scan"]=True
+    if request.get("graded_permutation") or request.get("graded_affine") or request.get("ternary_permutation"):
+        report["ternary_permutation_full_domain_scan" if request.get("ternary_permutation") else
+               "graded_affine_grade_class_scan" if request.get("graded_affine") else "graded_permutation_full_domain_scan"]=True
+        if request.get("graded_affine"):
+            report["affine_period"]=request["affine_period"]
+            report["affine_grade_program_digest"]=request["affine_grade_program_digest"]
         report["peer_load_traffic"]="UNMEASURED"
         if request.get("ternary_serial_peer") or request.get("ternary_dihedral"):
             report["ternary_peer_mode"]={1:"SINGLE_OWNER",2:"PARALLEL_NATIVE_ATOMIC",3:"SERIAL_IMMUTABLE_REMOTE"}[native_result["ternary_peer_mode"]]
