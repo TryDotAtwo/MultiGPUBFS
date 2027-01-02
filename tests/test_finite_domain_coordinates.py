@@ -46,9 +46,14 @@ def test_coupled_sum_uses_smaller_field_without_asserting_product_reachability()
         a.append((m,65537))
     g=GraphDefinition.matrix(n,1,a,[0,0,0,1,0,0,0,0])
     p=compile_finite_domain_graph(g)
-    assert p and p.prime==3 and p.hull_size==12
+    assert p and p.prime==2 and p.mode=="binary-polynomial" and p.bits==5 and p.hull_size==12
+    # The earlier exact ternary index chart is retained as a valid
+    # independent representation, but the joint binary span is narrower.
+    from multigpubfs.finite_domain_coordinates import _compile
+    ternary=_compile(g,supplied={"mode":"index","domains":p.proof()["domains"]})
+    assert ternary and ternary.prime==3 and ternary.bits==6
     assert sum(g.exact_layer_sizes(12))==7
-    oracle(g,p,12)
+    oracle(g,p,12);oracle(g,ternary,12)
 
 def test_closed_binary_function_span_enlarges_index_features_only_when_needed():
     # A six-cycle is not affine on root-first numeric indices over F7.

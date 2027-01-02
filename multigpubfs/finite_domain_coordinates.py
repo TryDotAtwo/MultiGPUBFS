@@ -229,6 +229,7 @@ class FiniteDomainGraph:
     mode:str
     anchor:bool
     translation_rank:int=0
+    joint_features:tuple=()
 
     @property
     def lower_bound(self):return self.prime**self.translation_rank
@@ -238,35 +239,53 @@ class FiniteDomainGraph:
 
     @property
     def bits(self):
-        return sum(map(len,self.features))*(self.prime-1).bit_length()
+        return (len(self.joint_features) if self.mode in ("binary-polynomial","field-polynomial") else sum(map(len,self.features)))*(self.prime-1).bit_length()
 
     def encode(self,state):
         if len(state)!=len(self.domains) or any(type(v) is not int for v in state):
             raise ValueError("FINITE_DOMAIN_PHYSICAL")
-        out=[]
+        out=[];indices=[]
         for x,d,features in zip(state,self.domains,self.features,strict=True):
             if x not in d:raise ValueError("FINITE_DOMAIN_PHYSICAL")
-            index=d.index(x)
+            index=d.index(x);indices.append(index)
+            if self.mode in ("binary-polynomial","field-polynomial"):continue
             if self.mode=="index":
                 if features:out.append(index)
             else:out.extend((f>>index)&1 for f in features)
+        if self.mode=="binary-polynomial":
+            from .finite_domain_polynomial import evaluate
+            out=[evaluate(f,indices) for f in self.joint_features]
+        elif self.mode=="field-polynomial":
+            from .finite_domain_polynomial import field_evaluate
+            out=[field_evaluate(f,indices,self.prime) for f in self.joint_features]
         return out+[1] if self.anchor else out
 
     def decode(self,state):
         if len(state)!=self.graph.state_elements or any(type(x) is not int or not 0<=x<self.prime for x in state):
             raise ValueError("FINITE_DOMAIN_NATIVE")
         if self.anchor and state[-1]!=1:raise ValueError("FINITE_DOMAIN_ANCHOR")
-        out=[];at=0
+        out=[];at=0;indices=[]
         for d,features in zip(self.domains,self.features,strict=True):
             k=len(features)
-            if self.mode=="index":
+            if self.mode in ("index","field-polynomial"):
                 index=state[at] if k else 0
+                if index>=len(d):raise ValueError("FINITE_DOMAIN_NATIVE")
+            elif self.mode=="binary-polynomial":
+                index=sum(state[at+i]<<i for i in range(k))
                 if index>=len(d):raise ValueError("FINITE_DOMAIN_NATIVE")
             else:
                 indices=[i for i in range(len(d)) if tuple((f>>i)&1 for f in features)==tuple(state[at:at+k])]
                 if len(indices)!=1:raise ValueError("FINITE_DOMAIN_NATIVE")
                 index=indices[0]
-            out.append(d[index]);at+=k
+            out.append(d[index]);indices.append(index);at+=k
+        if self.mode=="binary-polynomial":
+            from .finite_domain_polynomial import evaluate
+            if [evaluate(f,indices) for f in self.joint_features]!=list(state[:len(self.joint_features)]):
+                raise ValueError("FINITE_DOMAIN_JOINT_FEATURE")
+        elif self.mode=="field-polynomial":
+            from .finite_domain_polynomial import field_evaluate
+            if [field_evaluate(f,indices,self.prime) for f in self.joint_features]!=list(state[:len(self.joint_features)]):
+                raise ValueError("FINITE_DOMAIN_JOINT_FEATURE")
         return out
 
     def proof(self):
@@ -277,6 +296,10 @@ class FiniteDomainGraph:
             feature_basis=[[hex(f) for f in fs] for fs in self.features],key_bits=self.bits,
             translation_rank=self.translation_rank,reachable_lower_bound=self.lower_bound)
         if self.lower_bound==self.hull_size:value["reachable_states"]=self.hull_size
+        if self.mode=="binary-polynomial":
+            value["joint_feature_basis"]=[[list(map(list,m)) for m in sorted(f)] for f in self.joint_features]
+        elif self.mode=="field-polynomial":
+            value["joint_feature_basis"]=[[[list(map(list,m)),c] for m,c in f] for f in self.joint_features]
         return value
 
 
@@ -333,6 +356,77 @@ def _lower(graph,domains,program,storage,work):
     return plan
 
 
+def _lower_polynomial(graph,domains,program,storage,work):
+    seed_features,features,output=program
+    k=len(features);anchor=any(b for rows in output for b,_ in rows.values())
+    width=k+int(anchor);generators=graph.generator_count
+    if not width or width*width*generators>work:return None
+    payload=width*width*generators*storage.pointer
+    storage.fits(3*payload);storage.retain(payload)
+    matrices=[];basis={};rank_work=work
+    for label in range(generators):
+        storage.check()
+        a=[0]*(width*width);delta=0;pure=True
+        for i,rows in enumerate(output):
+            bias,mask=rows[label]
+            pure=pure and mask==1<<i
+            if bias:delta|=1<<i
+            while mask:
+                j=(mask&-mask).bit_length()-1;mask&=mask-1
+                a[i*width+j]=1
+            if anchor:a[i*width+width-1]=bias
+        if anchor:a[-1]=1
+        matrices.append((a,2))
+        if pure:
+            while delta and rank_work>=k:
+                storage.check();rank_work-=k
+                j=delta.bit_length()-1
+                if j not in basis:basis[j]=delta;break
+                delta^=basis[j]
+    bound=prod(map(len,domains));hint=graph._data["expected_max_unique_states"]
+    expected=min(hint,bound) if hint is not None else bound
+    native=GraphDefinition.matrix(width,1,matrices,[0]*k+([1] if anchor else []),
+        name=graph._data["name"],generator_names=graph.generator_names,expected_max_unique_states=expected if expected<1<<64 else None)
+    plan=FiniteDomainGraph(graph.digest(),native,domains,seed_features,2,"binary-polynomial",anchor,len(basis),features)
+    if plan.lower_bound>plan.hull_size or plan.decode(native.start)!=graph.start or plan.encode(graph.start)!=native.start:
+        raise RuntimeError("FINITE_DOMAIN_POLYNOMIAL_ROOT")
+    return plan
+
+
+def _lower_field_polynomial(graph,domains,program,prime,storage,work):
+    seed_features,features,output=program
+    k=len(features);anchor=any(b for rows in output for b,_ in rows.values())
+    width=k+int(anchor);generators=graph.generator_count
+    if not width or width*width*generators>work:return None
+    payload=width*width*generators*storage.pointer
+    storage.fits(3*payload);storage.retain(payload)
+    matrices=[];basis={};rank_work=work
+    for label in range(generators):
+        storage.check();a=[0]*(width*width);delta=[0]*k;pure=True
+        for i,rows in enumerate(output):
+            bias,coeff=rows[label];delta[i]=bias
+            pure=pure and coeff==((i,1),)
+            for j,v in coeff:a[i*width+j]=v
+            if anchor:a[i*width+width-1]=bias
+        if anchor:a[-1]=1
+        matrices.append((a,prime))
+        if pure:
+            while rank_work>=k and any(delta):
+                storage.check();rank_work-=k
+                j=next(i for i,v in enumerate(delta) if v)
+                if j not in basis:
+                    inv=pow(delta[j],-1,prime);basis[j]=tuple(v*inv%prime for v in delta);break
+                scale=delta[j];delta=[(x-scale*y)%prime for x,y in zip(delta,basis[j],strict=True)]
+    bound=prod(map(len,domains));hint=graph._data["expected_max_unique_states"]
+    expected=min(hint,bound) if hint is not None else bound
+    native=GraphDefinition.matrix(width,1,matrices,[0]*k+([1] if anchor else []),
+        name=graph._data["name"],generator_names=graph.generator_names,expected_max_unique_states=expected if expected<1<<64 else None)
+    plan=FiniteDomainGraph(graph.digest(),native,domains,seed_features,prime,"field-polynomial",anchor,len(basis),features)
+    if plan.lower_bound>plan.hull_size or plan.decode(native.start)!=graph.start or plan.encode(graph.start)!=native.start:
+        raise RuntimeError("FINITE_DOMAIN_POLYNOMIAL_ROOT")
+    return plan
+
+
 def _compile(graph,deadline=None,supplied=None):
     if graph.action_kind!="matrix":return None
     def check():
@@ -347,13 +441,24 @@ def _compile(graph,deadline=None,supplied=None):
     # product tables have already been computed; never re-enumerate them.
     choices=[]
     requested=supplied.get("mode") if supplied is not None else None
-    for mode in ("index","binary-function"):
+    for mode in ("index","binary-function","binary-polynomial","field-polynomial"):
         if requested is not None and mode!=requested:continue
         lease=_Lease(work,entries+graph.state_elements,storage)
         try:
-            program=_index_program(domains,rules,tables,lease) if mode=="index" else _binary_program(domains,rules,tables,by_target,lease)
-            if program is None:continue
-            plan=_lower(graph,domains,program,storage,work)
+            if mode=="binary-polynomial":
+                from .finite_domain_polynomial import compile_polynomial_program
+                program=compile_polynomial_program(domains,rules,tables,by_target,lease,graph.generator_count)
+                plan=_lower_polynomial(graph,domains,program,storage,work)
+            elif mode=="field-polynomial":
+                from .finite_domain_polynomial import compile_field_polynomial_program
+                prime=_smallest_prime(max(map(len,domains)),lease)
+                program=compile_field_polynomial_program(domains,rules,tables,by_target,lease,graph.generator_count,prime)
+                if program is None:continue
+                plan=_lower_field_polynomial(graph,domains,program,prime,storage,work)
+            else:
+                program=_index_program(domains,rules,tables,lease) if mode=="index" else _binary_program(domains,rules,tables,by_target,lease)
+                if program is None:continue
+                plan=_lower(graph,domains,program,storage,work)
             if plan is not None:choices.append(plan)
             # Exact injectivity on the full box gives this information lower
             # bound. When index reaches it, no binary chart has a smaller
@@ -372,7 +477,7 @@ def compile_finite_domain_graph(graph,*,deadline=None):
 def restore_finite_domain_graph(graph,supplied):
     if (not isinstance(supplied,dict) or supplied.get("kind")!="matrix-finite-domain-v1"
             or supplied.get("original_graph_sha256")!=graph.digest() or not isinstance(supplied.get("domains"),list)
-            or supplied.get("mode") not in ("index","binary-function")):return None
+            or supplied.get("mode") not in ("index","binary-function","binary-polynomial","field-polynomial")):return None
     try:
         plan=_compile(graph,supplied=supplied)
         return plan if plan is not None and plan.proof()==supplied else None
