@@ -316,3 +316,20 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None):
             raise RuntimeError("SCHREIER_GRAPH_ROOT")
         return plan
     except (ProofUnavailable,MemoryError,RecursionError):return None
+
+
+
+def restore_schreier_product_graph(original,supplied):
+    """Reacquire the exact decoder from the original action, never
+    trust externally supplied graph dimensions or decoder hashes.
+    """
+    from .structural_storage import ProofStorage
+    if (not isinstance(supplied,dict) or supplied.get("kind")!="schreier-product-v1"
+            or supplied.get("schema")!=1 or supplied.get("original_graph_sha256")!=original.digest()
+            or type(supplied.get("native_state_elements")) is not int
+            or not 0<supplied["native_state_elements"]<original.state_elements):
+        return None
+    plan=compile_schreier_product_graph(original,ProofStorage(None),
+                                         maximum_elements=supplied["native_state_elements"])
+    if plan is None or plan.proof()!=dict(supplied):return None
+    return plan

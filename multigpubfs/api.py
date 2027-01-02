@@ -1508,6 +1508,41 @@ class BfsSession:
                 check_analysis.continuation = None
                 continuation_started = time.perf_counter()
                 if plan is not None:
+                    # A new structural proof can now solve an action
+                    # before the old synchronized-coordinate path is
+                    # reached. For row-wise archives, keep the exact
+                    # completed counts and compress their physical
+                    # payload without a second layer acquisition.
+                    if (save_all_states and graph.action_kind=="permutation"
+                            and getattr(plan[0],"archive_blocks",None) is None
+                            and getattr(plan[0],"packed_archive_reader",None) is None):
+                        from .synchronized_coordinates import compile_synchronized
+                        from .host_memory import HostDiskAdmissionError
+                        from .traversal_coordinates import (
+                            ProjectedAnalyticArchive,projected_output,restore_traversal_result,
+                        )
+                        coordinate_started=time.perf_counter()
+                        compact,certificate=compile_synchronized(graph,deadline=selection_deadline)
+                        if certificate is not None and compact.state_elements<graph.state_elements:
+                            structural_attempts.append({"scope":"coordinates","stage":"analytic_archive_projection",
+                                "outcome":"CERTIFIED","seconds":time.perf_counter()-coordinate_started,
+                                "physical_elements":graph.state_elements,"candidate_elements":compact.state_elements})
+                            try:
+                                pending,release=pilot_scope.enter_context(projected_output(
+                                    graph,compact,output,certificate,save_all_states=True))
+                            except HostDiskAdmissionError:
+                                pending=None
+                            if pending is not None:
+                                def publish_compact(report,policy):
+                                    release()
+                                    restored=restore_traversal_result(graph,compact,pending,report,certificate,
+                                                                      save_all_states=True)
+                                    restored["wall_seconds"]=time.perf_counter()-started
+                                    result=_traversal_result(graph,pending,restored,policy)
+                                    return replace(result,output=output)
+                                return _analytic_traversal(compact,ProjectedAnalyticArchive(plan[0],certificate),
+                                    pending,preset,started,deadline,save_all_states=True,backend=plan[1],
+                                    finish_projection=publish_compact,structural_attempts=structural_attempts)
                     return _analytic_traversal(graph, plan[0], output, preset, started, deadline,
                                                save_all_states=save_all_states, backend=plan[1],
                                                structural_attempts=structural_attempts)

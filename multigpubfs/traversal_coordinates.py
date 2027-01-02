@@ -43,6 +43,13 @@ class _ModuleProof(_EncodedProof):
         dict.__init__(self, plan.proof())
         self.plan = plan
 
+class _SchreierProof(_EncodedProof):
+    """Exact reachable product of certified transversal digit blocks."""
+    def __init__(self, plan):
+        dict.__init__(self, plan.proof())
+        self.plan = plan
+
+
 
 def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune="auto",
                                   native_options=None, env=None, registry=None, deadline=None,
@@ -159,7 +166,24 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
                 and tied.graph._data["action"]["rows"] * tied.graph.state_elements
                     <= native._data["action"]["rows"] * native.state_elements):
             native, proof = tied.graph, _ModuleProof(tied)
-    if (proof is None and pending_word is None) or deadline is not None and monotonic() >= deadline:
+    pending_schreier = None
+    if (preset == "maxmemory" and deferred_projection is not None
+            and pending_word is None and native.state_elements > 1
+            and (deadline is None or monotonic() < deadline)):
+        # A different native action representation is only a proposal.
+        # The ordinary selector keeps the previous chart until the live
+        # rank inventory and supported ranked codec show a capacity gain.
+        from .schreier_digits import compile_schreier_product_graph
+        from .structural_storage import ProofStorage, ProofUnavailable
+        def check_schreier():
+            if deadline is not None and monotonic() >= deadline:
+                raise ProofUnavailable("SCHREIER_COORDINATE_DEADLINE")
+        chart = compile_schreier_product_graph(
+            graph, ProofStorage(check_schreier), maximum_elements=native.state_elements-1)
+        if chart is not None and chart.graph.state_elements < native.state_elements:
+            pending_schreier = (chart.graph, _SchreierProof(chart))
+    if ((proof is None and pending_word is None and pending_schreier is None)
+            or deadline is not None and monotonic() >= deadline):
         return graph, None
     if output is not None:
         # The workers transfer compact vectors. Only the coordinator needs
@@ -175,6 +199,13 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
         if orbit_bounds is not None:
             # Only the identity is known here, not a reachable count.
             orbit_bounds["graph_digest"] = native.digest()
+    elif pending_schreier is not None:
+        deferred_projection.append(pending_schreier)
+        if orbit_bounds is not None:
+            # Exact rooted cardinality is invariant under both charts.
+            orbit_bounds.update(graph_digest=native.digest(),
+                                certified_reachable_states=pending_schreier[1]["reachable_states"])
+
     # Smaller vectors alone do not justify changing the balanced GPU plan.
     if preset == "balanced" and isinstance(proof, _OrbitProof):
         if orbit_bounds is not None:
@@ -217,6 +248,60 @@ def capacity_projection(candidate, inventory, capabilities, env, deadline, save_
         return status=="CANDIDATE"
     if not inventory or any(k.startswith("MGBFS_DENSE_") for k in env):
         return outcome("RETAINED_BASELINE","LIVE_INVENTORY_OR_EXPLICIT_COORDINATES")
+    if isinstance(proof, _SchreierProof):
+        if (preset != "maxmemory" or baseline is None or native.action_kind != "permutation"
+                or native.state_elements >= baseline.state_elements
+                or deadline is not None and monotonic() >= deadline):
+            return outcome("RETAINED_BASELINE","SCHREIER_PROJECTION_CONTRACT")
+        if save_all_states and capabilities.get("graph_save_all_states_v1") is not True:
+            return outcome("RETAINED_BASELINE","SCHREIER_ARCHIVE_ABI_UNAVAILABLE")
+        from .memory_admission import (automatic_dense, automatic_coordinate_arms,
+                                       uniform_matrix_rank_domain_possible)
+        # Screen exactly the native ranked graph and output mode.
+        common = dict(compact_allowed=len(inventory)>1, save_all_states=save_all_states)
+        detail={}
+        memory, rank = automatic_dense(native,capabilities,env,{},lambda:inventory,
+                                      diagnostics=detail,rank_nodes=topology[1] if topology else None,**common)
+        if memory is None or rank is None or rank[0] != proof["reachable_states"]:
+            return outcome("RETAINED_BASELINE","SCHREIER_NO_EXACT_RANK_CAPACITY",candidate=detail)
+        if deadline is not None and monotonic() >= deadline:
+            return outcome("RETAINED_BASELINE","SCHREIER_PROJECTION_DEADLINE")
+        prior={}
+        # Both graphs have the same certified N reachable states.
+        # A comparable ranked domain cannot be smaller than N, so it
+        # must be exactly N. The current uniform matrix ranked codecs
+        # have q-power domains. Exclude only this comparison if the
+        # exact N has a different arithmetic shape; unranked HASH
+        # fallback is still supported on the selected graph.
+        if uniform_matrix_rank_domain_possible(baseline,rank[0]) is False:
+            return outcome("CANDIDATE","SCHREIER_EXACT_RANK_CAPACITY_SCREEN",
+                rank_domain=rank[0],candidate=detail,baseline_coordinates=dict(
+                    status="EXCLUDED",reason="EXACT_RANK_DOMAIN_NOT_MATRIX_MODULUS_POWER",
+                    modulus=baseline._data["action"]["generators"][0]["modulo"]),
+                native_admission_required=True)
+        old_memory,old_rank=automatic_dense(baseline,capabilities,env,{},lambda:inventory,
+                                      diagnostics=prior,rank_nodes=topology[1] if topology else None,**common)
+        if old_memory is not None and old_rank is not None and old_rank[0] <= rank[0]:
+            return outcome("RETAINED_BASELINE","BASELINE_ALREADY_ADMITS_COMPARABLE_RANK",
+                           candidate=detail,baseline=prior)
+        # Affine/cyclic codecs may fit even when the ordinary dense
+        # screen declines. Do not mistake that decline for a general
+        # capacity obstruction. Use the same live catalog as the
+        # subsequent native selector, with its existing deadline.
+        old_coordinates={}
+        alternatives=automatic_coordinate_arms(
+            baseline,preset,capabilities,env,{},lambda:inventory,
+            diagnostics=old_coordinates,deadline=deadline,topology=topology,dense_only=True,**common)
+        if deadline is not None and monotonic() >= deadline:
+            return outcome("RETAINED_BASELINE","SCHREIER_PROJECTION_DEADLINE",
+                           candidate=detail,baseline=prior,baseline_coordinates=old_coordinates)
+        if any(a.memory.backend=="permutation_bitmap" and a.rank_domain is not None
+               and a.rank_domain <= rank[0] for a in alternatives):
+            return outcome("RETAINED_BASELINE","BASELINE_ALREADY_ADMITS_COMPARABLE_COORDINATES",
+                           candidate=detail,baseline=prior,baseline_coordinates=old_coordinates)
+        return outcome("CANDIDATE","SCHREIER_EXACT_RANK_CAPACITY_SCREEN",
+                       rank_domain=rank[0],candidate=detail,baseline=prior,
+                       baseline_coordinates=old_coordinates,native_admission_required=True)
     if isinstance(proof, _ModuleProof):
         # This path is created only for equal-width word->residue
         # transformations. Recheck the *actual* baseline and native ABI.
@@ -549,3 +634,21 @@ def projected_output(original, native, output, proof, *, save_all_states, supers
         coordinate_scope.reset(token)
         if not keep:
             shutil.rmtree(root)
+
+
+
+class ProjectedAnalyticArchive:
+    """Reuse a completed physical layer proof while storing only its
+    certified synchronized representative positions.
+    """
+    def __init__(self,orbit,proof):
+        self.orbit=orbit
+        self.positions=tuple(proof["representative_positions"])
+
+    def __getattr__(self,name):
+        if name in ("archive_blocks","packed_archive_reader"):raise AttributeError(name)
+        return getattr(self.orbit,name)
+
+    def iter_layer_states(self,depth):
+        for row in self.orbit.iter_layer_states(depth):
+            yield tuple(row[i] for i in self.positions)

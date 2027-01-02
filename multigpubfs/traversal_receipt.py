@@ -17,6 +17,7 @@ _STATE_ENCODING = "signed_int64_le_vectors"
 _COLUMN_ENCODING = "matrix_columns_i64_le_v1"
 _ORBIT_ENCODING = "unitriangular_orbit_i64_le_v1"
 _ROOT_MODULE_ENCODING = "matrix_root_module_i64_le_v1"
+_SCHREIER_ENCODING = "schreier_product_i64_le_v1"
 _SYNC_ENCODING = "synchronized_permutation_i64_le_v1"
 _RANK_FILES = {"states": "states.bin", "layers": "layers.jsonl"}
 _STATUSES = ("COMPLETE", "INCOMPLETE")
@@ -493,6 +494,16 @@ def _column_graph(original, manifest, *, decoders=None):
         native, proof, encoding = plan.graph, _OrbitProof(plan), _ORBIT_ENCODING
         if decoders is not None:
             decoders.append(lambda row: tuple(plan.decode(row)))
+    elif manifest.get("state_encoding") == _SCHREIER_ENCODING:
+        from .traversal_coordinates import _SchreierProof
+        from .schreier_digits import restore_schreier_product_graph
+        supplied=manifest.get("coordinates")
+        plan=(supplied.plan if isinstance(supplied,_SchreierProof)
+              else restore_schreier_product_graph(original,supplied))
+        if plan is None or plan.source_digest!=original.digest():
+            raise RuntimeError("STATE_ARCHIVE_COLUMN_CERTIFICATE")
+        native,proof,encoding=plan.graph,_SchreierProof(plan),_SCHREIER_ENCODING
+        if decoders is not None:decoders.append(lambda row:tuple(plan.decode(row)))
     elif manifest.get("state_encoding") == _ROOT_MODULE_ENCODING:
         from .root_module_coordinates import restore_root_module_graph
         from .affine_module_coordinates import restore_affine_module_graph
@@ -584,6 +595,7 @@ def wrap_projected_archive(output, original, native, report, proof):
     storage = report.get("state_archive")
     _verified_locator(output, storage)
     encoding = (_ORBIT_ENCODING if proof.get("kind") == "unitriangular-orbit-v1" else
+                _SCHREIER_ENCODING if proof.get("kind") == "schreier-product-v1" else
                 _ROOT_MODULE_ENCODING if proof.get("kind") in ("matrix-root-module-v1", "matrix-affine-module-v1", "matrix-tied-rows-v1") else
                 _SYNC_ENCODING if original.action_kind == "permutation" else _COLUMN_ENCODING)
     manifest = dict(schema=2, graph_digest=original.digest(), state_width=original.state_elements,

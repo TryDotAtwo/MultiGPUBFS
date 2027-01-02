@@ -2127,9 +2127,29 @@ def _affine_layout_objective(graph, preset, canonical_codec, coordinates, canoni
     return plan
 
 
+def uniform_matrix_rank_domain_possible(graph, domain):
+    """Necessary shape of the current native matrix ranked catalog.
+
+    Binary and prime affine hulls (including the structural bridge)
+    have q**dimension states. Uniform composite free boxes/spans have
+    q**dimension, and the quadratic residue chart has q states.
+    The phase codecs are permutation-only. This is a restriction on
+    those existing codecs, not on the actual matrix orbit.
+    """
+    if graph.action_kind!="matrix" or type(domain) is not int or domain<1:
+        return None
+    moduli={m["modulo"] for m in graph._data["action"]["generators"]}
+    if len(moduli)!=1:return None
+    q=next(iter(moduli))
+    if q<2:return None
+    value=domain
+    while value>1 and value%q==0:value//=q
+    return value==1
+
+
 def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_inventory, *,
                               compact_allowed=False, save_all_states=False, diagnostics=None, deadline=None,
-                              topology=None):
+                              topology=None,dense_only=False):
     """Use the same bounded exact-coordinate catalog in local and external sessions."""
     arms, semantic_cache = [], {}
     for codec, compile_coordinates in (
@@ -2168,7 +2188,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[codec.candidate] = status
         if arm is not None:
             arms.append(arm)
-        if codec in RESIDUE_COORDINATES and codec is not MATRIX_RESIDUE_COORDINATES:
+        if dense_only or codec in RESIDUE_COORDINATES and codec is not MATRIX_RESIDUE_COORDINATES:
             continue
         status = {}
         packed = automatic_packed_affine_hash(
