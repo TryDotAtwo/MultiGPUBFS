@@ -606,6 +606,12 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
             phase_memo["fitting_coupled_product"]=result
         return result,None
 
+    def modular_normal_layers():
+        if "modular_normal_layers" not in phase_memo:
+            from .modular_affine_normal_layers import compile_modular_normal_layers
+            phase_memo["modular_normal_layers"]=compile_modular_normal_layers(graph,check,require_coupled=True)
+        return phase_memo["modular_normal_layers"],None
+
     def binary_permutation_hull():
         from .permutation_binary_hull import compile_permutation_binary_hull,BinaryPermutationHullLayers
         chart=compile_permutation_binary_hull(graph,check=check)
@@ -650,10 +656,11 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         if graph.action_kind == "matrix":
             yield "matrix_radix", radix, False
             yield "matrix_block_product", lambda: (MatrixBlockProductLayers.compile(
-                graph, check=check, traversal=True,coupled_probe=lambda:coupled_matrix()[0],
+                graph, check=check, traversal=True,coupled_probe=lambda:modular_normal_layers()[0] or coupled_matrix()[0],
                 fitting_probe=lambda witnessed:fitting_product(witnessed)[0]), None), False
             yield "coupled_matrix", coupled_matrix, False
             yield "fitting_coupled_product", fitting_product, False
+            yield "modular_normal_layers", modular_normal_layers, False
             yield "matrix_radix_hidden_clock", radix_hidden_clock, False
         yield "affine_phase_product", deferred(".affine_product", "compile_affine_phase_product",
             method=None, kwargs=dict(check=check, traversal=True)), True
@@ -835,6 +842,8 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
     }
     if sampling_timed_out:
         report["terminal_sample_stop"] = "TIME_LIMIT"
+    if backend == "analytic_modular_affine_normal_layers":
+        report["modular_normal_layers"]=dict(orbit.facts,certified_reachable_states=orbit.domain)
     if backend == "analytic_binary_permutation_hull":
         report["binary_permutation_hull"]=dict(
             rank=orbit.chart.bits,original_elements=orbit.chart.original_width,
@@ -975,6 +984,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_coupled_permutation": "CERTIFIED_SHARED_GENERATOR_DISTANCES",
             "analytic_coupled_matrix": "CERTIFIED_DETERMINISTIC_SHARED_FACTOR_DISTANCES",
             "analytic_fitting_coupled_product": "CERTIFIED_INVARIANT_SHARED_FACTOR_DISTANCES",
+            "analytic_modular_affine_normal_layers": "CERTIFIED_RELATIVE_MACRO_DISTANCE_HISTOGRAM",
             "analytic_prime_translation": "CERTIFIED_PRIME_TRANSLATION_FACTORS",
             "analytic_cyclic_translation": "CERTIFIED_CYCLIC_TRANSLATION_FACTORS",
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",

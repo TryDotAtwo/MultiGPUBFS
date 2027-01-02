@@ -1,7 +1,7 @@
 """Exact conjugated-translation nearest words over finite residue ideals."""
 from collections import Counter,deque
 from dataclasses import dataclass
-from math import gcd,prod
+from math import gcd,lcm,prod
 from sys import getsizeof
 
 from .modular_affine_chart import apply,add,sub,identity_columns
@@ -117,6 +117,9 @@ def modular_shared_group_bound(chart,check):
             shared[A]=(*tuple((*v,0) for v in inv),(*inv_bias,1))
     if not any(any(v) for v in pure) or not shared:return None
     differences=tuple(tuple(sub(v,e,q) for v,e in zip(A,I)) for A in shared)
+    def single_order():
+        if len(shared)!=1:return None
+        A=next(iter(shared));return _single_modular_order_bound(A,adiv,q,chart.lower_bound,check)
     g=len(differences)
     storage.fits(2*n*n*g*(storage.pointer+getsizeof(q)))
     H=tuple(D[j][i] for i in range(n) for D in differences for j in range(n))
@@ -128,7 +131,7 @@ def modular_shared_group_bound(chart,check):
     upper=1;lower=chart.lower_bound
     for _ in range(generators):
         upper*=image
-        if upper>=lower:return None
+        if upper>=lower:return single_order()
     seen={I};queue=deque([I]);catalogues=set();progress=ProofProgress(check)
     def catalogue(A):return frozenset(apply(A,(*v,0),adiv,q)[:-1] for v in pure)
     catalogues.add(catalogue(I))
@@ -147,8 +150,43 @@ def modular_shared_group_bound(chart,check):
                 storage.retain(getsizeof(cat)+sum(getsizeof(v)+len(v)*getsizeof(q) for v in cat))
                 catalogues.add(cat)
             if len(seen)>upper:raise RuntimeError("MODULAR_SHARED_GROUP_BOUND")
-            if bound()>=lower:return None
+            if bound()>=lower:return single_order()
         progress.advance(g,len(queue)*g)
-    if bound()>=lower:return None
+    if bound()>=lower:return single_order()
     return dict(macro_upper=bound(),group_order_upper=upper,group_elements=len(seen),
                 conjugate_catalogues=len(catalogues),difference_image_size=image,quotient_generators=generators)
+
+
+@optional_proof
+def _single_modular_order_bound(A,div,q,lower,check):
+    """Annihilator/period certificate, not enumeration of a large group."""
+    I=identity_columns(div);n=len(div)
+    def compose(U,V):return tuple(apply(U,v,div,q) for v in V)
+    def power(k):
+        out=I;cur=A
+        while k:
+            check()
+            if k&1:out=compose(out,cur)
+            k>>=1
+            if k:cur=compose(cur,cur)
+        return out
+    def receipt(period):
+        if 2*period>=lower:return None
+        if power(period)!=I:return None
+        return dict(macro_upper=2*period,group_order_upper=period,group_elements=None,
+                    order_certificate="verified_single_affine_power")
+    # The additive exponent is a natural inexpensive first candidate.
+    # If it fails, derive an annihilating binomial exponent when A-I
+    # is nilpotent on the actual ideal group.
+    hit=receipt(q)
+    if hit is not None:return hit
+    E=tuple(sub(v,e,q) for v,e in zip(A,I));current=E;last=None;k=1;factor=1
+    while any(any(v) for v in current):
+        check()
+        _,diag,_,_=_modular_reduce(tuple(current[j][i] for i in range(n) for j in range(n)),n,q,check)
+        size=prod(q//gcd(q,d) for d in diag)
+        if size==last:return None # stable nonzero image; not nilpotent
+        last=size;factor=lcm(factor,k)
+        if 2*q*factor>=lower:return None
+        current=compose(E,current);k+=1
+    return receipt(q*factor)
