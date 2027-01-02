@@ -142,6 +142,20 @@ def compile_modular_normal_window(chart,targets,extra,check):
     result=compile_modular_suffix(chart,targets,maximum,check)
     if result is None:return None
     suffix,metrics=result
-    return ModularNormalWindow(proof,suffix,dict(modular_normal_padding_order=suffix.period,
+    facts=dict(modular_normal_padding_order=suffix.period,
         modular_normal_suffix_profiles=len(suffix.profiles),modular_normal_suffix_metrics=metrics,
-        modular_normal_suffix_max_length=maximum,modular_normal_window_count_status="NOT_ACQUIRED"))
+        modular_normal_suffix_max_length=maximum)
+    exact=None
+    if getattr(check,"remaining_seconds",None) is None:
+        from .modular_affine_normal_counts import count_modular_normal_words
+        counted=count_modular_normal_words(chart,targets,maximum,check,require_gain=True)
+        if counted is not None:
+            histogram,details=counted;distance=proof.result[0]
+            exact=sum(histogram[distance:])
+            facts["commuting_window_lengths"]=[dict(length=d,count=histogram[d]) for d in range(distance,maximum+1)]
+            facts["modular_normal_count_profile_work"]=sum(x[2] for x in details)
+            facts["modular_normal_count_macro_states"]=sum(x[1] for x in details)
+            facts["modular_normal_window_count_status"]="EXACT"
+        else:facts["modular_normal_window_count_status"]="OPTIONAL_PROOF_DECLINED"
+    else:facts["modular_normal_window_count_status"]="DEFERRED_OUTPUT_DEADLINE"
+    return ModularNormalWindow(proof,suffix,facts,exact)
