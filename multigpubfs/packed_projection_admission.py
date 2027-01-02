@@ -3,6 +3,7 @@
 Only the coordinator calls graph-plan; no rank is launched or GPU allocated.
 The winner is an offered representation, not a measured throughput claim.
 """
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -12,12 +13,24 @@ def native_packed_projection_query(native, capabilities, inventory, env, deadlin
                                    packet_address=None, external_device=None, scratch=None, orbit_bounds=None):
     """Prepare the exact ordinary launch environment, then ask graph-plan."""
     from .api import _traversal_exchange_env
-    from .distributed_launch import _execution_graph_plan
+    from .distributed_launch import _execution_graph_plan,_match_resident_reserve
     from .launch import run_graph
     from .traversal_coordinates import certified_orbit_environment
-    from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
+    from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget,query as native_query
 
     world=len(inventory)
+    def prepared_environment(graph,arm):
+        options,prepared=arm.memory.compile_launch(certified_orbit_environment(graph,env,orbit_bounds))
+        prepared=_traversal_exchange_env(prepared,capabilities,world,options.pop("transport",None),
+            arm.preset,False,packet_address,packet_slots=options.pop("packet_slots",None),external=external_device is not None)
+        if external_device is None:
+            placement={"devices":[row["device"] for row in inventory],"_prepare_execution_env":True}
+        else:
+            placement={"device":external_device,"_prepare_external_env":True}
+        prepared=run_graph(graph,None,executable=native,backend="generic",autotune=False,
+            memory_backend=arm.memory.backend,segment_strategy=arm.memory.strategy,
+            memory_preset=arm.preset,_native_env=prepared,**placement,**options)
+        return options,prepared
     def query(graph, arm):
         if deadline is not None and monotonic()>=deadline:
             return {"projection_admission_error":"CALLER_DEADLINE"}
@@ -31,16 +44,7 @@ def native_packed_projection_query(native, capabilities, inventory, env, deadlin
             with profile_budget(deadline),TemporaryDirectory(prefix="packed-projection-admit-",dir=scratch) as temporary:
                 directory=Path(temporary);definition=directory/"graph.json"
                 definition.write_text(graph.to_json(),encoding="utf-8")
-                options,prepared=arm.memory.compile_launch(certified_orbit_environment(graph,env,orbit_bounds))
-                prepared=_traversal_exchange_env(prepared,capabilities,world,options.pop("transport",None),
-                    arm.preset,False,packet_address,packet_slots=options.pop("packet_slots",None),external=external_device is not None)
-                if external_device is None:
-                    placement={"devices":[row["device"] for row in inventory],"_prepare_execution_env":True}
-                else:
-                    placement={"device":external_device,"_prepare_external_env":True}
-                prepared=run_graph(graph,None,executable=native,backend="generic",autotune=False,
-                    memory_backend=arm.memory.backend,segment_strategy=arm.memory.strategy,
-                    memory_preset=arm.preset,_native_env=prepared,**placement,**options)
+                options,prepared=prepared_environment(graph,arm)
                 plan=_execution_graph_plan(native,prepared,definition,directory,inventory,options.get("shards",1),
                     options.get("_batch"),raise_refusal=True)
                 if deadline is not None and monotonic()>=deadline:
@@ -54,7 +58,74 @@ def native_packed_projection_query(native, capabilities, inventory, env, deadlin
             # This optional comparator cannot turn a native incompatibility,
             # timeout or unavailable environment into a false capacity proof.
             return {"projection_admission_error":type(error).__name__}
+    def capacity_geometry(graph,arm,reachable_lower_bound):
+        """Separate conditional native default planner, never an admission."""
+        if capabilities.get("rooted_default_hash_geometry_v1") is not True:return None
+        if deadline is not None and monotonic()>=deadline:return None
+        threshold=world*0x7fff_fffe+1
+        if (type(reachable_lower_bound) is not int or reachable_lower_bound<threshold
+                or (graph._data["expected_max_unique_states"] is not None
+                    and graph._data["expected_max_unique_states"]<threshold)):return None
+        from .affine_packed import validate_certificate,native_program_geometry,PACKED_SHARED_OUTPUT_ABI
+        from .affine_coordinates import AffineBudgetExceeded
+        if capabilities.get(PACKED_SHARED_OUTPUT_ABI) is not True:return None
+        recipe=arm.recipe
+        if recipe is None or recipe.archive or recipe.mapped_index:return None
+        proof=recipe.certificate
+        if (proof.get("schema") not in (2,3,4,5) or proof.get("source_graph_digest")!=graph.digest()
+                or not validate_certificate(proof)):return None
+        try:
+            geometry=native_program_geometry(proof,deadline=deadline,
+                shared_output=capabilities.get(PACKED_SHARED_OUTPUT_ABI) is True,
+                reduced=recipe.reduced,allow_sparse_rows=recipe.sparse_rows)
+            if recipe.sparse_rows!=(geometry.get("transition_layout")=="sparse-changed-delta-rows-v2"):return None
+            labels=geometry.get("route_labels")
+            request=dict(schema=1,source_graph_digest=graph.digest(),program_digest=proof["program_digest"],
+                adapter=recipe.adapter,key_bytes=proof["key_bytes"],generator_bytes=geometry["native_generator_bytes"],
+                route_generators=len(labels) if labels is not None else len(proof["original_generators"]),
+                reachable_lower_bound=min(reachable_lower_bound,(1<<64)-1))
+            with profile_budget(deadline),TemporaryDirectory(prefix="packed-geometry-only-",dir=scratch) as temporary:
+                directory=Path(temporary);definition=directory/"graph.json";definition.write_text(graph.to_json(),encoding="utf-8")
+                inv=directory/"inventory.json";inv.write_text(json.dumps(inventory),encoding="utf-8")
+                path=directory/"geometry.json";path.write_text(json.dumps(request),encoding="utf-8")
+                options,prepared=prepared_environment(graph,arm)
+                if options.get("shards",1)!=1 or options.get("_batch") is not None:return None
+                prepared=_match_resident_reserve(prepared,inventory)
+                result=native_query([str(native),"graph-rooted-capacity-geometry",str(definition),str(inv),str(path)],
+                    env=prepared,capture_output=True,text=True,resident=False)
+                if result.returncode:return None
+                report=json.loads(result.stdout)
+            return _conditional_capacity_geometry(report,request,inventory)
+        except (AffineBudgetExceeded,ProfileBudgetExpired,RuntimeError,ValueError,TypeError,KeyError,OSError):
+            return None
+    query.capacity_geometry=capacity_geometry
     return query
+
+
+def _conditional_capacity_geometry(report,request,inventory):
+    if (not isinstance(report,dict) or type(report.get("schema")) is not int or report.get("schema")!=1
+            or report.get("status")!="CONDITIONAL_GEOMETRY_ONLY" or report.get("admission")!="NOT_ADMITTED"
+            or report.get("method")!="ROOTED_DEFAULT_HASH_GEOMETRY_V1" or report.get("request")!=request
+            or report.get("inventory")!=inventory or report.get("devices")!=[r["device"] for r in inventory]
+            or any(r.get("additional_reserve_bytes")!=report.get("reserve") for r in inventory)):return None
+    caps=report.get("conditional_capacity_by_rank");cuts=report.get("conditional_owner_cuts")
+    batch=report.get("conditional_batch_by_rank");note=report.get("batch_geometry")
+    world=len(inventory)
+    threshold=world*0x7fff_fffe+1
+    if report.get("upper_inactive_threshold")!=threshold or request.get("reachable_lower_bound",0)<threshold:return None
+    if (not isinstance(caps,list) or len(caps)!=world or any(type(x) is not int or not 0<x<=0x7fff_fffe for x in caps)
+            or not isinstance(cuts,list) or len(cuts)!=world+1 or cuts[0]!=0 or cuts[-1]!=1<<32
+            or any(type(x) is not int for x in cuts) or any(a>=b for a,b in zip(cuts,cuts[1:]))
+            or not isinstance(batch,list) or len(batch)!=world or any(type(x) is not int or x<=0 for x in batch)
+            or not isinstance(note,dict) or note.get("method")!="COMMON_RESOURCE_ENVELOPE_V1"
+            or note.get("scope")!="PLAN_ONLY" or note.get("domain_fits_each_minimum_queue_plan") is not False
+            or note.get("domain_fits_total_minimum_queue_storage") is not False
+            or any(x!=note.get("batch") for x in batch)):return None
+    floor=note.get("max_history_rows_by_rank")
+    if not isinstance(floor,list) or len(floor)!=world or any(type(x) is not int or not c<=x<=0x7fff_fffe for x,c in zip(floor,caps)):return None
+    return dict(method=report["method"],admission="UNVERIFIED",comparison_scope="CONDITIONAL_DEFAULT_CAPACITY_ONLY",
+                capacity_upper_by_rank=caps,conditional_owner_cuts=cuts,conditional_batch_by_rank=batch,
+                one_parent_capacity_ceiling=floor,conditional_request=request,upper_inactive_threshold=threshold)
 
 
 def _plan_geometry(plan, graph, arm, inventory):

@@ -214,6 +214,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inactive_orbit_upper_does_not_change_cold_default_geometry(){
+        let reserve=crate::generic_memory::admission_reserve_bytes().unwrap();
+        // Construct varied feasible byte budgets from actual layouts.
+        // The orbit upper is greater than the maximum aggregate
+        // capacity of *any* rank plan, independently of free memory.
+        for world in [1u32,2,3,5]{
+            for elements in [1u32,16,25,56]{
+                let generators=7;
+                let generator_bytes=8192;
+                let free=(0..world).map(|i|
+                    Plan::with_storage_history(elements,world,1,100+i*37,11,generators,
+                        generator_bytes,1,1).unwrap().device_bytes+reserve).collect::<Vec<_>>();
+                let inventory=(0..world).map(|i|json!({"sm_count":3+i,"threads_per_sm":16})).collect::<Vec<_>>();
+                let solve=|upper|admit(world,elements,1,generators,generator_bytes,&free,
+                    upper,1,1,HistoryMemory::one_history(0),Some(&inventory),None,true,false).unwrap();
+                let a=solve(None);
+                for upper in [Some(u64::from(world)*u64::from(crate::generic_memory::MAX_ARENA_CAPACITY)+1),Some(u64::MAX)]{
+                    let b=solve(upper);
+                    assert_eq!(serde_json::to_value(&a.0).unwrap(),serde_json::to_value(&b.0).unwrap());
+                    assert_eq!(a.1,b.1);assert_eq!(a.2,b.2);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn crossing_matches_exhaustive_heterogeneous_frontier() {
         // Independent oracle over integer pairs, including hash-table steps
         // and complete-parent rounding. Free bytes come from valid plans.

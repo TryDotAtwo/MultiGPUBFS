@@ -108,6 +108,7 @@ fn execute() -> Result<(), (i32, String)> {
             | Some("graph")
             | Some("graph-info")
             | Some("graph-plan")
+            | Some("graph-rooted-capacity-geometry")
             | Some("graph-local-plan")
             | Some("graph-rank")
             | Some("csr-rank")
@@ -188,6 +189,13 @@ fn execute() -> Result<(), (i32, String)> {
             return Err((2,"CLI_GRAPH_REQUIRES_LINUX_CUDA".into()));
         }
 
+        Some("graph-rooted-capacity-geometry") => {
+            #[cfg(all(feature="cuda",target_os="linux"))]
+            {let paths=args[1..].iter().map(|v|v.clone().into_string().map_err(|_|(2,"CLI_GRAPH_ARGUMENT_ENCODING".into()))).collect::<Result<Vec<_>,_>>()?;
+             mgbfs_runtime::generic_distributed_run::rooted_capacity_geometry(&paths).map_err(|e|(1,e))?;}
+            #[cfg(not(all(feature="cuda",target_os="linux")))]
+            return Err((2,"CLI_GRAPH_REQUIRES_LINUX_CUDA".into()));
+        }
         Some(command @ ("graph-info" | "graph-plan" | "graph-local-plan" | "graph-rank")) => {
             #[cfg(all(feature="cuda",target_os="linux"))]
             {let paths=args[1..].iter().map(|v|v.clone().into_string().map_err(|_|(2,"CLI_GRAPH_ARGUMENT_ENCODING".into()))).collect::<Result<Vec<_>,_>>()?;
@@ -330,6 +338,7 @@ fn key_info() -> serde_json::Value {
         ("graph_path_nearest_distributed_v1", Value::from(native_nearest_ready())),
         ("graph_path_segmented_nearest_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::segmented_nearest_abi_ready())),
         ("path_queue_envelope_v1", Value::from(segmented_abi_ready())),
+        ("rooted_default_hash_geometry_v1", Value::from(segmented_abi_ready())),
         ("path_parent_host_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::segmented_nearest_abi_ready())),
         ("graph_path_segmented_nearest_bidirectional_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::segmented_bidirectional_nearest_abi_ready())),
         ("graph_path_nearest_bidirectional_v1", Value::from(native_bidirectional_ready())),

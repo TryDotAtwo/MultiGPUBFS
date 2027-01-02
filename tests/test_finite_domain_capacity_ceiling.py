@@ -63,7 +63,7 @@ def test_comparator_requires_strict_domination_of_unavailable_floor(monkeypatch)
     raw=dict(capacity=100,device_bytes=1000,elements=graph.state_elements,state_bytes=8,
              world=1,shards=1,history_layers=1,history_algorithm="HASH",parent_transport=False,
              table_layout="SHARD_HASH_REGIONS_SHARED_OVERFLOW",sort_candidates=False)
-    def compare(cap,include_floor=True):
+    def compare(cap,include_floor=True,conditional=None):
         def query(g,a):
             if a.recipe is None:
                 return dict(graph_digest=g.digest(),profile_status="MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED",
@@ -76,9 +76,43 @@ def test_comparator_requires_strict_domination_of_unavailable_floor(monkeypatch)
             else:
                 geometry=dict(owner_cuts=[0,1<<32],ranks=[dict(raw,capacity=cap,generator_bytes=100)])
             return dict(geometry=geometry)
+        if conditional is not None:
+            query.capacity_geometry=lambda g,a,lower:dict(method="ROOTED_DEFAULT_HASH_GEOMETRY_V1",
+                admission="UNVERIFIED",comparison_scope="CONDITIONAL_DEFAULT_CAPACITY_ONLY",
+                capacity_upper_by_rank=[450],conditional_owner_cuts=conditional)
         return compare_finite_domain_portfolio(graph,[(chart.graph,chart)],inv,caps,{},None,None,query)
     good=compare(551)
     assert good["status"]=="CANDIDATE" and good["reason"]=="FINITE_DOMAIN_CAPACITY_GAIN_WITH_PROVED_UNAVAILABLE_UPPER"
     assert good["unavailable_baseline"][0]["admission"]=="UNVERIFIED"
     assert compare(550)["status"]=="UNVERIFIED"
     assert compare(1000,False)["status"]=="UNVERIFIED"
+    assert compare(451,False,[0,1<<32])["reason"]=="FINITE_DOMAIN_CONDITIONAL_DEFAULT_CAPACITY_GAIN"
+    assert compare(450,False,[0,1<<32])["status"]=="UNVERIFIED"
+    assert compare(1000,False,[0,(1<<32)-1])["status"]=="UNVERIFIED"
+
+
+def test_conditional_geometry_requires_inactive_bound_and_no_admission():
+    from multigpubfs.packed_projection_admission import _conditional_capacity_geometry
+    inventory=[dict(device=0,free_bytes=5000,total_bytes=6000,additional_reserve_bytes=1000)]
+    threshold=0x7fff_fffe+1
+    request=dict(schema=1,source_graph_digest="a"*64,program_digest="b"*64,
+        adapter="matrix-rooted-ideal",key_bytes=5,generator_bytes=100,route_generators=3,
+        reachable_lower_bound=threshold)
+    report=dict(schema=1,status="CONDITIONAL_GEOMETRY_ONLY",admission="NOT_ADMITTED",
+        method="ROOTED_DEFAULT_HASH_GEOMETRY_V1",request=request,devices=[0],
+        inventory=inventory,reserve=1000,conditional_capacity_by_rank=[40],
+        conditional_owner_cuts=[0,1<<32],conditional_batch_by_rank=[5],
+        upper_inactive_threshold=threshold,batch_geometry=dict(
+            method="COMMON_RESOURCE_ENVELOPE_V1",scope="PLAN_ONLY",
+            domain_fits_each_minimum_queue_plan=False,domain_fits_total_minimum_queue_storage=False,
+            batch=5,max_history_rows_by_rank=[55]))
+    bound=_conditional_capacity_geometry(report,request,inventory)
+    assert bound["admission"]=="UNVERIFIED"
+    assert bound["capacity_upper_by_rank"]==[40] and bound["one_parent_capacity_ceiling"]==[55]
+    for field,value in (("admission","ADMITTED"),("reserve",1001),("upper_inactive_threshold",threshold-1),
+                        ("conditional_batch_by_rank",[6]),("conditional_capacity_by_rank",[56]),
+                        ("conditional_owner_cuts",[1,1<<32])):
+        bad=dict(report,**{field:value})
+        assert _conditional_capacity_geometry(bad,request,inventory) is None
+    low=dict(request,reachable_lower_bound=threshold-1)
+    assert _conditional_capacity_geometry(dict(report,request=low),low,inventory) is None

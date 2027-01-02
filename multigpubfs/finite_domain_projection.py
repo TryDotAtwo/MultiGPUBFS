@@ -186,6 +186,13 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
             if wire is not None:aliases.append((arm,evidence,proof,wire))
     for arm,missing in pending_unverified:
         bound=_unavailable_dense_twin_bound(arm,observed,capabilities)
+        if bound is None and callable(getattr(query,"capacity_geometry",None)):
+            # No model compilation or actual admission is substituted.
+            # This is a replay of the default batch selector conditional
+            # on checked immutable geometry, not an all-tiles ceiling.
+            if deadline is None or deadline-monotonic()>2*slowest:
+                began=monotonic();bound=query.capacity_geometry(baseline,arm,lower)
+                slowest=max(slowest,monotonic()-began)
         if bound is None:
             return done("UNVERIFIED","FINITE_DOMAIN_BASELINE_NATIVE_UNVERIFIED",
                         admission_diagnostic=missing["reason"])
@@ -219,7 +226,9 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
             # most optimistic legal one-parent memory floor.
             for missing in unavailable:
                 bound=missing.get("capacity_upper_by_rank")
-                if bound is None or any(x<=min(upper,y) for x,y in zip(caps,bound)):return False
+                if bound is None or len(bound)!=len(caps) or any(x<=min(upper,y) for x,y in zip(caps,bound)):return False
+                if (missing.get("comparison_scope")=="CONDITIONAL_DEFAULT_CAPACITY_ONLY"
+                        and geo["owner_cuts"]!=missing.get("conditional_owner_cuts")):return False
             # Maximize sorted rank capacities lexicographically: robust
             # worst-rank capacity, then the next possible bottleneck.
             # For identical capacities prefer lower actual allocation.
@@ -257,7 +266,11 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
             rooted_box=diagnostics,catalog=candidate_diag))
     if winner is not None:
         native,chart,evidence,capacity=winner
-        return done("CANDIDATE","FINITE_DOMAIN_CAPACITY_GAIN_WITH_PROVED_UNAVAILABLE_UPPER" if unavailable else "FINITE_DOMAIN_MATCHED_NATIVE_CAPACITY_GAIN",selected=evidence["candidate"],
+        reason=("FINITE_DOMAIN_CONDITIONAL_DEFAULT_CAPACITY_GAIN" if any(
+            x.get("comparison_scope")=="CONDITIONAL_DEFAULT_CAPACITY_ONLY" for x in unavailable) else
+            "FINITE_DOMAIN_CAPACITY_GAIN_WITH_PROVED_UNAVAILABLE_UPPER" if unavailable else
+            "FINITE_DOMAIN_MATCHED_NATIVE_CAPACITY_GAIN")
+        return done("CANDIDATE",reason,selected=evidence["candidate"],
                     selected_chart_digest=native.digest(),selected_chart_mode=chart.mode,
                     effective_minimum_rank_capacity=capacity,speed_status="UNVERIFIED")
     if unavailable:

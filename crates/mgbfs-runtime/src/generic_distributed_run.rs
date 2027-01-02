@@ -1301,6 +1301,104 @@ pub fn global_plan(args: &[String]) -> Result<serde_json::Value> {
     admit(&g, devices, inventory, shards, requested, batch)
 }
 
+
+/// Conditional replay of the *default* one-bank packed HASH memory plan.
+/// This entry point deliberately never constructs a PackedAffine, loads a
+/// device program or returns an executable Plan. A checked coordinator
+/// certificate supplies its exact hypothetical immutable geometry.
+#[derive(serde::Deserialize,serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RootedCapacityGeometry {
+    schema:u32,
+    source_graph_digest:String,
+    program_digest:String,
+    adapter:String,
+    key_bytes:u32,
+    generator_bytes:u64,
+    route_generators:u32,
+    reachable_lower_bound:u64,
+}
+pub fn rooted_capacity_geometry(args:&[String])->Result<()> {
+    if args.len()!=3{return Err("CLI_ROOTED_CAPACITY_GEOMETRY_ARGUMENTS".into());}
+    let g=graph(&args[0])?;
+    let inventory:Vec<serde_json::Value>=serde_json::from_reader(
+        std::fs::File::open(&args[1]).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    let request:RootedCapacityGeometry=serde_json::from_reader(
+        std::fs::File::open(&args[2]).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    let env=|s:&str|std::env::var(s).ok();
+    let one=|s:&str|env(s).as_deref()==Some("1");
+    // Restrict this proof to the identical ordinary packed count
+    // envelope. No sorted, nearest, archive/cold or ranked variants.
+    if request.schema!=1||request.source_graph_digest!=digest(&g)?
+        ||!matches!(&g.action,GraphAction::Matrix{..})
+        ||!matches!(request.adapter.as_str(),"matrix-rooted-sparse"|"matrix-rooted-synchrony"|
+            "matrix-rooted-ideal"|"matrix-rooted-synchrony-ideal")
+        ||crate::permutation_bitmap::PackedAffine::requested().map_err(str::to_owned)?.as_deref()!=Some(request.adapter.as_str())
+        ||env("MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED").as_deref()!=Some(request.program_digest.as_str())
+        ||request.program_digest.len()!=64||!request.program_digest.bytes().all(|x|x.is_ascii_hexdigit())
+        ||request.key_bytes==0||request.key_bytes>crate::segmented_strategy::affine_packed_key_limit()
+        ||request.generator_bytes==0||request.route_generators==0||request.route_generators as usize>g.generator_count()
+        ||(!one("MGBFS_SEGMENT_REDUCE_GENERATORS")&&request.route_generators as usize!=g.generator_count())
+        ||!one("MGBFS_EXPERIMENTAL_SEGMENTED24")||env("MGBFS_SEGMENT_STRATEGY").as_deref()!=Some("batch")
+        ||one("MGBFS_EXPERIMENTAL_BITMAP")||one("MGBFS_GENERIC_PATH_APPEND_ONLY")
+        ||one("MGBFS_GENERIC_PATH_WINDOW")||one("MGBFS_GENERIC_PATH_BIDIRECTIONAL")
+        ||segmented_nearest_requested()||env("MGBFS_GENERIC_HISTORY").as_deref()==Some("sorted")
+        ||env("MGBFS_GENERIC_TRANSPORT").as_deref()==Some("parent")
+        ||env("MGBFS_GENERIC_SORT").as_deref()==Some("radix")
+        ||std::env::var_os("MGBFS_SEGMENT_HISTORY_DIRECTORY").is_some()
+        ||crate::generic_gemm::requested()?
+        ||crate::generic_distributed_memory::dense_local_direct_rank_requested()?
+        ||crate::segmented_strategy::bitmap_dense_weighted_interval_requested()?
+        ||crate::generic_distributed_memory::compact_path_requested(){
+        return Err("ROOTED_CAPACITY_GEOMETRY_CONTRACT".into());
+    }
+    let world=inventory.len();
+    if !(1..=128).contains(&world){return Err("GRAPH_GLOBAL_INVENTORY_SHAPE".into());}
+    // At most MAX_ARENA_CAPACITY rows can be resident on any rank.
+    // A verified orbit lower bound larger than their sum makes every
+    // valid graph upper (including resource-dependent optional bounds)
+    // irrelevant both to clipping and to preserve/aggregate tests.
+    let threshold=(world as u64)*u64::from(crate::generic_memory::MAX_ARENA_CAPACITY)+1;
+    if request.reachable_lower_bound<threshold
+        ||g.expected_max_unique_states.is_some_and(|x|x<threshold)
+        ||env("MGBFS_CERTIFIED_ORBIT_BOUND").is_some_and(|s|{
+            s.split_once(':').map_or(true,|(binding,count)|binding!=request.source_graph_digest
+                ||count.parse::<u64>().map_or(true,|n|n<threshold))
+        }){
+        return Err("ROOTED_CAPACITY_GEOMETRY_UPPER_NOT_INACTIVE".into());}
+    let reserve=crate::generic_memory::admission_reserve_bytes()?;
+    let mut free=Vec::new();let mut devices=Vec::new();
+    for item in &inventory{
+        let d=item["device"].as_u64().filter(|&x|x<=u64::from(u32::MAX)).ok_or("GRAPH_GLOBAL_DEVICE")?;
+        let f=item["free_bytes"].as_u64().ok_or("GRAPH_GLOBAL_FREE_BYTES")?;
+        let t=item["total_bytes"].as_u64().ok_or("GRAPH_GLOBAL_TOTAL_BYTES")?;
+        if f==0||f>t||item["additional_reserve_bytes"].as_u64()!=Some(reserve){
+            return Err("ROOTED_CAPACITY_GEOMETRY_INVENTORY".into());}
+        devices.push(d as u32);free.push(f);
+    }
+    // Compact rooted matrix codecs always have coordinates=None and
+    // one-bank history. The certified lower proves the graph upper
+    // cannot change the cold selector, even if its acquisition is
+    // declined under different host pressure.
+    let (plans,cuts,note)=crate::generic_distributed_memory::path_queue::admit(
+        world as u32,request.key_bytes,1,request.route_generators,request.generator_bytes,
+        &free,None,1,1,HistoryMemory{extra_row_bytes:0,shared_path_queues:false},Some(&inventory),None,true,false)?;
+    if plans.iter().any(|p|p.history_layers!=1||p.state_bytes!=1||p.elements!=request.key_bytes
+        ||p.generator_bytes!=request.generator_bytes||p.parent_transport||p.sort_candidates
+        ||p.history_algorithm!="HASH"||p.generator_backend!="cuda"||(world>1&&!p.compact_transport)){
+        return Err("ROOTED_CAPACITY_GEOMETRY_PLAN_CONTRACT".into());}
+    println!("{}",serde_json::json!({
+        "schema":1,"status":"CONDITIONAL_GEOMETRY_ONLY","admission":"NOT_ADMITTED",
+        "method":"ROOTED_DEFAULT_HASH_GEOMETRY_V1","request":request,
+        "devices":devices,"inventory":inventory,"reserve":reserve,
+        "conditional_capacity_by_rank":plans.iter().map(|p|p.capacity).collect::<Vec<_>>(),
+        "conditional_owner_cuts":cuts,
+        "conditional_batch_by_rank":plans.iter().map(|p|p.batch).collect::<Vec<_>>(),
+        "upper_inactive_threshold":threshold,"batch_geometry":note
+    }));
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 struct SizeProfile {
     minimum_frontier: u64,
