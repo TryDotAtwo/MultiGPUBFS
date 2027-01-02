@@ -581,7 +581,7 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
         return None
     from .graded_plane_push import lease
     push=lease(plan,inventory,capabilities.get("graded_permutation_push_metadata_bytes",0),0,
-               _DENSE_CONTEXT_GUARD) if normalize(max_seconds) is None else {}
+               _DENSE_CONTEXT_GUARD,capabilities.get("graded_permutation_compact_push_metadata_bytes",0)) if normalize(max_seconds) is None else {}
     return dict(graded_permutation=True, low_bit_bounded_finite=max_seconds is not None,n=len(proof.coordinates), mode="dense",
                 rank_layout="graded_lex", rank_domain=proof.domain,
                 allocated_rank_domain=proof.domain, rotation_moves=proof.moves,
@@ -637,7 +637,7 @@ def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,in
     if plan is None:return None
     from .graded_plane_push import lease
     push=lease(plan,inventory,capabilities.get("graded_affine_push_metadata_bytes",0),row_bytes,
-               _DENSE_CONTEXT_GUARD) if normalize(max_seconds) is None else {}
+               _DENSE_CONTEXT_GUARD,capabilities.get("graded_affine_compact_push_metadata_bytes",0)) if normalize(max_seconds) is None else {}
     return dict(graded_affine=True,low_bit_bounded_finite=max_seconds is not None,mode="dense",rank_layout="graded_affine_ideal",
                 rank_domain=domain,allocated_rank_domain=domain,rotation_shifts=0,
                 rotation_full_domain=False,orbit_reachable_states=None,orbit_kind="graded_affine",
@@ -1665,8 +1665,11 @@ def _observed_allocation(request, native_result, world):
             if (graded["requested_core_bytes_by_rank"]!=request["graded_push_core"]
                     or graded["requested_snapshot_bytes_by_rank"]!=request["graded_push_snapshot"]):
                 raise RuntimeError("GRADED_PUSH_RECEIPT")
-            for rank,(a,b) in enumerate(zip(graded["actual_core_bytes_by_rank"],graded["actual_snapshot_bytes_by_rank"])):
-                scratch[rank]=a+b;expected[rank]+=scratch[rank]
+            aux=graded.get("actual_auxiliary_bytes_by_rank",[0]*world)
+            if "requested_auxiliary_bytes_by_rank" in graded and graded["requested_auxiliary_bytes_by_rank"]!=request.get("graded_push_auxiliary"):
+                raise RuntimeError("GRADED_COMPACT_PUSH_RECEIPT")
+            for rank,(a,b,c) in enumerate(zip(graded["actual_core_bytes_by_rank"],graded["actual_snapshot_bytes_by_rank"],aux)):
+                scratch[rank]=a+b+c;expected[rank]+=scratch[rank]
         elif "graded_push_core" in request:
             raise RuntimeError("GRADED_PUSH_MISSING_RECEIPT")
         if (native_result.get(flag) is not True or len(allocation or ())!=world

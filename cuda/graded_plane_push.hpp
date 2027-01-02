@@ -28,6 +28,7 @@ __device__ inline void discover(View view,uint64_t index){
         unsigned lo=0,hi=view.world;
         while(lo<hi){unsigned mid=(lo+hi)/2;if(word<view.owners[mid].end)hi=mid;else lo=mid+1;}
         const auto& dst=view.owners[lo];const uint64_t begin=lo?view.owners[lo-1].end:0;
+        if(!dst.target)return;
         if(dst.previous&&(dst.previous[word-begin]&bit))return;
         cuda::atomic_ref<uint32_t,cuda::thread_scope_system> a(dst.target[word-begin]);
         if(!(a.fetch_or(bit,cuda::memory_order_relaxed)&bit)){

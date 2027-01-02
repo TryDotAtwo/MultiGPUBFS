@@ -182,6 +182,18 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             graded_args=[(u64*world)(*request["graded_push_core"]),(u64*world)(*request["graded_push_snapshot"]),
                          (u64*world)(*request["graded_push_headroom"]),graded_core,graded_snapshot,
                          ct.byref(graded_flags),graded_stats]
+    compact_rows=None;graded_aux=(u64*world)()
+    if graded_native and "graded_push_auxiliary" in request:
+        compact_marker=getattr(library,prefix+"_compact_push_v1",None)
+        compact_function=getattr(library,prefix+"_traverse_compact_push_v1",None)
+        if (compact_marker is not None and compact_function is not None and
+                compact_marker()==request["graded_push_compact_metadata_bytes"]):
+            try:compact_rows=(u64*((len(layers)+1)*world*4))()
+            except (MemoryError,OverflowError):compact_rows=None
+            if compact_rows is not None:
+                function=compact_function
+                graded_types.extend([ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64)])
+                graded_args.extend([(u64*world)(*request["graded_push_auxiliary"]),graded_aux,compact_rows])
     if affine:
         initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u32)]
         initial_args=[request["affine_modulus"],request["affine_period"],n,
@@ -266,9 +278,19 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             from .graded_plane_push import validate_receipt
         else:
             from graded_plane_push import validate_receipt
-        graded_receipt=validate_receipt(request,list(graded_core),list(graded_snapshot),graded_flags.value,
-            list(graded_stats) if graded_native else None,layers[:result.layer_count],commit_modes,
-            result.status,result.states,bounded)
+        if compact_rows is not None:
+            if __package__:
+                from .graded_plane_push import validate_compact_receipt
+            else:
+                from graded_plane_push import validate_compact_receipt
+            terminal=bool(graded_stats[7])
+            graded_receipt=validate_compact_receipt(request,list(graded_core),list(graded_aux),graded_flags.value,
+                compact_rows[:(result.layer_count+terminal)*world*4],layers[:result.layer_count],commit_modes,
+                result.status,result.states,bounded,graded_stats[7])
+        else:
+            graded_receipt=validate_receipt(request,list(graded_core),list(graded_snapshot),graded_flags.value,
+                list(graded_stats) if graded_native else None,layers[:result.layer_count],commit_modes,
+                result.status,result.states,bounded)
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
                 ternary_dihedral_local_generators=actual_local.value if dihedral else None,

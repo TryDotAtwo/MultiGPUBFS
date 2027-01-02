@@ -85,3 +85,69 @@ CUDA and the CLI capability are built; test code checks actual native
 entrypoint/invalid proof refusals, lease accounting, old ABI fallback,
 physical output and ordinary-session recovery. GPU execution is not
 measured here.
+
+## Independently admitted compressed old membership and mixed owners
+
+The bitmap-only lease can be unnecessarily expensive when the arena
+nearly fills VRAM. The later optional compact ABI budgets each owner's
+actual auxiliary bytes separately, capped at the full target bitmap.
+With enough space an owner uses the previous full copy; with less
+space it may encode only its old membership using the general
+Elias–Fano snapshot machinery. The ternary and bit-plane codecs
+share the same checked payload geometry, count/prefix, one-pass
+chunk, and decoding machinery; only exact membership extraction and
+atomic removal differ.
+
+For class-domain C_r and previous count p_r on an owner, the
+aligned compressed payload is computed from actual counts, including
+the prefix or chunk header/descriptor space. A compressed owner
+keeps its old bits in the target as blockers while source generation
+atomically sets neutral bits. After all source ranks synchronize,
+only the decoded old IDs are cleared locally, preserving new
+discoveries. The decoded color, bounds and cardinality are checked.
+A full-copy owner keeps the separate old bitmap and zeros its target;
+a zero-old owner needs neither. If a compact shape or memory allocation
+does not fit, that owner remains pull. All compressed preparation
+occurs before target mutation; optional host prefix refusal revises
+the eligible owner set and repeats the shared rank-work screen.
+
+The exact local old/current counts are taken from previous committed
+owner rows, not uniform-distribution guesses. Generate each actual
+source label once if k*f is strictly less than the sum of neutral
+destination counts across push-eligible owners. Source owners with
+zero current count need no scan. System-scope pushes touch only
+selected targets; ordinary pull writes the complement, reading the
+distinct immutable source grade plane. Returns and both scratch
+representations retain the original exact layer recurrence.
+
+The new native compact marker retains legacy clock/push ABIs.
+The host accepts independently shrunk four-byte-aligned auxiliary
+leases, actual per-owner old/current/following cardinalities and
+mode codes, and checks the shared work screen, exact grade age,
+bit-plane class bounds, payload capacity and aggregate mode.
+Returned owner modes are 1 pull, 2 zero-old push, 3 full bitmap
+snapshot, 4 compressed two-pass, 5 compressed one-pass. Zero-width
+owners have all-zero rows. The terminal empty expansion has its own
+row when reachable cardinality is below the admitted domain. A
+partial/cancelled expansion is never returned as a committed row.
+Actual occupancy may choose a small number of tiles near capacity;
+an exact memory fit does not imply a fast shape.
+
+Independent tests: 480 randomized directed cycle-labelled graphs
+with uneven physical owner assignments checked against visited BFS
+(342 mixed expansions); a sparse large-class orbit exercises
+packed low/high streams and checked removal after mutation.
+On M2(15,1), the actual synthetic 160 GiB plan has an auxiliary
+lease of 8,272,254,152 B after base and reserve, rather than a
+full 81,729,648,000 B old plane. For the class size 653,837,184,000,
+the largest old membership that fits the minimum aligned compressed
+geometry with a one-tile prefix is 7,994,546,725 IDs. This is a
+worst-case payload capacity only, not a predicted actual frontier,
+occupancy or GPU timing. The same general formula and actual
+per-owner counts govern all graphs.
+
+CUDA builds both shared codecs and both graded entrypoints; the
+actual native marker and CLI metadata size are checked, along with
+old ABI fallback, state restoration, ordinary recovery, poisoned
+owner/grade receipts and exact CPU semantics. No physical device
+performance test is asserted.

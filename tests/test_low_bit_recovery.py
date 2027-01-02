@@ -79,7 +79,7 @@ def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,
     generic=TraversalMemory("segmented24","batch","DEFAULT_HASH",{})
     inventory=[dict(device=0,free_bytes=8<<30,physical_free_bytes=8<<30,
                     cold_additional_reserve_bytes=0,additional_reserve_bytes=0)]
-    caps={flag+"_pull_v1":True,flag+"_push_metadata_bytes":32}
+    caps={flag+"_pull_v1":True,flag+"_push_metadata_bytes":32,flag+"_compact_push_metadata_bytes":32}
     calls=[]
     monkeypatch.setattr(api,"native_runtime",lambda *_a,**_k:("native",{}))
     monkeypatch.setattr(api,"_analytic_plan",lambda *_a,**_k:None)
@@ -108,7 +108,8 @@ def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,
     monkeypatch.setattr(execution_selection,"choose_execution",choose)
     def lowbit(actual,output,native,env,devices,request):
         assert request[flag] and request["rank_domain"]==domain
-        assert request["graded_push_snapshot"]==[4] and request["graded_push_core"]==([48] if affine else [0])
+        assert request["graded_push_snapshot"]==[4] and request["graded_push_auxiliary"]==[4]
+        assert request["graded_push_core"]==([48] if affine else [0])
         calls.append("lowbit")
         output.mkdir()
         (output/"states.json").write_text(json.dumps({"current":sorted(exact[-1]),"previous_small":sorted(exact[-2])}))
