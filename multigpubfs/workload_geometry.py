@@ -4052,8 +4052,30 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
                     return plan
             check()
             plan = compile_affine_product(graph, check, traversal=traversal)
+            if plan is not None:
+                return plan
+            # Reuse the inexpensive field/column certificate first. A
+            # remaining physical support block may split over a residue
+            # module even when a field basis is unavailable. Require a
+            # strictly finer separation before local materialization.
+            from .affine_action_product import AffineActionProductLayers
+            plan = AffineActionProductLayers.compile(graph, check=check,
+                paths=not traversal, minimum_factors=len(groups)+1)
             if plan is not None or len(groups) == 1:
                 # A single unsplit block has no independent local fallback.
+                return plan
+        if not can_split and any(len(labels) > 1 for _, labels in groups):
+            # Even one physical residue coordinate can split into
+            # independent coprime-torsion subgroups. Dimension alone is
+            # not an obstruction over a composite ring.
+            plan = cls._compile_blocks(start, rows, cols, modulus, fixed, updates, groups, check,
+                                       formulas_only=True)
+            if plan is not None:
+                return plan
+            from .affine_action_product import AffineActionProductLayers
+            plan = AffineActionProductLayers.compile(graph, check=check,
+                paths=not traversal, minimum_factors=len(groups)+1)
+            if plan is not None:
                 return plan
         plan = cls._compile_blocks(start, rows, cols, modulus, fixed, updates, groups, check)
         if plan is None and not can_split:

@@ -807,6 +807,16 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
     }
     if sampling_timed_out:
         report["terminal_sample_stop"] = "TIME_LIMIT"
+    if backend == "analytic_affine_action_product":
+        report["affine_action_product"]={
+            "proof":"rooted-displacement-module-interaction-direct-sum-v1",
+            "factor_hull_orders":list(orbit.hull_orders),
+            "factor_reachable_orders":[chart.count for chart in orbit.charts],
+            "factor_coordinate_widths":[len(f.seed) for f in orbit.components],
+            "label_factors":[None if move is None else move[0] for move in orbit.moves_by_label],
+            "rank_oracle_calls":orbit.proof_work[0],"rank_oracle_cache_hits":orbit.proof_work[1],
+            "certified_reachable_states":orbit.domain,
+        }
     if backend == "analytic_additive_translation_product":
         report["additive_translation_product"]={
             "proof":"forced-minimal-dependency-merge-v1",
@@ -924,6 +934,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_matrix_translation_product": "CERTIFIED_MODULAR_TRANSLATION_PRODUCT",
             "analytic_cyclic_module_translation": "CERTIFIED_CYCLIC_SUBMODULE_DIRECT_SUM",
             "analytic_additive_translation_product": "CERTIFIED_FINEST_ADDITIVE_DIRECT_SUM",
+            "analytic_affine_action_product": "CERTIFIED_AFFINE_ACTION_DIRECT_SUM",
             "analytic_matrix_block_product": "CERTIFIED_INDEPENDENT_MATRIX_BLOCKS",
             "analytic_root_row_multiset": "CERTIFIED_ROOT_ROW_NORMALIZER",
             "analytic_root_matrix_conjugation": "CERTIFIED_ROOT_COMPATIBLE_MATRIX_CONJUGATION",
