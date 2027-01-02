@@ -3553,8 +3553,12 @@ impl SegmentedDistributedBfs {
             cold_history.is_none() &&
             generation_staging.is_none() && !p.parent_transport &&
             std::env::var("MGBFS_SEGMENT_FULL_HISTORY").as_deref()!=Ok("1");
-        let future_history = if private_history && affine_packed.is_none() && strategy!=SegmentStrategy::Batch {
-            g.and_then(|graph| super::future_retirement::FutureHistory::new(graph,&p))
+        let future_history = if private_history {
+            match (&affine_packed,strategy){
+                (Some(codec),SegmentStrategy::Batch)=>g.and_then(|graph|super::future_retirement::FutureHistory::new_packed(graph,&p,&codec.host)),
+                (None,strategy) if strategy!=SegmentStrategy::Batch=>g.and_then(|graph|super::future_retirement::FutureHistory::new(graph,&p)),
+                _=>None,
+            }
         } else {None};
         let return_history = if private_history && (strategy!=SegmentStrategy::Batch
             || super::future_retirement::batch_return_abi_ready()) {

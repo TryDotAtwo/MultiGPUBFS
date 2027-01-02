@@ -1,4 +1,5 @@
 #include "segmented_future.cuh"
+#include "future_packed_membership.h"
 #include <cuda/atomic>
 #include <cuda_runtime.h>
 static_assert(sizeof(MgbfsFutureCover)==56, "future cover ABI");
@@ -29,6 +30,12 @@ template<class State>
 __device__ MgbfsFutureMembership member(const MgbfsFuturePage& p,const MgbfsFutureCoverV3& c,uint64_t,uint64_t row){
     return mgbfs_future_membership_v3(c,PageGetter<State>{
         static_cast<const State*>(p.history.states),p.history.capacity,row});
+}
+struct PackedHomogeneousState{};
+template<>
+__device__ MgbfsFutureMembership member<PackedHomogeneousState>(const MgbfsFuturePage& p,
+    const MgbfsFutureCoverV3& c,uint64_t,uint64_t row){
+    return mgbfs_future_packed_member(c,static_cast<const uint8_t*>(p.history.states),p.history.capacity,row);
 }
 template<class State,class Cover>
 __global__ void witness(Cover cover,uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t count,uint32_t* error){
@@ -107,4 +114,12 @@ extern "C" int mgbfs_future_scan_pages_v3(uint32_t bytes,MgbfsFutureCoverV3 cove
     if(!count)return int(cudaSuccess);
     return bytes==1?scan<uint8_t>(cover,0,pages,count,error,stream):
                     scan<int64_t>(cover,0,pages,count,error,stream);
+}
+
+extern "C" int mgbfs_future_scan_packed_homogeneous_v1(uint32_t bytes,MgbfsFutureCoverV3 cover,
+    const MgbfsFuturePage* pages,uint32_t count,uint32_t* error,void* stream){
+    if(!mgbfs_future_packed_shape(cover)||!error||(count&&!pages)||bytes!=1)
+        return int(cudaErrorInvalidValue);
+    if(!count)return int(cudaSuccess);
+    return scan<PackedHomogeneousState>(cover,0,pages,count,error,stream);
 }

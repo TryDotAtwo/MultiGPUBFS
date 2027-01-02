@@ -397,6 +397,37 @@ def execution_evidence(report, expected, *, archive=False, reduced=None):
                         or len(bounds)>len(expected["original_generators"])
                         or any(type(x) is not int or not 0<=x<=radius for x in bounds) or max(bounds)!=radius):
                     return None
+        image=rank.get("future_history")
+        if image is not None:
+            if (not isinstance(image,dict) or archive or rank.get("banks")!=1 or image.get("route_labels")!=route_labels
+                    or route_labels is not None and (not isinstance(image.get("route_labels"),list) or any(type(v) is not int for v in image["route_labels"]))):
+                return None
+            cost=image.get("cost")
+            retired,total=image.get("retired_rows"),image.get("all_time_distinct_rows")
+            if (not isinstance(cost,dict) or cost.get("model")!="packed-homogeneous-span-v1"
+                    or cost.get("packed_program_digest")!=expected["program_digest"]
+                    or type(retired) is not int or type(total) is not int or not 0<=retired<=total<1<<64
+                    or type(cost.get("image_retired_rows")) is not int or cost.get("image_retired_rows")!=retired):
+                return None
+            if retired:
+                # A checked nonempty future-image witness must have been
+                # exercised on sealed pages. Age accounting is independent.
+                generation,depth=cost.get("cover_generation"),cost.get("cover_earliest_depth")
+                completed,pages=cost.get("completed_pages"),cost.get("image_retired_pages")
+                if (type(generation) is not int or generation<=0 or type(depth) is not int or depth<=0
+                        or cost.get("cover_shape")!=[expected["rank_digits"]+1,1,expected["prime"]]
+                        or any(type(v) is not int for v in cost["cover_shape"])
+                        or cost.get("cover_informative") is not True
+                        or type(completed) is not int or type(pages) is not int or not 0<pages<=completed):
+                    return None
+            if age is not None:
+                combined=retired+age["retired_rows"]
+                if (age["all_time_distinct_rows"]!=total or combined>total
+                        or type(image.get("retired_rows_all_methods")) is not int or image.get("retired_rows_all_methods")!=combined
+                        or type(age.get("retired_rows_all_methods")) is not int or age.get("retired_rows_all_methods")!=combined):
+                    return None
+            elif type(image.get("retired_rows_all_methods")) is not int or image.get("retired_rows_all_methods")!=retired:
+                return None
         exercised |= proof["route_launches"] > 0
         # Pilot and full BFS have different launch counts. Bind only the
         # validated execution identity; retain counters in the original report.

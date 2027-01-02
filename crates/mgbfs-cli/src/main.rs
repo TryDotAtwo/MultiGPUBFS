@@ -357,6 +357,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_compact_loop_free_route_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::segmented_compact_loop_free_route_abi_ready())),
         ("segmented_compact_boundary_wide_filter_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::segmented_compact_boundary_wide_filter_abi_ready())),
         ("segmented_hash_history_retention_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::batch_abi_ready())),
+        ("segmented_packed_affine_future_image_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::packed_future_history_abi_ready())),
         ("segmented_future_history_v3", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::future_history_abi_ready())),
         ("segmented_return_radius_history_v1", Value::from(segmented_abi_ready())),
         ("segmented_batch_return_radius_history_v1", Value::from(mgbfs_runtime::segmented_strategy::batch_return_radius_abi_ready())),

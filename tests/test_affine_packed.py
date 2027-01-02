@@ -1167,3 +1167,30 @@ def test_ordinary_packed_generator_portfolio_shared_certificate_and_roundtrip():
     del caps[packed.PACKED_GENERATOR_REDUCTION_ABI]
     with pytest.raises(RuntimeError,match="NATIVE_ABI_UNAVAILABLE"):
         packed.request_digest(env,caps)
+
+
+def test_packed_future_image_is_independent_of_declined_return_radius():
+    _,proof=_proof();report=_report(proof)
+    for rank in report["segment_memory_by_rank"]:
+        rank["banks"]=1
+        rank["return_radius_history"]=dict(retired_rows=0,all_time_distinct_rows=20,retired_rows_all_methods=7,
+            certificate=dict(model="positive-return-packed-affine-ring-v1",
+                packed_program_digest=proof["program_digest"],radius=None,per_distinct_label_bounds=[]))
+        rank["future_history"]=dict(retired_rows=7,all_time_distinct_rows=20,retired_rows_all_methods=7,
+            route_labels=None,cost=dict(model="packed-homogeneous-span-v1",
+                packed_program_digest=proof["program_digest"],image_retired_rows=7,
+                image_retired_pages=2,completed_pages=3,cover_generation=2,cover_earliest_depth=1,
+                cover_shape=[proof["rank_digits"]+1,1,proof["prime"]],cover_informative=True))
+    assert packed.execution_evidence(report,proof)
+    original=deepcopy(report)
+    for field,value in (("packed_program_digest","x"*64),("cover_shape",[1,1,2]),("cover_generation",0),
+                        ("image_retired_pages",4),("image_retired_rows",6),("cover_informative",False)):
+        report=deepcopy(original)
+        report["segment_memory_by_rank"][0]["future_history"]["cost"][field]=value
+        assert packed.execution_evidence(report,proof) is None
+    report=deepcopy(original)
+    report["segment_memory_by_rank"][1]["return_radius_history"]["retired_rows"]=7
+    assert packed.execution_evidence(report,proof) is None
+    report=deepcopy(original)
+    report["segment_memory_by_rank"][1]["future_history"]["route_labels"]=[0]
+    assert packed.execution_evidence(report,proof) is None

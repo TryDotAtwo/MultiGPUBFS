@@ -1,0 +1,43 @@
+#pragma once
+#include "future_membership.h"
+#include "affine_packed.h"
+
+/* Exact homogeneous state (z,1) over the resident residue ring. Never
+ * interpret packed bytes as original physical coordinates. */
+#if defined(__CUDACC__)
+#define MGBFS_PACKED_FUTURE_HD __host__ __device__
+#define MGBFS_PACKED_FUTURE_QUERY __device__
+#else
+#define MGBFS_PACKED_FUTURE_HD
+#define MGBFS_PACKED_FUTURE_QUERY
+#endif
+
+static MGBFS_PACKED_FUTURE_HD inline bool mgbfs_future_packed_shape(const MgbfsFutureCoverV3& c){
+    if(!mgbfs_future_shape_v3(c)||c.modulus<2||c.cols!=1)return false;
+    const uint32_t bits=mgbfs_affine_packed_digit_bits(uint32_t(c.modulus));
+    return mgbfs_affine_packed_key_bytes(c.rows-1,bits)<=24; // resident packed v1 ABI
+}
+
+struct MgbfsFuturePackedGetter{
+    const uint8_t* input;
+    uint64_t stride,row;
+    uint32_t bits,rank;
+    MGBFS_PACKED_FUTURE_QUERY int64_t operator()(uint32_t coordinate) const{
+        return coordinate==rank?1:int64_t(mgbfs_affine_packed_read_digit(input,stride,row,bits,coordinate));
+    }
+};
+
+static MGBFS_PACKED_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_packed_member(
+    const MgbfsFutureCoverV3& cover,const uint8_t* input,uint64_t stride,uint64_t row){
+    if(!mgbfs_future_packed_shape(cover)||!input||row>=stride)return MgbfsFutureMembership::Invalid;
+    const auto q=uint32_t(cover.modulus);
+    const auto rank=cover.rows-1,bits=mgbfs_affine_packed_digit_bits(q);
+    const auto bytes=mgbfs_affine_packed_key_bytes(rank,bits);
+    if(stride>SIZE_MAX/bytes||
+        !mgbfs_affine_packed_key_is_canonical(input,stride,row,q,rank,bits,uint32_t(bytes)))
+        return MgbfsFutureMembership::Invalid;
+    return mgbfs_future_membership_v3(cover,MgbfsFuturePackedGetter{input,stride,row,bits,rank});
+}
+
+#undef MGBFS_PACKED_FUTURE_HD
+#undef MGBFS_PACKED_FUTURE_QUERY

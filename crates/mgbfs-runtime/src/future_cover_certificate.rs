@@ -196,6 +196,47 @@ impl CoverVerifier {
         })
     }
 
+    /// Exact homogeneous lift of the already certified packed resident
+    /// action. Arithmetic is native modular arithmetic, not signed i64
+    /// multiplication, so no physical no-wrap hypothesis is needed.
+    /// This constructor checks the exact normalized chart shape; the
+    /// caller binds it to the actual validated resident program.
+    pub(crate) fn packed_homogeneous(
+        rank:usize, modulus:u32, maps:&[Vec<Vec<u32>>], deltas:&[Vec<u32>],
+        route_labels:Option<&[usize]>, proceed:&impl Fn()->bool,
+    )->Option<Self>{
+        if modulus<2 || maps.is_empty() || maps.len()!=deltas.len(){
+            return None;
+        }
+        let n=rank.checked_add(1)?;
+        let square=n.checked_mul(n)?;
+        let count=route_labels.map_or(maps.len(),|r|r.len());
+        if count==0 || route_labels.is_some_and(|r|r.windows(2).any(|w|w[0]>=w[1])){return None;}
+        let mut moves=Vec::new();
+        moves.try_reserve_exact(count).ok()?;
+        for i in 0..count{
+            if !proceed(){return None;}
+            let label=route_labels.map_or(i,|r|r[i]);
+            let m=maps.get(label)?;let b=deltas.get(label)?;
+            if m.len()!=rank || b.len()!=rank || b.iter().any(|&x|x>=modulus)
+                || m.iter().any(|row|row.len()!=rank || row.iter().any(|&x|x>=modulus)){
+                return None;
+            }
+            let mut homogeneous=Vec::new();
+            homogeneous.try_reserve_exact(square).ok()?;
+            for (row,&shift) in m.iter().zip(b){
+                homogeneous.extend(row.iter().map(|&v|u64::from(v)));
+                homogeneous.push(u64::from(shift));
+            }
+            homogeneous.resize(square-1,0);homogeneous.push(1);
+            moves.push(homogeneous);
+        }
+        let columns=(0..n).map(|i|(0..n).map(|j|u64::from(i==j)).collect()).collect();
+        Some(Self{rows:n,cols:1,q:u64::from(modulus),physical_bound:u64::from(modulus),
+            range_exclusion:false,offset:0,level:0,exact_span_chain:true,moves,
+            bases:vec![Image{columns,constraints:vec![]}]})
+    }
+
     pub(crate) fn next_earliest_depth(&self) -> Option<u64> {
         Some(self.level.checked_add(self.offset)?.max(1))
     }
@@ -1190,6 +1231,29 @@ mod projection_tests {
                 })
             })
         })
+    }
+    #[test]
+    fn packed_homogeneous_ring_receipt_uses_actual_labels_and_affine_constant(){
+        // T(x,y)=(x+1,1) over the resident ring; full labelled action
+        // also contains an identity, so only the selected route may use
+        // the strictly smaller image. The constant is essential.
+        let maps=vec![vec![vec![1,0],vec![0,0]],vec![vec![1,0],vec![0,1]]];
+        let shifts=vec![vec![1,1],vec![0,0]];
+        for q in [2u32,3,4,6,257,2147483647,4294967291]{
+            let mut v=CoverVerifier::packed_homogeneous(2,q,&maps,&shifts,Some(&[0]),&||true).unwrap();
+            let c=v.advance_span_with(&||true).unwrap();
+            assert_eq!(c.shape(),(3,1,u64::from(q)));
+            for x in [0i64,1,i64::from(q)-1]{
+                assert!(member(&c,&[x,1,1],1));
+                assert!(!member(&c,&[x,0,1],1));
+            }
+            assert!(v.advance_span_with(&||true).unwrap().fixed_span());
+            let mut full=CoverVerifier::packed_homogeneous(2,q,&maps,&shifts,None,&||true).unwrap();
+            assert!(!full.advance_span_with(&||true).unwrap().informative());
+            assert!(CoverVerifier::packed_homogeneous(2,q,&maps,&shifts,Some(&[1,0]),&||true).is_none());
+            assert!(CoverVerifier::packed_homogeneous(2,q,&maps,&shifts,Some(&[3]),&||true).is_none());
+        }
+        assert!(CoverVerifier::packed_homogeneous(2,3,&maps,&shifts,None,&||false).is_none());
     }
     fn physical(a: &[i64], x: &[i64], n: usize, m: usize, q: u32) -> Vec<i64> {
         (0..n)

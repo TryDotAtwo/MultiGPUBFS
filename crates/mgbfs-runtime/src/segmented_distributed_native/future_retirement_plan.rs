@@ -161,6 +161,108 @@ mod native_cover_contract {
                 })
         })
     }
+    #[test]
+    fn packed_homogeneous_future_images_retire_transient_pages_without_return_radius(){
+        use mgbfs_core::graph_definition::{GraphAction,GraphDefinitionV2,MatrixGeneratorV2};
+        use crate::future_cover_certificate::CoverVerifier;
+        use crate::return_radius::ReturnVerifier;
+        // Independent physical oracle: transient delay tag plus an
+        // arbitrary payload shift register. Every generator is singular.
+        let tag=20usize;let payload=8usize;let n=tag+payload+1;
+        let mut root=vec![0i64;n];root[0]=1;root[n-1]=1;
+        let maps=(0..2).map(|bit|{
+            let mut a=vec![0i64;n*n];
+            for i in 1..tag{a[i*n+i-1]=1;}
+            for i in tag+1..tag+payload{a[i*n+i-1]=1;}
+            a[tag*n+n-1]=bit;a[n*n-1]=1;
+            a
+        }).collect::<Vec<_>>();
+        let ops=maps.iter().map(|a|(2,a.as_slice())).collect::<Vec<_>>();
+        let graph=GraphDefinitionV2{schema:2,name:"packed transient delay tags".into(),start:root.clone(),
+            generator_names:vec!["zero".into(),"one".into()],expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:n as u32,cols:1,generators:maps.iter().map(|matrix|
+                MatrixGeneratorV2{matrix:matrix.clone(),modulo:2}).collect()}};
+        let codec=crate::permutation_bitmap::PackedAffine::compile(&graph,"matrix").unwrap();
+        let mut return_proof=ReturnVerifier::PackedPending;
+        return_proof.prepare_packed(&codec,usize::MAX,&||true);
+        assert!(return_proof.bound().is_none()&&!return_proof.may_refine());
+        let original=baseline(&root,n,1,&ops);
+        let oracle=original.iter().map(|layer|layer.iter().map(|x|codec.pack(&codec.coordinates.encode_digits(x).unwrap()).unwrap())
+            .collect::<BTreeSet<_>>()).collect::<Vec<_>>();
+        let total=oracle.iter().map(BTreeSet::len).sum::<usize>();
+        assert_eq!(total,(1<<payload)-1+(tag-payload+1)*(1<<payload));
+        let c=&codec.coordinates;
+        let children=|key:&Vec<u8>|{
+            let z=codec.unpack(key).unwrap();let q=u64::from(c.prime);
+            c.move_linear.iter().zip(&c.move_deltas).map(|(a,b)|{
+                let target=a.iter().zip(b).map(|(row,&bias)|row.iter().zip(&z)
+                    .fold(u64::from(bias),|s,(&x,&y)|(s+u64::from(x)*u64::from(y))%q) as u32).collect::<Vec<_>>();
+                codec.pack(&target).unwrap()
+            }).collect::<Vec<_>>()
+        };
+        let mut v=CoverVerifier::packed_homogeneous(c.basis.len(),c.prime,&c.move_linear,&c.move_deltas,None,&||true).unwrap();
+        // Independent host wire consumer, nested image chain. Compute once
+        // per committed boundary and reuse exactly across owner layouts.
+        let mut covers=Vec::new();let mut fixed=false;
+        for depth in 0..oracle.len(){
+            if depth==0{covers.push(None);continue;}
+            let mut next=None;
+            if !fixed{
+                while v.next_earliest_depth().is_some_and(|d|d<=depth as u64){
+                    let checked=v.advance_span_with(&||true).unwrap();
+                    fixed=checked.fixed_span();
+                    next=Some(checked.wire_v3(depth as u64,usize::MAX).unwrap());
+                    if fixed{break;}
+                }
+            }
+            covers.push(next);
+        }
+        assert!(fixed);
+        let seed=codec.seed();
+        for width in [7usize,31,128]{for ranks in [1usize,2,3,5]{
+            let mut pages:Vec<Vec<(usize,Vec<Vec<u8>>)>>=vec![Vec::new();ranks];
+            pages[0].push((0,vec![seed.clone()]));
+            let mut resident=BTreeSet::from([seed.clone()]);let mut frontier=resident.clone();
+            let mut peak=1usize;let mut retired=0usize;let mut active=None;
+            for (depth,want) in oracle.iter().enumerate(){
+                assert_eq!(&frontier,want);
+                if covers[depth].is_some(){active=covers[depth].as_ref();}
+                if let Some(wire)=active{
+                    let member_key=|key:&Vec<u8>|{
+                        let mut x=codec.unpack(key).unwrap().into_iter().map(i64::from).collect::<Vec<_>>();
+                        x.push(1);member(wire,&x)
+                    };
+                    let mut leases=Vec::new();let mut scans=Vec::new();
+                    for (s,bucket) in pages.iter().enumerate(){for (j,(birth,rows)) in bucket.iter().enumerate(){
+                        if *birth>=depth.saturating_sub(1){leases.push(PageId(s,j));}
+                        if rows.len()==width{
+                            scans.push(PageScan{shard:s,segment:j,initialized:width as u64,
+                                cursor:rows.iter().position(member_key).unwrap_or(width) as u64,
+                                bytes:(width*codec.key_bytes as usize) as u64});
+                        }
+                    }}
+                    let plan=plan(&scans,&leases,depth as u64,depth as u64,true).unwrap();
+                    for PageId(s,j) in plan.remove.into_iter().rev(){
+                        let (_,rows)=pages[s].remove(j);retired+=rows.len();
+                        for key in rows{assert!(resident.remove(&key));}
+                    }
+                }
+                let mut next=BTreeSet::new();
+                for key in &frontier{for child in children(key){
+                    if resident.insert(child.clone()){
+                        let owner=child.iter().fold(0usize,|h,&a|h.wrapping_mul(31).wrapping_add(a as usize))%ranks;
+                        let bucket=&mut pages[owner];
+                        if bucket.last().map_or(true,|(_,rows)|rows.len()==width){bucket.push((depth+1,vec![]));}
+                        let (birth,rows)=bucket.last_mut().unwrap();*birth=depth+1;rows.push(child.clone());next.insert(child);
+                    }
+                }}
+                peak=peak.max(resident.len());frontier=next;
+            }
+            assert!(frontier.is_empty()&&retired>0&&peak<total);
+            assert_eq!(resident.len()+retired,total);
+            eprintln!("packed-image owners={ranks} page={width} total={total} peak={peak} retired={retired}");
+        }}
+    }
     fn successors(x: &[i64], n: usize, m: usize, ops: &[(u32, &[i64])]) -> Vec<Vec<i64>> {
         ops.iter()
             .map(|&(q, a)| {

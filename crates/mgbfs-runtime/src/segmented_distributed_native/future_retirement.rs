@@ -34,11 +34,13 @@ const _: [(); 56] = [(); size_of::<DeviceCover>()];
 const _: [(); 80] = [(); size_of::<DevicePage>()];
 type ScanFn =
     unsafe extern "C" fn(u32, DeviceCover, *const DevicePage, u32, *mut u32, *mut c_void) -> i32;
-fn scan_symbol() -> Option<ScanFn> {
+fn scan_symbol(packed:bool) -> Option<ScanFn> {
+    let symbol=if packed {b"mgbfs_future_scan_packed_homogeneous_v1\0".as_slice()}
+        else {b"mgbfs_future_scan_pages_v3\0".as_slice()};
     let p = unsafe {
         libc::dlsym(
             libc::RTLD_DEFAULT,
-            b"mgbfs_future_scan_pages_v3\0".as_ptr().cast(),
+            symbol.as_ptr().cast(),
         )
     };
     if p.is_null() {
@@ -90,12 +92,14 @@ fn host_headroom() -> Option<u64> {
 }
 
 enum ProofBuilder {
+    PackedPending,
     Common(CoverVerifier),
     Lift(LiftVerifier),
 }
 impl ProofBuilder {
     fn next_due(&self, depth: u64) -> bool {
         match self {
+            Self::PackedPending=>Some(1),
             Self::Common(v) => v.next_earliest_depth(),
             Self::Lift(v) => v.next_earliest_depth(),
         }
@@ -108,7 +112,7 @@ impl ProofBuilder {
         proceed:&impl Fn()->bool)->RootRebaseOutcome{
         match self{
             Self::Common(v)=>v.root_rebase_with(start,true,evidence,proceed),
-            Self::Lift(_)=>RootRebaseOutcome::Declined,
+            Self::Lift(_)|Self::PackedPending=>RootRebaseOutcome::Declined,
         }
     }
     fn advance(
@@ -117,6 +121,7 @@ impl ProofBuilder {
         proceed: &impl Fn() -> bool,
     ) -> Option<(CheckedCover, bool)> {
         match self {
+            Self::PackedPending=>None,
             Self::Common(v) => v.advance_span_with(proceed).map(|c| (c, false)),
             Self::Lift(v) => {
                 if let Some(c) = v.advance_with(budget, proceed) {
@@ -138,6 +143,11 @@ impl ProofBuilder {
 }
 pub(super) struct FutureHistory {
     proof: ProofBuilder,
+    packed_program_digest:Option<String>,
+    image_retired_rows:u64,
+    image_retired_extent_bytes:u64,
+    image_retired_pages:u64,
+    batch:BatchRetireStats,
     cover: Option<CheckedCover>,
     scan: ScanFn,
     host_payload: usize,
@@ -164,7 +174,7 @@ pub(super) struct FutureHistory {
 impl FutureHistory {
     pub(super) fn new(g: &GraphDefinitionV2, p: &Plan) -> Option<Self> {
         let started = std::time::Instant::now();
-        let scan = scan_symbol()?;
+        let scan = scan_symbol(false)?;
         let GraphAction::Matrix {
             rows,
             cols,
@@ -217,7 +227,7 @@ impl FutureHistory {
         let root_bytes=if root_seed.is_some(){root_bytes}else{0};
         let initial_ns = elapsed_ns(started);
         Some(Self {
-            proof,
+            proof,packed_program_digest:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
             cover: None,
             scan,
             host_payload: payload.checked_add(root_bytes)?,
@@ -236,6 +246,29 @@ impl FutureHistory {
             scratch_source: None,
         })
     }
+    /// Do not copy an operator or buy a proof until real hard extent
+    /// pressure. The ordinary exact packed traversal remains the fallback.
+    pub(super) fn new_packed(g:&GraphDefinitionV2,p:&Plan,
+        codec:&crate::permutation_bitmap::PackedAffine)->Option<Self>{
+        let spec=p.resident_state.as_ref()?;
+        let graph_digest=g.semantic_digest().ok()?.iter().map(|v|format!("{v:02x}")).collect::<String>();
+        if p.history_layers!=1 || p.generator_backend!="cuda" || p.state_bytes!=1
+            || spec.codec!="affine-packed-v1" || p.elements!=codec.key_bytes
+            ||spec.key_bytes!=codec.key_bytes||spec.source_elements!=codec.output_elements
+            ||spec.program_digest!=codec.digest||spec.route_labels!=codec.route_labels
+            ||codec.receipt["source_graph_digest"].as_str()!=Some(graph_digest.as_str())
+            ||codec.receipt["original_generators"]!=serde_json::json!(g.generator_names)
+            ||p.generator_bytes<codec.generator_bytes().ok()? || !batch_return_abi_ready(){
+            return None;
+        }
+        Some(Self{proof:ProofBuilder::PackedPending,packed_program_digest:Some(codec.digest.clone()),
+            image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),cover:None,
+            scan:scan_symbol(true)?,host_payload:0,root_seed:None,root_bytes:0,root_attempts:0,
+            root_rebases:0,root_evidence_reuses:0,no_image_gain_surjective:false,root_retry:false,
+            generation:0,disabled:false,catchup:false,total_ns:0,proof_ns:0,proof_attempts:0,
+            proof_declines:0,attempted_pages:0,completed_pages:0,borrowed_peak:0,owned_peak:0,scratch_source:None})
+    }
+    pub(super) fn retirement(&self)->(u64,u64){(self.image_retired_rows,self.image_retired_extent_bytes)}
     pub(super) fn diagnostics(&self) -> serde_json::Value {
         serde_json::json!({"optional_total_ns":self.total_ns,"proof_prepare_ns":self.proof_ns,
             "proof_attempts":self.proof_attempts,"proof_declines":self.proof_declines,
@@ -244,8 +277,24 @@ impl FutureHistory {
             "no_image_gain_surjective":self.no_image_gain_surjective,
             "attempted_pages":self.attempted_pages,"completed_pages":self.completed_pages,
             "borrowed_peak_bytes":self.borrowed_peak,"owned_peak_bytes":self.owned_peak,
-            "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled})
+            "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled,
+            "packed_program_digest":self.packed_program_digest,"image_retired_rows":self.image_retired_rows,
+            "model":if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
+            "cover_generation":self.generation,"cover_earliest_depth":self.cover.as_ref().map(CheckedCover::earliest_depth),
+            "cover_shape":self.cover.as_ref().map(CheckedCover::shape),
+            "cover_informative":self.cover.as_ref().map(CheckedCover::informative),
+            "image_retired_pages":self.image_retired_pages,"batch_removed_runs":self.batch.removed_runs,
+            "batch_released_snapshot_bytes":self.batch.released_snapshot_bytes,"batch_deferred_shards":self.batch.deferred_shards,
+            "batch_readback_bytes":self.batch.readback_bytes,"batch_upload_bytes":self.batch.upload_bytes})
     }
+}
+#[derive(Default)]
+struct BatchRetireStats{
+    removed_runs:u64,
+    released_snapshot_bytes:u64,
+    deferred_shards:u64,
+    readback_bytes:u64,
+    upload_bytes:u64,
 }
 pub(super) struct ReturnHistory{
     verifier:crate::return_radius::ReturnVerifier,
@@ -254,11 +303,9 @@ pub(super) struct ReturnHistory{
     total_ns:u64,
     proof_attempts:u64,
     retired_pages:u64,
-    batch_removed_runs:u64,
-    batch_released_snapshot_bytes:u64,
-    batch_deferred_shards:u64,
-    batch_readback_bytes:u64,
-    batch_upload_bytes:u64,
+    age_retired_rows:u64,
+    age_retired_extent_bytes:u64,
+    batch:BatchRetireStats,
 }
 impl ReturnHistory{
     pub(super) fn new(g:&GraphDefinitionV2,p:&Plan,packed:Option<&crate::permutation_bitmap::PackedAffine>)->Option<Self>{
@@ -287,18 +334,18 @@ impl ReturnHistory{
             (crate::return_radius::ReturnVerifier::new(g,host)?,None)
         };
         let ns=elapsed_ns(started);
-        Some(Self{verifier,packed_program_digest,proof_ns:ns,total_ns:ns,proof_attempts:0,retired_pages:0,batch_removed_runs:0,
-            batch_released_snapshot_bytes:0,batch_deferred_shards:0,batch_readback_bytes:0,batch_upload_bytes:0})
+        Some(Self{verifier,packed_program_digest,proof_ns:ns,total_ns:ns,proof_attempts:0,retired_pages:0,age_retired_rows:0,age_retired_extent_bytes:0,batch:Default::default()})
     }
+    pub(super) fn retirement(&self)->(u64,u64){(self.age_retired_rows,self.age_retired_extent_bytes)}
     pub(super) fn diagnostics(&self)->serde_json::Value{
         serde_json::json!({"model":self.verifier.model(),"radius":self.verifier.bound(),
             "packed_program_digest":self.packed_program_digest,
             "per_distinct_label_bounds":self.verifier.certificate_bounds(),
             "proof_attempts":self.proof_attempts,"compositions":self.verifier.compositions(),
             "proof_ns":self.proof_ns,"optional_total_ns":self.total_ns,"retired_pages":self.retired_pages,
-            "batch_removed_runs":self.batch_removed_runs,"batch_released_snapshot_bytes":self.batch_released_snapshot_bytes,
-            "batch_deferred_shards":self.batch_deferred_shards,"batch_readback_bytes":self.batch_readback_bytes,
-            "batch_upload_bytes":self.batch_upload_bytes})
+            "batch_removed_runs":self.batch.removed_runs,"batch_released_snapshot_bytes":self.batch.released_snapshot_bytes,
+            "batch_deferred_shards":self.batch.deferred_shards,"batch_readback_bytes":self.batch.readback_bytes,
+            "batch_upload_bytes":self.batch.upload_bytes})
     }
 }
 
@@ -445,8 +492,9 @@ impl SegmentedDistributedBfs {
             && !self.plan.parent_transport && !self.packet_resource
     }
     fn private_retirement_allowed(&self)->bool {
-        self.common_retirement_allowed() && self.affine_packed.is_none() && self.strategy!=SegmentStrategy::Batch
-            && self.hash_shards.iter().all(Option::is_none)
+        self.common_retirement_allowed() && if self.affine_packed.is_some(){
+            self.strategy==SegmentStrategy::Batch && batch_return_abi_ready() && scan_symbol(true).is_some()
+        }else{self.strategy!=SegmentStrategy::Batch && self.hash_shards.iter().all(Option::is_none)}
     }
     fn return_retirement_allowed(&self)->bool {
         self.common_retirement_allowed() &&
@@ -547,7 +595,7 @@ impl SegmentedDistributedBfs {
         result
     }
 
-    fn prepare_batch_return(&self, candidates:&[PageId],history:&mut ReturnHistory)
+    fn prepare_batch_return(&self, candidates:&[PageId],history:&mut BatchRetireStats)
         ->Result<Vec<BatchPageUpdate>>{
         use super::batch_return_plan as bp;
         let mut needed=0usize;
@@ -572,7 +620,7 @@ impl SegmentedDistributedBfs {
             crate::generic_native::checked!(cudaMemcpy,unsafe{
                 cudaMemcpy((&mut count as *mut u32).cast(),item.count_ptr().cast(),4,2)
             })?;
-            history.batch_readback_bytes=history.batch_readback_bytes.saturating_add(4);
+            history.readback_bytes=history.readback_bytes.saturating_add(4);
             if count!=item.host_count||count>item.capacity{return Err("RETURN_BATCH_DIRECTORY_COUNT".into());}
             let blank=BatchHashRun{segment:0,bank:0,begin:0,length:0,min_hash:0,max_hash:0,hash_fences:[0;7]};
             let mut runs=Vec::new();
@@ -583,7 +631,7 @@ impl SegmentedDistributedBfs {
                     cudaMemcpy(runs.as_mut_ptr().cast(),item.dir.ptr,std::mem::size_of_val(runs.as_slice()),2)
                 })?;
             }
-            history.batch_readback_bytes=history.batch_readback_bytes
+            history.readback_bytes=history.readback_bytes
                 .saturating_add(std::mem::size_of_val(runs.as_slice()) as u64);
             let shapes:Vec<_>=runs.iter().map(|r|bp::Run{segment:r.segment as usize,bank:r.bank,
                 begin:r.begin,length:r.length}).collect();
@@ -595,7 +643,7 @@ impl SegmentedDistributedBfs {
                 Ok(v)=>v,Err("RETURN_BATCH_HOST_MEMORY")=>return Ok(Vec::new()),Err(e)=>return Err(e.into()),
             };
             let Some(proposal)=proposal else{
-                history.batch_deferred_shards=history.batch_deferred_shards.saturating_add(1);
+                history.deferred_shards=history.deferred_shards.saturating_add(1);
                 continue;
             };
             let mut idx=0;
@@ -606,7 +654,7 @@ impl SegmentedDistributedBfs {
         }
         Ok(updates)
     }
-    fn commit_batch_return(&mut self,updates:Vec<BatchPageUpdate>,history:&mut ReturnHistory)->Result<()>{
+    fn commit_batch_return(&mut self,updates:Vec<BatchPageUpdate>,history:&mut BatchRetireStats)->Result<()>{
         for update in updates{
             let item=self.hash_shards[update.shard].as_mut().ok_or("RETURN_BATCH_DIRECTORY_MISSING")?;
             if item.host_count!=update.original_runs||item.snapshots.len()!=update.keep_snapshots.len(){
@@ -621,7 +669,7 @@ impl SegmentedDistributedBfs {
             crate::generic_native::checked!(cudaMemcpy,unsafe{
                 cudaMemcpy(item.count_ptr().cast(),(&n as *const u32).cast(),4,1)
             })?;
-            history.batch_upload_bytes=history.batch_upload_bytes.saturating_add(4)
+            history.upload_bytes=history.upload_bytes.saturating_add(4)
                 .saturating_add(std::mem::size_of_val(update.runs.as_slice()) as u64);
             let mut i=0usize;let mut released=0u64;
             item.snapshots.retain(|s|{
@@ -638,8 +686,8 @@ impl SegmentedDistributedBfs {
             if self.hash_lookup_limit.is_some_and(|limit|item.searched_series()>limit){
                 return Err("RETURN_BATCH_LOOKUP_LIMIT".into());
             }
-            history.batch_removed_runs=history.batch_removed_runs.saturating_add(u64::from(update.original_runs-n));
-            history.batch_released_snapshot_bytes=history.batch_released_snapshot_bytes.saturating_add(released);
+            history.removed_runs=history.removed_runs.saturating_add(u64::from(update.original_runs-n));
+            history.released_snapshot_bytes=history.released_snapshot_bytes.saturating_add(released);
         }
         Ok(())
     }
@@ -716,7 +764,7 @@ impl SegmentedDistributedBfs {
             crate::generic_native::checked!(cudaStreamSynchronize,unsafe{cudaStreamSynchronize(stream.ptr)})?;
         }
         let updates=if self.strategy==SegmentStrategy::Batch{
-            let updates=self.prepare_batch_return(&plan.remove,history)?;
+            let updates=self.prepare_batch_return(&plan.remove,&mut history.batch)?;
             let selected:Vec<_>=updates.iter().flat_map(|u|u.remove.iter().copied()).collect();
             eligible.retain(|(_,p)|selected.binary_search(&PageId(p.shard,p.segment)).is_ok());
             plan=super::future_retirement_plan::age_plan(&eligible,&leases,self.depth,radius,true)
@@ -738,12 +786,14 @@ impl SegmentedDistributedBfs {
             }
         }
         let removed=plan.remove.len() as u64;
-        self.commit_batch_return(updates,history)?;
+        self.commit_batch_return(updates,&mut history.batch)?;
         for id in plan.remove{self.segments[id.0][id.1].banks=[0;3];}
         let status=self.reclaim_empty_hash_segments()?;
         if status==0{
             self.future_retired_rows=rows;self.future_retired_extent_bytes=bytes;
             history.retired_pages=history.retired_pages.saturating_add(removed);
+            history.age_retired_rows=history.age_retired_rows.checked_add(plan.rows).ok_or("RETURN_HISTORY_LOGICAL_COUNT")?;
+            history.age_retired_extent_bytes=history.age_retired_extent_bytes.checked_add(plan.bytes).ok_or("RETURN_HISTORY_BYTES")?;
         }
         Ok(status)
     }
@@ -828,6 +878,29 @@ impl SegmentedDistributedBfs {
         if scans.is_empty() {
             return Ok(0);
         }
+        // A packed proof is optional and can be expensive. Buy it only
+        // when the existing exact allocation cannot admit even a minimum
+        // extent after all already-proved index-drop credits.
+        if matches!(history.proof,ProofBuilder::PackedPending){
+            if !hard_pressure{return Ok(0);}
+            let codec=self.affine_packed.as_ref().ok_or("FUTURE_PACKED_PROGRAM_MISSING")?;
+            if history.packed_program_digest.as_deref()!=Some(codec.host.digest.as_str()){
+                return Err("FUTURE_PACKED_PROGRAM_IDENTITY".into());
+            }
+            let c=&codec.host.coordinates;
+            let rank=c.basis.len();
+            let Some(payload)=rank.checked_add(1).and_then(|n|proof_payload_bound(n,codec.host.route_generators() as usize)) else{return Ok(0);};
+            if payload>host_remaining{return Ok(0);}
+            let started=std::time::Instant::now();
+            history.proof_attempts=history.proof_attempts.saturating_add(1);
+            let proof=CoverVerifier::packed_homogeneous(rank,c.prime,&c.move_linear,&c.move_deltas,
+                codec.host.route_labels.as_deref(),&||boundary_stop()==0);
+            history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
+            let Some(proof)=proof else{return Ok(0);};
+            history.proof=ProofBuilder::Common(proof);
+            history.host_payload=payload;
+        }
+        let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);
         // One new structural step per pressured committed boundary;
         // a fixed module is reused, not repeatedly recomputed.
         if !history.cover.as_ref().is_some_and(CheckedCover::fixed_span)
@@ -889,6 +962,7 @@ impl SegmentedDistributedBfs {
         };
         scans.retain(|s| {
             self.segments[s.shard][s.segment].future_scan_generation != history.generation
+                || (history.packed_program_digest.is_some() && s.cursor==s.initialized)
         });
         if scans.is_empty() {
             return Ok(0);
@@ -1097,7 +1171,7 @@ impl SegmentedDistributedBfs {
         // The host must validate the entire receipt before making a
         // physical deletion. Temporary scan storage is not live history.
         drop(owned);
-        let plan = super::future_retirement_plan::plan(
+        let mut plan = super::future_retirement_plan::plan(
             &scans,
             &leases,
             self.depth,
@@ -1105,6 +1179,28 @@ impl SegmentedDistributedBfs {
             true,
         )
         .map_err(str::to_owned)?;
+        let updates=if self.strategy==SegmentStrategy::Batch && !plan.remove.is_empty(){
+            let updates=self.prepare_batch_return(&plan.remove,&mut history.batch)?;
+            let mut sums=(0u64,0u64);
+            let selected=updates.iter().flat_map(|u|u.remove.iter().copied());
+            let mut previous=None;
+            for id in selected{
+                if previous.is_some_and(|p|p>=id)||plan.remove.binary_search(&id).is_err(){return Err("FUTURE_BATCH_SELECTED_PAGE".into());}
+                previous=Some(id);
+                let scan=scans.binary_search_by_key(&id,|s|PageId(s.shard,s.segment))
+                    .map(|i|&scans[i]).map_err(|_|"FUTURE_BATCH_SELECTED_PAGE")?;
+                sums.0=sums.0.checked_add(scan.initialized).ok_or("FUTURE_BATCH_SELECTED_TOTALS")?;
+                sums.1=sums.1.checked_add(scan.bytes).ok_or("FUTURE_BATCH_SELECTED_TOTALS")?;
+            }
+            let claimed=updates.iter().try_fold((0u64,0u64),|(rows,bytes),u|Some((rows.checked_add(u.rows)?,bytes.checked_add(u.extent_bytes)?)))
+                .ok_or("FUTURE_BATCH_SELECTED_TOTALS")?;
+            if sums!=claimed{return Err("FUTURE_BATCH_SELECTED_TOTALS".into());}
+            plan.remove.clear();
+            plan.remove.extend(updates.iter().flat_map(|u|u.remove.iter().copied()));
+            plan.rows=sums.0;plan.bytes=sums.1;
+            updates
+        }else{Vec::new()};
+        if boundary_stop()!=0{return Ok(0);}
         let retired = self
             .future_retired_rows
             .checked_add(plan.rows)
@@ -1127,6 +1223,8 @@ impl SegmentedDistributedBfs {
         }
         let no_reclaim=plan.remove.is_empty();
         if !no_reclaim {
+            let pages=plan.remove.len() as u64;
+            self.commit_batch_return(updates,&mut history.batch)?;
             for PageId(shard, segment) in plan.remove {
                 self.segments[shard][segment].banks = [0; 3];
             }
@@ -1136,6 +1234,9 @@ impl SegmentedDistributedBfs {
             }
             self.future_retired_rows = retired;
             self.future_retired_extent_bytes = retired_bytes;
+            history.image_retired_rows=history.image_retired_rows.checked_add(plan.rows).ok_or("FUTURE_RETIRE_LOGICAL_COUNT")?;
+            history.image_retired_extent_bytes=history.image_retired_extent_bytes.checked_add(plan.bytes).ok_or("FUTURE_RETIRE_EXTENT_COUNT")?;
+            history.image_retired_pages=history.image_retired_pages.checked_add(pages).ok_or("FUTURE_RETIRE_EXTENT_COUNT")?;
         }
         history.root_retry=hard_pressure&&no_reclaim&&processed!=0
             &&cover.fixed_span()&&history.root_seed.is_some();
@@ -1172,6 +1273,18 @@ mod packed_return_binding_tests{
         assert!(ReturnHistory::new(&relabel,&plan,Some(&codec)).is_none());
         let mut rolling=plan.clone();rolling.history_layers=3;
         assert!(ReturnHistory::new(&g,&rolling,Some(&codec)).is_none());
+        if crate::segmented_strategy::packed_future_history_abi_ready(){
+            let future=FutureHistory::new_packed(&g,&plan,&codec).unwrap();
+            assert!(matches!(future.proof,ProofBuilder::PackedPending));
+            assert_eq!(future.host_payload,0);
+            assert!(FutureHistory::new_packed(&g,&wrong,&codec).is_none());
+            assert!(FutureHistory::new_packed(&wrong_graph,&plan,&codec).is_none());
+            assert!(FutureHistory::new_packed(&relabel,&plan,&codec).is_none());
+            assert!(FutureHistory::new_packed(&g,&rolling,&codec).is_none());
+            let mut wrong_labels=plan.clone();
+            wrong_labels.resident_state.as_mut().unwrap().route_labels=Some(vec![0]);
+            assert!(FutureHistory::new_packed(&g,&wrong_labels,&codec).is_none());
+        }
         assert!(history.verifier.prepare_packed(&codec,usize::MAX,&||true)>0);
         history.verifier.refine_shared(2,usize::MAX,false,||true);
         assert_eq!(history.verifier.bound(),Some(2));

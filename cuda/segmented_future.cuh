@@ -33,3 +33,8 @@ extern "C" int mgbfs_future_scan_pages_v2(uint32_t state_bytes,MgbfsFutureCover 
 // v3: branch-specific physical ranges with checked common-ring constraints.
 extern "C" int mgbfs_future_scan_pages_v3(uint32_t state_bytes,MgbfsFutureCoverV3 cover,
     const MgbfsFuturePage* pages,uint32_t page_count,uint32_t* error,void* stream);
+
+// Packed affine v1: cover.rows is rank+1 and cover.cols=1; the last
+// homogeneous coordinate is 1, the others are exact packed digits.
+extern "C" int mgbfs_future_scan_packed_homogeneous_v1(uint32_t state_bytes,MgbfsFutureCoverV3 cover,
+    const MgbfsFuturePage* pages,uint32_t page_count,uint32_t* error,void* stream);
