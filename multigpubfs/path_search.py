@@ -1133,15 +1133,24 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
             nonlocal matrix_hull,matrix_probed,normal_attempted,modular_chart,modular_attempted
             matrix_probed=True
             q=graph._data["action"]["generators"][0]["modulo"]
-            if q>2 and mode=="nearest":
+            if q>2:
                 from .modular_affine_chart import compile_modular_affine_chart
                 from .modular_affine_normal_nearest import compile_modular_normal_nearest,modular_shared_group_bound
                 modular_chart=compile_modular_affine_chart(graph,check)
                 if modular_chart is None:return None
                 bound=modular_shared_group_bound(modular_chart,check)
                 if bound is None:return None
-                modular_attempted=True
-                witness=compile_modular_normal_nearest(modular_chart,_active_path_targets(graph,targets,direction),check)
+                indexed=_active_path_targets(graph,targets,direction)
+                if mode=="nearest":
+                    modular_attempted=True
+                    witness=compile_modular_normal_nearest(modular_chart,indexed,check)
+                else:
+                    from .modular_affine_normal_window import compile_modular_normal_window,padding_order
+                    period=padding_order(modular_chart,check)
+                    if period is None or bound["macro_upper"]*period>=modular_chart.lower_bound:return None
+                    bound=dict(bound,window_macro_upper=bound["macro_upper"]*period)
+                    modular_attempted=True
+                    witness=compile_modular_normal_window(modular_chart,indexed,operator.index(extra_steps),check)
                 if witness is not None:witness.facts["modular_normal_shared_group"]=bound
                 return witness
             from .binary_matrix_hull import compile_binary_matrix_hull
@@ -1226,8 +1235,12 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                                                          output_bounded=output_bounded)
                 if witness is not None:witness.facts["binary_matrix_hull"]=matrix_hull.evidence()
             if witness is None and modular_chart is not None and not modular_attempted:
-                from .modular_affine_normal_nearest import compile_modular_normal_nearest
-                witness=compile_modular_normal_nearest(modular_chart,indexed,checked)
+                if mode=="nearest":
+                    from .modular_affine_normal_nearest import compile_modular_normal_nearest
+                    witness=compile_modular_normal_nearest(modular_chart,indexed,checked)
+                else:
+                    from .modular_affine_normal_window import compile_modular_normal_window
+                    witness=compile_modular_normal_window(modular_chart,indexed,operator.index(extra_steps),checked)
             if witness is not None:
                 options={"_analytic_product":witness}
             elif binary_chart is not None and not binary_attempted:
@@ -1486,13 +1499,13 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
     counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
                      "analytic_rectangular_word_window","analytic_component_quotient_window","analytic_symbolic_product_window",
                      "analytic_reversible_tuple_stabilizer_window")
-    optional_counted_windows=("analytic_fitting_shared_window","analytic_binary_affine_normal_window")
+    optional_counted_windows=("analytic_fitting_shared_window","analytic_binary_affine_normal_window","analytic_modular_affine_normal_window")
     if product.backend in ("analytic_marker_window", "analytic_reversal_window",
                            *optional_counted_windows,*counted_windows):
         proof = product.proof
         witness=proof.nearest(targets, check)
         if witness is None:
-            if product.backend=="analytic_binary_affine_normal_window":report.update(product.evidence())
+            if product.backend in ("analytic_binary_affine_normal_window","analytic_modular_affine_normal_window"):report.update(product.evidence())
             report.update(proof.evidence(),status="UNREACHABLE",distance_backend=proof.backend)
             if product.backend in (*counted_windows,*optional_counted_windows):
                 report["exact_window_word_count"]=0
