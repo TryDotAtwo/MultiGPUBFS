@@ -509,21 +509,28 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
                 return None
             cost=image.get("cost")
             retired,total=image.get("retired_rows"),image.get("all_time_distinct_rows")
-            if (not isinstance(cost,dict) or cost.get("model") not in ("packed-homogeneous-span-v1","packed-homogeneous-image-union-v1","packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1")
-                    or (cost.get("model") in ("packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1") and expected.get("schema")!=2)
+            if (not isinstance(cost,dict) or cost.get("model") not in ("packed-homogeneous-span-v1","packed-homogeneous-image-union-v1","packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1")
+                    or (cost.get("model") in ("packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1") and expected.get("schema")!=2)
                     or cost.get("packed_program_digest")!=expected["program_digest"]
                     or type(retired) is not int or type(total) is not int or not 0<=retired<=total<1<<64
                     or type(cost.get("image_retired_rows")) is not int or cost.get("image_retired_rows")!=retired):
                 return None
-            if cost["model"] in ("packed-homogeneous-image-union-v1","packed-product-coset-union-v1"):
+            if cost["model"] in ("packed-homogeneous-image-union-v1","packed-product-coset-union-v1","packed-stream-homogeneous-union-v1"):
                 if (type(cost.get("union_steps")) is not int or cost["union_steps"]<=0
                         or type(cost.get("cover_branches")) is not int or cost["cover_branches"]<=0
                         or type(cost.get("union_payload_bytes")) is not int or cost["union_payload_bytes"]<=0):
                     return None
-                if cost["model"]=="packed-product-coset-union-v1" and (cost["union_steps"]!=1 or
-                    cost["cover_branches"]>(len(expected_labels) if expected_labels is not None else len(expected["original_generators"]))):
+                if cost["model"]=="packed-product-coset-union-v1" and cost["union_steps"]!=1:
                     return None
-            if cost["model"]=="packed-stream-homogeneous-span-v1" and (type(cost.get("stream_attempts")) is not int or cost["stream_attempts"]<=0):
+                if cost["model"]=="packed-stream-homogeneous-union-v1":
+                    local,dense=cost.get("stream_union_local_labels"),cost.get("stream_union_dense_labels")
+                    if (type(cost.get("stream_union_steps")) is not int or cost["stream_union_steps"]!=1 or
+                        type(local) is not int or type(dense) is not int or local<0 or dense<0 or
+                        local+dense!=(len(expected_labels) if expected_labels is not None else len(expected["original_generators"]))):
+                        return None
+                if cost["model"] in ("packed-product-coset-union-v1","packed-stream-homogeneous-union-v1") and cost["cover_branches"]>(len(expected_labels) if expected_labels is not None else len(expected["original_generators"])):
+                    return None
+            if cost["model"] in ("packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1") and (type(cost.get("stream_attempts")) is not int or cost["stream_attempts"]<=0):
                 return None
             if retired:
                 if cost["model"] in ("packed-product-coset-v1","packed-stream-homogeneous-span-v1") and (type(cost.get("cover_branches")) is not int or cost["cover_branches"]!=1):

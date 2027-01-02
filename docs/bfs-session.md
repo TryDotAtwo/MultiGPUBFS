@@ -1907,3 +1907,12 @@ ring. It borrows the current delta CSR, stores no dense generator
 collection, and replaces the prior cover only after a strict checked
 contraction and fresh scan generation. See
 `research/astra-frontier-retirement/streamed-packed-future-span.md`.
+
+A fixed common streamed module can be full despite each label having
+its own correlated image. At hard extent pressure the compact worker
+may retain the exact union of per-label image constraints, binding a
+fresh generation and all active labels. With a certified full source
+and unchanged physical rows, each labelled image is solved on the
+actual changed-row block and lifted/checked through the borrowed CSR;
+other labels use the exact generic module form. See
+`research/astra-frontier-retirement/streamed-correlated-label-union.md`.
