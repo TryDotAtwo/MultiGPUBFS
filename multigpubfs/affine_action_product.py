@@ -104,9 +104,18 @@ class AffineActionProductLayers(AdditiveTranslationProductLayers):
 
     @classmethod
     @optional_proof
-    def compile(cls,graph,*,check=None,paths=True,minimum_factors=2):
+    def compile(cls,graph,*,check=None,paths=True,minimum_factors=2,_acquire_columns=True):
         if graph.action_kind!="matrix":return None
         check=check or (lambda:None);storage=ProofStorage(check)
+        if _acquire_columns and graph._data["action"]["cols"]>1:
+            from .residue_column_product import compile_residue_column_chart,ResidueColumnProduct
+            chart=compile_residue_column_chart(graph,check)
+            if chart is not None:
+                plan=cls.compile(chart.graph,check=check,paths=paths,minimum_factors=minimum_factors,_acquire_columns=False)
+                # Compressing columns preserves the full labeled graph,
+                # so a failed candidate need not repeat the same proof
+                # on the larger physical representation.
+                return ResidueColumnProduct(plan,chart) if plan is not None else None
         source=_source(graph,check,storage)
         if source is None:return None
         q,start,labels=source;n=len(start)

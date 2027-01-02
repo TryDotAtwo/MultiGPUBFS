@@ -817,6 +817,9 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "rank_oracle_calls":orbit.proof_work[0],"rank_oracle_cache_hits":orbit.proof_work[1],
             "certified_reachable_states":orbit.domain,
         }
+        column_reduction=getattr(orbit,"column_reduction",None)
+        if column_reduction is not None:
+            report["affine_action_product"]["column_reduction"]=column_reduction
     if backend == "analytic_additive_translation_product":
         report["additive_translation_product"]={
             "proof":"forced-minimal-dependency-merge-v1",
