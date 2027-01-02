@@ -120,7 +120,8 @@ def validate_compact_receipt(request,actual_core,actual_aux,flags,rows,layers,mo
         fail()
     period=request.get("lifted_period",request.get("affine_period",2));domain=request["rank_domain"];size=domain//period
     ends=request["owner_word_ends"];words=[b-a for a,b in zip((0,*ends),ends)]
-    sizes=[max(0,min(size,32*b)-32*a) for a,b in zip((0,*ends),ends)]
+    history=request.get("rolling_history",1);slots=request.get("rolling_slots",32)
+    sizes=[max(0,min(size,slots*b)-slots*a) for a,b in zip((0,*ends),ends)]
     if any(a>4*w or a!=4*w and 0<a<20 for a,w in zip(actual_aux,words)):fail()
     terminal=status==0 and states<domain
     if (bool(terminal_mode)!=terminal or len(rows)!=(len(layers)+terminal)*world*4 or len(modes)!=len(layers)
@@ -135,13 +136,14 @@ def validate_compact_receipt(request,actual_core,actual_aux,flags,rows,layers,mo
     stats=dict(zero_old_push_owner_layers=0,full_snapshot_push_owner_layers=0,compressed_push_owner_layers=0,
                one_pass_compressed_owner_layers=0,pull_owner_layers=0,mixed_layers=0,push_layers=0,pull_layers=0,
                push_edges=0,pull_neutral=0,copied_old_words=0,source_scan_words=0,compressed_prepare_words=0,
-               compressed_clear_old=0)
+               compressed_clear_old=0,full_retire_scan_words=0,full_retire_old=0)
     for i,record in enumerate(records[1:],1):
         expected=layers[i] if i<len(layers) else 0
         if sum(r[3] for r in record)!=expected:fail()
         push_neutral=0;mode_bits=0
         for r,(mode,p,f,g) in enumerate(record):
-            old=records[i-period][r][3] if i>=period else 0
+            old=sum(records[i-j*period][r][3] for j in range(1,min(history,i//period)+1))
+            reused=records[i-history*period][r][3] if i>=history*period else 0
             cur=records[i-1][r][3];c=sizes[r];w=words[r]
             if p!=old or f!=cur or not 0<=g<=c-p or p>c or f>c:fail()
             if not w:
@@ -153,16 +155,18 @@ def validate_compact_receipt(request,actual_core,actual_aux,flags,rows,layers,mo
                 if not flags:fail()
                 mode_bits|=2;push_neutral+=c-p
                 if mode==2:
-                    if p:fail()
+                    if reused:fail()
                     stats["zero_old_push_owner_layers"]+=1
                 elif mode==3:
-                    if not p or actual_aux[r]!=4*w:fail()
+                    if not reused or actual_aux[r]!=4*w:fail()
                     stats["full_snapshot_push_owner_layers"]+=1;stats["copied_old_words"]+=w
+                    if history>1:
+                        stats["full_retire_scan_words"]+=w;stats["full_retire_old"]+=reused
                 else:
-                    bound=compact_geometry_bytes(c,p)
-                    if not p or not actual_aux[r] or actual_aux[r]>=4*w or bound is None or bound>actual_aux[r]:fail()
+                    bound=compact_geometry_bytes(c,reused)
+                    if not reused or not actual_aux[r] or actual_aux[r]>=4*w or bound is None or bound>actual_aux[r]:fail()
                     stats["compressed_push_owner_layers"]+=1
-                    stats["compressed_clear_old"]+=p;stats["compressed_prepare_words"]+=w*(2 if mode==4 else 1)
+                    stats["compressed_clear_old"]+=reused;stats["compressed_prepare_words"]+=w*(2 if mode==4 else 1)
                     mode_bits|=4
                     if mode==5:
                         if bound+16>actual_aux[r]:fail()

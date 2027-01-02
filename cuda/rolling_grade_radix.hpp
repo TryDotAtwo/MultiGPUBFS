@@ -22,6 +22,18 @@ inline Radix geometry(unsigned colors){
     if(!r.slots)throw std::invalid_argument("rolling radix geometry");
     return r;
 }
+// Membership of a single age, not all occupied digits.
+ROLLING_HD inline uint32_t age_mask(Radix r,uint32_t value,unsigned age,uint64_t word,uint64_t domain){
+    uint32_t mask=0;
+    for(unsigned lane=0;lane<r.slots&&word*r.slots+lane<domain;++lane,value/=r.colors)
+        if(value%r.colors==age)mask|=uint32_t{1}<<lane;
+    return mask;
+}
+ROLLING_HD inline uint32_t clear_age_mask(Radix r,uint32_t value,unsigned age,uint32_t mask){
+    for(unsigned lane=0;lane<r.slots;++lane)if(mask&(uint32_t{1}<<lane))
+        value-=age*r.powers[lane];
+    return value;
+}
 // All old live ages exclude discovery, and only the reused age is retired.
 ROLLING_HD inline unsigned replace_digit(unsigned old,unsigned target_slot,bool reached){
     return old?(old==target_slot?0:old):(reached?target_slot:0);

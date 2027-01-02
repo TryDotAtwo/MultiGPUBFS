@@ -445,3 +445,32 @@ def test_actual_lifted_orbit_mixed_owner_snapshot_semantics():
     actual,stats=reference_compact_layers(adj,grades,owners,0,3,[32,96,0],len(g.labels))
     assert actual==expected
     assert stats[2] and stats["mixed"]
+
+
+def test_rolling_lifted_sparse_capability_and_native_program():
+    from multigpubfs import GraphDefinition,_topspin
+    from time import monotonic
+    import os,ctypes as ct,pytest
+    from pathlib import Path
+    graph=GraphDefinition.permutation([[1,2,3,0],[1,0,2,3]],list(range(4)))
+    caps=dict(lifted_tuple_grade_pull_v1=True,lifted_tuple_grade_compact_push_metadata_bytes=32)
+    inv=[dict(free_bytes=1<<30)]
+    pure=_topspin.lifted_tuple_grade_capacity_request(graph,None,caps,{},[0],inv,
+        deadline=monotonic()+10,witnessed_capacity_stop=True)
+    assert pure and pure["rolling_history"]==2 and "graded_push_core" not in pure
+    caps["lifted_tuple_grade_rolling_push_metadata_bytes"]=32
+    r=_topspin.lifted_tuple_grade_capacity_request(graph,None,caps,{},[0],inv,
+        deadline=monotonic()+10,witnessed_capacity_stop=True)
+    assert r and r["rolling_history"]==2 and r["rolling_slots"]==20
+    assert r["graded_push_core"]==[4*len(r["lifted_forward_program"])]
+    assert r["graded_push_auxiliary"]==[4]
+    path=Path(os.environ.get("MGBFS_CUDA_LIB_DIR",""))/"libmgbfs_cuda.so"
+    if not path.is_file():return
+    lib=ct.CDLL(str(path))
+    if not hasattr(lib,"mgbfs_lifted_tuple_grade_rolling_push_v1"):return
+    assert lib.mgbfs_lifted_tuple_grade_rolling_push_v1()==32
+    r.update(library=str(path),devices=[2**32-1])
+    with pytest.raises(RuntimeError,match="cudaGetDevice|invalid graded pull device"):
+        _topspin._native_call(r)
+    with pytest.raises(RuntimeError,match="invalid lifted forward program geometry"):
+        _topspin._native_call(dict(r,lifted_forward_program=r["lifted_forward_program"][:-1]))

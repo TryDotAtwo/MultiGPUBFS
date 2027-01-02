@@ -828,7 +828,7 @@ static int traverse_ternary(
                             auto* payload=reinterpret_cast<uint32_t*>(descriptors+launch.geometry.chunks);
                             CHECK(cudaMemset(header,0,2*sizeof(Counter)));CHECK(cudaMemset(sp.counts,0,sizeof(Counter)));
                             mgbfs::previous_snapshot_device::snapshot_chunk_encode<TernarySnapshotCodec><<<launch.blocks,launch.threads,launch.shared>>>(launch.geometry,3-color,
-                                r.arena,r.words,header,descriptors,payload,sp.counts);
+                                r.arena,r.words,header,descriptors,payload,sp.counts,TernarySnapshotCodec{});
                             CHECK(cudaGetLastError());Counter got[2]{},errors=0;
                             CHECK(cudaMemcpy(got,header,sizeof(got),cudaMemcpyDeviceToHost));
                             CHECK(cudaMemcpy(&errors,sp.counts,sizeof(errors),cudaMemcpyDeviceToHost));
@@ -843,7 +843,7 @@ static int traverse_ternary(
                         auto* offsets=static_cast<uint64_t*>(sp.ring);
                         auto* low=reinterpret_cast<uint32_t*>(offsets+g.tiles+1);
                         auto* high=low+g.low_words;
-                        mgbfs::previous_snapshot_device::snapshot_count<TernarySnapshotCodec><<<r.snapshot_count_blocks,r.snapshot_count_threads>>>(g,3-color,r.arena,r.words,offsets);
+                        mgbfs::previous_snapshot_device::snapshot_count<TernarySnapshotCodec><<<r.snapshot_count_blocks,r.snapshot_count_threads>>>(g,3-color,r.arena,r.words,offsets,TernarySnapshotCodec{});
                         CHECK(cudaGetLastError());
                         std::vector<uint64_t> prefix(g.tiles+1,0);
                         CHECK(cudaMemcpy(prefix.data()+1,offsets+1,g.tiles*sizeof(uint64_t),cudaMemcpyDeviceToHost));
@@ -855,7 +855,7 @@ static int traverse_ternary(
                         CHECK(cudaMemcpy(offsets,prefix.data(),prefix.size()*sizeof(uint64_t),cudaMemcpyHostToDevice));
                         CHECK(cudaMemset(low,0,size_t(g.low_words+g.high_words)*sizeof(uint32_t)));
                         CHECK(cudaMemset(sp.counts,0,sizeof(Counter)));
-                        mgbfs::previous_snapshot_device::snapshot_encode<TernarySnapshotCodec><<<r.snapshot_encode_blocks,r.snapshot_encode_threads>>>(g,3-color,r.arena,r.words,offsets,low,high,sp.counts);
+                        mgbfs::previous_snapshot_device::snapshot_encode<TernarySnapshotCodec><<<r.snapshot_encode_blocks,r.snapshot_encode_threads>>>(g,3-color,r.arena,r.words,offsets,low,high,sp.counts,TernarySnapshotCodec{});
                         CHECK(cudaGetLastError());Counter errors=0;
                         CHECK(cudaMemcpy(&errors,sp.counts,sizeof(errors),cudaMemcpyDeviceToHost));
                         if(errors)throw std::runtime_error("ternary previous snapshot encode mismatch");
@@ -955,11 +955,11 @@ static int traverse_ternary(
                                 const auto* descriptors=reinterpret_cast<const SnapshotChunk*>(header+2);
                                 const auto* payload=reinterpret_cast<const uint32_t*>(descriptors+chunk.geometry.chunks);
                                 mgbfs::previous_snapshot_device::snapshot_chunk_clear<TernarySnapshotCodec><<<r.snapshot_chunk_clear_blocks,r.snapshot_chunk_clear_threads>>>(
-                                    chunk.geometry,3-color,r.arena,r.words,descriptors,payload,sp.counts);
+                                    chunk.geometry,3-color,r.arena,r.words,descriptors,payload,sp.counts,TernarySnapshotCodec{});
                             }else{
                                 auto g=snapshots[i];auto* offsets=static_cast<const uint64_t*>(sp.ring);
                                 auto* low=reinterpret_cast<const uint32_t*>(offsets+g.tiles+1);auto* high=low+g.low_words;
-                                mgbfs::previous_snapshot_device::snapshot_clear<TernarySnapshotCodec><<<r.snapshot_clear_blocks,r.snapshot_clear_threads>>>(g,3-color,r.arena,r.words,offsets,low,high,sp.counts);
+                                mgbfs::previous_snapshot_device::snapshot_clear<TernarySnapshotCodec><<<r.snapshot_clear_blocks,r.snapshot_clear_threads>>>(g,3-color,r.arena,r.words,offsets,low,high,sp.counts,TernarySnapshotCodec{});
                             }
                             CHECK(cudaGetLastError());Counter errors=0;
                             CHECK(cudaMemcpy(&errors,sp.counts,sizeof(errors),cudaMemcpyDeviceToHost));

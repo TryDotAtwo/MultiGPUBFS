@@ -7,6 +7,7 @@
 #include "graded_plane_push.hpp"
 #include "graded_compact_snapshot.hpp"
 #include "graded_layer_cost.hpp"
+#include "rolling_grade_push.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
@@ -102,6 +103,22 @@ __global__ void push_plane(Chart chart,unsigned color,uint64_t begin,uint64_t wo
         }
     }
 }
+template<bool Distributed>
+__global__ void push_rolling(Chart chart,unsigned color,unsigned slot,uint64_t begin,uint64_t words,
+    const uint32_t* current,mgbfs::rolling_grade_push::View target){
+    const auto radix=target.radix;
+    const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
+    for(uint64_t w=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;w<words;w+=stride){
+        uint32_t bits=age_mask(radix,current[w],slot,begin+w,chart.class_size);
+        while(bits){
+            unsigned lane=__ffs(bits)-1;bits&=bits-1;
+            const uint64_t id=(begin+w)*radix.slots+lane;
+            uint32_t z[max_digits];unrank(chart,color,id,z);
+            for(unsigned j=0;j<chart.labels;++j)
+                mgbfs::rolling_grade_push::discover<Distributed>(target,action_rank(chart,z,color,j,1));
+        }
+    }
+}
 struct Rank {
     int device=-1;
     uint64_t begin=0,words=0;
@@ -114,6 +131,7 @@ struct Rank {
     mgbfs::graded_plane_push::Meta* push_meta=nullptr;
     int push_blocks=0,push_threads=0;
     mgbfs::graded_compact_snapshot::Launches compact_launch;
+    mgbfs::rolling_grade_push::Launches age_launch;
     Counter* count=nullptr;
     uint64_t* sample=nullptr;
     unsigned blocks=0,threads=0,collect_blocks=0,collect_threads=0;
@@ -192,7 +210,7 @@ static int traverse_lifted(
             c.offsets=c.starts+labels;c.levels=c.offsets+forward_states;
             c.shifts=c.levels+forward_states;c.edges=c.shifts+forward_states;return c;
         };
-        const bool want_forward=forward_program&&history==1&&!budget.finite()&&requested_core&&requested_snapshot&&headroom&&
+        const bool want_forward=forward_program&&history>=1&&!budget.finite()&&requested_core&&requested_snapshot&&headroom&&
             actual_core&&actual_snapshot&&push_flags&&push_stats&&requested_aux&&actual_aux&&owner_rows;
         if(want_forward&&(forward_words!=uint64_t(labels)+3*uint64_t(forward_states)+2*uint64_t(forward_edges)
                 ||forward_words>SIZE_MAX/sizeof(uint32_t)||pair_work<proof_work||pair_nodes<proof_nodes))
@@ -301,8 +319,10 @@ static int traverse_lifted(
                     if(core_ready){CHECK(cudaMemcpy(r.push_forward,forward_program,forward_bytes,cudaMemcpyHostToDevice));r.forward_chart=forward_at(r.chart,r.push_forward);}
                 }
                 if(core_ready){
-                    auto status=active>1?cudaOccupancyMaxPotentialBlockSize(&r.push_blocks,&r.push_threads,push_plane<true>,0,0):
-                        cudaOccupancyMaxPotentialBlockSize(&r.push_blocks,&r.push_threads,push_plane<false>,0,0);
+                    auto status=history==1?(active>1?cudaOccupancyMaxPotentialBlockSize(&r.push_blocks,&r.push_threads,push_plane<true>,0,0):
+                        cudaOccupancyMaxPotentialBlockSize(&r.push_blocks,&r.push_threads,push_plane<false>,0,0)):
+                        (active>1?cudaOccupancyMaxPotentialBlockSize(&r.push_blocks,&r.push_threads,push_rolling<true>,0,0):
+                        cudaOccupancyMaxPotentialBlockSize(&r.push_blocks,&r.push_threads,push_rolling<false>,0,0));
                     core_ready=status==cudaSuccess&&r.push_blocks>0&&r.push_threads>0;
                     if(status!=cudaSuccess)cudaGetLastError();
                 }
@@ -333,7 +353,7 @@ static int traverse_lifted(
                     // at least two 64-bit boundaries. No smaller lease.
                     if(bytes<sizeof(uint32_t)+2*sizeof(uint64_t))continue;
                     cudaDeviceProp prop{};CHECK(cudaGetDeviceProperties(&prop,r.device));
-                    if(!r.compact_launch.initialize(prop))continue;
+                    if(!(history==1?r.compact_launch.initialize(prop):r.age_launch.initialize(prop)))continue;
                 }
                 if(!optional(cudaMalloc(&r.push_previous,bytes)))continue;
                 actual_aux[i]=bytes;allocated[i]+=bytes;result->frontier_peak_bytes+=bytes;
@@ -407,37 +427,43 @@ static int traverse_lifted(
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 CHECK(cudaMemset(r.count,0,sizeof(Counter)));
             }
-            const uint64_t old_count=result->layer_count>=period?layers[result->layer_count-period]:0;
+            const uint64_t next_layer=result->layer_count;
+            const uint64_t ages=std::min<uint64_t>(history,next_layer/period);
+            uint64_t old_count=0;
+            for(uint64_t j=1;j<=ages;++j)old_count+=layers[next_layer-j*period];
             if(old_count>chart.class_size)throw std::runtime_error("graded old target count exceeds class");
             const uint64_t neutral=chart.class_size-old_count,num_labels=chart.labels;
             // Per-owner modes: 1=pull, 2=zero old, 3=full bitmap,
             // 4=compressed two-pass, 5=compressed one-pass chunks.
             std::array<unsigned,max_ranks> owner_mode{};
-            std::array<uint64_t,max_ranks> old_by_owner{},current_by_owner{},next_by_owner{},neutral_by_owner{};
+            std::array<uint64_t,max_ranks> old_by_owner{},reused_by_owner{},current_by_owner{},next_by_owner{},neutral_by_owner{};
             std::array<mgbfs::graded_compact_snapshot::Plan,max_ranks> compact{};
+            std::array<mgbfs::rolling_grade_push::Plan,max_ranks> age_compact{};
+            const mgbfs::rolling_grade_push::AgeCodec age_codec{radix,radix.slots};
             uint64_t relevant=0,check_old=0,check_current=0;
-            const uint64_t next_layer=result->layer_count;
             const bool globally_useful=core_ready&&num_labels&&neutral&&current<=(neutral-1)/num_labels;
             if(owner_rows){
                 for(unsigned i=0;i<device_count;++i){
                     auto& r=ranks[i];if(!r.words)continue;
-                    old_by_owner[i]=next_layer>=period?owner_value(next_layer-period,i,3):0;
+                    for(uint64_t j=1;j<=ages;++j)old_by_owner[i]+=owner_value(next_layer-j*period,i,3);
+                    reused_by_owner[i]=ages==history?owner_value(next_layer-uint64_t(history)*period,i,3):0;
                     current_by_owner[i]=owner_value(next_layer-1,i,3);
-                    const uint64_t owned=std::min(chart.class_size,(r.begin+r.words)*warp)-r.begin*warp;
+                    const uint64_t owned=std::min(chart.class_size,(r.begin+r.words)*radix.slots)-r.begin*radix.slots;
                     if(old_by_owner[i]>owned||current_by_owner[i]>owned)throw std::runtime_error("graded owner layer count");
                     check_old+=old_by_owner[i];check_current+=current_by_owner[i];neutral_by_owner[i]=owned-old_by_owner[i];
                     owner_mode[i]=1;
                     if(!globally_useful)continue;
-                    if(!old_by_owner[i])owner_mode[i]=2;
+                    if(!reused_by_owner[i])owner_mode[i]=2;
                     else if(actual_aux[i]==r.words*sizeof(uint32_t))owner_mode[i]=3;
-                    else if(actual_aux[i]&&compact[i].admit(owned,old_by_owner[i],r.words,actual_aux[i],r.compact_launch))
+                    else if(actual_aux[i]&&(history==1?compact[i].admit(owned,reused_by_owner[i],r.words,actual_aux[i],r.compact_launch):
+                            age_compact[i].admit(owned,reused_by_owner[i],r.words,actual_aux[i],r.age_launch)))
                         owner_mode[i]=4;
                     if(owner_mode[i]>1)relevant+=neutral_by_owner[i];
                 }
                 if(check_old!=old_count||check_current!=current)throw std::runtime_error("graded owner layer receipt mismatch");
             }else for(unsigned i=0;i<device_count;++i)if(ranks[i].words)owner_mode[i]=1;
             bool use_push=globally_useful&&relevant&&current<=(relevant-1)/num_labels;
-            if(use_push&&cost_rows&&active==1){
+            if(use_push&&cost_rows&&active==1&&history==1){
                 for(unsigned r=0;r<device_count;++r)if(ranks[r].words){
                     if(owner_mode[r]==2||owner_mode[r]==3)
                         use_push=!gc::prefer_pull(cost,cost_rows,next_layer,old_count,current,chart.class_size,num_labels,cap,owner_mode[r]);
@@ -451,13 +477,16 @@ static int traverse_lifted(
                 for(unsigned i=0;i<device_count;++i)if(owner_mode[i]==4){
                     auto& r=ranks[i];CHECK(cudaSetDevice(r.device));
                     try{
-                        compact[i].prepare(r.push_previous,actual_aux[i],r.plane(target_color),r.words,r.count,r.compact_launch);
-                        if(compact[i].chunk.geometry.chunks)owner_mode[i]=5;
+                        if(history==1)compact[i].prepare(r.push_previous,actual_aux[i],r.plane(target_color),r.words,r.count,r.compact_launch);
+                        else age_compact[i].prepare(r.push_previous,actual_aux[i],r.plane(target_color),r.words,r.count,r.age_launch,target_slot,age_codec);
+                        const auto& chunk=history==1?compact[i].chunk:age_compact[i].chunk;
+                        const auto& geometry=history==1?compact[i].geometry:age_compact[i].geometry;
+                        if(chunk.geometry.chunks)owner_mode[i]=5;
                         cost.mask(gc::PREP_MASK_LO,i);
-                        const bool chunks=compact[i].chunk.geometry.chunks!=0;
+                        const bool chunks=chunk.geometry.chunks!=0;
                         if(chunks)cost.mask(gc::CHUNK_MASK_LO,i);
                         cost.inc(gc::PREPARE_WORDS,gc::mul(r.words,chunks?1:2));
-                        cost.inc(gc::SNAPSHOT_BYTES,chunks?compact[i].chunk.geometry.bytes():compact[i].geometry.bytes());
+                        cost.inc(gc::SNAPSHOT_BYTES,chunks?chunk.geometry.bytes():geometry.bytes());
                     }catch(const std::bad_alloc&){
                         // The count kernel may already be in flight. Its
                         // immutable-target read must finish before pull.
@@ -478,7 +507,7 @@ static int traverse_lifted(
                     if(owner_mode[i]==3){
                         CHECK(cudaMemcpy(r.push_previous,r.plane(target_color),r.words*sizeof(uint32_t),cudaMemcpyDeviceToDevice));
                         cost.inc(gc::COPY_WORDS,r.words);
-                        CHECK(cudaMemset(r.plane(target_color),0,r.words*sizeof(uint32_t)));
+                        if(history==1)CHECK(cudaMemset(r.plane(target_color),0,r.words*sizeof(uint32_t)));
                     }
                     // Compact owners retain their old bit blockers in
                     // place; only full bitmap owners test a separate copy.
@@ -495,8 +524,14 @@ static int traverse_lifted(
                     cost.inc(gc::SOURCE_WORDS,r.words);
                     mgbfs::graded_plane_push::View view{r.plane(target_color),owner_mode[i]==3?r.push_previous:nullptr,
                         r.count,r.begin,r.push_meta,device_count};
-                    if(active>1)push_plane<true><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,r.begin,r.words,r.plane(color),view);
-                    else push_plane<false><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,r.begin,r.words,r.plane(color),view);
+                    if(history==1){
+                        if(active>1)push_plane<true><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,r.begin,r.words,r.plane(color),view);
+                        else push_plane<false><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,r.begin,r.words,r.plane(color),view);
+                    }else{
+                        mgbfs::rolling_grade_push::View rolling{view,radix,target_slot};
+                        if(active>1)push_rolling<true><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,slot,r.begin,r.words,r.plane(color),rolling);
+                        else push_rolling<false><<<r.push_blocks,r.push_threads>>>(r.forward_chart,color,slot,r.begin,r.words,r.plane(color),rolling);
+                    }
                     CHECK(cudaGetLastError());
                 }
                 for(unsigned i=0;i<device_count;++i)if(ranks[i].words){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());}
@@ -507,7 +542,19 @@ static int traverse_lifted(
                 for(unsigned i=0;i<device_count;++i)if(owner_mode[i]>1){
                     auto& r=ranks[i];CHECK(cudaSetDevice(r.device));Counter got=0;
                     CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));next_by_owner[i]=got;
-                    if(owner_mode[i]>=4){compact[i].clear(r.push_previous,r.plane(target_color),r.words,r.count,r.compact_launch);cost.inc(gc::CLEAR_OLD,old_by_owner[i]);}
+                    if(owner_mode[i]>=4){
+                        if(history==1)compact[i].clear(r.push_previous,r.plane(target_color),r.words,r.count,r.compact_launch);
+                        else age_compact[i].clear(r.push_previous,r.plane(target_color),r.words,r.count,r.age_launch,target_slot,age_codec);
+                        cost.inc(gc::CLEAR_OLD,reused_by_owner[i]);
+                    }else if(history>1&&owner_mode[i]==3){
+                        CHECK(cudaMemset(r.count,0,sizeof(Counter)));
+                        const uint64_t owned=std::min(chart.class_size,(r.begin+r.words)*radix.slots)-r.begin*radix.slots;
+                        mgbfs::rolling_grade_push::clear_full<<<r.collect_blocks,r.collect_threads>>>(radix,target_slot,owned,r.words,r.push_previous,r.plane(target_color),r.count);
+                        CHECK(cudaGetLastError());Counter errors=0;
+                        CHECK(cudaMemcpy(&errors,r.count,sizeof(errors),cudaMemcpyDeviceToHost));
+                        if(errors)throw std::runtime_error("rolling full snapshot mismatch");
+                        cost.inc(gc::CLEAR_OLD,reused_by_owner[i]);
+                    }
                 }
                 cost.phase(gc::CLEAR);
             }else cost.phase(gc::PREPARE);
@@ -601,7 +648,7 @@ extern "C" int mgbfs_lifted_tuple_grade_traverse_compact_push_v1(
     const uint64_t* requested_aux,uint64_t* actual_aux,uint64_t* owner_rows,uint32_t history_expected,
     const uint32_t* forward_program,uint64_t forward_words,uint32_t forward_states,uint32_t forward_edges,
     uint64_t pair_work,uint64_t pair_nodes){
-    if(!requested_core||!requested_snapshot||!headroom||!actual_core||!actual_snapshot||!push_flags||!push_stats||!requested_aux||!actual_aux||!owner_rows||history_expected!=1)return 1;
+    if(!requested_core||!requested_snapshot||!headroom||!actual_core||!actual_snapshot||!push_flags||!push_stats||!requested_aux||!actual_aux||!owner_rows||!history_expected)return 1;
     return traverse_lifted(period,n,labels,states,edges_count,phase_count,domain_expected,program,program_words,suffix_data,suffix_count,witnesses,witness_count,proof_work,proof_nodes,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,forward_program,forward_words,forward_states,forward_edges,pair_work,pair_nodes,requested_core,requested_snapshot,headroom,actual_core,actual_snapshot,push_flags,push_stats,requested_aux,actual_aux,owner_rows);
 }
 
@@ -620,6 +667,8 @@ extern "C" int mgbfs_lifted_tuple_grade_traverse_compact_cost_v1(
     const uint32_t* forward_program,uint64_t forward_words,uint32_t forward_states,uint32_t forward_edges,
     uint64_t pair_work,uint64_t pair_nodes,uint64_t* cost_rows){
     if(!cost_rows)return 1;
-    if(!requested_core||!requested_snapshot||!headroom||!actual_core||!actual_snapshot||!push_flags||!push_stats||!requested_aux||!actual_aux||!owner_rows||history_expected!=1)return 1;
+    if(!requested_core||!requested_snapshot||!headroom||!actual_core||!actual_snapshot||!push_flags||!push_stats||!requested_aux||!actual_aux||!owner_rows||!history_expected)return 1;
     return traverse_lifted(period,n,labels,states,edges_count,phase_count,domain_expected,program,program_words,suffix_data,suffix_count,witnesses,witness_count,proof_work,proof_nodes,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,forward_program,forward_words,forward_states,forward_edges,pair_work,pair_nodes,requested_core,requested_snapshot,headroom,actual_core,actual_snapshot,push_flags,push_stats,requested_aux,actual_aux,owner_rows,cost_rows);
 }
+
+extern "C" uint32_t mgbfs_lifted_tuple_grade_rolling_push_v1(void){return sizeof(mgbfs::graded_plane_push::Meta);}

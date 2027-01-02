@@ -197,7 +197,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 graded_types.extend([ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64)])
                 graded_args.extend([(u64*world)(*request["graded_push_auxiliary"]),graded_aux,compact_rows])
     if lifted and graded_request:
-        compact_marker=getattr(library,prefix+"_compact_push_v1",None)
+        compact_marker=getattr(library,prefix+("_rolling_push_v1" if request["rolling_history"]>1 else "_compact_push_v1"),None)
         compact_function=getattr(library,prefix+"_traverse_compact_push_v1",None)
         if (compact_marker is not None and compact_function is not None
                 and compact_marker()==request["graded_push_compact_metadata_bytes"]):

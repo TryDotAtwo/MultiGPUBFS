@@ -96,3 +96,26 @@ def test_completed_but_discarded_snapshot_cost_is_not_erased():
     flat[-len(FIELDS)+FIELDS.index("prepare_failed")]=0
     with pytest.raises(RuntimeError,match="GRADED_PHASE_COST_RECEIPT"):
         validate_phase_rows(flat,layers,commits,modes,req,receipt,4000,1)
+
+
+def test_rolling_snapshot_only_retires_reused_age_but_all_ages_block():
+    # Independent synthetic receipt: history two, radix three, 20 slots
+    # per word. Layer 2 has an old blocker but no reused age.
+    req=dict(owner_word_ends=[100],rank_domain=4000,rolling_history=2,rolling_slots=20,
+        lifted_tuple_grade=True,lifted_period=2,lifted_labels=2,
+        graded_push_core=[0],graded_push_snapshot=[400],graded_push_auxiliary=[400])
+    layers=[1,10,20,15,30,40];modes=[0,2,2,2,2,2];commits=[0,1000,2000,3000,4000,5000]
+    owners=[[0,0,0,1],[2,0,1,10],[2,1,10,20],[2,10,20,15],[3,21,15,30],[3,25,30,40]]
+    flat=[x for row in owners for x in row]
+    receipt=validate_compact_receipt(req,[0],[400],1,flat,layers,modes,3,sum(layers),False,0)
+    rows=[_row(total_ns=100,push_ns=40,old=p,current=f,following=g,mode=2,kind=k,
+        source_scan_words=100,push_edges=2*f,copied_old_words=100 if k==3 else 0,
+        clear_old=layers[i-4] if i>=4 else 0) for i,(k,p,f,g) in enumerate(owners[1:],1)]
+    phases=[0]*len(FIELDS)+[row[k] for row in rows for k in FIELDS]
+    assert validate_phase_rows(phases,layers,commits,modes,req,receipt,6000,1)==rows
+    flat[4*4+1]=20 # false total old count omits root
+    with pytest.raises(RuntimeError,match="GRADED_COMPACT_PUSH_RECEIPT"):
+        validate_compact_receipt(req,[0],[400],1,flat,layers,modes,3,sum(layers),False,0)
+    phases[4*len(FIELDS)+FIELDS.index("clear_old")]=21 # wrong retirement of all old ages
+    with pytest.raises(RuntimeError,match="GRADED_PHASE_COST_RECEIPT"):
+        validate_phase_rows(phases,layers,commits,modes,req,receipt,6000,1)

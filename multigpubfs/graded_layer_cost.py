@@ -31,14 +31,15 @@ def validate_phase_rows(flat,layers,commits,modes,request,receipt,wall_ns,sample
     period=request.get("lifted_period",request.get("affine_period",2))
     C=request["rank_domain"]//period;ends=request["owner_word_ends"]
     words=[b-a for a,b in zip((0,*ends),ends)]
-    sizes=[max(0,min(C,32*b)-32*a) for a,b in zip((0,*ends),ends)]
+    history=request.get("rolling_history",1);slots=request.get("rolling_slots",32)
+    sizes=[max(0,min(C,slots*b)-slots*a) for a,b in zip((0,*ends),ends)]
     active=[i for i,w in enumerate(words) if w];active_mask=sum(1<<i for i in active)
     labels=request["lifted_labels"] if request.get("lifted_tuple_grade") else len(request["rotation_moves"]) if request.get("graded_affine") else len({
         tuple(row) for row in request["rotation_moves"] if any(j!=v for j,v in enumerate(row))})
     aux=receipt["actual_auxiliary_bytes_by_rank"];out=[]
     for i,owners in enumerate(records[1:],1):
         r=dict(zip(FIELDS,flat[i*width:(i+1)*width]))
-        old=layers[i-period] if i>=period else 0
+        old=sum(layers[i-j*period] for j in range(1,min(history,i//period)+1))
         f=layers[i-1];following=layers[i] if i<n else 0
         mode=modes[i] if i<n else receipt["empty_terminal_mode"]
         interval=(commits[i] if i<n else wall_ns)-commits[i-1]
@@ -51,14 +52,15 @@ def validate_phase_rows(flat,layers,commits,modes,request,receipt,wall_ns,sample
         prep_min=prep_max=prep_words=copy_words=push_words=pull_words=pull_neutral=clear=0
         for j,(m,p,cur,got) in enumerate(owners):
             prepared=bool(prep>>j&1);chunked=bool(chunk>>j&1)
+            reused=records[i-history*period][j][3] if i>=history*period else 0
             if m in (4,5) and (not prepared or chunked!=(m==5)):fail()
             if prepared:
-                bound=compact_geometry_bytes(sizes[j],p)
-                if not p or bound is None or bound>aux[j] or aux[j]>=4*words[j]:fail()
+                bound=compact_geometry_bytes(sizes[j],reused)
+                if not reused or bound is None or bound>aux[j] or aux[j]>=4*words[j]:fail()
                 if m not in (4,5) and not r["prepare_failed"]:fail()
                 prep_min+=bound;prep_max+=aux[j];prep_words+=words[j]*(1 if chunked else 2)
             if m==3:copy_words+=words[j]
-            if m>=4:clear+=p
+            if m>=4 or history>1 and m==3:clear+=reused
             if mode&2 and cur:push_words+=words[j]
             if m==1:pull_words+=words[j];pull_neutral+=sizes[j]-p
         expect=dict(prepare_words=prep_words,copied_old_words=copy_words,source_scan_words=push_words,
@@ -71,7 +73,7 @@ def validate_phase_rows(flat,layers,commits,modes,request,receipt,wall_ns,sample
         bounds=(r["push_lo"],r["push_hi"],r["pull_lo"],r["pull_hi"])
         if any(bounds):
             potential=2 if not old else 3
-            if (len(active)!=1 or not receipt["core_admitted"] or f<=sample_capacity
+            if (history!=1 or len(active)!=1 or not receipt["core_admitted"] or f<=sample_capacity
                     or not labels or labels*f>=C-old or labels*f>_U64 or labels*(C-old)>_U64
                     or potential==3 and aux[active[0]]!=4*words[active[0]]):
                 fail()

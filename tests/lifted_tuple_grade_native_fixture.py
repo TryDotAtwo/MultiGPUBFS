@@ -26,6 +26,19 @@ def cases():
     B=3;identity=tuple(range(len(local)))
     inputs.append(((len(local),)*B,[tuple(a if i==b else identity for i in range(B))
                                   for b in range(B) for a in generators]))
+    # A four-cycle and transposition generate S4, with maximal grade
+    # two and return age >1. Product gives sparse pushes after age reuse.
+    actions=((1,2,3,0),(1,0,2,3));local=[tuple(range(4))];seen={local[0]}
+    for u in local:
+        for row in actions:
+            v=tuple(u[i] for i in row)
+            if v not in seen:seen.add(v);local.append(v)
+    idx={v:i for i,v in enumerate(local)}
+    generators=[tuple(idx[tuple(u[i] for i in row)] for u in local) for row in actions]
+    assert len(local)==24
+    B=3;identity=tuple(range(len(local)))
+    inputs.append(((len(local),)*B,[tuple(a if i==b else identity for i in range(B))
+                                  for b in range(B) for a in generators]))
     for sizes,moves in inputs:
         root=(0,)*len(sizes);orbit={root};queue=deque([root])
         while queue:

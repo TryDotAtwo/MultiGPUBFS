@@ -19,6 +19,7 @@ MGBFS_ROLLING_EXPORT int mgbfs_lifted_tuple_grade_traverse_v1(
     void* context,char* error,size_t error_capacity,uint64_t* allocated,
     uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected);
 MGBFS_ROLLING_EXPORT uint32_t mgbfs_lifted_tuple_grade_compact_push_v1(void);
+MGBFS_ROLLING_EXPORT uint32_t mgbfs_lifted_tuple_grade_rolling_push_v1(void);
 MGBFS_ROLLING_EXPORT int mgbfs_lifted_tuple_grade_traverse_compact_push_v1(
     uint32_t period,uint32_t n,uint32_t labels,uint32_t states,uint32_t edges_count,uint32_t phase_count,uint64_t domain_expected,
     const uint32_t* program,uint64_t program_words,const uint64_t* suffix_data,uint64_t suffix_count,

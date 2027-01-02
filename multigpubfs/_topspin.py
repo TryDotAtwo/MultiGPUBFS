@@ -782,8 +782,8 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
     # Root's expansion has one actual source. If even its edge count
     # is not smaller than neutral-state work, do not purchase a forward
     # proof solely because spare memory exists.
-    marker=capabilities.get("lifted_tuple_grade_compact_push_metadata_bytes",0)
-    if g.history==1 and normalize(max_seconds) is None and type(marker) is int and marker>0 and len(g.labels)<g.class_size:
+    marker=capabilities.get("lifted_tuple_grade_compact_push_metadata_bytes" if g.history==1 else "lifted_tuple_grade_rolling_push_metadata_bytes",0)
+    if normalize(max_seconds) is None and type(marker) is int and marker>0 and len(g.labels)<g.class_size:
         from .graded_plane_push import lease
         minimum_forward=4*(len(g.labels)+3*(len(g.radices)+1)+2*sum(g.radices))
         if lease(plan,inventory,marker,minimum_forward,_DENSE_CONTEXT_GUARD,marker):

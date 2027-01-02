@@ -9,7 +9,7 @@ template<class T> static std::vector<T> read(uint64_t n){
     std::vector<T> a(n);for(auto& v:a)std::cin>>v;return a;
 }
 int main(){
-    unsigned cases;std::cin>>cases;uint64_t controls=0,forward_controls=0,layer_controls=0,push_layers=0;
+    unsigned cases;std::cin>>cases;uint64_t controls=0,forward_controls=0,layer_controls=0,push_layers=0,rolling_push=0,rolling_reuse=0,rolling_other=0;
     for(unsigned trial=0;trial<cases;++trial){
         Chart c{};uint32_t history,fs,fe;uint64_t work,nodes;std::cin>>c.n>>c.m>>c.labels>>c.states>>c.edges_count>>c.phase_count>>c.domain>>c.class_size>>history>>work>>nodes>>fs>>fe;
         c.suffix_count=uint64_t(c.n+1)*c.m;
@@ -49,18 +49,46 @@ int main(){
             auto src=t%c.m,dst=(t+1)%c.m,slot=1+(t/c.m)%history,reuse=1+((t+1)/c.m)%history;
             std::vector<uint64_t> expected,found;
             for(auto u:frontier)for(auto v:forward[u])if(!seen[v]){seen[v]=true;expected.push_back(v);}
-            uint64_t occupied=0;for(auto word:planes[dst])occupied+=__builtin_popcount(word);
-            if(history==1&&uint64_t(c.labels)*frontier.size()<c.class_size-occupied){
-                auto old=planes[dst];std::fill(planes[dst].begin(),planes[dst].end(),0);
+            uint64_t occupied=0,retired=0;
+            for(uint64_t w=0;w<W;++w){
+                uint32_t val=planes[dst][w];
+                for(unsigned lane=0;lane<radix.slots&&w*radix.slots+lane<c.class_size;++lane){
+                    occupied+=radix.digit(val,lane)!=0;
+                    retired+=radix.digit(val,lane)==reuse;
+                }
+            }
+            if(uint64_t(c.labels)*frontier.size()<c.class_size-occupied){
+                // Independent old set snapshot, same packed arithmetic as
+                // native full mode. Alternate between per-word masks and
+                // ordered sparse IDs (both retire exactly one age).
+                auto old=planes[dst];
+                std::vector<uint64_t> ids;
+                for(uint64_t w=0;w<W;++w){
+                    const auto mask=mgbfs::rolling_grade::age_mask(radix,old[w],reuse,w,c.class_size);
+                    for(unsigned lane=0;lane<radix.slots;++lane)if(mask&(1u<<lane))ids.push_back(w*radix.slots+lane);
+                }
+                assert(ids.size()==retired);
                 for(auto u:frontier){
                     uint32_t digits[max_digits]{};unrank(c,src,u%c.class_size,digits);
                     for(unsigned j=0;j<c.labels;++j){
-                        auto v=action_rank(f,digits,src,j,1);uint32_t b=1u<<(v%32);
-                        if(!(old[v/32]&b)&&!(planes[dst][v/32]&b)){
-                            planes[dst][v/32]|=b;found.push_back(dst*c.class_size+v);}
+                        auto v=action_rank(f,digits,src,j,1);
+                        auto& word=planes[dst][v/radix.slots];const auto lane=v%radix.slots;
+                        if(!radix.digit(word,lane)){
+                            word+=reuse*radix.powers[lane];found.push_back(dst*c.class_size+v);
+                        }
                     }
                 }
+                if(t%2)for(auto id:ids){
+                    auto& word=planes[dst][id/radix.slots];
+                    assert(radix.digit(word,id%radix.slots)==reuse);
+                    word-=reuse*radix.powers[id%radix.slots];
+                }else for(uint64_t w=0;w<W;++w){
+                    auto mask=mgbfs::rolling_grade::age_mask(radix,old[w],reuse,w,c.class_size);
+                    assert((mask&mgbfs::rolling_grade::age_mask(radix,planes[dst][w],reuse,w,c.class_size))==mask);
+                    planes[dst][w]=mgbfs::rolling_grade::clear_age_mask(radix,planes[dst][w],reuse,mask);
+                }
                 std::sort(found.begin(),found.end());++push_layers;
+                if(history>1){++rolling_push;rolling_reuse+=retired>0;rolling_other+=occupied>retired;}
             }else for(uint64_t w=0;w<W;++w){
                 auto old=planes[dst][w];uint64_t sum=0;
                 for(unsigned lane=0;lane<radix.slots;++lane){
@@ -81,5 +109,6 @@ int main(){
         }
         shifts[starts.front()]=(shifts[starts.front()]+1)%c.m;assert(!validate(c));
     }
-    std::cout<<"lifted native chart controls="<<cases<<" inverse rank controls="<<controls<<" forward controls="<<forward_controls<<" exact packed layers="<<layer_controls<<" push layers="<<push_layers<<"\n";
+    std::cout<<"lifted native chart controls="<<cases<<" inverse rank controls="<<controls<<" forward controls="<<forward_controls<<" exact packed layers="<<layer_controls<<" push layers="<<push_layers<<" rolling push="<<rolling_push<<" reused age="<<rolling_reuse<<" other old ages="<<rolling_other<<"\n";
+    assert(rolling_push&&rolling_reuse&&rolling_other);
 }

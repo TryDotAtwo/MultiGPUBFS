@@ -26,7 +26,7 @@ __device__ inline uint32_t warp_inclusive(uint32_t v){
 }
 template<class Codec>
 __global__ void snapshot_count(SnapshotGeometry g,unsigned previous,const uint32_t* arena,
-    uint64_t words,uint64_t* offsets){
+    uint64_t words,uint64_t* offsets,Codec codec){
     using namespace mgbfs::ternary_snapshot;
     const uint64_t tile=(uint64_t(blockIdx.x)*blockDim.x+threadIdx.x)/warp;
     const unsigned lane=threadIdx.x%warp;
@@ -34,7 +34,7 @@ __global__ void snapshot_count(SnapshotGeometry g,unsigned previous,const uint32
     const uint64_t begin=partition(words,g.tiles,tile),end=partition(words,g.tiles,tile+1);
     uint64_t count=0;
     for(uint64_t w=begin+lane;w<end;w+=warp)
-        count+=__popc(Codec::mask(arena[w],previous,w,g.domain));
+        count+=__popc(codec.mask(arena[w],previous,w,g.domain));
     for(unsigned offset=warp/2;offset;offset/=2)
         count+=__shfl_down_sync(0xffffffffu,count,offset);
     if(!lane)offsets[tile+1]=count;
@@ -59,7 +59,7 @@ __device__ inline uint64_t snapshot_read_low(const uint32_t* low,uint64_t ordina
 }
 template<class Codec>
 __global__ void snapshot_encode(SnapshotGeometry g,unsigned previous,const uint32_t* arena,
-    uint64_t words,const uint64_t* offsets,uint32_t* low,uint32_t* high,Counter* errors){
+    uint64_t words,const uint64_t* offsets,uint32_t* low,uint32_t* high,Counter* errors,Codec codec){
     using namespace mgbfs::ternary_snapshot;
     const uint64_t tile=(uint64_t(blockIdx.x)*blockDim.x+threadIdx.x)/warp;
     const unsigned lane=threadIdx.x%warp;
@@ -68,12 +68,12 @@ __global__ void snapshot_encode(SnapshotGeometry g,unsigned previous,const uint3
     uint64_t running=offsets[tile];
     for(uint64_t base=begin;base<end;base+=warp){
         const uint64_t word=base+lane;
-        uint32_t mask=word<end?Codec::mask(arena[word],previous,word,g.domain):0;
+        uint32_t mask=word<end?codec.mask(arena[word],previous,word,g.domain):0;
         const unsigned count=__popc(mask),inclusive=warp_inclusive(count);
         uint64_t ordinal=running+inclusive-count;
         while(mask){
             const unsigned bit=__ffs(mask)-1;mask&=mask-1;
-            const uint64_t id=word*Codec::width+bit;
+            const uint64_t id=word*codec.width+bit;
             if(ordinal>=g.count){atomicAdd(errors,Counter(1));break;}
             snapshot_write_low(low,ordinal,g.low_bits,id);
             const uint64_t pos=high_boundary(id,ordinal,g.low_bits);
@@ -85,13 +85,13 @@ __global__ void snapshot_encode(SnapshotGeometry g,unsigned previous,const uint3
 }
 template<class Codec>
 __global__ void snapshot_clear(SnapshotGeometry g,unsigned previous,uint32_t* arena,
-    uint64_t words,const uint64_t* offsets,const uint32_t* low,const uint32_t* high,Counter* errors){
+    uint64_t words,const uint64_t* offsets,const uint32_t* low,const uint32_t* high,Counter* errors,Codec codec){
     using namespace mgbfs::ternary_snapshot;
     const uint64_t tile=(uint64_t(blockIdx.x)*blockDim.x+threadIdx.x)/warp;
     const unsigned lane=threadIdx.x%warp;
     if(tile>=g.tiles)return;
-    const uint64_t start=local_boundary(partition(words,g.tiles,tile),g.domain,Codec::width),
-        end=local_boundary(partition(words,g.tiles,tile+1),g.domain,Codec::width);
+    const uint64_t start=local_boundary(partition(words,g.tiles,tile),g.domain,codec.width),
+        end=local_boundary(partition(words,g.tiles,tile+1),g.domain,codec.width);
     const uint64_t a=high_boundary(start,offsets[tile],g.low_bits),
         b=high_boundary(end,offsets[tile+1],g.low_bits);
     uint64_t running=offsets[tile];
@@ -109,7 +109,7 @@ __global__ void snapshot_clear(SnapshotGeometry g,unsigned previous,uint32_t* ar
             const uint64_t id=restore(pos,ordinal,snapshot_read_low(low,ordinal,g.low_bits),g.low_bits);
             ++ordinal;
             if(id<start||id>=end){atomicAdd(errors,Counter(1));continue;}
-            Codec::clear(arena,id,previous,errors);
+            codec.clear(arena,id,previous,errors);
         }
         running+=__shfl_sync(0xffffffffu,inclusive,warp-1);
     }
@@ -119,7 +119,7 @@ __global__ void snapshot_clear(SnapshotGeometry g,unsigned previous,uint32_t* ar
 // warp retains exactly one chunk of old-color masks in shared memory.
 template<class Codec>
 __global__ void snapshot_chunk_encode(ChunkGeometry g,unsigned previous,const uint32_t* arena,
-    uint64_t words,Counter* header,SnapshotChunk* descriptors,uint32_t* payload,Counter* errors){
+    uint64_t words,Counter* header,SnapshotChunk* descriptors,uint32_t* payload,Counter* errors,Codec codec){
     using namespace mgbfs::ternary_snapshot;
     extern __shared__ uint32_t masks[];
     const unsigned lane=threadIdx.x%warp,local_warp=threadIdx.x/warp;
@@ -128,11 +128,11 @@ __global__ void snapshot_chunk_encode(ChunkGeometry g,unsigned previous,const ui
     const uint64_t stride=uint64_t(gridDim.x)*blockDim.x/warp;
     for(;chunk<g.chunks;chunk+=stride){
         const uint64_t begin=chunk*g.chunk_words,end=min(words,begin+g.chunk_words);
-        const uint64_t start=local_boundary(begin,g.domain,Codec::width),
-            stop=local_boundary(end,g.domain,Codec::width);
+        const uint64_t start=local_boundary(begin,g.domain,codec.width),
+            stop=local_boundary(end,g.domain,codec.width);
         uint64_t local_count=0;
         for(uint64_t w=begin+lane;w<end;w+=warp){
-            auto mask=Codec::mask(arena[w],previous,w,g.domain);
+            auto mask=codec.mask(arena[w],previous,w,g.domain);
             my_masks[w-begin]=mask;local_count+=__popc(mask);
         }
         for(unsigned offset=warp/2;offset;offset/=2)
@@ -159,7 +159,7 @@ __global__ void snapshot_chunk_encode(ChunkGeometry g,unsigned previous,const ui
             uint64_t ordinal=running+inclusive-k;
             while(mask){
                 const unsigned bit=__ffs(mask)-1;mask&=mask-1;
-                const uint64_t id=(word-begin)*Codec::width+bit;
+                const uint64_t id=(word-begin)*codec.width+bit;
                 if(ordinal>=count){atomicAdd(errors,Counter(1));break;}
                 snapshot_write_low(low,ordinal,g.low_bits,id);
                 const uint64_t pos=high_boundary(id,ordinal,g.low_bits);
@@ -173,7 +173,7 @@ __global__ void snapshot_chunk_encode(ChunkGeometry g,unsigned previous,const ui
 }
 template<class Codec>
 __global__ void snapshot_chunk_clear(ChunkGeometry g,unsigned previous,uint32_t* arena,
-    uint64_t words,const SnapshotChunk* descriptors,const uint32_t* payload,Counter* errors){
+    uint64_t words,const SnapshotChunk* descriptors,const uint32_t* payload,Counter* errors,Codec codec){
     using namespace mgbfs::ternary_snapshot;
     uint64_t chunk=(uint64_t(blockIdx.x)*blockDim.x+threadIdx.x)/warp;
     const unsigned lane=threadIdx.x%warp;
@@ -182,8 +182,8 @@ __global__ void snapshot_chunk_clear(ChunkGeometry g,unsigned previous,uint32_t*
         const auto descriptor=descriptors[chunk];const uint64_t count=descriptor.count;
         if(!count)continue;
         const uint64_t begin=chunk*g.chunk_words,end=min(words,begin+g.chunk_words);
-        const uint64_t start=local_boundary(begin,g.domain,Codec::width),
-            stop=local_boundary(end,g.domain,Codec::width);
+        const uint64_t start=local_boundary(begin,g.domain,codec.width),
+            stop=local_boundary(end,g.domain,codec.width);
         const auto length=chunk_payload_words(stop-start,count,g.low_bits);
         if(descriptor.offset>g.payload_words||length>g.payload_words-descriptor.offset){
             if(!lane)atomicAdd(errors,Counter(1));continue;
@@ -204,7 +204,7 @@ __global__ void snapshot_chunk_clear(ChunkGeometry g,unsigned previous,uint32_t*
                 const uint64_t id=start+restore(pos,ordinal,snapshot_read_low(low,ordinal,g.low_bits),g.low_bits);
                 ++ordinal;
                 if(id<start||id>=stop){atomicAdd(errors,Counter(1));continue;}
-                Codec::clear(arena,id,previous,errors);
+                codec.clear(arena,id,previous,errors);
             }
             running+=__shfl_sync(0xffffffffu,inclusive,warp-1);
         }
