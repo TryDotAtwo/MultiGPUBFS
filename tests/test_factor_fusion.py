@@ -57,9 +57,9 @@ def test_exact_nonfunctional_pair_fusion():
 
 
 
-def _physical(n):
+def _physical(n,product_action=_pairs):
     from multigpubfs import GraphDefinition
-    rows,moves=_pairs(n);w=len(rows[0]);size=w*len(rows)
+    rows,moves=product_action(n);w=len(rows[0]);size=w*len(rows)
     matrices=[]
     for move in moves:
         M=[0]*(size*size)
@@ -124,3 +124,57 @@ def test_public_nonfunctional_pair_window_original_words(tmp_path):
             q=g.start
             for i in r["generator_ids"]:q=g.successor(q,i)
             assert q==t
+
+
+def _unequal_pairs(n):
+    rows,moves=_pairs(n);moves=list(moves)
+    local=tuple(product(range(2),range(3)));ids={s:i for i,s in enumerate(local)}
+    for i in range(n):
+        # Same right action as existing label 2*i, but a distinct
+        # left zero-write; hence strict unequal nested partitions.
+        m=list(moves[2*i])
+        m[i]=tuple(ids[(0,1)] for b,p in local)
+        moves.append(tuple(m))
+    return rows,tuple(moves)
+
+
+def test_dominant_fusion_allows_unequal_label_partitions():
+    from multigpubfs.factor_dependencies import _classes
+    rows,moves=_closed(*_unequal_pairs(5))
+    p=fuse_factors(rows,moves,ProofStorage(None),dominance_only=True)
+    assert p is not None and p.facts["factor_fusion_retained_factors"]==5
+    assert p.facts["factor_fusion_equal_partition_trials"]==0
+    for group,states in zip(p.groups,p.states):
+        i,j=group
+        _,a=_classes(tuple(m[i] for m in moves));_,b=_classes(tuple(m[j] for m in moves))
+        assert a!=b
+        assert len(states)*len({x&y for x,y in zip(a,b)})<len(rows[i])*len(set(a))+len(rows[j])*len(set(b))
+    ref=_oracle(moves,tuple(map(len,rows)))
+    for layer in ref:
+        for codes in layer:
+            assert p.decode(p.project_target(codes))==codes
+
+
+def test_unequal_partition_large_exact_histogram():
+    n=14;rows,moves=_closed(*_unequal_pairs(n))
+    p=compile_commuting_profiles(rows,moves,lambda:None,exact_local_orbits=True)
+    # For a final all-right assignment with one unused pair, a last
+    # zero-write can set phase1 at cost one extra step. All other
+    # valid phases already use one action per nonzero pair.
+    hist=(1,)+tuple(2*comb(n,k)*(2**k-1)+comb(n,k-1) for k in range(1,n+1))
+    assert p is not None and p.layer_sizes()==hist
+    assert p.cross_orbit["factor_fusion_retained_factors"]==n
+    assert sum(hist)==2*3**n-2**n
+
+
+
+def test_public_unequal_partition_exact_histogram(tmp_path):
+    from multigpubfs import open_session
+    n=10;g=_physical(n,_unequal_pairs)
+    hist=(1,)+tuple(2*comb(n,k)*(2**k-1)+comb(n,k-1) for k in range(1,n+1))
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.bfs(g)
+        assert r.layer_sizes==list(hist)
+        f=r.report["coupled_matrix_group_cross_orbit"][0]
+        assert f["factor_fusion_retained_factors"]==n
+        assert f["factor_fusion_equal_partition_trials"]==0

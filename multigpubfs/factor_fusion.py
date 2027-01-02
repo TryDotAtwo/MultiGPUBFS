@@ -4,7 +4,6 @@ Unlike functional dependency, neither coordinate need determine the
 other. The fused local state is a lossless actual pair coordinate.
 """
 from dataclasses import dataclass
-from itertools import combinations
 from sys import getsizeof
 from math import prod
 from .structural_storage import ProofUnavailable
@@ -81,11 +80,11 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
     try:
         # Exact local map-class partitions determine proposals, not
         # graph names or a guessed distribution of correlations.
-        signatures={};classes=[];input_reads=0
+        signatures={};classes=[];class_masks=[];class_counts=[];input_reads=0
         for i,r in enumerate(rows):
             check();maps=tuple(m[i] for m in moves)
-            _,by=_classes(maps)
-            classes.append(by);signatures.setdefault(by,[]).append(i)
+            masks,by=_classes(maps)
+            classes.append(by);class_masks.append(masks);class_counts.append(len(masks));signatures.setdefault(by,[]).append(i)
             input_reads+=len(r)*g
         lease=max(input_reads,sum(len(r)*len(r[0])*len({m[i] for m in moves})
                                   for i,r in enumerate(rows)))
@@ -107,6 +106,10 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
             for l in range(g):
                 check();add(1);classes_joint.add(classes[i][l]&classes[j][l])
             capacity=len(rows[i])*len(rows[j])
+            # The joint class count is exact on root-reachable local
+            # domains and an upper bound on any closed supersets.
+            original_entries=len(rows[i])*class_counts[i]+len(rows[j])*class_counts[j]
+            joint_classes=len(classes_joint)
             upper=g+2*capacity*len(classes_joint)
             if upper>lease-work:
                 deferred=True;return
@@ -114,22 +117,45 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
             states,index,maps=_pair_orbit(rows,moves,i,j,storage,add)
             if len(states)==capacity:
                 full+=1;return
-            # For the early proposal require actual reduction of both
-            # Cartesian capacity and stored distinct local-map entries.
-            # Equal label partitions make the joint class count equal
-            # to each source's class count, so this is a strict local
-            # storage dominance, not an assumed BFS runtime gain.
-            if dominance_only and len(states)>=len(rows[i])+len(rows[j]):return
+            # The joint partition is an upper bound on the number of
+            # distinct fused maps. Use the completed orbit and actual
+            # map-class counts, allowing unequal partitions when the
+            # total transition table really shrinks.
+            if dominance_only and len(states)*joint_classes>=original_entries:return
             actual_pairs.append((i,j,states,index,maps,capacity))
             used.update((i,j))
         # Exact identical partitions are a cheap candidate ordering.
         # Then other pairs may be tried within the same overall lease.
         try:
             for group in signatures.values():
-                for i,j in combinations(group,2):attempt(i,j,True)
-            if not dominance_only:
-                for i,j in combinations(range(f),2):
-                    if classes[i]!=classes[j]:attempt(i,j,False)
+                for p,i in enumerate(group):
+                    if i in used:continue
+                    for j in group[p+1:]:
+                        if i in used:break
+                        if j not in used:attempt(i,j,True)
+            # Unequal nested partitions have no extra joint class
+            # overhead beyond the finer coordinate. Propose them
+            # ahead of crossing partitions; all other candidates
+            # remain eligible within the same acquisition lease.
+            crossing=[]
+            for i in range(f):
+                if i in used:continue
+                for j in range(i+1,f):
+                    if i in used:break
+                    if j in used or classes[i]==classes[j]:continue
+                    if class_counts[i]<class_counts[j]:a,b=j,i
+                    else:a,b=i,j
+                    add(1)
+                    nested=True
+                    for mask in class_masks[a]:
+                        add(1);k=(mask&-mask).bit_length()-1
+                        if mask&classes[b][k]!=mask:
+                            nested=False;break
+                    if nested:attempt(i,j,False)
+                    else:
+                        storage.retain(storage.tuple_bytes(2)+storage.pointer)
+                        crossing.append((i,j))
+            for i,j in crossing:attempt(i,j,False)
         except ProofUnavailable:deferred=True
         if not actual_pairs:return None
         owned={i:(i,j,states,index,maps) for i,j,states,index,maps,_ in actual_pairs}
