@@ -166,7 +166,7 @@ def test_reclaim_keeps_committed_roots_and_clears_transient_references():
 
 
 def test_storage_refusal_retries_exact_committed_bfs_layer():
-    from multigpubfs.symbolic_joined_layers import _SymbolicWalk
+    from multigpubfs.symbolic_joined_layers import _SymbolicWalk,_edge_bytes
     from multigpubfs.structural_storage import ProofStorageExceeded
     rows,moves=_noncommuting_resets(16)
     storage=ProofStorage(None);walk=_SymbolicWalk(rows,moves,storage)
@@ -205,11 +205,11 @@ def test_cartesian_cylinder_image_maps_suffix_once():
 def test_live_object_budget_reclaims_dead_nodes_before_fallback():
     """A simulated workspace ceiling, not a physical RSS experiment."""
     from sys import getsizeof as sz
-    from multigpubfs.symbolic_joined_layers import _SymbolicWalk
+    from multigpubfs.symbolic_joined_layers import _SymbolicWalk,_edge_bytes
     from multigpubfs.structural_storage import ProofStorageExceeded
     def footprint(d):
         n=sum(sz(x) for x in (d.nodes,d.counts,d.intern,d.uniform))
-        n+=sum(sz(x)+sz(x[1])+sum(sz(e) for e in x[1])+sz(d.counts[i])
+        n+=sum(sz(x)+_edge_bytes(x[1])+sz(d.counts[i])
                for i,x in enumerate(d.nodes) if x is not None)
         for name in ("unions","multiunions","diffs","images","constant_images",
                      "full_local_images","action_index"):
@@ -248,3 +248,41 @@ def test_live_object_budget_reclaims_dead_nodes_before_fallback():
               "gc",walk.d.gc_runs,"reclaimed",walk.d.gc_reclaimed_nodes,
               "retained",footprint(walk.d))
     assert results==[False,True]
+
+
+def test_full_cylinder_compact_algebra():
+    from multigpubfs.symbolic_joined_layers import _FullCylinder,_edge_bytes
+    rows=[tuple((i,) for i in range(n)) for n in (120,4,3)]
+    moves=(((tuple((i+7)%120 for i in range(120))), (1,1,2,0),(2,1,0)),)
+    d=_Diagram(rows,moves,ProofStorage(None));d.limit=float("inf")
+    a={(i,j,k) for i in range(120) for j,k in ((0,0),(1,1))}
+    b={(i,j,k) for i in range(120) for j,k in ((1,1),(3,2))}
+    u=d.from_states(a);v=d.from_states(b)
+    assert isinstance(d.nodes[u][1],_FullCylinder)
+    assert _edge_bytes(d.nodes[u][1])<_edge_bytes(tuple(d.nodes[u][1]))
+    assert set(d.iter_states(d.binary(u,v)))==a|b
+    assert set(d.iter_states(d.binary(u,v,True)))==a-b
+    assert set(d.iter_states(d.multiunion((u,v))))==a|b
+    img=d.image(u,d.label_actions[0])
+    assert set(d.iter_states(img))=={tuple(m[x] for m,x in zip(moves[0],s)) for s in a}
+    assert d.contains(img,next(iter(d.iter_states(img))))
+    roots=d.compact((u,v,img))
+    assert set(d.iter_states(roots[0]))==a
+    assert isinstance(d.nodes[roots[0]][1],_FullCylinder)
+
+
+def test_large_implicit_full_cylinder_product():
+    from multigpubfs.symbolic_joined_layers import _FullCylinder
+    n=1000;rows=[range(n)]*4
+    moves=(tuple(tuple((i+7)%n for i in range(n)) for _ in rows),)
+    d=_Diagram(rows,moves,ProofStorage(None));d.limit=float("inf")
+    a=b=1
+    for level in range(3,-1,-1):
+        a=d.node(level,((v,a) for v in range(n) if level!=3 or v<n//2))
+        b=d.node(level,((v,b) for v in range(n) if level!=3 or v>=n//4))
+    u=d.binary(a,b);v=d.binary(a,b,True);image=d.image(u,d.label_actions[0])
+    assert d.counts[u]==d.counts[image]==n**4
+    assert d.counts[v]==n**4//4
+    assert isinstance(d.nodes[u][1],_FullCylinder)
+    assert d.contains(v,(n-1,n-1,n-1,n//4-1))
+    assert not d.contains(v,(n-1,n-1,n-1,n//4))

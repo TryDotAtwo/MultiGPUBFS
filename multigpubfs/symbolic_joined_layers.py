@@ -10,6 +10,31 @@ from math import prod
 from .structural_storage import ProofUnavailable,ProofStorageExceeded,ProofProgress
 
 
+class _FullCylinder:
+    """All local values share one exact suffix; no per-value edge storage."""
+    __slots__=("width","child")
+    def __init__(self,width,child):self.width=width;self.child=child
+    def __len__(self):return self.width
+    def __iter__(self):
+        for v in range(self.width):yield v,self.child
+    def __getitem__(self,i):
+        if not 0<=i<self.width:raise IndexError(i)
+        return i,self.child
+    def __hash__(self):return hash((self.width,self.child))
+    def __eq__(self,other):
+        return isinstance(other,_FullCylinder) and self.width==other.width and self.child==other.child
+
+
+def _edge_bytes(edges):
+    return getsizeof(edges) if isinstance(edges,_FullCylinder) else getsizeof(edges)+sum(map(getsizeof,edges))
+
+
+def _child_ids(edges):
+    if isinstance(edges,_FullCylinder):yield edges.child
+    else:
+        for _,c in edges:yield c
+
+
 class _Diagram:
     def __init__(self,rows,moves,storage):
         self.rows=rows;self.moves=moves;self.storage=storage
@@ -60,19 +85,29 @@ class _Diagram:
 
     def node(self,level,edges):
         self.check()
-        edges=tuple((v,c) for v,c in edges if c)
-        if not edges:return 0
-        self.add(len(edges))
+        if isinstance(edges,_FullCylinder):
+            if not edges.child:return 0
+            if edges.width!=len(self.rows[level]):raise RuntimeError("SYMBOLIC_CYLINDER_WIDTH")
+            self.add()
+            common=edges.child;count=edges.width*self.counts[common]
+        else:
+            edges=tuple((v,c) for v,c in edges if c)
+            if not edges:return 0
+            self.add(len(edges))
+            count=0;common=edges[0][1];full=len(edges)==len(self.rows[level])
+            for i,(v,c) in enumerate(edges):
+                count+=self.counts[c]
+                if c!=common:common=0
+                full=full and i==v
+            if common and full:
+                candidate=_FullCylinder(len(edges),common)
+                if _edge_bytes(candidate)<_edge_bytes(edges):edges=candidate
         key=level,edges
         j=self.intern.get(key)
         if j is not None:return j
-        count=0;common=edges[0][1]
-        for _,c in edges:
-            count+=self.counts[c]
-            if c!=common:common=0
         j=len(self.nodes)
-        self.storage.retain(getsizeof(key)+getsizeof(edges)+sum(map(getsizeof,edges))
-                            +getsizeof(count)+getsizeof(j)+6*self.storage.pointer)
+        self.storage.retain(getsizeof(key)+_edge_bytes(edges)+
+                            getsizeof(count)+getsizeof(j)+6*self.storage.pointer)
         self.nodes.append(key);self.counts.append(count);self.uniform.append(common);self.intern[key]=j
         self.allocated_nodes+=1;self.current_nodes+=1
         return j
@@ -91,6 +126,12 @@ class _Diagram:
         self.check();self.add()
         level,A=self.nodes[a];other,B=self.nodes[b]
         if level!=other:raise RuntimeError("SYMBOLIC_NODE_LEVEL")
+        if isinstance(A,_FullCylinder) and isinstance(B,_FullCylinder):
+            c=self.binary(A.child,B.child,difference)
+            result=self.node(level,_FullCylinder(A.width,c))
+            self.storage.retain(getsizeof(key)+3*self.storage.pointer)
+            memo[key]=result
+            return result
         i=j=0;edges=[]
         while i<len(A) or j<len(B):
             self.check();self.add()
@@ -113,7 +154,15 @@ class _Diagram:
         old=self.multiunions.get(key)
         if old is not None:return old
         self.check();self.add()
-        level=self.nodes[key[0]][0];by_value=defaultdict(set)
+        level=self.nodes[key[0]][0]
+        if all(isinstance(self.nodes[u][1],_FullCylinder) for u in key):
+            if any(self.nodes[u][0]!=level for u in key):raise RuntimeError("SYMBOLIC_NODE_LEVEL")
+            child=self.multiunion(self.nodes[u][1].child for u in key)
+            result=self.node(level,_FullCylinder(len(self.rows[level]),child))
+            self.storage.retain(getsizeof(key)+3*self.storage.pointer)
+            self.multiunions[key]=result
+            return result
+        by_value=defaultdict(set)
         for u in key:
             check_level,edges=self.nodes[u]
             if check_level!=level:raise RuntimeError("SYMBOLIC_NODE_LEVEL")
@@ -167,8 +216,8 @@ class _Diagram:
                     support=tuple(sorted(set(local)))
                     self.storage.retain(getsizeof(support)+4*self.storage.pointer)
                     self.full_local_images[local]=support
-                if len(support)==len(local) and z==common:
-                    result=node
+                if len(support)==len(local):
+                    result=node if z==common else self.node(level,_FullCylinder(len(local),z))
                 else:result=self.node(level,((v,z) for v in support))
             else:
                 self.add(len(edges))
@@ -215,7 +264,13 @@ class _Diagram:
         for v in state:
             if not node:return False
             self.check()
-            for x,c in self.nodes[node][1]:
+            edges=self.nodes[node][1]
+            if isinstance(edges,_FullCylinder):
+                self.add()
+                if not 0<=v<edges.width:return False
+                node=edges.child
+                continue
+            for x,c in edges:
                 self.add()
                 if x==v:node=c;break
                 if x>v:return False
@@ -266,8 +321,8 @@ class _Diagram:
                 if keep[u]:raise RuntimeError("SYMBOLIC_DANGLING_ROOT")
                 continue
             if keep[u]:
-                self.add(len(row[1]))
-                for _,v in row[1]:keep[v]=1
+                for v in _child_ids(row[1]):
+                    self.add();keep[v]=1
         reclaimed=0
         for u in range(len(self.nodes)-1,1,-1):
             check();self.add()
@@ -292,17 +347,20 @@ class _Diagram:
         self.storage.fits(len(self.nodes)*(4*self.storage.pointer+getsizeof(1)))
         for u in todo:
             check();level,edges=self.nodes[u]
-            self.add(1+len(edges))
-            for _,v in edges:
+            self.add(1)
+            for v in _child_ids(edges):
+                self.add()
                 if v>1 and v not in reachable:
                     reachable.add(v);todo.append(v)
         # Bottom-up IDs ensure every mapped child already exists.
         remap={0:0,1:1};nodes=[None,None];counts=[0,1];uniform=[0,0]
         for u in sorted(reachable):
             check();level,edges=self.nodes[u]
-            self.add(1+len(edges))
-            key=level,tuple((v,remap[c]) for v,c in edges)
-            self.storage.retain(getsizeof(key)+getsizeof(key[1])+sum(map(getsizeof,key[1]))
+            self.add(2 if isinstance(edges,_FullCylinder) else 1+len(edges))
+            mapped=(_FullCylinder(edges.width,remap[edges.child]) if isinstance(edges,_FullCylinder)
+                    else tuple((v,remap[c]) for v,c in edges))
+            key=level,mapped
+            self.storage.retain(getsizeof(key)+_edge_bytes(key[1])
                                 +getsizeof(self.counts[u])+5*self.storage.pointer)
             remap[u]=len(nodes);nodes.append(key);counts.append(self.counts[u]);uniform.append(remap[self.uniform[u]])
         roots=tuple(remap[u] for u in layers)
@@ -497,6 +555,7 @@ def compile_symbolic_joined_layers(rows,moves,storage):
                    symbolic_identity_suffix_hits=d.identity_hits,symbolic_constant_suffix_hits=d.constant_hits,symbolic_cylinder_image_hits=d.cylinder_hits,
                    symbolic_gc_runs=d.gc_runs,symbolic_gc_reclaimed_nodes=d.gc_reclaimed_nodes,
                    symbolic_gc_reclaimed_cache_entries=d.gc_reclaimed_cache_entries,
+                   symbolic_full_cylinders=sum(isinstance(row[1],_FullCylinder) for row in d.nodes if row is not None),
                    symbolic_image_calls=d.apply_calls,symbolic_image_cache_hits=d.image_cache_hits,
                    symbolic_union_entries=len(d.unions),symbolic_multiunion_entries=len(d.multiunions),
                    symbolic_difference_entries=len(d.diffs),symbolic_image_entries=len(d.images),
@@ -514,7 +573,8 @@ def compile_symbolic_joined_layers(rows,moves,storage):
         if d.work+projection.reads+len(d.nodes)-2<direct:
             d.limit=direct-projection.reads-1
             d.add(len(d.nodes)-2)
-            compact_cap=2*sum(1+len(row[1]) for row in d.nodes if row is not None)
+            compact_cap=2*sum(2 if isinstance(row[1],_FullCylinder) else 1+len(row[1])
+                              for row in d.nodes if row is not None)
             if d.work+projection.reads+compact_cap<direct:
                 try:layers=d.compact(layers)
                 except (ProofUnavailable,MemoryError):pass
