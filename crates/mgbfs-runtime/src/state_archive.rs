@@ -12,7 +12,7 @@ use std::{
 };
 
 pub(crate) const DIRECTORY: &str = "states-all";
-pub(crate) const CHUNK_BYTES: usize = 128 * 1024;
+pub(crate) const CHUNK_BYTES: usize = crate::generic_memory::STATE_ARCHIVE_CHUNK_BYTES;
 const STATES: &str = "states.bin";
 const INDEX: &str = "layers.jsonl";
 const MANIFEST: &str = "manifest.json";

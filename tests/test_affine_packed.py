@@ -952,6 +952,9 @@ def test_native_program_geometry_charges_physical_decoders_not_hull_rank():
     d=packed.native_program_geometry(proof)
     assert d["decode_nnz"]==200 and d["transition_nnz"]==0 and d["table_entries"]==0
     assert d["native_program_bytes"]==11428 and d["native_generator_bytes"]==3288236
+    compact=packed.native_program_geometry(proof,shared_output=True)
+    assert compact["native_program_bytes"]==11428 and compact["output_chunk_rows"]==40
+    assert compact["native_generator_bytes"]==139436
     # Cyclic physical output: one length-3 phase factor and one fixed slot.
     graph=GraphDefinition.permutation([[1,2,0,3],[2,0,1,3]],[0,1,2,99])
     coordinates=compile_cyclic_phase_coordinates(graph)
@@ -1014,3 +1017,45 @@ def test_packed_limits_intersect_numeric_worker_constraints():
     assert packed.intersect_packed_limit_records([dynamic,{}],dynamic=False)[program]==65536
     assert packed.intersect_packed_limit_records([dynamic,{key:16,rank:100,program:80000}],dynamic=True)=={key:16,rank:100,program:80000}
     assert packed.packed_native_limits({packed.PACKED_DYNAMIC_PROGRAM_ABI:True,program:0})==(24,256,None)
+
+
+def test_shared_output_tables_recover_admission_without_changing_wire_proof():
+    # The exact same periodic physical alphabet has two repeat copies.
+    # Every output row is a view; none need its own period-length array.
+    p=97;n=2*p
+    graph=GraphDefinition.permutation([[(i+1)%n for i in range(n)]+[n]],list(range(p))*2+[-999])
+    coords=compile_cyclic_phase_coordinates(graph)
+    assert coords.prime==p
+    proof=packed.certificate(graph,coords)
+    old=packed.native_program_geometry(proof);new=packed.native_program_geometry(proof,shared_output=True)
+    assert old["table_entries"]==n*p+1 and new["table_entries"]==2*p
+    assert new["native_program_bytes"]<packed.NATIVE_PACKED_PROGRAM_LIMIT<old["native_program_bytes"]
+    assert new["output_chunk_rows"]==84
+    assert new["native_generator_bytes"]==new["native_program_bytes"]+195*8*84+8
+    assert packed.native_geometry_for_coordinates(graph,coords,shared_output=True)==new
+    caps=_features();d={}
+    assert policy.automatic_packed_affine_hash(graph,"maxmemory",caps,{}, {},
+        lambda:[dict(free_bytes=1<<30)],adapter="cyclic",diagnostics=d) is None
+    assert d["reason"]=="AFFINE_PACKED_PROGRAM_LIMIT"
+    caps=dict(caps,**{packed.PACKED_SHARED_OUTPUT_ABI:True});d={}
+    arm=policy.automatic_packed_affine_hash(graph,"maxmemory",caps,{}, {},
+        lambda:[dict(free_bytes=1<<30)],adapter="cyclic",diagnostics=d)
+    assert arm is not None and arm.recipe.certificate==proof
+    admission=_admission(proof)
+    for row in [admission["plan"],*admission["rank_plans"]]:row["generator_bytes"]=new["native_generator_bytes"]
+    admission["affine_packed_storage"]=dict(allocation_policy=packed.PACKED_STORAGE_SHARED,
+        program_bytes=new["native_program_bytes"],generator_bytes=new["native_generator_bytes"],
+        output_chunk_rows=new["output_chunk_rows"])
+    assert packed.check_admission(admission,proof)==new
+    admission["affine_packed_storage"]["allocation_policy"]=packed.PACKED_STORAGE_LEGACY
+    with pytest.raises(RuntimeError,match="PROGRAM_STORAGE_MISMATCH"):
+        packed.check_admission(admission,proof)
+
+
+def test_shared_alphabet_is_single_exact_native_buffer():
+    g=GraphDefinition.permutation([[1,2,0,3],[0,2,1,3]],[0,1,2,5])
+    c=compile_permutation_coordinates(g);proof=packed.certificate(g,c)
+    old=packed.native_program_geometry(proof);new=packed.native_program_geometry(proof,shared_output=True)
+    assert new["table_entries"]==4 and old["table_entries"]==16
+    assert old["native_program_bytes"]-new["native_program_bytes"]==96
+    assert new==packed.native_geometry_for_coordinates(g,c,shared_output=True)

@@ -204,11 +204,7 @@ impl Device {
         if state != [0, 0x41504631] {
             return Err(format!("AFFINE_PACKED_PROGRAM_VALIDATION:{state:?}"));
         }
-        let output_bytes = (host.output_elements as usize)
-            .checked_mul(size_of::<i64>())
-            .and_then(|bytes| bytes.checked_mul(1024))
-            .ok_or("AFFINE_PACKED_OUTPUT_RANGE")?;
-        let output = Buffer::new(output_bytes, device)?;
+        let output = Buffer::new(host.output_bytes().map_err(str::to_owned)?, device)?;
         let error = Buffer::new(4, device)?;
         Ok(Self {
             host,
@@ -252,11 +248,7 @@ impl Device {
         let mut result = Vec::with_capacity(count as usize);
         let mut done = 0u32;
         let width = self.host.output_elements as usize;
-        let row_bytes = width
-            .checked_mul(size_of::<i64>())
-            .filter(|&bytes| bytes != 0)
-            .ok_or("AFFINE_PACKED_OUTPUT_RANGE")?;
-        let chunk_rows = (crate::state_archive::CHUNK_BYTES / row_bytes).clamp(1, 1024) as u32;
+        let chunk_rows = self.host.output_chunk_rows().map_err(str::to_owned)? as u32;
         while done < count {
             let rows = (count - done).min(chunk_rows);
             let values_count = width

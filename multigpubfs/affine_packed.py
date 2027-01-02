@@ -45,6 +45,9 @@ def key_byte_width(coordinates):
 # limit, not a performance heuristic or an estimate of peak GPU memory.
 NATIVE_PACKED_PROGRAM_LIMIT = 8192 * 8
 PACKED_DYNAMIC_PROGRAM_ABI = "segmented_affine_packed_dynamic_program_v1"
+PACKED_SHARED_OUTPUT_ABI = "segmented_affine_packed_shared_output_v1"
+PACKED_STORAGE_LEGACY = "live-host-and-native-vram-v1"
+PACKED_STORAGE_SHARED = "live-host-and-native-vram-shared-output-v1"
 PACKED_MAX_PROGRAM_BYTES = "segmented_affine_packed_max_program_bytes"
 PACKED_MAX_KEY_BYTES = "segmented_affine_packed_max_key_bytes"
 PACKED_MAX_RANK_DIGITS = "segmented_affine_packed_max_rank_digits"
@@ -96,7 +99,7 @@ def native_program_floor(graph, coordinates):
                           graph.state_elements, 0, 0, 0)
 
 
-def native_program_geometry(proof, *, deadline=None):
+def native_program_geometry(proof, *, deadline=None, shared_output=False):
     """Count exact native v1 sparse delta, inverse, and table arrays.
 
     The certificate is unchanged. The count is not a scalar-rank bound,
@@ -112,6 +115,8 @@ def native_program_geometry(proof, *, deadline=None):
             raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
 
     p, r, outputs = proof["prime"], proof["rank_digits"], proof["original_elements"]
+    if type(outputs) is not int or not 0 < outputs < 1<<32:
+        raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
     basis, maps = proof["basis"], proof["move_linear"]
     if len(basis) != r or len(maps) != len(proof["original_generators"]):
         raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
@@ -130,8 +135,9 @@ def native_program_geometry(proof, *, deadline=None):
             raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
         decode_nnz = sum(value != 0 for row in basis for value in row)
         if kind == 1:
-            # Native clones the entire signed-symbol table per output row.
-            table_entries = outputs * len(proof["source_symbols"])
+            # The shared-table ABI uses the same signed alphabet for all
+            # output rows. Legacy workers store a separate copy per row.
+            table_entries = len(proof["source_symbols"]) * (1 if shared_output else outputs)
     elif kind == 2:
         active = 0
         decode_nnz = 0
@@ -144,7 +150,9 @@ def native_program_geometry(proof, *, deadline=None):
             raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
         # Every active position has p exact decoded values; fixed positions
         # use one signed i64 table entry and have no nonzero coefficients.
-        table_entries = active * p + outputs - active
+        # One periodic source sequence of p + (p-1) entries per
+        # active component suffices for all length-p cyclic windows.
+        table_entries = (ambient * (2*p-1) if shared_output else active*p) + outputs-active
     elif kind == 3:
         # Certified metadata: version,width,E_nnz,D_nnz,h,CSR(E),CSR(D).
         if tuple(meta[at:at + 2]) != (1, outputs):
@@ -166,11 +174,17 @@ def native_program_geometry(proof, *, deadline=None):
         raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
     check()
     size = _program_bytes(r, len(maps), outputs, transition_nnz, decode_nnz, table_entries)
-    return dict(native_program_bytes=size, native_generator_bytes=size + outputs * 8 * 1024 + 8,
+    # Native state_archive::CHUNK_BYTES and the existing decoder cap.
+    # Old workers allocated 1024 rows even when they already decoded less.
+    chunk_rows = max(1,min(1024,(128*1024)//(outputs*8))) if shared_output else 1024
+    result=dict(native_program_bytes=size, native_generator_bytes=size + outputs * 8 * chunk_rows + 8,
                 transition_nnz=transition_nnz, decode_nnz=decode_nnz, table_entries=table_entries)
+    if shared_output:
+        result["output_chunk_rows"]=chunk_rows
+    return result
 
 
-def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline=None):
+def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline=None, shared_output=False):
     """Use the same count without copying/hashing an over-budget wire proof.
 
     Only already-certified coordinate data is consumed. The small descriptor
@@ -198,7 +212,7 @@ def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline
         raise ValueError("AFFINE_PACKED_ADAPTER_UNSUPPORTED")
     return native_program_geometry(dict(prime=p, rank_digits=r, original_elements=graph.state_elements,
         basis=coordinates.basis, move_linear=coordinates.move_linear, original_generators=coordinates.labels,
-        source_metadata=meta, source_symbols=symbols), deadline=deadline)
+        source_metadata=meta, source_symbols=symbols), deadline=deadline,shared_output=shared_output)
 
 
 def certificate(graph, coordinates, *, bridge=None):
@@ -350,10 +364,15 @@ def check_admission(admission, expected):
     # bind the host admission to the actual sparse descriptor charge, not
     # merely to key width and a receipt identity. Larger reservations are
     # allowed, as they are in native launch validation.
-    geometry = native_program_geometry(actual)
     storage=admission.get("affine_packed_storage")
-    expected_storage=dict(allocation_policy="live-host-and-native-vram-v1",
+    policy=PACKED_STORAGE_LEGACY if storage is None else storage.get("allocation_policy") if isinstance(storage,dict) else None
+    if policy not in (PACKED_STORAGE_LEGACY,PACKED_STORAGE_SHARED):
+        raise RuntimeError("AFFINE_PACKED_ADMISSION_PROGRAM_STORAGE_MISMATCH")
+    geometry = native_program_geometry(actual,shared_output=policy==PACKED_STORAGE_SHARED)
+    expected_storage=dict(allocation_policy=policy,
                           program_bytes=geometry["native_program_bytes"],generator_bytes=geometry["native_generator_bytes"])
+    if policy==PACKED_STORAGE_SHARED:
+        expected_storage["output_chunk_rows"]=geometry["output_chunk_rows"]
     if ((storage is not None or geometry["native_program_bytes"] > NATIVE_PACKED_PROGRAM_LIMIT)
             and storage != expected_storage or any(type(plan.get("generator_bytes")) is not int
                    or plan["generator_bytes"] < geometry["native_generator_bytes"] for plan in plans)):

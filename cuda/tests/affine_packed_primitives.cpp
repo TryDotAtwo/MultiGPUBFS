@@ -168,7 +168,23 @@ static void zero_and_wide_prime(){
  check(mgbfs_affine_packed_add_product(large-1,large-1,large-1,large)==0,"u32 prime multiply plus add");
  check(mgbfs_affine_packed_add_product(large-2,large-1,large-2,large)==0,"u32 prime product reduction");
 }
+static void shared_output_windows(){
+ Program codec(3,1,1,7);codec.transition(1,{0});
+ const std::vector<int64_t> period={-9,4,4,-9,4};
+ for(uint32_t i=0;i<6;++i)codec.output(0,{1},{-9,4,4});
+ codec.output(0,{0},{-100});
+ // Shared range is explicitly allowed by the v1 device lookup.
+ codec.tables=period;codec.tables.push_back(-100);
+ for(uint32_t i=0;i<6;++i){codec.table_offsets[i]=i%3;codec.table_lengths[i]=3;}
+ codec.table_offsets[6]=5;
+ auto p=codec.view();
+ for(uint32_t d=0;d<3;++d){
+  auto key=pack(p,{d});auto result=decode(p,key);
+  for(uint32_t i=0;i<6;++i)check(result[i]==period[i%3+d],"shared output table window");
+  check(result[6]==-100,"shared output fixed constant");
+ }
+}
 int main(){
- unitriangular();wide_cycle();dependent_phases(3);dependent_phases(5);odd_byte_crossing();zero_and_wide_prime();
+ shared_output_windows();unitriangular();wide_cycle();dependent_phases(3);dependent_phases(5);odd_byte_crossing();zero_and_wide_prime();
  std::puts("PASS affine packed shared transition/decode vs original matrix/permutation arithmetic");return 0;
 }

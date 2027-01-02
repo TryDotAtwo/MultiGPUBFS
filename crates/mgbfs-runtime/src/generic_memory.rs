@@ -1,3 +1,4 @@
+pub(crate) const STATE_ARCHIVE_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_ARENA_CAPACITY: u32 = 0x7fff_fffe;
 use mgbfs_core::Result;
 

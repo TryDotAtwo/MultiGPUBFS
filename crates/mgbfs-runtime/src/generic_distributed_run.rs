@@ -1030,7 +1030,8 @@ fn admit(
     if let Some(packed) = &packed {
         receipt["affine_packed"] = packed.receipt.clone();
         receipt["affine_packed_storage"] = serde_json::json!({
-            "allocation_policy":"live-host-and-native-vram-v1",
+            "allocation_policy":"live-host-and-native-vram-shared-output-v1",
+            "output_chunk_rows":packed.output_chunk_rows().map_err(str::to_owned)?,
             "program_bytes":packed.program_bytes().map_err(str::to_owned)?,
             "generator_bytes":packed.generator_bytes().map_err(str::to_owned)?,
         });

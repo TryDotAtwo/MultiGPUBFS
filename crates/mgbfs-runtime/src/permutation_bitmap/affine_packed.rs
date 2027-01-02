@@ -21,7 +21,7 @@ fn live_program_headroom() -> Option<u64> {
 enum OutputTable<'a> {
     None,
     Alphabet(&'a [i64]),
-    Phase { phase: &'a super::CyclicPhase, at: usize, count: u32 },
+    Phase { axis: usize, at: usize, count: u32 },
     Constant(i64),
 }
 impl OutputTable<'_> {
@@ -31,17 +31,40 @@ impl OutputTable<'_> {
             Self::Phase { count, .. } => count as usize, Self::Constant(_) => 1,
         }
     }
-    fn append(self, target: &mut Vec<i64>) {
+    fn allocation_entries(self, position: usize) -> Result<usize, &'static str> {
         match self {
-            Self::None => {}, Self::Alphabet(symbols) => target.extend_from_slice(symbols),
-            Self::Phase { phase, at, count } => {
-                // Same exact phase.unrank(digit)[at], without allocating a
-                // complete physical row for every single decoded element.
-                let seed = phase.seed();
-                target.extend((0..count as usize).map(|d| seed[(at + d) % seed.len()]));
-            }, Self::Constant(value) => target.push(value),
+            Self::None => Ok(0),
+            Self::Alphabet(symbols) => Ok(if position==0 {symbols.len()} else {0}),
+            // All rows of one certified period-p phase are views of the
+            // same p + (p-1) consecutive symbols. Repeated seed cycles
+            // share the same views; the original physical inverse is kept.
+            Self::Phase { at: 0, count, .. } => phase_table_length(count),
+            Self::Phase { .. } => Ok(0),
+            Self::Constant(_) => Ok(1),
         }
     }
+    fn offset(self, target: &mut Vec<i64>) -> Result<u64, &'static str> {
+        match self {
+            Self::None => Ok(u64::MAX),
+            Self::Alphabet(_) => Ok(0),
+            Self::Phase { axis, at, count, .. } => {
+                let offset=axis.checked_mul(phase_table_length(count)?)
+                    .and_then(|base|base.checked_add(at % count as usize))
+                    .ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+                Ok(offset as u64)
+            },
+            Self::Constant(value) => {
+                let offset=target.len() as u64;
+                target.push(value);
+                Ok(offset)
+            }
+        }
+    }
+}
+
+fn phase_table_length(count: u32) -> Result<usize, &'static str> {
+    (count as usize).checked_mul(2).and_then(|v|v.checked_sub(1))
+        .ok_or("AFFINE_PACKED_PROGRAM_LIMIT")
 }
 
 #[derive(Clone, Copy)]
@@ -81,10 +104,11 @@ fn physical_output(coordinates: &AffineCoordinates, position: usize)
             if let Some((axis, (positions, phase))) = components.iter().enumerate()
                 .find(|(_, (positions, _))| positions.contains(&(position as u32))) {
                 let at = positions.iter().position(|&i| i as usize == position).unwrap();
-                if u64::from(coordinates.prime) > phase.size() || at >= phase.seed().len() {
+                if u64::from(coordinates.prime) != phase.size() || at >= phase.seed().len()
+                    || phase.seed().len() < coordinates.prime as usize {
                     return Err("BITMAP_RANK_RANGE");
                 }
-                (OutputForm::Direct(Some(axis)), OutputTable::Phase { phase, at, count: coordinates.prime })
+                (OutputForm::Direct(Some(axis)), OutputTable::Phase { axis, at, count: coordinates.prime })
             } else { (OutputForm::Direct(None), OutputTable::Constant(start[position])) }
         },
     })
@@ -117,7 +141,7 @@ impl ProgramShape {
             let (form, table) = physical_output(coordinates, position)?;
             let count = coordinates.basis.iter().filter(|vector| form.coefficient(vector,coordinates.prime)!=0).count();
             shape.decode_nnz = shape.decode_nnz.checked_add(count).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
-            shape.table_entries = shape.table_entries.checked_add(table.len()).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+            shape.table_entries = shape.table_entries.checked_add(table.allocation_entries(position)?).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
         }
         Ok(shape)
     }
@@ -271,6 +295,19 @@ impl PackedAffine {
                 out.transition_offsets.push(out.transition_columns.len() as u64);
             }
         }
+        // The device table ABI already permits shared/overlapping ranges.
+        // Materialize each underlying sequence once, not every output row.
+        match &out.coordinates.physical {
+            Physical::Alphabet(symbols) => out.tables.extend_from_slice(symbols),
+            Physical::Phases { components, .. } => {
+                for (_,phase) in components {
+                    let period=p as usize;
+                    out.tables.extend_from_slice(&phase.seed()[..period]);
+                    out.tables.extend_from_slice(&phase.seed()[..period-1]);
+                }
+            },
+            _ => {}
+        }
         out.decode_offsets.push(0);
         for position in 0..shape.outputs {
             let (form,table)=physical_output(&out.coordinates,position)?;
@@ -281,12 +318,8 @@ impl PackedAffine {
             }
             out.decode_offsets.push(out.decode_columns.len() as u64);
             let length=table.len();
-            if length==0 {out.table_offsets.push(u64::MAX);out.table_lengths.push(0);}
-            else {
-                out.table_offsets.push(out.tables.len() as u64);
-                out.table_lengths.push(u32::try_from(length).map_err(|_| "AFFINE_PACKED_PROGRAM_LIMIT")?);
-                table.append(&mut out.tables);
-            }
+            out.table_offsets.push(table.offset(&mut out.tables)?);
+            out.table_lengths.push(u32::try_from(length).map_err(|_| "AFFINE_PACKED_PROGRAM_LIMIT")?);
         }
         if out.program_bytes()? != program_bytes {return Err("AFFINE_PACKED_PROGRAM_GEOMETRY");}
         let graph_digest = graph
@@ -334,11 +367,24 @@ impl PackedAffine {
         }
         Ok(bytes as u64)
     }
+    pub(crate) fn output_chunk_rows(&self) -> Result<usize, &'static str> {
+        let row_bytes=(self.output_elements as usize).checked_mul(8)
+            .filter(|&bytes|bytes!=0).ok_or("AFFINE_PACKED_OUTPUT_RANGE")?;
+        // Exactly the decoder's existing archive slab contract. The
+        // backing GPU buffer need not reserve rows never decoded at once.
+        Ok((crate::generic_memory::STATE_ARCHIVE_CHUNK_BYTES/row_bytes).clamp(1,1024))
+    }
+    pub(crate) fn output_bytes(&self) -> Result<usize,&'static str> {
+        (self.output_elements as usize).checked_mul(8)
+            .and_then(|bytes|bytes.checked_mul(self.output_chunk_rows().ok()?))
+            .ok_or("AFFINE_PACKED_OUTPUT_RANGE")
+    }
     pub(crate) fn generator_bytes(&self) -> Result<u64, &'static str> {
-        // Charge immutable arrays and bounded expanded GPU output, even for a
-        // count-only traversal that may request terminal/source samples.
+        // Charge immutable arrays and the same bounded GPU output that
+        // Device::decode uses, including terminal samples in count mode.
         self.program_bytes()?
-            .checked_add((self.output_elements as u64) * 8 * 1024 + 8)
+            .checked_add(self.output_bytes()? as u64)
+            .and_then(|bytes|bytes.checked_add(8))
             .ok_or("AFFINE_PACKED_PROGRAM_LIMIT")
     }
     pub(crate) fn seed(&self) -> Vec<u8> {
@@ -479,6 +525,8 @@ mod tests {
         };
         let codec = PackedAffine::compile(&graph, "permutation").unwrap();
         assert_eq!(codec.key_bytes, 9);
+        assert_eq!(codec.tables, [0,1]);
+        assert!(codec.table_offsets.iter().all(|&offset|offset==0));
         let mut state = graph.start.clone();
         for _ in 0..67 {
             let digits = codec.coordinates.encode_digits(&state).unwrap();
@@ -612,6 +660,7 @@ mod tests {
             },
         };
         let codec = PackedAffine::compile(&graph, "cyclic").unwrap();
+        assert_eq!(codec.tables.len(),3*(2*5-1)+1);
         assert_eq!((codec.digit_bits, codec.key_bytes), (3, 2));
         assert_eq!(codec.coordinates.move_linear.len(), 5);
         for a in 0..5 {
@@ -634,6 +683,35 @@ mod tests {
             codec.unpack(&[7, 0]).err(),
             Some("AFFINE_PACKED_KEY_CANONICAL")
         );
+    }
+
+    #[test]
+    fn shared_phase_table_uses_period_not_physical_width_and_crosses_old_cap() {
+        // Two physical repeats of a long prime phase. The old row-local
+        // tables alone exceed the legacy sparse-program allocation limit.
+        let p=97usize;
+        let start=(0..2*p).map(|i| (i%p) as i64-100).chain([-999]).collect::<Vec<_>>();
+        let generator=(0..2*p).map(|i| ((i+1)%(2*p)) as u32)
+            .chain([2*p as u32]).collect::<Vec<_>>();
+        let graph=GraphDefinitionV2 {
+            schema:2,name:"shared phase".into(),start,
+            generator_names:vec!["rotate".into()],expected_max_unique_states:None,
+            action:GraphAction::Permutation{degree:(2*p+1) as u32,generators:vec![generator]},
+        };
+        let codec=PackedAffine::compile_with_headroom(&graph,"cyclic",||None).unwrap();
+        assert_eq!(codec.tables.len(),2*p);
+        assert_eq!(codec.output_chunk_rows().unwrap(),crate::generic_memory::STATE_ARCHIVE_CHUNK_BYTES/((2*p+1)*8));
+        assert_eq!(codec.generator_bytes().unwrap(),codec.program_bytes().unwrap()+codec.output_bytes().unwrap() as u64+8);
+        assert_eq!(codec.table_offsets[..p],codec.table_offsets[p..2*p]);
+        assert!(codec.program_bytes().unwrap()<LEGACY_PROGRAM_BYTES);
+        assert!(8*(2*p*p) as u64>LEGACY_PROGRAM_BYTES);
+        let mut key=codec.seed();let mut state=graph.start.clone();
+        for _ in 0..p {
+            assert_eq!(program_decode(&codec,&key),state);
+            key=program_step(&codec,0,&key);
+            state=graph.successor(&state,0).unwrap();
+        }
+        assert_eq!(state,graph.start);
     }
 
     #[test]

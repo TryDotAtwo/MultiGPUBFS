@@ -2276,7 +2276,7 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         return reject("AFFINE_PACKED_REQUIRES_BATCH")
     from .affine_coordinates import AffineBudgetExceeded
     from .affine_packed import (certificate, canonical, key_byte_width, native_program_floor,
-                               native_geometry_for_coordinates, packed_native_limits)
+                               native_geometry_for_coordinates, packed_native_limits, PACKED_SHARED_OUTPUT_ABI)
     try:
         key_limit,rank_limit,program_limit=packed_native_limits(capabilities)
         if adapter == "matrix-residue":
@@ -2298,7 +2298,8 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         if program_limit is not None and floor > program_limit:
             return reject("AFFINE_PACKED_PROGRAM_LIMIT", native_program_minimum_bytes=floor,
                           supported_program_bytes=program_limit, key_bytes=width)
-        geometry = native_geometry_for_coordinates(graph, coordinates, bridge=bridge, deadline=deadline)
+        geometry = native_geometry_for_coordinates(graph, coordinates, bridge=bridge, deadline=deadline,
+                    shared_output=capabilities.get(PACKED_SHARED_OUTPUT_ABI) is True)
         if program_limit is not None and geometry["native_program_bytes"] > program_limit:
             return reject("AFFINE_PACKED_PROGRAM_LIMIT", supported_program_bytes=program_limit,
                           key_bytes=width, **geometry)
