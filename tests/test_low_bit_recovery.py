@@ -62,8 +62,9 @@ def test_layer_count_limit_is_not_a_memory_witness(tmp_path):
     result,execution,done=late_low_bit_recovery(output,record,selection(),nope,nope,deadline=None)
     assert not done and result is record
 
-@pytest.mark.parametrize("affine",[False,True])
-def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,tmp_path,affine):
+@pytest.mark.parametrize("kind",["permutation","affine","rolling"])
+def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,tmp_path,kind):
+    affine=kind=="affine";rolling=kind=="rolling"
     import json
     import multigpubfs.api as api
     from multigpubfs import GraphDefinition,open_session,_topspin,distributed_launch,memory_admission,profile_selection
@@ -72,6 +73,9 @@ def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,
     if affine:
         q=5;g=GraphDefinition.matrix(3,1,[([1,0,1,0,1,1,0,0,1],q),([1,0,1,1,1,0,0,0,1],q)],[0,0,1])
         flag="graded_affine";domain=25
+    elif rolling:
+        g=GraphDefinition.permutation([[1,0,2,3],[1,2,3,0]],list(range(4)))
+        flag="rolling_graded_permutation";domain=24
     else:
         g=GraphDefinition.permutation([[1,0,2,3],[1,2,3,0],[3,0,1,2]],list(range(4)))
         flag="graded_permutation";domain=24
@@ -107,9 +111,14 @@ def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,
                                    speed_status="UNVERIFIED",attempts=[])
     monkeypatch.setattr(execution_selection,"choose_execution",choose)
     def lowbit(actual,output,native,env,devices,request):
-        assert request[flag] and request["rank_domain"]==domain
-        assert request["graded_push_snapshot"]==[4] and request["graded_push_auxiliary"]==[4]
-        assert request["graded_push_core"]==([48] if affine else [0])
+        assert request["rank_domain"]==domain
+        if rolling:
+            assert request["rolling_graded"] and request["rolling_history"]==2
+            assert "graded_push_core" not in request
+        else:
+            assert request[flag]
+            assert request["graded_push_snapshot"]==[4] and request["graded_push_auxiliary"]==[4]
+            assert request["graded_push_core"]==([48] if affine else [0])
         calls.append("lowbit")
         output.mkdir()
         (output/"states.json").write_text(json.dumps({"current":sorted(exact[-1]),"previous_small":sorted(exact[-2])}))

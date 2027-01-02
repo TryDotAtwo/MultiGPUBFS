@@ -592,6 +592,60 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
                 graded_plan=plan,**push)
 
 
+def rolling_graded_permutation_capacity_request(graph, max_seconds, capabilities, env, devices, inventory,
+                                        *, reachable, deadline, witnessed_capacity_stop=False):
+    """Capacity-only option: no speculative speed order or replacement of a
+    fitting conventional exact arena. A finite reachable count is separate
+    from the grade and must already be independently established.
+    """
+    from .rolling_graded_permutation import RollingGradedPermutation
+    from .memory_admission import explicit_frontier_environment
+    from .work_limits import normalize
+    if (capabilities.get("rolling_graded_permutation_pull_v1") is not True
+            or explicit_frontier_environment(env) or _ORBIT_BITS_ENV in env or _DIHEDRAL_BITS_ENV in env
+            or not inventory or len(devices) != len(inventory)):
+        return None
+    proof = RollingGradedPermutation.compile(graph)
+    if proof is None or not (proof.full_domain or reachable == proof.domain or witnessed_capacity_stop):
+        return None
+    full = proof.full_domain or reachable == proof.domain
+    if full:reachable=proof.domain
+    if any(type(row.get("free_bytes")) is not int or row["free_bytes"]<0
+           or type(row.get("additional_reserve_bytes",0)) is not int
+           or row.get("additional_reserve_bytes",0)<0 for row in inventory):
+        return None
+    budgets = [max(0, row["free_bytes"] - row.get("additional_reserve_bytes", 0)) for row in inventory]
+    # Necessary impossibility for a two-bit full-domain arena, irrespective of
+    # owner cuts. This is not an exclusion of other exact representations.
+    if not witnessed_capacity_stop and sum(budgets) >= (2*proof.domain+7)//8:
+        return None
+    if sum(budgets) < 8*proof.words:
+        return None
+    # No extra peer probe is needed for a single fitting rank.
+    unknown = [[i == j for j in range(len(devices))] for i in range(len(devices))]
+    plan = proof.estimate(inventory, unknown, terminal_capacity=_TERMINAL_CAPACITY,
+                          context_guard=_DENSE_CONTEXT_GUARD)
+    if plan is None and len(devices)>1:
+        from .gpu_memory import discover_arena_peers
+        edges = discover_arena_peers(devices, env, deadline)
+        if edges is None:
+            return None
+        peer = [[i==j or edges.get((devices[i],devices[j]))==1 for j in range(len(devices))]
+                for i in range(len(devices))]
+        plan = proof.estimate(inventory,peer,terminal_capacity=_TERMINAL_CAPACITY,
+                               context_guard=_DENSE_CONTEXT_GUARD)
+    if plan is None:
+        return None
+    return dict(graded_permutation=True,rolling_graded=True,rolling_history=proof.history,rolling_slots=proof.slots, low_bit_bounded_finite=max_seconds is not None,n=len(proof.coordinates), mode="dense",
+                rank_layout="graded_lex", rank_domain=proof.domain,
+                allocated_rank_domain=proof.domain, rotation_moves=proof.moves,
+                rotation_shifts=0, rotation_full_domain=full,
+                orbit_reachable_states=reachable, orbit_kind="rolling_graded_permutation",
+                coordinates=proof.coordinates, ring_capacity=0,
+                max_seconds=normalize(max_seconds), owner_word_ends=plan["owner_word_ends"],
+                graded_plan=plan)
+
+
 def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,inventory,
                                    *,deadline,witnessed_capacity_stop=False,proof=None):
     """Exact capacity arm for rooted affine cyclic-grade certificates."""
@@ -1586,6 +1640,13 @@ def _observed_allocation(request, native_result, world):
         ternary=bool(request.get("ternary_permutation"))
         flag="ternary_permutation" if ternary else "graded_affine" if request.get("graded_affine") else "graded_permutation"
         plan=request["graded_plan"]
+        if request.get("rolling_graded"):
+            from .rolling_graded_permutation import radix_geometry
+            history=request["rolling_history"]
+            slots=radix_geometry(history+1)
+            if (history<=1 or not slots or slots!=request["rolling_slots"] or
+                    plan["owner_word_ends"][-1]!=(request["rank_domain"]//2+slots-1)//slots):
+                raise RuntimeError("ROLLING_GRADED_GEOMETRY_RECEIPT")
         if request.get("ternary_serial_peer") and native_result.get("ternary_peer_mode") not in (2,3):
             raise RuntimeError("TERNARY_PEER_MODE_RECEIPT")
         if request.get("ternary_dihedral"):
@@ -1672,7 +1733,8 @@ def _observed_allocation(request, native_result, world):
                 scratch[rank]=a+b+c;expected[rank]+=scratch[rank]
         elif "graded_push_core" in request:
             raise RuntimeError("GRADED_PUSH_MISSING_RECEIPT")
-        if (native_result.get(flag) is not True or len(allocation or ())!=world
+        if (native_result.get(flag) is not True or (request.get("rolling_graded") and
+                native_result.get("rolling_history")!=request["rolling_history"]) or len(allocation or ())!=world
                 or tuple(allocation)!=tuple(expected)
                 or tuple(request["owner_word_ends"])!=tuple(plan["owner_word_ends"])):
             raise RuntimeError("GRADED_PERMUTATION_ALLOCATION_RECEIPT")
@@ -1680,8 +1742,8 @@ def _observed_allocation(request, native_result, world):
         arena=[(4 if ternary else 4*request["affine_period"] if request.get("graded_affine") else 8)*(end-begin) for begin,end in zip((0,*ends),ends)]
         if native_result.get("frontier_peak_bytes")!=sum(arena)+sum(scratch):
             raise RuntimeError("GRADED_PERMUTATION_ARENA_RECEIPT")
-        return dict(scope="FIXED_DEVICE_ARENAS",domain=request["rank_domain"],bits=1.6 if ternary else 1,
-                    owner_ends=list(ends),owner_units="ternary_words" if ternary else "cyclic_grade_plane_words" if request.get("graded_affine") else "parity_plane_words",
+        return dict(scope="FIXED_DEVICE_ARENAS",domain=request["rank_domain"],bits=32/request["rolling_slots"] if request.get("rolling_graded") else 1.6 if ternary else 1,
+                    owner_ends=list(ends),owner_units="rolling_radix_plane_words" if request.get("rolling_graded") else "ternary_words" if ternary else "cyclic_grade_plane_words" if request.get("graded_affine") else "parity_plane_words",
                     arena_bytes_by_rank=arena,scratch_bytes_by_rank=scratch,allocated_bytes_by_rank=list(allocation))
     storage = native_result.get("rank_storage")
     if storage is None:
@@ -1879,6 +1941,9 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         if request.get("graded_affine"):
             report["affine_period"]=request["affine_period"]
             report["affine_grade_program_digest"]=request["affine_grade_program_digest"]
+        if request.get("rolling_graded"):
+            report["rolling_history"]=request["rolling_history"]
+            report["rolling_slots"]=request["rolling_slots"]
         report["peer_load_traffic"]="UNMEASURED"
         if request.get("ternary_serial_peer") or request.get("ternary_dihedral"):
             report["ternary_peer_mode"]={1:"SINGLE_OWNER",2:"PARALLEL_NATIVE_ATOMIC",3:"SERIAL_IMMUTABLE_REMOTE"}[native_result["ternary_peer_mode"]]
@@ -1951,7 +2016,10 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         report["orbit_storage_layout"] = "three_planes" if width == 3 else "word_packed"
         width = 3 if width == "packed3" else width
         report["orbit_storage_bits_per_state"] = width
-        if request.get("ternary_permutation"):
+        if request.get("rolling_graded"):
+            report["orbit_storage_layout"]="rolling_radix_word_packed"
+            report["orbit_storage_slots_per_word"]=request["rolling_slots"]
+        elif request.get("ternary_permutation"):
             report["orbit_storage_layout"]="base3_word_packed"
             report["orbit_storage_slots_per_word"]=20
         else:

@@ -7,7 +7,8 @@ import time
 def native_call(request, library, result_type, cancel_type, terminal_capacity, layer_capacity):
     ternary = bool(request.get("ternary_permutation") or request.get("probe_ternary_peers") or request.get("probe_ternary_modes"))
     affine=bool(request.get("graded_affine"))
-    prefix="mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
+    rolling=bool(request.get("rolling_graded"))
+    prefix="mgbfs_rolling_graded_permutation" if rolling else "mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
     mark_fn=getattr(library,prefix+"_pull_v1",None)
     function=getattr(library,prefix+"_traverse_v1",None)
     if mark_fn is None or function is None or mark_fn()!=1:
@@ -134,7 +135,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                              actual_owned,statistics,int(dihedral),ct.byref(peer_mode),ct.byref(actual_local)]
     clock_marker=getattr(library,prefix+"_clock_v1",None)
     clock_function=getattr(library,prefix+"_traverse_clock_v1",None)
-    timed=clock_marker is not None and clock_function is not None and clock_marker()==1
+    timed=rolling or (clock_marker is not None and clock_function is not None and clock_marker()==1)
     # A soft pilot deadline does not turn an unbounded production mode
     # into a different sparse/scan mode. Finite-production identity is
     # carried through the pilot request explicitly.
@@ -148,7 +149,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             owner_marker=getattr(library,prefix+"_owned_hybrid_v1",None)
             if owner_marker is None or owner_marker()!=request["ternary_sparse_metadata_bytes"]:
                 return {"unavailable":"TERNARY_OWNED_HYBRID_METADATA_UNAVAILABLE"}
-        function=clock_function
+        if not rolling:function=clock_function
         clock_types=[ct.POINTER(u64),ct.POINTER(u32),u64,ct.POINTER(u32)]
         if ternary:
             entries=list(requested_owned or [0]*world)
@@ -194,6 +195,8 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 function=compact_function
                 graded_types.extend([ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64)])
                 graded_args.extend([(u64*world)(*request["graded_push_auxiliary"]),graded_aux,compact_rows])
+    if rolling:
+        graded_types.append(u32);graded_args.append(request["rolling_history"])
     if affine:
         initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u32)]
         initial_args=[request["affine_modulus"],request["affine_period"],n,
@@ -294,7 +297,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
                 ternary_dihedral_local_generators=actual_local.value if dihedral else None,
-                graded_permutation=not ternary and not affine,graded_affine=affine,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
+                graded_permutation=not ternary and not affine,rolling_history=request["rolling_history"] if rolling else None,graded_affine=affine,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
                 wall_ns=result.wall_ns,frontier_peak_bytes=result.frontier_peak_bytes,
                 previous_ids=ids(previous,result.penultimate_count),terminal_ids=ids(terminal,result.terminal_count),
                 sent_bytes=result.sent_bytes,sent_messages=result.sent_messages,
