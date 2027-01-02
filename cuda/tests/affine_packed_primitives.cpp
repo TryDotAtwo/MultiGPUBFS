@@ -55,7 +55,14 @@ static std::vector<uint8_t> step(const MgbfsAffinePackedProgramV1& p,const std::
  for(uint32_t b=0;b<p.packed_bytes;++b)soa[uint64_t(b)*stride+row]=input[b];
  check(mgbfs_affine_packed_key_is_canonical(soa.data(),stride,row,p.prime,p.rank,p.digit_bits,p.packed_bytes),"source canonical");
  std::vector<uint8_t> output(p.packed_bytes);
- for(uint32_t b=0;b<p.packed_bytes;++b)output[b]=mgbfs_affine_packed_transition_byte(&p,soa.data(),stride,row,g,b);
+ auto cursor=mgbfs_affine_packed_cursor(&p,soa.data(),stride,row,g);
+ for(uint32_t b=0;b<p.packed_bytes;++b){
+  const uint8_t byte=mgbfs_affine_packed_transition_byte(&p,soa.data(),stride,row,g,b);
+  output[b]=mgbfs_affine_packed_cursor_next(&cursor);
+  check(output[b]==byte,"cursor agrees with random-access byte");
+ }
+ check(cursor.next_digit==p.rank,"each digit row evaluated exactly once");
+ check(cursor.word==0,"canonical stream tail drained");
  check(mgbfs_affine_packed_key_is_canonical(output.data(),1,0,p.prime,p.rank,p.digit_bits,p.packed_bytes),"destination canonical");
  return output;
 }
@@ -184,7 +191,40 @@ static void shared_output_windows(){
   check(result[6]==-100,"shared output fixed constant");
  }
 }
+static void streaming_all_digit_widths(){
+ uint64_t old_rows=0,new_rows=0;
+ for(uint32_t b=1;b<=32;++b){
+  const uint32_t q=uint32_t((uint64_t(1)<<(b-1))+1);
+  for(uint32_t rank:{0u,1u,7u,17u,256u}){
+   Program source(q,rank,2,1);
+   for(uint32_t g=0;g<2;++g)for(uint32_t d=0;d<rank;++d){
+    std::vector<uint32_t> delta(rank,0);
+    delta[(d+1)%rank]=q-1;
+    source.transition((d+g)%q,delta);
+   }
+   source.output(0,std::vector<uint32_t>(rank,0));
+   const auto p=source.view();
+   uint64_t visits=0;
+   for(uint64_t byte=0;byte<p.packed_bytes;++byte){
+    if(!rank)break;
+    const uint64_t first=byte*8/b,last=std::min<uint64_t>((byte*8+7)/b,rank-1);
+    visits+=last-first+1;
+   }
+   check(bool(mgbfs_affine_packed_has_repeated_digits(&p))==(visits>rank),"exact structural stream selector");
+   old_rows+=visits;new_rows+=rank;
+   for(uint32_t g=0;g<2;++g){
+    std::vector<uint32_t> z(rank),expected(rank);
+    for(uint32_t d=0;d<rank;++d)z[d]=(uint64_t(q-1)*(d+1))%q;
+    for(uint32_t d=0;d<rank;++d)
+     expected[d]=(uint64_t(z[d])+(d+g)%q+(uint64_t(q-1)*z[(d+1)%rank])%q)%q;
+    check(step(p,pack(p,z),g)==pack(p,expected),"all widths exact modular sparse stream");
+   }
+  }
+ }
+ std::printf("exact row visits on geometry grid: bytewise %llu, streamed %llu\n",
+  (unsigned long long)old_rows,(unsigned long long)new_rows);
+}
 int main(){
- shared_output_windows();unitriangular();wide_cycle();dependent_phases(3);dependent_phases(5);odd_byte_crossing();zero_and_wide_prime();
+ streaming_all_digit_widths();shared_output_windows();unitriangular();wide_cycle();dependent_phases(3);dependent_phases(5);odd_byte_crossing();zero_and_wide_prime();
  std::puts("PASS affine packed shared transition/decode vs original matrix/permutation arithmetic");return 0;
 }

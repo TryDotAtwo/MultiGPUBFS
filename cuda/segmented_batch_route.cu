@@ -219,10 +219,17 @@ __global__ void scatter_exact(Action action,uint32_t source,uint32_t shards,uint
   const uint32_t row=i-begins[queue];
   const uint64_t output_row=Compact?i:uint64_t(queue)*capacity+row;
   if constexpr(Packed){
-   output[output_row]=pack_route_state(action,child,identity[slot]);
+   if constexpr(std::is_same_v<Action,AffinePackedAction>)output[output_row]=action.inline_record(child,identity[slot]);
+   else output[output_row]=pack_route_state(action,child,identity[slot]);
   }else{
    output[output_row]={identity[slot],begin+child/action.generators,source,child%action.generators,queue%shards,0};
-   for(uint32_t e=0;e<action.elements;e++){
+   if constexpr(std::is_same_v<Action,AffinePackedAction>){
+    static_assert(std::is_same_v<T,uint8_t>);
+    const uint64_t stride=Compact?ends[queue]-begins[queue]:capacity;
+    const uint64_t base=Compact?uint64_t(begins[queue])*action.elements+row:
+     uint64_t(queue)*action.elements*capacity+row;
+    action.write_payload(child,states+base,stride);
+   }else for(uint32_t e=0;e<action.elements;e++){
     const uint64_t state_row=Compact?uint64_t(begins[queue])*action.elements+uint64_t(e)*(ends[queue]-begins[queue])+row:
      (uint64_t(queue)*action.elements+e)*capacity+row;
     states[state_row]=T(action.value(child,e));

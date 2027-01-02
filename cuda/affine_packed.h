@@ -169,7 +169,9 @@ static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_transition_dig
  uint64_t parent,uint32_t generator,uint32_t digit) {
  const uint64_t row=(uint64_t)generator*program->rank+digit;
  uint32_t value=mgbfs_affine_packed_read_digit(input,stride,parent,program->digit_bits,digit);
- value=(uint32_t)(((uint64_t)value+program->transition_bias[row])%program->prime);
+ // Both operands were validated below q; their exact sum is <2q.
+ const uint64_t sum=(uint64_t)value+program->transition_bias[row];
+ value=(uint32_t)(sum>=program->prime?sum-program->prime:sum);
  for(uint64_t j=program->transition_row_offsets[row];j<program->transition_row_offsets[row+1];++j)
   value=mgbfs_affine_packed_add_product(value,program->transition_coefficients[j],
    mgbfs_affine_packed_read_digit(input,stride,parent,program->digit_bits,program->transition_columns[j]),program->prime);
@@ -188,6 +190,45 @@ static MGBFS_AFFINE_PACKED_HD inline uint8_t mgbfs_affine_packed_transition_byte
   out|=bit<=start?value>>(uint32_t)(start-bit):value<<(uint32_t)(bit-start);
  }
  return (uint8_t)out;
+}
+/* Sequential exact key emission. At most seven pending bits before a new
+ * digit is appended and at most 39 after it (32+7); a single u64 is enough.
+ * Each transition row is evaluated exactly once, including across byte
+ * boundaries, without allocating a child vector or changing the byte hash. */
+typedef struct MgbfsAffinePackedCursor {
+ const MgbfsAffinePackedProgramV1* program;
+ const uint8_t* input;
+ uint64_t stride,parent,word;
+ uint32_t generator,next_digit,pending;
+} MgbfsAffinePackedCursor;
+static MGBFS_AFFINE_PACKED_HD inline MgbfsAffinePackedCursor mgbfs_affine_packed_cursor(
+ const MgbfsAffinePackedProgramV1* program,const uint8_t* input,uint64_t stride,
+ uint64_t parent,uint32_t generator) {
+ MgbfsAffinePackedCursor cursor={program,input,stride,parent,0,generator,0,0};
+ return cursor;
+}
+static MGBFS_AFFINE_PACKED_HD inline uint8_t mgbfs_affine_packed_cursor_next(
+ MgbfsAffinePackedCursor* cursor) {
+ const MgbfsAffinePackedProgramV1* p=cursor->program;
+ while(cursor->pending<8 && cursor->next_digit<p->rank){
+  const uint32_t value=mgbfs_affine_packed_transition_digit(p,cursor->input,cursor->stride,
+   cursor->parent,cursor->generator,cursor->next_digit++);
+  cursor->word|=(uint64_t)value<<cursor->pending;
+  cursor->pending+=p->digit_bits;
+ }
+ const uint8_t result=(uint8_t)cursor->word;
+ cursor->word>>=8;
+ cursor->pending=cursor->pending>=8?cursor->pending-8:0;
+ return result;
+}
+/* A strict savings certificate for row evaluations: a digit is repeated
+ * exactly when an internal byte boundary lies inside that digit. The first
+ * such boundary exists iff there is an internal byte boundary and 8 is not
+ * a multiple of the digit width. A one-byte key has no duplicate rows.
+ * This is operation-count comparison, not a measured speed guarantee. */
+static MGBFS_AFFINE_PACKED_HD inline int mgbfs_affine_packed_has_repeated_digits(
+ const MgbfsAffinePackedProgramV1* p) {
+ return p->packed_bytes>1 && p->digit_bits && 8%p->digit_bits!=0;
 }
 static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_decode_field(
  const MgbfsAffinePackedProgramV1* program,const uint8_t* input,uint64_t stride,
