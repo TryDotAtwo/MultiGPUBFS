@@ -150,3 +150,12 @@ def test_program_limit_recovers_sparse_chart_even_when_both_packed_keys_fit(monk
         a=old[f"hash_affine_packed_{name}"]
         assert (a["reason"],a["key_bytes"],a["native_program_bytes"])==("AFFINE_PACKED_PROGRAM_LIMIT",18,70912)
     assert d["key_bytes"]==9 and d["candidate_coordinates"]["hash_affine_packed_permutation"]["native_program_bytes"]==14576
+
+    # On the new native capability the old 18-byte arms are not statically
+    # invalid, but both need additional worker host admission. The new
+    # legacy-sized 9-byte program has smaller exact resident/static charge.
+    from multigpubfs.affine_packed import PACKED_DYNAMIC_PROGRAM_ABI,PACKED_MAX_PROGRAM_BYTES
+    dynamic={**_features(),PACKED_DYNAMIC_PROGRAM_ABI:True,PACKED_MAX_PROGRAM_BYTES:0};d={}
+    assert capacity_projection(candidate,rows,dynamic,{},None,False,baseline=baseline,preset="maxmemory",diagnostics=d)
+    assert d["comparison"]=="LEGACY_PROGRAM_AVOIDS_EXTRA_HOST_ADMISSION_WITH_NO_LARGER_NATIVE_CHARGE"
+    assert d["baseline_coordinates"]["hash_affine_packed_matrix"]["status"]=="CANDIDATE"

@@ -1354,6 +1354,15 @@ pub fn affine_packed_output_abi_ready() -> bool {
 pub fn affine_packed_abi_ready() -> bool {
     affine_packed_output_abi_ready()
 }
+/// Sparse v1 accepts dynamically sized programs only with visible host
+/// headroom. Every actual compile checks the full allocation again.
+pub fn affine_packed_dynamic_program_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    { affine_packed_abi_ready() && crate::future_host_memory::live_headroom().is_some() }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn affine_packed_archive_abi_ready() -> bool {
     affine_packed_output_abi_ready()
 }

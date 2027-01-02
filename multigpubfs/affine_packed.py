@@ -44,6 +44,42 @@ def key_byte_width(coordinates):
 # and affine_packed.rs PackedAffine::program_bytes. This is a wire/program
 # limit, not a performance heuristic or an estimate of peak GPU memory.
 NATIVE_PACKED_PROGRAM_LIMIT = 8192 * 8
+PACKED_DYNAMIC_PROGRAM_ABI = "segmented_affine_packed_dynamic_program_v1"
+PACKED_MAX_PROGRAM_BYTES = "segmented_affine_packed_max_program_bytes"
+PACKED_MAX_KEY_BYTES = "segmented_affine_packed_max_key_bytes"
+PACKED_MAX_RANK_DIGITS = "segmented_affine_packed_max_rank_digits"
+
+
+def packed_native_limits(capabilities):
+    """Respect negotiated worker limits; default to the historical v1 ABI.
+
+    A zero byte cap denotes resource-admitted programs only with the new
+    capability. No larger bound is assumed from a worker's version name.
+    """
+    key=capabilities.get(PACKED_MAX_KEY_BYTES,24)
+    rank=capabilities.get(PACKED_MAX_RANK_DIGITS,256)
+    dynamic=capabilities.get(PACKED_DYNAMIC_PROGRAM_ABI) is True
+    program=capabilities.get(PACKED_MAX_PROGRAM_BYTES,0 if dynamic else NATIVE_PACKED_PROGRAM_LIMIT)
+    if any(type(v) is not int or v<=0 for v in (key,rank)) or type(program) is not int or program<0 or program==0 and not dynamic:
+        raise ValueError("AFFINE_PACKED_NATIVE_LIMIT_INVALID")
+    return min(key,24),min(rank,256),(None if dynamic and program==0 else min(program,NATIVE_PACKED_PROGRAM_LIMIT) if not dynamic else program)
+
+
+def packed_limit_record(capabilities):
+    key,rank,program=packed_native_limits(capabilities)
+    return {PACKED_MAX_KEY_BYTES:key,PACKED_MAX_RANK_DIGITS:rank,
+            PACKED_MAX_PROGRAM_BYTES:0 if program is None else program}
+
+
+def intersect_packed_limit_records(records, *, dynamic):
+    """The weakest advertised limit, with legacy defaults for old peers."""
+    values=[packed_native_limits(dict(row, **{PACKED_DYNAMIC_PROGRAM_ABI:dynamic or
+        row.get(PACKED_MAX_PROGRAM_BYTES)==0})) for row in records]
+    key=min(v[0] for v in values);rank=min(v[1] for v in values)
+    limits=[v[2] for v in values if v[2] is not None]
+    if not dynamic:limits.append(NATIVE_PACKED_PROGRAM_LIMIT)
+    return {PACKED_MAX_KEY_BYTES:key,PACKED_MAX_RANK_DIGITS:rank,
+            PACKED_MAX_PROGRAM_BYTES:min(limits) if limits else 0}
 
 
 def _program_bytes(digits, generators, outputs, transition_nnz, decode_nnz, table_entries):
@@ -315,8 +351,11 @@ def check_admission(admission, expected):
     # merely to key width and a receipt identity. Larger reservations are
     # allowed, as they are in native launch validation.
     geometry = native_program_geometry(actual)
-    if (geometry["native_program_bytes"] > NATIVE_PACKED_PROGRAM_LIMIT
-            or any(type(plan.get("generator_bytes")) is not int
+    storage=admission.get("affine_packed_storage")
+    expected_storage=dict(allocation_policy="live-host-and-native-vram-v1",
+                          program_bytes=geometry["native_program_bytes"],generator_bytes=geometry["native_generator_bytes"])
+    if ((storage is not None or geometry["native_program_bytes"] > NATIVE_PACKED_PROGRAM_LIMIT)
+            and storage != expected_storage or any(type(plan.get("generator_bytes")) is not int
                    or plan["generator_bytes"] < geometry["native_generator_bytes"] for plan in plans)):
         raise RuntimeError("AFFINE_PACKED_ADMISSION_PROGRAM_STORAGE_MISMATCH")
 

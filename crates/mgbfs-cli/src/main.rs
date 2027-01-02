@@ -309,6 +309,7 @@ fn execute() -> Result<(), (i32, String)> {
 }
 
 fn key_info() -> serde_json::Value {
+    let dynamic_packed_program=mgbfs_runtime::segmented_strategy::affine_packed_dynamic_program_abi_ready();
     let affine_binary = mgbfs_runtime::segmented_strategy::bitmap_dense_affine_binary_abi_ready();
     let affine_sparse = mgbfs_runtime::segmented_strategy::bitmap_dense_affine_sparse_abi_ready();
     let weighted_rotation_degree = if segmented_abi_ready() {
@@ -416,7 +417,9 @@ fn key_info() -> serde_json::Value {
         ("segmented_affine_packed_archive_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_archive_abi_ready())),
         ("segmented_affine_packed_max_key_bytes", Value::from(24)),
         ("segmented_affine_packed_max_rank_digits", Value::from(256)),
-        ("segmented_affine_packed_max_program_bytes", Value::from(65536)),
+        ("segmented_affine_packed_dynamic_program_v1", Value::from(dynamic_packed_program)),
+        // Zero denotes no static byte cap, only with the dynamic feature.
+        ("segmented_affine_packed_max_program_bytes", Value::from(if dynamic_packed_program {0} else {65536})),
         ("bitmap_dense_affine_layout_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_layout_abi_ready())),
         // V2 changes Rust's ownership proof. Device rank/codec ABI stays V1.
         ("bitmap_dense_affine_cyclic_layout_v2", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_affine_layout_abi_ready())),

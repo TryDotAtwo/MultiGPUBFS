@@ -3,6 +3,173 @@ use super::{addmul, layout, AffineCoordinates, Physical, MAX_PROGRAM};
 use mgbfs_core::graph_definition::GraphDefinitionV2;
 
 pub(crate) const MAX_KEY_BYTES: usize = 24;
+// The historical Dense tagged limit does not constrain sparse v1 arrays.
+// Larger sparse programs still require known host headroom and ordinary
+// live native device admission. Keep the old limit for unknown host resources.
+const LEGACY_PROGRAM_BYTES: u64 = (MAX_PROGRAM * 8) as u64;
+const HOST_STORAGE_REFUSAL: &str = "AFFINE_PACKED_PROGRAM_HOST_MEMORY";
+const HOST_STORAGE_UNVERIFIED: &str = "AFFINE_PACKED_PROGRAM_HOST_MEMORY_UNVERIFIED";
+
+fn live_program_headroom() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    { crate::future_host_memory::live_headroom() }
+    #[cfg(not(target_os = "linux"))]
+    { None }
+}
+
+#[derive(Clone, Copy)]
+enum OutputTable<'a> {
+    None,
+    Alphabet(&'a [i64]),
+    Phase { phase: &'a super::CyclicPhase, at: usize, count: u32 },
+    Constant(i64),
+}
+impl OutputTable<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::None => 0, Self::Alphabet(symbols) => symbols.len(),
+            Self::Phase { count, .. } => count as usize, Self::Constant(_) => 1,
+        }
+    }
+    fn append(self, target: &mut Vec<i64>) {
+        match self {
+            Self::None => {}, Self::Alphabet(symbols) => target.extend_from_slice(symbols),
+            Self::Phase { phase, at, count } => {
+                // Same exact phase.unrank(digit)[at], without allocating a
+                // complete physical row for every single decoded element.
+                let seed = phase.seed();
+                target.extend((0..count as usize).map(|d| seed[(at + d) % seed.len()]));
+            }, Self::Constant(value) => target.push(value),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OutputForm<'a> {
+    Direct(Option<usize>),
+    Structural(&'a [(usize, u32)], u32),
+}
+impl OutputForm<'_> {
+    fn bias(self, coordinates: &AffineCoordinates) -> u32 {
+        match self {
+            Self::Direct(axis) => axis.map_or(0, |i| coordinates.origin[i]),
+            Self::Structural(row, constant) => row.iter().fold(constant, |sum, &(axis, value)|
+                addmul(sum, value, coordinates.origin[axis], coordinates.prime)),
+        }
+    }
+    fn coefficient(self, vector: &[u32], prime: u32) -> u32 {
+        match self {
+            Self::Direct(axis) => axis.map_or(0, |i| vector[i]),
+            Self::Structural(row, _) => row.iter().fold(0, |sum, &(axis, value)|
+                addmul(sum, value, vector[axis], prime)),
+        }
+    }
+}
+
+fn physical_output(coordinates: &AffineCoordinates, position: usize)
+    -> Result<(OutputForm<'_>, OutputTable<'_>), &'static str> {
+    let direct = OutputForm::Direct(Some(position));
+    Ok(match &coordinates.physical {
+        Physical::Canonical | Physical::Residue => (direct, OutputTable::None),
+        Physical::ResidueSpan | Physical::Quadratic(_) => return Err("BITMAP_MATRIX_RESIDUE_REQUIRES_DIRECT_PUSH"),
+        Physical::Alphabet(symbols) => (direct, OutputTable::Alphabet(symbols)),
+        Physical::Structural(model) => {
+            let (row, constant) = model.inverse_row(position);
+            (OutputForm::Structural(row, constant), OutputTable::None)
+        },
+        Physical::Phases { start, components } => {
+            if let Some((axis, (positions, phase))) = components.iter().enumerate()
+                .find(|(_, (positions, _))| positions.contains(&(position as u32))) {
+                let at = positions.iter().position(|&i| i as usize == position).unwrap();
+                if u64::from(coordinates.prime) > phase.size() || at >= phase.seed().len() {
+                    return Err("BITMAP_RANK_RANGE");
+                }
+                (OutputForm::Direct(Some(axis)), OutputTable::Phase { phase, at, count: coordinates.prime })
+            } else { (OutputForm::Direct(None), OutputTable::Constant(start[position])) }
+        },
+    })
+}
+
+fn delta_coefficient(value: u32, prime: u32, diagonal: bool) -> u32 {
+    // No intermediate value + prime overflow at the u32 modulus boundary.
+    if !diagonal { value } else if value == 0 { prime - 1 } else { value - 1 }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProgramShape { transition_rows: usize, transition_nnz: usize,
+    outputs: usize, decode_nnz: usize, table_entries: usize }
+impl ProgramShape {
+    fn compile(coordinates: &AffineCoordinates, outputs: usize) -> Result<Self, &'static str> {
+        let generators = coordinates.move_linear.len();
+        if generators == 0 || generators >= 0x7fffffff || outputs == 0 || outputs > u32::MAX as usize {
+            return Err("AFFINE_PACKED_PROGRAM_LIMIT");
+        }
+        let r = coordinates.basis.len();
+        let mut shape = Self { transition_rows: generators.checked_mul(r).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?,
+            transition_nnz: 0, outputs, decode_nnz: 0, table_entries: 0 };
+        for map in &coordinates.move_linear {
+            for (i,row) in map.iter().enumerate() {
+                let count = row.iter().enumerate().filter(|&(j,&v)| delta_coefficient(v, coordinates.prime, i==j)!=0).count();
+                shape.transition_nnz = shape.transition_nnz.checked_add(count).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+            }
+        }
+        for position in 0..outputs {
+            let (form, table) = physical_output(coordinates, position)?;
+            let count = coordinates.basis.iter().filter(|vector| form.coefficient(vector,coordinates.prime)!=0).count();
+            shape.decode_nnz = shape.decode_nnz.checked_add(count).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+            shape.table_entries = shape.table_entries.checked_add(table.len()).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+        }
+        Ok(shape)
+    }
+    fn arrays(self) -> Result<[(usize,usize);11], &'static str> {
+        Ok([(self.transition_rows.checked_add(1).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?,8),
+            (self.transition_nnz,4),(self.transition_nnz,4),(self.transition_rows,4),
+            (self.outputs.checked_add(1).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?,8),
+            (self.decode_nnz,4),(self.decode_nnz,4),(self.outputs,4),
+            (self.outputs,8),(self.outputs,4),(self.table_entries,8)])
+    }
+    fn bytes(self) -> Result<u64,&'static str> {
+        let mut bytes=160usize;
+        for (length,width) in self.arrays()? {
+            let array_bytes=length.max(1).checked_mul(width).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+            if array_bytes > isize::MAX as usize { return Err("AFFINE_PACKED_PROGRAM_LIMIT"); }
+            bytes=bytes.checked_add(array_bytes).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+        }
+        Ok(bytes as u64)
+    }
+}
+
+fn reserved<T>(length: usize) -> Result<Vec<T>, &'static str> {
+    let mut out=Vec::new();
+    out.try_reserve_exact(length).map_err(|_| HOST_STORAGE_REFUSAL)?;
+    Ok(out)
+}
+
+// Explicit new host payloads: arrays, two Value trees (certificate and
+// canonical-digest copy), and the serialized digest input. Numeric JSON
+// uses at most 20 decimal bytes plus delimiters per node. Labels can escape
+// to six bytes per input byte and are present in both Value trees as well.
+// This is a conservative payload screen, not a promise about allocator
+// overhead or concurrent allocations. All program arrays reserve fallibly.
+fn extended_host_payload(shape: ProgramShape, c: &AffineCoordinates, graph: &GraphDefinitionV2,
+    metadata: usize, symbols: usize) -> Result<u64, &'static str> {
+    let g=c.move_linear.len() as u128; let r=c.basis.len() as u128;
+    let a=c.origin.len() as u128;
+    let fields = ["schema","prime","rank_digits","digit_bits","key_bytes","original_elements",
+        "adapter","origin","pivot_columns","basis","move_linear","move_deltas","original_generators",
+        "packing","full_reachable_orbit_certified","domain_kind","source_graph_digest","source_metadata",
+        "source_symbols","program_digest"];
+    let nodes = 1 + fields.len() as u128 + a + r + r*(a+1) + g*(r*(r+1)+1) + g*(r+1) +
+        graph.generator_names.len() as u128 + metadata as u128 + symbols as u128;
+    let label_bytes: u128=graph.generator_names.iter().map(|s|s.len() as u128).sum();
+    let fixed_text = fields.iter().map(|s|s.len() as u128).sum::<u128>()
+        + c.adapter().len() as u128 + "le-bitstring-bytes-v1".len() as u128
+        + "invariant-affine-hull".len().max("closed-modular-box".len()) as u128 + 2*64;
+    let bytes=u128::from(shape.bytes()?) + nodes * (2*std::mem::size_of::<serde_json::Value>() as u128+22)
+        + (label_bytes+fixed_text)*8 + metadata as u128*4 + symbols as u128*8;
+    u64::try_from(bytes).map_err(|_| HOST_STORAGE_REFUSAL)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PackedAffine {
     pub(crate) coordinates: AffineCoordinates,
@@ -55,6 +222,10 @@ impl PackedAffine {
         Ok(Some(program))
     }
     pub(crate) fn compile(graph: &GraphDefinitionV2, adapter: &str) -> Result<Self, &'static str> {
+        Self::compile_with_headroom(graph, adapter, live_program_headroom)
+    }
+    fn compile_with_headroom(graph: &GraphDefinitionV2, adapter: &str,
+        headroom: impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
         let coordinates = if adapter == "matrix-residue" {
             AffineCoordinates::residue_coordinates(graph, false)?
         } else {
@@ -71,128 +242,53 @@ impl PackedAffine {
         if key_bytes > MAX_KEY_BYTES {
             return Err("AFFINE_PACKED_KEY_BYTES_LIMIT");
         }
-        let mut out = Self {
-            coordinates,
-            digit_bits,
-            key_bytes: key_bytes as u32,
-            output_elements: graph.start.len() as u32,
-            transition_offsets: vec![0],
-            transition_columns: Vec::new(),
-            transition_coefficients: Vec::new(),
-            transition_bias: Vec::new(),
-            decode_offsets: vec![0],
-            decode_columns: Vec::new(),
-            decode_coefficients: Vec::new(),
-            decode_bias: Vec::new(),
-            table_offsets: Vec::new(),
-            table_lengths: Vec::new(),
-            tables: Vec::new(),
-            receipt: serde_json::Value::Null,
-            digest: String::new(),
+        let shape=ProgramShape::compile(&coordinates,graph.start.len())?;
+        let program_bytes=shape.bytes()?;
+        let (source_symbols, source_metadata, _) = coordinates.source_device_layout(None);
+        if program_bytes > LEGACY_PROGRAM_BYTES {
+            let required=extended_host_payload(shape,&coordinates,graph,source_metadata.len(),source_symbols.len())?;
+            let available=headroom().ok_or(HOST_STORAGE_UNVERIFIED)?;
+            if required>available {return Err(HOST_STORAGE_REFUSAL);}
+        }
+        let lens=shape.arrays()?;
+        let mut out=Self {
+            coordinates,digit_bits,key_bytes:key_bytes as u32,output_elements:shape.outputs as u32,
+            transition_offsets:reserved(lens[0].0)?,transition_columns:reserved(lens[1].0)?,
+            transition_coefficients:reserved(lens[2].0)?,transition_bias:reserved(lens[3].0)?,
+            decode_offsets:reserved(lens[4].0)?,decode_columns:reserved(lens[5].0)?,
+            decode_coefficients:reserved(lens[6].0)?,decode_bias:reserved(lens[7].0)?,
+            table_offsets:reserved(lens[8].0)?,table_lengths:reserved(lens[9].0)?,tables:reserved(lens[10].0)?,
+            receipt:serde_json::Value::Null,digest:String::new(),
         };
-        for (map, delta) in out
-            .coordinates
-            .move_linear
-            .iter()
-            .zip(&out.coordinates.move_deltas)
-        {
-            for (i, row) in map.iter().enumerate() {
+        out.transition_offsets.push(0);
+        for (map,delta) in out.coordinates.move_linear.iter().zip(&out.coordinates.move_deltas) {
+            for (i,row) in map.iter().enumerate() {
                 out.transition_bias.push(delta[i]);
-                for (j, &coefficient) in row.iter().enumerate() {
-                    let value = (coefficient + p - u32::from(i == j)) % p;
-                    if value != 0 {
-                        out.transition_columns.push(j as u32);
-                        out.transition_coefficients.push(value);
-                    }
+                for (j,&coefficient) in row.iter().enumerate() {
+                    let value=delta_coefficient(coefficient,p,i==j);
+                    if value!=0 { out.transition_columns.push(j as u32);out.transition_coefficients.push(value); }
                 }
-                out.transition_offsets
-                    .push(out.transition_columns.len() as u64);
+                out.transition_offsets.push(out.transition_columns.len() as u64);
             }
         }
-        // Each physical output is a certified affine form followed by an
-        // optional exact signed-symbol table; constants use a one-entry table.
-        let mut physical: Vec<(u32, Vec<u32>, Option<Vec<i64>>)> = Vec::new();
-        for position in 0..graph.start.len() {
-            if let Physical::Structural(model) = &out.coordinates.physical {
-                // Compose the already proved X=h+D*x with x=origin+B*z.
-                // The device sees one ordinary sparse affine output row.
-                let (row, constant) = model.inverse_row(position);
-                // Width and rank are already checked, and the composed
-                // program below must fit the exact native byte limit.
-                let bias = row.iter().fold(constant, |sum, &(axis, value)| {
-                    addmul(sum, value, out.coordinates.origin[axis], p)
-                });
-                let coefficients = out
-                    .coordinates
-                    .basis
-                    .iter()
-                    .map(|vector| {
-                        row.iter()
-                            .fold(0, |sum, &(axis, value)| addmul(sum, value, vector[axis], p))
-                    })
-                    .collect();
-                physical.push((bias, coefficients, None));
-                continue;
-            }
-            let (axis, table) = match &out.coordinates.physical {
-                Physical::Canonical | Physical::Residue => (Some(position), None),
-                Physical::ResidueSpan | Physical::Quadratic(_) => {
-                    return Err("BITMAP_MATRIX_RESIDUE_REQUIRES_DIRECT_PUSH")
-                }
-                Physical::Alphabet(symbols) => (Some(position), Some(symbols.clone())),
-                Physical::Phases { start, components } => {
-                    if let Some((axis, (positions, phase))) = components
-                        .iter()
-                        .enumerate()
-                        .find(|(_, (positions, _))| positions.contains(&(position as u32)))
-                    {
-                        let at = positions
-                            .iter()
-                            .position(|&i| i as usize == position)
-                            .unwrap();
-                        let values = (0..p)
-                            .map(|digit| phase.unrank(u64::from(digit)).map(|row| row[at]))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        (Some(axis), Some(values))
-                    } else {
-                        (None, Some(vec![start[position]]))
-                    }
-                }
-                Physical::Structural(_) => {
-                    unreachable!("structural output was composed above")
-                }
-            };
-            let bias = axis.map_or(0, |i| out.coordinates.origin[i]);
-            let coefficients = out
-                .coordinates
-                .basis
-                .iter()
-                .map(|vector| axis.map_or(0, |i| vector[i]))
-                .collect();
-            physical.push((bias, coefficients, table));
-        }
-        for (bias, coefficients, table) in physical {
-            out.decode_bias.push(bias);
-            for (digit, coefficient) in coefficients.into_iter().enumerate() {
-                if coefficient != 0 {
-                    out.decode_columns.push(digit as u32);
-                    out.decode_coefficients.push(coefficient);
-                }
+        out.decode_offsets.push(0);
+        for position in 0..shape.outputs {
+            let (form,table)=physical_output(&out.coordinates,position)?;
+            out.decode_bias.push(form.bias(&out.coordinates));
+            for (digit,vector) in out.coordinates.basis.iter().enumerate() {
+                let coefficient=form.coefficient(vector,p);
+                if coefficient!=0 {out.decode_columns.push(digit as u32);out.decode_coefficients.push(coefficient);}
             }
             out.decode_offsets.push(out.decode_columns.len() as u64);
-            if let Some(table) = table {
+            let length=table.len();
+            if length==0 {out.table_offsets.push(u64::MAX);out.table_lengths.push(0);}
+            else {
                 out.table_offsets.push(out.tables.len() as u64);
-                out.table_lengths.push(table.len() as u32);
-                out.tables.extend(table);
-            } else {
-                out.table_offsets.push(u64::MAX);
-                out.table_lengths.push(0);
+                out.table_lengths.push(u32::try_from(length).map_err(|_| "AFFINE_PACKED_PROGRAM_LIMIT")?);
+                table.append(&mut out.tables);
             }
         }
-        if out.program_bytes()? > (MAX_PROGRAM * 8) as u64 {
-            return Err("AFFINE_PACKED_PROGRAM_LIMIT");
-        }
-        let (source_symbols, source_metadata, _) = out.coordinates.source_device_layout(None);
+        if out.program_bytes()? != program_bytes {return Err("AFFINE_PACKED_PROGRAM_GEOMETRY");}
         let graph_digest = graph
             .semantic_digest()
             .map_err(|_| "AFFINE_PACKED_GRAPH_DIGEST")?
@@ -699,4 +795,25 @@ mod tests {
             Some("BITMAP_AFFINE_DIMENSION_LIMIT")
         );
     }
+    #[test]
+    fn dynamic_sparse_program_requires_live_host_headroom_but_preserves_all_labels() {
+        // One digit, one output, duplicate labelled nonidentity maps. The
+        // actual sparse descriptor has 216+20G bytes; no family-specific rule.
+        let n=((LEGACY_PROGRAM_BYTES-216)/20+1) as usize;
+        let graph=GraphDefinitionV2 {schema:2,name:"large-labelled-program".into(),
+            start:vec![1],generator_names:(0..n).map(|i|format!("g{i}")).collect(),
+            expected_max_unique_states:None,
+            action:GraphAction::Matrix {rows:1,cols:1,generators:(0..n).map(|_|MatrixGeneratorV2{matrix:vec![2],modulo:3}).collect()}};
+        assert_eq!(PackedAffine::compile_with_headroom(&graph,"matrix",||None).err(),Some(HOST_STORAGE_UNVERIFIED));
+        assert_eq!(PackedAffine::compile_with_headroom(&graph,"matrix",||Some(0)).err(),Some(HOST_STORAGE_REFUSAL));
+        let codec=PackedAffine::compile_with_headroom(&graph,"matrix",||Some(u64::MAX)).unwrap();
+        assert_eq!(codec.program_bytes().unwrap(),216+20*n as u64);
+        assert_eq!(codec.key_bytes,1);
+        for label in 0..n {
+            let key=codec.seed();let source=program_decode(&codec,&key);
+            assert_eq!(program_decode(&codec,&program_step(&codec,label,&key)),graph.successor(&source,label).unwrap());
+        }
+        assert_eq!(delta_coefficient(u32::MAX-1,u32::MAX,true),u32::MAX-2);
+    }
+
 }

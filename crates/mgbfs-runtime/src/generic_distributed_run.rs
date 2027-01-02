@@ -1029,6 +1029,11 @@ fn admit(
     }
     if let Some(packed) = &packed {
         receipt["affine_packed"] = packed.receipt.clone();
+        receipt["affine_packed_storage"] = serde_json::json!({
+            "allocation_policy":"live-host-and-native-vram-v1",
+            "program_bytes":packed.program_bytes().map_err(str::to_owned)?,
+            "generator_bytes":packed.generator_bytes().map_err(str::to_owned)?,
+        });
     }
     if let Some((ends, rotation)) = weighted_ends {
         receipt["weighted_dense_owner_ends"] = serde_json::json!(ends);

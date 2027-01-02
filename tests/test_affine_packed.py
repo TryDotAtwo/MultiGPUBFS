@@ -974,3 +974,43 @@ def test_proven_program_overflow_does_not_copy_or_hash_wire_certificate(monkeypa
     assert policy.automatic_packed_affine_hash(graph,"maxmemory",_features(),{}, {},
         lambda:[{"free_bytes":1<<30}],adapter="matrix",diagnostics=d) is None
     assert d["reason"]=="AFFINE_PACKED_PROGRAM_LIMIT" and d["native_program_bytes"]==65556
+
+
+def test_dynamic_program_negotiation_requires_actual_native_storage_receipt():
+    count=(packed.NATIVE_PACKED_PROGRAM_LIMIT-216)//20+1
+    graph=GraphDefinition.matrix(1,1,[([2],3)]*count,[1]);legacy=_features()
+    dynamic={**legacy,packed.PACKED_DYNAMIC_PROGRAM_ABI:True,packed.PACKED_MAX_PROGRAM_BYTES:0}
+    d={}
+    arm=policy.automatic_packed_affine_hash(graph,"maxmemory",dynamic,{}, {},
+        lambda:[{"free_bytes":1<<30}],adapter="matrix",diagnostics=d)
+    assert arm is not None and d["native_program_bytes"]==65556
+    proof=arm.recipe.certificate;admission=_admission(proof)
+    with pytest.raises(RuntimeError,match="PROGRAM_STORAGE_MISMATCH"):
+        packed.check_admission(admission,proof)
+    admission["affine_packed_storage"]=dict(allocation_policy="live-host-and-native-vram-v1",
+        program_bytes=d["native_program_bytes"],generator_bytes=d["native_generator_bytes"])
+    packed.check_admission(admission,proof)
+    admission["affine_packed_storage"]["program_bytes"]-=1
+    with pytest.raises(RuntimeError,match="PROGRAM_STORAGE_MISMATCH"):
+        packed.check_admission(admission,proof)
+    # New large allocation is not assumed possible on a weak rank. The
+    # per-rank immutable generator charge is a necessary physical floor.
+    refusal={}
+    assert policy.automatic_packed_affine_hash(graph,"maxmemory",dynamic,{}, {},
+        lambda:[{"free_bytes":d["native_generator_bytes"]-1}],adapter="matrix",diagnostics=refusal) is None
+    assert refusal["reason"]=="AFFINE_PACKED_PROGRAM_DEVICE_MEMORY"
+    # Old peer and advertised finite limits are not silently upgraded.
+    assert policy.automatic_packed_affine_hash(graph,"maxmemory",legacy,{}, {},
+        lambda:[{"free_bytes":1<<30}],adapter="matrix") is None
+    finite={**dynamic,packed.PACKED_MAX_PROGRAM_BYTES:65536}
+    assert policy.automatic_packed_affine_hash(graph,"maxmemory",finite,{}, {},
+        lambda:[{"free_bytes":1<<30}],adapter="matrix") is None
+
+
+def test_packed_limits_intersect_numeric_worker_constraints():
+    key,rank,program=packed.PACKED_MAX_KEY_BYTES,packed.PACKED_MAX_RANK_DIGITS,packed.PACKED_MAX_PROGRAM_BYTES
+    dynamic={key:24,rank:256,program:0}
+    assert packed.intersect_packed_limit_records([dynamic,dynamic],dynamic=True)==dynamic
+    assert packed.intersect_packed_limit_records([dynamic,{}],dynamic=False)[program]==65536
+    assert packed.intersect_packed_limit_records([dynamic,{key:16,rank:100,program:80000}],dynamic=True)=={key:16,rank:100,program:80000}
+    assert packed.packed_native_limits({packed.PACKED_DYNAMIC_PROGRAM_ABI:True,program:0})==(24,256,None)

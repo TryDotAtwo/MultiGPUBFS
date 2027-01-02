@@ -2170,7 +2170,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[codec.candidate] = status
         if arm is not None:
             arms.append(arm)
-            if stop_after_first:
+            if stop_after_first and (not callable(stop_after_first) or stop_after_first(arm)):
                 return tuple(arms)
     for codec in AFFINE_NATIVE_COORDINATES:
         if not packed_only:
@@ -2194,7 +2194,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
                 diagnostics[codec.candidate] = status
             if arm is not None:
                 arms.append(arm)
-                if stop_after_first:
+                if stop_after_first and (not callable(stop_after_first) or stop_after_first(arm)):
                     return tuple(arms)
         if dense_only or codec in RESIDUE_COORDINATES and codec is not MATRIX_RESIDUE_COORDINATES:
             continue
@@ -2205,7 +2205,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             if diagnostics is not None:
                 diagnostics[f"hash_affine_packed_{codec.worker_value}"] = dict(
                     status="EXCLUDED",reason="SAME_CERTIFIED_MATRIX_HULL_KEY_BYTES_LIMIT",
-                    key_bytes=matrix_key_limit,supported=24)
+                    key_bytes=matrix_key_limit[0],supported=matrix_key_limit[1])
             continue
         status = {}
         packed = automatic_packed_affine_hash(
@@ -2216,10 +2216,10 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[f"hash_affine_packed_{codec.worker_value}"] = status
         if packed is not None:
             arms.append(packed)
-            if stop_after_first:
+            if stop_after_first and (not callable(stop_after_first) or stop_after_first(packed)):
                 return tuple(arms)
         elif codec.worker_value=="matrix" and status.get("reason")=="AFFINE_PACKED_KEY_BYTES_LIMIT":
-            matrix_key_limit=status["key_bytes"]
+            matrix_key_limit=(status["key_bytes"],status["supported"])
     return tuple(arms)
 
 
@@ -2251,8 +2251,9 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         return reject("AFFINE_PACKED_REQUIRES_BATCH")
     from .affine_coordinates import AffineBudgetExceeded
     from .affine_packed import (certificate, canonical, key_byte_width, native_program_floor,
-                               native_geometry_for_coordinates, NATIVE_PACKED_PROGRAM_LIMIT)
+                               native_geometry_for_coordinates, packed_native_limits)
     try:
+        key_limit,rank_limit,program_limit=packed_native_limits(capabilities)
         if adapter == "matrix-residue":
             # Packed keys need no scalar rank. Ignore cached dense u64 refusals.
             from .matrix_residue import compile_matrix_residue
@@ -2264,17 +2265,18 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         if coordinates is None:
             return reject("NO_NATIVE_AFFINE_HULL_CERTIFICATE")
         width = key_byte_width(coordinates)
-        if width > 24:
-            return reject("AFFINE_PACKED_KEY_BYTES_LIMIT", key_bytes=width, supported=24)
+        if width > key_limit:
+            return reject("AFFINE_PACKED_KEY_BYTES_LIMIT", key_bytes=width, supported=key_limit)
+        if len(coordinates.basis)>rank_limit:
+            return reject("AFFINE_PACKED_RANK_DIGITS_LIMIT",rank_digits=len(coordinates.basis),supported=rank_limit)
         floor = native_program_floor(graph, coordinates)
-        if floor > NATIVE_PACKED_PROGRAM_LIMIT:
+        if program_limit is not None and floor > program_limit:
             return reject("AFFINE_PACKED_PROGRAM_LIMIT", native_program_minimum_bytes=floor,
-                          supported_program_bytes=NATIVE_PACKED_PROGRAM_LIMIT, key_bytes=width)
+                          supported_program_bytes=program_limit, key_bytes=width)
         geometry = native_geometry_for_coordinates(graph, coordinates, bridge=bridge, deadline=deadline)
-        if geometry["native_program_bytes"] > NATIVE_PACKED_PROGRAM_LIMIT:
-            return reject("AFFINE_PACKED_PROGRAM_LIMIT", supported_program_bytes=NATIVE_PACKED_PROGRAM_LIMIT,
+        if program_limit is not None and geometry["native_program_bytes"] > program_limit:
+            return reject("AFFINE_PACKED_PROGRAM_LIMIT", supported_program_bytes=program_limit,
                           key_bytes=width, **geometry)
-        proof = certificate(graph, coordinates, bridge=bridge)
     except AffineBudgetExceeded as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED",
                       **_affine_resource_refusal(error, adapter, capabilities))
@@ -2285,6 +2287,16 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         return reject("AFFINE_RANK_COUNT_UNSUPPORTED")
     if len(ranks) > 1 and (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True):
         return reject("AFFINE_COMPACT_TRANSPORT_UNAVAILABLE")
+    if geometry["native_generator_bytes"] > min(_dense_rank_budgets(ranks)):
+        return reject("AFFINE_PACKED_PROGRAM_DEVICE_MEMORY",key_bytes=width,**geometry)
+    if deadline is not None and monotonic()>=deadline:
+        return reject("AFFINE_COMPILE_DEADLINE",status="ANALYSIS_UNVERIFIED")
+    try:
+        proof=certificate(graph,coordinates,bridge=bridge)
+    except ValueError as error:
+        return reject("AFFINE_PACKED_CERTIFICATE_REFUSED",detail=str(error))
+    if deadline is not None and monotonic()>=deadline:
+        return reject("AFFINE_COMPILE_DEADLINE",status="ANALYSIS_UNVERIFIED")
     workers = WorkerPlan(affine_packed=adapter, affine_packed_expected=proof["program_digest"])
     options = {"shards": 1}
     if len(ranks) > 1:

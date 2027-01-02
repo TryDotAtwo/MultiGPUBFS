@@ -502,6 +502,8 @@ class Cluster:
                                        resolve_traversal_memory, weighted_generation_requested, weighted_interval_action,
                                        traversal_policy_environment, weighted_rotation_max_degree)
         from .native_distribution import native_runtime
+        from .affine_packed import (PACKED_AFFINE_ABI, PACKED_DYNAMIC_PROGRAM_ABI,
+                                   packed_limit_record, intersect_packed_limit_records)
 
         native, env = native_runtime(job["executable"], devices=(self._local_device(),))
         if _PATH_SEGMENTED_NEAREST in env or _PATH_SEGMENTED_WINDOW in env:
@@ -626,6 +628,7 @@ class Cluster:
             "cold_history_limits": cold_history_limits,
             "cold_history_storage": cold_history_storage,
             "tmpfs_history_storage": tmpfs_history_storage,
+            "packed_limits": packed_limit_record(capabilities) if capabilities.get(PACKED_AFFINE_ABI) is True else {},
             "dihedral_modes": capabilities.get("dihedral_frontier_arena_modes", 0) or 0,
             BITMAP_WEIGHTED_ROTATION_MAX_DEGREE: weighted_rotation_max_degree(capabilities),
             BITMAP_WEIGHTED_ROTATION_MULTISET_MAX_DEGREE: weighted_rotation_max_degree(capabilities, multiset=True),
@@ -663,6 +666,9 @@ class Cluster:
                 for peer in peers[1:]:
                     modes &= int(peer.get("dihedral_modes", 0))
             agreement["dihedral_modes"] = modes
+            if PACKED_AFFINE_ABI in features:
+                agreement["packed_limits"] = intersect_packed_limit_records(
+                    [peer.get("packed_limits", {}) for peer in peers], dynamic=PACKED_DYNAMIC_PROGRAM_ABI in features)
             if BITMAP_WEIGHTED_ROTATION_ABI in features:
                 agreement[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE] = min(
                     peer.get(BITMAP_WEIGHTED_ROTATION_MAX_DEGREE, 13) for peer in peers
@@ -746,6 +752,7 @@ class Cluster:
         if not preflight["env_agrees"]:
             raise RuntimeError("CLUSTER_MEMORY_POLICY_ENV_MISMATCH")
         capabilities = dict.fromkeys(preflight["features"], True)
+        capabilities.update(preflight.get("packed_limits", {}))
         if weighted_generation:
             if world != 2 or save_all_states or weighted_interval_action(env) != "mixed":
                 raise ValueError("BITMAP_WEIGHTED_GENERATION_REQUIRES_TWO_RANK_MIXED_PUSH")
