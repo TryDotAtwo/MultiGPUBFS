@@ -16,8 +16,10 @@ from .structural_storage import ProofUnavailable
 class TupleOrbitCertificate:
     sizes: tuple
     inverses: tuple
+    forwards: tuple
     maps: tuple
     conditional_orbit_sizes: tuple
+    direct_split_levels: tuple
     work: int
 
     @property
@@ -76,7 +78,7 @@ class _Algebra:
         return out
 
 
-def compile_tuple_orbit(rows,moves,storage,*,lease,geometry_unit=0,witness_floor=1,receipt=None):
+def compile_tuple_orbit(rows,moves,storage,*,lease,geometry_unit=0,witness_floor=1,receipt=None,optimize_splits=False):
     """Exact deterministic construction under actual-read funding.
 
     A completed prefix transversal establishes a distinct projected
@@ -201,11 +203,76 @@ def compile_tuple_orbit(rows,moves,storage,*,lease,geometry_unit=0,witness_floor
             residue=schreier(inv[level][y],g,trans[level][x])
             sift(residue,level+1)
         counts=[len(t) for t in trans[:len(sizes)]]
-        levels=[]
-        for i,t in enumerate(inv[:len(sizes)]):
+        split_levels=[];cyclic_levels=[]
+        if optimize_splits:
+            # Optional exact regular complement. H is the full next
+            # stabilizer, not only labels fixing the root. A subgroup
+            # K centralizing H and acting regularly on this orbit
+            # gives G_i=K x H and digit-independent residual carries.
+            try:
+                for i,count in enumerate(counts):
+                    if count<=1:continue
+                    next_gens=strong[i+1] if i+1<len(strong) else ()
+                    central=[];chosen=None;cyclic=False
+                    for g in strong[i]:
+                        check();add(1)
+                        block=algebra.maps[g[i]]
+                        if block[0]==0:continue
+                        if any(compose(g,h)!=compose(h,g) for h in next_gens):continue
+                        retain_tuple(g);central.append(g)
+                        x=0;orbit={0};order=0
+                        while True:
+                            add(1);x=block[x];order+=1
+                            if x==0 or x in orbit:break
+                            orbit.add(x)
+                        if x!=0 or order!=count:continue
+                        powers={0:identity};current=identity
+                        for k in range(1,count+1):
+                            current=compose(g,current);point_i=algebra.maps[current[i]][0]
+                            if k<count:
+                                retain_tuple(current);powers[point_i]=current
+                        if current==identity and len(powers)==count:
+                            chosen=powers;cyclic=True;break
+                    if chosen is None:
+                        # Deterministic greedy regular-subgroup search.
+                        # A collision of two different actual actions
+                        # at a root refutes regularity of that trial.
+                        # Reject the trial, not all possible complements.
+                        accepted=[]
+                        for g in central:
+                            trial=tuple(accepted)+(g,);reps={0:identity};todo=[0];valid=True
+                            for x in todo:
+                                check()
+                                for h in trial:
+                                    add(1);y=algebra.maps[h[i]][x]
+                                    candidate=compose(h,reps[x]);old=reps.get(y)
+                                    if old is None:
+                                        retain_tuple(candidate);storage.retain(getsizeof(y)+3*storage.pointer)
+                                        reps[y]=candidate;todo.append(y)
+                                    elif old!=candidate:
+                                        valid=False;break
+                                if not valid:break
+                            if not valid:continue
+                            accepted.append(g);storage.refresh()
+                            if len(reps)==count:chosen=reps;break
+                    if chosen is not None:
+                        rev={x:inverse(t) for x,t in chosen.items()}
+                        for t in rev.values():retain_tuple(t)
+                        trans[i]=chosen;inv[i]=rev;split_levels.append(i)
+                        if cyclic:cyclic_levels.append(i)
+                        storage.refresh()
+            except (ProofUnavailable,MemoryError):
+                pass # The original exact certificate remains valid.
+        levels=[];forwards=[]
+        for i,(t,fwd) in enumerate(zip(inv[:len(sizes)],trans[:len(sizes)])):
+            # Keep the exact forward and inverse transversal suffixes
+            # for a lossless mixed-radix tuple code. Their original
+            # current-root images are the dictionary keys.
+            storage.retain(sum(2*storage.tuple_bytes(len(sizes)-i-1)+6*storage.pointer for _ in t))
             levels.append({x:u[i+1:] for x,u in t.items()})
+            forwards.append({x:u[i+1:] for x,u in fwd.items()})
         status="CERTIFIED"
-        return TupleOrbitCertificate(sizes,tuple(levels),tuple(algebra.maps),tuple(counts),work)
+        return TupleOrbitCertificate(sizes,tuple(levels),tuple(forwards),tuple(algebra.maps),tuple(counts),tuple(split_levels),work)
     except (ProofUnavailable,MemoryError):return None
     finally:
         if receipt is not None:
@@ -217,4 +284,6 @@ def compile_tuple_orbit(rows,moves,storage,*,lease,geometry_unit=0,witness_floor
                            strong_generators=locals().get("strong_count",0),
                            schreier_edges=locals().get("edge_count",0),
                            faithful_base_size=len(locals().get("base",())),
-                           discovered_root_orbits=tuple(len(t) for t in locals().get("trans",())[:len(sizes)]))
+                           discovered_root_orbits=tuple(len(t) for t in locals().get("trans",())[:len(sizes)]),
+                           direct_split_levels=tuple(locals().get("split_levels",())),
+                           cyclic_direct_split_levels=tuple(locals().get("cyclic_levels",())))

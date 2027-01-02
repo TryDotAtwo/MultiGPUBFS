@@ -117,3 +117,86 @@ def test_faithful_base_extends_beyond_tuple_roots():
     assert p is not None and p.cardinality==9
     assert receipt["faithful_base_size"]>len(rows)
     assert all(p.contains(t) for t in product(range(3),repeat=2))
+
+
+def test_schreier_digits_rank_and_original_label_carry():
+    from multigpubfs.schreier_digits import SchreierDigits,DigitCarries
+    cases=[]
+    rows=tuple(tuple((i,) for i in range(4)) for _ in range(3))
+    inc=((1,1,0),(1,0,1),(0,1,1),(2,0,0),(0,2,0),(0,0,2))
+    cases.append((rows,tuple(tuple(tuple((x+a)%4 for x in range(4)) for a in d) for d in inc)))
+    rows=tuple(tuple((i,) for i in range(3)) for _ in range(2));I=(0,1,2);a=(1,0,2);b=(1,2,0)
+    cases.append((rows,((a,I),(b,I),(I,a),(I,b))))
+    for rows,moves in cases:
+        p=compile_tuple_orbit(rows,moves,ProofStorage(None),lease=10**6)
+        c=SchreierDigits.from_certificate(p);d=DigitCarries(c,moves,ProofStorage(None),lambda n:None)
+        seen=set()
+        for rank in range(c.domain):
+            q=c.unrank(rank);x=c.decode(q)
+            assert c.rank(q)==rank and c.encode(x)==q
+            assert x not in seen;seen.add(x)
+            for label,m in enumerate(moves):
+                y=tuple(v[s] for v,s in zip(m,x))
+                assert c.decode(d.successor(q,d.labels[label]))==y
+        assert len(seen)==p.cardinality
+
+
+def test_regular_nonabelian_split_of_overlapping_physical_coordinates():
+    from itertools import permutations
+    from multigpubfs.schreier_digits import SchreierDigits,compile_digit_blocks
+    S=tuple(permutations(range(3)));index={p:i for i,p in enumerate(S)}
+    a=tuple(index[tuple((1,0,2)[v] for v in p)] for p in S)
+    b=tuple(index[tuple((1,2,0)[v] for v in p)] for p in S)
+    pairs=((0,1),(1,2),(2,0));states=tuple(product(range(6),repeat=2));ids={x:i for i,x in enumerate(states)}
+    rows=tuple(tuple((i,) for i in range(len(states))) for _ in pairs)
+    moves=[]
+    for f in range(3):
+        for m in (a,b):
+            moves.append(tuple(tuple(ids[tuple(m[v] if k==f else v for k,v in zip(pair,t))]
+                                     for t in states) for pair in pairs))
+    moves=tuple(moves);r={}
+    p=compile_tuple_orbit(rows,moves,ProofStorage(None),lease=10**6,receipt=r,optimize_splits=True)
+    c=SchreierDigits.from_certificate(p)
+    assert c.radix==(36,6,1) and p.cardinality==216
+    assert r["direct_split_levels"]==(0,1)
+    assert not r["cyclic_direct_split_levels"]
+    q=compile_digit_blocks(c,moves,ProofStorage(None),lease=10**6)
+    assert q is not None and tuple(map(len,q.rows))==(36,6)
+    for x in product(*(range(len(s)) for s in q.rows)):
+        physical=q.decode(x);assert q.encode(physical)==x
+        for g,m in enumerate(moves):
+            y=tuple(table[v] for table,v in zip(m,physical))
+            assert q.decode(tuple(table[v] for table,v in zip(q.moves[g],x)))==y
+
+
+def test_native_onehot_schreier_graph_preserves_physical_layers_and_labels():
+    from itertools import permutations
+    from multigpubfs import GraphDefinition
+    from multigpubfs.schreier_digits import compile_schreier_product_graph
+    S=tuple(permutations(range(3)));index={p:i for i,p in enumerate(S)}
+    a=tuple(index[tuple((1,0,2)[v] for v in p)] for p in S);b=tuple(index[tuple((1,2,0)[v] for v in p)] for p in S)
+    pairs=((0,1),(1,2),(2,0));states=tuple(product(range(6),repeat=2));ids={x:i for i,x in enumerate(states)}
+    moves=[]
+    for f in range(3):
+        for m in (a,b):moves.append(tuple(tuple(ids[tuple(m[v] if k==f else v for k,v in zip(pair,t))]
+                                          for t in states) for pair in pairs))
+    moves.append(moves[0]);moves.append((tuple(range(36)),)*3)
+    dim=108;matrices=[]
+    for move in moves:
+        M=[0]*(dim*dim)
+        for f,m in enumerate(move):
+            for i,j in enumerate(m):M[(f*36+j)*dim+f*36+i]=1
+        matrices.append((M,2))
+    g=GraphDefinition.matrix(dim,1,matrices,([1]+[0]*35)*3)
+    p=compile_schreier_product_graph(g,ProofStorage(None))
+    assert p is not None and p.graph.state_elements==42
+    assert p.hull_size==216 and p.graph.generator_count==g.generator_count
+    assert p.graph.action["generators"][0]==p.graph.action["generators"][6]
+    assert p.graph.action["generators"][7]==list(range(42))
+    assert p.encode(g.start)==p.graph.start and p.decode(p.graph.start)==g.start
+    original=g.exact_layers(216);reduced=p.graph.exact_layers(216)
+    assert [len(s) for s in original]==[len(s) for s in reduced]
+    for a,b in zip(original,reduced):
+        assert set(map(tuple,a))==set(tuple(p.decode(x)) for x in b)
+        for x in b:assert p.encode(p.decode(x))==list(x)
+    assert compile_schreier_product_graph(g,ProofStorage(None),maximum_elements=41) is None
