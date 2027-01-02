@@ -669,6 +669,119 @@ mod tests{
         assert_eq!(proof.bound(),Some(1));assert!(required<8192);
     }
     #[test]
+    fn ideal_return_certificate_ignores_annihilated_raw_coefficients(){
+        use crate::permutation_bitmap::PackedAffine;
+        let q=60;let n=7;
+        let identity=||(0..n*n).map(|k|i64::from(k/n==k%n)).collect::<Vec<_>>();
+        let mut matrices=Vec::new();
+        let mut a=identity();a[0]=3;a[n-1]=30;matrices.push(a);
+        let mut a=identity();a[2*n-1]=20;matrices.push(a);
+        let mut a=identity();a[1]=3;a[2*n-1]=40;matrices.push(a);
+        let mut a=identity();a[0]=3;a[1]=3;matrices.push(a);
+        for i in 2..n-1{let mut a=identity();a[i*n+n-1]=30;matrices.push(a);}
+        let mut root=vec![0;n];root[n-1]=1;
+        let graph=matrix_graph(q,n as u32,matrices.clone(),root.clone());
+        for sparse_rows in [false,true]{
+            let codec=PackedAffine::compile_layout_with_headroom_for_test(&graph,"matrix-rooted-ideal",false,sparse_rows,u64::MAX).unwrap();
+            let old=PackedAffine::compile_layout_with_headroom_for_test(&graph,"matrix-rooted-sparse",false,sparse_rows,u64::MAX).unwrap();
+            assert!(codec.key_bytes<old.key_bytes);
+            let mut proof=ReturnVerifier::PackedPending;
+            let required=packed_preparation_bytes(&codec).unwrap();
+            assert_eq!(proof.prepare_packed(&codec,required,&||true),required);
+            assert_eq!(proof.bound(),Some(1));
+            assert!(proof.matrix_surjective());
+            let mut want=vec![Some(1);matrices.len()];want[3]=Some(0);
+            assert!(matches!(proof,ReturnVerifier::PackedSparse(ref b) if b==&want));
+            let layers=graph.exact_layers(100).unwrap();
+            assert_eq!(layers.iter().map(Vec::len).sum::<usize>(),6*16);
+            assert_edges(&graph,1);
+            let mut history=std::collections::HashMap::from([(graph.start.clone(),0usize)]);
+            let mut frontier=vec![graph.start.clone()];let mut retired=0;
+            for(d,layer)in layers.iter().enumerate(){
+                assert_eq!(frontier.iter().collect::<HashSet<_>>(),layer.iter().collect::<HashSet<_>>());
+                let before=history.len();history.retain(|_,birth|*birth>=d.saturating_sub(1));retired+=before-history.len();
+                let mut next=Vec::new();
+                for x in frontier{for g in 0..matrices.len(){let y=graph.successor(&x,g).unwrap();
+                    if let std::collections::hash_map::Entry::Vacant(e)=history.entry(y.clone()){e.insert(d+1);next.push(y);}
+                }}
+                frontier=next;
+            }
+            assert!(frontier.is_empty()&&retired>0);
+            // Every claimed short return is a real labeled word at every
+            // physical state, not merely a root-distance inequality.
+            for x in layers.iter().flatten(){
+                for (g,&bound) in want.iter().enumerate(){
+                    let y=graph.successor(x,g).unwrap();
+                    if bound==Some(0){assert_eq!(&y,x);}
+                    else{assert!((0..matrices.len()).any(|h|graph.successor(&y,h).unwrap()==*x));}
+                }
+            }
+            // Add a map that is genuinely singular on the admitted ideal.
+            let mut a=identity();a[0]=0;
+            let mut singular_maps=matrices.clone();singular_maps.push(a);
+            let singular=matrix_graph(q,n as u32,singular_maps,root.clone());
+            let codec=PackedAffine::compile_layout_with_headroom_for_test(&singular,"matrix-rooted-ideal",false,sparse_rows,u64::MAX).unwrap();
+            let mut proof=ReturnVerifier::PackedPending;
+            assert!(proof.prepare_packed(&codec,usize::MAX,&||true)>0);
+            assert_eq!(proof.bound(),None);
+            assert!(!proof.matrix_surjective());
+        }
+    }
+
+    #[test]
+    fn ideal_return_randomized_certificates_and_exact_retirement(){
+        use crate::permutation_bitmap::PackedAffine;
+        let mut seed=127u64;
+        let mut rand=|q:u32|{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);((seed>>32)%u64::from(q)) as i64};
+        let mut completed=0;let mut unresolved=0;let mut retired=0;
+        for q in [18u32,24,30,60]{
+            for case in 0..24{
+                let n=3;let ds=[q/2,q/3];
+                let mut matrices=Vec::new();
+                // All affine maps preserve the product (orders 2,3);
+                // arbitrary raw representatives need not preserve bijectivity
+                // on the ambient ring. The first two labels force both ideals.
+                matrices.push(vec![1,0,i64::from(ds[0]),0,1,0,0,0,1]);
+                matrices.push(vec![1,0,0,0,1,i64::from(ds[1]),0,0,1]);
+                for _ in 0..3{
+                    let mut a=vec![0;9];a[8]=1;
+                    for i in 0..2{
+                        for j in 0..2{
+                            let admissible=(0..q).filter(|&v|(u64::from(v)*u64::from(ds[j]))%u64::from(ds[i])==0).collect::<Vec<_>>();
+                            let mut v=admissible[rand(admissible.len() as u32) as usize];
+                            if i==j&&case%2==0{v=(1+(q/ds[j])*(rand(ds[j]) as u32))%q;}
+                            a[i*n+j]=i64::from(v);
+                        }
+                        a[i*n+2]=i64::from(ds[i])*rand(q/ds[i]);
+                    }
+                    matrices.push(a);
+                }
+                let graph=matrix_graph(q,3,matrices,vec![0,0,1]);
+                let codec=PackedAffine::compile_layout_with_headroom_for_test(&graph,"matrix-rooted-ideal",false,false,u64::MAX).unwrap();
+                let mut proof=ReturnVerifier::PackedPending;
+                assert!(proof.prepare_packed(&codec,usize::MAX,&||true)>0);
+                let Some(radius)=proof.bound()else{unresolved+=1;continue;};
+                completed+=1;assert_edges(&graph,radius);
+                let exact=graph.exact_layers(100).unwrap();
+                let mut frontier=vec![graph.start.clone()];
+                let mut history=std::collections::HashMap::from([(graph.start.clone(),0u64)]);
+                for(depth,layer)in exact.into_iter().enumerate(){
+                    let d=depth as u64;
+                    assert_eq!(frontier.iter().cloned().collect::<HashSet<_>>(),layer.into_iter().collect::<HashSet<_>>());
+                    let before=history.len();history.retain(|_,birth|*birth>=d.saturating_sub(radius));retired+=before-history.len();
+                    let mut next=Vec::new();
+                    for x in &frontier{for i in 0..graph.generator_count(){let y=graph.successor(x,i).unwrap();
+                        if let std::collections::hash_map::Entry::Vacant(e)=history.entry(y.clone()){e.insert(d+1);next.push(y);}
+                    }}
+                    frontier=next;
+                }
+                assert!(frontier.is_empty());
+            }
+        }
+        eprintln!("restricted return controls: completed={completed}, unresolved={unresolved}, retired={retired}");
+        assert!(completed>0&&unresolved>0);
+    }
+    #[test]
     fn sparse_return_arbitrary_small_ring_controls(){
         let mut seed=41u64;
         let mut rand=|q:u32|{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);((seed>>32)%u64::from(q)) as i64};
