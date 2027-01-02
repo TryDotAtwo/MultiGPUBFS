@@ -1551,7 +1551,10 @@ def _observed_allocation(request, native_result, world):
                         or not any(actual) and (stats[0] or stats[2] or stats[3]))):
                 raise RuntimeError("TERNARY_OWNED_SPARSE_RECEIPT")
             sizes=native_result.get("layers")
-            if stats is not None and sizes and sum(stats[:2])!=len(sizes)-1:
+            mixed=sparse.get("mixed_layers",0)
+            if (type(mixed) is not int or mixed<0 or
+                    stats is None and mixed or stats is not None and mixed>min(stats[:2]) or
+                    stats is not None and sizes and sum(stats[:2])-mixed!=len(sizes)-1):
                 raise RuntimeError("TERNARY_SPARSE_LAYER_RECEIPT")
             for rank,entries in enumerate(actual):
                 if entries:
@@ -1773,6 +1776,8 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
             stats=sparse["statistics"] or [None]*6
             report["ternary_sparse"]=dict(push_layers=stats[0],pull_layers=stats[1],
                 rebuilt_lists=stats[2],overflow_layers=stats[3],push_edges=stats[4],pull_neutral=stats[5])
+            if "mixed_layers" in sparse:
+                report["ternary_sparse"]["mixed_layers"]=sparse["mixed_layers"]
             if "requested_entries_by_rank" in sparse:
                 report["ternary_sparse"].update(requested_entries_by_rank=sparse["requested_entries_by_rank"],
                     actual_entries_by_rank=sparse["actual_entries_by_rank"])

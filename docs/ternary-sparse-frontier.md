@@ -121,3 +121,61 @@ These are CPU work-count controls, not GPU execution and not an
 assumption of uniform owner occupancy in a larger M2. The ordinary
 local selector automatically offers only the borrowed scratch from
 actual capacities, with the base ternary proof and topology intact.
+
+## Independent destination-owner mode
+
+A cache overflow no longer invalidates other owners' complete lists. At a
+layer boundary, form the set S of nonempty physical owner intervals whose
+actual previous and current lists fit the allocated ring. For owners in S
+without a complete cache, rebuild exactly those two lists from the local
+arena, but only if the joint push screen passes. Let D_r be the actual
+number of vertex IDs in owner r, p_r and f_r its previous and current
+counts, and k the actual number of distinct nonidentity labels. Enable
+push on S when
+
+    k * sum_r f_r < sum_{r in S} (D_r - p_r - f_r).
+
+The left side is a **shared** worst-case count of edge generations; it must
+not be charged once per destination. This is a rank-work screen, not an
+end-to-end time estimate. It does not price contention, peer traffic,
+list rebuilding, scan-only sources, or kernel synchronization. The
+low-bit capacity backend remains a fallback, not a proven fastest path.
+
+Every current source participates, using its complete current list if
+available and otherwise enumerating current-colored trits from its own
+packed words. Rank decoding applies only to actual current vertices in
+that scan. Remote CAS and target counting/append touch only owners in S;
+every source sees one immutable metadata table (a source without local
+scratch borrows a peer-accessible copy). After synchronizing every
+generation, clear only the witnessed old previous IDs in S. On the
+complement use ordinary pull, which reads only the unchanged current
+predicate. The target sets are disjoint, hence the resulting next layer
+is precisely N(F) minus the previous/current layers. The proof does not
+depend on owner sizes or frontier distribution. No additional arena,
+ring, metadata allocation, or change in ownership is required; zero
+scratch is legal for scan-only source owners. If an actual scan launch
+shape is unavailable, fall back to pure pull before modifying the arena.
+Direct-only peer topology still uses serialized pull.
+
+Only the overflowing push owner loses its list validity. A pull owner
+can recover its lists later using its own actual counts. The new optional native mixed ABI adds a seventh counter for the exact
+overlap. In this receipt push_layers and pull_layers count layers with at
+least one owner in the corresponding mode and therefore can overlap;
+pull_neutral counts only neutral vertices of pull-owned intervals,
+push_edges counts all generated labels once per source (including
+those discarded by target routing), and rebuilt_lists/overflow_layers
+count layers in which at least one owner rebuilt/overflowed. The older ABIs
+retain mutually exclusive modes and six counters; Python validates the
+new overlap before accepting the receipt.
+
+Independent CPU reference: 3,160 random graph/partition/capacity cases,
+including empty owner intervals and zero scratch, matched every exact
+BFS layer (628 mixed layers, 495 nonempty scan-only source uses, 397
+overflow layers). On the complete M2(8,2) graph with deliberately unequal
+ring capacities including a zero-capacity owner, 2/3/5 contiguous word
+owners had old all-owner pull-neutral counts 463728/483875/483875,
+versus mixed 306623/232460/158106. Mixed generated
+13542/34536/40572 push edges (separate work), and used 16/22/23 mixed
+layers. These are exact CPU-reference work counts, not GPU timings or
+large-M2 layer-distribution measurements. Native CUDA compilation is
+separate from physical execution.

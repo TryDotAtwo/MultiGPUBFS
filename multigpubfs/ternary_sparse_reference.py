@@ -170,3 +170,85 @@ def sparse_ternary_owned_layers(neighbors,root,owner,capacities,*,degree):
         assert not next_set&seen
         seen|=next_set;layers.append(next_set)
         previous_count,current_count=current_count,following;color=old_previous
+
+def sparse_ternary_mixed_layers(neighbors,root,owner,capacities,*,degree):
+    """Owner-local push/pull and independent list validity reference.
+
+    Ring content is modeled as disjoint immutable previous/current and
+    bounded next lists; scan-only source membership is read from colors.
+    """
+    n=len(neighbors);world=len(capacities)
+    if (len(owner)!=n or not 0<=root<n or not world or any(c<0 for c in capacities)
+            or any(not 0<=r<world for r in owner) or degree<=0
+            or any(u not in neighbors[v] for u,adj in enumerate(neighbors) for v in adj)):
+        raise ValueError("invalid owned domain")
+    owners=[[v for v,r in enumerate(owner) if r==i] for i in range(world)]
+    colors=[0]*n;colors[root]=1;color=1
+    prev=[0]*world;cur=[0]*world;cur[owner[root]]=1
+    previous_lists=[[] for _ in range(world)];current_lists=[[] for _ in range(world)]
+    valid=[cur[r]<=capacities[r] for r in range(world)]
+    if valid[owner[root]]:current_lists[owner[root]]=[root]
+    out=[{root}];seen={root};stats=SparseStats()
+    mixed=scan_sources=0
+    while True:
+        previous=3-color;following=[0]*world
+        neutral=[len(owners[r])-prev[r]-cur[r] for r in range(world)]
+        eligible={r for r in range(world) if owners[r] and prev[r]+cur[r]<=capacities[r]}
+        push=eligible if any(capacities) and degree*sum(cur)<sum(neutral[r] for r in eligible) else set()
+        rebuilt=False
+        for r in push:
+            if not valid[r]:
+                previous_lists[r]=[v for v in owners[r] if colors[v]==previous]
+                current_lists[r]=[v for v in owners[r] if colors[v]==color]
+                assert len(previous_lists[r])==prev[r] and len(current_lists[r])==cur[r]
+                valid[r]=True;rebuilt=True
+        stats.rebuilt_lists+=rebuilt
+        new=[[] for _ in range(world)]
+        if push:
+            stats.push_layers+=1
+            if any(owners[r] for r in range(world) if r not in push):mixed+=1
+            for r in range(world):
+                sources=current_lists[r] if valid[r] else [v for v in owners[r] if colors[v]==color]
+                assert len(sources)==cur[r]
+                scan_sources+=bool(cur[r] and not valid[r])
+                for v in sources:
+                    assert colors[v]==color
+                    for u in neighbors[v]:
+                        stats.push_edges+=1
+                        dst=owner[u]
+                        if dst not in push or colors[u]:continue
+                        colors[u]=previous
+                        if following[dst]<capacities[dst]-prev[dst]-cur[dst]:new[dst].append(u)
+                        following[dst]+=1
+            overflow=False
+            for r in push:
+                for v in previous_lists[r]:
+                    assert colors[v]==previous
+                    colors[v]=0
+                valid[r]=following[r]<=capacities[r]-prev[r]-cur[r]
+                overflow|=not valid[r]
+            stats.overflow_layers+=overflow
+        pull=[r for r in range(world) if owners[r] and r not in push]
+        if pull:
+            stats.pull_layers+=1
+            for r in pull:
+                for v in owners[r]:
+                    if colors[v]==color:continue
+                    if colors[v]==previous:colors[v]=0
+                    else:
+                        stats.pull_neutral+=1
+                        if any(colors[u]==color for u in neighbors[v]):
+                            colors[v]=previous;following[r]+=1
+                valid[r]=not(cur[r] or following[r])
+        next_set={v for v,c in enumerate(colors) if c==previous}
+        actual=[0]*world
+        for v in next_set:actual[owner[v]]+=1
+        assert actual==following
+        if not next_set:return out,stats,mixed,scan_sources
+        assert not seen&next_set
+        seen|=next_set;out.append(next_set)
+        for r in range(world):
+            if valid[r]:
+                previous_lists[r]=current_lists[r] if cur[r] else []
+                current_lists[r]=new[r]
+        prev,cur=cur,following;color=previous

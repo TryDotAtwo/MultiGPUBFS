@@ -103,6 +103,16 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             function=hy_function
             hybrid_types=[u64,u64,ct.POINTER(u64),ct.POINTER(u64)]
             hybrid_args=[requested,request["ternary_sparse_headroom"],ct.byref(actual),statistics]
+    mixed=False
+    if ternary and requested_owned and hybrid_args:
+        mixed_marker=getattr(library,prefix+"_mixed_v1",None)
+        mixed_function=getattr(library,prefix+"_traverse_mixed_v1",None)
+        if mixed_marker is not None and mixed_function is not None and mixed_marker()==7:
+            mixed=True;function=mixed_function;statistics=(u64*7)()
+            hybrid_types=[ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),
+                          u32,ct.POINTER(u32),ct.POINTER(u32)]
+            hybrid_args=[(u64*world)(*requested_owned),(u64*world)(*request["ternary_sparse_headroom_by_rank"]),
+                         actual_owned,statistics,int(dihedral),ct.byref(peer_mode),ct.byref(actual_local)]
     function.argtypes=[u32,*token_types,ct.POINTER(u32),u32,ct.POINTER(u32),u32,ct.POINTER(u64),
                        ct.POINTER(u64),u32,ct.POINTER(u64),ct.POINTER(u64),u32,
                        ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64),*hybrid_types]
@@ -125,7 +135,8 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     sparse=None
     if ternary and requested_owned:
         sparse=dict(requested_entries_by_rank=list(requested_owned),actual_entries_by_rank=list(actual_owned),
-                    statistics=list(statistics) if hybrid_args else None)
+                    statistics=list(statistics[:6]) if hybrid_args else None)
+        if mixed:sparse["mixed_layers"]=statistics[6]
     elif ternary and requested:
         # The old exact ABI remains usable if the library changed after
         # discovery. Do not invent counters that it did not return.

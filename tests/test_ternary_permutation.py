@@ -216,6 +216,53 @@ def test_owned_sparse_receipt_charges_real_metadata_on_each_admitted_rank():
     with pytest.raises(RuntimeError,match="TERNARY_OWNED_SPARSE_RECEIPT"):
         _topspin._observed_allocation(req,invalid,2)
 
+def test_mixed_receipt_overlap_and_actual_dynamic_dispatch():
+    import ctypes as ct
+    from types import SimpleNamespace
+    import pytest
+    from multigpubfs import GraphDefinition,_topspin
+    from multigpubfs.graded_permutation_native import native_call
+    from multigpubfs.ternary_permutation import TernaryPermutation
+    g=GraphDefinition.permutation([[1,0,2,3,4],[0,2,1,3,4],[0,1,3,2,4],[0,1,2,4,3]],list(range(5)))
+    proof=TernaryPermutation.compile(g)
+    plan=proof.estimate([dict(free_bytes=1<<30)]*2,[[True,True],[True,True]],terminal_capacity=4096,context_guard=64<<20)
+    req=dict(ternary_permutation=True,graded_plan=plan,owner_word_ends=plan["owner_word_ends"],
+             rank_domain=proof.domain,ternary_sparse_entries_by_rank=[4,5],
+             ternary_sparse_id_bytes=4,ternary_sparse_metadata_bytes=56,
+             ternary_sparse_headroom_by_rank=[0,0],devices=[0,1],n=5,
+             start_tokens=list(range(5)),rotation_moves=g.action["generators"])
+    base=list(plan["allocation_bytes"]);scratch=3*4+16+56*2
+    sparse=dict(requested_entries_by_rank=[4,5],actual_entries_by_rank=[3,0],
+                statistics=[1,1,0,1,4,25],mixed_layers=1)
+    result=dict(ternary_permutation=True,frontier_peak_bytes=4*proof.words+scratch,layers=[1,2],
+                allocated_bytes=[base[0]+scratch,base[1]],ternary_sparse=sparse)
+    assert _topspin._observed_allocation(req,result,2)["scratch_bytes_by_rank"]==[scratch,0]
+    for wrong in (0,2,-1,True):
+        with pytest.raises(RuntimeError,match="TERNARY_SPARSE_LAYER_RECEIPT"):
+            _topspin._observed_allocation(req,dict(result,ternary_sparse=dict(sparse,mixed_layers=wrong)),2)
+    def old(*a):
+        assert len(a[-1])==6
+        a[-2][0]=3;a[-1][0]=1
+        return 0
+    def mixed(*a):
+        assert len(a[-4])==7 and a[-3]==0
+        a[-5][0]=3
+        for i,v in enumerate([1,1,0,1,4,25,1]):a[-4][i]=v
+        ct.cast(a[-2],ct.POINTER(ct.c_uint32))[0]=2
+        return 0
+    library=SimpleNamespace(mgbfs_ternary_permutation_pull_v1=lambda:1,
+        mgbfs_ternary_permutation_traverse_v1=old,
+        mgbfs_ternary_permutation_owned_hybrid_v1=lambda:56,
+        mgbfs_ternary_permutation_traverse_owned_hybrid_v1=old,
+        mgbfs_ternary_permutation_mixed_v1=lambda:7,
+        mgbfs_ternary_permutation_traverse_mixed_v1=mixed)
+    out=native_call(req,library,_topspin._Result,_topspin._Cancel,8,8)
+    assert out["ternary_sparse"]==sparse and out["ternary_peer_mode"]==2
+    library.mgbfs_ternary_permutation_mixed_v1=lambda:6
+    out=native_call(req,library,_topspin._Result,_topspin._Cancel,8,8)
+    assert "mixed_layers" not in out["ternary_sparse"]
+    assert out["ternary_sparse"]["statistics"]==[1,0,0,0,0,0]
+
 def test_serial_peer_capacity_without_native_atomic_links(monkeypatch):
     from multigpubfs import _topspin
     path=Path(__file__).parents[1]/"benchmarks/preset-capacity/rapaport_auto.py"
