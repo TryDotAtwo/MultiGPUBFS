@@ -322,13 +322,13 @@ def compile_rolling_returns(grade,labels,history_limit,check=lambda:None):
     return cert if cert.history>1 and cert.history<=history_limit else None
 
 
-def rolling_history_limit(grade,aggregate_word_capacity):
+def rolling_history_limit(grade,aggregate_word_capacity,*,allow_one=False):
     """Maximum representable J from actual total word capacity, before
     topology/owner cuts. No search if even a radix-3 arena cannot fit."""
     if aggregate_word_capacity<=0:return 0
     width=(grade.class_size+aggregate_word_capacity-1)//aggregate_word_capacity
-    if width>20:return 0
-    lo,hi=3,2**32-1
+    if width>(32 if allow_one else 20):return 0
+    lo,hi=(2 if allow_one else 3),2**32-1
     while lo<hi:
         mid=(lo+hi+1)//2
         if mid**width<=2**32:lo=mid
@@ -337,11 +337,12 @@ def rolling_history_limit(grade,aggregate_word_capacity):
 
 
 @optional_proof
-def packed_grade(proof,deadline=None,*,rolling_limit=None):
+def packed_grade(proof,deadline=None,*,rolling_limit=None,positive_limit=None):
     """Reuse the verified rooted packed certificate, not a graph-family tag."""
     from .affine_packed import validate_certificate
     def check():
         if deadline is not None and monotonic()>=deadline:raise ProofUnavailable("CYCLIC_GRADE_DEADLINE")
+    if deadline is not None:check.remaining_seconds=lambda:deadline-monotonic()
     if not isinstance(proof,dict) or proof.get("schema") not in (1,2,3,4,5) or not validate_certificate(proof):
         return None
     q,r=proof["prime"],proof["rank_digits"]
@@ -378,7 +379,14 @@ def packed_grade(proof,deadline=None,*,rolling_limit=None):
     if grade is None:return None
     short=compile_short_returns(grade,labels,check)
     if short is not None:return short
-    return compile_rolling_returns(grade,labels,rolling_limit(grade),check) if rolling_limit is not None else None
+    rolling=compile_rolling_returns(grade,labels,rolling_limit(grade),check) if rolling_limit is not None else None
+    if rolling is not None:return rolling
+    if positive_limit is not None and deadline is not None:
+        # Only buy this search when the inexpensive positive-power arm
+        # could not establish a capacity-admitting inverse witness.
+        from .affine_positive_returns import compile_positive_returns
+        return compile_positive_returns(grade,labels,positive_limit(grade),check)
+    return None
 
 def native_payload(cert,proof):
     """Compact nonfixed digits, retain the exact physical decoder."""
@@ -389,7 +397,12 @@ def native_payload(cert,proof):
     index={label:i for i,label in enumerate(g.labels)}
     witnesses=[]
     rolling=cert.history>1
+    positive=any(w[0]=="word" and len(w[1])>1 for w in cert.witnesses)
     for witness in cert.witnesses:
+        if positive:
+            if witness[0]!="word":return None
+            witnesses.extend((len(witness[1]),*(index[k] for k in witness[1])))
+            continue
         if witness[0]=="power":
             if rolling:witnesses.extend((0,witness[2]))
             else:witnesses.append(2**32-1)
@@ -414,6 +427,6 @@ def native_payload(cert,proof):
     return dict(affine_modulus=q,affine_period=g.period,
                 affine_divisors=tuple(g.divisors[i] for i in active),
                 affine_coefficients=tuple(g.coefficients[i] for i in active),
-                affine_witnesses=tuple(witnesses),affine_origin=origin,
+                affine_witnesses=tuple(witnesses),affine_word_witnesses=positive,affine_origin=origin,
                 affine_decoder=decoder,rotation_moves=moves,n=n,
                 affine_grade_program_digest=proof["program_digest"])

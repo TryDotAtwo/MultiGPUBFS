@@ -9,11 +9,17 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     affine=bool(request.get("graded_affine"))
     lifted=bool(request.get("lifted_tuple_grade"))
     rolling=bool(request.get("rolling_graded"))
+    word_stream=bool(affine and rolling and request.get("affine_word_witnesses"))
     prefix="mgbfs_lifted_tuple_grade" if lifted else "mgbfs_rolling_graded_affine" if rolling and affine else "mgbfs_rolling_graded_permutation" if rolling else "mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
     mark_fn=getattr(library,prefix+"_pull_v1",None)
     function=getattr(library,prefix+"_traverse_v1",None)
     if mark_fn is None or function is None or mark_fn()!=1:
         return {"unavailable":"LOW_BIT_PERMUTATION_ABI_UNAVAILABLE"}
+    if word_stream:
+        marker=getattr(library,prefix+"_word_v1",None)
+        function=getattr(library,prefix+"_traverse_word_v1",None)
+        if marker is None or function is None or marker()!=1:
+            return {"unavailable":"POSITIVE_RETURN_WORD_ABI_UNAVAILABLE"}
     u32,u64=ct.c_uint32,ct.c_uint64
     if request.get("probe_ternary_peers") or request.get("probe_ternary_modes"):
         modes=bool(request.get("probe_ternary_modes"))
@@ -220,8 +226,8 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     graded_costs=None
     rolling_sparse=False
     if rolling and not lifted and graded_request and not bounded:
-        marker=getattr(library,prefix+"_rolling_push_v1",None)
-        arm=getattr(library,prefix+"_traverse_rolling_push_v1",None)
+        marker=getattr(library,prefix+("_word_push_v1" if word_stream else "_rolling_push_v1"),None)
+        arm=getattr(library,prefix+("_traverse_word_push_v1" if word_stream else "_traverse_rolling_push_v1"),None)
         if marker is not None and arm is not None and marker()==request["graded_push_compact_metadata_bytes"]:
             if __package__:
                 from .graded_layer_cost import FIELDS as graded_cost_fields
@@ -263,7 +269,9 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u64 if rolling else u32)]
         initial_args=[request["affine_modulus"],request["affine_period"],n,
             (u32*n)(*request["affine_divisors"]),(u32*n)(*request["affine_coefficients"]),
-            moves,len(rows),((u64*(2*len(rows))) if rolling else (u32*len(rows)))(*request["affine_witnesses"])]
+            moves,len(rows),((u64*len(request["affine_witnesses"])) if word_stream else (u64*(2*len(rows))) if rolling else (u32*len(rows)))(*request["affine_witnesses"])]
+        if word_stream:
+            initial_types.append(u64);initial_args.append(len(request["affine_witnesses"]))
     else:
         initial_types=[u32,*token_types,ct.POINTER(u32),u32];initial_args=[n,*token_args,moves,len(rows)]
     function.argtypes=[*initial_types,ct.POINTER(u32),u32,ct.POINTER(u64),
@@ -284,7 +292,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     if code:
         message=error.value.decode(errors="replace")
         if ("out of memory" in message.lower() or "peer access" in message.lower() or "peer atomics" in message.lower() or
-                message.startswith(("lifted return proof deferred","cudaDeviceEnablePeerAccess","graded pull warp geometry","ternary pull warp geometry"))):
+                message.startswith(("lifted return proof deferred","rolling affine return proof deferred","cudaDeviceEnablePeerAccess","graded pull warp geometry","ternary pull warp geometry"))):
             return {"unavailable":message}
         raise RuntimeError(f"GRADED_PERMUTATION_NATIVE_FAILURE {code}: {message}")
     if result.layer_count>len(layers):raise RuntimeError("GRADED_PERMUTATION_INVALID_LAYER_COUNT")

@@ -168,5 +168,31 @@ inline bool verify_rolling_returns(const Chart& c,const uint32_t* forward,unsign
     return (largest+1)/c.m==history;
 }
 
+// Variable positive words are an independent versioned ABI. The stream
+// is [length, labels...] per actual generator. Both inverse orders are
+// verified on the complete admitted ideal box, not sampled states.
+inline bool verify_positive_words(const Chart& c,const uint32_t* forward,unsigned labels,
+    const uint64_t* witness,uint64_t witness_count,uint32_t history,std::vector<uint32_t>& inverse,
+    bool (*stop)(void*)=nullptr,void* context=nullptr){
+    if(!forward||!labels||!witness||!history||history==UINT32_MAX)return false;
+    unsigned w=c.n+1;size_t width=size_t(c.n)*w;uint64_t largest=0,at=0;
+    inverse.clear();
+    for(unsigned j=0;j<labels;++j)if(!verify_label(c,forward+size_t(j)*width))return false;
+    for(unsigned j=0;j<labels;++j){
+        if(at>=witness_count||(stop&&stop(context)))return false;
+        uint64_t length=witness[at++];
+        if(!length||length>=uint64_t(history)*c.m||length>witness_count-at||(length+1)%c.m)return false;
+        auto b=identity(w);auto a=homogeneous(c,forward+size_t(j)*width);
+        for(uint64_t i=0;i<length;++i){
+            if((stop&&stop(context))||witness[at]>=labels)return false;
+            auto step=homogeneous(c,forward+size_t(witness[at++])*width);b=compose(c.q,w,step,b);
+        }
+        if(!identity_on_box(c,compose(c.q,w,a,b))||!identity_on_box(c,compose(c.q,w,b,a)))return false;
+        if(length>largest)largest=length;
+        inverse.insert(inverse.end(),b.begin(),b.begin()+width);
+    }
+    return at==witness_count&&(largest+1)/c.m==history;
+}
+
 }
 #undef MGBFS_GRADE_HD

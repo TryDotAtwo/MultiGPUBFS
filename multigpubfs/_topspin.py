@@ -670,7 +670,7 @@ def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,in
            or row.get("additional_reserve_bytes",0)<0 for row in inventory):return None
     available=sum(max(0,row["free_bytes"]-row.get("additional_reserve_bytes",0)) for row in inventory)
 
-    def history_limit(g):
+    def history_limit(g,*,allow_one=False):
         # Native nonfixed chart plus immutable rows, counters, sample
         # storage and context guard. This aggregate bound is necessary;
         # actual owner cuts and links are checked after the witness.
@@ -679,18 +679,20 @@ def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,in
         n=sum(d<g.ring for d in g.divisors)
         fixed=4*len(g.labels)*n*(n+1)+8+8*_TERMINAL_CAPACITY+_DENSE_CONTEXT_GUARD
         words=sum(max(0,(row["free_bytes"]-row.get("additional_reserve_bytes",0)-fixed)//(4*g.period)) for row in inventory)
-        return rolling_history_limit(g,words)
+        return rolling_history_limit(g,words,allow_one=allow_one)
     try:
         if proof is None:
             proof=compile_rooted_sparse_certificate(graph,deadline)
             if proof is not None:proof=idealize_rooted_certificate(proof,deadline) or proof
         if proof is None or proof.get("source_graph_digest")!=graph.digest():return None
-        cert=packed_grade(proof,deadline,rolling_limit=history_limit if capabilities.get("rolling_graded_affine_pull_v1") is True else None)
+        cert=packed_grade(proof,deadline,rolling_limit=history_limit if capabilities.get("rolling_graded_affine_pull_v1") is True else None,
+                          positive_limit=(lambda g:history_limit(g,allow_one=True)) if capabilities.get("rolling_graded_affine_word_v1") is True else None)
         if cert is None:return None
         extra=native_payload(cert,proof)
         if extra is None:return None
     except (AffineBudgetExceeded,ProofUnavailable,MemoryError):return None
-    g=cert.grade;domain=g.domain;rolling=cert.history>1
+    g=cert.grade;domain=g.domain;positive=bool(extra.get("affine_word_witnesses"));rolling=cert.history>1 or positive
+    if positive and capabilities.get("rolling_graded_affine_word_v1") is not True:return None
     if not rolling and capabilities.get("graded_affine_pull_v1") is not True:return None
     slots=radix_geometry(cert.history+1) if rolling else 32
     words=(g.class_size+slots-1)//slots
@@ -710,8 +712,8 @@ def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,in
     from .graded_plane_push import lease
     push=lease(plan,inventory,capabilities.get("graded_affine_push_metadata_bytes",0),row_bytes,
                _DENSE_CONTEXT_GUARD,capabilities.get("graded_affine_compact_push_metadata_bytes",0)) if not rolling and normalize(max_seconds) is None else {}
-    if rolling and normalize(max_seconds) is None and len(extra["rotation_moves"])<g.class_size:
-        marker=capabilities.get("rolling_graded_affine_push_metadata_bytes",0)
+    if rolling and cert.history>1 and normalize(max_seconds) is None and len(extra["rotation_moves"])<g.class_size:
+        marker=capabilities.get("rolling_graded_affine_word_push_metadata_bytes" if positive else "rolling_graded_affine_push_metadata_bytes",0)
         push=lease(plan,inventory,marker,row_bytes,_DENSE_CONTEXT_GUARD,marker)
     rolling_fields=dict(rolling_graded=True,rolling_history=cert.history,rolling_slots=slots) if rolling else {}
     return dict(graded_affine=True,low_bit_bounded_finite=max_seconds is not None,mode="dense",rank_layout="graded_affine_ideal",
@@ -1788,7 +1790,7 @@ def _observed_allocation(request, native_result, world):
             from .rolling_graded_permutation import radix_geometry
             history=request["rolling_history"]
             slots=radix_geometry(history+1)
-            if (history<(1 if request.get("lifted_tuple_grade") else 2) or not slots or slots!=request["rolling_slots"] or
+            if (history<(1 if request.get("lifted_tuple_grade") or request.get("affine_word_witnesses") else 2) or not slots or slots!=request["rolling_slots"] or
                     plan["owner_word_ends"][-1]!=(request["rank_domain"]//request.get("lifted_period",request.get("affine_period",2))+slots-1)//slots):
                 raise RuntimeError("ROLLING_GRADED_GEOMETRY_RECEIPT")
         if request.get("ternary_serial_peer") and native_result.get("ternary_peer_mode") not in (2,3):
