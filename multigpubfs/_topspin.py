@@ -778,6 +778,32 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
         plan=estimate([[i==j or peers.get((devices[i],devices[j]))==1 for j in range(len(devices))]
                        for i in range(len(devices))])
     if plan is None or time.monotonic()>=deadline:return None
+    push={}
+    # Root's expansion has one actual source. If even its edge count
+    # is not smaller than neutral-state work, do not purchase a forward
+    # proof solely because spare memory exists.
+    marker=capabilities.get("lifted_tuple_grade_compact_push_metadata_bytes",0)
+    if g.history==1 and normalize(max_seconds) is None and type(marker) is int and marker>0 and len(g.labels)<g.class_size:
+        from .graded_plane_push import lease
+        minimum_forward=4*(len(g.labels)+3*(len(g.radices)+1)+2*sum(g.radices))
+        if lease(plan,inventory,marker,minimum_forward,_DENSE_CONTEXT_GUARD,marker):
+            try:
+                storage.refresh()
+                fwd=compile_graded_digit_machine(g,storage,lease=None,direction="forward")
+                if fwd is not None:
+                    fp=fwd.native_payload()
+                    if fp is not None:
+                        forward_program=tuple(v for key in ("starts","offsets","levels","shifts","edges") for v in fp[key])
+                        offered=lease(plan,inventory,marker,4*len(forward_program),_DENSE_CONTEXT_GUARD,marker)
+                        if offered:
+                            storage.refresh();pair={}
+                            if verify_machine_returns(machine,storage,lease=None,receipt=pair,forward=fwd):
+                                push=dict(offered,lifted_forward_program=forward_program,
+                                    lifted_forward_states=len(fp["levels"]),lifted_forward_edges=len(fp["edges"])//2,
+                                    lifted_pair_work=pair["work"],lifted_pair_nodes=pair["nodes"],
+                                    lifted_forward_digest=hashlib.sha256(json.dumps(forward_program,separators=(",",":")).encode()).hexdigest())
+            except (ProofUnavailable,MemoryError,OverflowError):
+                pass # The independent pure arm has already passed exact admission.
     return dict(lifted_tuple_grade=True,rolling_graded=True,rolling_history=g.history,rolling_slots=slots,
                 lifted_period=g.period,lifted_program=program,lifted_suffix=suffix,lifted_witnesses=witnesses,
                 lifted_labels=len(payload["starts"]),lifted_states=len(payload["levels"]),
@@ -791,7 +817,7 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
                 rotation_moves=tuple(() for _ in payload["starts"]),rotation_full_domain=True,
                 orbit_reachable_states=domain,orbit_kind="lifted_tuple_grade",n=len(g.radices),
                 coordinates=tuple(range(graph.state_elements)),ring_capacity=0,
-                max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],graded_plan=plan)
+                max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],graded_plan=plan,**push)
 
 
 def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, devices, inventory,
@@ -1746,6 +1772,12 @@ def _observed_allocation(request, native_result, world):
                       for a,b in zip((0,*ends),ends)]
             if fixed!=request["lifted_metadata_bytes"] or tuple(expected)!=tuple(plan["allocation_bytes"]):
                 raise RuntimeError("LIFTED_METADATA_ALLOCATION_RECEIPT")
+            if "graded_push_core" in request:
+                active=sum(b>a for a,b in zip((0,*ends),ends))
+                forward=4*len(request["lifted_forward_program"])
+                meta=request["graded_push_metadata_bytes"]*world if active>1 else 0
+                if request["graded_push_core"]!=[forward+meta if b>a else 0 for a,b in zip((0,*ends),ends)]:
+                    raise RuntimeError("LIFTED_FORWARD_ALLOCATION_RECEIPT")
         if request.get("rolling_graded"):
             from .rolling_graded_permutation import radix_geometry
             history=request["rolling_history"]
@@ -2054,6 +2086,7 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
                           lifted_compiler_work=request["lifted_compiler_work"],lifted_return_work=request["lifted_return_work"],
                           lifted_program_digest=request["lifted_program_digest"],
                           lifted_prepare_seconds=request["lifted_prepare_seconds"])
+            if "lifted_forward_digest" in request:report["lifted_forward_digest"]=request["lifted_forward_digest"]
         if request.get("graded_affine"):
             report["affine_period"]=request["affine_period"]
             report["affine_grade_program_digest"]=request["affine_grade_program_digest"]

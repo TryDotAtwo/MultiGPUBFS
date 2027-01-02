@@ -174,7 +174,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     graded_request=not ternary and "graded_push_core" in request
     graded_native=False;graded_types=[];graded_args=[]
     graded_core=(u64*world)();graded_snapshot=(u64*world)();graded_flags=ct.c_uint32(0);graded_stats=(u64*8)()
-    if timed and graded_request:
+    if timed and graded_request and not lifted:
         push_marker=getattr(library,prefix+"_push_v1",None)
         push_function=getattr(library,prefix+"_traverse_push_v1",None)
         if push_marker is not None and push_function is not None and push_marker()==request["graded_push_metadata_bytes"]:
@@ -196,8 +196,27 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 function=compact_function
                 graded_types.extend([ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64)])
                 graded_args.extend([(u64*world)(*request["graded_push_auxiliary"]),graded_aux,compact_rows])
+    if lifted and graded_request:
+        compact_marker=getattr(library,prefix+"_compact_push_v1",None)
+        compact_function=getattr(library,prefix+"_traverse_compact_push_v1",None)
+        if (compact_marker is not None and compact_function is not None
+                and compact_marker()==request["graded_push_compact_metadata_bytes"]):
+            try:compact_rows=(u64*((len(layers)+1)*world*4))()
+            except (MemoryError,OverflowError):compact_rows=None
+            if compact_rows is not None:
+                graded_native=True;function=compact_function
+                graded_types=[ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),
+                              ct.POINTER(u64),ct.POINTER(u32),ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64)]
+                graded_args=[(u64*world)(*request["graded_push_core"]),(u64*world)(*request["graded_push_snapshot"]),
+                    (u64*world)(*request["graded_push_headroom"]),graded_core,graded_snapshot,ct.byref(graded_flags),graded_stats,
+                    (u64*world)(*request["graded_push_auxiliary"]),graded_aux,compact_rows]
     if rolling:
         graded_types.append(u32);graded_args.append(request["rolling_history"])
+    if lifted and graded_native:
+        fwd=request["lifted_forward_program"]
+        graded_types.extend([ct.POINTER(u32),u64,u32,u32,u64,u64])
+        graded_args.extend([(u32*len(fwd))(*fwd),len(fwd),request["lifted_forward_states"],
+                            request["lifted_forward_edges"],request["lifted_pair_work"],request["lifted_pair_nodes"]])
     if lifted:
         program=request["lifted_program"];suffix=request["lifted_suffix"];witnesses=request["lifted_witnesses"]
         initial_types=[u32,u32,u32,u32,u32,u32,u64,ct.POINTER(u32),u64,ct.POINTER(u64),u64,

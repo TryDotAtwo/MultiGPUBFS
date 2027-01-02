@@ -273,3 +273,161 @@ def test_lifted_report_uses_verified_original_state_samples(monkeypatch,tmp_path
     import json
     states=json.loads((tmp_path/"out"/"states.json").read_text())
     assert set(map(tuple,states["current"]))==set(map(tuple,exact[-1]))
+
+
+def test_forward_digit_machine_and_inverse_compose_on_actual_orbit():
+    from multigpubfs.lifted_tuple_grade import compile_graded_digit_machine,compile_permutation_grade
+    g=_small_grade_graph()
+    chart=compile_permutation_grade(g,ProofStorage(lambda:None),lease=10**7)
+    fwd=compile_graded_digit_machine(chart.grade,ProofStorage(lambda:None),lease=10**7,direction="forward")
+    inv=compile_graded_digit_machine(chart.grade,ProofStorage(lambda:None),lease=10**7)
+    assert fwd.shift==1 and inv.shift==2
+    for layer in g.exact_layers(12):
+        for x in layer:
+            digits=chart.encode(x);grade,rank=chart.grade.grade_rank(digits)
+            for k,j in enumerate(chart.grade.labels):
+                target=chart.encode(g.successor(x,j))
+                assert fwd.predecessor(digits,k)==target
+                assert inv.predecessor(target,k)==digits
+                assert fwd.predecessor_rank(grade,rank,k)==chart.grade.grade_rank(target)[1]
+
+
+def _push_caps():
+    return {"lifted_tuple_grade_pull_v1":True,"lifted_tuple_grade_compact_push_metadata_bytes":32}
+
+
+def test_optional_lifted_forward_plan_and_capacity_fallback():
+    from multigpubfs import _topspin
+    from time import monotonic
+    g=_small_grade_graph();inv=[dict(free_bytes=1<<30)]
+    r=_topspin.lifted_tuple_grade_capacity_request(g,None,_push_caps(),{},[0],inv,
+                                             deadline=monotonic()+10,witnessed_capacity_stop=True)
+    assert r["graded_push_core"]==[4*len(r["lifted_forward_program"])]
+    assert r["graded_push_auxiliary"]==[4] and r["lifted_pair_work"]>=r["lifted_return_work"]
+    finite=_topspin.lifted_tuple_grade_capacity_request(g,1,_push_caps(),{},[0],inv,
+                                             deadline=monotonic()+10,witnessed_capacity_stop=True)
+    assert finite and "graded_push_core" not in finite
+    tight=[dict(free_bytes=r["graded_plan"]["guarded_bytes"][0])]
+    pure=_topspin.lifted_tuple_grade_capacity_request(g,None,_push_caps(),{},[0],tight,
+                                             deadline=monotonic()+10,witnessed_capacity_stop=True)
+    assert pure and "graded_push_core" not in pure
+
+
+def test_actual_native_forward_pair_validation_before_devices():
+    import os,pytest,ctypes as ct
+    from pathlib import Path
+    from time import monotonic
+    from multigpubfs import _topspin
+    path=Path(os.environ.get("MGBFS_CUDA_LIB_DIR",""))/"libmgbfs_cuda.so"
+    if not path.is_file():pytest.skip("native build absent")
+    lib=ct.CDLL(str(path))
+    if not hasattr(lib,"mgbfs_lifted_tuple_grade_compact_push_v1"):pytest.skip("forward ABI absent")
+    assert lib.mgbfs_lifted_tuple_grade_compact_push_v1()==32
+    g=_small_grade_graph()
+    r=_topspin.lifted_tuple_grade_capacity_request(g,None,_push_caps(),{},[0],[dict(free_bytes=1<<30)],
+                                             deadline=monotonic()+10,witnessed_capacity_stop=True)
+    r.update(library=str(path),devices=[2**32-1])
+    with pytest.raises(RuntimeError,match="cudaGetDevice|invalid graded pull device"):
+        _topspin._native_call(r)
+    with pytest.raises(RuntimeError,match="invalid lifted forward program geometry"):
+        _topspin._native_call(dict(r,lifted_forward_program=r["lifted_forward_program"][:-1]))
+    f=r["lifted_forward_program"];swapped=(f[1],f[0])+f[2:]
+    # Enlarged test proof budget allows actual mismatch, not merely a
+    # resource refusal on the altered (untrusted) certificate.
+    with pytest.raises(RuntimeError,match="invalid lifted forward inverse pair"):
+        _topspin._native_call(dict(r,lifted_forward_program=swapped,lifted_pair_work=10**5,lifted_pair_nodes=10**4))
+
+
+def test_lifted_forward_owner_receipt_and_older_abi_fallback():
+    import ctypes as ct
+    from types import SimpleNamespace
+    from time import monotonic
+    from multigpubfs import _topspin
+    from multigpubfs.graded_permutation_native import native_call
+    g=_small_grade_graph()
+    req=_topspin.lifted_tuple_grade_capacity_request(g,None,_push_caps(),{},[0],[dict(free_bytes=1<<30)],
+                                             deadline=monotonic()+10,witnessed_capacity_stop=True)
+    req["devices"]=[0]
+    sizes=list(map(len,g.exact_layers(12)));n=len(sizes)
+    def base(a,commits,modes):
+        layers=a[18]
+        for i,v in enumerate(sizes):layers[i]=v;commits[i]=i;modes[i]=0 if i==0 else 1
+        res=ct.cast(a[23],ct.POINTER(_topspin._Result)).contents
+        res.layer_count=n;res.states=sum(sizes);res.wall_ns=n+1;res.status=0
+        res.terminal_count=res.penultimate_count=2**32-1
+        a[28][0]=req["graded_plan"]["allocation_bytes"][0];res.frontier_peak_bytes=12
+    def pure(*a):
+        commits,modes,_,_=a[-5:-1];base(a,commits,modes);return 0
+    def hybrid(*a):
+        commits,modes,_,_=a[-21:-17];base(a,commits,modes)
+        core,snap,head,actual_core,actual_snapshot,flags,stats,aux,actual_aux,rows=a[-17:-7]
+        actual_core[0]=core[0];actual_aux[0]=aux[0];ct.cast(flags,ct.POINTER(ct.c_uint32))[0]=1
+        a[28][0]+=core[0]+aux[0]
+        ct.cast(a[23],ct.POINTER(_topspin._Result)).contents.frontier_peak_bytes+=core[0]+aux[0]
+        rows[3]=1
+        for i in range(1,n):
+            p=sizes[i-3] if i>=3 else 0
+            mode=2 if i==1 else 1
+            rows[4*i:4*i+4]=[mode,p,sizes[i-1],sizes[i]]
+            modes[i]=2 if mode==2 else 1
+        assert a[-7]==1 and a[-2]==req["lifted_pair_work"]
+        return 0
+    lib=SimpleNamespace(mgbfs_lifted_tuple_grade_pull_v1=lambda:1,
+                        mgbfs_lifted_tuple_grade_traverse_v1=pure,
+                        mgbfs_lifted_tuple_grade_compact_push_v1=lambda:32,
+                        mgbfs_lifted_tuple_grade_traverse_compact_push_v1=hybrid)
+    out=native_call(req,lib,_topspin._Result,_topspin._Cancel,8,16)
+    assert out["graded_plane_push"]["core_admitted"] and out["layer_commit_modes"][1]==2
+    assert out["graded_plane_push"]["compact_statistics"]["push_edges"]==2
+    assert _topspin._observed_allocation(req,out,1)["scratch_bytes_by_rank"]==[req["graded_push_core"][0]+4]
+    lib.mgbfs_lifted_tuple_grade_compact_push_v1=lambda:31
+    out=native_call(req,lib,_topspin._Result,_topspin._Cancel,8,16)
+    assert not out["graded_plane_push"]["core_admitted"] and out["layer_commit_modes"][1]==1
+
+
+def test_lifted_multi_rank_forward_core_exact_inventory(monkeypatch):
+    from multigpubfs import GraphDefinition,_topspin,gpu_memory
+    from time import monotonic
+    n=40;rows=[]
+    for b in range(10):
+        for a in ([1,2,0,3],[3,0,2,1]):
+            row=list(range(n));row[4*b:4*b+4]=[4*b+x for x in a];rows.append(row)
+    g=GraphDefinition.permutation(rows,list(range(n)))
+    inv=[dict(free_bytes=4<<30)]*2
+    monkeypatch.setattr(gpu_memory,"discover_arena_peers",lambda *a:{(3,7):1,(7,3):1})
+    r=_topspin.lifted_tuple_grade_capacity_request(g,None,_push_caps(),{},[3,7],inv,
+                                                   deadline=monotonic()+20)
+    assert r and all(r["graded_push_core"])
+    assert r["graded_push_core"]==[4*len(r["lifted_forward_program"])+64]*2
+    assert [a+b+c<=4<<30 for a,b,c in zip(r["graded_plan"]["guarded_bytes"],
+                                            r["graded_push_core"],r["graded_push_auxiliary"])]==[True,True]
+    monkeypatch.setattr(gpu_memory,"discover_arena_peers",lambda *a:{(3,7):1,(7,3):0})
+    assert _topspin.lifted_tuple_grade_capacity_request(g,None,_push_caps(),{},[3,7],inv,
+                                                           deadline=monotonic()+20) is None
+
+
+def test_actual_lifted_orbit_mixed_owner_snapshot_semantics():
+    from multigpubfs import GraphDefinition
+    from multigpubfs.lifted_tuple_grade import compile_permutation_grade,compile_graded_digit_machine
+    from multigpubfs.graded_plane_push import reference_compact_layers
+    b=4;n=4*b;rows=[]
+    for i in range(b):
+        for a in ([1,2,0,3],[3,0,2,1]):
+            row=list(range(n));row[4*i:4*i+4]=[4*i+x for x in a];rows.append(row)
+    graph=GraphDefinition.permutation(rows,list(range(n)))
+    chart=compile_permutation_grade(graph,ProofStorage(lambda:None),lease=10**7)
+    g=chart.grade;assert g.domain==12**b and g.period==3 and g.history==1
+    fwd=compile_graded_digit_machine(g,ProofStorage(lambda:None),lease=10**7,direction="forward")
+    assert fwd
+    # Actual class ranks define balanced owner cuts, including the final
+    # partial word. Explicit source BFS below is the independent oracle.
+    C=g.class_size;grades=[i//C for i in range(g.domain)]
+    cut=(C//3//32*32,C*2//3//32*32)
+    owners=[0 if i%C<cut[0] else 1 if i%C<cut[1] else 2 for i in range(g.domain)]
+    adj=[[((i//C+1)%3)*C+fwd.predecessor_rank(i//C,i%C,j)
+          for j in range(len(g.labels))] for i in range(g.domain)]
+    exact=graph.exact_layers(g.domain)
+    expected=[{a*C+r for x in layer for a,r in (g.grade_rank(chart.encode(x)),)} for layer in exact]
+    actual,stats=reference_compact_layers(adj,grades,owners,0,3,[32,96,0],len(g.labels))
+    assert actual==expected
+    assert stats[2] and stats["mixed"]

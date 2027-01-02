@@ -215,6 +215,7 @@ class GradedDigitMachine:
     shifts:tuple
     edges:tuple
     work:int
+    shift:int
 
     def predecessor(self,digits,label):
         if len(digits)!=len(self.grade.radices):raise ValueError("GRADED_DIGIT_WIDTH")
@@ -229,7 +230,7 @@ class GradedDigitMachine:
     def predecessor_rank(self,grade,rank,label):
         digits=self.grade.unrank(grade,rank)
         new_grade,index=self.grade.grade_rank(self.predecessor(digits,label))
-        if new_grade!=(grade-1)%self.grade.period:raise RuntimeError("GRADED_DIGIT_PHASE")
+        if new_grade!=(grade+self.shift)%self.grade.period:raise RuntimeError("GRADED_DIGIT_PHASE")
         return index
 
     def native_payload(self):
@@ -241,7 +242,7 @@ class GradedDigitMachine:
         for r in radices:phase_offsets.append(phase_offsets[-1]+r)
         if phase_offsets[-1]>=2**32:return None
         return dict(domain=g.domain,period=g.period,history=g.history,
-                    radices=radices,phase_offsets=tuple(phase_offsets),
+                    radices=radices,shift=self.shift,phase_offsets=tuple(phase_offsets),
                     phases=tuple(x for row in g.phase_digits for x in row),
                     suffix=tuple(x for row in g.suffix_counts for x in row),
                     starts=self.starts,offsets=self.offsets,levels=self.levels,shifts=self.shifts,
@@ -249,7 +250,7 @@ class GradedDigitMachine:
 
 
 @optional_proof
-def compile_graded_digit_machine(grade,storage,*,lease,receipt=None):
+def compile_graded_digit_machine(grade,storage,*,lease,receipt=None,direction="inverse"):
     """Close actual inverse moves under exact Schreier carries.
 
     The compiler uses the already established physical chart; a finite
@@ -260,6 +261,8 @@ def compile_graded_digit_machine(grade,storage,*,lease,receipt=None):
     from .factor_stabilizers import TupleOrbitCertificate
     from .schreier_digits import SchreierDigits,DigitCarries
     if lease is not None and (type(lease) is not int or lease<0):raise ValueError("GRADED_DIGIT_LEASE")
+    if direction not in ("inverse","forward"):raise ValueError("GRADED_DIGIT_DIRECTION")
+    expected_shift=(grade.period-1) if direction=="inverse" else 1
     work=0;status="DEFERRED"
     def add(n):
         nonlocal work
@@ -275,7 +278,7 @@ def compile_graded_digit_machine(grade,storage,*,lease,receipt=None):
             cert.maps,cert.conditional_orbit_sizes[:-1],(),cert.work)
         codec=SchreierDigits.from_certificate(physical)
         if codec.values!=grade.digit_values:raise RuntimeError("GRADED_DIGIT_CHART")
-        c=DigitCarries(codec,grade.inverse_moves,storage,add)
+        c=DigitCarries(codec,grade.inverse_moves if direction=="inverse" else grade.moves,storage,add)
         # The terminal empty carry is a single state, id zero.
         by_level=[set(c.labels)]
         for i,radix in enumerate(codec.radix):
@@ -306,9 +309,9 @@ def compile_graded_digit_machine(grade,storage,*,lease,receipt=None):
                 storage.retain(getsizeof(row)+sum(map(getsizeof,row))+len(row)*storage.pointer)
                 edges.extend(row)
         starts=tuple(ids[q] for q in c.labels)
-        if any(shifts[s]!=(grade.period-1) for s in starts):raise RuntimeError("GRADED_DIGIT_ROOT_PHASE")
+        if any(shifts[s]!=expected_shift for s in starts):raise RuntimeError("GRADED_DIGIT_ROOT_PHASE")
         status="CERTIFIED"
-        return GradedDigitMachine(grade,starts,tuple(offsets),tuple(levels),tuple(shifts),tuple(edges),work)
+        return GradedDigitMachine(grade,starts,tuple(offsets),tuple(levels),tuple(shifts),tuple(edges),work,expected_shift)
     finally:
         if receipt is not None:
             receipt.update(status=status,work=work)

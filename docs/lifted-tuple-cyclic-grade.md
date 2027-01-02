@@ -134,3 +134,43 @@ guard; these are host capacity calculations, not physical allocation
 or traversal measurements. The native test exercises both the
 independent symbolic return verifier and packed grade sweeps against
 actual explicit control graph layers.
+
+## Optional exact sparse source generation
+
+When J=1, a native forward machine can avoid decoding all neutral
+states in a sparse layer. The source chart is the same. The forward
+carry machine shifts the grade by +1; the inverse machine shifts by
+-1. Host and native symbolic composition independently certify both
+orders of each forward/inverse pair on every digit word. Common class
+rank metadata is shared, and only the additional forward automaton
+is resident. A resource refusal leaves the previously admitted pure
+pull representation available, without changing its semantics.
+
+On actual direct peer topologies supporting native remote atomics,
+the established graded bitmap push path can be used. It retains all
+old members of the target grade as blockers until generation ends.
+An owner with no old membership needs no snapshot; an owner with
+room can keep a complete bitmap, or else an exact compressed
+Elias–Fano snapshot of the old set. Different target owners may use
+different modes. After generation, only the old compressed members
+are retired. Source generation is shared; it is selected only if
+the actual labelled source work is smaller than the total relevant
+neutral states. The actual same-run owner counts, snapshot modes,
+allocations, and layer modes are returned, not inferred from a
+family name. The finite execution contract retains pure pull.
+
+For the ten-component directed control above, the independent local
+distance histogram is [1,2,4,3,2]. Exact convolution gives 40
+nonempty expansions, with 763,647,632,640 neutral-state pull decodes.
+On the illustrative 8 GiB inventory, 11,648 additional forward bytes
+and a 783,097,820-byte old-set snapshot lease fit after the original
+guarded arena. At the mathematical minimum aligned EF payload,
+24 of 40 expansions satisfy the push work condition: 2 zero-old and
+22 compressed old-set expansions. The corresponding logical counts
+are 270,400,211,487 pull decodes, 43,604,296,120 generated labelled
+edges, and 15,479,341,056 source bitmap words scanned. Additional
+snapshot construction, retirement, and transport must also be paid;
+these are conditional logical work counts, not a measured speedup.
+Actual launch occupancy, allocation, and compression geometry are
+checked on the device. The portable control verifies both native
+index directions and exact hybrid/rolling layer sets.

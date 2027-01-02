@@ -15,7 +15,7 @@ struct ReturnVerifier {
     std::vector<Row> rows{{}};
     std::vector<uint32_t> levels;
     std::vector<std::map<Row,uint32_t>> tables;
-    std::vector<uint32_t> identity;
+    std::vector<uint32_t> identity,starts;
     std::map<Edge,uint32_t> products;
     ReturnVerifier(const Chart& chart,uint64_t w,uint64_t nodes,bool (*s)(void*),void* ctx):
       c(chart),work_limit(w),node_limit(nodes),stop(s),context(ctx),levels{chart.n},tables(chart.n),identity(chart.n+1){}
@@ -44,23 +44,37 @@ struct ReturnVerifier {
         while(k){add(1);if(k&1)result=compose(a,result);k/=2;if(k)a=compose(a,a);}
         return result;
     }
+    std::vector<uint32_t> import_chart(const Chart& other){
+        std::vector<uint32_t> canonical(other.states);
+        for(unsigned k=c.n;k;--k){unsigned i=k-1;
+            for(unsigned s=1;s<other.states;++s)if(other.levels[s]==i){
+                Row row;row.reserve(c.radices[i]);
+                for(unsigned d=0;d<c.radices[i];++d){uint64_t e=uint64_t(other.offsets[s])+d;
+                    row.emplace_back(other.edges[2*e],canonical[other.edges[2*e+1]]);}
+                canonical[s]=intern(i,std::move(row));}}
+        std::vector<uint32_t> out;
+        for(unsigned j=0;j<other.labels;++j)out.push_back(canonical[other.starts[j]]);
+        return out;
+    }
+    bool verify_pair(const Chart& other){
+        if(other.n!=c.n||other.m!=c.m||other.labels!=c.labels||starts.size()!=c.labels)return false;
+        for(unsigned i=0;i<c.n;++i)if(other.radices[i]!=c.radices[i])return false;
+        auto fwd=import_chart(other);
+        for(unsigned j=0;j<c.labels;++j)
+            if(compose(starts[j],fwd[j])!=identity[0]||compose(fwd[j],starts[j])!=identity[0])return false;
+        return true;
+    }
     bool verify(const uint64_t* witness,unsigned history){
         if(!witness||!history||history==UINT32_MAX)return false;
         for(unsigned k=c.n;k;--k){unsigned i=k-1;Row row;row.reserve(c.radices[i]);
             for(unsigned d=0;d<c.radices[i];++d)row.emplace_back(d,identity[i+1]);
             identity[i]=intern(i,std::move(row));}
-        std::vector<uint32_t> canonical(c.states);
-        for(unsigned k=c.n;k;--k){unsigned i=k-1;
-            for(unsigned s=1;s<c.states;++s)if(c.levels[s]==i){
-                Row row;row.reserve(c.radices[i]);
-                for(unsigned d=0;d<c.radices[i];++d){uint64_t e=uint64_t(c.offsets[s])+d;
-                    row.emplace_back(c.edges[2*e],canonical[c.edges[2*e+1]]);}
-                canonical[s]=intern(i,std::move(row));}}
+        starts=import_chart(c);
         uint64_t largest=0;
         for(unsigned j=0;j<c.labels;++j){
-            auto a=canonical[c.starts[j]];auto kind=witness[2*uint64_t(j)],v=witness[2*uint64_t(j)+1];
+            auto a=starts[j];auto kind=witness[2*uint64_t(j)],v=witness[2*uint64_t(j)+1];
             uint64_t length;
-            if(kind==1){if(c.m!=2||v>=c.labels)return false;length=1;auto b=canonical[c.starts[v]];
+            if(kind==1){if(c.m!=2||v>=c.labels)return false;length=1;auto b=starts[v];
                 if(compose(b,a)!=identity[0]||compose(a,b)!=identity[0])return false;
             }else if(kind==0){
                 if(!v||v>=uint64_t(history)*c.m||(v+1)%c.m)return false;length=v;

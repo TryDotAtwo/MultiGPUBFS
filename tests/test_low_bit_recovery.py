@@ -120,7 +120,9 @@ def test_ordinary_session_late_recovery_after_committed_memory_stop(monkeypatch,
         assert request["rank_domain"]==domain
         if rolling:
             assert request["rolling_graded"] and request["rolling_history"]==(1 if kind=="lifted" else 2)
-            assert "graded_push_core" not in request
+            if kind=="lifted":
+                assert request["graded_push_core"]==[4*len(request["lifted_forward_program"])]
+            else:assert "graded_push_core" not in request
         else:
             assert request[flag]
             assert request["graded_push_snapshot"]==[4] and request["graded_push_auxiliary"]==[4]

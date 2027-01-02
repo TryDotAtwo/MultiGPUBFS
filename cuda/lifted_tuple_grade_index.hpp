@@ -46,8 +46,8 @@ LIFTED_HD inline uint64_t rank(const Chart& c,const uint32_t* digits,uint32_t g)
 LIFTED_HD inline uint64_t raw_ordinal(const Chart& c,const uint32_t* digits){
     uint64_t value=0;for(unsigned i=0;i<c.n;++i)value=value*c.radices[i]+digits[i];return value;
 }
-LIFTED_HD inline uint64_t predecessor_rank(const Chart& c,const uint32_t* digits,uint32_t target_grade,unsigned label){
-    uint64_t v=0;uint32_t state=c.starts[label],g=sub(target_grade,1,c.m);
+LIFTED_HD inline uint64_t action_rank(const Chart& c,const uint32_t* digits,uint32_t grade,unsigned label,uint32_t shift){
+    uint64_t v=0;uint32_t state=c.starts[label],g=uint32_t((uint64_t(grade)+shift)%c.m);
     for(unsigned i=0;i<c.n;++i){
         uint64_t edge=uint64_t(c.offsets[state])+digits[i];
         auto d=c.edges[2*edge];state=c.edges[2*edge+1];
@@ -55,10 +55,11 @@ LIFTED_HD inline uint64_t predecessor_rank(const Chart& c,const uint32_t* digits
     }
     return v;
 }
+LIFTED_HD inline uint64_t predecessor_rank(const Chart& c,const uint32_t* digits,uint32_t target_grade,unsigned label){return action_rank(c,digits,target_grade,label,c.m-1);}
 // Validate the finite transducer and arithmetic layout independently.
 // Source-to-chart equivalence and positive return witnesses are separate
 // host algebraic proofs; this function does not claim them from a table.
-inline bool validate(const Chart& c,bool (*stop)(void*)=nullptr,void* context=nullptr){
+inline bool validate(const Chart& c,bool (*stop)(void*)=nullptr,void* context=nullptr,uint32_t expected_shift=UINT32_MAX){
     auto check=[&](){if(stop&&stop(context))throw std::runtime_error("lifted return proof deferred");};
     if(c.n==0||c.n>max_digits||c.m<2||!c.labels||!c.states||!c.domain||!c.class_size||
        !c.radices||!c.phase_offsets||!c.phases||!c.starts||!c.offsets||
@@ -103,8 +104,10 @@ inline bool validate(const Chart& c,bool (*stop)(void*)=nullptr,void* context=nu
         off+=r;
     }
     if(off!=c.edges_count)return false;
+    if(expected_shift==UINT32_MAX)expected_shift=c.m-1;
+    if(expected_shift>=c.m)return false;
     for(unsigned j=0;j<c.labels;++j){
-        auto s=c.starts[j];if(s>=c.states||c.levels[s]!=0||c.shifts[s]!=c.m-1)return false;
+        auto s=c.starts[j];if(s>=c.states||c.levels[s]!=0||c.shifts[s]!=expected_shift)return false;
     }
     return true;
 }

@@ -8,7 +8,7 @@ from .structural_storage import ProofUnavailable,optional_proof
 
 
 @optional_proof
-def verify_machine_returns(machine,storage,*,lease,receipt=None):
+def verify_machine_returns(machine,storage,*,lease,receipt=None,forward=None):
     """Verify positive inverse returns on the actual compiled transducer.
 
     A same-label order certificate is proved by repeated squaring of
@@ -37,12 +37,14 @@ def verify_machine_returns(machine,storage,*,lease,receipt=None):
         identity=[0]*(n+1)
         for i in range(n-1,-1,-1):
             identity[i]=intern(i,tuple((d,identity[i+1]) for d in range(radices[i])))
-        canonical={0:0}
-        for s in sorted(range(1,len(machine.levels)),key=lambda q:-machine.levels[q]):
-            i=machine.levels[s]
-            row=tuple((y,canonical[q]) for y,q in machine.edges[machine.offsets[s]:machine.offsets[s]+radices[i]])
-            canonical[s]=intern(i,row)
-        starts=tuple(canonical[x] for x in machine.starts)
+        def import_chart(chart):
+            canonical={0:0}
+            for s in sorted(range(1,len(chart.levels)),key=lambda q:-chart.levels[q]):
+                i=chart.levels[s]
+                row=tuple((y,canonical[q]) for y,q in chart.edges[chart.offsets[s]:chart.offsets[s]+radices[i]])
+                canonical[s]=intern(i,row)
+            return tuple(canonical[x] for x in chart.starts)
+        starts=import_chart(machine)
         cache={}
         def compose(a,b):
             # Apply b, then a.
@@ -72,6 +74,12 @@ def verify_machine_returns(machine,storage,*,lease,receipt=None):
                     raise RuntimeError("GRADED_RETURN_DIRECT_WITNESS")
             elif power(a,bound+1)!=identity[0]:
                 raise RuntimeError("GRADED_RETURN_POWER_WITNESS")
+        if forward is not None:
+            if forward.grade is not g or forward.shift!=1 or len(forward.starts)!=len(starts):
+                raise RuntimeError("GRADED_FORWARD_CHART")
+            for a,b in zip(starts,import_chart(forward)):
+                if compose(a,b)!=identity[0] or compose(b,a)!=identity[0]:
+                    raise RuntimeError("GRADED_FORWARD_INVERSE_MISMATCH")
         status="CERTIFIED";return True
     finally:
         if receipt is not None:receipt.update(status=status,work=work,nodes=len(rows))

@@ -118,7 +118,7 @@ def validate_compact_receipt(request,actual_core,actual_aux,flags,rows,layers,mo
             or any(type(a) is not int or not 0<=a<=b or a%4 for a,b in zip(actual_aux,aux))
             or any(actual_aux) and not flags or bounded and flags):
         fail()
-    period=request.get("affine_period",2);domain=request["rank_domain"];size=domain//period
+    period=request.get("lifted_period",request.get("affine_period",2));domain=request["rank_domain"];size=domain//period
     ends=request["owner_word_ends"];words=[b-a for a,b in zip((0,*ends),ends)]
     sizes=[max(0,min(size,32*b)-32*a) for a,b in zip((0,*ends),ends)]
     if any(a>4*w or a!=4*w and 0<a<20 for a,w in zip(actual_aux,words)):fail()
@@ -130,7 +130,7 @@ def validate_compact_receipt(request,actual_core,actual_aux,flags,rows,layers,mo
         records.append([rows[(i*world+r)*4:(i*world+r+1)*4] for r in range(world)])
     root=next(i for i,w in enumerate(words) if w)
     if records[0]!=[[0,0,0,int(i==root)] for i in range(world)] or modes[0]!=0:fail()
-    labels=len(request["rotation_moves"]) if request.get("graded_affine") else len({tuple(row) for row in request["rotation_moves"]
+    labels=request["lifted_labels"] if request.get("lifted_tuple_grade") else len(request["rotation_moves"]) if request.get("graded_affine") else len({tuple(row) for row in request["rotation_moves"]
                    if any(i!=v for i,v in enumerate(row))})
     stats=dict(zero_old_push_owner_layers=0,full_snapshot_push_owner_layers=0,compressed_push_owner_layers=0,
                one_pass_compressed_owner_layers=0,pull_owner_layers=0,mixed_layers=0,push_layers=0,pull_layers=0,
