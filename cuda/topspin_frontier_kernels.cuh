@@ -954,6 +954,13 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
                 Word distance = Multiset ? Word(ring / multiset.suffix_count) + 1 : 0;
                 DihedralTokens<N> packed;
                 bool decoded = false;
+                // The multiset edit uses the same decoded representative
+                // as the original path; avoid a per-edge lazy check there.
+                if constexpr (Multiset || Blocked) {
+                    packed = Blocked ? decode_block_ring<N>(ring, blocks, distance)
+                                     : decode_dihedral_multiset_ring<N>(ring,multiset,distance);
+                    decoded = true;
+                }
                 while (phases) {
                     const Word phase = first_phase(phases);
                     for (Word move = 0; move < moves.count; ++move) {
@@ -962,6 +969,12 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
                         if constexpr (!Multiset && !Blocked) {
                             uint64_t edited = 0;
                             direct = rank_edits::dihedral<N>(ring,phase,moves.adjacent[move],edited);
+                            if (direct) id = Identity<N, layout>(edited);
+                        }
+                        if constexpr (Multiset && !Blocked) {
+                            uint64_t edited = 0;
+                            direct = rank_edits::multiset_dihedral<N>(ring,phase,moves.adjacent[move],distance,
+                                                                     multiset.counts,packed,edited);
                             if (direct) id = Identity<N, layout>(edited);
                         }
                         if (!direct) {

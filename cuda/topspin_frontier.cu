@@ -1391,6 +1391,7 @@ extern "C" uint32_t mgbfs_topspin_max_devices_v3(void) {
 
 extern "C" uint32_t mgbfs_dihedral_antipodal_v1(void) { return 1; }
 extern "C" uint32_t mgbfs_dihedral_adjacent_rank_v1(void) { return 1; }
+extern "C" uint32_t mgbfs_dihedral_multiset_adjacent_rank_v1(void) { return 1; }
 
 extern "C" uint32_t mgbfs_dihedral_max_degree_v1(void) {
     return mgbfs::topspin::dihedral_degree_limit;

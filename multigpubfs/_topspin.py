@@ -672,20 +672,34 @@ def dihedral_storage_candidates(graph, native, env, devices, orbit, inventory, m
             continue
 
 
+def _dihedral_rank_edit_capability(request):
+    layout=request.get("rank_layout")
+    # At least two middle digits for distinct rank edits, or two
+    # nonanchor tokens for a multiset edit (equal tokens are a no-op).
+    if layout=="dihedral_permutations" and request.get("n",0)>=5:
+        return "dihedral_adjacent_rank_v1"
+    if layout=="dihedral_multiset" and request.get("n",0)>=4:
+        return "dihedral_multiset_adjacent_rank_v1"
+    return None
+
+
 def dihedral_rank_edit_requests(request,capabilities,env):
     """One matched decoded contrast; other arena widths keep their
     ordinary default. The common prefix selector prices the actual pilot.
     """
-    if (request.get("rank_layout")!="dihedral_permutations"
-            or request.get("n",0)<5 or not request.get("rotation_adjacent_moves")
-            or capabilities.get("dihedral_adjacent_rank_v1") is not True):
+    capability=_dihedral_rank_edit_capability(request)
+    if (not capability or not request.get("rotation_adjacent_moves")
+            or capabilities.get(capability) is not True):
         return request,None
     override=env.get("MGBFS_ORBIT_DIRECT_STEPS")
     primary=dict(request,dihedral_rank_edit_supported=True,
+                 dihedral_rank_edit_capability=capability,
                  rotation_direct_steps=override is None or not override.startswith("0"))
-    # The phase geometry is a proof of applicability, not a traffic or
-    # throughput prediction; actual reachable frontier phases vary.
-    primary["dihedral_rank_edit_phases_per_adjacent_label"]=2*(request["n"]-4)
+    # Only the distinct chart has fixed geometric eligibility across
+    # every ring. Multiset frame/anchor and cost conditions depend on
+    # the particular word; do not report a fictitious uniform coverage.
+    if capability=="dihedral_adjacent_rank_v1":
+        primary["dihedral_rank_edit_phases_per_adjacent_label"]=2*(request["n"]-4)
     contrast=None if override is not None else dict(primary,rotation_direct_steps=False)
     return primary,contrast
 
@@ -803,12 +817,14 @@ def _native_call(request):
         orbit = request.get("orbit_kind", "rotation")
         if orbit == "dihedral":
             function, abi = _dihedral_function(library, request)
-            rank_edit=getattr(library,"mgbfs_dihedral_adjacent_rank_v1",None)
+            rank_capability=_dihedral_rank_edit_capability(request)
+            rank_edit=getattr(library,"mgbfs_"+rank_capability,None) if rank_capability else None
             if rank_edit is not None:
                 rank_edit.argtypes=[];rank_edit.restype=u32
                 rank_edit=rank_edit()==1
             else:rank_edit=False
-            if request.get("dihedral_rank_edit_supported") and not rank_edit:
+            if request.get("dihedral_rank_edit_supported") and (
+                    not rank_edit or request.get("dihedral_rank_edit_capability",rank_capability)!=rank_capability):
                 raise FrontierUnavailable("DIHEDRAL_ADJACENT_RANK_ABI_CHANGED")
             if request.get("probe_abi"):
                 return {"dihedral_abi": abi, "dihedral_modes": _arena_flags(library) if abi >= 2 else 0,
@@ -1068,8 +1084,8 @@ def _native_call(request):
         width_choice = dict(zip(("sampled_tiles", "completed_comparisons", "promoted_layers",
                                  "deployed_wide_tiles"), counters))
 
-    return {"dihedral_rank_edit_enabled": bool(rank_edit and request.get("rank_layout")=="dihedral_permutations"
-            and request.get("n",0)>=5 and request.get("rotation_adjacent_moves")
+    return {"dihedral_rank_edit_enabled": bool(rank_edit and _dihedral_rank_edit_capability(request)
+            and request.get("rotation_adjacent_moves")
             and os.environ.get("MGBFS_ORBIT_DIRECT_STEPS","1")[:1]!="0"),
             "last_peer_bytes": last_peer_bytes, "peer_bytes": peer_bytes, "width_choice": width_choice, "layers": layers[:result.layer_count], "status": result.status, "states": result.states,
             "live_decision": decision,
@@ -1410,6 +1426,8 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         if "dihedral_rank_edit_enabled" in native_result:
             report["dihedral_rank_edit_enabled"]=native_result["dihedral_rank_edit_enabled"]
         if request.get("dihedral_rank_edit_supported"):
+            report["dihedral_rank_edit_capability"]=request.get("dihedral_rank_edit_capability")
+        if "dihedral_rank_edit_phases_per_adjacent_label" in request:
             report["dihedral_rank_edit_phases_per_adjacent_label"]=request["dihedral_rank_edit_phases_per_adjacent_label"]
         if request.get("block_codec"):
             report["orbit_block_stride"] = request["block_codec"]["stride"]

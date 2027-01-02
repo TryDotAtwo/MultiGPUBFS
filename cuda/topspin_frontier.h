@@ -147,6 +147,7 @@ MGBFS_TOPSPIN_EXPORT int mgbfs_rotation_traverse_v1(
 MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_dihedral_max_degree_v1(void);
 MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_dihedral_antipodal_v1(void);
 MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_dihedral_adjacent_rank_v1(void);
+MGBFS_TOPSPIN_EXPORT uint32_t mgbfs_dihedral_multiset_adjacent_rank_v1(void);
 MGBFS_TOPSPIN_EXPORT int mgbfs_dihedral_traverse_v1(
     uint32_t n, uint32_t mode, const uint32_t* devices, uint32_t device_count,
     uint32_t warmups, uint32_t ring_capacity_per_device, uint64_t* layer_counts,

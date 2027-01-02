@@ -664,3 +664,34 @@ def test_dihedral_direct_rank_refuses_stale_worker_capability_and_wrong_receipt(
     monkeypatch.setattr(_topspin,"_invoke",lambda *a,**k:{"dihedral_rank_edit_enabled":False})
     with pytest.raises(RuntimeError,match="DIHEDRAL_ADJACENT_RANK_RECEIPT"):
         _topspin.traverse(None,tmp_path/"result",None,{},(0,),request)
+
+
+def test_multiset_rank_edit_capability_is_separate_and_no_fake_uniform_geometry():
+    n=15
+    cycle=[(i+1)%n for i in range(n)]
+    reflection=[(-i)%n for i in range(n)]
+    swap=list(range(n));swap[0],swap[-1]=swap[-1],swap[0]
+    graph=GraphDefinition.permutation([cycle,reflection,swap],list(range(11))+[11]*4)
+    request=_topspin.dihedral_request(graph,None)
+    assert request["rank_layout"]=="dihedral_multiset"
+    assert request["rotation_adjacent_moves"]==1
+    assert _topspin.dihedral_rank_edit_requests(request,{"dihedral_adjacent_rank_v1":True},{})==(request,None)
+    caps={"dihedral_multiset_adjacent_rank_v1":True}
+    direct,decoded=_topspin.dihedral_rank_edit_requests(request,caps,{})
+    assert direct["dihedral_rank_edit_capability"]=="dihedral_multiset_adjacent_rank_v1"
+    assert direct["rotation_direct_steps"] is True and decoded["rotation_direct_steps"] is False
+    assert "dihedral_rank_edit_phases_per_adjacent_label" not in direct
+    assert {k:v for k,v in direct.items() if k!="rotation_direct_steps"}=={k:v for k,v in decoded.items() if k!="rotation_direct_steps"}
+    assert _topspin.dihedral_rank_edit_requests(dict(request,rank_layout="dihedral_blocks"),caps,{})[1] is None
+    forced,contrast=_topspin.dihedral_rank_edit_requests(request,caps,{"MGBFS_ORBIT_DIRECT_STEPS":"0"})
+    assert forced["rotation_direct_steps"] is False and contrast is None
+
+
+def test_multiset_rank_edit_rejects_distinct_only_native_worker(monkeypatch):
+    request=dict(n=15,mode="dense",rank_layout="dihedral_multiset",rotation_moves=(),
+                 orbit_kind="dihedral",dihedral_rank_edit_supported=True,rotation_direct_steps=True,
+                 dihedral_rank_edit_capability="dihedral_multiset_adjacent_rank_v1")
+    monkeypatch.setattr(_topspin.ct,"CDLL",lambda _:SimpleNamespace(mgbfs_dihedral_adjacent_rank_v1=lambda:1))
+    monkeypatch.setattr(_topspin,"_dihedral_function",lambda *_:(None,2))
+    with pytest.raises(_topspin.FrontierUnavailable,match="DIHEDRAL_ADJACENT_RANK_ABI_CHANGED"):
+        _topspin._native_call(dict(request,library="fixture"))
