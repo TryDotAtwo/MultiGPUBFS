@@ -225,8 +225,8 @@ def test_cluster_coordinator_analytic_keeps_worker_sequence(tmp_path, monkeypatc
     assert not thread.is_alive()
 
 def test_witnessed_all_shared_labels_decline_before_local_enumeration(monkeypatch):
-    # Both labels visibly change both independent rows at the root, so
-    # this is a pure synchronized orbit: no useful private closure.
+    # Both blocks have identical rooted labeled physical programs, so
+    # only one factor exists. No repeated local closure is worthwhile.
     g=GraphDefinition.matrix(2,1,[([0,0,0,0],5),([2,0,0,2],5)],[1,1])
     def inadmissible(*args):
         raise AssertionError("local orbit should not be enumerated")
@@ -331,7 +331,7 @@ def test_pure_synchronized_groups_are_independent_even_without_private_moves():
     plan=compile_coupled_matrix_layers(graph)
     assert plan.group_state_counts==(2,2)
     assert plan.factor_state_counts==(2,2,2,2)
-    assert plan.group_enumerated_state_counts==(2,2)
+    assert plan.group_enumerated_state_counts==(0,0)
     assert plan.group_profile_counts==(0,0)
     assert plan.layer_sizes()==(1,2,1)
     _oracle(graph,plan,4)
@@ -339,7 +339,7 @@ def test_pure_synchronized_groups_are_independent_even_without_private_moves():
 
 def test_pure_and_profile_components_compose_without_global_enumeration():
     # Four active rows plus a frozen anchor. One partial-synchrony group
-    # and one pure shared group. The second is locally enumerated exactly.
+    # and one pure shared group. The second uses its exact tail/cycle.
     n=5
     I=[int(i==j) for i in range(n) for j in range(n)]
     moves=[]
@@ -356,9 +356,102 @@ def test_pure_and_profile_components_compose_without_global_enumeration():
     graph=GraphDefinition.matrix(n,1,moves,[1,2,3,4,1])
     plan=compile_coupled_matrix_layers(graph)
     assert plan.group_state_counts==(5,2)
-    assert plan.group_enumerated_state_counts[1]==2
+    assert plan.group_enumerated_state_counts[1]==0
     if plan.group_profile_quotient[0].get("selected"):
         assert plan.group_enumerated_state_counts[0]==4
         assert plan.group_profile_quotient[0]["representatives"]==4
     else:assert plan.group_enumerated_state_counts[0]==0
     _oracle(graph,plan,18)
+
+
+def test_synchronized_single_map_arbitrary_numbering_and_tail_period():
+    from math import lcm
+    from multigpubfs.matrix_coupled_layers import _SynchronizedSingleMapLayers
+    from multigpubfs.structural_storage import ProofStorage
+    rng=Random(9187)
+    for _ in range(25):
+        shapes=tuple((rng.randrange(4),rng.randrange(1,6)) for _ in range(3))
+        rows=[];moves=[]
+        for mu,p in shapes:
+            n=mu+p
+            order=[0]+rng.sample(list(range(1,n)),n-1)
+            a=[None]*n
+            for i,x in enumerate(order):
+                a[x]=order[i+1] if i+1<n else order[mu]
+            rows.append(tuple((f,) for f in range(n)))
+            moves.append(tuple(a))
+        plan=_SynchronizedSingleMapLayers(rows,moves,ProofStorage(None))
+        x=(0,)*len(rows);seen=set();d=0
+        while x not in seen:
+            assert list(plan.iter_layer_states(d))==[x]
+            seen.add(x);d+=1
+            x=tuple(m[v] for m,v in zip(moves,x))
+        assert d==max(mu for mu,_ in shapes)+lcm(*(p for _,p in shapes))
+        assert plan.layer_sizes()==(1,)*d
+        assert plan.enumerated_states==0
+        assert list(plan.iter_layer_states(d))==[]
+
+
+def test_synchronized_single_map_coprime_periods_without_joined_orbit():
+    from math import prod
+    from multigpubfs.matrix_coupled_layers import _SynchronizedSingleMapLayers
+    from multigpubfs.structural_storage import ProofStorage
+    periods=(3,5,7,11,13)
+    mu=(0,1,2,3,4)
+    lengths=[a+b for a,b in zip(mu,periods)]
+    rows=[tuple((i,) for i in range(n)) for n in lengths]
+    moves=tuple(tuple(range(1,n))+(a,) for a,n in zip(mu,lengths))
+    p=_SynchronizedSingleMapLayers(rows,moves,ProofStorage(None))
+    assert p.domain==max(mu)+prod(periods)
+    assert p.cross_orbit["local_state_visits"]==sum(lengths)
+    assert p.enumerated_states==0
+    for d in (0,1,7,p.domain-1):
+        assert list(p.iter_layer_states(d))==[tuple(d if d<a else a+(d-a)%b for a,b in zip(mu,periods))]
+
+
+def test_layer_product_piecewise_constant_and_dense():
+    from multigpubfs.workload_geometry import _convolve_layers
+    rng=Random(7521)
+    for i in range(30):
+        if i%2:
+            a=[rng.randrange(1,100) for _ in range(rng.randrange(2,80))]
+            b=[v for v in (1,9,3,0,2) for _ in range(rng.randrange(3,30))]
+        else:
+            a=[rng.randrange(1,100) for _ in range(rng.randrange(2,30))]
+            b=[rng.randrange(1,100) for _ in range(rng.randrange(2,30))]
+        expected=[0]*(len(a)+len(b)-1)
+        for j,x in enumerate(a):
+            for k,y in enumerate(b):expected[j+k]+=x*y
+        assert _convolve_layers(a,b)==expected
+        assert _convolve_layers(b,a)==expected
+
+
+def test_two_disjoint_synchronized_cycles_no_joint_enumeration():
+    from math import prod
+    periods=(3,5,7,11,13);w=sum(periods);n=2*w
+    seed=[0]*n
+    moves=[]
+    for group in range(2):
+        a=[int(i==j) for i in range(n) for j in range(n)]
+        offset=group*w
+        for p in periods:
+            seed[offset]=1
+            for j in range(p):
+                a[(offset+j)*n+offset+j]=0
+                a[(offset+j)*n+offset+(j-1)%p]=1
+            offset+=p
+        moves.append((a,0))
+    g=GraphDefinition.matrix(n,1,moves,seed)
+    plan=compile_coupled_matrix_layers(g)
+    m=prod(periods)
+    assert plan.domain==m*m
+    assert plan.group_enumerated_state_counts==(0,0)
+    assert plan.layer_sizes()==tuple(range(1,m+1))+tuple(range(m-1,0,-1))
+    d=3
+    expected=set()
+    for i in range(d+1):
+        v=list(seed)
+        for label,reps in ((0,i),(1,d-i)):
+            for _ in range(reps):v=g.successor(v,label)
+        expected.add(tuple(v))
+    assert set(plan.iter_layer_states(d))==expected

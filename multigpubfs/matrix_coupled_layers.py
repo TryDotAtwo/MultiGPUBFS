@@ -5,7 +5,7 @@ the physical signed-word semantics. Local maps can be noninvertible and
 each label may use its own modulus. No global Cartesian orbit is built.
 """
 from collections import deque
-from math import prod
+from math import lcm, prod
 from sys import getsizeof
 
 from .coupled_layers import _close, _profile_product
@@ -188,8 +188,8 @@ def _residue(value, mod):
     return value % mod if mod else value
 
 
-def _local_maps(seed, cols, fixed, block, matrices, storage):
-    """Enumerate only the exact local projected orbit, with original labels."""
+def _local_programs(seed, cols, fixed, block, matrices, storage):
+    """Canonical physical programs in block-relative coordinates."""
     check = storage.check
     positions = tuple(i*cols+c for i in block for c in range(cols))
     local = {i:j for j,i in enumerate(block)}
@@ -205,6 +205,14 @@ def _local_maps(seed, cols, fixed, block, matrices, storage):
             ops.append((variable, constants))
         programs.append((tuple(ops), mod))
 
+    return positions,tuple(programs)
+
+
+def _local_maps(seed, cols, fixed, block, matrices, storage, *, prepared=None):
+    """Enumerate only the exact local projected orbit, with original labels."""
+    check=storage.check
+    positions,programs=(_local_programs(seed,cols,fixed,block,matrices,storage)
+                        if prepared is None else prepared)
     # Equal physical programs share local successor evaluation only.
     # Keep the full label-to-program map; no loss of label semantics.
     unique = tuple(dict.fromkeys(programs))
@@ -256,10 +264,31 @@ def compile_coupled_matrix_layers(graph, check=None, *, evidence=None,preferred_
     if partition is None:
         return None
     seed, cols, fixed, blocks, matrices = partition
+    # If all independent blocks have the same root and physical labeled
+    # programs after renaming coordinates, their states remain identical
+    # under every word. There is only one effective factor, not a product.
+    # Defer to the ordinary exact coordinate/one-factor portfolio before
+    # paying for repeated local closure. This is not a rejection of dense
+    # shared labels: nonidentical factors may have a useful cross orbit.
+    first=None
+    distinct=False
+    prepared={}
+    for block in blocks:
+        check()
+        pos,programs=_local_programs(seed,cols,fixed,block,matrices,storage)
+        signature=(tuple(seed[i] for i in pos),programs)
+        if first is None:
+            first=signature
+            prepared[block]=(pos,programs)
+        elif signature!=first:
+            prepared[block]=(pos,programs)
+            distinct=True
+            break
+    if not distinct:return None
     positions, states, maps = [], [], []
     for block in blocks:
         check()
-        pos, rows, transitions = _local_maps(seed,cols,fixed,block,matrices,storage)
+        pos, rows, transitions = _local_maps(seed,cols,fixed,block,matrices,storage,prepared=prepared.pop(block,None))
         if len(rows) > 1:
             positions.append(pos)
             states.append(rows)
@@ -344,6 +373,9 @@ def _compile_group(factors,labels,positions,states,maps,identities,by_label,stor
         # other components' profile search.
         moves = tuple(dict.fromkeys(tuple(maps[f][label] for f in factors)
                                     for label in labels))
+        if len(moves)==1:
+            plan=_SynchronizedSingleMapLayers(rows,moves[0],storage,count_evidence=count_evidence)
+            return group_positions,plan
         independence = alias_independence(moves,storage)
         plan = compile_commuting_profiles(rows,moves,check,independence,exact_local_orbits=True)
         if plan is None:
@@ -371,6 +403,82 @@ def _compile_group(factors,labels,positions,states,maps,identities,by_label,stor
                                 count_evidence=count_evidence,preferred=preferred)
         if not hasattr(plan,"enumerated_states"):plan.enumerated_states = 0
     return group_positions, plan
+
+
+class _SynchronizedSingleMapLayers:
+    """Exact tail/cycle product, with no joint state enumeration."""
+    profile_count=0
+    enumerated_states=0
+    label_applications=0
+
+    def __init__(self,rows,move,storage,*,count_evidence=None):
+        self.rows=rows
+        check=storage.check
+        sequences=[]
+        tails=[]
+        periods=[]
+        for row,m in zip(rows,move,strict=True):
+            n=len(row)
+            # The normal local BFS numbering already is chronological for
+            # one effective map. Verify that fact directly; arbitrary
+            # finite factor maps can still use a complete local walk.
+            chronological=True
+            for i in range(n-1):
+                check()
+                if m[i]!=i+1:
+                    chronological=False
+                    break
+            if chronological and 0<=m[-1]<n:
+                tails.append(m[-1])
+                periods.append(n-m[-1])
+                sequences.append(range(n))
+                continue
+            storage.fits(storage.tuple_bytes(n)+n*(2*storage.pointer+getsizeof(n)))
+            seen={}
+            sequence=[]
+            x=0
+            footprint=getsizeof(seen)+getsizeof(sequence)
+            while x not in seen:
+                check()
+                seen[x]=len(sequence)
+                storage.retain(storage.pointer+getsizeof(x))
+                sequence.append(x)
+                x=m[x]
+                new_footprint=getsizeof(seen)+getsizeof(sequence)
+                if new_footprint!=footprint:
+                    storage.refresh()
+                    footprint=new_footprint
+            if len(sequence)!=n:
+                raise RuntimeError("SYNCHRONIZED_LOCAL_ORBIT_CLOSURE")
+            tails.append(seen[x])
+            periods.append(n-seen[x])
+            storage.retain(storage.tuple_bytes(n))
+            sequences.append(tuple(sequence))
+            del seen,sequence
+            storage.refresh()
+        self.sequences=tuple(sequences)
+        self.tails=tuple(tails)
+        self.periods=tuple(periods)
+        self.mu=max(tails)
+        self.period=lcm(*periods)
+        self.domain=self.mu+self.period
+        self.profile_distance_upper_bound=self.domain-1
+        if count_evidence is not None:count_evidence(self.domain,self.profile_distance_upper_bound)
+        # Public layer vector is required even if the orbit is symbolic.
+        # Refuse before allocation when the mandatory output will not fit.
+        storage.retain(storage.tuple_bytes(self.domain))
+        self.sizes=(1,)*self.domain
+        self.cross_orbit={"method":"synchronized_single_map_tail_cycle",
+                          "local_tails":list(tails),"local_periods":list(periods),
+                          "global_tail":self.mu,"global_period":self.period,
+                          "local_state_visits":sum(map(len,sequences))}
+
+    def layer_sizes(self):return self.sizes
+
+    def iter_layer_states(self,depth):
+        if 0<=depth<self.domain:
+            yield tuple(v for rows,seq,mu,period in zip(self.rows,self.sequences,self.tails,self.periods)
+                        for v in rows[seq[depth if depth<mu else mu+(depth-mu)%period]])
 
 
 class _JoinedLocalLayers:
@@ -467,20 +575,14 @@ class _IndependentCoupledLayers:
         sizes = (1,)
         storage.refresh()
         check = storage.check
+        from .workload_geometry import _convolve_layers
         for _,plan in components:
             counts = plan.layer_sizes()
             width = len(sizes)+len(counts)-1
             # Each coefficient is bounded by the certified whole product
             # domain. Price list/tuple plus integer storage before allocation.
             storage.fits(2*storage.tuple_bytes(width)+width*getsizeof(self.domain))
-            new = [0]*width
-            progress = ProofProgress(check)
-            for i,a in enumerate(sizes):
-                check()
-                for j,b in enumerate(counts):
-                    new[i+j] += a*b
-                progress.advance(len(counts),(len(sizes)-i-1)*len(counts))
-            sizes = tuple(new)
+            sizes = tuple(_convolve_layers(sizes,counts,check))
             storage.refresh()
         self.sizes = sizes
         if sum(sizes) != self.domain:

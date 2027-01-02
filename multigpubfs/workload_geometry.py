@@ -125,16 +125,22 @@ def _path_layer_polynomial(path_counts, check=None):
 
 
 def _convolve_layers(left, right, check=None):
-    # For a constant coefficient vector a sliding window gives the same
-    # product in output-linear work. Includes a directed cycle histogram.
+    """Exact nonnegative layer convolution with optional sparse differences.
+
+    If B is piecewise constant, multiply A by (1-z)B and integrate
+    coefficients once. The operation count includes both change scans,
+    the selected replay scan, and the integration. No timing transfer.
+    """
+    if not left or not right:
+        return []
     if len(left) > len(right):
         left, right = right, left
     width = len(left) + len(right) - 1
     progress = ProofProgress(check)
-    if len(left) == 1 and left[0] == 1:
-        return list(right)
-    if not left or not right:
-        return []
+    if check is None:check=lambda:None
+    if len(left)==1:
+        if left[0]==1:return list(right)
+        return [left[0]*v for v in right]
     if all(x == right[0] for x in right):
         left, right = right, left
     sizes = [0] * width
@@ -148,7 +154,44 @@ def _convolve_layers(left, right, check=None):
             sizes[depth] = total * left[0]
             progress.advance(1, width-depth-1)
         return sizes
+    # For small or dense profiles, do not buy an additional scan unless
+    # even its cheapest possible outcome reduces the coefficient work.
+    a,b=len(left),len(right)
+    scan=2*(a+b)+width
+    dense=a*b
+    if scan+min(a,b)<dense:
+        def jumps(seq):
+            prev=0
+            for i,v in enumerate(seq):
+                check()
+                delta=v-prev
+                if delta:yield i,delta
+                prev=v
+            if prev:yield len(seq),-prev
+        jl=sum(1 for _ in jumps(left))
+        jr=sum(1 for _ in jumps(right))
+        if min(jl*b,jr*a)+scan<dense:
+            if jr*a<jl*b:
+                left,right=right,left
+                jl=jr
+            count=0
+            for shift,delta in jumps(left):
+                check()
+                # The last coefficient of (1-z)AB lies just beyond
+                # the returned interval and is not needed.
+                for i,v in enumerate(right):
+                    if shift+i>=width:break
+                    sizes[shift+i]+=delta*v
+                count+=1
+                progress.advance(len(right),(jl-count)*len(right)+width)
+            total=0
+            for i,v in enumerate(sizes):
+                total+=v
+                sizes[i]=total
+                progress.advance(1,width-i-1)
+            return sizes
     for prefix, ways in enumerate(left):
+        check()
         for depth, count in enumerate(right, prefix):
             sizes[depth] += ways * count
         progress.advance(len(right), (len(left)-prefix-1)*len(right))
