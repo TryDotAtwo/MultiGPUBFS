@@ -347,6 +347,17 @@ def compile_commuting_window(graph,targets,extra,check=None):
         return None
     rows,moves,labels,aliases,identity_labels,schedule,eligible,facts=model
     if schedule[0] in ("split","rectangle"):
+        groups=schedule[1];rev=schedule[2]
+        if len(groups)>2 or (len(groups)==2 and not all(rev)):
+            from .multi_quotient_path import recover_targets,compile_quotient_window
+            from .structural_storage import ProofUnavailable
+            recovered=recover_targets(rows,moves,labels,groups,rev,eligible,storage,attempt=facts)
+            if recovered is not None:
+                try:
+                    return compile_quotient_window(recovered,aliases,identity_labels,extra,dict(facts),storage)
+                except (ProofUnavailable,MemoryError):
+                    del recovered
+            storage.refresh()
         from .factor_word_window import compile_factor_word_window
         return compile_factor_word_window(rows,moves,labels,aliases,identity_labels,
                                           schedule,eligible,facts,extra,storage)

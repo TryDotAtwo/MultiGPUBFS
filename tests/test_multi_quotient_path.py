@@ -1,0 +1,134 @@
+from itertools import product
+from math import factorial
+from random import Random
+from time import perf_counter
+
+from multigpubfs import GraphDefinition,open_session
+from multigpubfs.commuting_nearest import compile_commuting_nearest
+from multigpubfs.commuting_window import compile_commuting_window
+from multigpubfs.multi_quotient_path import recover_targets,compile_quotient_window
+from multigpubfs.structural_storage import ProofStorage
+from test_multi_quotient_layers import _physical_permutation,_hidden_actions,_irreversible_maps
+from test_factor_word_window import _permutation_brute,_word_sets
+from test_rectangle_nearest import _joint
+
+
+def _target(graph,word):
+    t=graph.start
+    for g in word:t=graph.successor(t,g)
+    return tuple(t)
+
+
+def test_public_huge_hidden_target_and_exact_windows(tmp_path):
+    n=24;g=_physical_permutation(n)
+    target=_target(g,range(2*n))
+    started=perf_counter()
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.solve(g,targets=[target],goal_mode="window",extra_steps=2,max_paths=5)
+    f=r.report
+    assert f["backend"]=="analytic_component_quotient_window"
+    assert f["d_min"]==2*n
+    # Independent local enumeration verifies the length-2 and length-4
+    # words for each S3 coordinate, then exact multinomial interleavings.
+    rows,moves=_hidden_actions(1);root=(0,);goal=(moves[1][0][moves[0][0][0]],)
+    counts={root:1};local=[]
+    for d in range(5):
+        local.append(counts.get(goal,0));after={}
+        for x,c in counts.items():
+            for m in moves:
+                y=(m[0][x[0]],);after[y]=after.get(y,0)+c
+        counts=after
+    h0=factorial(2*n)//2**n
+    h2=n*local[4]*factorial(2*n+2)//(factorial(4)*2**(n-1))
+    assert local[2]==1 and local[3]==0
+    assert f["commuting_window_lengths"]==[{"length":2*n,"count":h0},{"length":2*n+2,"count":h2}]
+    assert f["exact_window_word_count"]==h0+h2
+    assert f["quotient_target_orbits"]==[6]*n
+    words=list(r.iter_paths())
+    assert len(words)==5 and len({tuple(w["generator_ids"]) for w in words})==5
+    for w in words:assert _target(g,w["generator_ids"])==target
+    print("huge quotient window",6**n,"vertices", "exact words",h0+h2,"seconds",perf_counter()-started,f["quotient_target_accounted_geometry"],f["commuting_window_local_length_entries"],f["commuting_window_transitions"])
+    p=compile_commuting_nearest(g,[(0,target)])
+    assert p is not None and p.backend=="analytic_component_quotient_path"
+    assert p.witness[0]==2*n and _target(g,p.witness[3])==target
+
+
+def test_aliases_identity_unreachable_and_ties():
+    g0=_physical_permutation(3);moves=g0.action["generators"]
+    g=GraphDefinition.permutation([moves[0],moves[0],list(range(len(g0.start)))]+moves[1:],g0.start)
+    target=_target(g,[0,4]);other=_target(g,[3,5])
+    bad=list(g.start)
+    # Local catalogue membership holds, but a single block's global
+    # parity cannot disagree with the other two blocks.
+    bad[:12]=_target(g,[0])[:12]
+    bad=tuple(bad)
+    targets=[bad,target,other]
+    p=compile_commuting_window(g,list(enumerate(targets)),2)
+    assert p is not None and p.backend=="analytic_component_quotient_window"
+    expected=_permutation_brute(g,targets,4)
+    assert p.proof.witness[:3]==(2,1,target)
+    assert p.exact_count==sum(map(len,expected.values()))
+    for length in range(2,5):
+        words=list(p.candidates(length,lambda:None))
+        assert len(words)==len(set(words)) and set(words)==expected.get(length,set())
+    q=compile_commuting_nearest(g,[(0,bad)])
+    assert q is not None and q.witness is None
+    # Alias identity is counted even when its quotient orbit is singleton.
+    p=compile_commuting_window(g,[(0,tuple(g.start))],2)
+    expected=_permutation_brute(g,[tuple(g.start)],2)
+    assert p.exact_count==sum(map(len,expected.values()))
+
+
+def test_partial_inverse_and_noninvertible_against_oracle():
+    for rows,moves,groups,rev in [
+        (*_hidden_actions(3,residual=True),tuple((2*i,2*i+1) for i in range(5)),(True,)*10),
+        (*_irreversible_maps(5),tuple((i,) for i in range(5)),(False,)*5)]:
+        sizes=tuple(map(len,rows));d=_joint(moves,sizes)
+        rng=Random(67)
+        codes=list(dict.fromkeys(rng.sample(list(d),min(5,len(d)))+
+                                [tuple(rng.randrange(k) for k in sizes) for _ in range(8)]))
+        eligible=[(i,t,t) for i,t in enumerate(codes)]
+        s=ProofStorage(None)
+        r=recover_targets(rows,moves,tuple(range(len(moves))),groups,rev,eligible,s)
+        assert r is not None
+        assert {t:dist for _,t,_,dist in r.decoded}=={t:d[t] for t in codes if t in d}
+        assert r.witness[:3]==min((d[t],i,t) for i,t in enumerate(codes) if t in d)
+        # Exact short window including all hits, independently enumerate
+        # words where bounded by the tested contract.
+        if not all(rev):
+            p=compile_quotient_window(r,tuple((i,) for i in range(len(moves))),(),1,{},s)
+            maximum=r.witness[0]+1
+            expected=_word_sets(moves,tuple((i,) for i in range(len(moves))),eligible,maximum)
+            assert p.exact_count==sum(map(len,expected.values()))
+            for length in range(r.witness[0],maximum+1):
+                got=list(p.candidates(length,lambda:None))
+                assert len(got)==len(set(got)) and set(got)==expected.get(length,set())
+
+
+def test_public_irreversible_hidden_axes_and_longer_words(tmp_path):
+    n=7;rows,moves=_irreversible_maps(n);width=3*n
+    matrices=[]
+    for g in moves:
+        mx=[0]*(width*width)
+        for f,m in enumerate(g):
+            for x,y in enumerate(m):mx[(f*3+y)*width+f*3+x]=1
+        matrices.append((mx,2))
+    # Duplicate a real label and add identity: a longer path may
+    # include arbitrary repeated resets and globally invisible loops.
+    I=[int(i==j) for i in range(width) for j in range(width)]
+    g=GraphDefinition.matrix(width,1,matrices+[matrices[0],(I,2)],[1,0,0]*n)
+    target=_target(g,range(n))
+    proof=compile_commuting_window(g,[(0,target)],1)
+    assert proof is not None and proof.backend=="analytic_component_quotient_window"
+    assert proof.proof.witness[0]==n
+    # Every effective reset occurs at least once. At length n, only
+    # the first component has two alias choices. At n+1 there is
+    # either one identity or one repeated component (two aliases).
+    a=2*factorial(n)
+    b=factorial(n+1)*(2+2+(n-1))
+    assert proof.facts["commuting_window_lengths"]==[{"length":n,"count":a},{"length":n+1,"count":b}]
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.solve(g,targets=[target],goal_mode="window",extra_steps=1,max_paths=3)
+    assert r.report["backend"]=="analytic_component_quotient_window"
+    assert r.report["exact_window_word_count"]==a+b
+    for w in r.iter_paths():assert _target(g,w["generator_ids"])==target

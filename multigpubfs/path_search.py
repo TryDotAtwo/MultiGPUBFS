@@ -1362,7 +1362,7 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
     counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
-                     "analytic_rectangular_word_window")
+                     "analytic_rectangular_word_window","analytic_component_quotient_window")
     if product.backend in ("analytic_marker_window", "analytic_reversal_window",*counted_windows):
         proof = product.proof
         witness=proof.nearest(targets, check)
@@ -1404,7 +1404,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
             writer.flush()
             report["completed_through_length"] = length
         return
-    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path"):
+    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path"):
         report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])

@@ -34,6 +34,10 @@ class CommutingSplitNearest(CommutingNearest):
     backend="analytic_commuting_split_path"
 
 
+class QuotientNearest(CommutingNearest):
+    backend="analytic_component_quotient_path"
+
+
 class RectangularNearest(CommutingNearest):
     backend="analytic_rectangular_reverse_path"
 
@@ -344,29 +348,19 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_near
         return rectangle_nearest and not all(reverse_labels())
     dense_shared=all(not a or len(a)==len(moves) for a in active)
     class_facts={}
-    if not usable(cert) and not (dense_shared and split_usable(cert)):
+    if not usable(cert) and not (dense_shared and len(_commuting_components(cert,check))>=2):
         if dense_shared and not (split_nearest or rectangle_nearest):
             return None
-        # With every factor shared, a separator is impossible. If all
-        # labels are nonbijective, no reverse alphabet exists either.
-        # Do not buy pair certificates merely to start rectangle search.
-        if dense_shared and rectangle_usable() and not any(reverse_labels()):
-            classes=None
-        else:
-            classes=ClassCommutation(moves,storage,cert,bounded_catalogue=True)
-        # Retain the existing separator's input-linear proof allowance.
-        # For a fully shared split, no separator can finalize a factor;
-        # count the actual scalar outputs already produced by compulsory
-        # local catalogue construction. A pair proof may spend up to
-        # that geometry in reads, not a wall-time prediction.
-        if classes is not None:
-            allowance=classes.input_reads
-            if split_nearest and dense_shared:
-                allowance=max(allowance,sum(len(rr)*len(rr[0])*len(set(mm))
-                                           for rr,mm in zip(rows,maps)))
-            cert=classes.refine(max_reads=allowance,
-                accept=split_usable if dense_shared else usable)
-            class_facts=classes.evidence()
+        # A dense shared component may still have exact quotient
+        # coordinates, even when all effective maps are irreversible.
+        classes=ClassCommutation(moves,storage,cert,bounded_catalogue=True)
+        allowance=classes.input_reads
+        if split_nearest and dense_shared:
+            allowance=max(allowance,sum(len(rr)*len(rr[0])*len(set(mm))
+                                       for rr,mm in zip(rows,maps)))
+        cert=classes.refine(max_reads=allowance,
+            accept=None if dense_shared else usable)
+        class_facts=classes.evidence()
         if not usable(cert) and not split_usable(cert) and not rectangle_usable():
             return None
     groups=_commuting_components(cert,check)
@@ -429,6 +423,15 @@ def compile_commuting_nearest(graph,targets,check=None):
     if model is None:
         return None
     rows,moves,labels,_,_,schedule,eligible,facts=model
+    if schedule[0] in ("split","rectangle"):
+        groups=schedule[1];rev=schedule[2]
+        if len(groups)>2 or (len(groups)==2 and not all(rev)):
+            from .multi_quotient_path import recover_targets
+            recovered=recover_targets(rows,moves,labels,groups,rev,eligible,storage,attempt=facts)
+            if recovered is not None:
+                facts.update(recovered.facts)
+                return QuotientNearest(recovered.witness,facts)
+            storage.refresh()
     if schedule[0]=="rectangle":
         from .rectangle_nearest import rectangle_nearest
         best,rectangle_facts=rectangle_nearest(rows,moves,labels,eligible,storage)

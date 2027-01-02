@@ -245,14 +245,13 @@ class MultiQuotientLayers:
                 selected.append(j);stack.append(choices(len(stack),left))
 
 
-def compile_multi_quotient(rows,moves,groups,storage,prework,reversible):
-    """Return (plan or None, actual new accounted work).
+def _recover(rows,moves,groups,storage,work,reversible,*,keep_signatures=False):
+    """Certify complete component orbits and optionally a joint residual.
 
-    reversible() supplies exact per-label bijectivity only if partial
-    extraction requires cancellation of the selected components.
+    Keep signatures until any target decoding completes. Partial
+    extraction requires bijective selected alphabets on actual maps.
     """
-    check=storage.check;f=len(rows);g=len(moves)
-    work=_Work(prod(map(len,rows))*g*f-prework)
+    check=storage.check
     tables,facts=_quotient_tables(rows,moves,groups,storage,work)
     trials=[];accepted=[]
     for i,(group,quotient) in enumerate(zip(groups,tables)):
@@ -260,35 +259,42 @@ def compile_multi_quotient(rows,moves,groups,storage,prework,reversible):
         orbit=_RecoveredOrbit(rows,moves,group,quotient,storage,work)
         if orbit.run():accepted.append(i)
         trials.append(orbit)
-    if not accepted:return None,work.done
+    if not accepted:return None
     reversible_reads=0
     if len(accepted)!=len(groups):
         rev,reversible_reads=reversible()
-        # Independently identifiable noninvertible components cannot
-        # necessarily be cancelled in a partial factorization.
         accepted=[i for i in accepted if all(rev[g] for g in groups[i])]
-        if not accepted:return None,work.done
+        if not accepted:return None
     residual=[i for i in range(len(groups)) if i not in accepted]
     chosen=[trials[i] for i in accepted]
-    # Certification is complete. Keep actual orbit prefixes only,
-    # not the quotient signature tables or failed signature maps.
-    for trial in trials:
-        trial.tables=None;trial.signature_index.clear()
-    del tables
+    if not keep_signatures:
+        for o in chosen:
+            o.tables=None;o.signature_index.clear()
     if residual:
+        for i in residual:
+            trials[i].tables=None;trials[i].signature_index.clear()
         if len(residual)==1:
             rest=trials[residual[0]]
             if not rest.complete:rest.run(signature=False)
         else:
             labels=tuple(g for i in residual for g in groups[i])
-            # A combined residual has a different state space; its
-            # individual failed trials cannot serve as a visited set.
-            # Release those prefixes before buying the new closure.
             for i in residual:trials[i]=None
             storage.refresh()
             rest=_RecoveredOrbit(rows,moves,labels,None,storage,work)
             rest.run(signature=False)
         chosen.append(rest)
+    facts.update(method="local_quotient_components",commutation_components=len(groups),
+                 independent_components=len(accepted),residual_components=len(residual))
+    return chosen,len(accepted),reversible_reads,facts
+
+
+def compile_multi_quotient(rows,moves,groups,storage,prework,reversible):
+    """Return (plan or None, actual new accounted work)."""
+    check=storage.check;f=len(rows);g=len(moves)
+    work=_Work(prod(map(len,rows))*g*f-prework)
+    recovered=_recover(rows,moves,groups,storage,work,reversible)
+    if recovered is None:return None,work.done
+    chosen,_,reversible_reads,facts=recovered
     # More than one nontrivial product factor required for a gain.
     chosen=[o for o in chosen if len(o.states)>1]
     if len(chosen)<2:return None,work.done
@@ -328,9 +334,7 @@ def compile_multi_quotient(rows,moves,groups,storage,prework,reversible):
     # needed by the immutable archive plan. Release proof tables.
     for o in chosen:
         o.tables=None;o.signature_index.clear();o.index.clear()
-    facts.update(method="local_quotient_components",commutation_components=len(groups),
-                 independent_components=len(accepted),residual_components=len(residual),
-                 component_orbits=[len(o.states) for o in chosen],
+    facts.update(component_orbits=[len(o.states) for o in chosen],
                  domain=domain,convolution_products=convolution,
                  accounted_candidate_geometry=prework+reversible_reads+work.done,
                  explicit_map_read_geometry=direct,
