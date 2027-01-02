@@ -299,7 +299,20 @@ def compile_multi_quotient(rows,moves,groups,storage,prework,reversible):
     """Return (plan or None, actual new accounted work)."""
     check=storage.check;f=len(rows);g=len(moves)
     work=_Work(prod(map(len,rows))*g*f-prework)
-    recovered=_recover(rows,moves,groups,storage,work,reversible)
+    probed=_probe_orbits(rows,moves,groups,storage,work)
+    if not probed[1] and len(groups)>2:
+        flags,reads=reversible()
+        if all(flags):
+            from .multi_offset_layers import compile_offset_profiles
+            try:
+                plan=compile_offset_profiles(rows,moves,probed,storage,work,prework,reads)
+            except (ProofUnavailable,MemoryError):
+                plan=None
+            # The offset compiler consumes quotient tables. The
+            # ordinary two-orbit overlap route remains available if
+            # this exact proof does not earn its full cost.
+            return plan,work.done
+    recovered=_recover(rows,moves,groups,storage,work,reversible,probed=probed)
     if recovered is None:return None,work.done
     chosen,_,reversible_reads,facts=recovered
     # More than one nontrivial product factor required for a gain.
