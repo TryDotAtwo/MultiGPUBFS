@@ -132,16 +132,15 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
     from .rooted_sparse_packed import residue_support_wire
     from .affine_packed import native_program_geometry,PACKED_SHARED_OUTPUT_ABI
     shared=capabilities.get(PACKED_SHARED_OUTPUT_ABI) is True
-    aliases=[];cached_wires={}
+    from .packed_plan_equivalence import same_planner_options,exact_schema_one_alias
+    aliases=[];cached_wires={};schema_one=[]
     def alias(arm):
         if arm.recipe.adapter!="matrix-rooted-sparse" or not aliases:return None
         proof=arm.recipe.certificate;wire=bytes.fromhex(proof["rooted_program"])
         geometry=native_program_geometry(proof,shared_output=shared,
             reduced=arm.recipe.reduced,allow_sparse_rows=arm.recipe.sparse_rows)
         for other,evidence,op,ow in aliases:
-            if (arm.recipe.reduced==other.recipe.reduced and arm.recipe.sparse_rows==other.recipe.sparse_rows
-                    and arm.memory.backend==other.memory.backend and arm.memory.strategy==other.memory.strategy
-                    and arm.memory.launch_options==other.memory.launch_options and arm.preset==other.preset
+            if (same_planner_options(arm,other)
                     and all(proof[k]==op[k] for k in ("prime","key_bytes","rank_digits","original_elements",
                         "original_generators","source_graph_digest")) and wire==ow
                     and all(v["generator_bytes"]==geometry["native_generator_bytes"]
@@ -167,7 +166,26 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
                 reason="EXACT_ONE_BANK_DEVICE_PROGRAM_EQUIVALENCE",
                 equivalent_admitted_device_program=match,admission="NOT_ACQUIRED"))
             continue
+        proof=arm.recipe.certificate
+        duplicate=None
+        if proof.get("schema")==1:
+            comparable=[x for x in schema_one if same_planner_options(arm,x[0]) and
+                        all(proof.get(k)==x[1].get(k) for k in
+                            ("prime","rank_digits","digit_bits","key_bytes","original_elements"))]
+            # One optional comparison lease for the entire list, priced
+            # by the fastest completed comparable current query.
+            stop=monotonic()+min((x[3] for x in comparable),default=0)
+            if deadline is not None:stop=min(stop,deadline)
+            for other,other_proof,other_evidence,query_seconds in comparable:
+                if monotonic()>=stop:break
+                duplicate=exact_schema_one_alias(arm,proof,other,other_proof,other_evidence,
+                                                 capabilities,stop,query_seconds)
+                if duplicate is not None:break
+        if duplicate is not None:
+            equivalent.append(duplicate);continue
+        began=monotonic()
         evidence=examine(baseline,arm,prior)
+        query_seconds=monotonic()-began
         if evidence is None:
             missing=dict(candidate=arm.recipe.candidate,reason=last_error)
             unavailable.append(missing)
@@ -176,6 +194,8 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
             return done("UNVERIFIED","FINITE_DOMAIN_BASELINE_NATIVE_UNVERIFIED",
                         admission_diagnostic=last_error)
         observed.append((arm,evidence))
+        if proof.get("schema")==1 and all(v["history_layers"]==1 for v in evidence["geometry"]["ranks"]):
+            schema_one.append((arm,proof,evidence,query_seconds))
         if all(v["capacity"]>=upper for v in evidence["geometry"]["ranks"]):
             return done("RETAINED_BASELINE","FINITE_DOMAIN_BASELINE_ADMITS_ENTIRE_PROVED_BOX")
         if (has_compact and arm.recipe.adapter=="matrix-residue"
