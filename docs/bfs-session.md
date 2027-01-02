@@ -1924,3 +1924,11 @@ prices its transient solve, distinct from the retained checked receipt.
 A full-image label proves no all-length ambient future-target
 exclusion; other exact history routes remain available. See
 `research/astra-frontier-retirement/direct-local-full-source-union.md`.
+
+A compact ambient cover may be blind to the actual root. When its
+other exact covers are exhausted at hard extent pressure, the worker
+can derive the least invariant homogeneous module of the actual
+packed root and stream the same exact future image/label-union proof
+from level zero. A proven full-image label on a full box rules out
+this particular all-length target exclusion. See
+`research/astra-frontier-retirement/packed-root-invariant-module.md`.

@@ -117,3 +117,13 @@ def test_product_coset_retirement_receipt_requires_compact_single_cover():
     assert execution_evidence(direct,p) is not None
     direct['segment_memory_by_rank'][0]['future_history']['cost']['local_union_max_changed']=2
     assert execution_evidence(direct,p) is None
+    rooted=report_for(p)
+    for rank in rooted['segment_memory_by_rank']:
+        rank['future_history']['cost'].update(model='packed-root-homogeneous-span-v1',packed_root_attempts=1,packed_root_growth=2,packed_root_columns=3)
+    assert execution_evidence(rooted,p) is not None
+    for rank in rooted['segment_memory_by_rank']:
+        rank['future_history']['cost'].update(model='packed-root-homogeneous-union-v1',packed_root_union_steps=1,
+            stream_union_local_labels=0,stream_union_dense_labels=4,union_steps=2,cover_branches=3,union_payload_bytes=1234)
+    assert execution_evidence(rooted,p) is not None
+    rooted['segment_memory_by_rank'][0]['future_history']['cost']['stream_union_dense_labels']=3
+    assert execution_evidence(rooted,p) is None

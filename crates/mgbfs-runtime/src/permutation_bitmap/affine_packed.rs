@@ -289,6 +289,10 @@ impl PackedAffine {
     pub(crate) fn compile_layout_for_test(graph:&GraphDefinitionV2,adapter:&str,reduce:bool,sparse:bool)->Result<Self,&'static str>{
         Self::compile_layout(graph,adapter,reduce,sparse,||None)
     }
+    #[cfg(test)]
+    pub(crate) fn compile_layout_with_headroom_for_test(graph:&GraphDefinitionV2,adapter:&str,reduce:bool,sparse:bool,headroom:u64)->Result<Self,&'static str>{
+        Self::compile_layout(graph,adapter,reduce,sparse,||Some(headroom))
+    }
     fn compile_layout(graph:&GraphDefinitionV2, adapter:&str, reduce:bool,sparse_requested:bool,
         headroom:impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
         if adapter=="matrix-rooted-sparse" {

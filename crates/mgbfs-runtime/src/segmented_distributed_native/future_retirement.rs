@@ -166,6 +166,13 @@ pub(super) struct FutureHistory {
     union_steps:u64,
     union_declines:u64,
     union_last_declined_budget:Option<usize>,
+    packed_root_active:bool,
+    packed_root_attempts:u64,
+    packed_root_growth:u64,
+    packed_root_columns:usize,
+    packed_root_union_steps:u64,
+    packed_root_no_gain:bool,
+    packed_root_last_declined_budget:Option<usize>,
     local_union_active:bool,
     local_union_attempts:u64,
     local_union_steps:u64,
@@ -262,7 +269,7 @@ impl FutureHistory {
         let initial_ns = elapsed_ns(started);
         Some(Self {
             proof,packed_program_digest:None,union_active:false,union_payload:0,union_steps:0,union_declines:0,
-            union_last_declined_budget:None,local_union_active:false,local_union_attempts:0,local_union_steps:0,local_union_scratch:0,local_union_max_changed:0,local_union_labels:0,local_last_declined_budget:None,local_no_gain:false,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
+            union_last_declined_budget:None,packed_root_active:false,packed_root_attempts:0,packed_root_growth:0,packed_root_columns:0,packed_root_union_steps:0,packed_root_no_gain:false,packed_root_last_declined_budget:None,local_union_active:false,local_union_attempts:0,local_union_steps:0,local_union_scratch:0,local_union_max_changed:0,local_union_labels:0,local_last_declined_budget:None,local_no_gain:false,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
             cover: None,
             scan,
             host_payload: payload.checked_add(root_bytes)?,
@@ -297,7 +304,7 @@ impl FutureHistory {
             return None;
         }
         Some(Self{proof:ProofBuilder::PackedPending,packed_program_digest:Some(codec.digest.clone()),
-            union_active:false,union_payload:0,union_steps:0,union_declines:0,union_last_declined_budget:None,local_union_active:false,local_union_attempts:0,local_union_steps:0,local_union_scratch:0,local_union_max_changed:0,local_union_labels:0,local_last_declined_budget:None,local_no_gain:false,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,
+            union_active:false,union_payload:0,union_steps:0,union_declines:0,union_last_declined_budget:None,packed_root_active:false,packed_root_attempts:0,packed_root_growth:0,packed_root_columns:0,packed_root_union_steps:0,packed_root_no_gain:false,packed_root_last_declined_budget:None,local_union_active:false,local_union_attempts:0,local_union_steps:0,local_union_scratch:0,local_union_max_changed:0,local_union_labels:0,local_last_declined_budget:None,local_no_gain:false,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,
             image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),cover:None,
             scan:scan_symbol(true)?,host_payload:0,root_seed:None,root_bytes:0,root_attempts:0,
             root_rebases:0,root_evidence_reuses:0,no_image_gain_surjective:false,root_retry:false,
@@ -316,7 +323,7 @@ impl FutureHistory {
             "borrowed_peak_bytes":self.borrowed_peak,"owned_peak_bytes":self.owned_peak,
             "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled,
             "packed_program_digest":self.packed_program_digest,"image_retired_rows":self.image_retired_rows,
-            "model":if matches!(self.proof,ProofBuilder::PackedStream(_)){if self.union_active{"packed-stream-homogeneous-union-v1"}else{"packed-stream-homogeneous-span-v1"}}else if matches!(self.proof,ProofBuilder::PackedProduct(_)){if self.local_union_active{"packed-local-homogeneous-union-v1"}else if self.union_active{"packed-product-coset-union-v1"}else{"packed-product-coset-v1"}}else if self.union_active{"packed-homogeneous-image-union-v1"}else if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
+            "model":if self.packed_root_active{if self.union_active{"packed-root-homogeneous-union-v1"}else{"packed-root-homogeneous-span-v1"}}else if matches!(self.proof,ProofBuilder::PackedStream(_)){if self.union_active{"packed-stream-homogeneous-union-v1"}else{"packed-stream-homogeneous-span-v1"}}else if matches!(self.proof,ProofBuilder::PackedProduct(_)){if self.local_union_active{"packed-local-homogeneous-union-v1"}else if self.union_active{"packed-product-coset-union-v1"}else{"packed-product-coset-v1"}}else if self.union_active{"packed-homogeneous-image-union-v1"}else if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
             "union_steps":self.union_steps,"union_declines":self.union_declines,"union_payload_bytes":self.union_payload,
             "cover_branches":self.cover.as_ref().and_then(|c|c.at_depth(c.earliest_depth())).map(|v|v.len()),
             "cover_generation":self.generation,"cover_earliest_depth":self.cover.as_ref().map(CheckedCover::earliest_depth),
@@ -325,6 +332,11 @@ impl FutureHistory {
             "image_retired_pages":self.image_retired_pages,"batch_removed_runs":self.batch.removed_runs,
             "batch_released_snapshot_bytes":self.batch.released_snapshot_bytes,"batch_deferred_shards":self.batch.deferred_shards,
             "batch_readback_bytes":self.batch.readback_bytes,"batch_upload_bytes":self.batch.upload_bytes});
+        value["packed_root_attempts"]=self.packed_root_attempts.into();
+        value["packed_root_growth"]=self.packed_root_growth.into();
+        value["packed_root_columns"]=self.packed_root_columns.into();
+        value["packed_root_union_steps"]=self.packed_root_union_steps.into();
+        value["packed_root_no_gain"]=self.packed_root_no_gain.into();
         value["local_union_attempts"]=self.local_union_attempts.into();
         value["local_union_steps"]=self.local_union_steps.into();
         value["local_union_scratch_bytes"]=self.local_union_scratch.into();
@@ -859,8 +871,10 @@ impl SegmentedDistributedBfs {
         }
         let Some((available,hard_pressure))=self.private_history_pressure()? else{return Ok(0);};
         let stream_possible=matches!(history.proof,ProofBuilder::PackedProduct(_))&&!history.stream_no_gain;
+        let root_possible=matches!(history.proof,ProofBuilder::PackedProduct(_)|ProofBuilder::PackedStream(_))
+            &&!history.local_no_gain&&!history.packed_root_active&&!history.packed_root_no_gain;
         if history.cover.as_ref().is_some_and(|c|c.fixed_span()&&!c.informative())
-            && (!hard_pressure||(!stream_possible&&history.root_seed.is_none()&&(history.packed_program_digest.is_none()||history.union_active||
+            && (!hard_pressure||(!stream_possible&&!root_possible&&history.root_seed.is_none()&&(history.packed_program_digest.is_none()||history.union_active||
                 matches!(history.proof,ProofBuilder::PackedStream(_)|ProofBuilder::PackedProduct(_))&&!history.proof.union_due(self.depth)))){return Ok(0);}
         let host = host_headroom()
             .and_then(|v| v.checked_div(u64::from(self.plan.world)))
@@ -1012,7 +1026,8 @@ impl SegmentedDistributedBfs {
                 let first_union=!history.union_active;
                 history.union_active=true;
                 history.union_steps=history.union_steps.saturating_add(1);
-                if matches!(history.proof,ProofBuilder::PackedStream(_)){history.stream_union_steps=history.stream_union_steps.saturating_add(1);}
+                if history.packed_root_active{history.packed_root_union_steps=history.packed_root_union_steps.saturating_add(1);}
+                else if matches!(history.proof,ProofBuilder::PackedStream(_)){history.stream_union_steps=history.stream_union_steps.saturating_add(1);}
                 history.host_payload=history.host_payload.checked_sub(history.union_payload)
                     .and_then(|v|v.checked_add(charge)).ok_or("FUTURE_UNION_HOST_PAYLOAD")?;
                 history.union_payload=charge;
@@ -1106,7 +1121,8 @@ impl SegmentedDistributedBfs {
                                 Some((u,charge))=>Some((u,charge)),
                                 None=>{if boundary_stop()==0{
                                     history.union_declines=history.union_declines.saturating_add(1);
-                                    if v.next_union_earliest_depth().is_none(){history.stream_no_gain=true;}
+                                    if v.next_union_earliest_depth().is_none(){history.stream_no_gain=true;
+                                        if product.fixed_full_level(&codec.host).is_some(){history.packed_root_no_gain=true;}}
                                     else{history.stream_last_declined_budget=Some(host_remaining);}
                                 }None}
                             }
@@ -1122,6 +1138,56 @@ impl SegmentedDistributedBfs {
                     }else if boundary_stop()==0{history.stream_last_declined_budget=Some(host_remaining);}
                     history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
                 }else{history.stream_last_declined_budget=Some(host_remaining);}
+            }
+        }
+        let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);
+        // A packed ambient union can be blind because unrelated states
+        // supply predecessors never reachable from the actual root.
+        // Rebase on the least invariant root module only after the
+        // previous exact cover has no unscanned candidate at pressure.
+        // A full-image label on the entire box rules out this all-length
+        // target retirement even on the root-reachable set.
+        let packed_root_offer=hard_pressure&&!history.local_no_gain&&!history.packed_root_active&&!history.packed_root_no_gain
+            &&matches!(history.proof,ProofBuilder::PackedProduct(_)|ProofBuilder::PackedStream(_))
+            &&history.cover.as_ref().is_some_and(|c|c.fixed_span()&&(!c.informative()
+                ||scans.iter().all(|s|self.segments[s.shard][s.segment].future_scan_generation==history.generation)))
+            &&(!history.proof.union_due(self.depth)||history.union_active||history.union_last_declined_budget.is_some_and(|prior|host_remaining<=prior))
+            &&history.packed_root_last_declined_budget.map_or(true,|prior|host_remaining>prior);
+        if packed_root_offer&&boundary_stop()==0{
+            use crate::future_cover_certificate::{packed_stream_span::{PackedStreamSpan,RootStreamBuild},packed_root_span};
+            if let Some(codec)=self.affine_packed.as_ref(){
+                let payload=codec.host.rank_digits.checked_add(1).and_then(|n|proof_payload_bound(n,0))
+                    .and_then(|b|b.checked_add(PackedStreamSpan::payload_extra(&codec.host)?))
+                    .and_then(|b|b.checked_add(packed_root_span::extra(&codec.host)?));
+                if let Some(payload)=payload.filter(|&b|b<=host_remaining){
+                    let started=std::time::Instant::now();history.packed_root_attempts=history.packed_root_attempts.saturating_add(1);
+                    match PackedStreamSpan::from_root(&codec.host,&||boundary_stop()==0){
+                        RootStreamBuild::Full=>history.packed_root_no_gain=true,
+                        RootStreamBuild::Deferred=>if boundary_stop()==0{history.packed_root_last_declined_budget=Some(host_remaining);},
+                        RootStreamBuild::Ready(mut v,growth,columns)=>{
+                            if let Some(cover)=v.advance(&codec.host,&||boundary_stop()==0){
+                                let replacement=if cover.fixed_span(){
+                                    match v.advance_union(&codec.host,host_remaining-payload,&||boundary_stop()==0){
+                                        Some((u,charge))=>Some((u,charge)),
+                                        None=>{if boundary_stop()==0{if v.next_union_earliest_depth().is_none(){history.packed_root_no_gain=true;}
+                                            else{history.packed_root_last_declined_budget=Some(host_remaining);}}None}
+                                    }
+                                }else{Some((cover,0))};
+                                if let Some((cover,charge))=replacement{
+                                    history.proof=ProofBuilder::PackedStream(v);history.packed_root_active=true;
+                                    history.packed_root_growth=growth;history.packed_root_columns=columns;
+                                    history.cover=Some(cover);history.host_payload=payload.checked_add(charge).ok_or("FUTURE_ROOT_PACKED_PAYLOAD")?;
+                                    history.union_active=charge!=0;history.local_union_active=false;history.union_payload=charge;
+                                    history.union_last_declined_budget=None;
+                                    if charge!=0{history.union_steps=history.union_steps.saturating_add(1);history.packed_root_union_steps=1;}
+                                    history.generation=history.generation.checked_add(1).ok_or("FUTURE_COVER_GENERATION")?;
+                                    history.packed_root_last_declined_budget=None;
+                                }
+                            }else if boundary_stop()==0{history.packed_root_last_declined_budget=Some(host_remaining);}
+                        }
+                    }
+                    history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
+                }else{history.packed_root_last_declined_budget=Some(host_remaining);}
             }
         }
         let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);

@@ -4,7 +4,7 @@ use super::{BasisForm,Image,CheckedCover,exact_reconstruct,plus_prod,valid_divis
 use crate::permutation_bitmap::PackedAffine;
 
 pub(crate) struct PackedStreamSpan{rank:usize,q:u64,digest:String,level:u64,basis:Vec<Vec<u64>>,fixed:bool,union_done:bool,union_local_labels:usize,union_dense_labels:usize}
-fn apply(c:&PackedAffine,g:usize,x:&[u64])->Option<Vec<u64>>{
+pub(super) fn apply(c:&PackedAffine,g:usize,x:&[u64])->Option<Vec<u64>>{
     let r=c.rank_digits;let q=u64::from(c.prime);if x.len()!=r+1{return None;}
     let mut y=Vec::new();y.try_reserve_exact(r+1).ok()?;
     for i in 0..r{let(b,cols,vals)=c.delta_row(g,i);let mut v=plus_prod(x[i],u64::from(b),x[r],q);
@@ -15,7 +15,7 @@ fn apply(c:&PackedAffine,g:usize,x:&[u64])->Option<Vec<u64>>{
 // nontrivial divisibility rows; unit divisor rows convey no constraint.
 // Reading only the emitted sparse congruences avoids reconstructing an
 // entire dense coordinate vector for every source column/label.
-fn image_member(im:&Image,x:&[u64])->bool{
+pub(super) fn image_member(im:&Image,x:&[u64])->bool{
     im.constraints.iter().all(|(d,form)|form.iter().fold(0,|s,&(i,a)|plus_prod(s,a,x[i],*d))==0)
 }
 // When the source is the complete homogeneous module, rows outside
@@ -77,7 +77,21 @@ pub(super) fn check_full_annihilator(c:&PackedAffine,g:usize,im:&Image,proceed:&
     }
     Some(())
 }
+pub(crate) enum RootStreamBuild{Ready(PackedStreamSpan,u64,usize),Full,Deferred}
 impl PackedStreamSpan{
+    pub(crate) fn from_root(c:&PackedAffine,proceed:&impl Fn()->bool)->RootStreamBuild{
+        use super::packed_root_span::{self,RootModule};
+        match packed_root_span::build(c,proceed){
+            RootModule::Full=>RootStreamBuild::Full,
+            RootModule::Deferred=>RootStreamBuild::Deferred,
+            RootModule::Ready(basis,growth)=>{
+                let columns=basis.len();let mut digest=String::new();
+                if digest.try_reserve_exact(c.digest.len()).is_err(){return RootStreamBuild::Deferred;}digest.push_str(&c.digest);
+                RootStreamBuild::Ready(Self{rank:c.rank_digits,q:u64::from(c.prime),digest,level:0,basis,fixed:false,
+                    union_done:false,union_local_labels:0,union_dense_labels:0},growth,columns)
+            }
+        }
+    }
     pub(crate) fn from_product(c:&PackedAffine,product:&super::packed_product::PackedProduct)->Option<Self>{
         let (level,basis)=product.stream_seed(c)?;let r=c.rank_digits;let n=r.checked_add(1)?;
         if basis.is_empty()||basis.len()>n||basis.iter().any(|x|x.len()!=n){return None;}
