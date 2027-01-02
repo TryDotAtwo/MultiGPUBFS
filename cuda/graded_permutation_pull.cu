@@ -1,6 +1,7 @@
 #define MGBFS_TOPSPIN_BUILD
 #include "graded_permutation_pull.h"
 #include "graded_permutation_index.hpp"
+#include "low_bit_deadline.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
@@ -83,6 +84,7 @@ struct Rank {
     uint64_t* sample=nullptr;
     unsigned blocks=0,threads=0,collect_blocks=0,collect_threads=0;
     std::vector<int> enabled;
+    mgbfs::low_bit_deadline::Meter meter,sample_meter;
     ~Rank(){
         if(device<0||!words)return;
         cudaSetDevice(device);cudaDeviceSynchronize();
@@ -126,12 +128,14 @@ std::vector<uint8_t> verify_rows(unsigned n,const uint32_t* rows,unsigned count)
 uint64_t ns(Clock::time_point start){return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();}
 }
 extern "C" uint32_t mgbfs_graded_permutation_pull_v1(void){return 1;}
-extern "C" int mgbfs_graded_permutation_traverse_v1(
+static int traverse_graded(
     uint32_t n,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
     uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
     uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
     uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
-    void* context,char* error,size_t error_capacity,uint64_t* allocated){
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop){
+    mgbfs::low_bit_deadline::Budget budget(budget_ns);if(scan_stop)*scan_stop=0;
     if(error&&error_capacity)error[0]=0;
     try{
         if(!result||!devices||!owner_ends||!layers||!layer_capacity||!allocated||
@@ -191,14 +195,30 @@ extern "C" int mgbfs_graded_permutation_traverse_v1(
             if(r.begin==0){uint32_t root=1;CHECK(cudaMemcpy(r.planes[0],&root,sizeof(root),cudaMemcpyHostToDevice));}
         }
         for(unsigned i=0;i<device_count;++i)if(ranks[i].words){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());}
-        auto snapshot=[&](unsigned color,uint64_t* out,uint64_t expected){
+        auto snapshot=[&](unsigned color,uint64_t* out,uint64_t expected)->bool{
             if(expected>cap)throw std::logic_error("graded pull snapshot capacity");
+            if(result->layer_count==1&&expected==1){out[0]=0;return true;}
             uint64_t pos=0;
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 CHECK(cudaMemset(r.count,0,sizeof(Counter)));
-                collect<<<r.collect_blocks,r.collect_threads>>>(n,color,r.begin,r.words,r.planes[color],r.sample,r.count,cap);
-                CHECK(cudaGetLastError());Counter got=0;
+                auto collect_chunk=[&](uint64_t offset,uint64_t length){
+                    collect<<<r.collect_blocks,r.collect_threads>>>(n,color,r.begin+offset,length,r.planes[color]+offset,r.sample,r.count,cap);
+                CHECK(cudaGetLastError());
+                };
+                if(budget.finite()){
+                    uint64_t offset=0;
+                    while(offset<r.words){
+                        if(budget.stop(cancel,context))return false;
+                        const uint64_t wave=uint64_t(r.collect_blocks)*r.collect_threads;
+                        const auto length=r.sample_meter.next(r.words-offset,wave,budget.remaining());
+                        if(!length)return false;
+                        auto started=Clock::now();collect_chunk(offset,length);
+                        CHECK(cudaDeviceSynchronize());r.sample_meter.observe(ns(started),length);
+                        offset+=length;
+                    }
+                }else collect_chunk(0,r.words);
+                Counter got=0;
                 CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));
                 if(got>expected-pos)throw std::runtime_error("graded pull sample count mismatch");
                 if(got)CHECK(cudaMemcpy(out+pos,r.sample,got*sizeof(uint64_t),cudaMemcpyDeviceToHost));
@@ -206,6 +226,7 @@ extern "C" int mgbfs_graded_permutation_traverse_v1(
             }
             if(pos!=expected)throw std::runtime_error("graded pull sample count mismatch");
             if(pos)std::sort(out,out+pos);
+            return true;
         };
         unsigned color=0;uint64_t current=1;
         std::vector<uint64_t> previous_sample;
@@ -213,43 +234,81 @@ extern "C" int mgbfs_graded_permutation_traverse_v1(
         const auto start=Clock::now();
         while(true){
             if(!current||current>domain-result->states)throw std::runtime_error("graded pull count exceeds domain");
+            if(commits)commits[result->layer_count]=ns(start);
+            if(modes)modes[result->layer_count]=result->layer_count?1:0;
             layers[result->layer_count++]=current;result->states+=current;
             if(result->states==domain||rows.empty()){
-                if(current<=cap){snapshot(color,terminal_ids,current);result->terminal_count=uint32_t(current);}
+                if(current<=cap&&snapshot(color,terminal_ids,current))result->terminal_count=uint32_t(current);
                 if(previous_count!=UINT32_MAX){std::copy(previous_sample.begin(),previous_sample.end(),penultimate_ids);result->penultimate_count=previous_count;}
                 break;
             }
             if(result->layer_count==layer_capacity){result->status=MGBFS_TOPSPIN_LAYER_CAPACITY;break;}
-            if(cancel&&cancel(context)){result->status=MGBFS_TOPSPIN_CANCELLED;break;}
+            if(budget.stop(cancel,context)){result->status=MGBFS_TOPSPIN_CANCELLED;if(scan_stop)*scan_stop=1;break;}
             View source{};source.world=device_count;
             for(unsigned i=0;i<device_count;++i){source.words[i]=ranks[i].planes[color];source.ends[i]=owner_ends[i];}
             // Capture before advancing only if needed for a possible terminal pair.
             // Keep the previous layer sample until nonemptiness is known.
-            if(current<=cap)snapshot(color,terminal_ids,current);
+            const bool sampled=current<=cap&&snapshot(color,terminal_ids,current);
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 CHECK(cudaMemset(r.count,0,sizeof(Counter)));
-                step<<<r.blocks,r.threads>>>(n,1-color,half,r.begin,r.words,r.rows,
-                    unsigned(rows.size()/n),source,r.planes[1-color],r.count);
+            }
+            auto launch=[&](unsigned i,uint64_t offset,uint64_t length){
+                auto& r=ranks[i];CHECK(cudaSetDevice(r.device));
+                step<<<r.blocks,r.threads>>>(n,1-color,half,r.begin+offset,length,r.rows,
+                    unsigned(rows.size()/n),source,r.planes[1-color]+offset,r.count);
                 CHECK(cudaGetLastError());
+            };
+            auto sync=[&](unsigned i){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());};
+            if(budget.finite()){
+                const auto stopped=mgbfs::low_bit_deadline::bounded_scan(ranks,device_count,budget,cancel,context,false,launch,sync);
+                if(stopped!=mgbfs::low_bit_deadline::NONE){
+                    if(scan_stop)*scan_stop=stopped;
+                    result->status=MGBFS_TOPSPIN_CANCELLED;
+                    // The current plane and samples precede this private
+                    // partial target update. Never commit partial counts.
+                    if(sampled)result->terminal_count=uint32_t(current);
+                    if(previous_count!=UINT32_MAX){std::copy(previous_sample.begin(),previous_sample.end(),penultimate_ids);result->penultimate_count=previous_count;}
+                    break;
+                }
+            }else{
+                for(unsigned i=0;i<device_count;++i)if(ranks[i].words)launch(i,0,ranks[i].words);
+                for(unsigned i=0;i<device_count;++i)if(ranks[i].words)sync(i);
             }
             uint64_t following=0;
-            // Complete all peer reads before either plane can be overwritten.
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
-                CHECK(cudaDeviceSynchronize());Counter got=0;
-                CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));following+=got;
+                Counter got=0;CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));following+=got;
             }
             if(!following){
-                if(current<=cap)result->terminal_count=uint32_t(current);
+                if(sampled)result->terminal_count=uint32_t(current);
                 if(previous_count!=UINT32_MAX){std::copy(previous_sample.begin(),previous_sample.end(),penultimate_ids);result->penultimate_count=previous_count;}
                 break;
             }
             previous_count=UINT32_MAX;previous_sample.clear();
-            if(current<=cap){previous_sample.assign(terminal_ids,terminal_ids+current);previous_count=uint32_t(current);}
+            if(sampled){previous_sample.assign(terminal_ids,terminal_ids+current);previous_count=uint32_t(current);}
             current=following;color=1-color;
         }
         result->wall_ns=ns(start);
         return 0;
     }catch(const std::exception& e){if(error&&error_capacity)std::snprintf(error,error_capacity,"%s",e.what());return 1;}
+}
+
+extern "C" int mgbfs_graded_permutation_traverse_v1(
+    uint32_t n,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_word_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank){
+    return traverse_graded(n,moves,move_count,devices,device_count,owner_word_ends,layers,layer_capacity,penultimate_ids,terminal_ids,terminal_capacity,result,cancel,context,error,error_capacity,allocated_by_rank,nullptr,nullptr,UINT64_MAX,nullptr);
+}
+extern "C" uint32_t mgbfs_graded_permutation_clock_v1(void){return 1;}
+extern "C" int mgbfs_graded_permutation_traverse_clock_v1(
+    uint32_t n,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_word_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop){
+    if(!commits||!modes||!scan_stop)return 1;
+    return traverse_graded(n,moves,move_count,devices,device_count,owner_word_ends,layers,layer_capacity,penultimate_ids,terminal_ids,terminal_capacity,result,cancel,context,error,error_capacity,allocated_by_rank,commits,modes,budget_ns,scan_stop);
 }

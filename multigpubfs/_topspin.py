@@ -579,7 +579,7 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
                                context_guard=_DENSE_CONTEXT_GUARD)
     if plan is None:
         return None
-    return dict(graded_permutation=True, n=len(proof.coordinates), mode="dense",
+    return dict(graded_permutation=True, low_bit_bounded_finite=max_seconds is not None,n=len(proof.coordinates), mode="dense",
                 rank_layout="graded_lex", rank_domain=proof.domain,
                 allocated_rank_domain=proof.domain, rotation_moves=proof.moves,
                 rotation_shifts=0, rotation_full_domain=True,
@@ -632,7 +632,7 @@ def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,in
         plan=estimate([[i==j or edges.get((devices[i],devices[j]))==1 for j in range(len(devices))]
                        for i in range(len(devices))])
     if plan is None:return None
-    return dict(graded_affine=True,mode="dense",rank_layout="graded_affine_ideal",
+    return dict(graded_affine=True,low_bit_bounded_finite=max_seconds is not None,mode="dense",rank_layout="graded_affine_ideal",
                 rank_domain=domain,allocated_rank_domain=domain,rotation_shifts=0,
                 rotation_full_domain=False,orbit_reachable_states=None,orbit_kind="graded_affine",
                 coordinates=tuple(range(graph.state_elements)),ring_capacity=0,
@@ -733,7 +733,7 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
         if any(entries):
             sparse=dict(ternary_sparse_entries_by_rank=entries,ternary_sparse_headroom_by_rank=headroom,
                         ternary_sparse_id_bytes=id_bytes,ternary_sparse_metadata_bytes=metadata)
-    return dict(ternary_permutation=True,n=len(proof.coordinates),mode="dense",
+    return dict(ternary_permutation=True,low_bit_bounded_finite=max_seconds is not None,n=len(proof.coordinates),mode="dense",
                 rank_layout=rank_layout,rank_domain=proof.domain,allocated_rank_domain=proof.domain,
                 rotation_moves=moves,rotation_shifts=0,rotation_full_domain=True,
                 orbit_reachable_states=proof.domain,orbit_kind="ternary_permutation",
@@ -1815,7 +1815,19 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     }
     if committed is not None:
         report["layer_committed_seconds"] = committed
-        report["layer_commit_clock"] = "NATIVE_STEADY_EXCLUDING_ID_EXTRACTION"
+        clock=native_result.get("layer_commit_clock") or "NATIVE_STEADY_EXCLUDING_ID_EXTRACTION"
+        if clock not in ("NATIVE_STEADY_EXCLUDING_ID_EXTRACTION","NATIVE_STEADY_INCLUDING_PRIOR_ID_EXTRACTION"):
+            raise RuntimeError("ORBIT_INVALID_COMMIT_CLOCK_KIND")
+        report["layer_commit_clock"] = clock
+    if native_result.get("layer_commit_modes") is not None:
+        modes=native_result["layer_commit_modes"]
+        if committed is None or len(modes)!=len(sizes):
+            raise RuntimeError("ORBIT_INVALID_COMMIT_MODE_RECEIPT")
+        report["layer_commit_modes"]=modes
+        report["layer_commit_mode_bits"]={"pull":1,"push":2,"compressed_previous":4,
+            "one_pass_chunks":8,"ring_rebuild":16,"scan_current_source":32}
+    if native_result.get("low_bit_scan_budget") is not None:
+        report["low_bit_scan_budget"]=native_result["low_bit_scan_budget"]
     if native_result.get("stopped_at_checkpoint"):
         if reason != "TIME_LIMIT" or committed is None or request.get("pilot_layers") != len(sizes):
             raise RuntimeError("ORBIT_INVALID_COMMIT_STOP")

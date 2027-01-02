@@ -3,6 +3,7 @@
 #include "ternary_permutation_index.hpp"
 #include "ternary_dihedral_index.hpp"
 #include "ternary_previous_snapshot.hpp"
+#include "low_bit_deadline.hpp"
 #include <cuda_runtime.h>
 #include <cuda/atomic>
 #include <algorithm>
@@ -568,6 +569,7 @@ struct Rank {
     int snapshot_chunk_clear_blocks=0,snapshot_chunk_clear_threads=0,max_threads=0,sms=0;
     size_t shared_per_block=0;
     std::vector<int> enabled;
+    mgbfs::low_bit_deadline::Meter meter,sample_meter;
     Sparse sparse;
     ~Rank(){
         if(device<0||!words)return;
@@ -655,7 +657,10 @@ static int traverse_ternary(
     uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
     void* context,char* error,size_t error_capacity,uint64_t* allocated,
     const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics,
-    bool allow_serial,uint32_t* actual_mode,bool use_dihedral,uint32_t* actual_local,bool allow_mixed=false,bool allow_snapshot=false,bool allow_chunk=false){
+    bool allow_serial,uint32_t* actual_mode,bool use_dihedral,uint32_t* actual_local,bool allow_mixed=false,bool allow_snapshot=false,bool allow_chunk=false,
+    uint64_t* commits=nullptr,uint32_t* modes=nullptr,uint64_t budget_ns=UINT64_MAX,uint32_t* scan_stop=nullptr){
+    mgbfs::low_bit_deadline::Budget budget(budget_ns);
+    if(scan_stop)*scan_stop=0;
     if(error&&error_capacity)error[0]=0;
     try{
         if(!result||!devices||!owner_ends||!layers||!layer_capacity||!allocated||
@@ -787,7 +792,9 @@ static int traverse_ternary(
         const bool wide=domain>uint64_t(UINT32_MAX)+1;
         const uint64_t id_bytes=wide?8:4;
         const uint64_t metadata_bytes=active>1?uint64_t(device_count)*sizeof(SparseMeta):0;
-        if(requested_entries&&scratch_headroom&&!serial){
+        // Finite cooperative scans intentionally avoid unbounded sparse
+        // generation/snapshot stages until their own chunk clocks exist.
+        if(requested_entries&&scratch_headroom&&!serial&&!budget.finite()){
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words||!requested_entries[i])continue;
                 auto& sp=r.sparse;CHECK(cudaSetDevice(r.device));sp.wide=wide;
@@ -887,8 +894,9 @@ static int traverse_ternary(
             }
         };
         uint64_t previous_size=0;
-        auto snapshot=[&](unsigned color,uint64_t* out,uint64_t expected){
+        auto snapshot=[&](unsigned color,uint64_t* out,uint64_t expected)->bool{
             if(expected>cap)throw std::logic_error("ternary pull snapshot capacity");
+            if(result->layer_count==1&&expected==1){out[0]=root_id;return true;}
             if(lists_valid){
                 uint64_t pos=0;
                 for(unsigned i=0;i<device_count;++i){
@@ -912,14 +920,29 @@ static int traverse_ternary(
                 }
                 if(pos!=expected)throw std::runtime_error("ternary sparse sample mismatch");
                 if(expected)std::sort(out,out+expected);
-                return;
+                return true;
             }
             uint64_t pos=0;
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 CHECK(cudaMemset(r.count,0,sizeof(Counter)));
-                collect<<<r.collect_blocks,r.collect_threads>>>(color,domain,r.begin,r.words,r.arena,r.sample,r.count,cap);
-                CHECK(cudaGetLastError());Counter got=0;
+                auto collect_chunk=[&](uint64_t offset,uint64_t length){
+                    collect<<<r.collect_blocks,r.collect_threads>>>(color,domain,r.begin+offset,length,r.arena+offset,r.sample,r.count,cap);
+                CHECK(cudaGetLastError());
+                };
+                if(budget.finite()){
+                    uint64_t offset=0;
+                    while(offset<r.words){
+                        if(budget.stop(cancel,context))return false;
+                        const uint64_t wave=uint64_t(r.collect_blocks)*r.collect_threads;
+                        const auto length=r.sample_meter.next(r.words-offset,wave,budget.remaining());
+                        if(!length)return false;
+                        auto started=Clock::now();collect_chunk(offset,length);
+                        CHECK(cudaDeviceSynchronize());r.sample_meter.observe(ns(started),length);
+                        offset+=length;
+                    }
+                }else collect_chunk(0,r.words);
+                Counter got=0;
                 CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));
                 if(got>expected-pos)throw std::runtime_error("ternary pull sample count mismatch");
                 if(got)CHECK(cudaMemcpy(out+pos,r.sample,got*sizeof(uint64_t),cudaMemcpyDeviceToHost));
@@ -927,21 +950,24 @@ static int traverse_ternary(
             }
             if(pos!=expected)throw std::runtime_error("ternary pull sample count mismatch");
             if(pos)std::sort(out,out+pos);
+            return true;
         };
-        unsigned color=1;uint64_t current=1;
+        unsigned color=1;uint64_t current=1;uint32_t last_mode=0;
         std::vector<uint64_t> previous_sample;
         uint32_t previous_count=UINT32_MAX;
         const auto start=Clock::now();
         while(true){
             if(!current||current>domain-result->states)throw std::runtime_error("ternary pull count exceeds domain");
+            if(commits)commits[result->layer_count]=ns(start);
+            if(modes)modes[result->layer_count]=last_mode;
             layers[result->layer_count++]=current;result->states+=current;
             if(result->states==domain||rows.empty()){
-                if(current<=cap){snapshot(color,terminal_ids,current);result->terminal_count=uint32_t(current);}
+                if(current<=cap&&snapshot(color,terminal_ids,current))result->terminal_count=uint32_t(current);
                 if(previous_count!=UINT32_MAX){std::copy(previous_sample.begin(),previous_sample.end(),penultimate_ids);result->penultimate_count=previous_count;}
                 break;
             }
             if(result->layer_count==layer_capacity){result->status=MGBFS_TOPSPIN_LAYER_CAPACITY;break;}
-            if(cancel&&cancel(context)){result->status=MGBFS_TOPSPIN_CANCELLED;break;}
+            if(budget.stop(cancel,context)){result->status=MGBFS_TOPSPIN_CANCELLED;if(scan_stop)*scan_stop=1;break;}
             const uint64_t neutral=domain-current-previous_size;
             const uint64_t labels=rows.size()/n;
             std::array<bool,max_ranks> push{},compressed{};
@@ -972,7 +998,7 @@ static int traverse_ternary(
             }
             bool use_push=scans_ok&&(allow_mixed||eligible==active)&&push_neutral&&current<=(push_neutral-1)/labels;
             if(!use_push){push.fill(false);compressed.fill(false);push_neutral=0;}
-            bool rebuilt=false;
+            bool rebuilt=false,scanned_source=false;
             if(use_push){
                 for(unsigned i=0;i<device_count;++i){
                     auto& r=ranks[i];auto& sp=r.sparse;
@@ -1040,7 +1066,7 @@ static int traverse_ternary(
             View source{};source.world=device_count;
             for(unsigned i=0;i<device_count;++i){source.words[i]=ranks[i].arena;source.ends[i]=owner_ends[i];}
             // Preserve the current sample until nonemptiness is known.
-            if(current<=cap)snapshot(color,terminal_ids,current);
+            const bool sampled=current<=cap&&snapshot(color,terminal_ids,current);
             uint64_t following=0;
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];r.following=0;if(!r.words)continue;
@@ -1066,6 +1092,7 @@ static int traverse_ternary(
                 for(unsigned i=0;i<device_count;++i){
                     auto& r=ranks[i];auto& sp=r.sparse;
                     if(!r.cur_count)continue;CHECK(cudaSetDevice(r.device));
+                    scanned_source|=!sp.valid;
                     const auto* meta=sp.metadata?sp.metadata:shared_metadata;
                     if(active>1&&!meta)throw std::logic_error("ternary sparse metadata missing");
 #define MGBFS_PUSH(ID,DIH) do { \
@@ -1140,30 +1167,52 @@ static int traverse_ternary(
             // Current colour is unchanged on every owner. Pull on the
             // complement can therefore occur even after push and clear.
             bool any_pull=false;
-            for(unsigned i=0;i<device_count;++i){
-                auto& r=ranks[i];if(!r.words||push[i])continue;
-                any_pull=true;r.sparse.valid=false;CHECK(cudaSetDevice(r.device));
+            auto pull_launch=[&](unsigned i,uint64_t offset,uint64_t length){
+                auto& r=ranks[i];CHECK(cudaSetDevice(r.device));
                 if(chart.use_dihedral){
                     if(serial){
                         source.local_rank=i;
-                        step<cuda::thread_scope_device,true,true><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
-                            unsigned(labels),source,r.arena,r.count);
-                    }else if(active>1)step<cuda::thread_scope_system,false,true><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
-                        unsigned(labels),source,r.arena,r.count);
-                    else step<cuda::thread_scope_device,false,true><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
-                        unsigned(labels),source,r.arena,r.count);
+                        step<cuda::thread_scope_device,true,true><<<r.blocks,r.threads>>>(chart,color,r.begin+offset,length,r.rows,
+                            unsigned(labels),source,r.arena+offset,r.count);
+                    }else if(active>1)step<cuda::thread_scope_system,false,true><<<r.blocks,r.threads>>>(chart,color,r.begin+offset,length,r.rows,
+                        unsigned(labels),source,r.arena+offset,r.count);
+                    else step<cuda::thread_scope_device,false,true><<<r.blocks,r.threads>>>(chart,color,r.begin+offset,length,r.rows,
+                        unsigned(labels),source,r.arena+offset,r.count);
                 }else{
                     if(serial){
                         source.local_rank=i;
-                        step<cuda::thread_scope_device,true><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
-                            unsigned(labels),source,r.arena,r.count);
-                    }else if(active>1)step<cuda::thread_scope_system><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
-                        unsigned(labels),source,r.arena,r.count);
-                    else step<cuda::thread_scope_device><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
-                        unsigned(labels),source,r.arena,r.count);
+                        step<cuda::thread_scope_device,true><<<r.blocks,r.threads>>>(chart,color,r.begin+offset,length,r.rows,
+                            unsigned(labels),source,r.arena+offset,r.count);
+                    }else if(active>1)step<cuda::thread_scope_system><<<r.blocks,r.threads>>>(chart,color,r.begin+offset,length,r.rows,
+                        unsigned(labels),source,r.arena+offset,r.count);
+                    else step<cuda::thread_scope_device><<<r.blocks,r.threads>>>(chart,color,r.begin+offset,length,r.rows,
+                        unsigned(labels),source,r.arena+offset,r.count);
                 }
                 CHECK(cudaGetLastError());
-                if(serial)CHECK(cudaDeviceSynchronize());
+            };
+            auto pull_sync=[&](unsigned i){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());};
+            for(unsigned i=0;i<device_count;++i){
+                auto& r=ranks[i];if(!r.words||push[i])continue;
+                any_pull=true;r.sparse.valid=false;
+            }
+            if(any_pull&&budget.finite()){
+                // No sparse push is admitted in this cooperative finite
+                // mode, so every active word interval is a pull target.
+                if(use_push)throw std::logic_error("bounded ternary push unexpectedly admitted");
+                const auto stopped=mgbfs::low_bit_deadline::bounded_scan(ranks,device_count,budget,cancel,context,serial,pull_launch,pull_sync);
+                if(stopped!=mgbfs::low_bit_deadline::NONE){
+                    if(scan_stop)*scan_stop=stopped;
+                    result->status=MGBFS_TOPSPIN_CANCELLED;
+                    if(sampled)result->terminal_count=uint32_t(current);
+                    if(previous_count!=UINT32_MAX){std::copy(previous_sample.begin(),previous_sample.end(),penultimate_ids);result->penultimate_count=previous_count;}
+                    break;
+                }
+            }else if(any_pull){
+                for(unsigned i=0;i<device_count;++i){
+                    auto& r=ranks[i];if(!r.words||push[i])continue;
+                    pull_launch(i,0,r.words);
+                    if(serial)pull_sync(i);
+                }
             }
             if(any_pull){
                 sync_all();
@@ -1179,15 +1228,18 @@ static int traverse_ternary(
             lists_valid=any_sparse;
             for(unsigned i=0;i<device_count;++i)lists_valid&=ranks[i].sparse.valid;
             if(!following){
-                if(current<=cap)result->terminal_count=uint32_t(current);
+                if(sampled)result->terminal_count=uint32_t(current);
                 if(previous_count!=UINT32_MAX){std::copy(previous_sample.begin(),previous_sample.end(),penultimate_ids);result->penultimate_count=previous_count;}
                 break;
             }
             previous_count=UINT32_MAX;previous_sample.clear();
-            if(current<=cap){previous_sample.assign(terminal_ids,terminal_ids+current);previous_count=uint32_t(current);}
+            if(sampled){previous_sample.assign(terminal_ids,terminal_ids+current);previous_count=uint32_t(current);}
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];r.prev_count=r.cur_count;r.cur_count=r.following;
             }
+            last_mode=(any_pull?1u:0u)|(use_push?2u:0u)|(rebuilt?16u:0u)|(scanned_source?32u:0u);
+            if(std::any_of(compressed.begin(),compressed.end(),[](bool x){return x;}))last_mode|=4u;
+            if(std::any_of(chunk_launch.begin(),chunk_launch.end(),[](const auto& c){return c.geometry.chunks!=0;}))last_mode|=8u;
             previous_size=current;current=following;color=3-color;
         }
         result->wall_ns=ns(start);
@@ -1300,4 +1352,22 @@ extern "C" int mgbfs_ternary_permutation_traverse_chunk_snapshot_v1(
     return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
         previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,
         actual_entries,statistics,true,actual_mode,use_dihedral!=0,actual_local,true,true,true);
+}
+
+
+extern "C" uint32_t mgbfs_ternary_permutation_clock_v1(void){return 1;}
+extern "C" int mgbfs_ternary_permutation_traverse_clock_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,
+    const uint32_t* devices,uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* previous,uint64_t* terminal,uint32_t cap,MgbfsTopspinResultV1* result,
+    int (*cancel)(void*),void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics,
+    uint32_t use_dihedral,uint32_t allow_serial,uint32_t* actual_mode,uint32_t* actual_local,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop){
+    if(!requested_entries||!scratch_headroom||!actual_entries||!statistics||!actual_mode||!actual_local||
+        use_dihedral>1||allow_serial>1||!commits||!modes||!scan_stop)return 1;
+    return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,
+        actual_entries,statistics,allow_serial!=0,actual_mode,use_dihedral!=0,actual_local,true,true,true,
+        commits,modes,budget_ns,scan_stop);
 }

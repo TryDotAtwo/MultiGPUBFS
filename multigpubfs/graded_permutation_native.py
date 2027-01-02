@@ -132,6 +132,35 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                               u32,ct.POINTER(u32),ct.POINTER(u32)]
                 hybrid_args=[(u64*world)(*requested_owned),(u64*world)(*request["ternary_sparse_headroom_by_rank"]),
                              actual_owned,statistics,int(dihedral),ct.byref(peer_mode),ct.byref(actual_local)]
+    clock_marker=getattr(library,prefix+"_clock_v1",None)
+    clock_function=getattr(library,prefix+"_traverse_clock_v1",None)
+    timed=clock_marker is not None and clock_function is not None and clock_marker()==1
+    # A soft pilot deadline does not turn an unbounded production mode
+    # into a different sparse/scan mode. Finite-production identity is
+    # carried through the pilot request explicitly.
+    bounded=bool(timed and deadline is not None and
+                 (request.get("low_bit_bounded_finite") or request.get("max_seconds") is not None
+                  or request.get("work_deadline") is not None))
+    commits=(u64*len(layers))();modes=(u32*len(layers))();scan_stop=ct.c_uint32(0);clock_types=[]
+    if timed:
+        if ternary and requested_owned:
+            owner_marker=getattr(library,prefix+"_owned_hybrid_v1",None)
+            if owner_marker is None or owner_marker()!=request["ternary_sparse_metadata_bytes"]:
+                return {"unavailable":"TERNARY_OWNED_HYBRID_METADATA_UNAVAILABLE"}
+        function=clock_function
+        clock_types=[ct.POINTER(u64),ct.POINTER(u32),u64,ct.POINTER(u32)]
+        if ternary:
+            entries=list(requested_owned or [0]*world)
+            heads=list(request.get("ternary_sparse_headroom_by_rank") or [0]*world)
+            if requested:
+                rank=request["ternary_sparse_rank"]
+                entries[rank]=requested;heads[rank]=request["ternary_sparse_headroom"]
+            statistics=(u64*9)();mixed=snapshot=chunk_snapshot=True
+            hybrid_types=[ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),
+                          u32,u32,ct.POINTER(u32),ct.POINTER(u32)]
+            hybrid_args=[(u64*world)(*entries),(u64*world)(*heads),actual_owned,statistics,
+                         int(dihedral),int(dihedral or request.get("ternary_serial_peer",False)),
+                         ct.byref(peer_mode),ct.byref(actual_local)]
     if affine:
         initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u32)]
         initial_args=[request["affine_modulus"],request["affine_period"],n,
@@ -141,11 +170,17 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         initial_types=[u32,*token_types,ct.POINTER(u32),u32];initial_args=[n,*token_args,moves,len(rows)]
     function.argtypes=[*initial_types,ct.POINTER(u32),u32,ct.POINTER(u64),
                        ct.POINTER(u64),u32,ct.POINTER(u64),ct.POINTER(u64),u32,
-                       ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64),*hybrid_types]
+                       ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64),*hybrid_types,*clock_types]
     function.restype=ct.c_int
     mark("READY",0)
+    # Native steady duration is sampled immediately before entry, with
+    # the original callback still checking the absolute worker deadline.
+    clock_args=[]
+    if timed:
+        budget=min(2**64-2,max(0,int((deadline-time.monotonic())*1e9))) if bounded else 2**64-1
+        clock_args=[commits,modes,budget,ct.byref(scan_stop)]
     code=function(*initial_args,devices,world,ends,layers,len(layers),
-                  previous,terminal,terminal_capacity,ct.byref(result),cancel,None,error,len(error),allocated,*hybrid_args)
+                  previous,terminal,terminal_capacity,ct.byref(result),cancel,None,error,len(error),allocated,*hybrid_args,*clock_args)
     mark("RETURNED",result.layer_count)
     if code:
         message=error.value.decode(errors="replace")
@@ -174,6 +209,28 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             if statistics[6]:raise RuntimeError("TERNARY_SINGLE_OWNER_MIXED_RECEIPT")
             sparse["snapshot_layers"]=statistics[7]
         if chunk_snapshot:sparse["chunk_snapshot_layers"]=statistics[8]
+    clock_receipt=None;commit_seconds=None;commit_modes=None
+    if timed:
+        values=commits[:result.layer_count];commit_modes=modes[:result.layer_count]
+        if (any(a>b for a,b in zip(values,values[1:])) or (values and values[-1]>result.wall_ns)
+                or scan_stop.value not in (0,1,2) or bool(scan_stop.value)!=(result.status==1)
+                or scan_stop.value==2 and not bounded):
+            raise RuntimeError("LOW_BIT_NATIVE_COMMIT_CLOCK_RECEIPT")
+        if (commit_modes and commit_modes[0]!=0 or any(
+                m<1 or m>63 or not m&3 or (m&60 and not m&2) or (m&8 and not m&4)
+                or ((bounded or not ternary) and m!=1) for m in commit_modes[1:])):
+            raise RuntimeError("LOW_BIT_NATIVE_COMMIT_MODE_RECEIPT")
+        if bounded and sparse is not None and (any(sparse.get("actual_entries_by_rank",[]))
+                or sparse.get("actual_entries",0) or sparse["statistics"][0]):
+            raise RuntimeError("LOW_BIT_NATIVE_BOUNDED_SPARSE_RECEIPT")
+        commit_seconds=[v/1e9 for v in values]
+        clock_receipt=dict(mode="COOPERATIVE_PURE_PULL" if bounded else "LAYER_BOUNDARY",
+            stop={0:"NONE",1:"EXPIRED_OR_CANCELLED",2:"OBSERVED_CHUNK_DEFERRED"}[scan_stop.value],
+            sparse_deferred=bool(bounded and ternary and (requested_owned or requested)),
+            current_sample_omitted=bool(bounded and values and layers[result.layer_count-1]<=terminal_capacity
+                                        and result.terminal_count==2**32-1),
+            previous_sample_omitted=bool(bounded and len(values)>1 and layers[result.layer_count-2]<=terminal_capacity
+                                        and result.penultimate_count==2**32-1))
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
                 ternary_dihedral_local_generators=actual_local.value if dihedral else None,
@@ -182,4 +239,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 previous_ids=ids(previous,result.penultimate_count),terminal_ids=ids(terminal,result.terminal_count),
                 sent_bytes=result.sent_bytes,sent_messages=result.sent_messages,
                 # Direct peer loads are not counted as explicit sends.
-                peer_bytes=None,layer_committed_seconds=None)
+                peer_bytes=None,layer_committed_seconds=commit_seconds,
+                layer_commit_clock="NATIVE_STEADY_INCLUDING_PRIOR_ID_EXTRACTION" if timed else None,
+                layer_commit_modes=commit_modes,
+                low_bit_scan_budget=clock_receipt)
