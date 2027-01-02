@@ -78,11 +78,11 @@ def test_maxmemory_defers_exact_schreier_chart_until_live_capacity():
     assert not pending
 
 
-@pytest.mark.parametrize("version,width",[(1,42),(2,15),(3,9)])
+@pytest.mark.parametrize("version,width",[(1,42),(2,15),(3,9),(4,9)])
 def test_reopened_schreier_archive_and_forged_decoder_rejected(tmp_path,version,width):
     parent=tmp_path;tmp_path=parent/"pending";tmp_path.mkdir()
     g=_overlapping_graph()
-    plan=compile_schreier_product_graph(g,ProofStorage(None),intrinsic=version>=2,features=version>=3);assert plan is not None
+    plan=compile_schreier_product_graph(g,ProofStorage(None),intrinsic=version>=2,features=version>=3,coarsen=version>=4);assert plan is not None
     n=plan.graph;p=_SchreierProof(plan)
     layers=n.exact_layers(216);sizes=list(map(len,layers))
     rank,current,previous,limited=write_analytic_state_archive(
@@ -167,7 +167,7 @@ def test_ordinary_cluster_controller_live_schreier_selection(tmp_path,monkeypatc
     assert result.output==public and result.report["graph_digest"]==g.digest()
     assert result.layer_sizes==[1,6,21,44,63,54,27]
     evidence=result.report["native_traversal_coordinates"]
-    assert evidence["kind"]==("schreier-product-v3" if supported else "matrix-root-module-v1")
+    assert evidence["kind"]==("schreier-product-v4" if supported else "matrix-root-module-v1")
     live=next(a for a in result.report["session_policy"]["structural_selection_attempts"]
               if a["stage"]=="live_projection")
     assert live["outcome"]==("CANDIDATE" if supported else "RETAINED_BASELINE")

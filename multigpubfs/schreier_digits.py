@@ -343,16 +343,42 @@ class FeatureDigitBlocks:
         return self.intrinsic.base.decode(original,check)
 
 
-def refine_feature_blocks(blocks,storage,*,lease):
+def refine_feature_blocks(blocks,storage,*,lease,coarsen=False):
     from .intrinsic_features import compile_local_features
-    remaining=lease;work=0;charts=[None]*len(blocks.charts)
+    remaining=lease;work=0;charts=[None]*len(blocks.charts);resumes={}
     for i,c in enumerate(blocks.charts):
         if c is None or remaining<=0:continue
-        receipt={}
+        receipt={};continuation={} if coarsen else None
         maps=tuple(m[i] for m in blocks.base.moves)
-        f=compile_local_features(maps,c,storage,lease=remaining,receipt=receipt)
+        f=compile_local_features(maps,c,storage,lease=remaining,receipt=receipt,coarsen=coarsen,
+                                 continuation=continuation)
+        if continuation and "resume" in continuation:resumes[i]=(continuation["potential"],continuation["resume"])
         spent=receipt.get("work",0);remaining-=spent;work+=spent
         if f is not None:charts[i]=f
+    def wrapper_cost(i,f):
+        if f is not None:return 2*sum(f.radices)
+        c=blocks.charts[i]
+        radices=c.radices if c is not None else (len(blocks.base.rows[i]),)
+        return sum(radices)*(1+len(blocks.base.moves))
+    if coarsen:
+        # Preserve all already admitted finest charts and their full
+        # wrapper materialization, before spending any shared work on
+        # optional coarsenings. Charge only genuinely extra work.
+        reserved=sum(wrapper_cost(i,f) for i,f in enumerate(charts))
+        if reserved<=remaining:
+            for i,(_,resume) in sorted(resumes.items(),key=lambda item:(-item[1][0],item[0])):
+                baseline=charts[i];old_cost=wrapper_cost(i,baseline)
+                available=remaining-reserved
+                if available<=0:break
+                def delta(chosen):
+                    return max(0,2*sum(f.radix for f in chosen)-old_cost)
+                result,spent=resume(baseline,available,wrapper_delta=delta)
+                remaining-=spent;work+=spent
+                new_cost=wrapper_cost(i,result)
+                if reserved+new_cost-old_cost<=remaining:
+                    charts[i]=result;reserved+=new_cost-old_cost
+                elif reserved>remaining:
+                    raise RuntimeError("FEATURE_BASELINE_RESERVATION")
     if not any(f is not None for f in charts):return blocks
     rows=[];catalogues=[];indices=[];local=[]
     def charge(n):
@@ -385,7 +411,7 @@ def refine_feature_blocks(blocks,storage,*,lease):
                     local.append(tuple(invs))
         if prod(map(len,rows))!=blocks.codec.domain:raise RuntimeError("FEATURE_BLOCK_CARDINALITY")
         return FeatureDigitBlocks(blocks,tuple(charts),tuple(rows),tuple(catalogues),tuple(indices),
-                    tuple(zip(*local)),dict(work=work,lease=lease,
+                    tuple(zip(*local)),dict(work=work,lease=lease,coarsening=coarsen,
                         widths=tuple(len(r[0]) if r is not None else len(a) for r,a in zip(catalogues,rows)),
                         charts=tuple(dict(work=f.work,radices=f.radices,width=f.width) if f is not None else None for f in charts)))
     except (ProofUnavailable,MemoryError):return blocks
@@ -453,14 +479,14 @@ class SchreierProductGraph:
         if refined:decoder=decoder+(self.blocks.intrinsic_partitions,)
         if featured:decoder=decoder+(tuple(tuple(f.partition for f in c.factors) if c is not None else None
                                             for c in self.blocks.charts),self.blocks.native_catalogues)
-        return dict(schema=1,kind="schreier-product-v3" if featured else "schreier-product-v2" if refined else "schreier-product-v1",
+        return dict(schema=1,kind=("schreier-product-v4" if self.blocks.facts["coarsening"] else "schreier-product-v3") if featured else "schreier-product-v2" if refined else "schreier-product-v1",
                     original_graph_sha256=self.source_digest,
                     native_graph_sha256=self.graph.digest(),original_state_elements=len(self.start),
                     native_state_elements=self.graph.state_elements,reachable_states=self.hull_size,
                     decoder_sha256=sha256(json.dumps(decoder,separators=(",",":"),sort_keys=True).encode()).hexdigest())
 
 
-def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True):
+def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True,coarsen=True):
     """Produce an ordinary native permutation graph only on a strict
     certified width reduction. Preserve source labels and physical rows.
     This is a structural candidate, not a measured GPU selection.
@@ -503,7 +529,7 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
         if blocks is None:return None
         if intrinsic:blocks=refine_intrinsic_blocks(blocks,storage,lease=input_lease)
         if intrinsic and features and isinstance(blocks,IntrinsicDigitBlocks):
-            blocks=refine_feature_blocks(blocks,storage,lease=input_lease-blocks.facts["work"])
+            blocks=refine_feature_blocks(blocks,storage,lease=input_lease-blocks.facts["work"],coarsen=coarsen)
         featured=isinstance(blocks,FeatureDigitBlocks)
         width=sum(blocks.widths) if featured else sum(map(len,blocks.rows))
         if not width or width>=limit:return None
@@ -541,7 +567,7 @@ def restore_schreier_product_graph(original,supplied):
     trust externally supplied graph dimensions or decoder hashes.
     """
     from .structural_storage import ProofStorage
-    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3")
+    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4")
             or supplied.get("schema")!=1 or supplied.get("original_graph_sha256")!=original.digest()
             or type(supplied.get("native_state_elements")) is not int
             or not 0<supplied["native_state_elements"]<original.state_elements):
@@ -549,6 +575,7 @@ def restore_schreier_product_graph(original,supplied):
     plan=compile_schreier_product_graph(original,ProofStorage(None),
                                          maximum_elements=supplied["native_state_elements"],
                                          intrinsic=supplied["kind"]!="schreier-product-v1",
-                                         features=supplied["kind"]=="schreier-product-v3")
+                                         features=supplied["kind"] in ("schreier-product-v3","schreier-product-v4"),
+                                         coarsen=supplied["kind"]=="schreier-product-v4")
     if plan is None or plan.proof()!=dict(supplied):return None
     return plan

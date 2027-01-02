@@ -190,7 +190,7 @@ def test_native_feature_schreier_graph_preserves_physical_layers_and_labels():
     g=GraphDefinition.matrix(dim,1,matrices,([1]+[0]*35)*3)
     p=compile_schreier_product_graph(g,ProofStorage(None))
     assert p is not None and p.graph.state_elements==9
-    assert p.proof()["kind"]=="schreier-product-v3"
+    assert p.proof()["kind"]=="schreier-product-v4"
     assert p.hull_size==216 and p.graph.generator_count==g.generator_count
     assert p.graph.action["generators"][0]==p.graph.action["generators"][6]
     assert p.graph.action["generators"][7]==list(range(9))
