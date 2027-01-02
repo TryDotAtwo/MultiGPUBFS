@@ -792,6 +792,8 @@ def _record_native_nearest(result, graph, targets, check, add, report):
     report.update(status=status, stop_reason=_request_stop_reason(result), d_min=distance, max_length=distance)
     if "native_path_coordinates" in result:
         report["native_path_coordinates"] = result["native_path_coordinates"]
+    if "native_path_coordinate_agreement" in result:
+        report["native_path_coordinate_agreement"] = result["native_path_coordinate_agreement"]
     if "path_packet_plan" in result:
         report.setdefault("path_packet_plans", {})["nearest"] = result["path_packet_plan"]
     if "path_capacity_recovery" in result:

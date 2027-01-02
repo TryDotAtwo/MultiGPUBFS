@@ -287,11 +287,13 @@ def compile_permutation_binary_hull(graph,deadline=None,*,check=None):
                       tuple(tuple(row) for row in columns),tuple(witnesses),tick,storage,inverse_maps=inv)
 
 
-def restore_permutation_binary_hull(graph,supplied):
+def restore_permutation_binary_hull(graph,supplied,*,deadline=None):
     if (not isinstance(supplied,dict) or supplied.get("kind")!="permutation-rooted-binary-span-v1"
             or supplied.get("original_graph_sha256")!=graph.digest()):return None
     try:
-        storage=ProofStorage(None)
+        def check():
+            if deadline is not None and monotonic()>=deadline:raise ProofUnavailable("BINARY_PERMUTATION_DEADLINE")
+        storage=ProofStorage(check)
         plan=_construct(graph,tuple(supplied["symbols"]),supplied["planes"],int(supplied["origin"],16),
             tuple(int(v,16) for v in supplied["basis"]),tuple(int(v,16) for v in supplied["biases"]),
             tuple(tuple(int(v,16) for v in row) for row in supplied["columns"]),

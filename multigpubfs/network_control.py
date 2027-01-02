@@ -3,6 +3,7 @@ import json,threading,time,urllib.request,urllib.error,hmac
 from http.client import IncompleteRead
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 _MAX_BLOCK = 1 << 20
+_MAX_JSON = 64 << 20
 
 def _deadline_remaining(deadline):
  remaining=deadline-time.perf_counter()
@@ -84,7 +85,7 @@ class ControlStore:
      if not hmac.compare_digest(self.headers.get('X-MGBFS-Token',''),secret):self.send_error(403);return
      if self.path in ('/put-block','/get-block','/ack-block'):self.block_request();return
      size=int(self.headers.get('Content-Length','0'))
-     if not 0<size<=64<<20:self.send_error(413);return
+     if not 0<size<=_MAX_JSON:self.send_error(413);return
      try:
       body=json.loads(self.rfile.read(size))
       if body.get('session')!=expected:self.send_error(409);return
@@ -179,6 +180,9 @@ class ControlStore:
  def acknowledge_block(self,key,index,*,command_key,deadline=None):
   if self.rank!=0:raise RuntimeError('CONTROL_RELEASE_REQUIRES_RANK_ZERO')
   self._block('/ack-block',key,index,command_key=command_key,deadline=deadline)
+ def fits_json(self,key,value):
+  """Admission against the actual control-message serialization limit."""
+  return len(json.dumps({'session':self.session,'key':key,'value':value}).encode())<=_MAX_JSON
  def put(self,key,value,*,deadline=None):
   end=time.monotonic()+self.timeout
   while True:

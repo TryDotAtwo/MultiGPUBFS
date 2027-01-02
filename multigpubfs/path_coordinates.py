@@ -325,21 +325,30 @@ def compile_native_path_coordinates(graph, targets, *, deadline, byte_planes, bi
                                  native_state_elements=native.state_elements)
                 baseline=native,roots,proof
     if baseline is None:baseline=compile_path_coordinates(graph, targets, **options)
-    if allow_binary_hull and graph.action_kind=="permutation" and byte_planes and (deadline is None or monotonic()<deadline):
-        from .permutation_binary_hull import compile_permutation_binary_hull,raw_path_geometry_dominates
-        chart=compile_permutation_binary_hull(graph,deadline)
-        if chart is not None and raw_path_geometry_dominates(chart,baseline[0]):
-            roots=[]
-            for target in targets:
-                if deadline is not None and monotonic()>=deadline:return baseline
-                try:roots.append(tuple(chart.encode(target)))
-                except ValueError:break
-            else:
-                # The original label permutations are finite bijections
-                # on the certified invariant hull, so every reduced
-                # linear part is invertible, including reverse paths.
-                return chart.graph,roots,chart.proof()
+    if allow_binary_hull and graph.action_kind=="permutation" and byte_planes:
+        offer=compile_binary_native_path_offer(graph,targets,baseline[0],deadline)
+        if offer is not None:return offer
     return baseline
+
+
+def compile_binary_native_path_offer(graph, targets, baseline, deadline):
+    """One optional compact offer using the already admitted raw baseline."""
+    from .permutation_binary_hull import compile_permutation_binary_hull,raw_path_geometry_dominates
+
+    if deadline is not None and monotonic()>=deadline:return None
+    chart=compile_permutation_binary_hull(graph,deadline)
+    if chart is None or not raw_path_geometry_dominates(chart,baseline):return None
+    roots=[]
+    try:
+        for target in targets:
+            if deadline is not None and monotonic()>=deadline:return None
+            roots.append(tuple(chart.encode(target)))
+        if deadline is not None and monotonic()>=deadline:return None
+        # Original permutations restrict to bijections of this finite
+        # invariant hull, so reverse paths preserve the same label IDs.
+        return chart.graph,roots,chart.proof()
+    except (ValueError,MemoryError):return None
+
 
 def _omit_fixed_columns(graph, targets, representatives, mapping, best, budget):
     """Each left action preserves a column fixed by every individual label."""

@@ -2215,7 +2215,7 @@ class Cluster:
         from time import perf_counter
         from .launch import _require_memory_backend, _segmented_nearest_capability, run_graph
         from .path_search import (
-            _active_path_targets, _deadline, _empty_native_path_receipt, _graph_and_targets, _native_path_inputs, solve,
+            _active_path_targets, _deadline, _empty_native_path_receipt, _graph_and_targets, solve,
         )
 
         started = job.get("path_started") if self.placement.rank == 0 else None
@@ -2236,14 +2236,12 @@ class Cluster:
         if capabilities.get(capability) is not True:
             raise RuntimeError("CLUSTER_NATIVE_DISTRIBUTED_NEAREST_UNAVAILABLE")
         graph, targets = _graph_and_targets(graph, None, options["targets"])
-        # Binary hull acquisition has rank-local resource admission. Until
-        # a common proof and unanimous admission are negotiated, preserve
-        # the existing identical per-rank coordinate lowering.
-        native_graph, roots, coordinates = _native_path_inputs(
-            graph, targets, _active_path_targets(graph, targets, direction),
-            preset=options.get("preset"), bidirectional=direction == "bidirectional",
-            allow_binary_hull=False)
+        from .cluster_path_coordinates import collective_path_inputs
         deadline = _deadline(options.get("max_seconds"), started)
+        native_graph, roots, coordinates, coordinate_agreement = collective_path_inputs(
+            self.store, f"job/{self.sequence}/path-coordinates/", self.placement.rank,
+            self.placement.world, graph, targets, _active_path_targets(graph, targets, direction),
+            preset=options.get("preset"), bidirectional=direction == "bidirectional",deadline=deadline)
         key = f"job/{self.sequence}/nearest-budget"
         if self.placement.rank == 0:
             self.store.put(key, None if deadline is None else max(0.0, deadline - perf_counter()))
@@ -2262,6 +2260,8 @@ class Cluster:
                 )
                 if coordinates is not None:
                     receipt = dict(receipt, native_path_coordinates=coordinates)
+        if coordinate_agreement is not None:
+            receipt=dict(receipt,native_path_coordinate_agreement=coordinate_agreement)
         if self.placement.rank != 0:
             return None
         devices = tuple(f"rank:{rank}" for rank in range(self.placement.world))
@@ -2291,7 +2291,7 @@ class Cluster:
         from .launch import _require_memory_backend, _require_segmented_path_capabilities, _window_shards, run_graph
         from .path_search import (
             _NATIVE_WINDOW_MAX_LENGTH, _active_path_targets, _deadline, _empty_native_path_receipt,
-            _graph_and_targets, _native_path_inputs, solve,
+            _graph_and_targets, solve,
         )
         from .path_window_files import WindowOwnerFiles, serve_window_files
 
@@ -2309,14 +2309,12 @@ class Cluster:
         elif capabilities.get(f"graph_path_window_{direction}_v1") is not True:
             raise RuntimeError("CLUSTER_NATIVE_WINDOW_UNAVAILABLE")
         graph, targets = _graph_and_targets(graph, None, options["targets"])
-        # Binary hull acquisition has rank-local resource admission. Until
-        # a common proof and unanimous admission are negotiated, preserve
-        # the existing identical per-rank coordinate lowering.
-        native_graph, roots, coordinates = _native_path_inputs(
-            graph, targets, _active_path_targets(graph, targets, direction),
-            preset=options.get("preset"), bidirectional=direction == "bidirectional",
-            allow_binary_hull=False)
+        from .cluster_path_coordinates import collective_path_inputs
         deadline = _deadline(options.get("max_seconds"), started)
+        native_graph, roots, coordinates, coordinate_agreement = collective_path_inputs(
+            self.store, f"job/{self.sequence}/path-coordinates/", self.placement.rank,
+            self.placement.world, graph, targets, _active_path_targets(graph, targets, direction),
+            preset=options.get("preset"), bidirectional=direction == "bidirectional",deadline=deadline)
         prefix = f"job/{self.sequence}/window/"
 
         with self._window_rank_directory(options.get("lineage_dir"),
@@ -2349,6 +2347,8 @@ class Cluster:
                 nearest = launch("nearest", None, None if first_budget is None else ceil(first_budget))
                 if coordinates is not None:
                     nearest = dict(nearest, native_path_coordinates=coordinates)
+            if coordinate_agreement is not None:
+                nearest=dict(nearest,native_path_coordinate_agreement=coordinate_agreement)
             receipt = None
             stop_reason = None
             if nearest["status"] == "COMPLETE":
