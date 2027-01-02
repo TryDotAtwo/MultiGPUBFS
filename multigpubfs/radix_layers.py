@@ -985,7 +985,7 @@ def _phase_product(graph, check, q, n, moves, origin):
     return PhasedRadixLayers(base, positions, tuple(cycle), cycle_start)
 
 
-def session_radix_layers(graph, check, session, *, traversal=False):
+def session_radix_layers(graph, check, session, *, traversal=False, deferred_clock=None, resume_clock=None):
     """Cache the decoder only. Recheck full result allocation per traversal."""
     if graph.action_kind != "matrix":
         return None
@@ -994,7 +994,11 @@ def session_radix_layers(graph, check, session, *, traversal=False):
     if cached is not None and cached[0] == graph._data["action"] and cached[1] == graph.start:
         plan = cached[2]
     else:
-        plan = compile_radix_layers(graph, check)
+        if resume_clock is not None:
+            if not resume_clock:return None
+            plan=_attempt(_project_clock,*resume_clock.pop())
+        else:
+            plan = compile_radix_layers(graph, check, deferred_clock)
         if session is not None and plan is not None:
             # Independent snapshots preserve even label multiplicity/order.
             try:
@@ -1075,12 +1079,43 @@ def _attempt(proof, *args):
         return None
 
 
-def compile_radix_layers(graph, check, *, _phases=True):
+def compile_radix_layers(graph, check, _deferred_clock=None, *, _phases=True):
     """Try an exact periodic decoder without publishing partial evidence."""
-    return _attempt(_compile_radix, graph, check, _phases)
+    return _attempt(_compile_radix, graph, check, _phases, _deferred_clock)
 
 
-def _compile_radix(graph, check, _phases):
+def _separate_active_rows(moves,n,q,origin,images,check):
+    """Witness more than one actual active dependency block.
+
+    This only changes the order of exact proposals; it is not a
+    mathematical exclusion of a hidden clock. Modulo-q rows, already
+    admitted under the no-wrap condition, define the dependencies.
+    """
+    parent=list(range(n));size=[1]*n
+    def find(i):
+        while parent[i]!=i:
+            parent[i]=parent[parent[i]];i=parent[i]
+        return i
+    for move in moves:
+        matrix=move["matrix"]
+        for i in range(n):
+            check()
+            for j,w in enumerate(matrix[i*n:(i+1)*n]):
+                if i==j or not w%q:continue
+                a,b=find(i),find(j)
+                if a==b:continue
+                if size[a]<size[b]:a,b=b,a
+                parent[b]=a;size[a]+=size[b]
+    cols=len(origin)//n
+    active=set()
+    for image in images:
+        check()
+        active.update(find(k//cols) for k,(a,b) in enumerate(zip(origin,image)) if a!=b)
+        if len(active)>1:return True
+    return False
+
+
+def _compile_radix(graph, check, _phases, _deferred_clock=None):
     if graph.action_kind != "matrix":
         return None
     action = graph._data["action"]
@@ -1115,11 +1150,19 @@ def _compile_radix(graph, check, _phases):
     if scaled is not None:
         return scaled
     if _phases and origin not in groups and b >= 2:
-        for proof in (_phase_product, _mixed_phase_product, _project_clock):
+        for proof in (_phase_product, _mixed_phase_product):
             plan = _attempt(proof, graph, check, q, n, moves, origin)
             if plan is not None:
                 return plan
-        return None
+        if (_deferred_clock is not None
+                and _separate_active_rows(moves,n,q,origin,images,check)):
+            # A physical block proof is cheaper to acquire on this
+            # witnessed structure than proposing dense hidden clocks
+            # one affine chart at a time. Resume the exact unmodified
+            # clock search if the intervening proof cannot finish.
+            _deferred_clock.append((graph,check,q,n,moves,origin))
+            return None
+        return _attempt(_project_clock,graph,check,q,n,moves,origin)
     unproved = ()
     if _phases and b >= 3 and origin in groups:
         paused = tuple(groups[origin])

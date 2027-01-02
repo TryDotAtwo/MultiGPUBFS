@@ -520,7 +520,18 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
 
     def radix():
         from .radix_layers import session_radix_layers
-        return session_radix_layers(graph, check, session, traversal=True), None
+        return session_radix_layers(graph,check,session,traversal=True,
+                                    deferred_clock=phase_memo.setdefault("radix_clock",[])),None
+
+    def radix_hidden_clock():
+        from .radix_layers import session_radix_layers
+        # A previous winner may replay this phase directly. This
+        # re-acquires a full certificate rather than assuming a memo.
+        if "radix_clock" not in phase_memo:
+            return session_radix_layers(graph,check,session,traversal=True),None
+        if not phase_memo["radix_clock"]:return None,None
+        return session_radix_layers(graph,check,session,traversal=True,
+                                    resume_clock=phase_memo["radix_clock"]),None
 
     def phases():
         return CyclicTranslationLayers.compile(graph, check=check, _phase_memo=phase_memo), None
@@ -587,6 +598,7 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
             yield "matrix_block_product", lambda: (MatrixBlockProductLayers.compile(
                 graph, check=check, traversal=True,coupled_probe=lambda:coupled_matrix()[0]), None), False
             yield "coupled_matrix", coupled_matrix, False
+            yield "matrix_radix_hidden_clock", radix_hidden_clock, False
         yield "affine_phase_product", deferred(".affine_product", "compile_affine_phase_product",
             method=None, kwargs=dict(check=check, traversal=True)), True
         if graph.action_kind == "permutation":
@@ -654,7 +666,10 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
                     item["outcome"] = "EVIDENCE_ONLY"
                     continue
                 if plan is None:
-                    item["outcome"] = "NO_CERTIFICATE"
+                    if stage=="matrix_radix" and phase_memo.get("radix_clock"):
+                        item.update(outcome="DEFERRED",reason="ACTIVE_DEPENDENCY_BLOCKS_CLOCK_CONTINUATION")
+                    else:
+                        item["outcome"] = "NO_CERTIFICATE"
                     continue
                 if archive and plan.domain * graph.state_elements * 8 >= 1 << 64:
                     item["outcome"] = "ARCHIVE_OFFSET_LIMIT"

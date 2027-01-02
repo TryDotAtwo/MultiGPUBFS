@@ -300,17 +300,24 @@ def compile_multi_quotient(rows,moves,groups,storage,prework,reversible):
     check=storage.check;f=len(rows);g=len(moves)
     work=_Work(prod(map(len,rows))*g*f-prework)
     probed=_probe_orbits(rows,moves,groups,storage,work)
-    if not probed[1] and len(groups)>2:
+    if len(probed[1])!=len(groups):
         flags,reads=reversible()
-        if all(flags):
+        if not probed[1] and len(groups)>2 and all(flags):
             from .multi_offset_layers import compile_offset_profiles
             try:
                 plan=compile_offset_profiles(rows,moves,probed,storage,work,prework,reads)
             except (ProofUnavailable,MemoryError):
                 plan=None
-            # The offset compiler consumes quotient tables. The
-            # ordinary two-orbit overlap route remains available if
-            # this exact proof does not earn its full cost.
+            return plan,work.done
+        # If no injective component can be cancelled, the previous
+        # product extraction has no valid route. Recover exact future
+        # action isomorphisms without any inverse assumption.
+        if not all(flags) and not any(all(flags[g] for g in groups[i]) for i in probed[1]):
+            from .multi_future_profiles import compile_future_profiles
+            try:
+                plan=compile_future_profiles(rows,moves,probed,storage,work,prework,reads)
+            except (ProofUnavailable,MemoryError):
+                plan=None
             return plan,work.done
     recovered=_recover(rows,moves,groups,storage,work,reversible,probed=probed)
     if recovered is None:return None,work.done
