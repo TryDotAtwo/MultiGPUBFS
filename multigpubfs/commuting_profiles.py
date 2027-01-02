@@ -388,12 +388,37 @@ def compile_commuting_profiles(rows,moves,check,independence=None,*,exact_local_
     storage=ProofStorage(check)
     identities=tuple(tuple(range(len(r))) for r in rows)
     effective=tuple(dict.fromkeys(m for m in moves if m!=identities))
-    prior_seconds=perf_counter()-started
     from .symbolic_joined_layers import compile_symbolic_joined_layers
+    from .factor_fusion import fuse_factors,DecodedFusionLayers
+    def try_fusion(fusion):
+        if fusion is None:return None
+        try:
+            if len(fusion.rows)==1:
+                reduced=_OneFactorLayers(fusion.rows,fusion.moves,storage)
+            else:
+                reduced=_compile_commuting_profiles(fusion.rows,fusion.moves,check,exact_local_orbits=True)
+                if reduced is None:
+                    reduced=compile_symbolic_joined_layers(fusion.rows,fusion.moves,storage)
+            if reduced is None:return None
+            result=DecodedFusionLayers(fusion,reduced)
+            result.cross_orbit["factor_fusion_prior_and_selection_seconds"]=perf_counter()-started
+            return result
+        except (ProofUnavailable,MemoryError):return None
+    # An exact pair certificate that strictly lowers both local-map
+    # storage and Cartesian capacity is worth a reduced proposal first.
+    # Otherwise leave the existing measured symbolic route in place.
+    dominant=fuse_factors(rows,effective,storage,dominance_only=True)
+    plan=try_fusion(dominant)
+    if plan is not None:return plan
+    storage.refresh()
+    prior_seconds=perf_counter()-started
     plan=compile_symbolic_joined_layers(rows,effective,storage)
     if plan is not None:
         plan.cross_orbit["symbolic_prior_proposal_seconds"]=prior_seconds
-    return plan
+        return plan
+    if dominant is not None:return None # same fused proposal already declined
+    storage.refresh()
+    return try_fusion(fuse_factors(rows,effective,storage))
 
 
 def _compile_commuting_profiles(rows,moves,check,independence=None, *, exact_local_orbits=False):

@@ -1,0 +1,109 @@
+from itertools import product
+from math import comb
+from time import perf_counter
+from multigpubfs.factor_fusion import fuse_factors
+from multigpubfs.commuting_profiles import compile_commuting_profiles
+from multigpubfs.structural_storage import ProofStorage
+from test_cross_orbit_layers import _oracle,_compare
+
+
+def _pairs(n):
+    # Each pair's possible private states are 00,10,01; neither
+    # individual coordinate determines the other. Every action also
+    # resets a shared phase, so opposing types do not commute.
+    local=tuple(product(range(2),range(3)));ids={s:i for i,s in enumerate(local)}
+    rows=[tuple((i,) for i in range(len(local))) for _ in range(2*n)]
+    moves=[]
+    for owner in range(n):
+        for side in (0,1):
+            move=[]
+            for f in range(2*n):
+                move.append(tuple(ids[(int(f==owner+side*n) if f%n==owner else b,1+side)]
+                                  for b,_ in local))
+            moves.append(tuple(move))
+    return rows,tuple(moves)
+
+
+def _expected(n):
+    # The last write's side must occur in the final assignment; an
+    # unwritten pair remains zero. Every nonzero pair needs one write.
+    return (1,)+tuple(2*comb(n,k)*(2**k-1) for k in range(1,n+1))
+
+
+def _closed(rows,moves):
+    out=[];local=[]
+    for f,r in enumerate(rows):
+        todo=[0];index={0:0};maps=[[] for _ in moves]
+        for x in todo:
+            for g,m in enumerate(moves):
+                y=m[f][x]
+                if y not in index:index[y]=len(todo);todo.append(y)
+                maps[g].append(index[y])
+        out.append(tuple((i,) for i in range(len(todo))))
+        local.append(tuple(map(tuple,maps)))
+    return out,tuple(zip(*local))
+
+
+def test_exact_nonfunctional_pair_fusion():
+    rows,moves=_pairs(5)
+    p=fuse_factors(rows,moves,ProofStorage(None))
+    assert p is not None
+    ref=_oracle(moves,tuple(map(len,rows)))
+    for layer in ref:
+        for codes in layer:
+            v=p.project_target(codes)
+            assert v is not None and p.decode(v)==codes
+    print("pair fusion",p.facts)
+
+
+
+def _physical(n):
+    from multigpubfs import GraphDefinition
+    rows,moves=_pairs(n);w=len(rows[0]);size=w*len(rows)
+    matrices=[]
+    for move in moves:
+        M=[0]*(size*size)
+        for f,m in enumerate(move):
+            for i,j in enumerate(m):M[(f*w+j)*size+f*w+i]=1
+        matrices.append((M,2))
+    return GraphDefinition.matrix(size,1,matrices,([1]+[0]*(w-1))*len(rows))
+
+
+def test_large_public_nonfunctional_pair_fusion_and_inconsistent_target(tmp_path):
+    from multigpubfs import open_session
+    n=12;g=_physical(n);started=perf_counter()
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.bfs(g)
+        assert r.execution_backend=="analytic_coupled_matrix"
+        f=r.report["coupled_matrix_group_cross_orbit"][0]
+        assert f["factor_fusion_original_factors"]==2*n and f["factor_fusion_retained_factors"]==n
+        assert f["factor_fusion_dominance_only"]
+        assert r.layer_sizes==list(_expected(n))
+        print("public fused",sum(r.layer_sizes),perf_counter()-started,f)
+        # Every factor has a locally reachable private-one value at
+        # flag 1; the two members of one pair cannot both have it.
+        t=g.start
+        for label in range(0,2*n,2):t=g.successor(t,label)
+        bad=list(t);off=n*6
+        bad[off:off+6]=[0,0,0,0,1,0]
+        # The public path contract was separately replayed on this
+        # input; keep regression focused on the fused compiler, not
+        # repeatedly paying unrelated cold path portfolio stages.
+        from multigpubfs.commuting_nearest import compile_commuting_nearest
+        p=compile_commuting_nearest(g,[(0,tuple(bad)),(1,tuple(t))])
+        assert p.witness[0]==n and p.witness[1]==1
+        assert p.facts["factor_fusion_inconsistent_targets"]==1
+        assert p.backend=="analytic_symbolic_product_path"
+        q=g.start
+        for label in p.witness[3]:q=g.successor(q,label)
+        assert q==t
+
+
+def test_small_complete_fused_decoder_and_symbolic_plan():
+    rows,moves=_closed(*_pairs(10))
+    # The complete graph has 116,051 states; use independent
+    # combinatorics for the large case and every physical tuple for
+    # the smaller projection proof (above), not an unnecessary rerun.
+    p=compile_commuting_profiles(rows,moves,lambda:None,exact_local_orbits=True)
+    assert p is not None and p.layer_sizes()==_expected(10)
+    assert p.cross_orbit["factor_fusion_retained_factors"]==10

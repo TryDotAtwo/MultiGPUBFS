@@ -431,6 +431,24 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_near
                     # exact direct path/window contract, including aliases.
                     schedule=((tuple(range(len(moves))),(0,),(),(),(0,)),)
                     facts.update(commuting_path_method="rooted_factor_homomorphism_single_orbit")
+            if schedule[0] in ("symbolic","rectangle","split"):
+                from .factor_fusion import fuse_factors
+                fusion=fuse_factors(rows,moves,storage,dominance_only=True)
+                if fusion is not None:
+                    compatible=[]
+                    for i,target,codes in eligible:
+                        check();reduced=fusion.project_target(codes)
+                        if reduced is not None:compatible.append((i,target,reduced))
+                    facts.update(fusion.facts,factor_fusion_inconsistent_targets=len(eligible)-len(compatible))
+                    eligible=compatible
+                    rows=fusion.physical_rows(storage);moves=fusion.moves
+                    facts.update(commuting_path_factors=len(rows),
+                                 commuting_path_local_states=sum(map(len,rows)),
+                                 commuting_path_projected_targets=len(eligible),
+                                 commuting_path_peak_domain=prod(map(len,rows)))
+                    if len(rows)==1:
+                        schedule=((tuple(range(len(moves))),(0,),(),(),(0,)),)
+                        facts.update(commuting_path_method="fused_single_orbit")
     return rows,moves,labels,aliases,tuple(identity_labels),schedule,eligible,facts
 
 
@@ -476,9 +494,19 @@ def compile_commuting_nearest(graph,targets,check=None):
     if schedule[0]=="symbolic":return symbolic()
     if schedule[0]=="rectangle":
         from .rectangle_nearest import rectangle_nearest
+        # A certified fusion strictly decreases both local-map storage
+        # and ambient product capacity. On actual fused controls the
+        # compact forward proof was far cheaper than rectangle merging.
+        # Retain the exact rectangle fallback if this proposal declines.
+        attempted_symbolic=bool(facts.get("factor_fusion_dominance_only"))
+        if attempted_symbolic:
+            result=symbolic()
+            if result is not None:return result
+            storage.refresh()
         try:
             best,rectangle_facts=rectangle_nearest(rows,moves,labels,eligible,storage)
         except (ProofUnavailable,MemoryError):
+            if attempted_symbolic:return None
             storage.refresh();return symbolic()
         facts.update(rectangle_facts)
         return RectangularNearest(best,facts)
