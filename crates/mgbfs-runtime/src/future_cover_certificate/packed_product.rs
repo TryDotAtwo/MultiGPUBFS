@@ -19,7 +19,9 @@ impl PackedProduct{
     pub(crate) fn new(c:&PackedAffine,budget:usize)->Option<Self>{
         if Self::payload_bound(c)?>budget{return None;}
         let mut values=Vec::new();values.try_reserve_exact(c.rank_digits).ok()?;
-        values.resize(c.rank_digits,Coset{base:0,step:1});
+        // Every resident key already lies in its certified coordinate
+        // ideal. Start with that product rather than the larger q-box.
+        for i in 0..c.rank_digits{values.push(Coset{base:0,step:u64::from(c.digit_geometry(i).2)});}
         let mut digest=String::new();digest.try_reserve_exact(c.digest.len()).ok()?;digest.push_str(&c.digest);
         Some(Self{q:u64::from(c.prime),rank:c.rank_digits,level:0,values,fixed:false,union_done:false,digest})
     }
@@ -50,7 +52,7 @@ impl PackedProduct{
         }
         let fixed=next==self.values;
         let mut constraints=Vec::new();constraints.try_reserve_exact(self.rank).ok()?;
-        for(i,v)in next.iter().enumerate(){if v.step==1{continue;}
+        for(i,v)in next.iter().enumerate(){if v.base==0&&v.step==u64::from(c.digit_geometry(i).2){continue;}
             let mut form=Vec::new();form.try_reserve_exact(if v.base==0{1}else{2}).ok()?;
             form.push((i,1));if v.base!=0{form.push((self.rank,v.step-v.base));}
             constraints.push((v.step,form));
@@ -104,7 +106,7 @@ impl PackedProduct{
                 let v=self.image(c,g,i);let old=self.values[i];
                 if v.step%old.step!=0||v.base%old.step!=old.base{return None;}
                 proper|=v!=old;
-                if v.step>1{
+                if v.base!=0||v.step!=u64::from(c.digit_geometry(i).2){
                     count+=1;charge=charge.checked_add(size_of::<(u64,Vec<(usize,u64)>)>())?
                         .checked_add((1+usize::from(v.base!=0))*size_of::<(usize,u64)>())?;
                     if charge.checked_add(counts_bytes)?>budget{return None;}
@@ -118,7 +120,7 @@ impl PackedProduct{
             let mut constraints=Vec::new();constraints.try_reserve_exact(count).ok()?;
             for i in 0..self.rank{
                 if !proceed(){return None;}
-                let v=self.image(c,g,i);if v.step==1{continue;}
+                let v=self.image(c,g,i);if v.base==0&&v.step==u64::from(c.digit_geometry(i).2){continue;}
                 let mut form=Vec::new();form.try_reserve_exact(if v.base==0{1}else{2}).ok()?;
                 form.push((i,1));if v.base!=0{form.push((self.rank,v.step-v.base));}
                 constraints.push((v.step,form));
@@ -254,6 +256,30 @@ mod tests{
         let mut z=vec![0;80];assert!(!member(&a,&z));z[0]=1;assert!(member(&a,&z));
         assert!(p.advance(&c,&||true).unwrap().fixed_span());
         eprintln!("wide product cover proof payload bound: {budget} bytes, one constraint on 80 coordinates");
+    }
+    #[test]
+    fn ideal_product_reuses_key_constraints_and_refines_actual_label_union(){
+        let g=graph(60,3,vec![0,0,1],vec![vec![0,0,30,0,0,0,0,0,1],
+            vec![0,0,0,0,0,20,0,0,1]]);
+        let c=PackedAffine::compile_layout_with_headroom_for_test(&g,"matrix-rooted-ideal",false,false,u64::MAX).unwrap();
+        assert_eq!(c.rank_digits,2);assert_eq!(c.key_bytes,1);
+        let mut p=PackedProduct::new(&c,usize::MAX).unwrap();
+        assert_eq!(p.values,vec![Coset{base:0,step:30},Coset{base:0,step:20}]);
+        let common=p.advance(&c,&||true).unwrap();
+        assert!(common.fixed_span()&&!common.informative(),"key ideal alone cannot exclude any valid key");
+        let (cover,_)=p.advance_union(&c,usize::MAX,&||true).unwrap();
+        assert!(cover.informative());
+        let mut excluded=0;
+        for a in [0u64,30]{for b in [0u64,20,40]{
+            let z=[a,b];assert!(c.pack(&[a as u32,b as u32]).is_ok());
+            let m=member(&cover,&z);assert_eq!(m,z==[30,0]||z==[0,20]);
+            excluded+=usize::from(!m);
+            for label in 0..g.generator_count(){
+                let y=g.successor(&physical(&c,&z),label).unwrap();
+                assert!(member(&cover,&[y[0]as u64,y[1]as u64]));
+            }
+        }}
+        assert_eq!(excluded,4);
     }
     #[test]
     fn product_coset_union_recovers_blind_common_and_fixed_suffixes(){

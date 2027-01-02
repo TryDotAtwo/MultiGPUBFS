@@ -37,6 +37,16 @@ __device__ MgbfsFutureMembership member<PackedHomogeneousState>(const MgbfsFutur
     const MgbfsFutureCoverV3& c,uint64_t,uint64_t row){
     return mgbfs_future_packed_member(c,static_cast<const uint8_t*>(p.history.states),p.history.capacity,row);
 }
+struct IdealPackedCover{
+    MgbfsFutureCoverV3 cover;
+    MgbfsAffinePackedProgramV1 program;
+    const uint32_t* status;
+};
+template<class State>
+__device__ MgbfsFutureMembership member(const MgbfsFuturePage& p,const IdealPackedCover& c,uint64_t,uint64_t row){
+    return mgbfs_future_packed_ideal_member(c.cover,c.program,c.status,
+        static_cast<const uint8_t*>(p.history.states),p.history.capacity,row);
+}
 template<class State,class Cover>
 __global__ void witness(Cover cover,uint64_t physical_bound,const MgbfsFuturePage* pages,uint32_t count,uint32_t* error){
     for(uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=uint64_t(blockDim.x)*gridDim.x){
@@ -122,4 +132,14 @@ extern "C" int mgbfs_future_scan_packed_homogeneous_v1(uint32_t bytes,MgbfsFutur
         return int(cudaErrorInvalidValue);
     if(!count)return int(cudaSuccess);
     return scan<PackedHomogeneousState>(cover,0,pages,count,error,stream);
+}
+
+
+extern "C" int mgbfs_future_scan_packed_ideal_v1(uint32_t bytes,MgbfsFutureCoverV3 cover,
+    MgbfsAffinePackedProgramV1 program,const uint32_t* program_status,
+    const MgbfsFuturePage* pages,uint32_t count,uint32_t* error,void* stream){
+    if(!mgbfs_future_packed_ideal_shape(cover,program)||!program_status||!error||
+       (count&&!pages)||bytes!=1)return int(cudaErrorInvalidValue);
+    if(!count)return int(cudaSuccess);
+    return scan<PackedHomogeneousState>(IdealPackedCover{cover,program,program_status},0,pages,count,error,stream);
 }

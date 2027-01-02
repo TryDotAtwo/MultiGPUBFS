@@ -1,6 +1,7 @@
 #pragma once
 #include "segmented_history.cuh"
 #include "future_membership.h"
+#include "affine_packed.h"
 
 // Immutable sealed directed page. The host must enforce that this
 // certificate applies to the already committed expansion depth.
@@ -37,4 +38,11 @@ extern "C" int mgbfs_future_scan_pages_v3(uint32_t state_bytes,MgbfsFutureCoverV
 // Packed affine v1: cover.rows is rank+1 and cover.cols=1; the last
 // homogeneous coordinate is 1, the others are exact packed digits.
 extern "C" int mgbfs_future_scan_packed_homogeneous_v1(uint32_t state_bytes,MgbfsFutureCoverV3 cover,
+    const MgbfsFuturePage* pages,uint32_t page_count,uint32_t* error,void* stream);
+
+
+// Ideal key metadata, actual q-ring congruences and the already checked
+// immutable affine program share the same owning device and lifetime.
+extern "C" int mgbfs_future_scan_packed_ideal_v1(uint32_t state_bytes,MgbfsFutureCoverV3 cover,
+    MgbfsAffinePackedProgramV1 program,const uint32_t* program_status,
     const MgbfsFuturePage* pages,uint32_t page_count,uint32_t* error,void* stream);

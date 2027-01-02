@@ -472,7 +472,7 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
                 or not 0 <= proof["route_launches"] < 1 << 64
                 or archive and proof.get("archive_output") != "gpu-original-i64-v1"):
             return None
-        if expected.get("schema") in (4,5) and (proof.get("variable_ideal_key") is not True or proof.get("packed_future_membership_supported") is not False):return None
+        if expected.get("schema") in (4,5) and (proof.get("variable_ideal_key") is not True or type(proof.get("packed_future_membership_supported")) is not bool):return None
         if expected["key_bytes"]>24 and (not wide_key_geometry(expected)
                 or proof.get("route_payload")!=PACKED_SEPARATE_PAYLOAD
                 or type(proof.get("route_payload_bytes")) is not int
@@ -518,7 +518,7 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
                     return None
         image=rank.get("future_history")
         if image is not None:
-            if (expected.get("schema") in (4,5) or not isinstance(image,dict) or archive or rank.get("banks")!=1 or image.get("route_labels")!=route_labels
+            if (expected.get("schema") in (4,5) and proof.get("packed_future_membership_supported") is not True or not isinstance(image,dict) or archive or rank.get("banks")!=1 or image.get("route_labels")!=route_labels
                     or route_labels is not None and (not isinstance(image.get("route_labels"),list) or any(type(v) is not int for v in image["route_labels"]))):
                 return None
             cost=image.get("cost")

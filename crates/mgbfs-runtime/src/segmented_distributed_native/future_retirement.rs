@@ -50,6 +50,15 @@ fn scan_symbol(packed:bool) -> Option<ScanFn> {
     }
 }
 
+type IdealScanFn=unsafe extern "C" fn(u32,DeviceCover,super::affine_packed::Program,
+    *const u32,*const DevicePage,u32,*mut u32,*mut c_void)->i32;
+fn ideal_scan_symbol()->Option<IdealScanFn>{
+    let p=unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_future_scan_packed_ideal_v1\0".as_ptr().cast())};
+    if p.is_null(){None}else{Some(unsafe{std::mem::transmute::<*mut c_void,IdealScanFn>(p)})}
+}
+#[derive(Clone,Copy)]
+enum ScanKind{Uniform(ScanFn),Ideal(IdealScanFn)}
+
 // Explicit upper geometry for the span-only proposer: persistent operators
 // and old basis; both old and new image forms (U, basis, constraints and
 // divisors); merge input (2n columns), A (2n columns), U/W, and column
@@ -190,7 +199,7 @@ pub(super) struct FutureHistory {
     image_retired_pages:u64,
     batch:BatchRetireStats,
     cover: Option<CheckedCover>,
-    scan: ScanFn,
+    scan: ScanKind,
     host_payload: usize,
     root_seed: Option<Vec<i64>>,
     root_bytes: usize,
@@ -271,7 +280,7 @@ impl FutureHistory {
             proof,packed_program_digest:None,union_active:false,union_payload:0,union_steps:0,union_declines:0,
             union_last_declined_budget:None,packed_root_active:false,packed_root_attempts:0,packed_root_growth:0,packed_root_columns:0,packed_root_union_steps:0,packed_root_no_gain:false,packed_root_last_declined_budget:None,local_union_active:false,local_union_attempts:0,local_union_steps:0,local_union_scratch:0,local_union_max_changed:0,local_union_labels:0,local_last_declined_budget:None,local_no_gain:false,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
             cover: None,
-            scan,
+            scan:ScanKind::Uniform(scan),
             host_payload: payload.checked_add(root_bytes)?,
             root_seed,root_bytes,root_attempts:0,root_rebases:0,root_evidence_reuses:0,no_image_gain_surjective:false,root_retry:false,
             generation: 0,
@@ -292,10 +301,10 @@ impl FutureHistory {
     /// pressure. The ordinary exact packed traversal remains the fallback.
     pub(super) fn new_packed(g:&GraphDefinitionV2,p:&Plan,
         codec:&crate::permutation_bitmap::PackedAffine)->Option<Self>{
-        // The current future-cover CUDA reader is a uniform-width key ABI.
-        // Do not interpret variable-width bytes with that reader. Return-age
-        // retirement still uses the exact physical host delta program.
-        if codec.key_layout.is_some(){return None;}
+        // Choose a reader matching the actual resident key format.
+        // Older workers cannot interpret a variable ideal key as uniform.
+        let scan=if codec.key_layout.is_some(){ScanKind::Ideal(ideal_scan_symbol()?)}
+            else{ScanKind::Uniform(scan_symbol(true)?)};
 
         let spec=p.resident_state.as_ref()?;
         let graph_digest=g.semantic_digest().ok()?.iter().map(|v|format!("{v:02x}")).collect::<String>();
@@ -311,7 +320,7 @@ impl FutureHistory {
         Some(Self{proof:ProofBuilder::PackedPending,packed_program_digest:Some(codec.digest.clone()),
             union_active:false,union_payload:0,union_steps:0,union_declines:0,union_last_declined_budget:None,packed_root_active:false,packed_root_attempts:0,packed_root_growth:0,packed_root_columns:0,packed_root_union_steps:0,packed_root_no_gain:false,packed_root_last_declined_budget:None,local_union_active:false,local_union_attempts:0,local_union_steps:0,local_union_scratch:0,local_union_max_changed:0,local_union_labels:0,local_last_declined_budget:None,local_no_gain:false,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,
             image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),cover:None,
-            scan:scan_symbol(true)?,host_payload:0,root_seed:None,root_bytes:0,root_attempts:0,
+            scan,host_payload:0,root_seed:None,root_bytes:0,root_attempts:0,
             root_rebases:0,root_evidence_reuses:0,no_image_gain_surjective:false,root_retry:false,
             generation:0,disabled:false,catchup:false,total_ns:0,proof_ns:0,proof_attempts:0,
             proof_declines:0,attempted_pages:0,completed_pages:0,borrowed_peak:0,owned_peak:0,scratch_source:None})
@@ -561,7 +570,8 @@ impl SegmentedDistributedBfs {
     }
     fn private_retirement_allowed(&self)->bool {
         self.common_retirement_allowed() && if self.affine_packed.is_some(){
-            self.strategy==SegmentStrategy::Batch && batch_return_abi_ready() && scan_symbol(true).is_some()
+            self.strategy==SegmentStrategy::Batch && batch_return_abi_ready() &&
+                if self.affine_packed.as_ref().is_some_and(|v|v.host.key_layout.is_some()){ideal_scan_symbol().is_some()}else{scan_symbol(true).is_some()}
         }else{self.strategy!=SegmentStrategy::Batch && self.hash_shards.iter().all(Option::is_none)}
     }
     fn return_retirement_allowed(&self)->bool {
@@ -1384,16 +1394,17 @@ impl SegmentedDistributedBfs {
             upload(&buffer, layout.pages, &pages)?;
             upload(&buffer, layout.error, &[0u32])?;
             history.attempted_pages = history.attempted_pages.saturating_add(chunk.len() as u64);
-            crate::generic_native::checked!(mgbfs_future_scan_pages_v3, unsafe {
-                (history.scan)(
-                    self.plan.state_bytes,
-                    c,
-                    buffer.at(layout.pages),
-                    chunk.len() as u32,
-                    buffer.at(layout.error),
-                    stream,
-                )
-            })?;
+            let rc=unsafe{match history.scan{
+                ScanKind::Uniform(scan)=>scan(self.plan.state_bytes,c,buffer.at(layout.pages),
+                    chunk.len()as u32,buffer.at(layout.error),stream),
+                ScanKind::Ideal(scan)=>{
+                    let codec=self.affine_packed.as_ref().ok_or("FUTURE_IDEAL_PROGRAM_MISSING")?;
+                    if codec.host.key_layout.is_none(){return Err("FUTURE_IDEAL_PROGRAM_MISMATCH".into());}
+                    scan(self.plan.state_bytes,c,codec.program,codec.status.ptr.cast(),buffer.at(layout.pages),
+                        chunk.len()as u32,buffer.at(layout.error),stream)
+                }
+            }};
+            crate::generic_native::checked!(mgbfs_future_scan_pages_v3,rc)?;
             crate::generic_native::checked!(cudaStreamSynchronize, unsafe {
                 cudaStreamSynchronize(stream)
             })?;
@@ -1565,4 +1576,28 @@ mod packed_return_binding_tests{
         assert_eq!(selected.remove,vec![PageId(0,0)]);
         assert_eq!(selected.rows,32);
     }
+    #[test]
+    fn ideal_future_history_binds_distinct_scanner_to_actual_program(){
+        use mgbfs_core::graph_definition::MatrixGeneratorV2;
+        let g=GraphDefinitionV2{schema:2,name:"ideal future binding".into(),start:vec![0,0,1],
+            generator_names:vec!["a".into(),"b".into()],expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:3,cols:1,generators:vec![
+                MatrixGeneratorV2{matrix:vec![0,0,30,0,0,0,0,0,1],modulo:60},
+                MatrixGeneratorV2{matrix:vec![0,0,0,0,0,20,0,0,1],modulo:60}]}};
+        let codec=crate::permutation_bitmap::PackedAffine::compile_layout_with_headroom_for_test(&g,"matrix-rooted-ideal",false,false,u64::MAX).unwrap();
+        let mut plan=Plan::with_storage_history(codec.key_bytes,1,1,128,32,2,codec.generator_bytes().unwrap(),1,1).unwrap();
+        plan.resident_state=Some(crate::generic_distributed_memory::ResidentStateSpec{
+            codec:"affine-packed-v1".into(),source_elements:codec.output_elements,key_bytes:codec.key_bytes,
+            program_digest:codec.digest.clone(),route_labels:codec.route_labels.clone()});
+        if crate::segmented_strategy::packed_ideal_future_history_abi_ready(){
+            let history=FutureHistory::new_packed(&g,&plan,&codec).unwrap();
+            assert!(matches!(history.scan,ScanKind::Ideal(_)));
+            assert_eq!(history.host_payload,0);
+            plan.resident_state.as_mut().unwrap().program_digest="b".repeat(64);
+            assert!(FutureHistory::new_packed(&g,&plan,&codec).is_none());
+        }else{
+            assert!(FutureHistory::new_packed(&g,&plan,&codec).is_none());
+        }
+    }
+
 }

@@ -2296,6 +2296,14 @@ pub fn packed_future_history_abi_ready()->bool{
 pub fn packed_future_history_abi_ready()->bool{false}
 
 
+#[cfg(all(feature="cuda",target_os="linux"))]
+pub fn packed_ideal_future_history_abi_ready()->bool{
+    batch_return_radius_abi_ready()&&affine_packed_ideal_abi_ready()&&
+        !unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_future_scan_packed_ideal_v1\0".as_ptr().cast())}.is_null()
+}
+#[cfg(not(all(feature="cuda",target_os="linux")))]
+pub fn packed_ideal_future_history_abi_ready()->bool{false}
+
 /// The hash warp path must never silently run a library with reusable
 /// pending slots; atomic and batch remain compatible with earlier bundles.
 #[cfg(all(feature = "cuda", target_os = "linux"))]

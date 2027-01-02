@@ -63,5 +63,37 @@ static MGBFS_PACKED_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_packe
     return mgbfs_future_packed_canonical_membership(cover,MgbfsFuturePackedGetter{input,stride,row,bits,rank});
 }
 
+// The program metadata was validated once on its owning stream and
+// remains immutable. Future constraints use the original q-ring
+// residues, never the normalized ordinal values.
+static MGBFS_PACKED_FUTURE_HD inline bool mgbfs_future_packed_ideal_shape(
+    const MgbfsFutureCoverV3& c,const MgbfsAffinePackedProgramV1& p){
+    return mgbfs_future_packed_shape(c)&&mgbfs_affine_packed_ideal(&p)&&
+        p.struct_bytes==sizeof(p)&&p.prime==c.modulus&&p.rank+1==c.rows&&
+        p.digit_bits==mgbfs_affine_packed_digit_bits(p.prime)&&p.packed_bytes&&
+        p.packed_bytes<mgbfs_affine_packed_key_bytes(p.rank,p.digit_bits)&&p.transition_row_offsets;
+}
+struct MgbfsFutureIdealGetter{
+    const MgbfsAffinePackedProgramV1* program;
+    const uint8_t* input;
+    uint64_t stride,row;
+    MGBFS_PACKED_FUTURE_QUERY int64_t operator()(uint32_t coordinate)const{
+        if(coordinate==program->rank)return 1;
+        const uint32_t mod=mgbfs_affine_packed_digit_modulus(program,coordinate);
+        const uint32_t ord=mgbfs_affine_packed_read_program_digit(program,input,stride,row,coordinate);
+        return int64_t(ord)*int64_t(program->prime/mod);
+    }
+};
+static MGBFS_PACKED_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_packed_ideal_member(
+    const MgbfsFutureCoverV3& cover,const MgbfsAffinePackedProgramV1& program,
+    const uint32_t* program_status,const uint8_t* input,uint64_t stride,uint64_t row){
+    if(!mgbfs_future_packed_ideal_shape(cover,program)||!program_status||
+        program_status[0]||program_status[1]!=MGBFS_AFFINE_PACKED_READY_V1||
+        !input||row>=stride||stride>SIZE_MAX/program.packed_bytes||
+        !mgbfs_affine_packed_program_key_is_canonical(&program,input,stride,row))
+        return MgbfsFutureMembership::Invalid;
+    return mgbfs_future_packed_canonical_membership(cover,MgbfsFutureIdealGetter{&program,input,stride,row});
+}
+
 #undef MGBFS_PACKED_FUTURE_HD
 #undef MGBFS_PACKED_FUTURE_QUERY

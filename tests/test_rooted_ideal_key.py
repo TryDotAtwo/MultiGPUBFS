@@ -87,3 +87,25 @@ def test_ideal_composes_with_exact_synchrony():
     from multigpubfs.rooted_translation_bound import packed_translation_bound
     bound=packed_translation_bound(ideal)
     assert bound.exact_orbit and bound.count==30
+
+
+def test_ideal_future_receipt_requires_matching_reader_capability():
+    from test_affine_packed import _report
+    from multigpubfs.affine_packed import execution_evidence
+    p=idealize_rooted_certificate(compile_rooted_sparse_certificate(ideal_graph()))
+    report=_report(p)
+    for rank in report["segment_memory_by_rank"]:
+        rank["banks"]=1
+        rank["affine_packed_execution"].update(variable_ideal_key=True,packed_future_membership_supported=True)
+        rank["future_history"]=dict(retired_rows=7,all_time_distinct_rows=20,retired_rows_all_methods=7,
+            route_labels=None,cost=dict(model="packed-product-coset-v1",packed_program_digest=p["program_digest"],
+            image_retired_rows=7,image_retired_pages=2,completed_pages=3,cover_generation=2,cover_earliest_depth=1,
+            cover_shape=[p["rank_digits"]+1,1,p["prime"]],cover_informative=True,cover_branches=1))
+    assert execution_evidence(report,p) is not None
+    report["segment_memory_by_rank"][0]["affine_packed_execution"]["packed_future_membership_supported"]=False
+    assert execution_evidence(report,p) is None
+    for rank in report["segment_memory_by_rank"]:
+        rank.pop("future_history");rank["affine_packed_execution"]["packed_future_membership_supported"]=False
+    assert execution_evidence(report,p) is not None
+    report["segment_memory_by_rank"][0]["affine_packed_execution"].pop("variable_ideal_key")
+    assert execution_evidence(report,p) is None

@@ -348,7 +348,7 @@ impl Device {
             "archive_output":self.archive_output.then_some("gpu-original-i64-v1"),
             "rolling_history_proof":self.rolling_history_proof,
             "variable_ideal_key":self.program.abi_version>=3,
-            "packed_future_membership_supported":self.program.abi_version<3&&crate::segmented_strategy::packed_future_history_abi_ready(),
+            "packed_future_membership_supported":if self.program.abi_version>=3{crate::segmented_strategy::packed_ideal_future_history_abi_ready()}else{crate::segmented_strategy::packed_future_history_abi_ready()},
             "original_generators":self.host.original_generator_count,
             "route_launches":self.route_launches.get()});
         if self.host.sparse_rows {

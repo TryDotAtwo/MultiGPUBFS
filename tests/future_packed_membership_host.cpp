@@ -1,5 +1,6 @@
 #include "../cuda/future_packed_membership.h"
 #include <cassert>
+#include <algorithm>
 #include <vector>
 #include <iostream>
 
@@ -70,6 +71,41 @@ int main(){
        bool inside=choices[a]%d==1||choices[b]%d==0;
        assert(mgbfs_future_packed_member(cover,input.data(),stride,row)==(inside?MgbfsFutureMembership::Member:MgbfsFutureMembership::Excluded));}
    }
+ }
+ // Same q-ring future proof on heterogeneous ordinal keys; include
+ // a zero-width physical residue and a proper branch range.
+ {
+   constexpr uint32_t q=60,rank=6,stride=5;
+   std::vector<uint32_t> mod{60,5,3,1,2,1};
+   std::vector<uint64_t> metadata;uint64_t bit=0;
+   for(auto m:mod){metadata.push_back((bit<<32)|m);bit+=mgbfs_affine_packed_digit_bits(m);}
+   metadata.push_back(bit<<32);
+   MgbfsAffinePackedProgramV1 program{};
+   program.abi_version=MGBFS_AFFINE_PACKED_IDEAL_SPARSE_V4;program.struct_bytes=sizeof(program);
+   program.rank=rank;program.prime=q;program.digit_bits=mgbfs_affine_packed_digit_bits(q);
+   program.packed_bytes=uint32_t((bit+7)/8);program.transition_row_offsets=metadata.data();
+   uint32_t ready[2]={0,MGBFS_AFFINE_PACKED_READY_V1};
+   MgbfsFutureBranch branches[2]={{q,0,1},{30,1,1}};
+   MgbfsFutureConstraint constraints[2]={{12,0,3},{10,3,2}};
+   MgbfsFutureTerm terms[5]={{0,0,1},{1,0,5},{rank,0,11},{2,0,1},{rank,0,2}};
+   MgbfsFutureCoverV3 cover{q,rank+1,1,2,2,5,branches,constraints,terms};
+   std::vector<uint8_t> keys(program.packed_bytes*stride);
+   int64_t actual[rank+1];
+   struct Getter{const int64_t* x;int64_t operator()(uint32_t i)const{return x[i];}};
+   for(uint32_t a=0;a<60;++a)for(uint32_t b=0;b<5;++b)for(uint32_t c=0;c<3;++c)for(uint32_t d=0;d<2;++d){
+     uint32_t ord[]={a,b,c,0,d,0};std::fill(keys.begin(),keys.end(),0);
+     for(uint32_t i=0;i<rank;++i){
+       actual[i]=ord[i]*(q/mod[i]);auto at=metadata[i]>>32;
+       for(uint32_t k=0;k<mgbfs_affine_packed_digit_bits(mod[i]);++k)
+         keys[((at+k)/8)*stride+2]|=uint8_t(((ord[i]>>k)&1u)<<((at+k)%8));
+     }
+     actual[rank]=1;
+     auto expected=mgbfs_future_membership_v3(cover,Getter{actual});
+     assert(mgbfs_future_packed_ideal_member(cover,program,ready,keys.data(),stride,2)==expected);
+   }
+   keys[(program.packed_bytes-1)*stride+2]|=0x80;
+   assert(mgbfs_future_packed_ideal_member(cover,program,ready,keys.data(),stride,2)==MgbfsFutureMembership::Invalid);
+   ready[1]=0;assert(mgbfs_future_packed_ideal_member(cover,program,ready,keys.data(),stride,2)==MgbfsFutureMembership::Invalid);
  }
  std::cout<<"packed homogeneous membership exact on all test rings\n";
 }
