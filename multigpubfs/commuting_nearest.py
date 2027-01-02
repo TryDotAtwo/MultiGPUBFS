@@ -9,7 +9,7 @@ from sys import getsizeof
 
 from .commuting_layers import alias_independence,ClassCommutation
 from .commuting_profiles import _choices, _commuting_components, _separator_order, _word_choices
-from .structural_storage import ProofStorage, ProofProgress, optional_proof
+from .structural_storage import ProofStorage, ProofProgress, ProofUnavailable, optional_proof
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,10 @@ class CommutingSplitNearest(CommutingNearest):
 
 class QuotientNearest(CommutingNearest):
     backend="analytic_component_quotient_path"
+
+
+class SymbolicNearest(CommutingNearest):
+    backend="analytic_symbolic_product_path"
 
 
 class RectangularNearest(CommutingNearest):
@@ -275,7 +279,7 @@ def _target_trie_path(catalogues,eligible,labels,storage):
     return best,transitions,peak,nodes,expansions
 
 
-def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_nearest=False):
+def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_nearest=False, symbolic_nearest=False):
     check=storage.check
     start=tuple(graph.start)
     if graph.action_kind=="matrix":
@@ -361,7 +365,7 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_near
         cert=classes.refine(max_reads=allowance,
             accept=None if dense_shared else usable)
         class_facts=classes.evidence()
-        if not usable(cert) and not split_usable(cert) and not rectangle_usable():
+        if not usable(cert) and not split_usable(cert) and not rectangle_usable() and not symbolic_nearest:
             return None
     groups=_commuting_components(cert,check)
     schedule=_separator_order(groups,active,rows,check) if usable(cert) else None
@@ -371,6 +375,7 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_near
     if schedule is None:
         if split_usable(cert):alternative="split"
         elif rectangle_usable():alternative="rectangle"
+        elif symbolic_nearest:alternative="symbolic"
         else:return None
     index=[]
     for rr in rows:
@@ -388,7 +393,7 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_near
         if all(c is not None for c in codes):
             eligible.append((i,target,codes))
     facts=dict(commuting_path_method=("target_constrained_separator" if schedule is not None else
-                                      "cross_commuting_split" if alternative=="split" else "rectangular_reverse"),
+                                      "cross_commuting_split" if alternative=="split" else "symbolic_product_frontier" if alternative=="symbolic" else "rectangular_reverse"),
                commuting_path_factors=len(rows),
                commuting_path_local_states=sum(map(len,rows)),
                commuting_path_groups=len(groups),
@@ -409,6 +414,8 @@ def compile_commuting_nearest(graph,targets,check=None):
     All target computation completes before selecting this analytic path.
     A lease or memory failure is not reported as an unreachable target.
     """
+    from time import perf_counter
+    started=perf_counter()
     storage=ProofStorage(check)
     check=storage.check
     targets=tuple(sorted((i,tuple(t)) for i,t in targets))
@@ -419,7 +426,7 @@ def compile_commuting_nearest(graph,targets,check=None):
         check()
         if t==start:
             return CommutingNearest((0,i,t,()),{"commuting_path_method":"root"})
-    model=_prepare_model(graph,targets,storage,split_nearest=True,rectangle_nearest=True)
+    model=_prepare_model(graph,targets,storage,split_nearest=True,rectangle_nearest=True,symbolic_nearest=True)
     if model is None:
         return None
     rows,moves,labels,_,_,schedule,eligible,facts=model
@@ -432,14 +439,28 @@ def compile_commuting_nearest(graph,targets,check=None):
                 facts.update(recovered.facts)
                 return QuotientNearest(recovered.witness,facts)
             storage.refresh()
+    def symbolic():
+        from .symbolic_joined_layers import symbolic_nearest
+        prior=perf_counter()-started
+        result=symbolic_nearest(rows,moves,labels,eligible,storage)
+        if result is None:return None
+        best,info=result;facts.update(info,symbolic_path_prior_proposal_seconds=prior)
+        return SymbolicNearest(best,facts)
+    if schedule[0]=="symbolic":return symbolic()
     if schedule[0]=="rectangle":
         from .rectangle_nearest import rectangle_nearest
-        best,rectangle_facts=rectangle_nearest(rows,moves,labels,eligible,storage)
+        try:
+            best,rectangle_facts=rectangle_nearest(rows,moves,labels,eligible,storage)
+        except (ProofUnavailable,MemoryError):
+            storage.refresh();return symbolic()
         facts.update(rectangle_facts)
         return RectangularNearest(best,facts)
     if schedule[0]=="split":
         from .commuting_split import split_nearest
-        best,split_facts=split_nearest(rows,moves,labels,schedule[1],schedule[2],eligible,storage)
+        try:
+            best,split_facts=split_nearest(rows,moves,labels,schedule[1],schedule[2],eligible,storage)
+        except (ProofUnavailable,MemoryError):
+            storage.refresh();return symbolic()
         facts.update(split_facts)
         return CommutingSplitNearest(best,facts)
     if not eligible:

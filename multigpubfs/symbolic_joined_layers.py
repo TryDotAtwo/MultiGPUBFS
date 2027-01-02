@@ -146,6 +146,33 @@ class _Diagram:
             self.storage.refresh()
         return current.get((),0)
 
+    def contains(self,node,state):
+        for v in state:
+            if not node:return False
+            self.check()
+            for x,c in self.nodes[node][1]:
+                self.add()
+                if x==v:node=c;break
+                if x>v:return False
+            else:return False
+        return node==1
+
+    def find_preimage(self,node,move,target):
+        """Choose an actual predecessor satisfying every local fiber."""
+        dead=set()
+        def visit(u):
+            if u==1:return ()
+            if not u or u in dead:return None
+            self.check();level,edges=self.nodes[u]
+            for v,c in edges:
+                self.check();self.add()
+                if move[level][v]==target[level]:
+                    suffix=visit(c)
+                    if suffix is not None:return (v,)+suffix
+            self.storage.retain(3*self.storage.pointer);dead.add(u)
+            return None
+        return visit(node)
+
     def compact(self,layers):
         check=self.check
         reachable=set(layers);todo=list(layers)
@@ -273,56 +300,66 @@ class SymbolicJoinedLayers:
                 yield tuple(v for f,i in enumerate(state) for v in self.diagram.rows[f][i])
 
 
-def compile_symbolic_joined_layers(rows,moves,storage):
-    """Proposal must earn its local input and explicit-frontier geometry.
-
-    No fitted rate or state-count estimate is used. A decline is not
-    a statement about the graph; the ordinary exact backend remains.
-    """
-    try:
-        f=len(rows);g=len(moves);check=storage.check
-        if not f or not g:return None
-        # Recursive exact DAG operations require one stack frame per
-        # local coordinate (binary merge can nest through an image).
+class _SymbolicWalk:
+    def __init__(self,rows,moves,storage,first_images=None):
+        f=len(rows);g=len(moves);self.check=check=storage.check
+        self.storage=storage;self.moves=moves;self.unit=g*f
         from sys import getrecursionlimit
-        if 2*f>=getrecursionlimit():return None
-        d=_Diagram(rows,moves,storage)
+        if not f or not g or 2*f>=getrecursionlimit():
+            raise ProofUnavailable("SYMBOLIC_DIMENSION")
+        self.d=d=_Diagram(rows,moves,storage)
         root=(0,)*f
-        # These are actual reachable witnesses, even without exact
-        # local-orbit assumptions. Their count gives a direct-work
-        # floor before the first symbolic image has been built.
         storage.fits((g+1)*(storage.tuple_bytes(f)+3*storage.pointer))
-        first={root}
-        for move in moves:
-            check();first.add(tuple(m[0] for m in move))
-        floor=len(first)*g*f
+        if first_images is None:
+            first={root}
+            for move in moves:
+                check();first.add(tuple(m[0] for m in move))
+        else:first=set(first_images)|{root}
+        self.floor=len(first)*g*f
         setup=d.limit+g*f
-        d.limit=setup+floor
+        d.limit=setup+self.floor
         d.add(g*f)
-        root_node=d.root();setup+=f
+        root_node=d.root();self.setup=setup+f
         first.discard(root)
-        front=d.from_states(first) if first else 0
-        visited=d.binary(root_node,front);layers=[root_node]+([front] if front else [])
-        direct=g*f;peak=d.counts[front]
-        del first
-        projection=_ProjectionFloor(rows,moves,storage,setup)
-        def extend(required):
-            value=projection.extend(required-setup)
-            return None if value is None else setup+max(max(floor,direct)-projection.reads,value)
-        d.extend=extend
-        progress=ProofProgress(check)
-        while front:
-            check();explicit=d.counts[front]*g*f
-            direct+=explicit;d.limit=setup+max(max(floor,direct)-projection.reads,projection.floor)
-            images=[]
-            for i,action in enumerate(d.label_actions):
-                check();images.append(d.image(front,action))
-                progress.advance(1,g-i-1)
-            following=d.binary(d.multiunion(images),visited,True)
-            if not following:break
-            visited=d.binary(visited,following);layers.append(following)
-            front=following
-            peak=max(peak,d.counts[front]);storage.refresh()
+        self.front=d.from_states(first) if first else 0
+        self.visited=d.binary(root_node,self.front)
+        self.layers=[root_node]+([self.front] if self.front else [])
+        self.direct=g*f;self.peak=d.counts[self.front]
+        self.projection=projection=_ProjectionFloor(rows,moves,storage,self.setup)
+        d.extend=self._extend
+        self.progress=ProofProgress(check)
+
+    def _extend(self,required):
+        value=self.projection.extend(required-self.setup)
+        return None if value is None else self.setup+max(
+            max(self.floor,self.direct)-self.projection.reads,value)
+
+    def step(self):
+        d=self.d;check=self.check;front=self.front
+        if not front:return False
+        check()
+        self.direct+=d.counts[front]*self.unit
+        d.limit=self.setup+max(max(self.floor,self.direct)-self.projection.reads,self.projection.floor)
+        images=[];g=len(d.label_actions)
+        for i,action in enumerate(d.label_actions):
+            check();images.append(d.image(front,action));self.progress.advance(1,g-i-1)
+        following=d.binary(d.multiunion(images),self.visited,True)
+        self.front=following
+        if not following:return False
+        self.visited=d.binary(self.visited,following)
+        self.layers.append(following)
+        self.peak=max(self.peak,d.counts[following]);self.storage.refresh()
+        return True
+
+
+def compile_symbolic_joined_layers(rows,moves,storage):
+    """Proposal must earn its local input and explicit-frontier geometry."""
+    try:
+        walk=_SymbolicWalk(rows,moves,storage)
+        while walk.step():pass
+        d=walk.d;layers=walk.layers;direct=walk.direct
+        projection=walk.projection;peak=walk.peak;visited=walk.visited
+        f=len(rows);g=len(moves)
         domain=sum(d.counts[u] for u in layers)
         if domain!=d.counts[visited] or direct!=domain*g*f:
             raise RuntimeError("SYMBOLIC_LAYER_COUNT")
@@ -357,3 +394,59 @@ def compile_symbolic_joined_layers(rows,moves,storage):
         return SymbolicJoinedLayers(d,tuple(layers),facts)
     except (ProofUnavailable,MemoryError,RecursionError):
         return None
+
+
+
+def symbolic_nearest(rows,moves,labels,eligible,storage):
+    """Exact target stop and original-label preimage witness."""
+    try:
+        if not eligible:return (None,{"symbolic_target_method":"outside_local_catalogue"})
+        eligible=tuple(sorted(eligible));check=storage.check;root=(0,)*len(rows)
+        for idx,target,codes in eligible:
+            if codes==root:return (0,idx,target,()),{"commuting_path_method":"root"}
+        storage.fits((len(moves)+1)*(storage.tuple_bytes(len(rows))+3*storage.pointer))
+        images={}
+        for label,move in zip(labels,moves):
+            check();images.setdefault(tuple(m[0] for m in move),label)
+        for idx,target,codes in eligible:
+            if codes in images:
+                return (1,idx,target,(images[codes],)),dict(
+                    commuting_path_method="direct_local_target_neighbors",
+                    symbolic_path_accounted_geometry=len(rows)*len(moves),
+                    symbolic_path_explicit_forward_geometry=len(rows)*len(moves))
+        walk=_SymbolicWalk(rows,moves,storage,first_images=images)
+        del images
+        d=walk.d;best=None
+        while best is None and walk.step():
+            for idx,target,codes in eligible:
+                check()
+                if d.contains(walk.front,codes):
+                    best=(len(walk.layers)-1,idx,target,codes);break
+        d.extend=None
+        if best is not None:
+            distance,idx,target,codes=best
+            if d.work+walk.projection.reads>=walk.direct:return None
+            d.limit=walk.direct-walk.projection.reads-1
+            reverse=[];state=codes
+            for depth in range(distance,0,-1):
+                check()
+                for label,move in zip(labels,moves):
+                    prior=d.find_preimage(walk.layers[depth-1],move,state)
+                    if prior is not None:
+                        state=prior;reverse.append(label);break
+                else:raise RuntimeError("SYMBOLIC_PATH_PREIMAGE")
+            if state!=(0,)*len(rows):raise RuntimeError("SYMBOLIC_PATH_ROOT")
+            witness=(distance,idx,target,tuple(reversed(reverse)))
+        else:
+            if d.work+walk.projection.reads>=walk.direct:return None
+            witness=None
+        facts=dict(commuting_path_method="symbolic_product_frontier",
+                   symbolic_path_layers=len(walk.layers),
+                   symbolic_path_visited=sum(d.counts[u] for u in walk.layers),
+                   symbolic_path_peak_frontier=walk.peak,
+                   symbolic_path_nodes=len(d.nodes)-2,
+                   symbolic_path_accounted_geometry=d.work+walk.projection.reads,
+                   symbolic_path_explicit_forward_geometry=walk.direct,
+                   symbolic_path_projection_reads=walk.projection.reads)
+        return witness,facts
+    except (ProofUnavailable,MemoryError,RecursionError):return None
