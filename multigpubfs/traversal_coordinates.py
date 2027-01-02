@@ -67,6 +67,13 @@ class _ModuleProof(_EncodedProof):
         dict.__init__(self, plan.proof())
         self.plan = plan
 
+class _FiniteDomainProof(_EncodedProof):
+    """Invariant finite product; not an exact reachable cardinality."""
+    def __init__(self,plan):
+        dict.__init__(self,plan.proof())
+        self.plan=plan
+
+
 class _SchreierProof(_EncodedProof):
     """Exact reachable product of certified transversal digit blocks."""
     def __init__(self, plan):
@@ -206,7 +213,16 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             graph, ProofStorage(check_schreier), maximum_elements=native.state_elements-1)
         if chart is not None and chart.graph.state_elements < native.state_elements:
             pending_schreier = (chart.graph, _SchreierProof(chart))
-    if ((proof is None and pending_word is None and pending_schreier is None)
+    pending_finite=None
+    if (preset=="maxmemory" and deferred_projection is not None and graph.action_kind=="matrix"
+            and pending_word is None and pending_schreier is None and native.state_elements>1
+            and (deadline is None or monotonic()<deadline)):
+        from .finite_domain_coordinates import compile_finite_domain_graph
+        finite=compile_finite_domain_graph(graph,deadline=deadline)
+        if (finite is not None and finite.graph.digest()!=native.digest()
+                and finite.bits<64*native.state_elements):
+            pending_finite=(finite.graph,_FiniteDomainProof(finite))
+    if ((proof is None and pending_word is None and pending_schreier is None and pending_finite is None)
             or deadline is not None and monotonic() >= deadline):
         return graph, None
     if output is not None:
@@ -229,6 +245,12 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             # Exact rooted cardinality is invariant under both charts.
             orbit_bounds.update(graph_digest=native.digest(),
                                 certified_reachable_states=pending_schreier[1]["reachable_states"])
+
+    elif pending_finite is not None:
+        # A finite box is only an upper bound, never an exact count in the
+        # selection work proof. Defer the new graph until actual native
+        # allocator comparison can show a robust capacity improvement.
+        deferred_projection.append(pending_finite)
 
     # Smaller vectors alone do not justify changing the balanced GPU plan.
     if preset == "balanced" and isinstance(proof, _OrbitProof):
@@ -408,6 +430,13 @@ def capacity_projection(candidate, inventory, capabilities, env, deadline, save_
         return status=="CANDIDATE"
     if not inventory or any(k.startswith("MGBFS_DENSE_") for k in env):
         return outcome("RETAINED_BASELINE","LIVE_INVENTORY_OR_EXPLICIT_COORDINATES")
+    if isinstance(proof,_FiniteDomainProof):
+        if preset!="maxmemory" or baseline is None or save_all_states or native_plan_query is None:
+            return outcome("RETAINED_BASELINE","FINITE_DOMAIN_NATIVE_COMPARISON_UNAVAILABLE")
+        from .finite_domain_projection import compare_finite_domain_projection
+        result=compare_finite_domain_projection(baseline,native,proof.plan,inventory,capabilities,env,
+                                        deadline,topology,native_plan_query)
+        return outcome(result["status"],result["reason"],comparison=result)
     if isinstance(proof, _SchreierProof):
         if (preset != "maxmemory" or baseline is None or native.action_kind != "permutation"
                 or native.state_elements >= baseline.state_elements

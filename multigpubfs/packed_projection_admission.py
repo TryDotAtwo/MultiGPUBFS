@@ -78,7 +78,8 @@ def _plan_geometry(plan, graph, arm, inventory):
         if (row["history_layers"] not in (1,3) or row["shards"]!=1 or row["world"]!=len(inventory)
                 or row.get("history_algorithm")!="HASH" or row.get("generator_backend")!="cuda"
                 or row.get("parent_transport") is not False or row.get("sort_candidates") is not False
-                or row.get("table_layout")!="SHARD_HASH_REGIONS_SHARED_OVERFLOW"):return None
+                or (row.get("table_layout")!="SHARD_HASH_REGIONS_SHARED_OVERFLOW"
+                    and not (row["history_layers"]==3 and row.get("table_layout")=="THREE_BANK_SHARED_TOMBSTONE_HISTORY"))):return None
         if len(inventory)>1 and row.get("compact_transport") is not True:return None
         result.append(dict({key:row[key] for key in fields},history_algorithm=row["history_algorithm"],table_layout=row["table_layout"]))
     return dict(owner_cuts=cuts,ranks=result)
@@ -132,7 +133,7 @@ def compare_packed_projection(query, baseline, old_arms, candidate, new_arm, inv
     for item in old:
         previous=item["geometry"];old_caps=[min(reachable,row["capacity"]) for row in previous["ranks"]]
         if (previous["owner_cuts"]!=new["owner_cuts"] or
-                [row["history_layers"] for row in previous["ranks"]]!=[row["history_layers"] for row in new["ranks"]]):
+                [(row["history_layers"],row["table_layout"]) for row in previous["ranks"]]!=[(row["history_layers"],row["table_layout"]) for row in new["ranks"]]):
             return finish("RETAINED_BASELINE","NATIVE_OWNER_OR_HISTORY_GEOMETRY_DIFFERS",candidate_plan=new)
         if any(a<b for a,b in zip(new_caps,old_caps)) or min(new_caps)<=min(old_caps):
             return finish("RETAINED_BASELINE","NO_STRICT_WORST_RANK_CAPACITY_GAIN",candidate_plan=new)
