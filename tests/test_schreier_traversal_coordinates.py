@@ -48,7 +48,7 @@ def test_maxmemory_defers_exact_schreier_chart_until_live_capacity():
                     deferred_projection=pending,orbit_bounds=bounds)
     assert baseline.state_elements==91 and old["kind"]=="matrix-root-module-v1"
     candidate,=pending;n,p=candidate
-    assert isinstance(p,_SchreierProof) and n.state_elements==15
+    assert isinstance(p,_SchreierProof) and n.state_elements==9
     assert bounds==dict(graph_digest=baseline.digest(),certified_reachable_states=216)
     result={}
     assert capacity_projection(candidate,[{"free_bytes":1<<20}],_caps(),{},None,False,
@@ -78,11 +78,11 @@ def test_maxmemory_defers_exact_schreier_chart_until_live_capacity():
     assert not pending
 
 
-@pytest.mark.parametrize("intrinsic",[False,True])
-def test_reopened_schreier_archive_and_forged_decoder_rejected(tmp_path,intrinsic):
+@pytest.mark.parametrize("version,width",[(1,42),(2,15),(3,9)])
+def test_reopened_schreier_archive_and_forged_decoder_rejected(tmp_path,version,width):
     parent=tmp_path;tmp_path=parent/"pending";tmp_path.mkdir()
     g=_overlapping_graph()
-    plan=compile_schreier_product_graph(g,ProofStorage(None),intrinsic=intrinsic);assert plan is not None
+    plan=compile_schreier_product_graph(g,ProofStorage(None),intrinsic=version>=2,features=version>=3);assert plan is not None
     n=plan.graph;p=_SchreierProof(plan)
     layers=n.exact_layers(216);sizes=list(map(len,layers))
     rank,current,previous,limited=write_analytic_state_archive(
@@ -98,7 +98,7 @@ def test_reopened_schreier_archive_and_forged_decoder_rejected(tmp_path,intrinsi
     assert archive["state_encoding"]=="schreier_product_i64_le_v1"
     assert archive["state_width"]==g.state_elements
     assert archive["storage"]["state_width"]==n.state_elements
-    assert sum(x["states"]["bytes"] for x in archive["storage"]["ranks"])==8*(15 if intrinsic else 42)*216
+    assert sum(x["states"]["bytes"] for x in archive["storage"]["ranks"])==8*width*216
     for depth,expected in enumerate(g.exact_layers(216)):
         assert set(iter_archived_states(tmp_path,archive,depth))==set(map(tuple,expected))
     assert completed_archive_rank_bytes(g,tmp_path,restored)
@@ -152,7 +152,7 @@ def test_ordinary_cluster_controller_live_schreier_selection(tmp_path,monkeypatc
         if supported:
             assert selected is not None
             graph,output=selected
-            assert graph.action_kind=="permutation" and graph.state_elements==15
+            assert graph.action_kind=="permutation" and graph.state_elements==9
         else:
             assert selected is None
         output.mkdir()
@@ -167,7 +167,7 @@ def test_ordinary_cluster_controller_live_schreier_selection(tmp_path,monkeypatc
     assert result.output==public and result.report["graph_digest"]==g.digest()
     assert result.layer_sizes==[1,6,21,44,63,54,27]
     evidence=result.report["native_traversal_coordinates"]
-    assert evidence["kind"]==("schreier-product-v2" if supported else "matrix-root-module-v1")
+    assert evidence["kind"]==("schreier-product-v3" if supported else "matrix-root-module-v1")
     live=next(a for a in result.report["session_policy"]["structural_selection_attempts"]
               if a["stage"]=="live_projection")
     assert live["outcome"]==("CANDIDATE" if supported else "RETAINED_BASELINE")

@@ -19,6 +19,7 @@ class IntrinsicQuotients:
     lookup: dict
     moves: tuple
     facts: dict
+    source_moves: tuple
 
     def encode(self,value):
         return tuple(p[value] for p in self.partitions)
@@ -218,7 +219,7 @@ def decompose_local_maps(moves,storage,*,lease,receipt=None):
             original_domain=n,radices=radices,original_width=n,coordinate_width=sum(radices),
             proof_work=work,proof_lease=lease,acquisition_work=acquisition_work,final_materialization_reads=final_reads,
             principal_trials=principals,join_trials=joins,acquired_congruences=len(catalogue),
-            selection_trials=dp_trials,deferred=deferred,arithmetic_lower_bound=locals().get("lower",n)))
+            selection_trials=dp_trials,deferred=deferred,arithmetic_lower_bound=locals().get("lower",n)),moves)
     except (ProofUnavailable,MemoryError):return None
     finally:
         if receipt is not None:receipt.update(work=work,deferred=deferred)

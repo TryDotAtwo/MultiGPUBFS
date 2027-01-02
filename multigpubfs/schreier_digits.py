@@ -298,6 +298,99 @@ def refine_intrinsic_blocks(blocks,storage,*,lease):
              charts=tuple(c.facts if c is not None else None for c in charts)))
 
 
+@dataclass
+class FeatureDigitBlocks:
+    intrinsic: IntrinsicDigitBlocks
+    charts: tuple
+    rows: tuple
+    native_catalogues: tuple
+    native_indices: tuple
+    gathers: tuple
+    facts: dict
+
+    @property
+    def codec(self):return self.intrinsic.codec
+
+    @property
+    def boundaries(self):return self.intrinsic.boundaries
+
+    @property
+    def widths(self):
+        return tuple(len(r[0]) if r is not None else len(a)
+                     for r,a in zip(self.native_catalogues,self.rows))
+
+    @property
+    def intrinsic_partitions(self):return self.intrinsic.intrinsic_partitions
+
+    def encode(self,codes,check=lambda:None):
+        original=self.intrinsic.base.encode(codes,check)
+        if original is None:return None
+        return tuple(v for x,c,f in zip(original,self.intrinsic.charts,self.charts)
+                     for v in (f.encode(x) if f is not None else c.encode(x) if c is not None else (x,)))
+
+    def decode(self,codes,check=lambda:None):
+        original=[];pos=0
+        for c,f in zip(self.intrinsic.charts,self.charts):
+            check();chart=f if f is not None else c
+            if chart is None:
+                if pos>=len(codes):raise ValueError("FEATURE_BLOCK_WIDTH")
+                original.append(codes[pos]);pos+=1
+            else:
+                size=len(chart.radices);x=chart.decode(codes[pos:pos+size])
+                if x is None:raise ValueError("FEATURE_BLOCK_DOMAIN")
+                original.append(x);pos+=size
+        if pos!=len(codes):raise ValueError("FEATURE_BLOCK_WIDTH")
+        return self.intrinsic.base.decode(original,check)
+
+
+def refine_feature_blocks(blocks,storage,*,lease):
+    from .intrinsic_features import compile_local_features
+    remaining=lease;work=0;charts=[None]*len(blocks.charts)
+    for i,c in enumerate(blocks.charts):
+        if c is None or remaining<=0:continue
+        receipt={}
+        maps=tuple(m[i] for m in blocks.base.moves)
+        f=compile_local_features(maps,c,storage,lease=remaining,receipt=receipt)
+        spent=receipt.get("work",0);remaining-=spent;work+=spent
+        if f is not None:charts[i]=f
+    if not any(f is not None for f in charts):return blocks
+    rows=[];catalogues=[];indices=[];local=[]
+    def charge(n):
+        nonlocal remaining,work
+        storage.check()
+        if n>remaining:raise ProofUnavailable("FEATURE_FINAL_LEASE")
+        remaining-=n;work+=n
+    try:
+        for i,(c,f) in enumerate(zip(blocks.charts,charts)):
+            if f is not None:
+                for factor in f.factors:
+                    charge(2*factor.radix)
+                    storage.retain(factor.radix*(storage.tuple_bytes(1)+4*storage.pointer))
+                    rows.append(tuple((j,) for j in range(factor.radix)))
+                    catalogues.append(factor.rows)
+                    indices.append({row:j for j,row in enumerate(factor.rows)})
+                    local.append(factor.gathers)
+            else:
+                radices=c.radices if c is not None else (len(blocks.base.rows[i]),)
+                for q,j in zip(radices,range(len(radices))):
+                    charge(q*(1+len(blocks.base.moves)))
+                    storage.retain(q*(storage.tuple_bytes(1)+storage.pointer)+len(blocks.base.moves)*storage.tuple_bytes(q))
+                    rows.append(tuple((k,) for k in range(q)));catalogues.append(None);indices.append(None)
+                    invs=[]
+                    for g,m in enumerate(blocks.base.moves):
+                        move=c.moves[g][j] if c is not None else m[i]
+                        inv=[0]*q
+                        for a,b in enumerate(move):inv[b]=a
+                        invs.append(tuple(inv))
+                    local.append(tuple(invs))
+        if prod(map(len,rows))!=blocks.codec.domain:raise RuntimeError("FEATURE_BLOCK_CARDINALITY")
+        return FeatureDigitBlocks(blocks,tuple(charts),tuple(rows),tuple(catalogues),tuple(indices),
+                    tuple(zip(*local)),dict(work=work,lease=lease,
+                        widths=tuple(len(r[0]) if r is not None else len(a) for r,a in zip(catalogues,rows)),
+                        charts=tuple(dict(work=f.work,radices=f.radices,width=f.width) if f is not None else None for f in charts)))
+    except (ProofUnavailable,MemoryError):return blocks
+
+
 
 @dataclass
 class SchreierProductGraph:
@@ -315,8 +408,15 @@ class SchreierProductGraph:
 
     def decode(self,state):
         codes=[];off=0
-        for rows in self.blocks.rows:
-            v=state[off:off+len(rows)];off+=len(rows)
+        features=isinstance(self.blocks,FeatureDigitBlocks)
+        widths=self.blocks.widths if features else tuple(map(len,self.blocks.rows))
+        for i,rows in enumerate(self.blocks.rows):
+            width=widths[i]
+            v=state[off:off+width];off+=width
+            if features and self.blocks.native_indices[i] is not None:
+                code=self.blocks.native_indices[i].get(tuple(v))
+                if code is None:raise ValueError("SCHREIER_NATIVE_FEATURE")
+                codes.append(code);continue
             if len(v)!=len(rows) or v.count(1)!=1 or any(x not in (0,1) for x in v):
                 raise ValueError("SCHREIER_NATIVE_ONEHOT")
             codes.append(v.index(1))
@@ -335,7 +435,10 @@ class SchreierProductGraph:
             physical.append(i)
         codes=self.blocks.encode(physical)
         if codes is None:raise ValueError("SCHREIER_SOURCE_TUPLE_ORBIT")
-        native=[int(j==i) for rows,i in zip(self.blocks.rows,codes) for j in range(len(rows))]
+        if isinstance(self.blocks,FeatureDigitBlocks):
+            native=[v for r,cat,i in zip(self.blocks.rows,self.blocks.native_catalogues,codes)
+                    for v in (cat[i] if cat is not None else tuple(int(j==i) for j in range(len(r))))]
+        else:native=[int(j==i) for rows,i in zip(self.blocks.rows,codes) for j in range(len(rows))]
         if self.decode(native)!=list(state):raise ValueError("SCHREIER_SOURCE_FIXED_COORDINATES")
         return native
 
@@ -345,16 +448,19 @@ class SchreierProductGraph:
         certificate=self.blocks.codec.certificate
         decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
                  self.blocks.codec.values,certificate.forwards,certificate.inverses,certificate.maps)
-        refined=isinstance(self.blocks,IntrinsicDigitBlocks)
+        featured=isinstance(self.blocks,FeatureDigitBlocks)
+        refined=featured or isinstance(self.blocks,IntrinsicDigitBlocks)
         if refined:decoder=decoder+(self.blocks.intrinsic_partitions,)
-        return dict(schema=1,kind="schreier-product-v2" if refined else "schreier-product-v1",
+        if featured:decoder=decoder+(tuple(tuple(f.partition for f in c.factors) if c is not None else None
+                                            for c in self.blocks.charts),self.blocks.native_catalogues)
+        return dict(schema=1,kind="schreier-product-v3" if featured else "schreier-product-v2" if refined else "schreier-product-v1",
                     original_graph_sha256=self.source_digest,
                     native_graph_sha256=self.graph.digest(),original_state_elements=len(self.start),
                     native_state_elements=self.graph.state_elements,reachable_states=self.hull_size,
                     decoder_sha256=sha256(json.dumps(decoder,separators=(",",":"),sort_keys=True).encode()).hexdigest())
 
 
-def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True):
+def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True):
     """Produce an ordinary native permutation graph only on a strict
     certified width reduction. Preserve source labels and physical rows.
     This is a structural candidate, not a measured GPU selection.
@@ -379,7 +485,15 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
         # Even perfectly independent nontrivial digits cannot use
         # fewer one-hot elements than their sum. This excludes this
         # particular representation, not other compact encodings.
-        if intrinsic:
+        if intrinsic and features:
+            # A product of local permutation orbits of total width W
+            # is bounded by W!, even for colored (not onehot) rows.
+            bound=1
+            for i in range(2,limit):
+                bound*=i
+                if bound>=codec.domain:break
+            if bound<codec.domain:return None
+        elif intrinsic:
             from .intrinsic_quotients import _prime_sum
             # Any full Cartesian factorization of the digit product
             # needs at least the sum of its prime factors.
@@ -388,25 +502,33 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
         blocks=compile_digit_blocks(codec,moves,storage,lease=2*input_lease)
         if blocks is None:return None
         if intrinsic:blocks=refine_intrinsic_blocks(blocks,storage,lease=input_lease)
-        width=sum(map(len,blocks.rows))
+        if intrinsic and features and isinstance(blocks,IntrinsicDigitBlocks):
+            blocks=refine_feature_blocks(blocks,storage,lease=input_lease-blocks.facts["work"])
+        featured=isinstance(blocks,FeatureDigitBlocks)
+        width=sum(blocks.widths) if featured else sum(map(len,blocks.rows))
         if not width or width>=limit:return None
-        start=[int(j==0) for r in blocks.rows for j in range(len(r))]
+        start=([v for r,cat in zip(blocks.rows,blocks.native_catalogues)
+                for v in (cat[0] if cat is not None else tuple(int(j==0) for j in range(len(r))))]
+                if featured else [int(j==0) for r in blocks.rows for j in range(len(r))])
         generators=[]
         storage.fits(g*storage.tuple_bytes(width)+storage.tuple_bytes(width))
-        for move in blocks.moves:
+        for move in (blocks.gathers if featured else blocks.moves):
             check();out=[];off=0
             for m in move:
-                inv=[0]*len(m)
-                for x,y in enumerate(m):inv[y]=x
+                if featured:inv=m
+                else:
+                    inv=[0]*len(m)
+                    for x,y in enumerate(m):inv[y]=x
                 out.extend(off+x for x in inv);off+=len(m)
             generators.append(out)
         native=GraphDefinition.permutation(generators,start,generator_names=graph.generator_names,
                      expected_max_unique_states=codec.domain if codec.domain<1<<64 else None)
         lookup=tuple({state:i for i,state in enumerate(r)} for r in rows)
         plan=SchreierProductGraph(graph.digest(),native,tuple(graph.start),positions,rows,lookup,blocks,
-                  dict(info,block_work=blocks.base.work if isinstance(blocks,IntrinsicDigitBlocks) else blocks.work,
+                  dict(info,block_work=blocks.intrinsic.base.work if featured else blocks.base.work if isinstance(blocks,IntrinsicDigitBlocks) else blocks.work,
                        block_boundaries=blocks.boundaries,
-                       intrinsic_quotients=blocks.facts if isinstance(blocks,IntrinsicDigitBlocks) else None))
+                       intrinsic_quotients=blocks.intrinsic.facts if featured else blocks.facts if isinstance(blocks,IntrinsicDigitBlocks) else None,
+                       intrinsic_features=blocks.facts if featured else None))
         if plan.decode(native.start)!=graph.start or plan.encode(graph.start)!=native.start:
             raise RuntimeError("SCHREIER_GRAPH_ROOT")
         return plan
@@ -419,13 +541,14 @@ def restore_schreier_product_graph(original,supplied):
     trust externally supplied graph dimensions or decoder hashes.
     """
     from .structural_storage import ProofStorage
-    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2")
+    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3")
             or supplied.get("schema")!=1 or supplied.get("original_graph_sha256")!=original.digest()
             or type(supplied.get("native_state_elements")) is not int
             or not 0<supplied["native_state_elements"]<original.state_elements):
         return None
     plan=compile_schreier_product_graph(original,ProofStorage(None),
                                          maximum_elements=supplied["native_state_elements"],
-                                         intrinsic=supplied["kind"]=="schreier-product-v2")
+                                         intrinsic=supplied["kind"]!="schreier-product-v1",
+                                         features=supplied["kind"]=="schreier-product-v3")
     if plan is None or plan.proof()!=dict(supplied):return None
     return plan
