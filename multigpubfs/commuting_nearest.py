@@ -34,6 +34,10 @@ class CommutingSplitNearest(CommutingNearest):
     backend="analytic_commuting_split_path"
 
 
+class RectangularNearest(CommutingNearest):
+    backend="analytic_rectangular_reverse_path"
+
+
 def _matrix_factors(graph,storage,allow_dense_shared=False):
     from .matrix_coupled_layers import _partition,_local_maps
     data=_partition(graph,storage,allow_dense_shared=allow_dense_shared)
@@ -267,13 +271,13 @@ def _target_trie_path(catalogues,eligible,labels,storage):
     return best,transitions,peak,nodes,expansions
 
 
-def _prepare_model(graph,targets,storage, *, split_nearest=False):
+def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_nearest=False):
     check=storage.check
     start=tuple(graph.start)
     if graph.action_kind=="matrix":
-        factors=_matrix_factors(graph,storage,allow_dense_shared=split_nearest)
+        factors=_matrix_factors(graph,storage,allow_dense_shared=split_nearest or rectangle_nearest)
     elif graph.action_kind=="permutation":
-        factors=_permutation_factors(graph,storage,allow_dense_shared=split_nearest)
+        factors=_permutation_factors(graph,storage,allow_dense_shared=split_nearest or rectangle_nearest)
     else:
         return None
     if factors is None or len(factors)<2:
@@ -293,7 +297,7 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False):
     moves=tuple(aliases)
     aliases=tuple(tuple(v) for v in aliases.values())
     labels=tuple(v[0] for v in aliases)
-    if len(moves)<2:
+    if not moves or (len(moves)<2 and not rectangle_nearest):
         return None
     active=tuple(tuple(g for g,m in enumerate(moves) if m[f]!=identities[f])
                  for f in range(len(rows)))
@@ -336,32 +340,44 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False):
         if len(groups)<2:return False
         rev=reverse_labels()
         return any(all(rev[g] for g in group) for group in groups)
+    def rectangle_usable():
+        return rectangle_nearest and not all(reverse_labels())
     dense_shared=all(not a or len(a)==len(moves) for a in active)
     class_facts={}
     if not usable(cert) and not (dense_shared and split_usable(cert)):
-        if dense_shared and not split_nearest:
+        if dense_shared and not (split_nearest or rectangle_nearest):
             return None
-        classes=ClassCommutation(moves,storage,cert,bounded_catalogue=True)
+        # With every factor shared, a separator is impossible. If all
+        # labels are nonbijective, no reverse alphabet exists either.
+        # Do not buy pair certificates merely to start rectangle search.
+        if dense_shared and rectangle_usable() and not any(reverse_labels()):
+            classes=None
+        else:
+            classes=ClassCommutation(moves,storage,cert,bounded_catalogue=True)
         # Retain the existing separator's input-linear proof allowance.
         # For a fully shared split, no separator can finalize a factor;
         # count the actual scalar outputs already produced by compulsory
         # local catalogue construction. A pair proof may spend up to
         # that geometry in reads, not a wall-time prediction.
-        allowance=classes.input_reads
-        if split_nearest and dense_shared:
-            allowance=max(allowance,sum(len(rr)*len(rr[0])*len(set(mm))
-                                       for rr,mm in zip(rows,maps)))
-        cert=classes.refine(max_reads=allowance,
-            accept=split_usable if dense_shared else usable)
-        class_facts=classes.evidence()
-        if not usable(cert) and not split_usable(cert):
+        if classes is not None:
+            allowance=classes.input_reads
+            if split_nearest and dense_shared:
+                allowance=max(allowance,sum(len(rr)*len(rr[0])*len(set(mm))
+                                           for rr,mm in zip(rows,maps)))
+            cert=classes.refine(max_reads=allowance,
+                accept=split_usable if dense_shared else usable)
+            class_facts=classes.evidence()
+        if not usable(cert) and not split_usable(cert) and not rectangle_usable():
             return None
     groups=_commuting_components(cert,check)
     schedule=_separator_order(groups,active,rows,check) if usable(cert) else None
     if schedule is not None and not any(stage[4] for stage in schedule[:-1]):
         schedule=None
-    if schedule is None and not split_usable(cert):
-        return None
+    alternative=None
+    if schedule is None:
+        if split_usable(cert):alternative="split"
+        elif rectangle_usable():alternative="rectangle"
+        else:return None
     index=[]
     for rr in rows:
         check()
@@ -377,7 +393,8 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False):
         codes=tuple(table.get(tuple(target[p] for p in block)) for table,block in zip(index,positions))
         if all(c is not None for c in codes):
             eligible.append((i,target,codes))
-    facts=dict(commuting_path_method="target_constrained_separator" if schedule is not None else "cross_commuting_split",
+    facts=dict(commuting_path_method=("target_constrained_separator" if schedule is not None else
+                                      "cross_commuting_split" if alternative=="split" else "rectangular_reverse"),
                commuting_path_factors=len(rows),
                commuting_path_local_states=sum(map(len,rows)),
                commuting_path_groups=len(groups),
@@ -387,7 +404,7 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False):
                commuting_path_requested_targets=len(targets))
     facts.update(class_facts)
     if schedule is None:
-        schedule=("split",groups,reversible)
+        schedule=(alternative,groups,reversible)
     return rows,moves,labels,aliases,tuple(identity_labels),schedule,eligible,facts
 
 
@@ -408,10 +425,15 @@ def compile_commuting_nearest(graph,targets,check=None):
         check()
         if t==start:
             return CommutingNearest((0,i,t,()),{"commuting_path_method":"root"})
-    model=_prepare_model(graph,targets,storage,split_nearest=True)
+    model=_prepare_model(graph,targets,storage,split_nearest=True,rectangle_nearest=True)
     if model is None:
         return None
     rows,moves,labels,_,_,schedule,eligible,facts=model
+    if schedule[0]=="rectangle":
+        from .rectangle_nearest import rectangle_nearest
+        best,rectangle_facts=rectangle_nearest(rows,moves,labels,eligible,storage)
+        facts.update(rectangle_facts)
+        return RectangularNearest(best,facts)
     if schedule[0]=="split":
         from .commuting_split import split_nearest
         best,split_facts=split_nearest(rows,moves,labels,schedule[1],schedule[2],eligible,storage)

@@ -1403,7 +1403,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
             writer.flush()
             report["completed_through_length"] = length
         return
-    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_commuting_separator_path", "analytic_commuting_split_path"):
+    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path"):
         report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])
