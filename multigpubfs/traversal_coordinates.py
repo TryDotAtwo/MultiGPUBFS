@@ -356,7 +356,7 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
         return outcome("RETAINED_BASELINE", "SCHREIER_PROJECTION_DEADLINE", **fields)
     if any(a.memory.backend=="permutation_bitmap" for a in old):
         return outcome("RETAINED_BASELINE", "BASELINE_ALREADY_ADMITS_COORDINATES", **fields)
-    old_packed=[a for a in old if isinstance(a.recipe,PackedAffineHashRecipe)]
+    old_packed=[v for a in old for v in (a,*a.alternatives) if isinstance(v.recipe,PackedAffineHashRecipe)]
     if any(v.get("status")=="ANALYSIS_UNVERIFIED" for v in old_coordinates.values()):
         return outcome("RETAINED_BASELINE", "BASELINE_PACKED_HASH_ANALYSIS_UNVERIFIED", **fields)
     witness=new_packed[0].recipe

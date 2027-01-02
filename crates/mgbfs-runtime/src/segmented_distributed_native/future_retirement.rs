@@ -274,6 +274,7 @@ impl ReturnHistory{
             if spec.codec!="affine-packed-v1"||p.state_bytes!=1||p.elements!=codec.key_bytes
                 ||spec.source_elements!=elements||codec.output_elements!=elements
                 ||spec.key_bytes!=codec.key_bytes||spec.program_digest!=codec.digest
+                ||spec.route_labels!=codec.route_labels
                 ||p.generator_bytes<codec.generator_bytes().ok()?
                 ||codec.receipt["original_generators"]!=serde_json::json!(g.generator_names)
                 ||codec.receipt["source_graph_digest"].as_str()!=Some(digest.as_str()){return None;}
@@ -1158,7 +1159,7 @@ mod packed_return_binding_tests{
         let mut plan=Plan::with_storage_history(codec.key_bytes,1,1,128,32,2,codec.generator_bytes().unwrap(),1,1).unwrap();
         plan.resident_state=Some(crate::generic_distributed_memory::ResidentStateSpec{
             codec:"affine-packed-v1".into(),source_elements:codec.output_elements,
-            key_bytes:codec.key_bytes,program_digest:codec.digest.clone()});
+            key_bytes:codec.key_bytes,program_digest:codec.digest.clone(),route_labels:codec.route_labels.clone()});
         let mut history=ReturnHistory::new(&g,&plan,Some(&codec)).unwrap();
         assert!(history.verifier.is_packed_pending());
         assert_eq!(history.packed_program_digest.as_deref(),Some(codec.digest.as_str()));

@@ -2238,7 +2238,9 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             compact_allowed=compact_allowed, save_all_states=save_all_states,
             diagnostics=status, deadline=deadline, semantic_cache=semantic_cache)
         if diagnostics is not None:
-            diagnostics[f"hash_affine_packed_{codec.worker_value}"] = status
+            diagnostics[status.get("candidate",f"hash_affine_packed_{codec.worker_value}")] = status
+            for name, other in status.get("alternative_geometry",{}).items():
+                diagnostics[name]={**{k:v for k,v in status.items() if k not in ("route_labels","alternative_geometry")},**other,"candidate":name}
         if packed is not None:
             arms.append(packed)
             if stop_after_first and (not callable(stop_after_first) or stop_after_first(packed)):
@@ -2276,7 +2278,8 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         return reject("AFFINE_PACKED_REQUIRES_BATCH")
     from .affine_coordinates import AffineBudgetExceeded
     from .affine_packed import (certificate, canonical, key_byte_width, native_program_floor,
-                               native_geometry_for_coordinates, packed_native_limits, PACKED_SHARED_OUTPUT_ABI)
+                               native_geometry_for_coordinates, packed_native_limits, PACKED_SHARED_OUTPUT_ABI,
+                               PACKED_GENERATOR_REDUCTION_ABI, reduced_route_labels)
     try:
         key_limit,rank_limit,program_limit=packed_native_limits(capabilities)
         if adapter == "matrix-residue":
@@ -2295,14 +2298,50 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         if len(coordinates.basis)>rank_limit:
             return reject("AFFINE_PACKED_RANK_DIGITS_LIMIT",rank_digits=len(coordinates.basis),supported=rank_limit)
         floor = native_program_floor(graph, coordinates)
-        if program_limit is not None and floor > program_limit:
-            return reject("AFFINE_PACKED_PROGRAM_LIMIT", native_program_minimum_bytes=floor,
-                          supported_program_bytes=program_limit, key_bytes=width)
-        geometry = native_geometry_for_coordinates(graph, coordinates, bridge=bridge, deadline=deadline,
-                    shared_output=capabilities.get(PACKED_SHARED_OUTPUT_ABI) is True)
-        if program_limit is not None and geometry["native_program_bytes"] > program_limit:
-            return reject("AFFINE_PACKED_PROGRAM_LIMIT", supported_program_bytes=program_limit,
-                          key_bytes=width, **geometry)
+        shared = capabilities.get(PACKED_SHARED_OUTPUT_ABI) is True
+        variants = {}
+        reduction = capabilities.get(PACKED_GENERATOR_REDUCTION_ABI) is True and graph.generator_count > 1
+        labels = None
+        if reduction:
+            def check():
+                if deadline is not None and monotonic()>=deadline:
+                    raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
+            labels = reduced_route_labels(coordinates.move_linear,coordinates.move_deltas,check=check)
+            if len(labels)==graph.generator_count:
+                labels=None
+        if program_limit is None or floor<=program_limit:
+            variants[False]=native_geometry_for_coordinates(graph,coordinates,bridge=bridge,
+                deadline=deadline,shared_output=shared)
+        if labels is not None and (program_limit is None or native_program_floor(
+                graph, coordinates, generators=len(labels))<=program_limit):
+            # Same certified decoder and output slab. If the original
+            # descriptor has already been counted, change only its exact
+            # transition arrays rather than compiling the inverse twice.
+            if False in variants:
+                from .affine_packed import _program_bytes
+                base = variants[False]
+                nnz=0
+                for label in labels:
+                    check()
+                    nnz+=sum(value!=int(i==j) for i,row in enumerate(coordinates.move_linear[label])
+                             for j,value in enumerate(row))
+                size=_program_bytes(len(coordinates.basis),len(labels),graph.state_elements,nnz,
+                    base["decode_nnz"],base["table_entries"])
+                variants[True]=dict(base,native_program_bytes=size,
+                    native_generator_bytes=base["native_generator_bytes"]-base["native_program_bytes"]+size,
+                    transition_nnz=nnz,route_labels=labels)
+            else:
+                variants[True]=native_geometry_for_coordinates(graph,coordinates,bridge=bridge,
+                    deadline=deadline,shared_output=shared,reduced=True)
+        if not variants:
+            lower=native_program_floor(graph,coordinates,generators=len(labels)) if labels else floor
+            return reject("AFFINE_PACKED_PROGRAM_LIMIT",native_program_minimum_bytes=lower,
+                          supported_program_bytes=program_limit,key_bytes=width)
+        geometry=min(variants.values(),key=lambda v:v["native_generator_bytes"])
+        variants={mode:g for mode,g in variants.items() if program_limit is None or g["native_program_bytes"]<=program_limit}
+        if not variants:
+            return reject("AFFINE_PACKED_PROGRAM_LIMIT",supported_program_bytes=program_limit,
+                          key_bytes=width,**geometry)
     except AffineBudgetExceeded as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED",
                       **_affine_resource_refusal(error, adapter, capabilities))
@@ -2313,7 +2352,9 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         return reject("AFFINE_RANK_COUNT_UNSUPPORTED")
     if len(ranks) > 1 and (not compact_allowed or capabilities.get("segmented_packet_transport_v1") is not True):
         return reject("AFFINE_COMPACT_TRANSPORT_UNAVAILABLE")
-    if geometry["native_generator_bytes"] > min(_dense_rank_budgets(ranks)):
+    budget=min(_dense_rank_budgets(ranks))
+    variants={mode:g for mode,g in variants.items() if g["native_generator_bytes"]<=budget}
+    if not variants:
         return reject("AFFINE_PACKED_PROGRAM_DEVICE_MEMORY",key_bytes=width,**geometry)
     if deadline is not None and monotonic()>=deadline:
         return reject("AFFINE_COMPILE_DEADLINE",status="ANALYSIS_UNVERIFIED")
@@ -2323,20 +2364,32 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         return reject("AFFINE_PACKED_CERTIFICATE_REFUSED",detail=str(error))
     if deadline is not None and monotonic()>=deadline:
         return reject("AFFINE_COMPILE_DEADLINE",status="ANALYSIS_UNVERIFIED")
-    workers = WorkerPlan(affine_packed=adapter, affine_packed_expected=proof["program_digest"])
     options = {"shards": 1}
     if len(ranks) > 1:
         options["transport"] = "compact"
-    recipe = PackedAffineHashRecipe(adapter, canonical(proof), save_all_states)
-    memory = TraversalMemory("segmented24", "batch", "CERTIFIED_PACKED_AFFINE_HASH", options, workers)
+    # Offer both executable plans when possible: fewer labelled routes
+    # prove smaller immutable storage/work, not a measured speedup.
+    arms=[]
+    wire=canonical(proof)
+    for reduced,geometry in sorted(variants.items(),reverse=True):
+        workers=WorkerPlan(affine_packed=adapter,affine_packed_expected=proof["program_digest"],
+                           reduce_generators="1" if reduced else None)
+        recipe=PackedAffineHashRecipe(adapter,wire,save_all_states,reduced=reduced)
+        memory=TraversalMemory("segmented24","batch","CERTIFIED_PACKED_AFFINE_HASH",options,workers)
+        arms.append(TraversalArm(memory,preset,recipe=recipe))
+    primary=arms[0]
     if diagnostics is not None:
         diagnostics.update(status="CANDIDATE", resident_state_bytes=1, resident_elements=proof["key_bytes"],
             source_state_elements=graph.state_elements, scalar_rank_domain=None,
             hull_prime=None if adapter == "matrix-residue" else proof["prime"], modulus=proof["prime"], hull_dimension=len(coordinates.basis),
-            reached_capacity="GUARDED_HASH_NATIVE_ADMISSION", coordinate_certificate=proof, **geometry)
+            reached_capacity="GUARDED_HASH_NATIVE_ADMISSION", coordinate_certificate=proof,
+            **variants[primary.recipe.reduced])
+        diagnostics["candidate"]=primary.recipe.candidate
+        diagnostics["other_admissible_variants"]=[arm.recipe.candidate for arm in arms[1:]]
+        diagnostics["alternative_geometry"]={arm.recipe.candidate:variants[arm.recipe.reduced] for arm in arms[1:]}
         if bridge is not None:
             diagnostics["canonical_control_exclusion"] = bridge.canonical_exclusion
-    return TraversalArm(memory, preset, recipe=recipe)
+    return replace(primary,alternatives=tuple(arms[1:]))
 
 
 def _coordinate_dense_catalog(graph, preset, codec, coordinates, capabilities, env, ranks, *,

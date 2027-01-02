@@ -103,6 +103,8 @@ pub struct ResidentStateSpec {
     pub source_elements: u32,
     pub key_bytes: u32,
     pub program_digest: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub route_labels: Option<Vec<usize>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GenericDistributedMemoryPlan {
@@ -1448,6 +1450,7 @@ impl GenericDistributedMemoryPlan {
     pub fn validate(&self, generators: u32) -> Result<()> {
         if let Some(spec) = &self.resident_state {
             if spec.codec != "affine-packed-v1"
+                || spec.route_labels.as_ref().is_some_and(|labels|labels.len()!=generators as usize || labels.windows(2).any(|w|w[0]>=w[1]))
                 || spec.source_elements == 0
                 || !(1..=24).contains(&spec.key_bytes)
                 || self.state_bytes != 1
@@ -1873,6 +1876,7 @@ mod packet_plan_tests {
             source_elements: 67,
             key_bytes: 9,
             program_digest: "a".repeat(64),
+            route_labels:None,
         });
         plan.validate(1).unwrap();
         assert_eq!(

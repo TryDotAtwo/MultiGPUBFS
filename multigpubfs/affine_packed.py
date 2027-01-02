@@ -19,7 +19,7 @@ PACKED_AFFINE_PROGRAMS = {
     "matrix-residue": "matrix-residue",
 }
 PACKED_AFFINE_ADAPTERS = tuple(PACKED_AFFINE_PROGRAMS)
-_PACKED_BASE_ARMS = frozenset(f"hash_affine_packed_{adapter}" for adapter in PACKED_AFFINE_ADAPTERS)
+_PACKED_BASE_ARMS = frozenset(f"hash_affine_packed_{adapter}{suffix}" for adapter in PACKED_AFFINE_ADAPTERS for suffix in ("","_reduced"))
 # The mapped variants are composed after a resource stop, outside the pilot catalog.
 PACKED_AFFINE_MAPPED_ARMS = frozenset(f"{name}_mapped" for name in _PACKED_BASE_ARMS)
 PACKED_AFFINE_ARMS = _PACKED_BASE_ARMS | PACKED_AFFINE_MAPPED_ARMS
@@ -45,6 +45,7 @@ def key_byte_width(coordinates):
 # limit, not a performance heuristic or an estimate of peak GPU memory.
 NATIVE_PACKED_PROGRAM_LIMIT = 8192 * 8
 PACKED_DYNAMIC_PROGRAM_ABI = "segmented_affine_packed_dynamic_program_v1"
+PACKED_GENERATOR_REDUCTION_ABI = "segmented_affine_packed_generator_reduction_v1"
 PACKED_SHARED_OUTPUT_ABI = "segmented_affine_packed_shared_output_v1"
 PACKED_STORAGE_LEGACY = "live-host-and-native-vram-v1"
 PACKED_STORAGE_SHARED = "live-host-and-native-vram-shared-output-v1"
@@ -94,13 +95,31 @@ def _program_bytes(digits, generators, outputs, transition_nnz, decode_nnz, tabl
     return 152 + 8 + sum(max(1, length) * width for length, width in lengths)
 
 
-def native_program_floor(graph, coordinates):
+def native_program_floor(graph, coordinates, *, generators=None):
     """Mandatory descriptor arrays alone, before serializing a proof."""
-    return _program_bytes(len(coordinates.basis), graph.generator_count,
+    return _program_bytes(len(coordinates.basis), graph.generator_count if generators is None else generators,
                           graph.state_elements, 0, 0, 0)
 
 
-def native_program_geometry(proof, *, deadline=None, shared_output=False):
+def reduced_route_labels(maps, deltas, *, check=lambda:None):
+    """First representatives of nonidentity certified maps, retaining one loop
+    for a singleton. Original graph labels and multiplicities are unchanged."""
+    if not maps or len(maps)!=len(deltas):
+        raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
+    labels, seen = [], set()
+    for label, (move, delta) in enumerate(zip(maps,deltas)):
+        check()
+        if not any(delta) and all(value==int(i==j) for i,row in enumerate(move)
+                                  for j,value in enumerate(row)):
+            continue
+        key = (tuple(tuple(row) for row in move), tuple(delta))
+        if key not in seen:
+            seen.add(key)
+            labels.append(label)
+    return labels or [0]
+
+
+def native_program_geometry(proof, *, deadline=None, shared_output=False, reduced=False):
     """Count exact native v1 sparse delta, inverse, and table arrays.
 
     The certificate is unchanged. The count is not a scalar-rank bound,
@@ -121,6 +140,9 @@ def native_program_geometry(proof, *, deadline=None, shared_output=False):
     basis, maps = proof["basis"], proof["move_linear"]
     if len(basis) != r or len(maps) != len(proof["original_generators"]):
         raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
+    route_labels = reduced_route_labels(maps,proof["move_deltas"],check=check) if reduced else None
+    if route_labels is not None:
+        maps = [maps[label] for label in route_labels]
     transition_nnz = 0
     for move in maps:
         check()
@@ -182,10 +204,12 @@ def native_program_geometry(proof, *, deadline=None, shared_output=False):
                 transition_nnz=transition_nnz, decode_nnz=decode_nnz, table_entries=table_entries)
     if shared_output:
         result["output_chunk_rows"]=chunk_rows
+    if reduced:
+        result["route_labels"]=route_labels
     return result
 
 
-def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline=None, shared_output=False):
+def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline=None, shared_output=False, reduced=False):
     """Use the same count without copying/hashing an over-budget wire proof.
 
     Only already-certified coordinate data is consumed. The small descriptor
@@ -212,8 +236,8 @@ def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline
     else:
         raise ValueError("AFFINE_PACKED_ADAPTER_UNSUPPORTED")
     return native_program_geometry(dict(prime=p, rank_digits=r, original_elements=graph.state_elements,
-        basis=coordinates.basis, move_linear=coordinates.move_linear, original_generators=coordinates.labels,
-        source_metadata=meta, source_symbols=symbols), deadline=deadline,shared_output=shared_output)
+        basis=coordinates.basis, move_linear=coordinates.move_linear, move_deltas=coordinates.move_deltas, original_generators=coordinates.labels,
+        source_metadata=meta, source_symbols=symbols), deadline=deadline,shared_output=shared_output,reduced=reduced)
 
 
 def certificate(graph, coordinates, *, bridge=None):
@@ -288,10 +312,11 @@ class PackedAffineHashRecipe:
     certificate_json: str
     archive: bool = False
     mapped_index: bool = False
+    reduced: bool = False
 
     @property
     def candidate(self):
-        base = f"hash_affine_packed_{self.adapter}"
+        base = f"hash_affine_packed_{self.adapter}" + ("_reduced" if self.reduced else "")
         return f"{base}_mapped" if self.mapped_index else base
 
     @property
@@ -300,12 +325,12 @@ class PackedAffineHashRecipe:
 
     def evidence(self):
         return dict(kind="packed-affine-hash", candidate=self.candidate, adapter=self.adapter,
-            coordinate_certificate=self.certificate, archive=self.archive,
+            coordinate_certificate=self.certificate, archive=self.archive, reduced=self.reduced,
             scalar_rank_domain=None, equality="all-key-bytes", state_bytes=1,
             resident_elements=self.certificate["key_bytes"], source_elements=self.certificate["original_elements"])
 
 
-def execution_evidence(report, expected, *, archive=False):
+def execution_evidence(report, expected, *, archive=False, reduced=None):
     """Require every physical rank's actual generation/claim/output proof."""
     if not validate_certificate(expected):
         return None
@@ -315,6 +340,17 @@ def execution_evidence(report, expected, *, archive=False):
             or len(ranks) != len(devices)):
         return None
     proofs, exercised = [], False
+    expected_labels = None
+    if reduced is True or reduced is None and any(isinstance(rank,dict)
+            and isinstance(rank.get("affine_packed_execution"),dict)
+            and rank["affine_packed_execution"].get("route_labels") is not None for rank in ranks):
+        try:
+            labels = reduced_route_labels(expected["move_linear"],expected["move_deltas"])
+        except (KeyError,TypeError,ValueError):
+            return None
+        if len(labels) != len(expected["original_generators"]):
+            expected_labels = labels
+
     for index, (rank, device) in enumerate(zip(ranks, devices)):
         if not isinstance(rank, dict) or rank.get("rank") != index or rank.get("device") != device:
             return None
@@ -333,6 +369,11 @@ def execution_evidence(report, expected, *, archive=False):
                 or type(proof.get("route_launches")) is not int
                 or not 0 <= proof["route_launches"] < 1 << 64
                 or archive and proof.get("archive_output") != "gpu-original-i64-v1"):
+            return None
+        route_labels = proof.get("route_labels")
+        if (route_labels is not None and (route_labels != expected_labels
+                or any(type(x) is not int for x in route_labels))
+                or reduced is True and route_labels != expected_labels):
             return None
         history=proof.get("rolling_history_proof")
         if history is not None and (not isinstance(history,str) or history not in _PACKED_ROLLING_PROOFS or rank.get("banks")!=3):
@@ -362,6 +403,10 @@ def execution_evidence(report, expected, *, archive=False):
         identity = {key: proof[key] for key in (
             "generation", "equality", "state_bytes", "elements", "source_elements",
             "program_digest", "original_generators", "original_output")}
+        if route_labels is not None:
+            identity["route_labels"]=route_labels
+        if proofs and identity.get("route_labels")!=proofs[0].get("route_labels"):
+            return None
         if archive:
             identity["archive_output"] = proof["archive_output"]
         if history is not None:
@@ -374,7 +419,7 @@ def execution_evidence(report, expected, *, archive=False):
     return dict(program_digest=expected["program_digest"], shape=proofs)
 
 
-def check_admission(admission, expected):
+def check_admission(admission, expected, *, reduced=None):
     """The representation must already determine native graph-info/plan sizing."""
     if not validate_certificate(admission.get("affine_packed"), expected):
         raise RuntimeError("AFFINE_PACKED_ADMISSION_PROGRAM_MISMATCH")
@@ -382,6 +427,18 @@ def check_admission(admission, expected):
     plans = admission.get("rank_plans", (admission.get("plan"),))
     resident = dict(codec="affine-packed-v1", source_elements=actual["original_elements"],
                     key_bytes=actual["key_bytes"], program_digest=actual["program_digest"])
+    route_labels = None
+    if plans and isinstance(plans[0],dict) and isinstance(plans[0].get("resident_state"),dict):
+        route_labels = plans[0]["resident_state"].get("route_labels")
+    if route_labels is not None or reduced is True:
+        labels=reduced_route_labels(actual["move_linear"], actual["move_deltas"])
+        if len(labels)==len(actual["original_generators"]):
+            labels=None
+        if route_labels!=labels or route_labels is not None and (
+                reduced is False or any(type(x) is not int for x in route_labels)):
+            raise RuntimeError("AFFINE_PACKED_ADMISSION_ROUTE_MISMATCH")
+        if route_labels is not None:
+            resident["route_labels"]=route_labels
     if not plans or any(not isinstance(plan, dict)
                         or type(plan.get("elements")) is not int or type(plan.get("state_bytes")) is not int
                         or plan.get("elements") != actual["key_bytes"]
@@ -399,7 +456,7 @@ def check_admission(admission, expected):
     policy=PACKED_STORAGE_LEGACY if storage is None else storage.get("allocation_policy") if isinstance(storage,dict) else None
     if policy not in (PACKED_STORAGE_LEGACY,PACKED_STORAGE_SHARED):
         raise RuntimeError("AFFINE_PACKED_ADMISSION_PROGRAM_STORAGE_MISMATCH")
-    geometry = native_program_geometry(actual,shared_output=policy==PACKED_STORAGE_SHARED)
+    geometry = native_program_geometry(actual,shared_output=policy==PACKED_STORAGE_SHARED,reduced=route_labels is not None)
     expected_storage=dict(allocation_policy=policy,
                           program_bytes=geometry["native_program_bytes"],generator_bytes=geometry["native_generator_bytes"])
     if policy==PACKED_STORAGE_SHARED:
@@ -428,6 +485,8 @@ def request_digest(env, capabilities, *, archive=False, path=False):
         needed.append(PACKED_RESIDUE_ABI)
     if archive:
         needed.extend((PACKED_AFFINE_ARCHIVE_ABI, "graph_save_all_states_v1"))
+    if env.get("MGBFS_SEGMENT_REDUCE_GENERATORS")=="1":
+        needed.append(PACKED_GENERATOR_REDUCTION_ABI)
     if not all(capabilities.get(feature) is True for feature in needed):
         raise RuntimeError("AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE")
     digest = env.get(PACKED_AFFINE_EXPECTED_ENV)
@@ -437,9 +496,9 @@ def request_digest(env, capabilities, *, archive=False, path=False):
     return digest
 
 
-def check_execution(report, expected_digest, *, archive=False):
+def check_execution(report, expected_digest, *, archive=False, reduced=None):
     ranks = report.get("segment_memory_by_rank", ())
     first = ranks[0].get("affine_packed") if ranks and isinstance(ranks[0], dict) else None
     if (not validate_certificate(first, expected_digest)
-            or execution_evidence(report, first, archive=archive) is None):
+            or execution_evidence(report, first, archive=archive,reduced=reduced) is None):
         raise RuntimeError("AFFINE_PACKED_EXECUTION_RECEIPT_MISMATCH")

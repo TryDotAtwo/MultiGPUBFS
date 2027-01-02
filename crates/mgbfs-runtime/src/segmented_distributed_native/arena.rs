@@ -326,7 +326,7 @@ impl SegmentedDistributedBfs {
         };
         let packed_history_proof=std::cell::Cell::new(None);
         let config: Result<_> = (|| {
-            p.validate(g.map_or(1, |graph| graph.generator_count() as u32))?;
+            p.validate(packed_host.as_ref().map_err(Clone::clone)?.as_ref().map_or(g.map_or(1, |graph| graph.generator_count() as u32),|codec|codec.route_generators()))?;
             if let Some(g) = g {
                 g.validate()?;
             }
@@ -346,6 +346,7 @@ impl SegmentedDistributedBfs {
                     || spec.source_elements != codec.output_elements
                     || spec.key_bytes != codec.key_bytes
                     || spec.program_digest != codec.digest
+                    || spec.route_labels != codec.route_labels
                     || spec.codec != "affine-packed-v1"
                     || p.generator_bytes < codec.generator_bytes().map_err(str::to_owned)?
                     || (p.world == 1 && p.shards != 1)
@@ -1687,6 +1688,7 @@ impl SegmentedDistributedBfs {
             let mut descriptor = descriptor;
             if let Some(codec) = packed {
                 descriptor["affine_packed"] = codec.receipt.clone();
+                descriptor["affine_packed_route_labels"]=serde_json::json!(codec.route_labels);
             }
             if local_rank {
                 descriptor["dense_local_direct_action"] = packet_config
@@ -1929,10 +1931,10 @@ impl SegmentedDistributedBfs {
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
             let base = match (packed_host.as_ref().map_err(Clone::clone)?.as_ref(), g) {
-                (Some(_), Some(graph)) => GenericNativeBfs::new_coordinate_buffer_base(
+                (Some(codec), Some(_)) => GenericNativeBfs::new_coordinate_buffer_base(
                     device,
                     tiny,
-                    graph.generator_count() as u32,
+                    codec.route_generators(),
                 )?,
                 (None, Some(graph)) => {
                     GenericNativeBfs::new_unseeded(graph, device, tiny, seed, bits)?

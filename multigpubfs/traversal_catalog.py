@@ -84,8 +84,10 @@ def _recipe_wire(recipe, objects, identities):
     if recipe is None:
         return None
     if isinstance(recipe, policy.PackedAffineHashRecipe):
-        return dict(kind="packed-affine-hash", adapter=recipe.adapter, archive=recipe.archive,
+        value=dict(kind="packed-affine-hash", adapter=recipe.adapter, archive=recipe.archive,
                     certificate_json=_reference(recipe.certificate_json, objects, identities))
+        if recipe.reduced: value["reduced"]=True
+        return value
     value = dict(vars(recipe))
     value["coordinates"] = dict(key=recipe.coordinates.candidate, abi=_codec_abi(recipe.coordinates))
     value["operator"] = None if recipe.operator is None else dict(key=recipe.operator.key, abi=asdict(recipe.operator))
@@ -99,7 +101,7 @@ def _recipe_from_wire(value, objects):
         return None
     value = dict(value)
     if value.get("kind") == "packed-affine-hash":
-        if set(value) != {"kind", "adapter", "archive", "certificate_json"}:
+        if set(value)-{"reduced"} != {"kind", "adapter", "archive", "certificate_json"} or type(value.get("reduced",False)) is not bool:
             raise ValueError("TRAVERSAL_CATALOG_PACKED_AFFINE_SHAPE")
         from .affine_packed import PACKED_AFFINE_PROGRAMS as adapters, validate_certificate
         certificate = _object(value["certificate_json"], objects)
@@ -107,7 +109,7 @@ def _recipe_from_wire(value, objects):
                 or not isinstance(certificate, str) or not validate_certificate(json.loads(certificate))
                 or json.loads(certificate).get("adapter") != adapters[value["adapter"]]):
             raise ValueError("TRAVERSAL_CATALOG_PACKED_AFFINE_PROGRAM")
-        return policy.PackedAffineHashRecipe(value["adapter"], certificate, value["archive"])
+        return policy.PackedAffineHashRecipe(value["adapter"], certificate, value["archive"],reduced=value.get("reduced",False))
     coordinate_id = value.pop("coordinates")
     codec = next((codec for codec in policy.DENSE_COORDINATE_CODECS if codec.candidate == coordinate_id["key"]), None)
     if codec is None or _json(_codec_abi(codec)) != _json(coordinate_id["abi"]):

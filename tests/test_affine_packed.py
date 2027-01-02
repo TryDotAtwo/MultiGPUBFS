@@ -183,11 +183,14 @@ def _admission(proof):
 
 
 @pytest.mark.parametrize("change", [None, "ordinary", "source-width", "key-width", "program",
-                                   "codec", "certificate", "archive-width"])
+                                   "codec", "certificate", "archive-width","reduced","reduced-wrong"])
 def test_rank_archive_reader_binds_original_width_to_exact_resident_program(tmp_path, change):
     from multigpubfs.traversal_receipt import read_rank_state_archive
 
     graph, proof = _proof()
+    if change in ("reduced","reduced-wrong"):
+        graph=GraphDefinition.matrix(1,1,[([1],3),([2],3),([2],3)],[1])
+        proof=packed.certificate(graph,compile_matrix_coordinates(graph,precompress=False))
     width = graph.state_elements if change != "archive-width" else 1
     states = struct.pack(f"<{width}q", *graph.start[:width])
     layer = dict(depth=0, rows=1, byte_offset=0, bytes=len(states), sha256=sha256(states).hexdigest())
@@ -221,7 +224,9 @@ def test_rank_archive_reader_binds_original_width_to_exact_resident_program(tmp_
         resident["codec"] = "unproved-codec"
     elif change == "certificate":
         report["segment_memory"] = {}
-    if change in (None, "ordinary"):
+    if change in ("reduced","reduced-wrong"):
+        resident["route_labels"]=[1] if change=="reduced" else [2]
+    if change in (None, "ordinary","reduced"):
         actual = read_rank_state_archive(tmp_path, report)
         assert actual["state_width"] == graph.state_elements
         assert actual["states"]["bytes"] == 8 * graph.state_elements
@@ -1099,3 +1104,66 @@ def test_positive_return_history_binds_retired_pages_to_actual_packed_program():
     certificate["packed_program_digest"]=proof["program_digest"]
     certificate["per_distinct_label_bounds"]=[1,3]
     assert packed.execution_evidence(report,proof) is None
+
+
+def test_reduced_packed_recovers_legacy_program_cap_and_preserves_original_labels():
+    count=(packed.NATIVE_PACKED_PROGRAM_LIMIT-216)//20+1
+    graph=GraphDefinition.matrix(1,1,[([2],3)]*count,[1])
+    caps={**_features(),packed.PACKED_GENERATOR_REDUCTION_ABI:True,packed.PACKED_SHARED_OUTPUT_ABI:True}
+    inventory=lambda:[dict(free_bytes=1<<30)]
+    arm=policy.automatic_packed_affine_hash(graph,"maxmemory",caps,{}, {},inventory,adapter="matrix")
+    assert arm is not None and arm.recipe.reduced and not arm.alternatives
+    proof=arm.recipe.certificate
+    assert len(proof["original_generators"])==count
+    assert arm.memory.workers.reduce_generators=="1"
+    reduced=packed.native_program_geometry(proof,shared_output=True,reduced=True)
+    assert reduced["route_labels"]==[0] and reduced["native_program_bytes"]==236
+    assert packed.native_program_geometry(proof,shared_output=True)["native_program_bytes"]==65556
+    admission=_admission(proof)
+    for row in [admission["plan"],*admission["rank_plans"]]:
+        row["resident_state"]["route_labels"]=[0]
+        row["generator_bytes"]=reduced["native_generator_bytes"]
+    admission["affine_packed_storage"]=dict(allocation_policy=packed.PACKED_STORAGE_SHARED,
+        program_bytes=reduced["native_program_bytes"],generator_bytes=reduced["native_generator_bytes"],
+        output_chunk_rows=reduced["output_chunk_rows"])
+    assert packed.check_admission(admission,proof,reduced=True)==reduced
+    with pytest.raises(RuntimeError,match="ROUTE_MISMATCH"):
+        packed.check_admission(admission,proof,reduced=False)
+    wrong=deepcopy(admission);wrong["rank_plans"][1]["resident_state"]["route_labels"]=[1]
+    with pytest.raises(RuntimeError,match="RESIDENT_LAYOUT_MISMATCH"):
+        packed.check_admission(wrong,proof,reduced=True)
+    report=_report(proof)
+    assert packed.execution_evidence(report,proof,reduced=True) is None
+    for rank in report["segment_memory_by_rank"]:
+        rank["affine_packed_execution"]["route_labels"]=[0]
+    assert packed.execution_evidence(report,proof,reduced=True)
+    assert packed.execution_evidence(report,proof,reduced=False) is None
+    report["segment_memory_by_rank"][1]["affine_packed_execution"]["route_labels"]=[1]
+    assert packed.execution_evidence(report,proof,reduced=True) is None
+
+
+def test_ordinary_packed_generator_portfolio_shared_certificate_and_roundtrip():
+    from multigpubfs.traversal_catalog import TraversalCatalog
+    # Distinct ambient matrices act identically on the invariant first
+    # coordinate. Identity on the invariant hull is not identity globally.
+    graph=GraphDefinition.matrix(2,1,
+        [([1,0,0,2],3),([2,0,0,1],3),([2,1,0,2],3),([1,2,0,1],3)],
+        [1,0],generator_names=["loop","flip","other-flip","other-loop"])
+    caps={**_features(),packed.PACKED_GENERATOR_REDUCTION_ABI:True,packed.PACKED_SHARED_OUTPUT_ABI:True}
+    ranks=lambda:[dict(device=device,free_bytes=1<<30) for device in (7,3)]
+    arm=policy.automatic_packed_affine_hash(graph,"balanced",caps,{}, {},ranks,adapter="matrix",compact_allowed=True)
+    assert arm is not None and arm.recipe.reduced and len(arm.alternatives)==1
+    original=arm.alternatives[0]
+    assert not original.recipe.reduced and original.recipe.certificate==arm.recipe.certificate
+    assert packed.reduced_route_labels(arm.recipe.certificate["move_linear"],arm.recipe.certificate["move_deltas"])==[1]
+    request=policy.TraversalRequest.build(graph,"balanced","auto",policy.TraversalOutput.LAYER_COUNTS,
+        caps,{}, {},world=2,compact_allowed=True,rank_nodes=("a","b"))
+    arms={arm.recipe.candidate:arm,original.recipe.candidate:original}
+    catalog=TraversalCatalog.freeze(request,None,None,arms,{},portfolio=True,resources={},context={})
+    restored=TraversalCatalog.receive(catalog.wire(),request,context={}).plans({})[3]
+    assert restored==arms
+    _,env=arm.memory.compile_launch({})
+    assert packed.request_digest(env,caps)==arm.recipe.certificate["program_digest"]
+    del caps[packed.PACKED_GENERATOR_REDUCTION_ABI]
+    with pytest.raises(RuntimeError,match="NATIVE_ABI_UNAVAILABLE"):
+        packed.request_digest(env,caps)

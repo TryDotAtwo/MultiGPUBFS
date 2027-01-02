@@ -829,7 +829,7 @@ fn admit(
     } else {
         traversal_history_layers(effective_graph,path_mode,full_segment_history,cold_segment_history)?
     };
-    let route_generators = effective_graph.generator_count() as u32;
+    let route_generators = packed.as_ref().map_or(effective_graph.generator_count() as u32,|codec|codec.route_generators());
     let mut queue_admission = None;
     let (mut rank_plans, owner_cuts) = if sorted {
         if inventory
@@ -1000,6 +1000,7 @@ fn admit(
                 source_elements: packed.output_elements,
                 key_bytes: packed.key_bytes,
                 program_digest: packed.digest.clone(),
+                route_labels:packed.route_labels.clone(),
             });
             plan.validate(route_generators)?;
         }
@@ -1510,6 +1511,7 @@ pub fn run(args: &[String]) -> Result<()> {
                     spec.source_elements != codec.output_elements
                         || spec.key_bytes != codec.key_bytes
                         || spec.program_digest != codec.digest
+                        || spec.route_labels != codec.route_labels
                         || spec.codec != "affine-packed-v1"
                 })
         {
@@ -1649,11 +1651,13 @@ pub fn run(args: &[String]) -> Result<()> {
             && launch.path_window.is_none();
         let reduced = reduced_segmented_traversal(&g, full_traversal);
         let input_generators = g.generator_count() as u32;
-        let route_generators = reduced.as_ref().unwrap_or(&g).generator_count() as u32;
+        let route_generators = packed.as_ref().map_or(reduced.as_ref().unwrap_or(&g).generator_count() as u32,|codec|codec.route_generators());
         for p in &plans {
             // Older launch manifests size the queues before folding. Both
             // shapes are exact; the worker lowers the older shape before use.
-            if route_generators != input_generators && p.history_algorithm == "HASH" {
+            if packed.is_some() {
+                p.validate(route_generators)?;
+            } else if route_generators != input_generators && p.history_algorithm == "HASH" {
                 p.validate(route_generators)
                     .or_else(|_| p.validate(input_generators))?;
             } else {
@@ -2197,7 +2201,7 @@ fn run_segmented(
         };
         let identity = crate::segmented_host_ready::runtime_identity()?;
         let mut descriptor = serde_json::json!({"schema":1,"runtime":identity,"graph_digest":digest(g)?,"devices":launch.devices,"world":launch.plan.world,"shards":launch.plan.shards,"elements":launch.plan.elements,"state_bytes":launch.plan.state_bytes,"batch":launch.plan.batch,"queue_capacity":launch.plan.queue_capacity,"history_algorithm":launch.plan.history_algorithm,"history_layers":launch.plan.history_layers,"owner_cuts":launch.owner_cuts,"backend":backend,"external_reserve_bytes":if std::env::var("MGBFS_SEGMENT_EXTERNAL_LINK").as_deref()==Ok("1"){Some(crate::generic_memory::admission_reserve_bytes()?)}else{None}});
-        descriptor["traversal_generators"] = traversal_graph.generator_count().into();
+        descriptor["traversal_generators"] = launch.plan.resident_state.as_ref().and_then(|spec|spec.route_labels.as_ref()).map_or(traversal_graph.generator_count(),Vec::len).into();
         // Old readers do not understand a discard bit in the layer vote.
         // Require the same boundary protocol before any rank posts traffic.
         descriptor["packet_capacity_boundary"] = 1.into();
@@ -2724,7 +2728,7 @@ fn run_segmented(
             memory["exact_batch_committed_candidates"] = serde_json::json!(counts);
         }
         memory["traversal_input_generators"] = g.generator_count().into();
-        memory["traversal_active_generators"] = traversal_graph.generator_count().into();
+        memory["traversal_active_generators"] = launch.plan.resident_state.as_ref().and_then(|spec|spec.route_labels.as_ref()).map_or(traversal_graph.generator_count(),Vec::len).into();
         memory["pool_idle_before_trim_bytes"] = pool_idle_before.into();
         memory["pool_idle_after_trim_bytes"] = pool_idle_after.into();
         if let Some(bytes) = archive.as_ref().and_then(|writer| writer.disk_budget()) {

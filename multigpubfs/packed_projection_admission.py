@@ -62,7 +62,7 @@ def _plan_geometry(plan, graph, arm, inventory):
     if plan.get("profile_status")!="MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED":return None
     if plan.get("devices")!=[row["device"] for row in inventory] or plan.get("inventory")!=inventory:return None
     from .affine_packed import check_admission
-    try:storage=check_admission(plan,arm.recipe.certificate)
+    try:storage=check_admission(plan,arm.recipe.certificate,reduced=arm.recipe.reduced)
     except (RuntimeError,ValueError,KeyError,TypeError):return None
     ranks=plan.get("rank_plans");cuts=plan.get("owner_cuts")
     if not isinstance(ranks,list) or len(ranks)!=len(inventory) or not isinstance(cuts,list) or len(cuts)!=len(ranks)+1:
@@ -116,7 +116,7 @@ def compare_packed_projection(query, baseline, old_arms, candidate, new_arm, inv
         # key width + immutable program charge, native default admission
         # consumes the same geometry. One successful plan suffices; a
         # refused adapter is never reused as evidence against another.
-        identity=(stats["resident_elements"],stats["native_generator_bytes"],arm.preset,arm.memory.strategy,
+        identity=(stats["resident_elements"],stats["native_generator_bytes"],len(stats.get("route_labels",[])) if arm.recipe.reduced else baseline.generator_count,arm.preset,arm.memory.strategy,
                   tuple(sorted(arm.memory.launch_options.items())))
         geometry=observed.get(identity)
         if geometry is None:

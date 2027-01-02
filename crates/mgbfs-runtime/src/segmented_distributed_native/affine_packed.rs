@@ -164,7 +164,7 @@ impl Device {
             rank: host.coordinates.basis.len() as u32,
             digit_bits: host.digit_bits,
             packed_bytes: host.key_bytes,
-            generators: host.coordinates.move_linear.len() as u32,
+            generators: host.route_generators(),
             output_elements: host.output_elements,
             transition_rows: host.transition_bias.len() as u64,
             transition_nnz: host.transition_columns.len() as u64,
@@ -334,12 +334,14 @@ impl Device {
         ]
     }
     pub(super) fn execution(&self) -> serde_json::Value {
-        serde_json::json!({"generation":"cuda-packed-affine-delta-rows-v1","equality":"all-key-bytes",
+        let mut result=serde_json::json!({"generation":"cuda-packed-affine-delta-rows-v1","equality":"all-key-bytes",
             "state_bytes":1,"elements":self.host.key_bytes,"source_elements":self.host.output_elements,
             "original_output":"gpu-original-i64-v1","program_digest":self.host.digest,
             "archive_output":self.archive_output.then_some("gpu-original-i64-v1"),
             "rolling_history_proof":self.rolling_history_proof,
             "original_generators":self.host.coordinates.move_linear.len(),
-            "route_launches":self.route_launches.get()})
+            "route_launches":self.route_launches.get()});
+        if let Some(labels)=&self.host.route_labels {result["route_labels"]=serde_json::json!(labels);}
+        result
     }
 }

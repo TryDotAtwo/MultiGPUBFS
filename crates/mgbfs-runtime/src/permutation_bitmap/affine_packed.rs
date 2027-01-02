@@ -123,15 +123,16 @@ fn delta_coefficient(value: u32, prime: u32, diagonal: bool) -> u32 {
 struct ProgramShape { transition_rows: usize, transition_nnz: usize,
     outputs: usize, decode_nnz: usize, table_entries: usize }
 impl ProgramShape {
-    fn compile(coordinates: &AffineCoordinates, outputs: usize) -> Result<Self, &'static str> {
-        let generators = coordinates.move_linear.len();
+    fn compile(coordinates: &AffineCoordinates, outputs: usize, labels:&[usize]) -> Result<Self, &'static str> {
+        let generators = labels.len();
         if generators == 0 || generators >= 0x7fffffff || outputs == 0 || outputs > u32::MAX as usize {
             return Err("AFFINE_PACKED_PROGRAM_LIMIT");
         }
         let r = coordinates.basis.len();
         let mut shape = Self { transition_rows: generators.checked_mul(r).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?,
             transition_nnz: 0, outputs, decode_nnz: 0, table_entries: 0 };
-        for map in &coordinates.move_linear {
+        for &label in labels {
+            let map=&coordinates.move_linear[label];
             for (i,row) in map.iter().enumerate() {
                 let count = row.iter().enumerate().filter(|&(j,&v)| delta_coefficient(v, coordinates.prime, i==j)!=0).count();
                 shape.transition_nnz = shape.transition_nnz.checked_add(count).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
@@ -197,6 +198,7 @@ fn extended_host_payload(shape: ProgramShape, c: &AffineCoordinates, graph: &Gra
 #[derive(Clone, Debug)]
 pub(crate) struct PackedAffine {
     pub(crate) coordinates: AffineCoordinates,
+    pub(crate) route_labels: Option<Vec<usize>>,
     pub(crate) digit_bits: u32,
     pub(crate) key_bytes: u32,
     pub(crate) output_elements: u32,
@@ -235,7 +237,7 @@ impl PackedAffine {
         let Some(adapter) = Self::requested()? else {
             return Ok(None);
         };
-        let program = Self::compile(graph, &adapter)?;
+        let program = Self::compile_mode(graph, &adapter, std::env::var("MGBFS_SEGMENT_REDUCE_GENERATORS").as_deref()==Ok("1"),live_program_headroom)?;
         match std::env::var("MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED") {
             Ok(expected) if expected != program.digest => {
                 return Err("AFFINE_PACKED_PROGRAM_IDENTITY")
@@ -250,6 +252,10 @@ impl PackedAffine {
     }
     fn compile_with_headroom(graph: &GraphDefinitionV2, adapter: &str,
         headroom: impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
+        Self::compile_mode(graph, adapter, false, headroom)
+    }
+    fn compile_mode(graph:&GraphDefinitionV2, adapter:&str, reduce:bool,
+        headroom:impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
         let coordinates = if adapter == "matrix-residue" {
             AffineCoordinates::residue_coordinates(graph, false)?
         } else {
@@ -266,7 +272,21 @@ impl PackedAffine {
         if key_bytes > MAX_KEY_BYTES {
             return Err("AFFINE_PACKED_KEY_BYTES_LIMIT");
         }
-        let shape=ProgramShape::compile(&coordinates,graph.start.len())?;
+        // The invariant hull certificate preserves the original full
+        // labelled action. Only state-layer traversal may omit identical
+        // affine maps and self-loops; no edge multiplicities are reported.
+        let mut labels=reserved(coordinates.move_linear.len())?;
+        if reduce {
+            let mut seen=std::collections::BTreeSet::new();
+            for (label,(map,delta)) in coordinates.move_linear.iter().zip(&coordinates.move_deltas).enumerate() {
+                let identity=delta.iter().all(|&v|v==0) && map.iter().enumerate().all(|(i,row)|
+                    row.iter().enumerate().all(|(j,&v)|v==u32::from(i==j)));
+                if !identity && seen.insert((map,delta)) {labels.push(label);}
+            }
+            // The native queue ABI requires one map even for a singleton.
+            if labels.is_empty() {labels.push(0);}
+        } else {labels.extend(0..coordinates.move_linear.len());}
+        let shape=ProgramShape::compile(&coordinates,graph.start.len(),&labels)?;
         let program_bytes=shape.bytes()?;
         let (source_symbols, source_metadata, _) = coordinates.source_device_layout(None);
         if program_bytes > LEGACY_PROGRAM_BYTES {
@@ -276,7 +296,7 @@ impl PackedAffine {
         }
         let lens=shape.arrays()?;
         let mut out=Self {
-            coordinates,digit_bits,key_bytes:key_bytes as u32,output_elements:shape.outputs as u32,
+            coordinates,route_labels:None,digit_bits,key_bytes:key_bytes as u32,output_elements:shape.outputs as u32,
             transition_offsets:reserved(lens[0].0)?,transition_columns:reserved(lens[1].0)?,
             transition_coefficients:reserved(lens[2].0)?,transition_bias:reserved(lens[3].0)?,
             decode_offsets:reserved(lens[4].0)?,decode_columns:reserved(lens[5].0)?,
@@ -285,7 +305,9 @@ impl PackedAffine {
             receipt:serde_json::Value::Null,digest:String::new(),
         };
         out.transition_offsets.push(0);
-        for (map,delta) in out.coordinates.move_linear.iter().zip(&out.coordinates.move_deltas) {
+        for &label in &labels {
+            let map=&out.coordinates.move_linear[label];
+            let delta=&out.coordinates.move_deltas[label];
             for (i,row) in map.iter().enumerate() {
                 out.transition_bias.push(delta[i]);
                 for (j,&coefficient) in row.iter().enumerate() {
@@ -339,7 +361,11 @@ impl PackedAffine {
             "source_metadata":source_metadata,"source_symbols":source_symbols});
         out.digest = layout::canonical_digest(&out.receipt);
         out.receipt["program_digest"] = out.digest.clone().into();
+        if labels.len()!=out.coordinates.move_linear.len() {out.route_labels=Some(labels);}
         Ok(out)
+    }
+    pub(crate) fn route_generators(&self)->u32 {
+        self.route_labels.as_ref().map_or(self.coordinates.move_linear.len(),Vec::len) as u32
     }
     pub(crate) fn program_bytes(&self) -> Result<u64, &'static str> {
         let mut bytes = 152usize + 8;
@@ -955,6 +981,43 @@ mod tests {
             assert_eq!(program_decode(&codec,&program_step(&codec,label,&key)),graph.successor(&source,label).unwrap());
         }
         assert_eq!(delta_coefficient(u32::MAX-1,u32::MAX,true),u32::MAX-2);
+        let reduced=PackedAffine::compile_mode(&graph,"matrix",true,||None).unwrap();
+        assert_eq!(reduced.digest,codec.digest);
+        assert_eq!(reduced.receipt,codec.receipt);
+        assert_eq!(reduced.route_labels,Some(vec![0]));
+        assert_eq!(reduced.program_bytes().unwrap(),236);
+        assert_eq!(reduced.route_generators(),1);
+        assert_eq!(program_decode(&reduced,&program_step(&reduced,0,&reduced.seed())),
+            graph.successor(&graph.start,0).unwrap());
+    }
+
+    #[test]
+    fn reduction_of_affine_maps_matches_original_bfs_with_identities_and_duplicate_labels(){
+        use std::collections::BTreeSet;
+        let graph=GraphDefinitionV2 {schema:2,name:"labelled-affine".into(),start:vec![1,0],
+            generator_names:(0..5).map(|i|format!("g{i}")).collect(),expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:2,cols:1,generators:
+                [vec![1,0,0,1],vec![1,1,0,1],vec![1,0,1,1],vec![1,1,0,1],vec![1,0,0,1]]
+                .into_iter().map(|matrix|MatrixGeneratorV2{matrix,modulo:3}).collect()}};
+        let codec=PackedAffine::compile_mode(&graph,"matrix",true,||None).unwrap();
+        assert_eq!(codec.route_labels,Some(vec![1,2]));
+        let full=PackedAffine::compile(&graph,"matrix").unwrap();
+        assert_eq!(codec.receipt,full.receipt);
+        let mut raw=BTreeSet::from([graph.start.clone()]);let mut seen=raw.clone();
+        let mut keys=BTreeSet::from([codec.seed()]);let mut key_seen=keys.clone();
+        while !raw.is_empty(){
+            assert_eq!(keys.iter().map(|k|program_decode(&codec,k)).collect::<BTreeSet<_>>(),raw);
+            raw=raw.iter().flat_map(|state|(0..5).map(|label| graph.successor(state,label).unwrap()).collect::<Vec<_>>())
+                .filter(|child|seen.insert(child.clone())).collect();
+            keys=keys.iter().flat_map(|key|(0..codec.route_generators() as usize).map(|label|program_step(&codec,label,key)).collect::<Vec<_>>())
+                .filter(|child|key_seen.insert(child.clone())).collect();
+        }
+        assert!(keys.is_empty());
+        assert_eq!(seen.len(),8);
+        let singleton=GraphDefinitionV2 {start:vec![0,0],..graph};
+        let codec=PackedAffine::compile_mode(&singleton,"matrix",true,||None).unwrap();
+        assert_eq!(codec.route_labels,Some(vec![0]));
+        assert_eq!(program_step(&codec,0,&codec.seed()),codec.seed());
     }
 
 }

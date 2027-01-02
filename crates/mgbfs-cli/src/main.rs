@@ -419,6 +419,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_affine_packed_max_key_bytes", Value::from(24)),
         ("segmented_affine_packed_max_rank_digits", Value::from(256)),
         ("segmented_affine_packed_dynamic_program_v1", Value::from(dynamic_packed_program)),
+        ("segmented_affine_packed_generator_reduction_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_output_abi_ready())),
         ("segmented_affine_packed_shared_output_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_output_abi_ready())),
         ("segmented_affine_packed_inverse_history_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_output_abi_ready())),
         // Zero denotes no static byte cap, only with the dynamic feature.
