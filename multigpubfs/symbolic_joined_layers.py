@@ -25,14 +25,58 @@ class _FullCylinder:
         return isinstance(other,_FullCylinder) and self.width==other.width and self.child==other.child
 
 
+class _RunEdges:
+    """Canonical adjacent value intervals with one exact suffix per run."""
+    __slots__=("runs","size")
+    def __init__(self,runs):
+        self.runs=tuple(runs);self.size=sum(b-a for a,b,_ in self.runs)
+    def __len__(self):return self.size
+    def __iter__(self):
+        for a,b,c in self.runs:
+            for v in range(a,b):yield v,c
+    def __hash__(self):return hash(self.runs)
+    def __eq__(self,other):return isinstance(other,_RunEdges) and self.runs==other.runs
+    def at(self,v):
+        from bisect import bisect_right
+        i=bisect_right(self.runs,v,key=lambda r:r[0])-1
+        if i>=0 and v<self.runs[i][1]:return self.runs[i][2]
+        return 0
+
+
 def _edge_bytes(edges):
-    return getsizeof(edges) if isinstance(edges,_FullCylinder) else getsizeof(edges)+sum(map(getsizeof,edges))
+    if isinstance(edges,_FullCylinder):return getsizeof(edges)
+    if isinstance(edges,_RunEdges):
+        return getsizeof(edges)+getsizeof(edges.size)+getsizeof(edges.runs)+sum(
+            getsizeof(r)+getsizeof(r[0])+getsizeof(r[1]) for r in edges.runs)
+    return getsizeof(edges)+sum(map(getsizeof,edges))
 
 
 def _child_ids(edges):
     if isinstance(edges,_FullCylinder):yield edges.child
+    elif isinstance(edges,_RunEdges):
+        for _,_,c in edges.runs:yield c
     else:
         for _,c in edges:yield c
+
+
+def _runs(edges):
+    if isinstance(edges,_FullCylinder):yield 0,edges.width,edges.child
+    elif isinstance(edges,_RunEdges):yield from edges.runs
+    else:
+        for v,c in edges:yield v,v+1,c
+
+
+def _append_run(out,a,b,c):
+    if not c or a==b:return
+    if out and out[-1][1]==a and out[-1][2]==c:
+        x,_,_=out[-1];out[-1]=(x,b,c)
+    else:out.append((a,b,c))
+
+
+def _edge_work(edges):
+    if isinstance(edges,_FullCylinder):return 1
+    if isinstance(edges,_RunEdges):return len(edges.runs)
+    return len(edges)
 
 
 class _Diagram:
@@ -91,15 +135,42 @@ class _Diagram:
             self.add()
             common=edges.child;count=edges.width*self.counts[common]
         else:
-            edges=tuple((v,c) for v,c in edges if c)
-            if not edges:return 0
-            self.add(len(edges))
-            count=0;common=edges[0][1];full=len(edges)==len(self.rows[level])
-            for i,(v,c) in enumerate(edges):
-                count+=self.counts[c]
-                if c!=common:common=0
-                full=full and i==v
-            if common and full:
+            if isinstance(edges,_RunEdges):
+                runs=edges.runs
+                self.add(len(runs))
+            else:
+                edges=tuple((v,c) for v,c in edges if c)
+                if not edges:return 0
+                self.add(len(edges))
+                # A single run is the minimum possible extra representation.
+                # Only inspect runs if that minimum could beat the sparse tuple.
+                if self.storage.tuple_bytes(len(edges))+len(edges)*getsizeof((0,1))<=_edge_bytes(_RunEdges(((0,1,1),))):
+                    common=edges[0][1]
+                    if any(c!=common for _,c in edges):common=0
+                    count=sum(self.counts[c] for _,c in edges)
+                    runs=None
+                else:
+                    tmp=[]
+                    for v,c in edges:_append_run(tmp,v,v+1,c)
+                    runs=tuple(tmp)
+                    self.add(len(runs))
+            if runs is not None:
+                if not runs:return 0
+                common=runs[0][2];count=0
+                for a,b,c in runs:
+                    if c!=common:common=0
+                    count+=(b-a)*self.counts[c]
+                if len(runs)==1 and runs[0][:2]==(0,len(self.rows[level])):
+                    edges=_FullCylinder(len(self.rows[level]),common)
+                else:
+                    candidate=_RunEdges(runs)
+                    sparse=self.storage.tuple_bytes(candidate.size)+candidate.size*getsizeof((0,1))
+                    if _edge_bytes(candidate)<sparse:
+                        edges=candidate
+                    elif isinstance(edges,_RunEdges):
+                        self.storage.fits(sparse)
+                        self.add(candidate.size);edges=tuple(candidate)
+            elif common and len(edges)==len(self.rows[level]) and all(i==v for i,(v,_) in enumerate(edges)):
                 candidate=_FullCylinder(len(edges),common)
                 if _edge_bytes(candidate)<_edge_bytes(edges):edges=candidate
         key=level,edges
@@ -132,18 +203,36 @@ class _Diagram:
             self.storage.retain(getsizeof(key)+3*self.storage.pointer)
             memo[key]=result
             return result
-        i=j=0;edges=[]
-        while i<len(A) or j<len(B):
-            self.check();self.add()
-            if j==len(B) or i<len(A) and A[i][0]<B[j][0]:
-                edges.append(A[i]);i+=1
-            elif i==len(A) or B[j][0]<A[i][0]:
-                if not difference:edges.append(B[j])
-                j+=1
-            else:
-                v,x=A[i];y=B[j][1]
-                edges.append((v,self.binary(x,y,difference)));i+=1;j+=1
-        result=self.node(level,edges)
+        if isinstance(A,_RunEdges) or isinstance(B,_RunEdges) or isinstance(A,_FullCylinder) or isinstance(B,_FullCylinder):
+            # Endpoint sweep, exact on the constant-child intervals.
+            ai=iter(_runs(A));bi=iter(_runs(B));a=next(ai,None);b=next(bi,None);out=[]
+            while a is not None or b is not None:
+                self.check();self.add()
+                if b is None or a is not None and a[1]<=b[0]:
+                    _append_run(out,*a);a=next(ai,None);continue
+                if a is None or b[1]<=a[0]:
+                    if not difference:_append_run(out,*b)
+                    b=next(bi,None);continue
+                lo=max(a[0],b[0]);hi=min(a[1],b[1])
+                if a[0]<lo:_append_run(out,a[0],lo,a[2])
+                if b[0]<lo and not difference:_append_run(out,b[0],lo,b[2])
+                _append_run(out,lo,hi,self.binary(a[2],b[2],difference))
+                a=next(ai,None) if a[1]==hi else (hi,a[1],a[2])
+                b=next(bi,None) if b[1]==hi else (hi,b[1],b[2])
+            result=self.node(level,_RunEdges(out))
+        else:
+            i=j=0;edges=[]
+            while i<len(A) or j<len(B):
+                self.check();self.add()
+                if j==len(B) or i<len(A) and A[i][0]<B[j][0]:
+                    edges.append(A[i]);i+=1
+                elif i==len(A) or B[j][0]<A[i][0]:
+                    if not difference:edges.append(B[j])
+                    j+=1
+                else:
+                    v,x=A[i];y=B[j][1]
+                    edges.append((v,self.binary(x,y,difference)));i+=1;j+=1
+            result=self.node(level,edges)
         self.storage.retain(getsizeof(key)+3*self.storage.pointer)
         memo[key]=result
         return result
@@ -159,6 +248,39 @@ class _Diagram:
             if any(self.nodes[u][0]!=level for u in key):raise RuntimeError("SYMBOLIC_NODE_LEVEL")
             child=self.multiunion(self.nodes[u][1].child for u in key)
             result=self.node(level,_FullCylinder(len(self.rows[level]),child))
+            self.storage.retain(getsizeof(key)+3*self.storage.pointer)
+            self.multiunions[key]=result
+            return result
+        operands=tuple(self.nodes[u] for u in key)
+        if any(lev!=level for lev,_ in operands):raise RuntimeError("SYMBOLIC_NODE_LEVEL")
+        run_count=sum(_edge_work(edges) for _,edges in operands)
+        expanded=sum(len(edges) for _,edges in operands)
+        if 2*run_count*(1+(2*run_count).bit_length())<expanded:
+            # A value interval has the same active suffix set between
+            # consecutive endpoints. Keep multiplicity to remove only
+            # the departing occurrence of a shared child.
+            self.storage.fits(2*run_count*(self.storage.tuple_bytes(3)+3*getsizeof(0)+self.storage.pointer))
+            events=[]
+            for _,edges in operands:
+                for a,b,c in _runs(edges):
+                    self.check();self.add(2)
+                    events.append((a,c,1));events.append((b,c,-1))
+            self.add(len(events)*len(events).bit_length())
+            events.sort()
+            active={};out=[];before=events[0][0];i=0
+            while i<len(events):
+                self.check();v=events[i][0]
+                if v>before and active:
+                    self.add(len(active))
+                    _append_run(out,before,v,self.multiunion(active))
+                while i<len(events) and events[i][0]==v:
+                    _,c,delta=events[i];i+=1;self.add()
+                    n=active.get(c,0)+delta
+                    if n:active[c]=n
+                    else:active.pop(c,None)
+                before=v
+            if active:raise RuntimeError("SYMBOLIC_INTERVAL_EVENTS")
+            result=self.node(level,_RunEdges(out))
             self.storage.retain(getsizeof(key)+3*self.storage.pointer)
             self.multiunions[key]=result
             return result
@@ -270,6 +392,9 @@ class _Diagram:
                 if not 0<=v<edges.width:return False
                 node=edges.child
                 continue
+            if isinstance(edges,_RunEdges):
+                self.add(max(1,len(edges.runs).bit_length()))
+                node=edges.at(v);continue
             for x,c in edges:
                 self.add()
                 if x==v:node=c;break
@@ -356,8 +481,9 @@ class _Diagram:
         remap={0:0,1:1};nodes=[None,None];counts=[0,1];uniform=[0,0]
         for u in sorted(reachable):
             check();level,edges=self.nodes[u]
-            self.add(2 if isinstance(edges,_FullCylinder) else 1+len(edges))
+            self.add(1+_edge_work(edges))
             mapped=(_FullCylinder(edges.width,remap[edges.child]) if isinstance(edges,_FullCylinder)
+                    else _RunEdges((a,b,remap[c]) for a,b,c in edges.runs) if isinstance(edges,_RunEdges)
                     else tuple((v,remap[c]) for v,c in edges))
             key=level,mapped
             self.storage.retain(getsizeof(key)+_edge_bytes(key[1])
@@ -556,6 +682,7 @@ def compile_symbolic_joined_layers(rows,moves,storage):
                    symbolic_gc_runs=d.gc_runs,symbolic_gc_reclaimed_nodes=d.gc_reclaimed_nodes,
                    symbolic_gc_reclaimed_cache_entries=d.gc_reclaimed_cache_entries,
                    symbolic_full_cylinders=sum(isinstance(row[1],_FullCylinder) for row in d.nodes if row is not None),
+                   symbolic_run_nodes=sum(isinstance(row[1],_RunEdges) for row in d.nodes if row is not None),
                    symbolic_image_calls=d.apply_calls,symbolic_image_cache_hits=d.image_cache_hits,
                    symbolic_union_entries=len(d.unions),symbolic_multiunion_entries=len(d.multiunions),
                    symbolic_difference_entries=len(d.diffs),symbolic_image_entries=len(d.images),
@@ -573,7 +700,7 @@ def compile_symbolic_joined_layers(rows,moves,storage):
         if d.work+projection.reads+len(d.nodes)-2<direct:
             d.limit=direct-projection.reads-1
             d.add(len(d.nodes)-2)
-            compact_cap=2*sum(2 if isinstance(row[1],_FullCylinder) else 1+len(row[1])
+            compact_cap=2*sum(1+_edge_work(row[1])
                               for row in d.nodes if row is not None)
             if d.work+projection.reads+compact_cap<direct:
                 try:layers=d.compact(layers)

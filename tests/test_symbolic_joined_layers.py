@@ -286,3 +286,54 @@ def test_large_implicit_full_cylinder_product():
     assert isinstance(d.nodes[u][1],_FullCylinder)
     assert d.contains(v,(n-1,n-1,n-1,n//4-1))
     assert not d.contains(v,(n-1,n-1,n-1,n//4))
+
+
+def test_partial_interval_diagram_arbitrary_run_union_diff_image_and_compaction():
+    from multigpubfs.symbolic_joined_layers import _RunEdges
+    rng=Random(151)
+    for _ in range(50):
+        n=rng.randrange(12,50);rows=[range(n),range(4)]
+        moves=((tuple(rng.randrange(n) for _ in range(n)),(1,1,3,2)),)
+        d=_Diagram(rows,moves,ProofStorage(None));d.limit=float("inf")
+        sets=[]
+        for _ in range(4):
+            endpoints=sorted(rng.sample(range(n),4))
+            sets.append({(v,c) for a,b,c in ((endpoints[0],endpoints[1],1),(endpoints[2],endpoints[3],2))
+                         for v in range(a,b)})
+        roots=[d.from_states(s) for s in sets]
+        for i in range(1,4):
+            u=d.binary(roots[0],roots[i]);v=d.binary(roots[0],roots[i],True)
+            assert set(d.iter_states(u))==sets[0]|sets[i]
+            assert (set(d.iter_states(v)) if v else set())==sets[0]-sets[i]
+        total=d.multiunion(roots)
+        assert total==d.from_states(set.union(*sets))
+        assert set(d.iter_states(total))==set.union(*sets)
+        im=d.image(total,d.label_actions[0])
+        expected={tuple(m[v] for m,v in zip(moves[0],s)) for s in set.union(*sets)}
+        assert set(d.iter_states(im))==expected
+        for s in product(range(n),range(4)):assert d.contains(im,s)==(s in expected)
+        mapped=d.compact([total,im])
+        assert set(d.iter_states(mapped[0]))==set.union(*sets)
+        assert set(d.iter_states(mapped[1]))==expected
+
+
+def test_large_interval_valued_multisuffix_nodes():
+    from multigpubfs.symbolic_joined_layers import _RunEdges
+    n=10000;rows=[range(n)]*4
+    moves=(tuple(tuple((i+7)%n for i in range(n)) for _ in rows),)
+    d=_Diagram(rows,moves,ProofStorage(None));d.limit=float("inf")
+    def rectangle(lo,hi):
+        child=1
+        for level in range(3,-1,-1):child=d.node(level,((v,child) for v in range(lo,hi)))
+        return child
+    a=rectangle(0,n//2);b=rectangle(n//4,3*n//4);c=rectangle(n//2,n)
+    assert isinstance(d.nodes[a][1],_RunEdges)
+    d.work=0
+    u=d.binary(a,b);v=d.binary(a,b,True);w=d.multiunion((a,b,c))
+    assert d.counts[u]==2*(n//2)**4-(n//4)**4
+    assert d.counts[v]==(n//2)**4-(n//4)**4
+    assert d.counts[w]==3*(n//2)**4-2*(n//4)**4
+    assert d.work<n # actual run work, not expanded local edges
+    assert d.contains(w,(n-1,)*4) and not d.contains(w,(0,n-1,0,0))
+    mapped=d.compact((u,v,w))
+    assert d.counts[mapped[-1]]==3*(n//2)**4-2*(n//4)**4
