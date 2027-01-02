@@ -1496,6 +1496,8 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
     receipt=getattr(product,"binary_hull_receipt",None)
     if receipt is not None:report["binary_permutation_hull"]=receipt
+    receipt=getattr(product,"regular_abelian_projected_receipt",None)
+    if receipt is not None:report["regular_abelian_projected_path"]=receipt
     counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
                      "analytic_rectangular_word_window","analytic_component_quotient_window","analytic_symbolic_product_window",
                      "analytic_reversible_tuple_stabilizer_window")
@@ -1596,6 +1598,16 @@ def _write_product_window(product, targets, check, report, writer):
             report["completed_through_length"] = length
         return
 
+    exact_lengths=None
+    if getattr(product,"regular_abelian_projected_receipt",None) is not None:
+        from .independent_window_counts import count_independent_product_windows
+        result=count_independent_product_windows(product,targets,report["max_length"],check)
+        if result is not None:
+            hist,work=result
+            exact_lengths={d:hist[d] for d in range(report["d_min"],report["max_length"]+1)}
+            report.update(exact_window_word_count=sum(exact_lengths.values()),
+                          commuting_window_lengths=[dict(length=d,count=v) for d,v in exact_lengths.items()],
+                          independent_window_count_work=work)
     @lru_cache(maxsize=16)
     def reverse_distances(component, target):
         return product.window_reverse_distances(component, target, check)
@@ -1604,6 +1616,11 @@ def _write_product_window(product, targets, check, report, writer):
     period = 1 if None in product.moves_by_label else 0
     for length in range(report["d_min"], report["max_length"] + 1):
         check()
+        if exact_lengths is not None:
+            if not exact_lengths[length]:
+                report["completed_through_length"]=length
+                continue
+            writer.require_space(length)
         for distance, index, _, target in targets:
             if distance > length:
                 break
@@ -1622,6 +1639,8 @@ def _write_product_window(product, targets, check, report, writer):
             tables = tuple(table for table, _ in prepared)
             _write_product_words(product, initial, tables, distance, index, length, check, writer.add)
         writer.flush()
+        if exact_lengths is not None and writer.counts[length]!=exact_lengths[length]:
+            raise RuntimeError("INDEPENDENT_WINDOW_OUTPUT_COUNT")
         report["completed_through_length"] = length
 
 

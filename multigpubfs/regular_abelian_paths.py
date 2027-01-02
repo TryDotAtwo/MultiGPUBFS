@@ -109,6 +109,73 @@ def _count_windows(targets,orders,aliases,loops,maximum,storage,domain):
     return tuple(hist),work
 
 
+@dataclass(frozen=True)
+class RegularAbelianProjectedPath:
+    chart:object
+    plan:object
+    projected:dict
+    regular_abelian_projected_receipt:dict
+
+    def __getattr__(self,name):return getattr(self.plan,name)
+
+    def _targets(self,targets,check):
+        for idx,physical in targets:
+            check()
+            local=self.projected.get((idx,tuple(physical)))
+            if local is not None:yield idx,local
+
+    def nearest(self,targets,check):
+        targets=tuple(targets)
+        witness=self.plan.nearest(self._targets(targets,check),check)
+        if witness is None:return None
+        d,i,compact,word=witness
+        physical=dict(targets)[i]
+        if self.projected[i,tuple(physical)]!=compact:
+            raise RuntimeError("REGULAR_ABELIAN_PROJECTED_PATH_TARGET")
+        return d,i,physical,word
+
+    def path_targets(self,targets,check):
+        targets=tuple(targets);physical=dict(targets)
+        for d,i,compact,local in self.plan.path_targets(self._targets(targets,check),check):
+            if self.projected[i,tuple(physical[i])]!=compact:
+                raise RuntimeError("REGULAR_ABELIAN_PROJECTED_PATH_TARGET")
+            yield d,i,physical[i],local
+
+
+def _projected_paths(chart,aliases,identity_labels,eligible,storage,subgroup,acquired,orders):
+    check=storage.check;r=chart.width
+    label_count=sum(map(len,aliases))+len(identity_labels)
+    if set(identity_labels).union(*(set(ids) for ids in aliases))!=set(range(label_count)):
+        raise RuntimeError("REGULAR_ABELIAN_LABEL_PARTITION")
+    # All aliases, including identity, retain their original labels.
+    lowering=label_count*(r+1)**2
+    direct=subgroup*label_count*len(chart.rows)
+    if acquired+lowering>=direct:return None
+    storage.fits(label_count*storage.pointer)
+    vectors=[(0,)*r]*label_count
+    for v,ids in zip(chart.vectors,aliases,strict=True):
+        check()
+        for i in ids:vectors[i]=v
+    graph=chart.graph(vectors,storage)
+    if graph is None:return None
+    from .cyclic_module_translation import CyclicModuleTranslationLayers
+    from .additive_translation_product import AdditiveTranslationProductLayers
+    plan=CyclicModuleTranslationLayers.compile(graph,check=check)
+    if plan is None:plan=AdditiveTranslationProductLayers.compile(graph,check=check,paths=True)
+    if plan is None:return None
+    if plan.domain!=subgroup:raise RuntimeError("REGULAR_ABELIAN_PROJECTED_COUNT")
+    projected={}
+    for idx,physical,local in eligible:
+        check();storage.retain(storage.tuple_bytes(r+1)+r*getsizeof(chart.modulus)+5*storage.pointer)
+        projected[idx,tuple(physical)]=chart.encode(local)
+    facts=dict(method="regular_abelian_projected_path",modulus=chart.modulus,
+               factor_digit_orders=[list(ds) for ds in chart.moduli],generator_orders=orders,
+               subgroup_cardinality=subgroup,verified_local_label_cells=chart.verified,
+               compact_backend=plan.backend,precompact_candidate_geometry=acquired+lowering,
+               explicit_joined_map_reads=direct)
+    return RegularAbelianProjectedPath(chart,plan,projected,facts)
+
+
 @optional_proof
 def compile_regular_abelian_factor_paths(rows,moves,labels,aliases,identity_labels,eligible,storage,*,extra=None):
     check=storage.check
@@ -122,16 +189,23 @@ def compile_regular_abelian_factor_paths(rows,moves,labels,aliases,identity_labe
         if order==1:return None
         orders.append(order)
     domain=prod(orders)
-    if domain>prod(map(len,rows)):return None
-    storage.fits(r*g*(storage.pointer+getsizeof(q)))
+    ambient=min(domain,prod(map(len,rows)))
+    direct=ambient*g*len(rows)
+    if chart.work>=direct:return None
+    storage.fits((r*g+r*r+g*g)*(storage.pointer+getsizeof(q)))
     matrix=tuple(v[i] for i in range(r) for v in vectors)
-    remaining=r*g*(r+g)
+    allowance=min(direct-chart.work,r*g*(r+g))
+    remaining=allowance
     def tick():
         nonlocal remaining
         check();remaining-=max(r,g)
         if remaining<=0:raise ProofUnavailable("REGULAR_ABELIAN_PATH_ELIMINATION_WORK")
     _,diag,U,_,V=_modular_reduce(matrix,r,q,tick,columns=g,transform=True,column_transform=True)
-    if prod(q//gcd(q,d) for d in diag)!=domain:return None
+    subgroup=prod(q//gcd(q,d) for d in diag)
+    acquired=chart.work+allowance-remaining
+    if acquired>=subgroup*g*len(rows):return None
+    if subgroup!=domain:
+        return _projected_paths(chart,aliases,identity_labels,eligible,storage,subgroup,acquired,orders)
     best=None;targets=[]
     for idx,physical,local in eligible:
         check();target=chart.encode(local)[:-1];coeff=_solve(q,diag,U,V,target,check)

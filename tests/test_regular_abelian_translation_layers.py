@@ -152,3 +152,86 @@ def test_public_regular_abelian_path_large_exact_count(tmp_path):
     assert window.report["d_min"]==10 and window.report["exact_window_word_count"]==3628800
     assert window.report["commuting_window_lengths"]==[{"length":10,"count":3628800},{"length":11,"count":0}]
     assert window.report["status"]=="INCOMPLETE" and len(list(window.iter_paths()))==1
+
+
+def test_dependent_shared_paths_preserve_labels_and_complete_windows(tmp_path):
+    from multigpubfs.commuting_nearest import compile_commuting_nearest
+    from multigpubfs.commuting_window import compile_commuting_window
+    base=dense_multiplicative_graph(7)
+    q=31;n=base.state_elements;raw=base._data["action"]["generators"]
+    moves=[(v["matrix"],q) for v in raw]
+    for v in raw:
+        a=v["matrix"];b=[0]*(n*n)
+        for i in range(n):b[i*n+i]=a[i*n+i]**2%q
+        moves.append((b,q))
+    moves += [moves[0],([int(i==j) for i in range(n) for j in range(n)],q)]
+    g=GraphDefinition.matrix(n,1,moves,base.start)
+    target=tuple(g.successor(g.start,n))
+    other=tuple(g.successor(g.start,1))
+    targets=[(2,target),(7,other),(9,(0,)*n)]
+    nearest=compile_commuting_nearest(g,targets)
+    assert nearest is not None
+    assert nearest.regular_abelian_projected_receipt["subgroup_cardinality"]==5**n
+    d,i,t,w=nearest.nearest(targets,lambda:None)
+    assert (d,i,t,tuple(w))==(1,2,target,(n,))
+    window=compile_commuting_window(g,targets,1)
+    assert window is not None
+    assert window.regular_abelian_projected_receipt["subgroup_cardinality"]==5**n
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.solve(g,targets=[target,other,(0,)*n],goal_mode="window",extra_steps=1)
+    expected=[]
+    for length in (1,2):
+        for word in product(range(g.generator_count),repeat=length):
+            state=g.start
+            for label in word:state=g.successor(state,label)
+            if tuple(state) in (target,other):expected.append(tuple(word))
+    actual=[tuple(p["generator_ids"]) for p in r.iter_paths()]
+    assert Counter(actual)==Counter(expected)
+    assert r.report["regular_abelian_projected_path"]["subgroup_cardinality"]==5**n
+    assert r.report["exact_window_word_count"]==len(expected)
+    assert r.report["status"]=="COMPLETE"
+
+
+def test_projected_dependent_large_exact_count_and_distant_target(tmp_path):
+    from math import factorial
+    base=dense_multiplicative_graph(20)
+    q=31;n=base.state_elements;raw=base._data["action"]["generators"]
+    moves=[(v["matrix"],q) for v in raw]
+    for v in raw:
+        a=v["matrix"];b=[0]*(n*n)
+        for i in range(n):b[i*n+i]=a[i*n+i]**2%q
+        moves.append((b,q))
+    g=GraphDefinition.matrix(n,1,moves,base.start);target=g.start;distant=g.start
+    for i in range(n):
+        distant=g.successor(distant,i+n)
+        if i<10:target=g.successor(target,i+n)
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.solve(g,targets=[target,distant],goal_mode="window",extra_steps=1,max_paths=1)
+    assert r.report["regular_abelian_projected_path"]["subgroup_cardinality"]==5**n
+    assert r.report["d_min"]==10
+    assert r.report["commuting_window_lengths"]==[
+        {"length":10,"count":factorial(10)},
+        {"length":11,"count":10*factorial(11)//2}]
+    assert r.report["exact_window_word_count"]==factorial(10)+10*factorial(11)//2
+    assert r.report["status"]=="INCOMPLETE" and len(list(r.iter_paths()))==1
+
+
+def test_generic_independent_word_count_arbitrary_directed_factors():
+    from multigpubfs.independent_window_counts import count_independent_product_windows
+    class Plan:
+        domain=6**4
+        moves_by_label=((0,0),(0,0),(1,0),(2,1),(3,1),None)
+        def window_start(self):return (0,0,0,0)
+        def window_step(self,x,a):return (x+1)%6 if a==0 else min(x+1,5)
+    targets=[(2,3,(),(1,1,0,0)),(1,5,(),(0,0,0,1)),(0,7,(),(0,0,0,0))]
+    hist,work=count_independent_product_windows(Plan(),targets,4,lambda:None)
+    oracle=[0]*5
+    for n in range(5):
+        for word in product(range(6),repeat=n):
+            x=[0]*4
+            for g in word:
+                m=Plan.moves_by_label[g]
+                if m is not None:
+                    axis,a=m;x[axis]=Plan().window_step(x[axis],a)
+            oracle[n]+=sum(tuple(x)==target[3] for target in targets)
+    assert tuple(oracle)==hist and work<Plan.domain*5*6
