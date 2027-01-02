@@ -7,19 +7,24 @@ is exact. No commutation or inverse assumption.
 from collections import defaultdict
 from sys import getsizeof
 from math import prod
-from .structural_storage import ProofUnavailable,ProofProgress
+from .structural_storage import ProofUnavailable,ProofStorageExceeded,ProofProgress
 
 
 class _Diagram:
     def __init__(self,rows,moves,storage):
         self.rows=rows;self.moves=moves;self.storage=storage
         self.width=len(rows);self.check=storage.check
-        self.nodes=[None,None];self.counts=[0,1];self.intern={}
+        self.nodes=[None,None];self.counts=[0,1];self.uniform=[0,0];self.intern={}
         self.unions={};self.multiunions={};self.diffs={};self.images={}
-        self.work=0;self.limit=sum(len(m) for a in moves for m in a)
+        self.work=0;self.limit=2*sum(len(m) for a in moves for m in a)
         # Suffix action interning shares exact equal future map programs.
         self.actions=[None];self.action_index={};self.label_actions=[]
         self.image_cache_hits=0;self.apply_calls=0;self.extend=None
+        self.identity_suffix=[True];self.constant_suffix=[True]
+        self.constant_images={};self.full_local_images={};self.identity_hits=0;self.constant_hits=0
+        self.cylinder_hits=0
+        self.gc_runs=0;self.gc_reclaimed_nodes=0;self.gc_reclaimed_cache_entries=0
+        self.allocated_nodes=0;self.current_nodes=0
         for move in moves:
             suffix=0
             for local in reversed(move):
@@ -28,8 +33,20 @@ class _Diagram:
                 j=self.action_index.get(key)
                 if j is None:
                     j=len(self.actions)
-                    storage.retain(getsizeof(key)+getsizeof(j)+4*storage.pointer)
+                    storage.retain(getsizeof(key)+getsizeof(j)+6*storage.pointer)
                     self.action_index[key]=j;self.actions.append(key)
+                    identity=self.identity_suffix[suffix];constant=self.constant_suffix[suffix]
+                    if identity or constant:
+                        # Only inspect a local map if a suffix property can
+                        # survive. Charge this additional concrete map scan.
+                        self.add(len(local));first=local[0]
+                        for i,v in enumerate(local):
+                            self.check()
+                            identity=identity and i==v
+                            constant=constant and v==first
+                            if not identity and not constant:break
+                    self.identity_suffix.append(identity)
+                    self.constant_suffix.append(constant)
                 suffix=j
             self.label_actions.append(suffix)
 
@@ -49,11 +66,15 @@ class _Diagram:
         key=level,edges
         j=self.intern.get(key)
         if j is not None:return j
-        count=sum(self.counts[c] for _,c in edges)
+        count=0;common=edges[0][1]
+        for _,c in edges:
+            count+=self.counts[c]
+            if c!=common:common=0
         j=len(self.nodes)
         self.storage.retain(getsizeof(key)+getsizeof(edges)+sum(map(getsizeof,edges))
-                            +getsizeof(count)+getsizeof(j)+5*self.storage.pointer)
-        self.nodes.append(key);self.counts.append(count);self.intern[key]=j
+                            +getsizeof(count)+getsizeof(j)+6*self.storage.pointer)
+        self.nodes.append(key);self.counts.append(count);self.uniform.append(common);self.intern[key]=j
+        self.allocated_nodes+=1;self.current_nodes+=1
         return j
 
     def binary(self,a,b,difference=False):
@@ -106,13 +127,57 @@ class _Diagram:
         self.multiunions[key]=result
         return result
 
+    def _constant_image(self,level,action):
+        if not action:return 1
+        saved=self.constant_images.get(action)
+        if saved is not None:return saved
+        self.check();self.add()
+        local,suffix=self.actions[action]
+        child=self._constant_image(level+1,suffix)
+        result=self.node(level,((local[0],child),))
+        self.storage.retain(3*self.storage.pointer)
+        self.constant_images[action]=result
+        return result
+
     def image(self,node,action):
         if node<2:return node
+        if self.identity_suffix[action]:
+            self.check();self.add();self.identity_hits+=1
+            return node
+        if self.constant_suffix[action]:
+            self.check();self.add();self.constant_hits+=1
+            return self._constant_image(self.nodes[node][0],action)
         key=node,action
         old=self.images.get(key)
         if old is not None:self.image_cache_hits+=1;return old
         self.check();self.add();self.apply_calls+=1
         level,edges=self.nodes[node];local,suffix=self.actions[action]
+        common=self.uniform[node]
+        if common:
+            # A cylinder A x S maps to local(A) x suffix(S). Apply
+            # the suffix exactly once, including noninjective images.
+            self.cylinder_hits+=1
+            z=self.image(common,suffix)
+            support=None
+            if len(edges)==len(local):
+                support=self.full_local_images.get(local)
+                if support is None:
+                    self.add(len(local))
+                    self.storage.fits(self.storage.tuple_bytes(len(local))+len(local)*4*self.storage.pointer)
+                    support=tuple(sorted(set(local)))
+                    self.storage.retain(getsizeof(support)+4*self.storage.pointer)
+                    self.full_local_images[local]=support
+                if len(support)==len(local) and z==common:
+                    result=node
+                else:result=self.node(level,((v,z) for v in support))
+            else:
+                self.add(len(edges))
+                self.storage.fits(self.storage.tuple_bytes(len(edges))+len(edges)*4*self.storage.pointer)
+                support=tuple(sorted({local[v] for v,_ in edges}))
+                result=self.node(level,((v,z) for v in support))
+            self.storage.retain(getsizeof(key)+3*self.storage.pointer)
+            self.images[key]=result
+            return result
         children=defaultdict(set)
         for v,c in edges:
             self.check();self.add()
@@ -173,10 +238,58 @@ class _Diagram:
             return None
         return visit(node)
 
+    def live_nodes(self):
+        return self.current_nodes
+
+    def reclaim(self,roots):
+        """Release only acquisition caches and nodes outside committed roots.
+
+        IDs are stable; parent IDs are strictly larger than every child.
+        Mark downward in one scan, then remove unmarked payloads. Do not
+        copy the live DAG while the host is under memory pressure.
+        """
+        check=self.check
+        caches=(self.unions,self.multiunions,self.diffs,self.images,self.constant_images,self.full_local_images)
+        entries=sum(map(len,caches))
+        self.add(entries)
+        for cache in caches:cache.clear()
+        self.storage.refresh()
+        self.storage.retain(getsizeof(bytearray())+len(self.nodes))
+        keep=bytearray(len(self.nodes))
+        keep[0]=keep[1]=1
+        for u in roots:
+            check();keep[u]=1
+        for u in range(len(self.nodes)-1,1,-1):
+            check();self.add()
+            row=self.nodes[u]
+            if row is None:
+                if keep[u]:raise RuntimeError("SYMBOLIC_DANGLING_ROOT")
+                continue
+            if keep[u]:
+                self.add(len(row[1]))
+                for _,v in row[1]:keep[v]=1
+        reclaimed=0
+        for u in range(len(self.nodes)-1,1,-1):
+            check();self.add()
+            row=self.nodes[u]
+            if row is not None and not keep[u]:
+                del self.intern[row]
+                self.nodes[u]=None;self.counts[u]=0;self.uniform[u]=0;reclaimed+=1
+        # Uncommitted tail IDs can be discarded outright. Interior holes
+        # remain reserved so no surviving reference can change meaning.
+        while len(self.nodes)>2 and self.nodes[-1] is None:
+            self.nodes.pop();self.counts.pop();self.uniform.pop()
+        del keep
+        self.current_nodes-=reclaimed
+        self.gc_runs+=1;self.gc_reclaimed_nodes+=reclaimed
+        self.gc_reclaimed_cache_entries+=entries
+        self.storage.refresh()
+        return bool(reclaimed or entries)
+
     def compact(self,layers):
         check=self.check
         reachable=set(layers);todo=list(layers)
-        self.storage.fits(len(self.nodes)*(3*self.storage.pointer+getsizeof(1)))
+        self.storage.fits(len(self.nodes)*(4*self.storage.pointer+getsizeof(1)))
         for u in todo:
             check();level,edges=self.nodes[u]
             self.add(1+len(edges))
@@ -184,16 +297,16 @@ class _Diagram:
                 if v>1 and v not in reachable:
                     reachable.add(v);todo.append(v)
         # Bottom-up IDs ensure every mapped child already exists.
-        remap={0:0,1:1};nodes=[None,None];counts=[0,1]
+        remap={0:0,1:1};nodes=[None,None];counts=[0,1];uniform=[0,0]
         for u in sorted(reachable):
             check();level,edges=self.nodes[u]
             self.add(1+len(edges))
             key=level,tuple((v,remap[c]) for v,c in edges)
             self.storage.retain(getsizeof(key)+getsizeof(key[1])+sum(map(getsizeof,key[1]))
-                                +getsizeof(self.counts[u])+4*self.storage.pointer)
-            remap[u]=len(nodes);nodes.append(key);counts.append(self.counts[u])
+                                +getsizeof(self.counts[u])+5*self.storage.pointer)
+            remap[u]=len(nodes);nodes.append(key);counts.append(self.counts[u]);uniform.append(remap[self.uniform[u]])
         roots=tuple(remap[u] for u in layers)
-        self.nodes=nodes;self.counts=counts
+        self.nodes=nodes;self.counts=counts;self.uniform=uniform;self.current_nodes=len(nodes)-2
         return roots
 
     def iter_states(self,node):
@@ -284,7 +397,7 @@ class SymbolicJoinedLayers:
         self.sizes=tuple(diagram.counts[u] for u in layers)
         self.domain=sum(self.sizes);self.cross_orbit=facts
         self.profile_distance_upper_bound=len(layers)-1
-        self.profile_count=len(diagram.nodes)-2
+        self.profile_count=diagram.live_nodes()
         self.enumerated_states=0
         self.component_count=len(diagram.rows)
         self.component_states=sum(map(len,diagram.rows))
@@ -316,7 +429,7 @@ class _SymbolicWalk:
                 check();first.add(tuple(m[0] for m in move))
         else:first=set(first_images)|{root}
         self.floor=len(first)*g*f
-        setup=d.limit+g*f
+        setup=d.work+g*f
         d.limit=setup+self.floor
         d.add(g*f)
         root_node=d.root();self.setup=setup+f
@@ -334,22 +447,36 @@ class _SymbolicWalk:
         return None if value is None else self.setup+max(
             max(self.floor,self.direct)-self.projection.reads,value)
 
+    def _attempt_step(self):
+        d=self.d;check=self.check;front=self.front
+        images=[];g=len(d.label_actions)
+        for i,action in enumerate(d.label_actions):
+            check();images.append(d.image(front,action));self.progress.advance(1,g-i-1)
+        following=d.binary(d.multiunion(images),self.visited,True)
+        if not following:
+            self.front=0
+            return False
+        # Commit both roots only after the union succeeds. A failed
+        # attempt retains the previous exact frontier and visited set.
+        visited=d.binary(self.visited,following)
+        self.front=following;self.visited=visited
+        self.layers.append(following)
+        self.peak=max(self.peak,d.counts[following]);self.storage.refresh()
+        return True
+
     def step(self):
         d=self.d;check=self.check;front=self.front
         if not front:return False
         check()
         self.direct+=d.counts[front]*self.unit
         d.limit=self.setup+max(max(self.floor,self.direct)-self.projection.reads,self.projection.floor)
-        images=[];g=len(d.label_actions)
-        for i,action in enumerate(d.label_actions):
-            check();images.append(d.image(front,action));self.progress.advance(1,g-i-1)
-        following=d.binary(d.multiunion(images),self.visited,True)
-        self.front=following
-        if not following:return False
-        self.visited=d.binary(self.visited,following)
-        self.layers.append(following)
-        self.peak=max(self.peak,d.counts[following]);self.storage.refresh()
-        return True
+        try:return self._attempt_step()
+        except ProofStorageExceeded:
+            # Once the exception frame is released, reclaim committed
+            # layer/visited roots. No repeated retry without new progress.
+            pass
+        if not d.reclaim((*self.layers,self.visited)):raise ProofStorageExceeded
+        return self._attempt_step()
 
 
 def compile_symbolic_joined_layers(rows,moves,storage):
@@ -366,7 +493,10 @@ def compile_symbolic_joined_layers(rows,moves,storage):
         if d.work+projection.reads>=direct:return None
         d.extend=None
         facts=dict(method="symbolic_product_frontier",domain=domain,
-                   symbolic_nodes=len(d.nodes)-2,symbolic_action_suffixes=len(d.actions)-1,
+                   symbolic_nodes=d.allocated_nodes,symbolic_action_suffixes=len(d.actions)-1,
+                   symbolic_identity_suffix_hits=d.identity_hits,symbolic_constant_suffix_hits=d.constant_hits,symbolic_cylinder_image_hits=d.cylinder_hits,
+                   symbolic_gc_runs=d.gc_runs,symbolic_gc_reclaimed_nodes=d.gc_reclaimed_nodes,
+                   symbolic_gc_reclaimed_cache_entries=d.gc_reclaimed_cache_entries,
                    symbolic_image_calls=d.apply_calls,symbolic_image_cache_hits=d.image_cache_hits,
                    symbolic_union_entries=len(d.unions),symbolic_multiunion_entries=len(d.multiunions),
                    symbolic_difference_entries=len(d.diffs),symbolic_image_entries=len(d.images),
@@ -374,8 +504,9 @@ def compile_symbolic_joined_layers(rows,moves,storage):
                    symbolic_projection_subsets=projection.subsets,
                    explicit_map_read_geometry=direct,peak_frontier=peak)
         # Retain no acquisition caches in the immutable result.
-        d.intern.clear();d.unions.clear();d.multiunions.clear();d.diffs.clear();d.images.clear()
+        d.intern.clear();d.unions.clear();d.multiunions.clear();d.diffs.clear();d.images.clear();d.constant_images.clear();d.full_local_images.clear()
         d.actions.clear();d.action_index.clear();d.label_actions.clear()
+        d.identity_suffix.clear();d.constant_suffix.clear()
         storage.refresh()
         # Every allocated node and edge is an upper bound for work of
         # the two compacting passes. Do not buy optional compaction
@@ -383,13 +514,13 @@ def compile_symbolic_joined_layers(rows,moves,storage):
         if d.work+projection.reads+len(d.nodes)-2<direct:
             d.limit=direct-projection.reads-1
             d.add(len(d.nodes)-2)
-            compact_cap=2*sum(1+len(d.nodes[u][1]) for u in range(2,len(d.nodes)))
+            compact_cap=2*sum(1+len(row[1]) for row in d.nodes if row is not None)
             if d.work+projection.reads+compact_cap<direct:
                 try:layers=d.compact(layers)
                 except (ProofUnavailable,MemoryError):pass
         d.moves=()
         if d.work+projection.reads>=direct:return None
-        facts.update(symbolic_retained_nodes=len(d.nodes)-2,
+        facts.update(symbolic_retained_nodes=d.live_nodes(),
                      accounted_candidate_geometry=d.work+projection.reads)
         return SymbolicJoinedLayers(d,tuple(layers),facts)
     except (ProofUnavailable,MemoryError,RecursionError):

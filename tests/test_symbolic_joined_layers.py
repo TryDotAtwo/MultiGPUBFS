@@ -123,3 +123,128 @@ def test_arbitrary_full_bfs_diagrams_against_explicit_oracle():
         assert [d.counts[u] for u in layers]==list(map(len,ref))
         roots=d.compact(layers)
         for u,layer in zip(roots,ref):assert set(d.iter_states(u))==layer
+
+
+def test_suffix_identity_and_constant_images_on_nonempty_arbitrary_sets():
+    rows=[tuple((i,) for i in range(n)) for n in (3,4,2)]
+    moves=(
+        ((1,2,0),(0,1,2,3),(0,1)),
+        ((1,1,1),(3,3,3,3),(1,1)),
+        ((0,1,2),(0,1,2,3),(0,1)),
+    )
+    d=_Diagram(rows,moves,ProofStorage(None));d.limit=float("inf")
+    states={(0,1,0),(1,1,1),(2,0,1),(2,3,1)}
+    root=d.from_states(states)
+    assert d.image(root,d.label_actions[2])==root
+    assert set(d.iter_states(d.image(root,d.label_actions[0])))=={((a+1)%3,b,c) for a,b,c in states}
+    r=d.image(root,d.label_actions[1])
+    assert d.counts[r]==1 and set(d.iter_states(r))=={(1,3,1)}
+    other=d.from_states({(0,0,0)})
+    assert d.image(other,d.label_actions[1])==r
+    assert d.image(0,d.label_actions[1])==0
+    assert d.identity_hits>0 and d.constant_hits==2
+
+
+def test_reclaim_keeps_committed_roots_and_clears_transient_references():
+    from itertools import product
+    rows=[tuple((i,) for i in range(n)) for n in (3,4,2)]
+    moves=(((1,2,0),(0,2,1,3),(1,0)),((2,2,2),(1,1,1,1),(0,0)))
+    d=_Diagram(rows,moves,ProofStorage(None));d.limit=float("inf")
+    a={(0,1,0),(0,2,1),(2,3,1)};b={(1,0,0),(1,1,0)}
+    u=d.from_states(a);v=d.from_states(b);union=d.binary(u,v)
+    dead=d.from_states(set(product(range(3),range(4),range(2))))
+    d.image(dead,d.label_actions[1])
+    before=d.live_nodes()
+    assert d.reclaim((u,v,union))
+    assert d.live_nodes()<before
+    assert set(d.iter_states(u))==a and set(d.iter_states(v))==b
+    assert set(d.iter_states(union))==a|b
+    for i,m in enumerate(moves):
+        assert set(d.iter_states(d.image(union,d.label_actions[i])))=={
+            tuple(t[x] for t,x in zip(m,s)) for s in a|b}
+    assert d.gc_reclaimed_nodes>0
+
+
+def test_storage_refusal_retries_exact_committed_bfs_layer():
+    from multigpubfs.symbolic_joined_layers import _SymbolicWalk
+    from multigpubfs.structural_storage import ProofStorageExceeded
+    rows,moves=_noncommuting_resets(16)
+    storage=ProofStorage(None);walk=_SymbolicWalk(rows,moves,storage)
+    while len(walk.layers)<7:assert walk.step()
+    saved=tuple(walk.layers);saved_direct=walk.direct
+    frontier_count=walk.d.counts[walk.front]
+    retain=storage.retain;calls=[0]
+    def fail_once(size):
+        calls[0]+=1
+        if calls[0]==10:raise ProofStorageExceeded
+        return retain(size)
+    storage.retain=fail_once
+    assert walk.step()
+    storage.retain=retain
+    assert tuple(walk.layers[:-1])==saved
+    assert walk.direct==saved_direct+frontier_count*walk.unit
+    assert walk.d.gc_runs==1
+    while walk.step():pass
+    assert tuple(walk.d.counts[u] for u in walk.layers)==_expected(16)
+
+
+def test_cartesian_cylinder_image_maps_suffix_once():
+    rows=[tuple((i,) for i in range(n)) for n in (8,3,2)]
+    moves=(((1,2,1,4,1,4,2,7),(1,2,0),(1,0)),)
+    d=_Diagram(rows,moves,ProofStorage(None));d.limit=float("inf")
+    states={(a,b,c) for a in range(8) for b,c in ((0,0),(2,1))}
+    root=d.from_states(states)
+    before=d.apply_calls
+    image=d.image(root,d.label_actions[0])
+    expect={tuple(m[v] for m,v in zip(moves[0],s)) for s in states}
+    assert set(d.iter_states(image))==expect
+    assert d.counts[image]==len(expect)
+    assert d.cylinder_hits>0 and d.apply_calls-before<8
+
+
+def test_live_object_budget_reclaims_dead_nodes_before_fallback():
+    """A simulated workspace ceiling, not a physical RSS experiment."""
+    from sys import getsizeof as sz
+    from multigpubfs.symbolic_joined_layers import _SymbolicWalk
+    from multigpubfs.structural_storage import ProofStorageExceeded
+    def footprint(d):
+        n=sum(sz(x) for x in (d.nodes,d.counts,d.intern,d.uniform))
+        n+=sum(sz(x)+sz(x[1])+sum(sz(e) for e in x[1])+sz(d.counts[i])
+               for i,x in enumerate(d.nodes) if x is not None)
+        for name in ("unions","multiunions","diffs","images","constant_images",
+                     "full_local_images","action_index"):
+            cat=getattr(d,name)
+            n+=sz(cat)+sum(sz(k)+sz(v) for k,v in cat.items())
+        return n
+    class Budget(ProofStorage):
+        def __init__(self,cap):
+            self.cap=cap;self.walk=None;super().__init__(None)
+        def refresh(self):
+            self.remaining=self.cap-(footprint(self.walk.d) if self.walk is not None else 0)
+    n=32
+    rows=[tuple((i,) for i in range(3))]+[((0,),(1,))]*n
+    moves=tuple(((1+g%2,)*3,)+tuple((1,0) if f==g else (0,1)
+                                      for f in range(n)) for g in range(n))
+    reference=_SymbolicWalk(rows,moves,ProofStorage(None));observed=[]
+    while reference.step():observed.append(footprint(reference.d))
+    cap=observed[len(observed)//2]
+    del reference
+    results=[]
+    for recover in (False,True):
+        storage=Budget(cap);walk=_SymbolicWalk(rows,moves,storage)
+        storage.walk=walk;storage.refresh()
+        if not recover:walk.d.reclaim=lambda roots:False
+        try:
+            while walk.step():pass
+        except ProofStorageExceeded:
+            assert not recover
+            results.append(False)
+        else:
+            assert recover
+            assert tuple(walk.d.counts[u] for u in walk.layers)==_expected(n)
+            assert walk.d.gc_reclaimed_nodes>0
+            results.append(True)
+        print("synthetic budget",cap,"recovery",recover,"layers",len(walk.layers),
+              "gc",walk.d.gc_runs,"reclaimed",walk.d.gc_reclaimed_nodes,
+              "retained",footprint(walk.d))
+    assert results==[False,True]
