@@ -1932,3 +1932,11 @@ packed root and stream the same exact future image/label-union proof
 from level zero. A proven full-image label on a full box rules out
 this particular all-length target exclusion. See
 `research/astra-frontier-retirement/packed-root-invariant-module.md`.
+
+The negotiated compact `matrix-rooted-synchrony` chart uses a stable
+partition of root-relative modular deviations (including a zero
+class), not equal physical roots. Actual labelled coefficient sums
+and displacements determine the partition; exact sparse transitions
+and the composed physical decoder use the same native packed ABI.
+The support-only and general module routes remain available. See
+`research/astra-frontier-retirement/root-relative-synchrony-chart.md`.

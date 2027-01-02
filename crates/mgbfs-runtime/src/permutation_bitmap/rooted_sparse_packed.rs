@@ -4,6 +4,8 @@ use mgbfs_core::graph_definition::GraphAction;
 use std::collections::{BTreeSet,VecDeque};
 use sha2::{Digest,Sha256};
 use std::io::{self,Write};
+use std::hash::{Hash,Hasher};
+use std::collections::hash_map::DefaultHasher;
 
 struct HashWriter(Sha256);
 impl Write for HashWriter {
@@ -27,7 +29,7 @@ fn streaming_digest(value:&serde_json::Value)->String {
     format!("{:x}",writer.0.finalize())
 }
 
-pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool,
+pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool,synchronize:bool,
     headroom:impl FnOnce()->Option<u64>)->Result<PackedAffine,&'static str>{
     let GraphAction::Matrix{rows,cols,generators}=&graph.action else{return Err("ROOTED_SPARSE_ACTION");};
     let (n,c)=(*rows as usize,*cols as usize);let width=graph.start.len();
@@ -37,9 +39,15 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
     if !(2..1<<31).contains(&q)||graph.start.iter().any(|&v|v<0||v>=i64::from(q)){return Err("ROOTED_SPARSE_CANONICAL");}
     let available=headroom();let limit=available.unwrap_or(LEGACY_PROGRAM_BYTES);
     let words=(n+63)/64;
+    let synchrony_scratch=if synchronize{
+        // Current/next partition, sorted hash rows, representative maps
+        // and one bucket, plus two simultaneous exact coefficient rows.
+        width as u128*(6*std::mem::size_of::<usize>()+std::mem::size_of::<u64>()+2*std::mem::size_of::<u32>()) as u128
+            +7*std::mem::size_of::<Vec<usize>>() as u128+8
+    }else{0};
     let minimum_scratch=n as u128*words as u128*8+width as u128*16+
-        generators.len() as u128*8*std::mem::size_of::<usize>() as u128;
-    let minimum_wire=(width as u128+generators.len() as u128)*4;
+        generators.len() as u128*8*std::mem::size_of::<usize>() as u128+synchrony_scratch;
+    let minimum_wire=(width as u128*(1+u128::from(synchronize))+generators.len() as u128)*4;
     if minimum_scratch+minimum_wire>u128::from(limit){return Err(HOST_STORAGE_REFUSAL);}
     let origin=graph.start.iter().map(|&v|v as u32).collect::<Vec<_>>();
     let mut deps=vec![vec![0u64;words];n];let mut variable=vec![false;width];
@@ -64,16 +72,56 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
             if !variable[dst]{variable[dst]=true;todo.push_back(dst);}
         }}
     }
-    let pivots=(0..width).filter(|&i|variable[i]).collect::<Vec<_>>();let r=pivots.len();
+    let mut pivots=(0..width).filter(|&i|variable[i]).collect::<Vec<_>>();
+    let mut classes=None;
+    if synchronize{
+        if pivots.is_empty(){return Err("ROOTED_SYNCHRONY_NO_REDUCTION");}
+        // Coarsest stable root-relative equality partition, with the
+        // distinguished zero coordinate. Monotone refinement by every
+        // actual label; hashes group only, equality always checked.
+        let mut map=vec![0usize;width];let mut count=0usize;
+        loop{let before=count;
+            for g in generators{
+                let sig=|i:usize|{let (row,col)=(i/c,i%c);let mut sums=vec![0u32;count+1];
+                    for j in 0..n{let block=map[j*c+col];if block!=0{sums[block]=addmul(sums[block],g.matrix[row*n+j].rem_euclid(i64::from(q)) as u32,1,q);}}
+                    (map[i],displacement(&g.matrix,i),sums)
+                };
+                let mut hashed=reserved::<(u64,usize)>(width)?;let mut representative=vec![width;width];
+                for i in 0..width{let v=sig(i);if v.0==0&&v.1==0&&v.2.iter().all(|&x|x==0){continue;}
+                    let mut h=DefaultHasher::new();v.hash(&mut h);hashed.push((h.finish(),i));}
+                hashed.sort_unstable();let mut lo=0;
+                while lo<hashed.len(){let hi=lo+hashed[lo..].partition_point(|x|x.0==hashed[lo].0);
+                    let mut reps=reserved::<usize>(hi-lo)?;
+                    for &(_,i)in &hashed[lo..hi]{let s=sig(i);let found=reps.iter().copied().find(|&j|sig(j)==s);
+                        let rep=if let Some(j)=found{j}else{reps.push(i);i};representative[i]=rep;}
+                    lo=hi;
+                }
+                let mut ids=vec![0usize;width];let mut next=reserved::<usize>(width)?;count=0;
+                for rep in representative{if rep==width{next.push(0);}else{if ids[rep]==0{count+=1;ids[rep]=count;}next.push(ids[rep]);}}
+                map=next;
+                if count>=pivots.len(){return Err("ROOTED_SYNCHRONY_NO_REDUCTION");}
+            }
+            if count==before{break;}
+        }
+        if count>=pivots.len(){return Err("ROOTED_SYNCHRONY_NO_REDUCTION");}
+        let mut reps=reserved::<usize>(count)?;let mut seen=vec![false;count+1];
+        for(i,&b)in map.iter().enumerate(){if b!=0&&!seen[b]{seen[b]=true;reps.push(i);}}
+        if reps.len()!=count{return Err("ROOTED_SYNCHRONY_SHAPE");}pivots=reps;classes=Some(map);
+    }
+    let r=pivots.len();
     let bits=32-(q-1).leading_zeros();let key_bytes=((r*bits as usize+7)/8).max(1);
-    let coefficient=|m:&[i64],i:usize,j:usize|{
-        let (dst,src)=(pivots[i],pivots[j]);
-        let v=if dst%c==src%c{m[dst/c*n+src/c].rem_euclid(i64::from(q)) as u32}else{0};
-        delta_coefficient(v,q,i==j)
+    let row_coefficients=|m:&[i64],i:usize,out:&mut [u32]|{
+        let dst=pivots[i];
+        if let Some(map)=classes.as_ref(){out.fill(0);let(row,col)=(dst/c,dst%c);
+            for j in 0..n{let b=map[j*c+col];if b!=0{out[b-1]=addmul(out[b-1],m[row*n+j].rem_euclid(i64::from(q)) as u32,1,q);}}
+            out[i]=delta_coefficient(out[i],q,true);
+        }else{for(j,&src)in pivots.iter().enumerate(){let v=if dst%c==src%c{m[dst/c*n+src/c].rem_euclid(i64::from(q)) as u32}else{0};
+            out[j]=delta_coefficient(v,q,i==j);}}
     };
-    let mut lengths=reserved::<(usize,usize)>(generators.len())?;let mut wire_words=width+r;
+    let mut coeff=reserved::<u32>(r)?;coeff.resize(r,0);
+    let mut lengths=reserved::<(usize,usize)>(generators.len())?;let mut wire_words=width+if synchronize{width}else{r};
     for g in generators {let mut changed=0;let mut nnz=0;
-        for i in 0..r{let k=(0..r).filter(|&j|coefficient(&g.matrix,i,j)!=0).count();
+        for i in 0..r{row_coefficients(&g.matrix,i,&mut coeff);let k=coeff.iter().filter(|&&v|v!=0).count();
             if k!=0||displacement(&g.matrix,pivots[i])!=0{changed+=1;nnz+=k;}}
         lengths.push((changed,nnz));
         wire_words=wire_words.checked_add(1+3*changed+2*nnz).ok_or("ROOTED_SPARSE_LIMIT")?;
@@ -81,15 +129,17 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
     let wire_bytes=wire_words.checked_mul(4).ok_or("ROOTED_SPARSE_LIMIT")?;
     let scratch=usize::try_from(minimum_scratch).map_err(|_|HOST_STORAGE_REFUSAL)?;
     if (wire_bytes+scratch) as u64>limit{return Err(HOST_STORAGE_REFUSAL);}
-    let mut wire=reserved::<u32>(wire_words)?;wire.extend_from_slice(&origin);wire.extend(pivots.iter().map(|&i|i as u32));
+    let mut wire=reserved::<u32>(wire_words)?;wire.extend_from_slice(&origin);
+    if let Some(map)=classes.as_ref(){wire.extend(map.iter().map(|&b|if b==0{r as u32}else{(b-1) as u32}));}
+    else{wire.extend(pivots.iter().map(|&i|i as u32));}
     let mut ranges=reserved::<(usize,usize)>(generators.len())?;
     for(g,&(changed,_))in generators.iter().zip(&lengths){
         let begin=wire.len();wire.push(changed as u32);
         for i in 0..r{let bias=displacement(&g.matrix,pivots[i]);
-            let count=(0..r).filter(|&j|coefficient(&g.matrix,i,j)!=0).count();
+            row_coefficients(&g.matrix,i,&mut coeff);let count=coeff.iter().filter(|&&v|v!=0).count();
             if bias==0&&count==0{continue;}
             wire.extend([i as u32,bias,count as u32]);
-            for j in 0..r{let v=coefficient(&g.matrix,i,j);if v!=0{wire.extend([j as u32,v]);}}
+            for(j,&v)in coeff.iter().enumerate(){if v!=0{wire.extend([j as u32,v]);}}
         }
         ranges.push((begin,wire.len()));
     }
@@ -99,8 +149,9 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
     if labels.is_empty(){labels.push(0);}
     let nnz=labels.iter().map(|&i|lengths[i].1).sum();
     let changed=labels.iter().map(|&i|lengths[i].0).sum();
+    let decode_nnz=classes.as_ref().map_or(r,|m|m.iter().filter(|&&b|b!=0).count());
     let full=ProgramShape{transition_rows:labels.len()*r,transition_nnz:nnz,changed_rows:changed,
-        generators:labels.len(),sparse_rows:false,outputs:width,decode_nnz:r,table_entries:0};
+        generators:labels.len(),sparse_rows:false,outputs:width,decode_nnz,table_entries:0};
     let shape=if sparse_requested{let sparse=ProgramShape{sparse_rows:true,..full};
         if sparse.bytes()?>=full.bytes()?{return Err("AFFINE_PACKED_SPARSE_ROWS_NOT_SMALLER");}sparse}else{full};
     let program_bytes=shape.bytes()?;
@@ -138,7 +189,8 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
     }
     out.decode_offsets.push(0);let mut at=0;
     for i in 0..width{out.decode_bias.push(origin[i]);
-        if pivots.get(at)==Some(&i){out.decode_columns.push(at as u32);out.decode_coefficients.push(1);at+=1;}
+        if let Some(map)=classes.as_ref(){if map[i]!=0{out.decode_columns.push((map[i]-1) as u32);out.decode_coefficients.push(1);}}
+        else if pivots.get(at)==Some(&i){out.decode_columns.push(at as u32);out.decode_coefficients.push(1);at+=1;}
         out.decode_offsets.push(out.decode_columns.len() as u64);out.table_offsets.push(0);out.table_lengths.push(0);
     }
     if out.program_bytes()?!=program_bytes{return Err("AFFINE_PACKED_PROGRAM_GEOMETRY");}
@@ -146,8 +198,8 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
     let mut hex=String::new();hex.try_reserve_exact(2*wire_bytes).map_err(|_|HOST_STORAGE_REFUSAL)?;
     use std::fmt::Write as _;
     for v in wire{for b in v.to_le_bytes(){write!(&mut hex,"{b:02x}").map_err(|_|"ROOTED_SPARSE_SHAPE")?;}}
-    out.receipt=serde_json::json!({"schema":2,"prime":q,"rank_digits":r,"digit_bits":bits,
-        "key_bytes":key_bytes,"original_elements":width,"adapter":"matrix-rooted-sparse",
+    out.receipt=serde_json::json!({"schema":if synchronize{3}else{2},"prime":q,"rank_digits":r,"digit_bits":bits,
+        "key_bytes":key_bytes,"original_elements":width,"adapter":if synchronize{"matrix-rooted-synchrony"}else{"matrix-rooted-sparse"},
         "original_generators":graph.generator_names,"packing":"le-bitstring-bytes-v1",
         "full_reachable_orbit_certified":false,"domain_kind":"closed-modular-box",
         "source_graph_digest":graph_digest,"rooted_program":hex});

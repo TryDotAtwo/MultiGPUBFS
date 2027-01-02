@@ -186,7 +186,7 @@ impl Device {
             decode_tables: upload(&host.tables, device, &mut arrays)?,
         };
         let status = Buffer::new(8, device)?;
-        if host.receipt["adapter"] == "matrix-residue" || host.receipt["adapter"]=="matrix-rooted-sparse" {
+        if host.receipt["adapter"] == "matrix-residue" || host.receipt["adapter"]=="matrix-rooted-sparse" || host.receipt["adapter"]=="matrix-rooted-synchrony" {
             let validate = functions
                 .residue
                 .ok_or("AFFINE_PACKED_RESIDUE_ABI_REQUIRED")?;

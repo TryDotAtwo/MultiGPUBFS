@@ -127,3 +127,85 @@ def test_product_coset_retirement_receipt_requires_compact_single_cover():
     assert execution_evidence(rooted,p) is not None
     rooted['segment_memory_by_rank'][0]['future_history']['cost']['stream_union_dense_labels']=3
     assert execution_evidence(rooted,p) is None
+
+
+def synchrony_graph(groups=3,copies=3,q=5,columns=1):
+    # Every physical row varies, but copies have different physical roots.
+    # Arbitrary labelled linear update uses different physical inputs in a
+    # class; only the rooted affine deviations agree.
+    r=groups*copies;n=r+1;root=[(i+2*j)%q for i in range(r) for j in range(columns)]+[1]*columns
+    moves=[]
+    for group in range(groups):
+        a=[int(i==j) for i in range(n) for j in range(n)]
+        for copy in range(copies):a[(group*copies+copy)*n+n-1]=1
+        moves.append((a,q))
+    if columns==1 and groups>1:
+        for group in range(groups):
+            a=[int(i==j) for i in range(n) for j in range(n)]
+            source=(group+1)%groups
+            for copy in range(copies):
+                row=group*copies+copy;src=source*copies+(copy+1)%copies
+                a[row*n+src]=1;a[row*n+n-1]=(1-root[src])%q
+            moves.append((a,q))
+    return GraphDefinition.matrix(n,columns,moves,root)
+
+
+def _decode_synchrony(proof):
+    from struct import unpack_from
+    raw=bytes.fromhex(proof['rooted_program']);at=0;r=proof['rank_digits'];w=proof['original_elements'];q=proof['prime']
+    def read():
+        nonlocal at
+        v=unpack_from('<I',raw,at)[0];at+=4;return v
+    root=[read() for _ in range(w)];mapping=[read() for _ in range(w)]
+    programs=[]
+    for _ in proof['original_generators']:
+        rows=[]
+        for _ in range(read()):
+            i,b,k=read(),read(),read();rows.append((i,b,[(read(),read()) for _ in range(k)]))
+        programs.append(rows)
+    assert at==len(raw)
+    def decode(z):return [(x+(z[b] if b<r else 0))%q for x,b in zip(root,mapping)]
+    def step(z,label):
+        out=list(z)
+        for i,b,terms in programs[label]:out[i]=(z[i]+b+sum(a*z[j] for j,a in terms))%q
+        return out
+    return decode,step,mapping
+
+
+def test_root_relative_synchrony_exact_label_actions_and_geometry():
+    from itertools import product
+    from multigpubfs.affine_packed import native_program_geometry
+    for q in range(2,8):
+        for columns in (1,2):
+            g=synchrony_graph(3,3,q,columns)
+            plain=compile_rooted_sparse_certificate(g)
+            p=compile_rooted_sparse_certificate(g,synchronize=True)
+            assert p['schema']==3 and p['rank_digits']==3 and p['rank_digits']<plain['rank_digits']
+            assert validate_certificate(p)
+            decode,step,mapping=_decode_synchrony(p)
+            assert decode([0]*3)==list(g.start)
+            assert len(set(mapping))==4
+            for z in product(range(q),repeat=3):
+                for label in range(g.generator_count):assert decode(step(z,label))==g.successor(decode(z),label)
+            shape=native_program_geometry(p,shared_output=True,allow_sparse_rows=True)
+            assert shape['decode_nnz']==9*columns
+            assert shape['native_program_bytes']<native_program_geometry(plain,shared_output=True,allow_sparse_rows=True)['native_program_bytes']
+    assert compile_rooted_sparse_certificate(translation_box(8),synchronize=True) is None
+
+
+def test_synchrony_wire_rejects_noncanonical_class_mapping():
+    from struct import pack_into
+    p=compile_rooted_sparse_certificate(synchrony_graph(),synchronize=True)
+    raw=bytearray.fromhex(p['rooted_program']);pack_into('<I',raw,p['original_elements']*4,1)
+    bad=deepcopy(p);bad['rooted_program']=raw.hex();bad['program_digest']=program_digest(bad)
+    assert not validate_certificate(bad)
+
+
+def test_synchrony_zero_class_cancellation():
+    g=GraphDefinition.matrix(4,1,[([1,0,0,1,0,1,0,1,0,0,1,0,0,0,0,1],5),
+        ([1,0,0,0,0,1,0,0,1,-1,1,1,0,0,0,1],5)],[0,1,2,1])
+    plain=compile_rooted_sparse_certificate(g);p=compile_rooted_sparse_certificate(g,synchronize=True)
+    assert plain['rank_digits']==3 and p['rank_digits']==1
+    decode,step,mapping=_decode_synchrony(p);assert mapping==[0,0,1,1]
+    for z in range(5):
+        for label in range(g.generator_count):assert decode(step([z],label))==g.successor(decode([z]),label)

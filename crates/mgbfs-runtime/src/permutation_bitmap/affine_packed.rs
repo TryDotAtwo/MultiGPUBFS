@@ -240,7 +240,7 @@ impl PackedAffine {
             Ok(value)
                 if matches!(
                     value.as_str(),
-                    "matrix" | "cyclic" | "permutation" | "matrix-structural" | "matrix-residue" | "matrix-rooted-sparse"
+                    "matrix" | "cyclic" | "permutation" | "matrix-structural" | "matrix-residue" | "matrix-rooted-sparse" | "matrix-rooted-synchrony"
                 ) =>
             {
                 Ok(Some(value))
@@ -295,8 +295,8 @@ impl PackedAffine {
     }
     fn compile_layout(graph:&GraphDefinitionV2, adapter:&str, reduce:bool,sparse_requested:bool,
         headroom:impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
-        if adapter=="matrix-rooted-sparse" {
-            return rooted_sparse::compile(graph,reduce,sparse_requested,headroom);
+        if adapter=="matrix-rooted-sparse"||adapter=="matrix-rooted-synchrony" {
+            return rooted_sparse::compile(graph,reduce,sparse_requested,adapter=="matrix-rooted-synchrony",headroom);
         }
         let coordinates = if adapter == "matrix-residue" {
             AffineCoordinates::residue_coordinates(graph, false, true)?
@@ -703,6 +703,43 @@ mod tests {
         }
         assert_eq!(PackedAffine::compile_layout(&graph,"matrix-residue",false,true,||None).err(),
             Some(HOST_STORAGE_UNVERIFIED));
+    }
+
+    #[test]
+    fn synchronized_rooted_codec_preserves_all_labelled_deviations(){
+        use std::collections::BTreeSet;
+        for q in 2u32..=7{for cols in [1usize,2]{
+            let groups=3usize;let copies=3usize;let r=groups*copies;let n=r+1;
+            let mut root=(0..r).flat_map(|i|(0..cols).map(move |j|((i+2*j)%q as usize) as i64)).collect::<Vec<_>>();root.extend(vec![1;cols]);
+            let mut generators=Vec::new();
+            for group in 0..groups{let mut matrix=(0..n*n).map(|i|i64::from(i/n==i%n)).collect::<Vec<_>>();
+                for copy in 0..copies{matrix[(group*copies+copy)*n+n-1]=1;}
+                generators.push(MatrixGeneratorV2{matrix,modulo:q});}
+            if cols==1{for group in 0..groups{let mut matrix=(0..n*n).map(|i|i64::from(i/n==i%n)).collect::<Vec<_>>();
+                for copy in 0..copies{let row=group*copies+copy;let src=((group+1)%groups)*copies+(copy+1)%copies;
+                    matrix[row*n+src]=1;matrix[row*n+n-1]=(1-root[src]).rem_euclid(i64::from(q));}
+                generators.push(MatrixGeneratorV2{matrix,modulo:q});}}
+            let graph=GraphDefinitionV2{schema:2,name:"root-relative synchronization".into(),start:root,
+                generator_names:(0..generators.len()).map(|i|i.to_string()).collect(),expected_max_unique_states:None,
+                action:GraphAction::Matrix{rows:n as u32,cols:cols as u32,generators}};
+            let plain=PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,true,||None).unwrap();
+            let sync=PackedAffine::compile_layout(&graph,"matrix-rooted-synchrony",false,true,||None).unwrap();
+            assert_eq!(sync.rank_digits,groups);assert_eq!(sync.receipt["schema"],3);assert!(sync.coordinates.is_none());
+            assert!(sync.program_bytes().unwrap()<plain.program_bytes().unwrap());assert_eq!(sync.decode_columns.len(),r*cols);
+            let mut decoded=BTreeSet::new();for mut index in 0..q.pow(groups as u32){let z=(0..groups).map(|_|{let v=index%q;index/=q;v}).collect::<Vec<_>>();
+                let key=sync.pack(&z).unwrap();let physical=program_decode(&sync,&key);assert!(decoded.insert(physical.clone()));
+                for label in 0..graph.generator_count(){let child=program_step(&sync,label,&key);assert_eq!(program_decode(&sync,&child),graph.successor(&physical,label).unwrap());}}
+            assert_eq!(program_decode(&sync,&sync.seed()),graph.start);
+        }}
+        let q=5;let graph=GraphDefinitionV2{schema:2,name:"zero class cancellation".into(),start:vec![0,1,2,1],
+            generator_names:vec!["shift".into(),"cancel".into()],expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:4,cols:1,generators:vec![
+                MatrixGeneratorV2{matrix:vec![1,0,0,1,0,1,0,1,0,0,1,0,0,0,0,1],modulo:q},
+                MatrixGeneratorV2{matrix:vec![1,0,0,0,0,1,0,0,1,-1,1,1,0,0,0,1],modulo:q}]}};
+        let plain=PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,false,||None).unwrap();let sync=PackedAffine::compile_layout(&graph,"matrix-rooted-synchrony",false,false,||None).unwrap();
+        assert_eq!(plain.rank_digits,3);assert_eq!(sync.rank_digits,1);assert_eq!(sync.decode_columns.len(),2);
+        for z in 0..q{let key=sync.pack(&[z]).unwrap();let x=program_decode(&sync,&key);assert_eq!(x[2],2);
+            for label in 0..graph.generator_count(){assert_eq!(program_decode(&sync,&program_step(&sync,label,&key)),graph.successor(&x,label).unwrap());}}
     }
 
     #[test]

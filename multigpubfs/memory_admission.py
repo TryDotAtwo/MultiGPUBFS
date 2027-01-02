@@ -14,7 +14,7 @@ from .host_memory import (
 )
 from .affine_packed import (
     PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI, PACKED_AFFINE_ARCHIVE_ABI,
-    PACKED_AFFINE_STRUCTURAL_ABI, PACKED_RESIDUE_ABI, PACKED_ROOTED_BOX_ABI, PACKED_ROOTED_SPARSE_ABI,
+    PACKED_AFFINE_STRUCTURAL_ABI, PACKED_RESIDUE_ABI, PACKED_ROOTED_BOX_ABI, PACKED_ROOTED_SPARSE_ABI, PACKED_ROOTED_SYNCHRONY_ABI,
     PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV, PACKED_SPARSE_ROWS_ENV, PackedAffineHashRecipe,
 )
 
@@ -2188,6 +2188,15 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
         if compact is not None:
             arms.append(compact)
             if stop_after_first and (not callable(stop_after_first) or stop_after_first(compact)):return tuple(arms)
+    if not dense_only and graph.action_kind=="matrix" and capabilities.get(PACKED_ROOTED_SYNCHRONY_ABI) is True:
+        status={}
+        sync=automatic_packed_affine_hash(graph,preset,capabilities,env,options,load_inventory,
+            adapter="matrix-rooted-synchrony",compact_allowed=compact_allowed,save_all_states=save_all_states,
+            diagnostics=status,deadline=deadline,semantic_cache=semantic_cache)
+        if diagnostics is not None:diagnostics[status.get("candidate","hash_affine_packed_matrix-rooted-synchrony")]=status
+        if sync is not None:
+            arms.append(sync)
+            if stop_after_first and (not callable(stop_after_first) or stop_after_first(sync)):return tuple(arms)
     matrix_key_limit = None
     for codec, compile_coordinates in (() if packed_only else (
         (CYCLIC_PHASE_COORDINATES, automatic_cyclic_phase),
@@ -2260,7 +2269,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
 
 
 def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inventory, *,
-                                  compact_allowed,save_all_states,diagnostics,deadline):
+                                  adapter,compact_allowed,save_all_states,diagnostics,deadline):
     from .affine_packed import (PACKED_SHARED_OUTPUT_ABI,PACKED_SPARSE_ROWS_ABI,
         PACKED_GENERATOR_REDUCTION_ABI,PACKED_SPARSE_ROWS_LAYOUT,packed_native_limits,
         native_program_geometry,canonical)
@@ -2274,15 +2283,16 @@ def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inv
     if (options or explicit_frontier_environment(env) or _explicit_dense_coordinate_action(env)
             or any(k in env for k in (DENSE_AFFINE_ENV,DENSE_AFFINE_LAYOUT_ENV,PACKED_AFFINE_ENV,PACKED_AFFINE_EXPECTED_ENV))
             or env.get("MGBFS_DENSE_PRODUCT_RANK")=="1"):return refuse("EXPLICIT_CONFIGURATION")
-    need=[PACKED_AFFINE_ABI,PACKED_AFFINE_OUTPUT_ABI,PACKED_RESIDUE_ABI,PACKED_ROOTED_SPARSE_ABI]
+    need=[PACKED_AFFINE_ABI,PACKED_AFFINE_OUTPUT_ABI,PACKED_RESIDUE_ABI,
+          PACKED_ROOTED_SYNCHRONY_ABI if adapter=="matrix-rooted-synchrony" else PACKED_ROOTED_SPARSE_ABI]
     if save_all_states:need.extend((PACKED_AFFINE_ARCHIVE_ABI,"graph_save_all_states_v1"))
     if not all(capabilities.get(k) is True for k in need):return refuse("AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE")
     if not bounded_hash_available(capabilities,env):return refuse("AFFINE_PACKED_REQUIRES_BATCH")
     try:
-        scope=active_scope();key=scope.key(graph,"matrix-rooted-sparse-v2",capabilities) if scope else None
+        scope=active_scope();key=scope.key(graph,adapter+"-compact",capabilities) if scope else None
         if key is not None and key in scope.values:proof=scope.values[key][0]
         else:
-            proof=compile_rooted_sparse_certificate(graph,deadline)
+            proof=compile_rooted_sparse_certificate(graph,deadline,synchronize=adapter=="matrix-rooted-synchrony")
             if proof is not None and key is not None:scope.values[key]=(proof,None)
         if proof is None:return refuse("NO_ROOTED_SPARSE_CERTIFICATE")
         key_limit,rank_limit,program_limit=packed_native_limits(capabilities)
@@ -2313,9 +2323,9 @@ def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inv
     wire=canonical(proof);arms=[];geometry={}
     for reduced,use_sparse,g in sorted(variants,key=lambda x:x[2]["native_generator_bytes"]):
         if g["native_generator_bytes"]>budget:continue
-        workers=WorkerPlan(affine_packed="matrix-rooted-sparse",affine_packed_expected=proof["program_digest"],
+        workers=WorkerPlan(affine_packed=adapter,affine_packed_expected=proof["program_digest"],
             affine_sparse_rows="1" if use_sparse else None,reduce_generators="1" if reduced else None)
-        recipe=PackedAffineHashRecipe("matrix-rooted-sparse",wire,save_all_states,reduced=reduced,sparse_rows=use_sparse)
+        recipe=PackedAffineHashRecipe(adapter,wire,save_all_states,reduced=reduced,sparse_rows=use_sparse)
         arms.append(TraversalArm(TraversalMemory("segmented24","batch","CERTIFIED_PACKED_ROOTED_SPARSE",opts,workers),preset,recipe=recipe))
         geometry[recipe.candidate]=g
     if not arms:return refuse("AFFINE_PACKED_PROGRAM_DEVICE_MEMORY")
@@ -2328,9 +2338,9 @@ def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inv
 def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load_inventory, *,
                                  adapter, compact_allowed=False, save_all_states=False,
                                  diagnostics=None, deadline=None, semantic_cache=None):
-    if adapter=="matrix-rooted-sparse":
+    if adapter in ("matrix-rooted-sparse","matrix-rooted-synchrony"):
         return _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inventory,
-            compact_allowed=compact_allowed,save_all_states=save_all_states,diagnostics=diagnostics,deadline=deadline)
+            adapter=adapter,compact_allowed=compact_allowed,save_all_states=save_all_states,diagnostics=diagnostics,deadline=deadline)
     def reject(reason, *, status="EXCLUDED", **details):
         if diagnostics is not None:
             diagnostics.update(status=status, reason=reason, **details)
@@ -3779,7 +3789,7 @@ class WorkerPlan:
     affine_binary: Literal["1"] | None = None
     affine_sparse: Literal["1"] | None = None
     affine_program: Literal["delta"] | None = None
-    affine_packed: Literal["matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue", "matrix-rooted-sparse"] | None = None
+    affine_packed: Literal["matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue", "matrix-rooted-sparse", "matrix-rooted-synchrony"] | None = None
     affine_packed_expected: str | None = None
     affine_sparse_rows: Literal["1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None

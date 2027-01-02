@@ -16,6 +16,7 @@ PACKED_SPARSE_ROWS_LAYOUT = "sparse-changed-delta-rows-v2"
 PACKED_RESIDUE_ABI = "segmented_affine_packed_residue_v1"
 PACKED_ROOTED_BOX_ABI = "segmented_affine_packed_rooted_box_v1"
 PACKED_ROOTED_SPARSE_ABI = "segmented_affine_packed_rooted_sparse_v2"
+PACKED_ROOTED_SYNCHRONY_ABI = "segmented_affine_packed_rooted_synchrony_v3"
 PACKED_AFFINE_PROGRAMS = {
     "matrix": "matrix-left-gx",
     "cyclic": "cyclic-complete-local-tables",
@@ -23,6 +24,7 @@ PACKED_AFFINE_PROGRAMS = {
     "matrix-structural": "matrix-structural",
     "matrix-residue": "matrix-residue",
     "matrix-rooted-sparse": "matrix-rooted-sparse",
+    "matrix-rooted-synchrony": "matrix-rooted-synchrony",
 }
 PACKED_AFFINE_ADAPTERS = tuple(PACKED_AFFINE_PROGRAMS)
 _PACKED_BASE_ARMS = frozenset(f"hash_affine_packed_{adapter}{suffix}{layout}" for adapter in PACKED_AFFINE_ADAPTERS
@@ -178,14 +180,14 @@ def native_program_geometry(proof, *, deadline=None, shared_output=False, reduce
             raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
 
     p, r, outputs = proof["prime"], proof["rank_digits"], proof["original_elements"]
-    if proof.get("schema")==2:
+    if proof.get("schema") in (2,3):
         from .rooted_sparse_packed import compact_shape
-        labels,nnz,changed,_=compact_shape(proof,reduced=reduced)
-        size,layout=_select_program_geometry(r,len(labels),outputs,nnz,changed,r,0,
+        labels,nnz,changed,_,decoder=compact_shape(proof,reduced=reduced,decode_nnz=True)
+        size,layout=_select_program_geometry(r,len(labels),outputs,nnz,changed,decoder,0,
             allow_sparse_rows=allow_sparse_rows)
         chunk=max(1,min(1024,(128*1024)//(outputs*8))) if shared_output else 1024
         result=dict(native_program_bytes=size,native_generator_bytes=size+outputs*8*chunk+8,
-                    transition_nnz=nnz,decode_nnz=r,table_entries=0,**layout)
+                    transition_nnz=nnz,decode_nnz=decoder,table_entries=0,**layout)
         if shared_output:result["output_chunk_rows"]=chunk
         if reduced:result["route_labels"]=labels
         return result
@@ -359,7 +361,7 @@ def validate_certificate(value, expected=None):
     try:
         matches = (expected is None or digest == expected) if isinstance(expected, str) else (
             expected is None or canonical(value) == canonical(expected))
-        if value.get("schema")==2:
+        if value.get("schema") in (2,3):
             from .rooted_sparse_packed import compact_shape
             compact_shape(value)
         actual_digest = program_digest(value)
@@ -413,7 +415,7 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
             and isinstance(rank.get("affine_packed_execution"),dict)
             and rank["affine_packed_execution"].get("route_labels") is not None for rank in ranks):
         try:
-            if expected.get("schema")==2:
+            if expected.get("schema") in (2,3):
                 from .rooted_sparse_packed import compact_shape
                 labels=compact_shape(expected,reduced=True)[0]
             else:labels = reduced_route_labels(expected["move_linear"],expected["move_deltas"])
@@ -428,7 +430,7 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
             and ("transition_layout" in rank["affine_packed_execution"] or "transition_rows" in rank["affine_packed_execution"]) for rank in ranks):
         try:
             r=expected["rank_digits"]
-            if expected.get("schema")==2:
+            if expected.get("schema") in (2,3):
                 from .rooted_sparse_packed import compact_shape
                 labels,nnz,changed,_=compact_shape(expected,reduced=expected_labels is not None)
                 g=len(labels)
@@ -489,7 +491,7 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
                                                       "positive-return-packed-translation-ring-v1",
                                                       "positive-return-packed-sparse-ring-v1") or
                     (certificate.get("model")=="positive-return-packed-sparse-ring-v1"
-                     and expected.get("schema")!=2) or
+                     and expected.get("schema") not in (2,3)) or
                     certificate.get("packed_program_digest")!=expected["program_digest"] or
                     type(retired) is not int or type(total) is not int or not 0<=retired<=total<1<<64):
                 return None
@@ -511,7 +513,7 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
             cost=image.get("cost")
             retired,total=image.get("retired_rows"),image.get("all_time_distinct_rows")
             if (not isinstance(cost,dict) or cost.get("model") not in ("packed-homogeneous-span-v1","packed-homogeneous-image-union-v1","packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1","packed-local-homogeneous-union-v1","packed-root-homogeneous-span-v1","packed-root-homogeneous-union-v1")
-                    or (cost.get("model") in ("packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1","packed-local-homogeneous-union-v1","packed-root-homogeneous-span-v1","packed-root-homogeneous-union-v1") and expected.get("schema")!=2)
+                    or (cost.get("model") in ("packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1","packed-local-homogeneous-union-v1","packed-root-homogeneous-span-v1","packed-root-homogeneous-union-v1") and expected.get("schema") not in (2,3))
                     or cost.get("packed_program_digest")!=expected["program_digest"]
                     or type(retired) is not int or type(total) is not int or not 0<=retired<=total<1<<64
                     or type(cost.get("image_retired_rows")) is not int or cost.get("image_retired_rows")!=retired):
@@ -615,7 +617,7 @@ def check_admission(admission, expected, *, reduced=None, sparse_rows=None):
     if plans and isinstance(plans[0],dict) and isinstance(plans[0].get("resident_state"),dict):
         route_labels = plans[0]["resident_state"].get("route_labels")
     if route_labels is not None or reduced is True:
-        if actual.get("schema")==2:
+        if actual.get("schema") in (2,3):
             from .rooted_sparse_packed import compact_shape
             labels=compact_shape(actual,reduced=True)[0]
         else:labels=reduced_route_labels(actual["move_linear"],actual["move_deltas"])
@@ -688,10 +690,12 @@ def request_digest(env, capabilities, *, archive=False, path=False):
     needed = [PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI]
     if adapter == "matrix-structural":
         needed.append(PACKED_AFFINE_STRUCTURAL_ABI)
-    if adapter in ("matrix-residue","matrix-rooted-sparse"):
+    if adapter in ("matrix-residue","matrix-rooted-sparse","matrix-rooted-synchrony"):
         needed.append(PACKED_RESIDUE_ABI)
     if adapter=="matrix-rooted-sparse":
         needed.append(PACKED_ROOTED_SPARSE_ABI)
+    if adapter=="matrix-rooted-synchrony":
+        needed.append(PACKED_ROOTED_SYNCHRONY_ABI)
     if archive:
         needed.extend((PACKED_AFFINE_ARCHIVE_ABI, "graph_save_all_states_v1"))
     if env.get("MGBFS_SEGMENT_REDUCE_GENERATORS")=="1":
