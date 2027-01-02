@@ -397,8 +397,9 @@ def compile_symbolic_joined_layers(rows,moves,storage):
 
 
 
-def symbolic_nearest(rows,moves,labels,eligible,storage):
+def _symbolic_nearest_forward(rows,moves,labels,eligible,storage,receipt):
     """Exact target stop and original-label preimage witness."""
+    walk=None;initial=1
     try:
         if not eligible:return (None,{"symbolic_target_method":"outside_local_catalogue"})
         eligible=tuple(sorted(eligible));check=storage.check;root=(0,)*len(rows)
@@ -414,6 +415,7 @@ def symbolic_nearest(rows,moves,labels,eligible,storage):
                     commuting_path_method="direct_local_target_neighbors",
                     symbolic_path_accounted_geometry=len(rows)*len(moves),
                     symbolic_path_explicit_forward_geometry=len(rows)*len(moves))
+        initial=len(set(images)|{root})
         walk=_SymbolicWalk(rows,moves,storage,first_images=images)
         del images
         d=walk.d;best=None
@@ -450,3 +452,48 @@ def symbolic_nearest(rows,moves,labels,eligible,storage):
                    symbolic_path_projection_reads=walk.projection.reads)
         return witness,facts
     except (ProofUnavailable,MemoryError,RecursionError):return None
+    finally:
+        receipt.update(witness_floor=initial,work=0)
+        if walk is not None:
+            receipt.update(witness_floor=max(initial,sum(walk.d.counts[u] for u in walk.layers),
+                                             walk.projection.gross_floor//walk.unit),
+                           work=walk.d.work+walk.projection.reads)
+
+
+def symbolic_nearest(rows,moves,labels,eligible,storage):
+    """Exact symbolic shortest path, with reversible exclusion fallback."""
+    receipt={}
+    result=_symbolic_nearest_forward(rows,moves,labels,eligible,storage,receipt)
+    if result is not None:return result
+    check=storage.check
+    if not eligible or not rows or not moves:return None
+    # Only after an actual forward proof refusal. A stabilizer chain
+    # cannot prove a directed shortest path; it may prove that every
+    # remaining target is unreachable without enumerating the graph.
+    from .factor_stabilizers import compile_tuple_orbit
+    from time import perf_counter
+    unit=len(rows)*len(moves)
+    input_lease=max(sum(len(r)*len(moves) for r in rows),
+                    sum(len(r)*len(r[0])*len({move[i] for move in moves})
+                        for i,r in enumerate(rows)))
+    ambient=prod(map(len,rows))
+    if input_lease>=ambient*unit:return None
+    storage.refresh();started=perf_counter();proof_receipt={}
+    proof=compile_tuple_orbit(rows,moves,storage,lease=input_lease,geometry_unit=unit,
+                              witness_floor=receipt.get("witness_floor",1),receipt=proof_receipt)
+    if proof is None:return None
+    sift_upper=len(eligible)*len(rows)*(len(rows)+1)//2
+    if receipt.get("work",0)+proof.work+sift_upper>=proof.cardinality*unit+input_lease:return None
+    for _,_,target in eligible:
+        check()
+        if proof.contains(target,check):return None
+    return None,dict(commuting_path_method="reversible_tuple_stabilizer_exclusion",
+                     tuple_stabilizer_cardinality=proof.cardinality,
+                     tuple_stabilizer_conditional_orbits=list(proof.conditional_orbit_sizes),
+                     tuple_stabilizer_work=proof.work,
+                     tuple_stabilizer_strong_generators=proof_receipt["strong_generators"],
+                     tuple_stabilizer_schreier_edges=proof_receipt["schreier_edges"],
+                     tuple_stabilizer_faithful_base_size=proof_receipt["faithful_base_size"],
+                     tuple_stabilizer_earlier_symbolic_work=receipt.get("work",0),
+                     tuple_stabilizer_excluded_targets=len(eligible),
+                     tuple_stabilizer_seconds=perf_counter()-started)

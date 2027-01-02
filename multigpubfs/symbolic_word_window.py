@@ -303,6 +303,10 @@ class SymbolicWordWindow:
                 word.append(label);stack.append(choices(child,left))
 
 
+class StabilizerWordWindow(SymbolicWordWindow):
+    backend="analytic_reversible_tuple_stabilizer_window"
+
+
 def _backward_single(w,roots,moves,aliases,target,storage):
     """Prove single-target minimum or exact absence without forward BFS.
 
@@ -324,7 +328,7 @@ def _backward_single(w,roots,moves,aliases,target,storage):
 
 def compile_symbolic_word_window(rows,moves,labels,aliases,identity_labels,eligible,facts,extra,storage):
     from .symbolic_joined_layers import symbolic_nearest
-    from .commuting_nearest import SymbolicNearest
+    from .commuting_nearest import SymbolicNearest, StabilizerNearest
     from .graph_definition import I64_MAX
     check=storage.check
     try:
@@ -372,8 +376,11 @@ def compile_symbolic_word_window(rows,moves,labels,aliases,identity_labels,eligi
             facts.update(commuting_path_method="symbolic_backward_weighted_nearest",
                          symbolic_backward_nearest_seconds=perf_counter()-started)
         else:return None
-        proof=SymbolicNearest(best,facts)
-        if best is None:return SymbolicWordWindow(proof,None,(),{},(),(),0,{})
+        cls=StabilizerNearest if info.get("commuting_path_method")=="reversible_tuple_stabilizer_exclusion" else SymbolicNearest
+        proof=cls(best,facts)
+        if best is None:
+            window_cls=StabilizerWordWindow if cls is StabilizerNearest else SymbolicWordWindow
+            return window_cls(proof,None,(),{},(),(),0,{})
         minimum=best[0];maximum=minimum+extra
         if maximum>I64_MAX:
             return SymbolicWordWindow(proof,None,(),{},(),(),None,{"commuting_window_length_range":False})

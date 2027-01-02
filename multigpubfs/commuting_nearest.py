@@ -42,6 +42,10 @@ class SymbolicNearest(CommutingNearest):
     backend="analytic_symbolic_product_path"
 
 
+class StabilizerNearest(CommutingNearest):
+    backend="analytic_reversible_tuple_stabilizer_path"
+
+
 class RectangularNearest(CommutingNearest):
     backend="analytic_rectangular_reverse_path"
 
@@ -490,7 +494,8 @@ def compile_commuting_nearest(graph,targets,check=None):
         result=symbolic_nearest(rows,moves,labels,eligible,storage)
         if result is None:return None
         best,info=result;facts.update(info,symbolic_path_prior_proposal_seconds=prior)
-        return SymbolicNearest(best,facts)
+        cls=StabilizerNearest if info.get("commuting_path_method")=="reversible_tuple_stabilizer_exclusion" else SymbolicNearest
+        return cls(best,facts)
     if schedule[0]=="symbolic":return symbolic()
     if schedule[0]=="rectangle":
         from .rectangle_nearest import rectangle_nearest

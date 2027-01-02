@@ -1379,12 +1379,13 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
     counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
-                     "analytic_rectangular_word_window","analytic_component_quotient_window","analytic_symbolic_product_window")
+                     "analytic_rectangular_word_window","analytic_component_quotient_window","analytic_symbolic_product_window",
+                     "analytic_reversible_tuple_stabilizer_window")
     if product.backend in ("analytic_marker_window", "analytic_reversal_window",*counted_windows):
         proof = product.proof
         witness=proof.nearest(targets, check)
         if witness is None:
-            report.update(status="UNREACHABLE",distance_backend=proof.backend)
+            report.update(proof.evidence(),status="UNREACHABLE",distance_backend=proof.backend)
             if product.backend in counted_windows:
                 report["exact_window_word_count"]=0
             return
@@ -1421,7 +1422,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
             writer.flush()
             report["completed_through_length"] = length
         return
-    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path"):
+    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path", "analytic_reversible_tuple_stabilizer_path"):
         report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])
