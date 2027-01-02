@@ -161,7 +161,7 @@ impl Device {
         }
         let mut arrays = Vec::new();
         let program = Program {
-            abi_version: 1,
+            abi_version: if host.sparse_rows{2}else{1},
             struct_bytes: 152,
             prime: host.coordinates.prime,
             rank: host.coordinates.basis.len() as u32,
@@ -170,7 +170,7 @@ impl Device {
             generators: host.route_generators(),
             output_elements: host.output_elements,
             transition_rows: host.transition_bias.len() as u64,
-            transition_nnz: host.transition_columns.len() as u64,
+            transition_nnz: host.transition_coefficients.len() as u64,
             decode_nnz: host.decode_columns.len() as u64,
             decode_table_values: host.tables.len() as u64,
             transition_row_offsets: upload(&host.transition_offsets, device, &mut arrays)?,
@@ -346,6 +346,10 @@ impl Device {
             "rolling_history_proof":self.rolling_history_proof,
             "original_generators":self.host.coordinates.move_linear.len(),
             "route_launches":self.route_launches.get()});
+        if self.host.sparse_rows {
+            result["transition_layout"]="sparse-changed-delta-rows-v2".into();
+            result["transition_rows"]=self.host.transition_bias.len().into();
+        }
         if let Some(labels)=&self.host.route_labels {result["route_labels"]=serde_json::json!(labels);}
         if self.host.key_bytes>24{result["route_payload"]="separate-exact-byte-soa-v1".into();result["route_payload_bytes"]=self.host.key_bytes.into();}
         result

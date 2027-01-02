@@ -1045,6 +1045,10 @@ fn admit(
             "program_bytes":packed.program_bytes().map_err(str::to_owned)?,
             "generator_bytes":packed.generator_bytes().map_err(str::to_owned)?,
         });
+        if packed.sparse_rows {
+            receipt["affine_packed_storage"]["transition_layout"]="sparse-changed-delta-rows-v2".into();
+            receipt["affine_packed_storage"]["transition_rows"]=packed.transition_bias.len().into();
+        }
         if packed.key_bytes>24{
             if rank_plans.iter().any(|p|p.queue_payload_bytes()!=packed.key_bytes as usize){
                 return Err("AFFINE_PACKED_WIDE_PAYLOAD_GEOMETRY".into());

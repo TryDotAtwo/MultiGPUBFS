@@ -2734,19 +2734,23 @@ bool affine_packed_prime(uint32_t p){
  return true;
 }
 bool affine_packed_shape(const MgbfsAffinePackedProgramV1& p){
- if(p.abi_version!=MGBFS_AFFINE_PACKED_ABI_V1||p.struct_bytes!=sizeof(p)||p.prime<2||
-    !p.generators||p.generators>=0x7fffffffU||!p.output_elements||
+ const bool sparse=p.abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2;
+ if((!sparse&&p.abi_version!=MGBFS_AFFINE_PACKED_ABI_V1)||p.struct_bytes!=sizeof(p)||p.prime<2||
+    !p.generators||p.generators>=0x7fffffffU||!p.output_elements||p.rank>256||
     p.digit_bits!=mgbfs_affine_packed_digit_bits(p.prime)||
     mgbfs_affine_packed_key_bytes(p.rank,p.digit_bits)!=p.packed_bytes||
-    p.transition_rows!=uint64_t(p.generators)*p.rank||
+    (sparse?p.transition_rows>uint64_t(p.generators)*p.rank:p.transition_rows!=uint64_t(p.generators)*p.rank)||
     p.transition_rows==UINT64_MAX||!p.transition_row_offsets||
     (p.transition_rows&&!p.transition_bias)||
-    (p.transition_nnz&&(!p.transition_columns||!p.transition_coefficients))||
+    ((p.transition_nnz||sparse&&p.transition_rows)&&!p.transition_columns)||
+    (p.transition_nnz&&!p.transition_coefficients)||
+    (sparse&&p.transition_nnz>UINT64_MAX-p.transition_rows)||
     !p.decode_row_offsets||!p.decode_bias||!p.decode_table_offsets||!p.decode_table_lengths||
     (p.decode_nnz&&(!p.decode_columns||!p.decode_coefficients))||
     (p.decode_table_values&&!p.decode_tables))return false;
- return affine_packed_bytes(p.transition_rows+1,sizeof(uint64_t))&&
+ return affine_packed_bytes(p.transition_rows+1+(sparse?uint64_t(p.generators)+1:0),sizeof(uint64_t))&&
   affine_packed_bytes(p.transition_rows,sizeof(uint32_t))&&
+  affine_packed_bytes(p.transition_nnz+(sparse?p.transition_rows:0),sizeof(uint32_t))&&
   affine_packed_bytes(p.transition_nnz,sizeof(uint32_t))&&
   affine_packed_bytes(uint64_t(p.output_elements)+1,sizeof(uint64_t))&&
   affine_packed_bytes(p.decode_nnz,sizeof(uint32_t))&&
@@ -2758,15 +2762,28 @@ uint32_t affine_packed_blocks(uint64_t count){
 __global__ void affine_packed_validate_program(MgbfsAffinePackedProgramV1 p,uint32_t* status){
  const uint64_t first=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
  const uint64_t step=uint64_t(blockDim.x)*gridDim.x;
+ const bool sparse=p.abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2;
+ const uint64_t* offsets=p.transition_row_offsets+(sparse?uint64_t(p.generators)+1:0);
+ const uint32_t* columns=(sparse&&p.transition_rows?p.transition_columns+p.transition_rows:p.transition_columns);
+ if(sparse)for(uint64_t g=first;g<p.generators;g+=step){
+  const uint64_t lo=p.transition_row_offsets[g],hi=p.transition_row_offsets[g+1];
+  if(lo>hi||hi>p.transition_rows||(!g&&lo)||(g+1==p.generators&&hi!=p.transition_rows)){
+   atomicOr(status,uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));continue;
+  }
+  for(uint64_t j=lo;j<hi;++j)
+   if(p.transition_columns[j]>=p.rank||(j>lo&&p.transition_columns[j-1]>=p.transition_columns[j]))
+    atomicOr(status,uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));
+ }
  for(uint64_t row=first;row<=p.transition_rows;row+=step){
-  const uint64_t offset=p.transition_row_offsets[row];
+  const uint64_t offset=offsets[row];
   if(offset>p.transition_nnz||(!row&&offset)||
      (row==p.transition_rows&&offset!=p.transition_nnz)||
-     (row<p.transition_rows&&(offset>p.transition_row_offsets[row+1]||p.transition_bias[row]>=p.prime)))
+     (row<p.transition_rows&&(offset>offsets[row+1]||p.transition_bias[row]>=p.prime||
+        (sparse&&offset==offsets[row+1]&&!p.transition_bias[row]))))
    atomicOr(status,uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));
  }
  for(uint64_t j=first;j<p.transition_nnz;j+=step)
-  if(p.transition_columns[j]>=p.rank||p.transition_coefficients[j]>=p.prime)
+  if(columns[j]>=p.rank||p.transition_coefficients[j]>=p.prime)
    atomicOr(status,uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));
  for(uint64_t row=first;row<=p.output_elements;row+=step){
   const uint64_t offset=p.decode_row_offsets[row];
@@ -2824,6 +2841,7 @@ bool affine_packed_overlap(const void* a,size_t a_bytes,const void* b,size_t b_b
 
 extern "C" int mgbfs_segmented_affine_packed_abi_v1(void){return MGBFS_AFFINE_PACKED_ABI_V1;}
 extern "C" int mgbfs_segmented_affine_packed_output_abi_v1(void){return MGBFS_AFFINE_PACKED_ABI_V1;}
+extern "C" int mgbfs_segmented_affine_packed_sparse_rows_v2(void){return MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2;}
 
 extern "C" int mgbfs_segmented_affine_packed_validate_v1(MgbfsAffinePackedProgramV1 program,
  uint32_t* status,void* opaque_stream){
@@ -2840,7 +2858,8 @@ extern "C" int mgbfs_segmented_affine_packed_validate_residue_v1(MgbfsAffinePack
  cudaError_t rc=cudaMemsetAsync(status,0,2*sizeof(uint32_t),stream);
  if(rc!=cudaSuccess)return int(rc);
  const uint64_t entries=std::max(std::max(program.transition_rows+1,program.transition_nnz),
-  std::max(uint64_t(program.output_elements)+1,program.decode_nnz));
+  std::max(std::max(uint64_t(program.output_elements)+1,program.decode_nnz),
+    program.abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2?uint64_t(program.generators):0));
  affine_packed_validate_program<<<affine_packed_blocks(entries),256,0,stream>>>(program,status);
  if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
  affine_packed_publish_program<<<1,1,0,stream>>>(status);

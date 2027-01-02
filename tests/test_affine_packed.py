@@ -1252,3 +1252,68 @@ def test_wide_packed_payload_uses_capability_and_exact_receipts():
     assert packed.execution_evidence(report,proof)
     report["segment_memory_by_rank"][1]["affine_packed_execution"]["route_payload_bytes"]=24
     assert packed.execution_evidence(report,proof) is None
+
+
+def test_changed_row_native_layout_is_selected_only_under_negotiated_smaller_geometry():
+    from multigpubfs.traversal_catalog import TraversalCatalog
+    r=12;q=65537;n=r+1
+    ops=[]
+    for i in range(r):
+        a=[int(j==k or j==i and k==r) for j in range(n) for k in range(n)]
+        ops.append((a,q))
+    graph=GraphDefinition.matrix(n,1,ops,[0]*r+[1])
+    caps={**_features(),packed.PACKED_MAX_KEY_BYTES:1024,
+        packed.PACKED_WIDE_PAYLOAD_ABI:True,packed.PACKED_SHARED_OUTPUT_ABI:True}
+    inventory=lambda:[dict(free_bytes=1<<30)]
+    plain=policy.automatic_packed_affine_hash(graph,"maxmemory",caps,{}, {},inventory,adapter="matrix")
+    assert plain and not plain.recipe.sparse_rows
+    caps[packed.PACKED_SPARSE_ROWS_ABI]=True
+    d={}
+    arm=policy.automatic_packed_affine_hash(graph,"maxmemory",caps,{}, {},inventory,adapter="matrix",diagnostics=d)
+    assert arm and arm.recipe.sparse_rows and arm.recipe.certificate==plain.recipe.certificate
+    assert len(arm.alternatives)==1 and not arm.alternatives[0].recipe.sparse_rows
+    assert arm.alternatives[0].recipe.candidate==plain.recipe.candidate
+    assert arm.recipe.candidate!=plain.recipe.candidate
+    proof=arm.recipe.certificate
+    assert d["transition_layout"]==packed.PACKED_SPARSE_ROWS_LAYOUT and d["transition_rows"]==r
+    assert d["native_program_bytes"]==892 and d["proof_full_program_bytes"]==2328
+    _,env=arm.memory.compile_launch({})
+    assert env[packed.PACKED_SPARSE_ROWS_ENV]=="1" and packed.request_digest(env,caps)==proof["program_digest"]
+    with pytest.raises(RuntimeError,match="NATIVE_ABI_UNAVAILABLE"):
+        packed.request_digest(env,{k:v for k,v in caps.items() if k!=packed.PACKED_SPARSE_ROWS_ABI})
+    geometry=packed.native_program_geometry(proof,shared_output=True,allow_sparse_rows=True)
+    admission=_admission(proof)
+    for row in [admission["plan"],*admission["rank_plans"]]:
+        row.update(world=2,shards=1,compact_transport=True,generator_bytes=geometry["native_generator_bytes"])
+    admission["affine_packed_storage"]=dict(allocation_policy=packed.PACKED_STORAGE_SHARED,
+        program_bytes=geometry["native_program_bytes"],generator_bytes=geometry["native_generator_bytes"],
+        output_chunk_rows=geometry["output_chunk_rows"],route_payload=packed.PACKED_SEPARATE_PAYLOAD,
+        route_payload_bytes=26,transition_layout=packed.PACKED_SPARSE_ROWS_LAYOUT,transition_rows=r)
+    assert packed.check_admission(admission,proof,sparse_rows=True)==geometry
+    with pytest.raises(RuntimeError,match="TRANSITION_LAYOUT"):
+        packed.check_admission(admission,proof,sparse_rows=False)
+    invalid=deepcopy(admission);invalid["affine_packed_storage"]["transition_rows"]=r+1
+    with pytest.raises(RuntimeError,match="PROGRAM_STORAGE"):
+        packed.check_admission(invalid,proof,sparse_rows=True)
+    report=_report(proof)
+    for row in report["segment_memory_by_rank"]:
+        row["affine_packed_execution"].update(route_payload=packed.PACKED_SEPARATE_PAYLOAD,
+            route_payload_bytes=26,transition_layout=packed.PACKED_SPARSE_ROWS_LAYOUT,transition_rows=r)
+    assert packed.execution_evidence(report,proof,sparse_rows=True)
+    assert packed.execution_evidence(report,proof,sparse_rows=False) is None
+    invalid=deepcopy(report);invalid["segment_memory_by_rank"][1]["affine_packed_execution"].pop("transition_rows")
+    assert packed.execution_evidence(invalid,proof,sparse_rows=True) is None
+    request=policy.TraversalRequest.build(graph,"balanced","auto",policy.TraversalOutput.LAYER_COUNTS,
+        caps,{}, {},world=1,compact_allowed=False)
+    # The catalog carries each candidate separately; an arm's nested
+    # alternatives are flattened in the ordinary traversal catalog.
+    from dataclasses import replace
+    arms={v.recipe.candidate:replace(v,alternatives=()) for v in (arm,*arm.alternatives)}
+    catalog=TraversalCatalog.freeze(request,None,None,arms,{},portfolio=True,resources={},context={})
+    assert TraversalCatalog.receive(catalog.wire(),request,context={}).plans({})[3]==arms
+
+    # Full changed rows plus a per-generator directory cannot repay v2's
+    # additional row IDs. The ordinary selection retains the legacy route.
+    one=GraphDefinition.matrix(1,1,[([2],3)],[1])
+    default=policy.automatic_packed_affine_hash(one,"maxmemory",caps,{}, {},inventory,adapter="matrix")
+    assert default and not default.recipe.sparse_rows

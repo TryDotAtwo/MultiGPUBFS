@@ -23,13 +23,13 @@ struct AffinePackedAction {
  __device__ MgbfsAffinePackedCursor cursor(uint32_t child)const {
   return mgbfs_affine_packed_cursor(&program,parents,stride,child/generators,child%generators);
  }
- __device__ bool stream_reduces_rows()const {
-  return mgbfs_affine_packed_has_repeated_digits(&program);
+ __device__ bool stream_preferred()const {
+  return program.abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2 || mgbfs_affine_packed_has_repeated_digits(&program);
  }
  __device__ uint64_t hash(uint32_t child,uint64_t seed,uint32_t bits)const {
   if(*error)return 0;
   uint64_t h=seed;
-  if(stream_reduces_rows()){
+  if(stream_preferred()){
    auto next=cursor(child);
    for(uint32_t e=0;e<elements;++e)h=mix64(h^uint64_t(mgbfs_affine_packed_cursor_next(&next))^uint64_t(e));
   }else{
@@ -38,14 +38,14 @@ struct AffinePackedAction {
   return finish_hash(h,bits);
  }
  __device__ GenericRouteRecord inline_record(uint32_t child,uint64_t identity)const {
-  if(!stream_reduces_rows())return pack_route_state(*this,child,identity);
+  if(!stream_preferred())return pack_route_state(*this,child,identity);
   PackedRouteState packed;
   auto next=cursor(child);
   for(uint32_t e=0;e<elements;++e)packed.append(e,mgbfs_affine_packed_cursor_next(&next));
   return packed.record(identity);
  }
  __device__ void write_payload(uint32_t child,uint8_t* output,uint64_t output_stride)const {
-  if(stream_reduces_rows()){
+  if(stream_preferred()){
    auto next=cursor(child);
    for(uint32_t e=0;e<elements;++e)
     output[uint64_t(e)*output_stride]=mgbfs_affine_packed_cursor_next(&next);

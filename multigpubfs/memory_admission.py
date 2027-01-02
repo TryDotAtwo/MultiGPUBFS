@@ -15,7 +15,7 @@ from .host_memory import (
 from .affine_packed import (
     PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI, PACKED_AFFINE_ARCHIVE_ABI,
     PACKED_AFFINE_STRUCTURAL_ABI, PACKED_RESIDUE_ABI,
-    PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV, PackedAffineHashRecipe,
+    PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV, PACKED_SPARSE_ROWS_ENV, PackedAffineHashRecipe,
 )
 
 
@@ -2240,7 +2240,7 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
         if diagnostics is not None:
             diagnostics[status.get("candidate",f"hash_affine_packed_{codec.worker_value}")] = status
             for name, other in status.get("alternative_geometry",{}).items():
-                diagnostics[name]={**{k:v for k,v in status.items() if k not in ("route_labels","alternative_geometry")},**other,"candidate":name}
+                diagnostics[name]={**{k:v for k,v in status.items() if k not in ("route_labels","alternative_geometry","transition_layout","transition_rows","proof_full_program_bytes")},**other,"candidate":name}
         if packed is not None:
             arms.append(packed)
             if stop_after_first and (not callable(stop_after_first) or stop_after_first(packed)):
@@ -2279,7 +2279,8 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
     from .affine_coordinates import AffineBudgetExceeded
     from .affine_packed import (certificate, canonical, key_byte_width, native_program_floor,
                                native_geometry_for_coordinates, packed_native_limits, PACKED_SHARED_OUTPUT_ABI,
-                               PACKED_GENERATOR_REDUCTION_ABI, reduced_route_labels)
+                               PACKED_GENERATOR_REDUCTION_ABI, PACKED_SPARSE_ROWS_ABI, PACKED_SPARSE_ROWS_LAYOUT,
+                               reduced_route_labels)
     try:
         key_limit,rank_limit,program_limit=packed_native_limits(capabilities)
         if adapter == "matrix-residue":
@@ -2299,6 +2300,7 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
             return reject("AFFINE_PACKED_RANK_DIGITS_LIMIT",rank_digits=len(coordinates.basis),supported=rank_limit)
         floor = native_program_floor(graph, coordinates)
         shared = capabilities.get(PACKED_SHARED_OUTPUT_ABI) is True
+        sparse_rows=shared and capabilities.get(PACKED_SPARSE_ROWS_ABI) is True
         variants = {}
         reduction = capabilities.get(PACKED_GENERATOR_REDUCTION_ABI) is True and graph.generator_count > 1
         labels = None
@@ -2311,34 +2313,34 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
                 labels=None
         if program_limit is None or floor<=program_limit:
             variants[False]=native_geometry_for_coordinates(graph,coordinates,bridge=bridge,
-                deadline=deadline,shared_output=shared)
+                deadline=deadline,shared_output=shared,allow_sparse_rows=sparse_rows)
         if labels is not None and (program_limit is None or native_program_floor(
                 graph, coordinates, generators=len(labels))<=program_limit):
             # Same certified decoder and output slab. If the original
             # descriptor has already been counted, change only its exact
             # transition arrays rather than compiling the inverse twice.
             if False in variants:
-                from .affine_packed import _program_bytes
+                from .affine_packed import _select_program_geometry,_transition_geometry
                 base = variants[False]
-                nnz=0
-                for label in labels:
-                    check()
-                    nnz+=sum(value!=int(i==j) for i,row in enumerate(coordinates.move_linear[label])
-                             for j,value in enumerate(row))
-                size=_program_bytes(len(coordinates.basis),len(labels),graph.state_elements,nnz,
-                    base["decode_nnz"],base["table_entries"])
-                variants[True]=dict(base,native_program_bytes=size,
+                nnz,changed=_transition_geometry(len(coordinates.basis),len(labels),
+                    [coordinates.move_linear[label] for label in labels],
+                    [coordinates.move_deltas[label] for label in labels],check=check)
+                size,layout=_select_program_geometry(len(coordinates.basis),len(labels),graph.state_elements,nnz,changed,
+                    base["decode_nnz"],base["table_entries"],allow_sparse_rows=sparse_rows)
+                variants[True]=dict({k:v for k,v in base.items() if k not in (
+                    "transition_layout","transition_rows","proof_full_program_bytes")},native_program_bytes=size,
                     native_generator_bytes=base["native_generator_bytes"]-base["native_program_bytes"]+size,
-                    transition_nnz=nnz,route_labels=labels)
+                    transition_nnz=nnz,route_labels=labels,**layout)
             else:
                 variants[True]=native_geometry_for_coordinates(graph,coordinates,bridge=bridge,
-                    deadline=deadline,shared_output=shared,reduced=True)
+                    deadline=deadline,shared_output=shared,reduced=True,allow_sparse_rows=sparse_rows)
         if not variants:
             lower=native_program_floor(graph,coordinates,generators=len(labels)) if labels else floor
             return reject("AFFINE_PACKED_PROGRAM_LIMIT",native_program_minimum_bytes=lower,
                           supported_program_bytes=program_limit,key_bytes=width)
         geometry=min(variants.values(),key=lambda v:v["native_generator_bytes"])
-        variants={mode:g for mode,g in variants.items() if program_limit is None or g["native_program_bytes"]<=program_limit}
+        variants={mode:g for mode,g in variants.items() if program_limit is None or (
+            g["native_program_bytes"]<=program_limit and g.get("proof_full_program_bytes",g["native_program_bytes"])<=program_limit)}
         if not variants:
             return reject("AFFINE_PACKED_PROGRAM_LIMIT",supported_program_bytes=program_limit,
                           key_bytes=width,**geometry)
@@ -2370,23 +2372,38 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
     # Offer both executable plans when possible: fewer labelled routes
     # prove smaller immutable storage/work, not a measured speedup.
     arms=[]
+    arm_geometry={}
     wire=canonical(proof)
     for reduced,geometry in sorted(variants.items(),reverse=True):
-        workers=WorkerPlan(affine_packed=adapter,affine_packed_expected=proof["program_digest"],
-                           reduce_generators="1" if reduced else None)
-        recipe=PackedAffineHashRecipe(adapter,wire,save_all_states,reduced=reduced)
-        memory=TraversalMemory("segmented24","batch","CERTIFIED_PACKED_AFFINE_HASH",options,workers)
-        arms.append(TraversalArm(memory,preset,recipe=recipe))
+        layouts=[geometry]
+        if geometry.get("transition_layout")==PACKED_SPARSE_ROWS_LAYOUT:
+            # A strict memory improvement is not a measured speed win.
+            # Retain the ordinary exact layout if it also fits; the existing
+            # full-cost comparison can decide whether a real pilot is useful.
+            full=geometry["proof_full_program_bytes"]
+            full_generator=geometry["native_generator_bytes"]-geometry["native_program_bytes"]+full
+            if full_generator<=budget:
+                layouts.append(dict({k:v for k,v in geometry.items() if k not in (
+                    "transition_layout","transition_rows","proof_full_program_bytes")},
+                    native_program_bytes=full,native_generator_bytes=full_generator))
+        for layout in layouts:
+            use_sparse=layout.get("transition_layout")==PACKED_SPARSE_ROWS_LAYOUT
+            workers=WorkerPlan(affine_packed=adapter,affine_packed_expected=proof["program_digest"],
+                               affine_sparse_rows="1" if use_sparse else None,reduce_generators="1" if reduced else None)
+            recipe=PackedAffineHashRecipe(adapter,wire,save_all_states,reduced=reduced,sparse_rows=use_sparse)
+            memory=TraversalMemory("segmented24","batch","CERTIFIED_PACKED_AFFINE_HASH",options,workers)
+            arms.append(TraversalArm(memory,preset,recipe=recipe))
+            arm_geometry[recipe.candidate]=layout
     primary=arms[0]
     if diagnostics is not None:
         diagnostics.update(status="CANDIDATE", resident_state_bytes=1, resident_elements=proof["key_bytes"],
             source_state_elements=graph.state_elements, scalar_rank_domain=None,
             hull_prime=None if adapter == "matrix-residue" else proof["prime"], modulus=proof["prime"], hull_dimension=len(coordinates.basis),
             reached_capacity="GUARDED_HASH_NATIVE_ADMISSION", coordinate_certificate=proof,
-            **variants[primary.recipe.reduced])
+            **arm_geometry[primary.recipe.candidate])
         diagnostics["candidate"]=primary.recipe.candidate
         diagnostics["other_admissible_variants"]=[arm.recipe.candidate for arm in arms[1:]]
-        diagnostics["alternative_geometry"]={arm.recipe.candidate:variants[arm.recipe.reduced] for arm in arms[1:]}
+        diagnostics["alternative_geometry"]={arm.recipe.candidate:arm_geometry[arm.recipe.candidate] for arm in arms[1:]}
         if bridge is not None:
             diagnostics["canonical_control_exclusion"] = bridge.canonical_exclusion
     return replace(primary,alternatives=tuple(arms[1:]))
@@ -3609,6 +3626,7 @@ _WORKER_ENVIRONMENT_FIELDS = (
     (DENSE_AFFINE_PROGRAM_ENV, "affine_program"),
     (PACKED_AFFINE_ENV, "affine_packed"),
     (PACKED_AFFINE_EXPECTED_ENV, "affine_packed_expected"),
+    (PACKED_SPARSE_ROWS_ENV, "affine_sparse_rows"),
     ("MGBFS_DENSE_XOR_PULL", "xor_pull"),
     ("MGBFS_DENSE_XOR_PULL_GROUPED", "xor_pull_grouped"),
     (DENSE_PULL_SPARSE_ENV, "xor_pull_sparse_exchange"),
@@ -3673,6 +3691,7 @@ class WorkerPlan:
     affine_program: Literal["delta"] | None = None
     affine_packed: Literal["matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue"] | None = None
     affine_packed_expected: str | None = None
+    affine_sparse_rows: Literal["1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None
     xor_pull_grouped: Literal["0", "1"] | None = None
     xor_pull_sparse_exchange: Literal["1"] | None = None

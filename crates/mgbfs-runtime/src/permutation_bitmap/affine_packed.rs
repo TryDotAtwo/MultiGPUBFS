@@ -123,7 +123,7 @@ fn delta_coefficient(value: u32, prime: u32, diagonal: bool) -> u32 {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ProgramShape { transition_rows: usize, transition_nnz: usize,
+struct ProgramShape { transition_rows: usize, transition_nnz: usize, changed_rows:usize, generators:usize, sparse_rows:bool,
     outputs: usize, decode_nnz: usize, table_entries: usize }
 impl ProgramShape {
     fn compile(coordinates: &AffineCoordinates, outputs: usize, labels:&[usize]) -> Result<Self, &'static str> {
@@ -133,12 +133,15 @@ impl ProgramShape {
         }
         let r = coordinates.basis.len();
         let mut shape = Self { transition_rows: generators.checked_mul(r).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?,
-            transition_nnz: 0, outputs, decode_nnz: 0, table_entries: 0 };
+            transition_nnz: 0, changed_rows:0, generators, sparse_rows:false, outputs, decode_nnz: 0, table_entries: 0 };
         for &label in labels {
             let map=&coordinates.move_linear[label];
             for (i,row) in map.iter().enumerate() {
                 let count = row.iter().enumerate().filter(|&(j,&v)| delta_coefficient(v, coordinates.prime, i==j)!=0).count();
                 shape.transition_nnz = shape.transition_nnz.checked_add(count).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+                if count!=0 || coordinates.move_deltas[label][i]!=0 {
+                    shape.changed_rows=shape.changed_rows.checked_add(1).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+                }
             }
         }
         for position in 0..outputs {
@@ -150,8 +153,11 @@ impl ProgramShape {
         Ok(shape)
     }
     fn arrays(self) -> Result<[(usize,usize);11], &'static str> {
-        Ok([(self.transition_rows.checked_add(1).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?,8),
-            (self.transition_nnz,4),(self.transition_nnz,4),(self.transition_rows,4),
+        let rows=if self.sparse_rows{self.changed_rows}else{self.transition_rows};
+        let offsets=rows.checked_add(1).and_then(|v|if self.sparse_rows{v.checked_add(self.generators)?.checked_add(1)}else{Some(v)})
+            .ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+        let columns=self.transition_nnz.checked_add(if self.sparse_rows{rows}else{0}).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?;
+        Ok([(offsets,8),(columns,4),(self.transition_nnz,4),(rows,4),
             (self.outputs.checked_add(1).ok_or("AFFINE_PACKED_PROGRAM_LIMIT")?,8),
             (self.decode_nnz,4),(self.decode_nnz,4),(self.outputs,4),
             (self.outputs,8),(self.outputs,4),(self.table_entries,8)])
@@ -205,6 +211,7 @@ pub(crate) struct PackedAffine {
     pub(crate) digit_bits: u32,
     pub(crate) key_bytes: u32,
     pub(crate) output_elements: u32,
+    pub(crate) sparse_rows: bool,
     pub(crate) transition_offsets: Vec<u64>,
     pub(crate) transition_columns: Vec<u32>,
     pub(crate) transition_coefficients: Vec<u32>,
@@ -238,9 +245,21 @@ impl PackedAffine {
     }
     pub(crate) fn from_env(graph: &GraphDefinitionV2) -> Result<Option<Self>, &'static str> {
         let Some(adapter) = Self::requested()? else {
+            if std::env::var("MGBFS_SEGMENT_AFFINE_SPARSE_ROWS").as_deref()==Ok("1"){
+                return Err("AFFINE_PACKED_SPARSE_ROWS_WITHOUT_ADAPTER");
+            }
             return Ok(None);
         };
-        let program = Self::compile_mode(graph, &adapter, std::env::var("MGBFS_SEGMENT_REDUCE_GENERATORS").as_deref()==Ok("1"),live_program_headroom)?;
+        let sparse=match std::env::var("MGBFS_SEGMENT_AFFINE_SPARSE_ROWS") {
+            Err(std::env::VarError::NotPresent)=>false,
+            Ok(v) if v=="0"=>false,
+            Ok(v) if v=="1"=>true,
+            _=>return Err("AFFINE_PACKED_SPARSE_ROWS_INVALID"),
+        };
+        if sparse && !crate::segmented_strategy::affine_packed_sparse_rows_abi_ready(){
+            return Err("AFFINE_PACKED_SPARSE_ROWS_ABI_UNAVAILABLE");
+        }
+        let program = Self::compile_layout(graph, &adapter, std::env::var("MGBFS_SEGMENT_REDUCE_GENERATORS").as_deref()==Ok("1"),sparse,live_program_headroom)?;
         match std::env::var("MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED") {
             Ok(expected) if expected != program.digest => {
                 return Err("AFFINE_PACKED_PROGRAM_IDENTITY")
@@ -258,6 +277,10 @@ impl PackedAffine {
         Self::compile_mode(graph, adapter, false, headroom)
     }
     fn compile_mode(graph:&GraphDefinitionV2, adapter:&str, reduce:bool,
+        headroom:impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
+        Self::compile_layout(graph,adapter,reduce,false,headroom)
+    }
+    fn compile_layout(graph:&GraphDefinitionV2, adapter:&str, reduce:bool,sparse_requested:bool,
         headroom:impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
         let coordinates = if adapter == "matrix-residue" {
             AffineCoordinates::residue_coordinates(graph, false)?
@@ -290,17 +313,25 @@ impl PackedAffine {
             // The native queue ABI requires one map even for a singleton.
             if labels.is_empty() {labels.push(0);}
         } else {labels.extend(0..coordinates.move_linear.len());}
-        let shape=ProgramShape::compile(&coordinates,graph.start.len(),&labels)?;
+        let full_shape=ProgramShape::compile(&coordinates,graph.start.len(),&labels)?;
+        let full_bytes=full_shape.bytes()?;
+        let shape=if sparse_requested {
+            let candidate=ProgramShape{sparse_rows:true,..full_shape};
+            if candidate.bytes()? >= full_bytes {return Err("AFFINE_PACKED_SPARSE_ROWS_NOT_SMALLER");}
+            candidate
+        }else{full_shape};
         let program_bytes=shape.bytes()?;
         let (source_symbols, source_metadata, _) = coordinates.source_device_layout(None);
-        if program_bytes > LEGACY_PROGRAM_BYTES {
-            let required=extended_host_payload(shape,&coordinates,graph,source_metadata.len(),source_symbols.len())?;
+        // The dense semantic certificate is unchanged; compact device rows
+        // must not bypass the previous conservative host proof allowance.
+        if full_bytes > LEGACY_PROGRAM_BYTES {
+            let required=extended_host_payload(full_shape,&coordinates,graph,source_metadata.len(),source_symbols.len())?;
             let available=headroom().ok_or(HOST_STORAGE_UNVERIFIED)?;
             if required>available {return Err(HOST_STORAGE_REFUSAL);}
         }
         let lens=shape.arrays()?;
         let mut out=Self {
-            coordinates,route_labels:None,digit_bits,key_bytes:key_bytes as u32,output_elements:shape.outputs as u32,
+            coordinates,route_labels:None,digit_bits,key_bytes:key_bytes as u32,output_elements:shape.outputs as u32,sparse_rows:shape.sparse_rows,
             transition_offsets:reserved(lens[0].0)?,transition_columns:reserved(lens[1].0)?,
             transition_coefficients:reserved(lens[2].0)?,transition_bias:reserved(lens[3].0)?,
             decode_offsets:reserved(lens[4].0)?,decode_columns:reserved(lens[5].0)?,
@@ -308,18 +339,28 @@ impl PackedAffine {
             table_offsets:reserved(lens[8].0)?,table_lengths:reserved(lens[9].0)?,tables:reserved(lens[10].0)?,
             receipt:serde_json::Value::Null,digest:String::new(),
         };
+        if shape.sparse_rows {
+            out.transition_offsets.resize(labels.len()+1,0);
+            out.transition_columns.resize(shape.changed_rows,0);
+        }
         out.transition_offsets.push(0);
-        for &label in &labels {
+        for (g,&label) in labels.iter().enumerate() {
             let map=&out.coordinates.move_linear[label];
             let delta=&out.coordinates.move_deltas[label];
             for (i,row) in map.iter().enumerate() {
-                out.transition_bias.push(delta[i]);
+                let before=out.transition_coefficients.len();
                 for (j,&coefficient) in row.iter().enumerate() {
                     let value=delta_coefficient(coefficient,p,i==j);
                     if value!=0 { out.transition_columns.push(j as u32);out.transition_coefficients.push(value); }
                 }
-                out.transition_offsets.push(out.transition_columns.len() as u64);
+                if shape.sparse_rows {
+                    if before==out.transition_coefficients.len() && delta[i]==0 {continue;}
+                    out.transition_columns[out.transition_bias.len()]=i as u32;
+                }
+                out.transition_bias.push(delta[i]);
+                out.transition_offsets.push(out.transition_coefficients.len() as u64);
             }
+            if shape.sparse_rows {out.transition_offsets[g+1]=out.transition_bias.len() as u64;}
         }
         // The device table ABI already permits shared/overlapping ranges.
         // Materialize each underlying sequence once, not every output row.
@@ -490,14 +531,19 @@ mod tests {
         let rank = digits.len();
         let target = (0..rank)
             .map(|row| {
-                let at = label * rank + row;
-                (codec.transition_offsets[at]..codec.transition_offsets[at + 1]).fold(
-                    (digits[row] + codec.transition_bias[at]) % codec.coordinates.prime,
+                let (at,offset_base,column_base)=if codec.sparse_rows{
+                    let lo=codec.transition_offsets[label] as usize;
+                    let hi=codec.transition_offsets[label+1] as usize;
+                    let Some(index)=(lo..hi).find(|&i|codec.transition_columns[i] as usize==row) else{return digits[row];};
+                    (index,codec.route_generators() as usize+1,codec.transition_bias.len())
+                }else{(label*rank+row,0,0)};
+                (codec.transition_offsets[offset_base+at]..codec.transition_offsets[offset_base+at + 1]).fold(
+                    ((digits[row] as u64 + codec.transition_bias[at] as u64) % codec.coordinates.prime as u64) as u32,
                     |sum, index| {
                         super::super::addmul(
                             sum,
                             codec.transition_coefficients[index as usize],
-                            digits[codec.transition_columns[index as usize] as usize],
+                            digits[codec.transition_columns[column_base+index as usize] as usize],
                             codec.coordinates.prime,
                         )
                     },
@@ -530,6 +576,32 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn sparse_changed_row_codec_preserves_exact_labels_and_compact_geometry(){
+        let r=12usize;let q=65537u32;let n=r+1;
+        let generators=(0..r).map(|axis|MatrixGeneratorV2{
+            matrix:(0..n).flat_map(|i|(0..n).map(move|j|i64::from(i==j||(i==axis&&j==r)))).collect(),
+            modulo:q}).collect();
+        let g=GraphDefinitionV2{schema:2,name:"translation chart".into(),start:(0..n).map(|i|i64::from(i==r)).collect(),
+            generator_names:(0..r).map(|i|i.to_string()).collect(),expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:n as u32,cols:1,generators}};
+        let full=PackedAffine::compile_layout(&g,"matrix",false,false,||None).unwrap();
+        let sparse=PackedAffine::compile_layout(&g,"matrix",false,true,||None).unwrap();
+        assert_eq!(sparse.digest,full.digest);assert_eq!(sparse.receipt,full.receipt);
+        assert_eq!(sparse.transition_bias.len(),r);assert_eq!(sparse.transition_columns.len(),r);
+        assert_eq!(sparse.transition_offsets.len(),2*r+2);assert_eq!(sparse.transition_coefficients.len(),0);
+        assert_eq!((full.program_bytes().unwrap(),sparse.program_bytes().unwrap()),(2328,892));
+        for seed in 0..r {
+            let digits=(0..r).map(|i|((i+seed)*3719%q as usize) as u32).collect::<Vec<_>>();
+            let key=sparse.pack(&digits).unwrap();let physical=program_decode(&full,&key);
+            for label in 0..r {
+                let child=program_step(&sparse,label,&key);
+                assert_eq!(child,program_step(&full,label,&key));
+                assert_eq!(program_decode(&sparse,&child),g.successor(&physical,label).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn wide_packed_key_beyond_inline_record_preserves_every_physical_layer(){
         use std::collections::BTreeSet;

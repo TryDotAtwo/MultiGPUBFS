@@ -321,7 +321,8 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
     # stop on the first extended program and miss a legacy-compatible arm.
     def comparable(arm):
         if not isinstance(arm.recipe,PackedAffineHashRecipe):return True
-        return old_coordinates[arm.recipe.candidate]["native_program_bytes"]<=NATIVE_PACKED_PROGRAM_LIMIT
+        stats=old_coordinates[arm.recipe.candidate]
+        return stats.get("proof_full_program_bytes",stats["native_program_bytes"])<=NATIVE_PACKED_PROGRAM_LIMIT
     new_stats=new_coordinates[new_packed[0].recipe.candidate]
     def potential(arm):
         if not isinstance(arm.recipe,PackedAffineHashRecipe):return False
@@ -343,7 +344,7 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
         for name,status in catalog.items():
             row={k:status[k] for k in ("status","reason","key_bytes","supported","rank_domain",
                     "resident_elements","resident_state_bytes","source_state_elements","native_program_bytes",
-                    "native_program_minimum_bytes","native_generator_bytes","supported_program_bytes") if k in status}
+                    "native_program_minimum_bytes","native_generator_bytes","supported_program_bytes","proof_full_program_bytes","transition_layout","transition_rows") if k in status}
             certificate=status.get("coordinate_certificate")
             if isinstance(certificate,dict) and "key_bytes" in certificate:
                 row.update(key_bytes=certificate["key_bytes"], program_digest=certificate["program_digest"])
@@ -366,7 +367,7 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
         # extra host admission and the new legacy program has no greater
         # resident width or immutable native charge. No GPU speed inference.
         # An ordinary comparable inline arm still retains the baseline.
-        safer=(new_stats["native_program_bytes"]<=NATIVE_PACKED_PROGRAM_LIMIT
+        safer=(new_stats.get("proof_full_program_bytes",new_stats["native_program_bytes"])<=NATIVE_PACKED_PROGRAM_LIMIT
             and native.generator_count==baseline.generator_count
             and all(not comparable(a)
                 and new_stats["resident_elements"]<=old_coordinates[a.recipe.candidate]["resident_elements"]

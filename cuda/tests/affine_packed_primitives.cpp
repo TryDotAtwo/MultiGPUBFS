@@ -42,6 +42,31 @@ struct Program {
   p.decode_table_offsets=table_offsets.data();p.decode_table_lengths=table_lengths.data();p.decode_tables=tables.data();return p;
  }
 };
+/* Independent lowering of v1 delta rows into the v2 storage boundary.
+ * The actual original modular action is still checked in the callers. */
+struct SparseView {
+ MgbfsAffinePackedProgramV1 p;
+ std::vector<uint64_t> offsets;
+ std::vector<uint32_t> columns,coefficients,bias;
+ explicit SparseView(const MgbfsAffinePackedProgramV1& full):p(full){
+  std::vector<uint64_t> terms{0};
+  std::vector<uint32_t> term_columns;
+  offsets.push_back(0);
+  for(uint32_t g=0;g<p.generators;++g){
+   for(uint32_t d=0;d<p.rank;++d){
+    const uint64_t row=uint64_t(g)*p.rank+d,lo=full.transition_row_offsets[row],hi=full.transition_row_offsets[row+1];
+    if(lo==hi&&!full.transition_bias[row])continue;
+    columns.push_back(d);bias.push_back(full.transition_bias[row]);
+    for(uint64_t i=lo;i<hi;++i){term_columns.push_back(full.transition_columns[i]);coefficients.push_back(full.transition_coefficients[i]);}
+    terms.push_back(coefficients.size());
+   }
+   offsets.push_back(bias.size());
+  }
+  offsets.insert(offsets.end(),terms.begin(),terms.end());columns.insert(columns.end(),term_columns.begin(),term_columns.end());
+  p.abi_version=MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2;p.transition_rows=bias.size();p.transition_nnz=coefficients.size();
+  p.transition_row_offsets=offsets.data();p.transition_columns=columns.data();p.transition_coefficients=coefficients.data();p.transition_bias=bias.data();
+ }
+};
 // Independent bit-by-bit packing, intentionally different from byte extraction.
 static std::vector<uint8_t> pack(const MgbfsAffinePackedProgramV1& p,const std::vector<uint32_t>& z){
  check(z.size()==p.rank,"coordinate width");std::vector<uint8_t> bytes(p.packed_bytes,0);
@@ -62,6 +87,7 @@ static std::vector<uint8_t> step(const MgbfsAffinePackedProgramV1& p,const std::
   check(output[b]==byte,"cursor agrees with random-access byte");
  }
  check(cursor.next_digit==p.rank,"each digit row evaluated exactly once");
+ if(p.abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2)check(cursor.changed==cursor.end_changed,"every sparse changed row consumed");
  check(cursor.word==0,"canonical stream tail drained");
  check(mgbfs_affine_packed_key_is_canonical(output.data(),1,0,p.prime,p.rank,p.digit_bits,p.packed_bytes),"destination canonical");
  return output;
@@ -147,12 +173,13 @@ static void odd_byte_crossing(){
   source.transition(!g?(row+2)%prime:0,delta);}
  const std::vector<int64_t> alphabet{-19,0,7,23,INT64_MAX};
  for(uint32_t row=0;row<rank;++row){std::vector<uint32_t> form(rank,0);form[row]=1;source.output(0,form,alphabet);}
- const auto p=source.view();check(p.packed_bytes==2&&p.digit_bits==3,"odd crossing geometry");
+ const auto p=source.view();const SparseView sparse(p);check(p.packed_bytes==2&&p.digit_bits==3,"odd crossing geometry");
  for(uint32_t ordinal=0;ordinal<3125;++ordinal){uint32_t q=ordinal;std::vector<uint32_t> z(rank);
   for(auto& d:z){d=q%prime;q/=prime;}const auto bytes=pack(p,z);
   for(uint32_t g=0;g<2;++g){std::vector<uint32_t> expected=z;
    if(!g)for(uint32_t row=0;row<rank;++row)expected[row]=(z[row]+(row+1)*z[(row+1)%rank]+(row+2)%prime)%prime;
    check(step(p,bytes,g)==pack(p,expected),"odd original affine action");
+   check(step(sparse.p,bytes,g)==pack(p,expected),"odd sparse directory including identity label");
    std::vector<int64_t> physical;for(auto d:expected)physical.push_back(alphabet[d]);
    check(decode(p,step(p,bytes,g))==physical,"odd signed alphabet inverse");
   }
@@ -199,11 +226,12 @@ static void streaming_all_digit_widths(){
    Program source(q,rank,2,1);
    for(uint32_t g=0;g<2;++g)for(uint32_t d=0;d<rank;++d){
     std::vector<uint32_t> delta(rank,0);
-    delta[(d+1)%rank]=q-1;
-    source.transition((d+g)%q,delta);
+    const bool changed=!g||d%3==0;
+    if(changed)delta[(d+1)%rank]=q-1;
+    source.transition(changed?(d+g)%q:0,delta);
    }
    source.output(0,std::vector<uint32_t>(rank,0));
-   const auto p=source.view();
+   const auto p=source.view();const SparseView sparse(p);
    uint64_t visits=0;
    for(uint64_t byte=0;byte<p.packed_bytes;++byte){
     if(!rank)break;
@@ -216,8 +244,9 @@ static void streaming_all_digit_widths(){
     std::vector<uint32_t> z(rank),expected(rank);
     for(uint32_t d=0;d<rank;++d)z[d]=(uint64_t(q-1)*(d+1))%q;
     for(uint32_t d=0;d<rank;++d)
-     expected[d]=(uint64_t(z[d])+(d+g)%q+(uint64_t(q-1)*z[(d+1)%rank])%q)%q;
+     expected[d]=(!g||d%3==0)?(uint64_t(z[d])+(d+g)%q+(uint64_t(q-1)*z[(d+1)%rank])%q)%q:z[d];
     check(step(p,pack(p,z),g)==pack(p,expected),"all widths exact modular sparse stream");
+    check(step(sparse.p,pack(p,z),g)==pack(p,expected),"all widths exact changed-row directory");
    }
   }
  }

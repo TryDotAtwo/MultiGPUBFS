@@ -1285,7 +1285,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
   _check_memory_backend_receipt(report,memory_backend)
   if packed_affine:
    from .affine_packed import check_execution
-   check_execution(report,packed_affine_digest,archive=save_all_states,reduced=native_env.get("MGBFS_SEGMENT_REDUCE_GENERATORS")=="1")
+   check_execution(report,packed_affine_digest,archive=save_all_states,reduced=native_env.get("MGBFS_SEGMENT_REDUCE_GENERATORS")=="1",sparse_rows=native_env.get("MGBFS_SEGMENT_AFFINE_SPARSE_ROWS")=="1")
   ranks=report.get('segment_memory_by_rank')
   if affine_matrix_adapter is not None:
    from .affine_coordinates import AffineBudgetExceeded
@@ -1501,7 +1501,7 @@ def run_graph(graph,output,*,device=None,devices=None,capacity=None,max_seconds=
    require_generator_plan(raw_admission['plan'],native_env)
   if packed_affine:
    from .affine_packed import check_admission
-   check_admission(raw_admission,packed_affine_digest,reduced=native_env.get("MGBFS_SEGMENT_REDUCE_GENERATORS")=="1")
+   check_admission(raw_admission,packed_affine_digest,reduced=native_env.get("MGBFS_SEGMENT_REDUCE_GENERATORS")=="1",sparse_rows=native_env.get("MGBFS_SEGMENT_AFFINE_SPARSE_ROWS")=="1")
   if (implicit_legacy and not segmented and _path_targets is None and _profile_layers is None
       and strategy_source.get('MGBFS_GENERIC_GENERATOR')!='gemm'
       and _registry_recipe is None and peer_transport!='lsa' and transport in ('auto','full')

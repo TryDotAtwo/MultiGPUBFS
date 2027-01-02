@@ -2224,7 +2224,7 @@ def _confirm_hash_storage(selection, report):
         contract = selection.get("requested_result_contract", selection.get("pilot_result_contract"))
         packed = packed_affine_execution_evidence(
             report, recipe.get("coordinate_certificate"),
-            archive=contract == "STATE_ARCHIVE" or recipe.get("archive") is True, reduced=recipe.get("reduced",False))
+            archive=contract == "STATE_ARCHIVE" or recipe.get("archive") is True, reduced=recipe.get("reduced",False),sparse_rows=recipe.get("sparse_rows",False))
         expected = selection.get("selected_affine_packed")
         exact = packed is not None and (expected is None or packed == expected)
         selection["production_affine_packed_confirmed"] = exact
@@ -4916,7 +4916,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                                                     external="external_trial" in report)
                               and (candidate not in PACKED_AFFINE_ARMS or packed_affine_execution_evidence(
                                   report, hash_recipes.get(candidate, {}).get("coordinate_certificate"),
-                                  archive=save_all_states,reduced=hash_recipes.get(candidate,{}).get("reduced",False)) is not None)
+                                  archive=save_all_states,reduced=hash_recipes.get(candidate,{}).get("reduced",False),sparse_rows=hash_recipes.get(candidate,{}).get("sparse_rows",False)) is not None)
                               and (candidate not in HASH_DEDUP_ARMS
                                    or (strategy := _hash_dedup_strategy(report)) is not None)
                               and (candidate not in HASH_REDUCED_GENERATOR_ARMS or (
@@ -5332,7 +5332,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
             product_domain = product_domains.get(candidate)
             if candidate in PACKED_AFFINE_ARMS:
                 packed = packed_affine_execution_evidence(
-                    report, hash_recipes.get(candidate, {}).get("coordinate_certificate"), archive=save_all_states, reduced=hash_recipes.get(candidate,{}).get("reduced",False))
+                    report, hash_recipes.get(candidate, {}).get("coordinate_certificate"), archive=save_all_states, reduced=hash_recipes.get(candidate,{}).get("reduced",False),sparse_rows=hash_recipes.get(candidate,{}).get("sparse_rows",False))
                 if packed is None:
                     attempt["comparison_excluded"] = "AFFINE_PACKED_PLAN_NOT_VERIFIED"
                     continue

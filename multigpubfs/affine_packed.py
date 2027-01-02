@@ -10,6 +10,9 @@ PACKED_AFFINE_STRUCTURAL_ABI = "segmented_affine_packed_structural_v1"
 PACKED_AFFINE_ARCHIVE_ABI = "segmented_affine_packed_archive_v1"
 PACKED_AFFINE_ENV = "MGBFS_SEGMENT_AFFINE_PACKED"
 PACKED_AFFINE_EXPECTED_ENV = "MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED"
+PACKED_SPARSE_ROWS_ENV = "MGBFS_SEGMENT_AFFINE_SPARSE_ROWS"
+PACKED_SPARSE_ROWS_ABI = "segmented_affine_packed_sparse_rows_v2"
+PACKED_SPARSE_ROWS_LAYOUT = "sparse-changed-delta-rows-v2"
 PACKED_RESIDUE_ABI = "segmented_affine_packed_residue_v1"
 PACKED_AFFINE_PROGRAMS = {
     "matrix": "matrix-left-gx",
@@ -19,7 +22,8 @@ PACKED_AFFINE_PROGRAMS = {
     "matrix-residue": "matrix-residue",
 }
 PACKED_AFFINE_ADAPTERS = tuple(PACKED_AFFINE_PROGRAMS)
-_PACKED_BASE_ARMS = frozenset(f"hash_affine_packed_{adapter}{suffix}" for adapter in PACKED_AFFINE_ADAPTERS for suffix in ("","_reduced"))
+_PACKED_BASE_ARMS = frozenset(f"hash_affine_packed_{adapter}{suffix}{layout}" for adapter in PACKED_AFFINE_ADAPTERS
+                              for suffix in ("","_reduced") for layout in ("","_sparse_rows"))
 # The mapped variants are composed after a resource stop, outside the pilot catalog.
 PACKED_AFFINE_MAPPED_ARMS = frozenset(f"{name}_mapped" for name in _PACKED_BASE_ARMS)
 PACKED_AFFINE_ARMS = _PACKED_BASE_ARMS | PACKED_AFFINE_MAPPED_ARMS
@@ -103,6 +107,34 @@ def _program_bytes(digits, generators, outputs, transition_nnz, decode_nnz, tabl
     return 152 + 8 + sum(max(1, length) * width for length, width in lengths)
 
 
+def _transition_geometry(digits, generators, maps, deltas, *, check=lambda:None):
+    """Native rows are deltas relative to the unchanged parent digit."""
+    nnz=changed=0
+    for move, bias in zip(maps,deltas):
+        check()
+        for i,row in enumerate(move):
+            count=sum(value!=int(i==j) for j,value in enumerate(row))
+            nnz+=count
+            changed+=bool(count or bias[i])
+    return nnz,changed
+
+
+def _transition_bytes(digits,generators,nnz,changed,*,sparse=False):
+    lengths=(((generators+1)+(changed+1),8),(changed+nnz,4),(nnz,4),(changed,4)) if sparse else (
+        (generators*digits+1,8),(nnz,4),(nnz,4),(generators*digits,4))
+    return sum(max(1,length)*width for length,width in lengths)
+
+
+def _select_program_geometry(digits,generators,outputs,nnz,changed,decode_nnz,table_entries,*,allow_sparse_rows=False):
+    full=_program_bytes(digits,generators,outputs,nnz,decode_nnz,table_entries)
+    v1=_transition_bytes(digits,generators,nnz,changed)
+    v2=_transition_bytes(digits,generators,nnz,changed,sparse=True)
+    if allow_sparse_rows and v2<v1:
+        return full-v1+v2,dict(transition_layout=PACKED_SPARSE_ROWS_LAYOUT,
+            transition_rows=changed,proof_full_program_bytes=full)
+    return full,{}
+
+
 def native_program_floor(graph, coordinates, *, generators=None):
     """Mandatory descriptor arrays alone, before serializing a proof."""
     return _program_bytes(len(coordinates.basis), graph.generator_count if generators is None else generators,
@@ -127,7 +159,7 @@ def reduced_route_labels(maps, deltas, *, check=lambda:None):
     return labels or [0]
 
 
-def native_program_geometry(proof, *, deadline=None, shared_output=False, reduced=False):
+def native_program_geometry(proof, *, deadline=None, shared_output=False, reduced=False, allow_sparse_rows=False):
     """Count exact native v1 sparse delta, inverse, and table arrays.
 
     The certificate is unchanged. The count is not a scalar-rank bound,
@@ -148,14 +180,12 @@ def native_program_geometry(proof, *, deadline=None, shared_output=False, reduce
     basis, maps = proof["basis"], proof["move_linear"]
     if len(basis) != r or len(maps) != len(proof["original_generators"]):
         raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
-    route_labels = reduced_route_labels(maps,proof["move_deltas"],check=check) if reduced else None
+    deltas=proof["move_deltas"]
+    route_labels = reduced_route_labels(maps,deltas,check=check) if reduced else None
     if route_labels is not None:
         maps = [maps[label] for label in route_labels]
-    transition_nnz = 0
-    for move in maps:
-        check()
-        transition_nnz += sum(value != int(i == j) for i, row in enumerate(move)
-                              for j, value in enumerate(row))
+        deltas = [deltas[label] for label in route_labels]
+    transition_nnz,changed_rows=_transition_geometry(r,len(maps),maps,deltas,check=check)
     meta = proof["source_metadata"]
     ambient, kind, at = meta[1], meta[3], meta[5]
     if len(meta) < at or any(len(row) != ambient for row in basis):
@@ -204,12 +234,13 @@ def native_program_geometry(proof, *, deadline=None, shared_output=False, reduce
     else:
         raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
     check()
-    size = _program_bytes(r, len(maps), outputs, transition_nnz, decode_nnz, table_entries)
+    size,layout = _select_program_geometry(r,len(maps),outputs,transition_nnz,changed_rows,decode_nnz,table_entries,
+        allow_sparse_rows=allow_sparse_rows)
     # Native state_archive::CHUNK_BYTES and the existing decoder cap.
     # Old workers allocated 1024 rows even when they already decoded less.
     chunk_rows = max(1,min(1024,(128*1024)//(outputs*8))) if shared_output else 1024
     result=dict(native_program_bytes=size, native_generator_bytes=size + outputs * 8 * chunk_rows + 8,
-                transition_nnz=transition_nnz, decode_nnz=decode_nnz, table_entries=table_entries)
+                transition_nnz=transition_nnz, decode_nnz=decode_nnz, table_entries=table_entries,**layout)
     if shared_output:
         result["output_chunk_rows"]=chunk_rows
     if reduced:
@@ -217,7 +248,7 @@ def native_program_geometry(proof, *, deadline=None, shared_output=False, reduce
     return result
 
 
-def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline=None, shared_output=False, reduced=False):
+def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline=None, shared_output=False, reduced=False, allow_sparse_rows=False):
     """Use the same count without copying/hashing an over-budget wire proof.
 
     Only already-certified coordinate data is consumed. The small descriptor
@@ -245,7 +276,8 @@ def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline
         raise ValueError("AFFINE_PACKED_ADAPTER_UNSUPPORTED")
     return native_program_geometry(dict(prime=p, rank_digits=r, original_elements=graph.state_elements,
         basis=coordinates.basis, move_linear=coordinates.move_linear, move_deltas=coordinates.move_deltas, original_generators=coordinates.labels,
-        source_metadata=meta, source_symbols=symbols), deadline=deadline,shared_output=shared_output,reduced=reduced)
+        source_metadata=meta, source_symbols=symbols), deadline=deadline,shared_output=shared_output,reduced=reduced,
+        allow_sparse_rows=allow_sparse_rows)
 
 
 def certificate(graph, coordinates, *, bridge=None):
@@ -329,10 +361,11 @@ class PackedAffineHashRecipe:
     archive: bool = False
     mapped_index: bool = False
     reduced: bool = False
+    sparse_rows: bool = False
 
     @property
     def candidate(self):
-        base = f"hash_affine_packed_{self.adapter}" + ("_reduced" if self.reduced else "")
+        base = f"hash_affine_packed_{self.adapter}" + ("_reduced" if self.reduced else "") + ("_sparse_rows" if self.sparse_rows else "")
         return f"{base}_mapped" if self.mapped_index else base
 
     @property
@@ -340,13 +373,15 @@ class PackedAffineHashRecipe:
         return json.loads(self.certificate_json)
 
     def evidence(self):
-        return dict(kind="packed-affine-hash", candidate=self.candidate, adapter=self.adapter,
+        value=dict(kind="packed-affine-hash", candidate=self.candidate, adapter=self.adapter,
             coordinate_certificate=self.certificate, archive=self.archive, reduced=self.reduced,
             scalar_rank_domain=None, equality="all-key-bytes", state_bytes=1,
             resident_elements=self.certificate["key_bytes"], source_elements=self.certificate["original_elements"])
+        if self.sparse_rows:value["sparse_rows"]=True
+        return value
 
 
-def execution_evidence(report, expected, *, archive=False, reduced=None):
+def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_rows=None):
     """Require every physical rank's actual generation/claim/output proof."""
     if not validate_certificate(expected):
         return None
@@ -367,6 +402,19 @@ def execution_evidence(report, expected, *, archive=False, reduced=None):
         if len(labels) != len(expected["original_generators"]):
             expected_labels = labels
 
+    expect_layout=None
+    if sparse_rows is True or sparse_rows is None and any(isinstance(rank,dict)
+            and isinstance(rank.get("affine_packed_execution"),dict)
+            and ("transition_layout" in rank["affine_packed_execution"] or "transition_rows" in rank["affine_packed_execution"]) for rank in ranks):
+        try:
+            maps=expected["move_linear"];deltas=expected["move_deltas"]
+            if expected_labels is not None:
+                maps=[maps[i] for i in expected_labels];deltas=[deltas[i] for i in expected_labels]
+            r=expected["rank_digits"];g=len(maps)
+            nnz,changed=_transition_geometry(r,g,maps,deltas)
+            if _transition_bytes(r,g,nnz,changed,sparse=True)>=_transition_bytes(r,g,nnz,changed):return None
+            expect_layout=changed
+        except (KeyError,TypeError,ValueError,IndexError):return None
     for index, (rank, device) in enumerate(zip(ranks, devices)):
         if not isinstance(rank, dict) or rank.get("rank") != index or rank.get("device") != device:
             return None
@@ -391,6 +439,11 @@ def execution_evidence(report, expected, *, archive=False, reduced=None):
                 or type(proof.get("route_payload_bytes")) is not int
                 or proof["route_payload_bytes"]!=expected["key_bytes"]):
             return None
+        if expect_layout is not None:
+            if (proof.get("transition_layout")!=PACKED_SPARSE_ROWS_LAYOUT or
+                    type(proof.get("transition_rows")) is not int or proof["transition_rows"]!=expect_layout):
+                return None
+        elif "transition_layout" in proof or "transition_rows" in proof:return None
         route_labels = proof.get("route_labels")
         if (route_labels is not None and (route_labels != expected_labels
                 or any(type(x) is not int for x in route_labels))
@@ -463,6 +516,9 @@ def execution_evidence(report, expected, *, archive=False, reduced=None):
         if expected["key_bytes"]>24:
             identity["route_payload"]=proof["route_payload"]
             identity["route_payload_bytes"]=proof["route_payload_bytes"]
+        if expect_layout is not None:
+            identity["transition_layout"]=PACKED_SPARSE_ROWS_LAYOUT
+            identity["transition_rows"]=expect_layout
         if route_labels is not None:
             identity["route_labels"]=route_labels
         if proofs and identity.get("route_labels")!=proofs[0].get("route_labels"):
@@ -479,7 +535,7 @@ def execution_evidence(report, expected, *, archive=False, reduced=None):
     return dict(program_digest=expected["program_digest"], shape=proofs)
 
 
-def check_admission(admission, expected, *, reduced=None):
+def check_admission(admission, expected, *, reduced=None, sparse_rows=None):
     """The representation must already determine native graph-info/plan sizing."""
     if not validate_certificate(admission.get("affine_packed"), expected):
         raise RuntimeError("AFFINE_PACKED_ADMISSION_PROGRAM_MISMATCH")
@@ -516,9 +572,18 @@ def check_admission(admission, expected, *, reduced=None):
     policy=PACKED_STORAGE_LEGACY if storage is None else storage.get("allocation_policy") if isinstance(storage,dict) else None
     if policy not in (PACKED_STORAGE_LEGACY,PACKED_STORAGE_SHARED):
         raise RuntimeError("AFFINE_PACKED_ADMISSION_PROGRAM_STORAGE_MISMATCH")
-    geometry = native_program_geometry(actual,shared_output=policy==PACKED_STORAGE_SHARED,reduced=route_labels is not None)
+    actual_sparse=isinstance(storage,dict) and storage.get("transition_layout")==PACKED_SPARSE_ROWS_LAYOUT
+    if (sparse_rows is not None and sparse_rows is not actual_sparse
+            or actual_sparse and policy!=PACKED_STORAGE_SHARED):
+        raise RuntimeError("AFFINE_PACKED_ADMISSION_TRANSITION_LAYOUT_MISMATCH")
+    geometry = native_program_geometry(actual,shared_output=policy==PACKED_STORAGE_SHARED,reduced=route_labels is not None,
+                                       allow_sparse_rows=actual_sparse)
     expected_storage=dict(allocation_policy=policy,
                           program_bytes=geometry["native_program_bytes"],generator_bytes=geometry["native_generator_bytes"])
+    if actual_sparse:
+        if geometry.get("transition_layout")!=PACKED_SPARSE_ROWS_LAYOUT or type(storage.get("transition_rows")) is not int:
+            raise RuntimeError("AFFINE_PACKED_ADMISSION_TRANSITION_LAYOUT_MISMATCH")
+        expected_storage.update(transition_layout=PACKED_SPARSE_ROWS_LAYOUT,transition_rows=geometry["transition_rows"])
     if policy==PACKED_STORAGE_SHARED:
         expected_storage["output_chunk_rows"]=geometry["output_chunk_rows"]
     if actual["key_bytes"]>24:
@@ -542,7 +607,7 @@ def check_admission(admission, expected, *, reduced=None):
 def request_digest(env, capabilities, *, archive=False, path=False):
     adapter = env.get(PACKED_AFFINE_ENV)
     if adapter in (None, "0"):
-        if PACKED_AFFINE_EXPECTED_ENV in env:
+        if PACKED_AFFINE_EXPECTED_ENV in env or env.get(PACKED_SPARSE_ROWS_ENV) not in (None,"0"):
             raise ValueError("AFFINE_PACKED_EXPECTED_WITHOUT_ADAPTER")
         return None
     if adapter not in PACKED_AFFINE_ADAPTERS:
@@ -558,6 +623,10 @@ def request_digest(env, capabilities, *, archive=False, path=False):
         needed.extend((PACKED_AFFINE_ARCHIVE_ABI, "graph_save_all_states_v1"))
     if env.get("MGBFS_SEGMENT_REDUCE_GENERATORS")=="1":
         needed.append(PACKED_GENERATOR_REDUCTION_ABI)
+    if env.get(PACKED_SPARSE_ROWS_ENV) not in (None,"0","1"):
+        raise ValueError("AFFINE_PACKED_SPARSE_ROWS_INVALID")
+    if env.get(PACKED_SPARSE_ROWS_ENV)=="1":
+        needed.append(PACKED_SPARSE_ROWS_ABI)
     if not all(capabilities.get(feature) is True for feature in needed):
         raise RuntimeError("AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE")
     digest = env.get(PACKED_AFFINE_EXPECTED_ENV)
@@ -567,9 +636,9 @@ def request_digest(env, capabilities, *, archive=False, path=False):
     return digest
 
 
-def check_execution(report, expected_digest, *, archive=False, reduced=None):
+def check_execution(report, expected_digest, *, archive=False, reduced=None, sparse_rows=None):
     ranks = report.get("segment_memory_by_rank", ())
     first = ranks[0].get("affine_packed") if ranks and isinstance(ranks[0], dict) else None
     if (not validate_certificate(first, expected_digest)
-            or execution_evidence(report, first, archive=archive,reduced=reduced) is None):
+            or execution_evidence(report, first, archive=archive,reduced=reduced,sparse_rows=sparse_rows) is None):
         raise RuntimeError("AFFINE_PACKED_EXECUTION_RECEIPT_MISMATCH")

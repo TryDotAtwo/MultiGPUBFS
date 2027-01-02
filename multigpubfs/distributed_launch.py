@@ -299,7 +299,7 @@ def _execution_graph_plan(native, env, graph_path, directory, inventory, shards,
     if result is not None and env.get('MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'):
         from .affine_packed import check_admission
 
-        check_admission(result, env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'],reduced=env.get('MGBFS_SEGMENT_REDUCE_GENERATORS')=='1')
+        check_admission(result, env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'],reduced=env.get('MGBFS_SEGMENT_REDUCE_GENERATORS')=='1',sparse_rows=env.get("MGBFS_SEGMENT_AFFINE_SPARSE_ROWS")=="1")
     return result
 
 
@@ -2453,7 +2453,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
     value=json.loads(p.stdout)
     if admission_env.get('MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'):
      from .affine_packed import check_admission
-     check_admission(value,admission_env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'],reduced=admission_env.get('MGBFS_SEGMENT_REDUCE_GENERATORS')=='1')
+     check_admission(value,admission_env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'],reduced=admission_env.get('MGBFS_SEGMENT_REDUCE_GENERATORS')=='1',sparse_rows=admission_env.get("MGBFS_SEGMENT_AFFINE_SPARSE_ROWS")=="1")
     return {'value':value}
 
    def admit(label,inventory,count,requested,batch=None,transport=None,order=None,history=None,lanes=None,generator=None,path_placement=None):
@@ -2544,7 +2544,7 @@ def run_external(graph,output,*,devices,capacity,max_seconds,native,native_env,s
      require_generator_plan(config['plan'],phase_env)
     if phase_env.get('MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'):
      from .affine_packed import check_admission
-     check_admission(config,phase_env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'],reduced=phase_env.get('MGBFS_SEGMENT_REDUCE_GENERATORS')=='1')
+     check_admission(config,phase_env['MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED'],reduced=phase_env.get('MGBFS_SEGMENT_REDUCE_GENERATORS')=='1',sparse_rows=phase_env.get("MGBFS_SEGMENT_AFFINE_SPARSE_ROWS")=="1")
     if config.get('owner_layout_selection')!=owner_selection:raise RuntimeError('EXTERNAL_OWNER_LAYOUT_PHASE_MISMATCH')
     if phase_env.get(WEIGHTED_INTERVAL_ENV)=='1' and weighted_interval_action(phase_env)=='rotation':
      rotation_multiset=phase_env.get(WEIGHTED_ROTATION_MULTISET_ENV)=='1'
