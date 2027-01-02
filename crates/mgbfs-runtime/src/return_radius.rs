@@ -5,6 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::mem::size_of;
 use std::hash::Hash;
 use mgbfs_core::graph_definition::{GraphAction, GraphDefinitionV2};
+use crate::future_cover_certificate::{RootModuleEvidence,ReturnRootOutcome};
 
 fn gcd(mut a:u64,mut b:u64)->u64{
     while b!=0{let r=a%b;a=b;b=r;}a
@@ -206,6 +207,7 @@ impl MatrixReturnRadius{
     }
 }
 
+enum ModulePreparation{Ready(ModuleReturnRadius),NonSurjective(RootModuleEvidence),Declined,Deferred}
 pub(crate) struct ModuleReturnRadius{
     n:usize,q:u64,root:Vec<u64>,generators:Vec<Vec<u64>>,
     bounds:Vec<Option<u64>>,search:Option<Search<u64>>,compositions:u64,
@@ -239,13 +241,18 @@ impl ModuleReturnRadius{
             form.checked_add(size_of::<Vec<u64>>()+size_of::<Option<u64>>()+size_of::<&[u64]>())?)?;
         scratch.checked_add(moves)?.checked_add(form.checked_mul(2)?)
     }
-    fn new(g:&GraphDefinitionV2,budget:usize,proceed:&impl Fn()->bool)->Result<Option<Self>,()>{
-        if Self::preparation_bytes(g).ok_or(())?>budget||!proceed(){return Ok(None);}
-        let GraphAction::Matrix{rows,cols,generators}=&g.action else{return Err(())};
+    fn new(g:&GraphDefinitionV2,budget:usize,proceed:&impl Fn()->bool)->ModulePreparation{
+        use ModulePreparation::*;
+        if Self::preparation_bytes(g).map_or(true,|b|b>budget)||!proceed(){return Deferred;}
+        let GraphAction::Matrix{rows,cols,generators}=&g.action else{return Declined};
         let n=*rows as usize;
         let ops=generators.iter().map(|g|(g.modulo,g.matrix.as_slice())).collect::<Vec<_>>();
-        let Some((mut moves,basis,q))=crate::future_cover_certificate::return_root_module(
-            n,*cols as usize,&g.start,&ops,proceed)? else{return Ok(None)};
+        let (mut moves,basis,q)=match crate::future_cover_certificate::return_root_module(n,*cols as usize,&g.start,&ops,proceed){
+            ReturnRootOutcome::Bijective(m,b,q)=>(m,b,q),
+            ReturnRootOutcome::NonSurjective(e)=>return NonSurjective(e),
+            ReturnRootOutcome::Declined=>return Declined,
+            ReturnRootOutcome::Deferred=>return Deferred,
+        };
         // Deduplicate exact normalized maps, preserve first-occurrence order.
         let mut seen=HashSet::new();
         let keep=moves.iter().map(|g|seen.insert(g.as_slice())).collect::<Vec<_>>();
@@ -256,7 +263,7 @@ impl ModuleReturnRadius{
             child.clear();apply_module(g,&root,&mut child,n,q);
             (child==root).then_some(0)
         }).collect();
-        Ok(Some(Self{n,q,root,generators:moves,bounds,search:None,compositions:0}))
+        Ready(Self{n,q,root,generators:moves,bounds,search:None,compositions:0})
     }
     fn refine(&mut self,target:u64,budget:usize,proceed:impl Fn()->bool){
         if radius(&self.bounds).is_some_and(|r|r<=target)||target==0{return;}
@@ -307,6 +314,7 @@ pub(crate) enum ReturnVerifier{
     MatrixModulePending(GraphDefinitionV2),
     MatrixModule(ModuleReturnRadius),
     MatrixDeclined,
+    MatrixDeclinedWithRoot(RootModuleEvidence),
 }
 impl ReturnVerifier{
     pub(crate) fn new(g:&GraphDefinitionV2,budget:usize)->Option<Self>{
@@ -336,7 +344,23 @@ impl ReturnVerifier{
     pub(crate) fn compositions(&self)->u64{
         match self{Self::Permutation(r)=>r.compositions(),Self::Matrix(r)=>r.compositions,Self::MatrixModule(r)=>r.compositions,_=>0}
     }
+    pub(crate) fn root_evidence(&self)->Option<&RootModuleEvidence>{
+        if let Self::MatrixDeclinedWithRoot(e)=self{Some(e)}else{None}
+    }
+    pub(crate) fn release_root_evidence(&mut self){
+        if matches!(self,Self::MatrixDeclinedWithRoot(_)){*self=Self::MatrixDeclined;}
+    }
+    pub(crate) fn matrix_surjective(&self)->bool{
+        matches!(self,Self::Matrix(_)|Self::MatrixModule(_))
+    }
+    pub(crate) fn may_refine(&self)->bool{
+        !matches!(self,Self::MatrixDeclined|Self::MatrixDeclinedWithRoot(_))
+    }
+    #[cfg(test)]
     pub(crate) fn refine(&mut self,target:u64,budget:usize,proceed:impl Fn()->bool){
+        self.refine_shared(target,budget,false,proceed)
+    }
+    pub(crate) fn refine_shared(&mut self,target:u64,budget:usize,keep_root:bool,proceed:impl Fn()->bool){
         let mut remaining=budget;
         if let Self::MatrixPending(g)=self{
             if target==0||!proceed(){return;}
@@ -353,9 +377,13 @@ impl ReturnVerifier{
             let Some(required)=ModuleReturnRadius::preparation_bytes(g) else{return};
             if required>remaining||!proceed(){return;}
             match ModuleReturnRadius::new(g,required,&proceed){
-                Ok(Some(r))=>{*self=Self::MatrixModule(r);remaining-=required;}
-                Ok(None)=>return,
-                Err(())=>{*self=Self::MatrixDeclined;return;}
+                ModulePreparation::Ready(r)=>{*self=Self::MatrixModule(r);remaining-=required;}
+                ModulePreparation::Deferred=>return,
+                ModulePreparation::Declined=>{*self=Self::MatrixDeclined;return;}
+                ModulePreparation::NonSurjective(e)=>{
+                    *self=if keep_root{Self::MatrixDeclinedWithRoot(e)}else{Self::MatrixDeclined};
+                    return;
+                }
             }
         }
         match self{
@@ -500,6 +528,34 @@ mod tests{
         }
         println!("restricted matrix random certified: {certified}/70");
         assert_eq!(certified,70);
+    }
+    #[test]
+    fn return_radius_shares_checked_failed_surjectivity_root(){
+        use crate::future_cover_certificate::{CoverVerifier,RootRebaseOutcome};
+        let a=vec![0,0,0,1,0,0,0,0,1];
+        let b=vec![0,0,1,1,0,0,0,0,0];
+        let g=matrix_graph(7,3,vec![a.clone(),b.clone()],vec![1,0,0]);
+        let mut r=ReturnVerifier::new(&g,usize::MAX).unwrap();
+        r.refine_shared(4,usize::MAX,true,||true);
+        assert_eq!(r.bound(),None);assert!(!r.may_refine());assert!(!r.matrix_surjective());
+        let evidence=r.root_evidence().unwrap();
+        let ops=[(7,a.as_slice()),(7,b.as_slice())];
+        let mut v=CoverVerifier::new(3,1,&g.start,&ops).unwrap();
+        assert!(v.advance_span_with(&||true).unwrap().fixed_span());
+        assert!(v.compatible_root_evidence(evidence));
+        let RootRebaseOutcome::Ready(c)=v.root_rebase_with(&g.start,true,Some(evidence),&||true)
+            else{panic!("shared root refused")};
+        assert!(c.informative());
+        let mut mismatch=CoverVerifier::new(3,1,&g.start,&[(5,a.as_slice()),(5,b.as_slice())]).unwrap();
+        assert!(!mismatch.compatible_root_evidence(evidence));
+        assert!(matches!(mismatch.root_rebase_with(&g.start,false,Some(evidence),&||true),RootRebaseOutcome::Ready(_)));
+        r.release_root_evidence();assert!(r.root_evidence().is_none());
+        for g in [matrix_graph(7,1,vec![vec![2]],vec![1]),matrix_graph(7,2,vec![vec![2,0,0,0]],vec![1,0])]{
+            let mut r=ReturnVerifier::new(&g,usize::MAX).unwrap();
+            r.refine_shared(1,usize::MAX,true,||true);
+            assert!(r.matrix_surjective());assert!(r.root_evidence().is_none());
+            assert_eq!(r.bound(),None); // Surjectivity precedes short-word discovery.
+        }
     }
     #[test]
     fn return_radius_matrix_random_actual_edges(){

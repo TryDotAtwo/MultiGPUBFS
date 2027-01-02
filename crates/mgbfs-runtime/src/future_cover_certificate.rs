@@ -633,7 +633,15 @@ pub(crate) enum RootRebaseOutcome{
     Deferred,
 }
 impl CoverVerifier{
+    #[cfg(test)]
     pub(crate) fn root_rebase(&mut self,start:&[i64],against_fixed:bool,proceed:&impl Fn()->bool)->RootRebaseOutcome{
+        self.root_rebase_with(start,against_fixed,None,proceed)
+    }
+    pub(crate) fn compatible_root_evidence(&self,e:&RootModuleEvidence)->bool{
+        self.offset==0&&self.q==e.q&&self.rows==e.n
+    }
+    pub(crate) fn root_rebase_with(&mut self,start:&[i64],against_fixed:bool,evidence:Option<&RootModuleEvidence>,
+        proceed:&impl Fn()->bool)->RootRebaseOutcome{
         use RootRebaseOutcome::*;
         // Offset means the exceptional first physical edge did not have
         // a checked quotient. Keep the ambient proof in that case.
@@ -642,13 +650,20 @@ impl CoverVerifier{
         }
         let n=self.rows;let q=self.q;
         let build=||->Option<Option<Image>>{
-            let root=root_module_form(n,self.cols,start,&self.moves,q,proceed)?;
+            let owned;
+            let root=if let Some(e)=evidence.filter(|e|self.compatible_root_evidence(e)){
+                check_root_form(&e.form,n,self.cols,start,&self.moves,q,proceed)?;
+                &e.form
+            }else{
+                owned=root_module_form(n,self.cols,start,&self.moves,q,proceed)?;
+                &owned
+            };
             self.check_images(std::slice::from_ref(&root.image))?;
             // If the already certified fixed ambient module S lies in M,
             // F^t(M) contains S for every t. Replaying the root chain cannot
             // beat that exact receipt, and would waste pressure work.
             if against_fixed&&self.bases.iter().all(|im|im.columns.iter()
-                .all(|x|exact_reconstruct(&root,x,q))){return Some(None);}
+                .all(|x|exact_reconstruct(root,x,q))){return Some(None);}
             let dst=image_span(std::slice::from_ref(&root.image),&self.moves,n,q,proceed)?;
             self.check_images(std::slice::from_ref(&dst.image))?;
             for a in &self.moves{
@@ -662,7 +677,7 @@ impl CoverVerifier{
             // F(M)=M gives no new root-derived exclusion: every visited
             // state already lies in M. Distinguish no benefit from an
             // interrupted computation. Also check F(M) subset M directly.
-            if !dst.image.columns.iter().all(|x|exact_reconstruct(&root,x,q)){
+            if !dst.image.columns.iter().all(|x|exact_reconstruct(root,x,q)){
                 return None;
             }
             if !proceed(){return None;}
@@ -1364,50 +1379,71 @@ fn root_module_form(n:usize,cols:usize,start:&[i64],moves:&[Vec<u64>],q:u64,
         }
         if !changed{break;}
     }
+    check_root_form(&form,n,cols,start,moves,q,proceed)?;
+    Some(form)
+}
+
+fn check_root_form(form:&BasisForm,n:usize,cols:usize,start:&[i64],moves:&[Vec<u64>],q:u64,
+    proceed:&impl Fn()->bool)->Option<()>{
     // Independent sufficient induction: actual root membership and all
     // actual labelled images in the returned module.
     for j in 0..cols{
         if !proceed(){return None;}
         let x=(0..n).map(|i|residue(start[i*cols+j],q)).collect::<Vec<_>>();
-        if !exact_reconstruct(&form,&x,q){return None;}
+        if !exact_reconstruct(form,&x,q){return None;}
     }
     for a in moves{
         for x in &form.image.columns{
-            if !proceed()||!exact_reconstruct(&form,&applied(a,x,n,q),q){return None;}
+            if !proceed()||!exact_reconstruct(form,&applied(a,x,n,q),q){return None;}
         }
     }
-    Some(form)
+    Some(())
+}
+
+// This artifact is produced only by checked root-module construction. It
+// may be borrowed by a second certificate, never supplied by a graph hint.
+pub(crate) struct RootModuleEvidence{n:usize,q:u64,form:BasisForm}
+pub(crate) enum ReturnRootOutcome{
+    Bijective(Vec<Vec<u64>>,Vec<Vec<u64>>,u64),
+    NonSurjective(RootModuleEvidence),
+    Declined,
+    Deferred,
 }
 
 /// Construct a sound invariant module containing all root columns. If every
 /// actual operator maps this finite module onto itself, a right return word
 /// is also a left return word. Reuse the existing exact modular basis and
 /// independently reconstruct every root/image column before admitting it.
-/// None means interruption or unsuitable proof; Err denotes a certified
-/// non-surjective restriction or unsupported original ring semantics.
+/// A non-surjective restriction preserves its checked invariant basis
+/// for the alternative future-image proof; unsupported physical ring
+/// semantics do not produce evidence.
 pub(crate) fn return_root_module(
     n:usize,cols:usize,start:&[i64],operators:&[(u32,&[i64])],
     proceed:&impl Fn()->bool,
-)->Result<Option<(Vec<Vec<u64>>,Vec<Vec<u64>>,u64)>,()>{
-    let q=u64::from(operators.first().ok_or(())?.0);
-    if n==0||cols==0||start.len()!=n.checked_mul(cols).ok_or(())?||
+)->ReturnRootOutcome{
+    use ReturnRootOutcome::*;
+    let Some(first)=operators.first() else{return Declined};
+    let q=u64::from(first.0);
+    if n==0||cols==0||Some(start.len())!=n.checked_mul(cols)||
         operators.iter().any(|(m,a)|u64::from(*m)!=q||a.len()!=n.checked_mul(n).unwrap_or(0))||
         (q!=0&&start.iter().any(|&x|x<0||x as u64>=q))||
         (q!=0&&!q.is_power_of_two()&&operators.iter().any(|(_,a)|!no_wrap(a,n,q as u32))){
-        return Err(());
+        return Declined;
     }
     let moves:Vec<Vec<u64>>=operators.iter().map(|(_,a)|a.iter().map(|&x|residue(x,q)).collect()).collect();
-    let Some(form)=root_module_form(n,cols,start,&moves,q,proceed) else{return Ok(None)};
+    let Some(form)=root_module_form(n,cols,start,&moves,q,proceed) else{return Deferred};
     for a in &moves{
-        if !proceed(){return Ok(None);}
+        if !proceed(){return Deferred;}
         let image=form.image.columns.iter().map(|x|applied(a,x,n,q)).collect::<Vec<_>>();
-        let Some(dst)=BasisForm::compile_checked(&image,n,q,proceed) else{return Ok(None)};
+        let Some(dst)=BasisForm::compile_checked(&image,n,q,proceed) else{return Deferred};
         // The source basis and image basis are exact spans. If the image
         // does not span the source, no uniform positive inverse on this
         // invariant module can be found by this method.
-        if !form.image.columns.iter().all(|x|exact_reconstruct(&dst,x,q)){return Err(());}
+        if !form.image.columns.iter().all(|x|exact_reconstruct(&dst,x,q)){
+            return NonSurjective(RootModuleEvidence{n,q,form});
+        }
     }
-    Ok(Some((moves,form.image.columns,q)))
+    Bijective(moves,form.image.columns,q)
 }
 
 fn verified_lift_image(im: &Image, n: usize, q: u64, proceed: &impl Fn() -> bool) -> bool {

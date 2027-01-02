@@ -4,7 +4,7 @@
 use super::future_retirement_plan::{PageId, PageScan};
 use super::*;
 use crate::future_cover_certificate::{
-    CheckedCover, CoverVerifier, LiftVerifier, RootRebaseOutcome, WireBranch, WireConstraint, WireTerm,
+    CheckedCover, CoverVerifier, LiftVerifier, RootModuleEvidence, RootRebaseOutcome, WireBranch, WireConstraint, WireTerm,
 };
 use mgbfs_core::graph_definition::GraphAction;
 
@@ -101,9 +101,13 @@ impl ProofBuilder {
         }
         .is_some_and(|d| d <= depth)
     }
-    fn root_rebase(&mut self,start:&[i64],proceed:&impl Fn()->bool)->RootRebaseOutcome{
+    fn compatible_root_evidence(&self,e:&RootModuleEvidence)->bool{
+        matches!(self,Self::Common(v) if v.compatible_root_evidence(e))
+    }
+    fn root_rebase(&mut self,start:&[i64],evidence:Option<&RootModuleEvidence>,
+        proceed:&impl Fn()->bool)->RootRebaseOutcome{
         match self{
-            Self::Common(v)=>v.root_rebase(start,true,proceed),
+            Self::Common(v)=>v.root_rebase_with(start,true,evidence,proceed),
             Self::Lift(_)=>RootRebaseOutcome::Declined,
         }
     }
@@ -141,6 +145,8 @@ pub(super) struct FutureHistory {
     root_bytes: usize,
     root_attempts:u64,
     root_rebases:u64,
+    root_evidence_reuses:u64,
+    no_image_gain_surjective:bool,
     root_retry:bool,
     generation: u64,
     disabled: bool,
@@ -215,7 +221,7 @@ impl FutureHistory {
             cover: None,
             scan,
             host_payload: payload.checked_add(root_bytes)?,
-            root_seed,root_bytes,root_attempts:0,root_rebases:0,root_retry:false,
+            root_seed,root_bytes,root_attempts:0,root_rebases:0,root_evidence_reuses:0,no_image_gain_surjective:false,root_retry:false,
             generation: 0,
             disabled: false,
             catchup: false,
@@ -234,6 +240,8 @@ impl FutureHistory {
         serde_json::json!({"optional_total_ns":self.total_ns,"proof_prepare_ns":self.proof_ns,
             "proof_attempts":self.proof_attempts,"proof_declines":self.proof_declines,
             "root_rebase_attempts":self.root_attempts,"root_rebases":self.root_rebases,
+            "root_evidence_reuses":self.root_evidence_reuses,
+            "no_image_gain_surjective":self.no_image_gain_surjective,
             "attempted_pages":self.attempted_pages,"completed_pages":self.completed_pages,
             "borrowed_peak_bytes":self.borrowed_peak,"owned_peak_bytes":self.owned_peak,
             "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled})
@@ -647,11 +655,27 @@ impl SegmentedDistributedBfs {
         }
         let Some(oldest)=eligible.iter().map(|(birth,_)|*birth).min() else{return Ok(0)};
         let target=self.depth-oldest-1;
-        if !history.verifier.bound().is_some_and(|r|r<=target) && hard_pressure {
+        if !history.verifier.bound().is_some_and(|r|r<=target) && hard_pressure && history.verifier.may_refine() {
             let start=std::time::Instant::now();
             history.proof_attempts=history.proof_attempts.saturating_add(1);
-            history.verifier.refine(target,host-metadata,||boundary_stop()==0);
+            let retain=self.future_history.as_ref().is_some_and(|f|f.root_seed.is_some()&&!f.disabled);
+            history.verifier.refine_shared(target,host-metadata,retain,||boundary_stop()==0);
             history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(start));
+        }
+        if history.verifier.matrix_surjective(){
+            if let Some(future)=self.future_history.as_mut(){
+                // Every reachable state occurs at arbitrarily late word
+                // lengths on a finite bijective invariant root module.
+                // The future-image envelope can never exclude that state.
+                future.no_image_gain_surjective=true;
+                future.root_seed=None;
+                future.host_payload=future.host_payload.saturating_sub(future.root_bytes);
+                future.root_bytes=0;
+            }
+        }
+        if history.verifier.root_evidence().is_some_and(|e|
+            !self.future_history.as_ref().is_some_and(|f|f.root_seed.is_some()&&!f.disabled&&f.proof.compatible_root_evidence(e))){
+            history.verifier.release_root_evidence();
         }
         let Some(radius)=history.verifier.bound() else{return Ok(0)};
         if boundary_stop()!=0 || radius>target{return Ok(0);}
@@ -702,7 +726,7 @@ impl SegmentedDistributedBfs {
     )->Result<u32>{
         history.catchup=false;
         history.root_retry=false;
-        if boundary_stop()!=0 || history.disabled || !self.private_retirement_allowed(){
+        if boundary_stop()!=0 || history.disabled || history.no_image_gain_surjective || !self.private_retirement_allowed(){
             return Ok(0);
         }
         let Some((available,hard_pressure))=self.private_history_pressure()? else{return Ok(0);};
@@ -812,7 +836,10 @@ impl SegmentedDistributedBfs {
         if rebase&&boundary_stop()==0{
             let started=std::time::Instant::now();
             history.root_attempts=history.root_attempts.saturating_add(1);
-            let outcome=history.proof.root_rebase(history.root_seed.as_ref().unwrap(),&||boundary_stop()==0);
+            let evidence=self.return_history.as_ref().and_then(|r|r.verifier.root_evidence())
+                .filter(|e|history.proof.compatible_root_evidence(e));
+            if evidence.is_some(){history.root_evidence_reuses=history.root_evidence_reuses.saturating_add(1);}
+            let outcome=history.proof.root_rebase(history.root_seed.as_ref().unwrap(),evidence,&||boundary_stop()==0);
             history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
             let completed=!matches!(&outcome,RootRebaseOutcome::Deferred);
             if let RootRebaseOutcome::Ready(c)=outcome{
@@ -821,6 +848,7 @@ impl SegmentedDistributedBfs {
                 history.cover=Some(c);
             }
             if completed{
+                if let Some(r)=self.return_history.as_mut(){r.verifier.release_root_evidence();}
                 history.root_seed=None;
                 history.host_payload=history.host_payload.saturating_sub(history.root_bytes);
                 history.root_bytes=0;
@@ -1011,6 +1039,10 @@ impl SegmentedDistributedBfs {
                 // No live detector or host cursor has changed yet,
                 // including receipts from earlier chunks.
                 history.disabled = true;
+                if let Some(r)=self.return_history.as_mut(){r.verifier.release_root_evidence();}
+                history.root_seed=None;
+                history.host_payload=history.host_payload.saturating_sub(history.root_bytes);
+                history.root_bytes=0;
                 eprintln!(
                     "FUTURE_HISTORY_RECEIPT_REJECTED rank={} depth={} code={}",
                     self.rank, self.depth, error
