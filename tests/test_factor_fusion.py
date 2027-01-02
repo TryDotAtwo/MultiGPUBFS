@@ -235,3 +235,84 @@ def test_pair_orbit_rechecks_live_memory_on_actual_growth(monkeypatch):
     with pytest.raises(storage.ProofStorageExceeded):
         _pair_orbit(rows,((cycle,zero),(zero,cycle)),0,1,ProofStorage(None),lambda n:None,reject_at=2*n)
     assert calls>=2
+
+
+def _grouped_exclusive(n,arity):
+    local=tuple(product(range(2),range(arity+1)));ids={s:i for i,s in enumerate(local)}
+    rows=tuple(tuple((i,) for i in range(len(local))) for _ in range(n*arity))
+    moves=[]
+    for owner in range(n):
+        for side in range(arity):
+            moves.append(tuple(tuple(ids[(int(f//n==side) if f%n==owner else b,side+1)]
+                                     for b,_ in local)
+                               for f in range(n*arity)))
+    return rows,tuple(moves)
+
+
+def test_arbitrary_arity_group_fusion_preserves_every_physical_tuple():
+    for arity in (3,4,5):
+        coded,moves=_closed(*_grouped_exclusive(3,arity))
+        # The compact input may rationally retain smaller certified
+        # groups under its lower acquisition lease.
+        compact=fuse_factors(coded,moves,ProofStorage(None),dominance_only=True)
+        assert compact is not None
+        rows=tuple(tuple(tuple(int(i==j) for j in range(len(r))) for i in range(len(r))) for r in coded)
+        p=fuse_factors(rows,moves,ProofStorage(None),dominance_only=True)
+        assert p is not None
+        assert all(len(s)==arity for s in p.groups)
+        assert p.facts["factor_fusion_multi_trials"]==3
+        for layer in _oracle(moves,tuple(map(len,rows))):
+            for codes in layer:
+                assert compact.decode(compact.project_target(codes))==codes
+                assert p.decode(p.project_target(codes))==tuple(v for r,i in zip(rows,codes) for v in r[i])
+
+
+def test_arbitrary_arity_public_full_histogram(tmp_path):
+    from multigpubfs import open_session
+    n=8;arity=4;g=_physical(n,lambda n:_grouped_exclusive(n,arity))
+    hist=(1,)+tuple(arity*comb(n,k)*(arity**k-(arity-1)**k) for k in range(1,n+1))
+    start=perf_counter()
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.bfs(g)
+        assert r.layer_sizes==list(hist)
+        f=r.report["coupled_matrix_group_cross_orbit"][0]
+        assert f["factor_fusion_retained_factors"]==n
+        assert all(len(x["factors"])==arity for x in f["factor_fusion_groups"])
+        print("multiway public",sum(hist),perf_counter()-start,f)
+
+
+def test_nonfunctional_parity_constraint_has_full_pair_projections():
+    # The short local maps are reversible but have different label
+    # partitions. Width accounts for real physical catalogue reads.
+    rows=tuple(tuple((v,)*16 for v in range(4)) for _ in range(3))
+    increments=((1,1,0),(1,0,1),(0,1,1),(2,0,0),(0,2,0),(0,0,2))
+    moves=tuple(tuple(tuple((x+a)%4 for x in range(4)) for a in inc) for inc in increments)
+    p=fuse_factors(rows,moves,ProofStorage(None))
+    assert p is not None and p.groups==((0,1,2),)
+    assert p.facts["factor_fusion_full_pairs"]==3
+    assert p.facts["factor_fusion_reduced_capacity"]==32
+    for state in product(range(4),repeat=3):
+        code=p.project_target(state)
+        if sum(state)%2:assert code is None
+        else:assert p.decode(code)==tuple(x for v in state for x in (v,)*16)
+
+
+def test_public_multiway_nearest_and_window_preserves_original_labels(tmp_path):
+    from math import factorial
+    from multigpubfs import open_session
+    n=6;k=4;g=_physical(n,lambda n:_grouped_exclusive(n,k));target=g.start
+    for i in range(n):target=g.successor(target,i*k)
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.solve(g,targets=[target])
+        assert r.report["d_min"]==n and r.report["factor_fusion_retained_factors"]==n
+        for row in r.iter_paths():
+            x=g.start
+            for label in row["generator_ids"]:x=g.successor(x,label)
+            assert x==target
+        r=s.solve(g,targets=[target],goal_mode="window",extra_steps=0,max_paths=3)
+        assert r.report["d_min"]==n and r.report["factor_fusion_retained_factors"]==n
+        assert r.report["exact_window_word_count"]==factorial(n)
+        for row in r.iter_paths():
+            x=g.start
+            for label in row["generator_ids"]:x=g.successor(x,label)
+            assert x==target

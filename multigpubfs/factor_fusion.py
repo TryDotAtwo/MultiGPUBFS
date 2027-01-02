@@ -1,7 +1,7 @@
 """Fuse genuinely correlated finite factors by exact projected root orbits.
 
 Unlike functional dependency, neither coordinate need determine the
-other. The fused local state is a lossless actual pair coordinate.
+other. The fused local state is a lossless actual tuple coordinate at any arity.
 """
 from dataclasses import dataclass
 from sys import getsizeof
@@ -49,16 +49,20 @@ class Fusion:
 
 
 def _pair_orbit(rows,moves,i,j,storage,add,*,reject_at):
-    check=storage.check
+    return _group_orbit(moves,(i,j),storage,add,reject_at=reject_at)
+
+
+def _group_orbit(moves,group,storage,add,*,reject_at):
+    check=storage.check;arity=len(group)
     by_pair={}
     for g,m in enumerate(moves):
-        check();add(1);key=m[i],m[j]
+        check();add(1 if arity==2 else arity);key=tuple(m[f] for f in group)
         if key not in by_pair:
             storage.retain(getsizeof(key)+getsizeof([])+3*storage.pointer)
             by_pair[key]=[]
         storage.retain(getsizeof(g)+storage.pointer)
         by_pair[key].append(g)
-    programs=tuple(by_pair);root=(0,0)
+    programs=tuple(by_pair);root=(0,)*arity
     storage.retain(getsizeof(programs)+getsizeof(root)+getsizeof([root])+getsizeof({root:0})
                    +len(programs)*(getsizeof([])+storage.pointer))
     states=[root];index={root:0};edges=[[] for _ in programs]
@@ -68,10 +72,11 @@ def _pair_orbit(rows,moves,i,j,storage,add,*,reject_at):
     def allocated():
         return getsizeof(index)+getsizeof(states)+sum(map(getsizeof,edges))
     previous=allocated()
-    for x,y in states:
+    for state in states:
         check()
-        for k,(A,B) in enumerate(programs):
-            check();add(2);z=A[x],B[y]
+        for k,program in enumerate(programs):
+            check();add(arity)
+            z=(program[0][state[0]],program[1][state[1]]) if arity==2 else tuple(m[x] for m,x in zip(program,state))
             v=index.get(z)
             if v is None:
                 # Distinct reachable states are a monotone lower
@@ -113,7 +118,7 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
         # A complete pair transition reads both source coordinates.
         lease*=2
         work=0;trials=0;full=0;deferred=False;equal_trials=0;rejected=0
-        actual_pairs=[];used=set();wide=[];wide_trials=0
+        actual_groups=[];used=set();wide=[];wide_trials=0;multi_trials=0;multi_refused=0
         def add(n):
             nonlocal work
             if work+n>lease:raise ProofUnavailable("FACTOR_FUSION_WORK_LEASE")
@@ -131,7 +136,7 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
             states,index,maps=pair
             if dominance_only and len(states)*joint_classes>=original_entries:
                 raise RuntimeError("FACTOR_FUSION_DOMINANCE")
-            actual_pairs.append((i,j,states,index,maps,capacity))
+            actual_groups.append(((i,j),states,index,maps,capacity))
             used.update((i,j))
         def attempt(i,j,equal):
             nonlocal rejected
@@ -161,10 +166,35 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
                 storage.retain(storage.tuple_bytes(len(args)+1)+storage.pointer)
                 wide.append((upper,*args));return
             acquire(*args)
+        def group_attempt(group,joint_classes,*,wide_ok=False):
+            nonlocal multi_trials,multi_refused
+            check();group=tuple(group);arity=len(group)
+            if arity<3 or any(f in used for f in group):return
+            capacity=prod(len(rows[f]) for f in group)
+            original_entries=sum(len(rows[f])*class_counts[f] for f in group)
+            reject_at=capacity
+            if dominance_only:
+                reject_at=min(reject_at,(original_entries+joint_classes-1)//joint_classes)
+            if reject_at<=1:return
+            upper=arity*(g+(reject_at-1)*joint_classes)
+            if upper>lease-work and not wide_ok:return
+            multi_trials+=1
+            result=_group_orbit(moves,group,storage,add,reject_at=reject_at)
+            if result is None:multi_refused+=1;return
+            states,index,maps=result
+            if dominance_only and len(states)*joint_classes>=original_entries:
+                raise RuntimeError("FACTOR_FUSION_GROUP_DOMINANCE")
+            actual_groups.append((group,states,index,maps,capacity));used.update(group)
         # Exact identical partitions are a cheap candidate ordering.
         # Then other pairs may be tried within the same overall lease.
         try:
             for group in signatures.values():
+                # Equal action partitions need no extra distinct
+                # joint programs at any arity. A complete group
+                # certificate is proposed only if its strict upper
+                # work fits the existing lease; pairs stay available.
+                if len(group)>2:
+                    group_attempt(group,class_counts[group[0]])
                 for p,i in enumerate(group):
                     if i in used:continue
                     for j in group[p+1:]:
@@ -200,15 +230,29 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
                 if i in used or j in used:continue
                 wide_trials+=1
                 acquire(i,j,*args)
+            # A genuinely nonfunctional higher-order correlation can
+            # have full pair projections. After ordinary pair proofs
+            # and symbolic refusal, offer the entire remaining group
+            # under actual residual lease, with no fixed arity.
+            if not dominance_only:
+                remaining=tuple(f for f in range(len(rows)) if f not in used)
+                if len(remaining)>2 and work<lease:
+                    masks=set()
+                    for l in range(g):
+                        check();mask=(1<<g)-1
+                        for f in remaining:add(1);mask&=classes[f][l]
+                        masks.add(mask)
+                    group_attempt(remaining,len(masks),wide_ok=True)
         except ProofUnavailable:deferred=True
-        if not actual_pairs:return None
-        owned={i:(i,j,states,index,maps) for i,j,states,index,maps,_ in actual_pairs}
+        if not actual_groups:return None
+        owned={group[0]:(group,states,index,maps)
+               for group,states,index,maps,_ in actual_groups}
         groups=[];states=[];indices=[];local=[]
         for i in range(f):
             check()
             if i in owned:
-                a,b,ss,index,maps=owned[i]
-                groups.append((a,b));states.append(ss);indices.append(index);local.append(maps)
+                group,ss,index,maps=owned[i]
+                groups.append(group);states.append(ss);indices.append(index);local.append(maps)
             elif i not in used:
                 groups.append((i,));states.append(None);indices.append(None)
                 local.append(tuple(m[i] for m in moves))
@@ -221,8 +265,12 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
         if reduced_capacity>=original_capacity:raise RuntimeError("FACTOR_FUSION_CAPACITY")
         facts=dict(factor_fusion_original_factors=f,factor_fusion_retained_factors=len(groups),
                    factor_fusion_dominance_only=dominance_only,
-                   factor_fusion_pairs=[{"factors":[i,j],"ambient":cap,"actual":len(ss)}
-                                        for i,j,ss,_,_,cap in actual_pairs],
+                   factor_fusion_pairs=[{"factors":list(group),"ambient":cap,"actual":len(ss)}
+                                        for group,ss,_,_,cap in actual_groups if len(group)==2],
+                   factor_fusion_groups=[{"factors":list(group),"ambient":cap,"actual":len(ss)}
+                                         for group,ss,_,_,cap in actual_groups],
+                   factor_fusion_multi_trials=multi_trials,
+                   factor_fusion_multi_refused=multi_refused,
                    factor_fusion_input_reads=input_reads,factor_fusion_work=work,
                    factor_fusion_work_lease=lease,factor_fusion_pair_trials=trials,
                    factor_fusion_monotone_certificate_refusals=rejected,
