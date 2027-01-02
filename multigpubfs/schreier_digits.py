@@ -422,7 +422,7 @@ def refine_feature_blocks(blocks,storage,*,lease,coarsen=False,portfolio_receipt
 
 
 
-def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work=0,receipt=None):
+def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work=0,receipt=None,protect_fallback=False):
     """Offer invariant subset-orbit coordinates on every local block.
 
     Preserve the previous certified chart, including all acquired
@@ -468,7 +468,8 @@ def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work
         if factorial_width(n)>=width:continue
         # Reserve the complete eventual native wrapper and the exact
         # new chart's (state ID -> coordinate) lookup before probing.
-        reserve=sum(assembly(j) for j in range(len(charts)) if j!=i)+3*n
+        reserve=(sum(assembly(j) for j in range(len(charts)) if j!=i)
+                 +(max(assembly(i),3*n) if protect_fallback else 3*n))
         available=remaining-reserve
         if available<=0:continue
         r={};maps=tuple(m[i] for m in base.moves)
@@ -548,6 +549,112 @@ def refine_root_function_blocks(base,storage,*,input_lease):
 
 
 
+def merge_direct_charts(base,a,b,storage,*,lease,receipt=None):
+    """Choose already certified local charts jointly, without replay."""
+    work=0
+    def charge(n):
+        nonlocal work
+        storage.check()
+        if work+n>lease:raise ProofUnavailable("DIRECT_MERGE_LEASE")
+        work+=n
+    def components(plan):
+        featured=isinstance(plan,FeatureDigitBlocks)
+        intrinsic=plan.intrinsic if featured else plan if isinstance(plan,IntrinsicDigitBlocks) else None
+        cs=intrinsic.charts if intrinsic is not None else (None,)*len(base.rows)
+        fs=plan.charts if featured else (None,)*len(base.rows)
+        off=ioff=0;result=[]
+        for i,(c,f) in enumerate(zip(cs,fs)):
+            ir=c.radices if c is not None else (len(base.rows[i]),)
+            r=f.radices if f is not None else ir
+            size=len(r);isize=len(ir)
+            native_rows=plan.rows[off:off+size]
+            if featured:
+                catalogue=plan.native_catalogues[off:off+size];index=plan.native_indices[off:off+size]
+                gathers=tuple(tuple(m[j] for m in plan.gathers) for j in range(off,off+size))
+                width=f.width if f is not None else sum(r)
+            else:
+                catalogue=(None,)*size;index=(None,)*size;gathers=None;width=sum(r)
+            raw=intrinsic if intrinsic is not None else base
+            irows=raw.rows[ioff:ioff+isize]
+            imoves=tuple(m[ioff:ioff+isize] for m in raw.moves)
+            result.append((width,c,f,native_rows,catalogue,index,gathers,irows,imoves))
+            off+=size;ioff+=isize
+        return result
+    def total_width(plan):
+        return sum(plan.widths) if isinstance(plan,FeatureDigitBlocks) else sum(map(len,plan.rows))
+    fallback=a if total_width(a)<=total_width(b) else b
+    try:
+        storage.fits((len(a.rows)+len(b.rows))*(len(base.moves)+10)*storage.pointer)
+        left,right=components(a),components(b)
+    except (ProofUnavailable,MemoryError):return fallback
+    choose=[x if x[0]<=y[0] else y for x,y in zip(left,right)]
+    if all(x is y for x,y in zip(choose,left)):return a
+    if all(x is y for x,y in zip(choose,right)):return b
+    try:
+        cs=[];fs=[];rows=[];catalogues=[];indices=[];gathers=[];irows=[];imoves=[[] for _ in base.moves]
+        for width,c,f,r,cat,index,local,ir,im in choose:
+            cs.append(c);fs.append(f);rows.extend(r);catalogues.extend(cat);indices.extend(index);irows.extend(ir)
+            for dst,m in zip(imoves,im):dst.extend(m)
+            if local is None:
+                for j,rr in enumerate(r):
+                    q=len(rr);charge(q*len(im));storage.retain(len(im)*storage.tuple_bytes(q))
+                    invs=[]
+                    for m in im:
+                        inv=[0]*q
+                        for x,y in enumerate(m[j]):inv[y]=x
+                        invs.append(tuple(inv))
+                    gathers.append(tuple(invs))
+            else:gathers.extend(local)
+        storage.retain(sum(storage.tuple_bytes(len(x)) for x in (rows,catalogues,indices,gathers,irows,cs,fs))
+                       +sum(storage.tuple_bytes(len(x)) for x in imoves))
+        if prod(map(len,rows))!=base.codec.domain:raise RuntimeError("DIRECT_MERGE_CARDINALITY")
+        intrinsic=IntrinsicDigitBlocks(base,tuple(cs),tuple(irows),tuple(map(tuple,imoves)),
+                        dict(work=0,charts=tuple(c.facts if c is not None else None for c in cs),
+                             original_width=sum(map(len,base.rows)),width=sum(map(len,irows))))
+        return FeatureDigitBlocks(intrinsic,tuple(fs),tuple(rows),tuple(catalogues),tuple(indices),
+                    tuple(zip(*gathers)),dict(work=work,lease=lease,coarsening=True,
+                      merged_direct_charts=True,widths=tuple(len(cat[0]) if cat is not None else len(row)
+                          for row,cat in zip(rows,catalogues)),
+                      charts=tuple(dict(work=f.work,radices=f.radices,width=f.width) if f is not None else None for f in fs)))
+    except (ProofUnavailable,MemoryError):return fallback
+    finally:
+        if receipt is not None:receipt["work"]=work
+
+
+def refine_localized_product_blocks(base,storage,*,input_lease,prior_work=0):
+    """Reallocate eliminated group and carry probes to coordinate arms."""
+    from .multiset_width_bound import narrower_multiset_product
+    # The previous path has source lease L for group acquisition,
+    # 2L for digit carries and L for intrinsic refinement. Use at
+    # most 2L total for direct acquisition/incidence/bound, leaving
+    # the full original refinement lease if a smaller chart is possible.
+    available=max(0,2*input_lease-prior_work-base.work)
+    ir={};bound={}
+    best=refine_incidence_blocks(base,storage,lease=available,receipt=ir,protect_fallback=True)
+    ic=ir.get("work",0)
+    def width(blocks):
+        return sum(blocks.widths) if isinstance(blocks,FeatureDigitBlocks) else sum(map(len,blocks.rows))
+    if best is not base:
+        possible=narrower_multiset_product(base.codec.domain,width(best),storage,lease=available-ic,receipt=bound)
+        if possible is False:
+            return best,dict(incidence=ir,arithmetic=bound,legacy_refinement_work=0,merge_work=0,
+                             acquisition_work=prior_work+base.work+ic+bound.get("work",0))
+    qi={};fi={}
+    alternative=refine_intrinsic_blocks(base,storage,lease=input_lease,receipt=qi)
+    old_work=qi.get("work",0)
+    if isinstance(alternative,IntrinsicDigitBlocks):
+        alternative=refine_feature_blocks(alternative,storage,lease=input_lease-old_work,
+                                           coarsen=True,portfolio_receipt=fi)
+    old_work+=fi.get("work",0)
+    merge={}
+    result=merge_direct_charts(base,best,alternative,storage,
+            lease=max(0,available-ic-bound.get("work",0)+input_lease-old_work),receipt=merge)
+    return result,dict(incidence=ir,arithmetic=bound,legacy_refinement_work=old_work,
+              merge_work=merge.get("work",0),
+              acquisition_work=prior_work+base.work+ic+bound.get("work",0)+old_work+merge.get("work",0))
+
+
+
 @dataclass
 class SchreierProductGraph:
     source_digest: str
@@ -602,10 +709,15 @@ class SchreierProductGraph:
         from hashlib import sha256
         import json
         from .root_function_coordinates import RootFunctionCodec
+        from .independent_product_coordinates import IndependentProductCodec
         direct=isinstance(self.blocks.codec,RootFunctionCodec)
+        localized=isinstance(self.blocks.codec,IndependentProductCodec)
         if direct:
             decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
                      self.blocks.codec.representative,self.blocks.codec.table)
+        elif localized:
+            decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
+                     self.blocks.codec.radix,self.blocks.codec.local_words)
         else:
             certificate=self.blocks.codec.certificate
             decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
@@ -615,14 +727,14 @@ class SchreierProductGraph:
         if refined:decoder=decoder+(self.blocks.intrinsic_partitions,)
         if featured:decoder=decoder+(tuple(tuple(f.partition for f in c.factors) if c is not None else None
                                             for c in self.blocks.charts),self.blocks.native_catalogues)
-        return dict(schema=1,kind="root-function-product-v1" if direct else ("schreier-product-v5" if self.blocks.facts.get("incidence_blocks") else "schreier-product-v4" if self.blocks.facts["coarsening"] else "schreier-product-v3") if featured else "schreier-product-v2" if refined else "schreier-product-v1",
+        return dict(schema=1,kind="root-function-product-v1" if direct else "localized-product-v1" if localized else ("schreier-product-v5" if self.blocks.facts.get("incidence_blocks") else "schreier-product-v4" if self.blocks.facts["coarsening"] else "schreier-product-v3") if featured else "schreier-product-v2" if refined else "schreier-product-v1",
                     original_graph_sha256=self.source_digest,
                     native_graph_sha256=self.graph.digest(),original_state_elements=len(self.start),
                     native_state_elements=self.graph.state_elements,reachable_states=self.hull_size,
                     decoder_sha256=sha256(json.dumps(decoder,separators=(",",":"),sort_keys=True).encode()).hexdigest())
 
 
-def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True,coarsen=True,incidence=True,direct=True):
+def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True,coarsen=True,incidence=True,direct=True,localized=True):
     """Produce an ordinary native permutation graph only on a strict
     certified width reduction. Preserve source labels and physical rows.
     This is a structural candidate, not a measured GPU selection.
@@ -644,6 +756,11 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
         if direct_enabled:
             from .root_function_coordinates import compile_root_function
             root_blocks=compile_root_function(rows,moves,storage,lease=input_lease,receipt=direct_receipt)
+        localized_receipt={};localized_blocks=None
+        if direct_enabled and localized and root_blocks is None and len(factors)>1:
+            from .independent_product_coordinates import compile_independent_product
+            localized_blocks=compile_independent_product(rows,moves,storage,
+                    lease=max(0,input_lease-direct_receipt.get("work",0)),receipt=localized_receipt)
         if root_blocks is not None:
             codec=root_blocks.codec
             bound=1
@@ -654,6 +771,18 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
             blocks,portfolio=refine_root_function_blocks(root_blocks,storage,input_lease=input_lease)
             info=dict(status="CERTIFIED",input_lease=input_lease,witness_floor=codec.domain,
                       root_function=direct_receipt,root_function_portfolio=portfolio)
+        elif localized_blocks is not None:
+            codec=localized_blocks.codec
+            bound=1
+            for i in range(2,limit):
+                bound*=i
+                if bound>=codec.domain:break
+            if bound<codec.domain:return None
+            blocks,portfolio=refine_localized_product_blocks(localized_blocks,storage,input_lease=input_lease,
+                                                   prior_work=direct_receipt.get("work",0))
+            info=dict(status="CERTIFIED",input_lease=input_lease,witness_floor=codec.domain,
+                      direct_root_attempt=direct_receipt,localized_product=localized_receipt,
+                      localized_product_portfolio=portfolio)
         else:
             if len(factors)<2:return None
             info={}
@@ -691,6 +820,7 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
                 blocks=refine_incidence_blocks(blocks,storage,lease=input_lease-intrinsic_work-feature_work,
                                                intrinsic_work=intrinsic_work,feature_work=feature_work)
             if direct_receipt:info["direct_root_attempt"]=direct_receipt
+            if localized_receipt:info["localized_product_attempt"]=localized_receipt
         featured=isinstance(blocks,FeatureDigitBlocks)
         width=sum(blocks.widths) if featured else sum(map(len,blocks.rows))
         if not width or width>=limit:return None
@@ -728,7 +858,7 @@ def restore_schreier_product_graph(original,supplied):
     trust externally supplied graph dimensions or decoder hashes.
     """
     from .structural_storage import ProofStorage
-    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1")
+    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1")
             or supplied.get("schema")!=1 or supplied.get("original_graph_sha256")!=original.digest()
             or type(supplied.get("native_state_elements")) is not int
             or not 0<supplied["native_state_elements"]<original.state_elements):
@@ -736,9 +866,10 @@ def restore_schreier_product_graph(original,supplied):
     plan=compile_schreier_product_graph(original,ProofStorage(None),
                                          maximum_elements=supplied["native_state_elements"],
                                          intrinsic=supplied["kind"]!="schreier-product-v1",
-                                         features=supplied["kind"] in ("schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1"),
-                                         coarsen=supplied["kind"] in ("schreier-product-v4","schreier-product-v5","root-function-product-v1"),
-                                         incidence=supplied["kind"] in ("schreier-product-v5","root-function-product-v1"),
-                                         direct=supplied["kind"]=="root-function-product-v1")
+                                         features=supplied["kind"] in ("schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1"),
+                                         coarsen=supplied["kind"] in ("schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1"),
+                                         incidence=supplied["kind"] in ("schreier-product-v5","root-function-product-v1","localized-product-v1"),
+                                         direct=supplied["kind"] in ("root-function-product-v1","localized-product-v1"),
+                                         localized=supplied["kind"]=="localized-product-v1")
     if plan is None or plan.proof()!=dict(supplied):return None
     return plan
