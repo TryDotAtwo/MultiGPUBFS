@@ -123,8 +123,16 @@ impl HostAgreement {
             return Err("SEGMENTED_HOST_PHASE".into());
         }
         crate::job_phase::set(&format!("segmented-host-{phase}"))?;
-        let record = json!({"schema":1,"phase":phase,"rank":self.rank,"world":self.world,
-    "error":local.as_ref().err(),"descriptor":descriptor});
+        // Serialize the caller's descriptor by reference. A rooted proof
+        // can contain a large canonical wire, and agreement never needs
+        // an additional Value clone or a full serialized Vec.
+        #[derive(serde::Serialize)]
+        struct Record<'a>{
+            schema:u32,phase:&'a str,rank:u32,world:u32,
+            error:Option<&'a String>,descriptor:Option<&'a Value>,
+        }
+        let record=Record{schema:1,phase,rank:self.rank,world:self.world,
+            error:local.as_ref().err(),descriptor};
         let target = self.root.join(format!("{phase}-rank-{}.json", self.rank));
         if target.exists() {
             return Err(format!(
@@ -137,68 +145,72 @@ impl HostAgreement {
             self.rank,
             std::process::id()
         ));
-        std::fs::write(
-            &temporary,
-            serde_json::to_vec(&record).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("SEGMENTED_HOST_WRITE {e}"))?;
+        let mut file=std::fs::File::create(&temporary)
+            .map_err(|e|format!("SEGMENTED_HOST_WRITE {e}"))?;
+        serde_json::to_writer(&mut file,&record).map_err(|e|format!("SEGMENTED_HOST_WRITE {e}"))?;
+        drop(file);
         std::fs::rename(&temporary, &target).map_err(|e| format!("SEGMENTED_HOST_RENAME {e}"))?;
         let waiter = crate::session_wait::FileWaiter::new(&self.root);
         let deadline = Instant::now() + self.timeout;
-        let mut records = Vec::with_capacity(self.world as usize);
+        // Preserve rank-ordered validation and failure precedence, but
+        // retain only one peer Value at a time. On the successful path
+        // all descriptors equal the descriptor this rank actually sent.
+        // Exact Value equality, not hashes, still decides agreement.
+        let null=Value::Null;
+        let own=descriptor.unwrap_or(&null);
+        let mut failure=None;
+        let mut mismatch=None;
+        let mut identities=Vec::new();
+        let mut identity_valid=true;
         for rank in 0..self.world {
-            let file = self.root.join(format!("{phase}-rank-{rank}.json"));
+            let path = self.root.join(format!("{phase}-rank-{rank}.json"));
             let left = deadline.saturating_duration_since(Instant::now());
-            if !waiter.wait(&file, None, Some(left))? {
+            if !waiter.wait(&path, None, Some(left))? {
                 return Err(format!(
                     "SEGMENTED_HOST_TIMEOUT phase={phase} rank_waiting={} missing_rank={rank}",
                     self.rank
                 ));
             }
-            let record: Value = serde_json::from_slice(
-                &std::fs::read(&file).map_err(|e| format!("SEGMENTED_HOST_READ {e}"))?,
-            )
-            .map_err(|e| format!("SEGMENTED_HOST_JSON {e}"))?;
-            if record["schema"] != 1
-                || record["phase"] != phase
-                || record["rank"] != rank
-                || record["world"] != self.world
-            {
+            let peer:Value=serde_json::from_slice(
+                &std::fs::read(&path).map_err(|e| format!("SEGMENTED_HOST_READ {e}"))?,
+            ).map_err(|e|format!("SEGMENTED_HOST_JSON {e}"))?;
+            if peer["schema"]!=1||peer["phase"]!=phase||peer["rank"]!=rank||peer["world"]!=self.world{
                 return Err(format!("SEGMENTED_HOST_RECORD phase={phase} rank={rank}"));
             }
-            records.push(record);
-        }
-        for (rank, record) in records.iter().enumerate() {
-            if let Some(error) = record["error"].as_str() {
-                return Err(format!(
-                    "SEGMENTED_HOST_FAILURE phase={phase} rank={rank} error={error}"
-                ));
+            if failure.is_none(){
+                if let Some(error)=peer["error"].as_str(){failure=Some((rank,error.to_owned()));}
             }
-        }
-        if let Some(geometry_error) = geometry_error {
-            let devices: Option<Vec<_>> = records
-                .iter()
-                .map(|record| {
-                    let identity = record["descriptor"].as_array()?;
-                    let [boot, pci] = identity.as_slice() else {
-                        return None;
+            let actual=&peer["descriptor"];
+            if geometry_error.is_some(){
+                if let Some([boot,pci])=actual.as_array().map(Vec::as_slice){
+                    if let (Some(a),Some(b))=(boot.as_str(),pci.as_str()){
+                        identities.push((a.to_owned(),b.to_owned()));
+                    }else{identity_valid=false;}
+                }else{identity_valid=false;}
+            }else if mismatch.is_none(){
+                if actual!=own{
+                    // Report the first unequal top-level field, rather
+                    // than copying both potentially large wire programs.
+                    let field=match (own.as_object(),actual.as_object()){
+                        (Some(a),Some(b))=>a.keys().chain(b.keys()).find(|k|a.get(*k)!=b.get(*k))
+                            .map_or("<descriptor>".to_owned(),|k|k.to_owned()),
+                        _=>"<descriptor>".to_owned(),
                     };
-                    Some((boot.as_str()?, pci.as_str()?))
-                })
-                .collect();
-            if !devices.is_some_and(crate::segmented_strategy::same_node_distinct_devices) {
-                return Err(geometry_error.into());
+                    mismatch=Some((rank,field));
+                }
             }
+        }
+        if let Some((rank,error))=failure{
+            return Err(format!("SEGMENTED_HOST_FAILURE phase={phase} rank={rank} error={error}"));
+        }
+        if let Some(geometry_error)=geometry_error{
+            if !identity_valid||!crate::segmented_strategy::same_node_distinct_devices(
+                identities.iter().map(|(a,b)|(a.as_str(),b.as_str()))){
+                return Err(geometry_error.into());}
             return Ok(());
         }
-        let first = &records[0]["descriptor"];
-        for (rank, record) in records.iter().enumerate().skip(1) {
-            if &record["descriptor"] != first {
-                return Err(format!(
-                    "SEGMENTED_HOST_MISMATCH phase={phase} rank={rank} expected={first} actual={}",
-                    record["descriptor"]
-                ));
-            }
+        if let Some((rank,field))=mismatch{
+            return Err(format!("SEGMENTED_HOST_MISMATCH phase={phase} rank={rank} field={field}"));
         }
         Ok(())
     }
@@ -351,6 +363,38 @@ mod tests {
                 && b.contains("rank=1 error=UNIT_EXPECTED_FAILURE")
         );
     }
+    #[test]
+    fn wide_agreement_streams_exact_descriptors_and_preserves_failure_priority(){
+        // Several large receipts, with an actual mismatch and a later
+        // local failure. All ranks must still see the first local error
+        // before any descriptor mismatch.
+        let common=std::sync::Arc::new(json!({"program":"0123456789abcdef".repeat(4096),"shape":[1,2,3]}));
+        let changed=std::sync::Arc::new(json!({"program":"0123456789abcdee".repeat(4096),"shape":[1,2,3]}));
+        for mode in 0..3{
+            let root=std::env::temp_dir().join(format!("mgbfs-host-wide-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+            std::fs::create_dir_all(&root).unwrap();
+            let world=8u32;
+            let jobs=(0..world).map(|rank|{
+                let root=root.clone();
+                let desc=if mode!=0&&rank==1{changed.clone()}else{common.clone()};
+                std::thread::spawn(move||{
+                    let agreement=HostAgreement{root,rank,world,timeout:Duration::from_secs(10),prefix:""};
+                    let local:Result<()>=if mode==2&&rank==5{Err("LATE_LOCAL_FAILURE".into())}else{Ok(())};
+                    agreement.agree("wide",&local,Some(desc.as_ref()))
+                })
+            }).collect::<Vec<_>>();
+            for job in jobs{
+                let result=job.join().unwrap();
+                match mode{
+                    0=>assert!(result.is_ok()),
+                    1=>assert!(result.unwrap_err().contains("SEGMENTED_HOST_MISMATCH") ),
+                    _=>assert!(result.unwrap_err().contains("rank=5 error=LATE_LOCAL_FAILURE")),
+                }
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn missing_rank_times_out_and_stale_phase_rejected() {
         let root = std::env::temp_dir().join(format!(

@@ -2856,7 +2856,8 @@ fn run_segmented(
             memory["resident_codec"] = "alphabet8-v1".into();
             memory["resident_alphabet_size"] = symbols.len().into();
         }
-        let mut report = serde_json::json!({"schema":2,"rank":rank,"world":launch.plan.world,"device":launch.devices[rank as usize],"status":status,"reason":reason,"graph_digest":launch.graph_digest,"states_sha256":sha,"layer_sizes":sizes,"layer_seconds":times,"layer_committed_seconds":committed,"bfs_seconds":bfs_seconds,"source_retries":bfs.source_retries(),"peak_owner_lanes":bfs.peak_owner_lanes(),"segment_strategy":bfs.strategy_name(),"segment_memory":memory,"size_profile_count":launch.size_profiles.len(),"online_size_profile_events":bfs.size_profile_events(),"setup_seconds":setup_seconds,"plan":rank_plan,"backend":backend,"profile_status":"NOT_THROUGHPUT_TUNED"});
+        let mut report = serde_json::json!({"schema":2,"rank":rank,"world":launch.plan.world,"device":launch.devices[rank as usize],"status":status,"reason":reason,"graph_digest":launch.graph_digest,"states_sha256":sha,"layer_sizes":sizes,"layer_seconds":times,"layer_committed_seconds":committed,"bfs_seconds":bfs_seconds,"source_retries":bfs.source_retries(),"peak_owner_lanes":bfs.peak_owner_lanes(),"segment_strategy":bfs.strategy_name(),"size_profile_count":launch.size_profiles.len(),"online_size_profile_events":bfs.size_profile_events(),"setup_seconds":setup_seconds,"plan":rank_plan,"backend":backend,"profile_status":"NOT_THROUGHPUT_TUNED"});
+        report["segment_memory"]=memory;
         if let Some(execution) = report["segment_memory"]
             .get("affine_packed_execution")
             .cloned()
@@ -2891,11 +2892,11 @@ fn run_segmented(
                 .collect::<String>();
             report["terminal_states_sha256"] = serde_json::json!(digest);
         }
-        std::fs::write(
-            output.join("report.json.tmp"),
-            serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("SEGMENTED_FINISH_REPORT rank={rank} {e}"))?;
+        let mut report_file=std::fs::File::create(output.join("report.json.tmp"))
+            .map_err(|e|format!("SEGMENTED_FINISH_REPORT rank={rank} {e}"))?;
+        serde_json::to_writer_pretty(&mut report_file,&report)
+            .map_err(|e|format!("SEGMENTED_FINISH_REPORT rank={rank} {e}"))?;
+        drop(report_file);
         bfs.quiesce()?;
         Ok(())
     })();

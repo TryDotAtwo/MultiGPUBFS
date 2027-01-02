@@ -1,7 +1,7 @@
 //! Compact exact rooted modular program. No dense affine model is materialized.
 use super::*;
 use mgbfs_core::graph_definition::GraphAction;
-use std::collections::{BTreeSet,VecDeque};
+use std::collections::VecDeque;
 use sha2::{Digest,Sha256};
 use std::io::{self,Write};
 use std::hash::{Hash,Hasher};
@@ -45,7 +45,7 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
         width as u128*(6*std::mem::size_of::<usize>()+std::mem::size_of::<u64>()+2*std::mem::size_of::<u32>()) as u128
             +7*std::mem::size_of::<Vec<usize>>() as u128+8
     }else{0};
-    let minimum_scratch=n as u128*words as u128*8+width as u128*16+
+    let minimum_scratch=n as u128*(words as u128*8+std::mem::size_of::<Vec<u64>>() as u128)+width as u128*24+
         generators.len() as u128*8*std::mem::size_of::<usize>() as u128+synchrony_scratch;
     let minimum_wire=(width as u128*(1+u128::from(synchronize))+generators.len() as u128)*4;
     if minimum_scratch+minimum_wire>u128::from(limit){return Err(HOST_STORAGE_REFUSAL);}
@@ -89,6 +89,7 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
         }}
     }
     let mut pivots=(0..width).filter(|&i|variable[i]).collect::<Vec<_>>();
+    drop(deps);drop(todo);drop(variable);
     let mut classes=None;
     if synchronize{
         if pivots.is_empty()||bias_count>=pivots.len(){return Err("ROOTED_SYNCHRONY_NO_REDUCTION");}
@@ -160,17 +161,24 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
         ranges.push((begin,wire.len()));
     }
     if wire.len()!=wire_words{return Err("ROOTED_SPARSE_SHAPE");}
-    let mut key_layout=None;let mut ideal_divisors=None;let mut ideal_scratch=0u128;
+    drop(coeff);
+    let mut key_layout=None;let mut ideal_divisors=None;
     if ideal{
         fn gcd(mut a:u64,mut b:u64)->u64{while b!=0{let c=a%b;a=b;b=c;}a}
         // All original labels participate before any edge alias reduction.
         // Bound adjacency allocation including amortized Vec growth.
         let all_nnz=lengths.iter().map(|&(_,n)|n as u128).sum::<u128>();
-        ideal_scratch=2*all_nnz*std::mem::size_of::<(usize,u32)>() as u128+
+        let ideal_scratch=all_nnz*std::mem::size_of::<(usize,u32)>() as u128+
             r as u128*(std::mem::size_of::<Vec<(usize,u32)>>()+
-            4*std::mem::size_of::<usize>()+2*std::mem::size_of::<u32>())as u128;
+            4*std::mem::size_of::<usize>()+2*std::mem::size_of::<u32>())as u128+8;
         if wire_bytes as u128+scratch as u128+ideal_scratch>u128::from(limit){return Err(HOST_STORAGE_REFUSAL);}
-        let mut div=vec![q;r];let mut edges=vec![Vec::<(usize,u32)>::new();r];
+        let mut counts=vec![0usize;r];
+        for &(a,b) in &ranges{let mut at=a+1;while at<b{
+            let i=wire[at]as usize;let n=wire[at+2]as usize;at+=3;
+            for _ in 0..n{let j=wire[at]as usize;at+=2;if i!=j{counts[j]+=1;}}
+        }}
+        let mut div=vec![q;r];let mut edges=reserved::<Vec<(usize,u32)>>(r)?;
+        for count in counts{edges.push(reserved::<(usize,u32)>(count)?);}
         for &(a,b)in &ranges{let mut at=a+1;
             while at<b{let i=wire[at]as usize;let bias=wire[at+1];let n=wire[at+2]as usize;at+=3;
                 div[i]=gcd(u64::from(div[i]),u64::from(bias))as u32;
@@ -178,12 +186,14 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
             }
         }
         let mut pending=div.iter().map(|&d|d<q).collect::<Vec<_>>();
-        let mut queue=(0..r).filter(|&i|pending[i]).collect::<VecDeque<_>>();
+        let mut queue=VecDeque::new();queue.try_reserve_exact(r).map_err(|_|HOST_STORAGE_REFUSAL)?;
+        queue.extend((0..r).filter(|&i|pending[i]));
         while let Some(j)=queue.pop_front(){pending[j]=false;
             for &(i,a)in &edges[j]{let d=gcd(u64::from(div[i]),u64::from(a)*u64::from(div[j]))as u32;
                 if d!=div[i]{div[i]=d;if !pending[i]{pending[i]=true;queue.push_back(i);}}
             }
         }
+        drop(edges);drop(queue);drop(pending);
         let mut meta=reserved::<u64>(r+1)?;let mut offset=0u64;
         for &d in &div{let modulus=q/d;meta.push((offset<<32)|u64::from(modulus));
             offset+=u64::from(32-(modulus-1).leading_zeros());}
@@ -192,26 +202,52 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
         if new_bytes>=key_bytes{return Err("ROOTED_IDEAL_NO_REDUCTION");}
         key_bytes=new_bytes;key_layout=Some(meta);ideal_divisors=Some(div);
     }
-    let mut labels=reserved::<usize>(generators.len())?;let mut seen=BTreeSet::new();
-    for(i,&(a,b))in ranges.iter().enumerate(){if !reduce||(lengths[i].0!=0&&seen.insert(&wire[a..b])){labels.push(i);}}
+    let mut labels=reserved::<usize>(generators.len())?;
+    labels.extend((0..generators.len()).filter(|&i|!reduce||lengths[i].0!=0));
+    if reduce{
+        let part=|i:usize|{let(a,b)=ranges[i];&wire[a..b]};
+        labels.sort_unstable_by(|&i,&j|part(i).cmp(part(j)).then(i.cmp(&j)));
+        // Exact equality only; keep the first original label of each
+        // nonidentity program, then restore original route order.
+        labels.dedup_by(|i,j|part(*i)==part(*j));labels.sort_unstable();
+    }
     if labels.is_empty(){labels.push(0);}
     let nnz=labels.iter().map(|&i|lengths[i].1).sum();
     let changed=labels.iter().map(|&i|lengths[i].0).sum();
+    drop(lengths);
     let decode_nnz=classes.as_ref().map_or(r,|m|m.iter().filter(|&&b|b!=0).count());
     let full=ProgramShape{transition_rows:labels.len()*r,transition_nnz:nnz,changed_rows:changed,
         generators:labels.len(),sparse_rows:false,outputs:width,decode_nnz,table_entries:0};
     let shape=if sparse_requested{let sparse=ProgramShape{sparse_rows:true,..full};
         if sparse.bytes()?>=full.bytes()?{return Err("AFFINE_PACKED_SPARSE_ROWS_NOT_SMALLER");}sparse}else{full};
     let program_bytes=shape.bytes()?.checked_add(key_layout.as_ref().map_or(0,|v|8*v.len()as u64)).ok_or(HOST_STORAGE_REFUSAL)?;
-    // Wire + hex receipt, report clone/serialization, compact Value and
-    // label text, live sparse program and bounded dependency/range scratch.
-    // The eight-wire bound covers these simultaneous string phases without
-    // a dense JSON tree or full tagged program. Unknown host headroom uses
-    // the historical allocation allowance, never an assumed large budget.
+    // The earlier checks cover discovery, wire and ideal propagation.
+    // Program construction retains only the remaining decoder/range
+    // arrays. Streaming report/consensus never overlaps that scratch or
+    // the ordinal upload arrays; the exact receipt is moved into the
+    // consensus descriptor and back, and peer files are read singly.
+    let live_build=(origin.capacity()*std::mem::size_of::<u32>()+
+        pivots.capacity()*std::mem::size_of::<usize>()+
+        classes.as_ref().map_or(0,|v|v.capacity()*std::mem::size_of::<usize>())+
+        ranges.capacity()*std::mem::size_of::<(usize,usize)>()+
+        labels.capacity()*std::mem::size_of::<usize>())as u128;
     let label_bytes=graph.generator_names.iter().map(|s|s.len() as u128).sum::<u128>();
-    let required=u128::from(program_bytes)+8*wire_bytes as u128+scratch as u128+ideal_scratch+
-        if ideal{u128::from(program_bytes)+r as u128*4*std::mem::size_of::<serde_json::Value>()as u128}else{0}+
-        label_bytes*8+(graph.generator_names.len() as u128+24)*2*std::mem::size_of::<serde_json::Value>() as u128;
+    let metadata=label_bytes*8+(graph.generator_names.len() as u128+24)*2*std::mem::size_of::<serde_json::Value>() as u128
+        +if ideal{r as u128*4*std::mem::size_of::<serde_json::Value>()as u128}else{0};
+    let program=u128::from(program_bytes);let wire_charge=wire_bytes as u128;
+    let retained_routes=(labels.capacity()*std::mem::size_of::<usize>())as u128;
+    // Keep the proof-string allowance conservative: one local receipt,
+    // one peer's encoded record and its parsed Value (three hex copies).
+    // Metadata includes label escaping and repeated Value arrays.
+    let report_phase=program+6*wire_charge+metadata+retained_routes;
+    // Ordinal upload adds a subset of the primitive arrays, bounded by
+    // one extra program plus its rank divisor vector; no cloned host
+    // program, consensus descriptor or serialized receipt remains.
+    let upload_phase=program+(if ideal{program+4*r as u128}else{0})
+        +2*wire_charge+metadata+retained_routes;
+    let build_phase=program+wire_charge+live_build+if ideal{4*r as u128}else{0};
+    let receipt_phase=program+3*wire_charge+metadata+retained_routes+if ideal{4*r as u128}else{0};
+    let required=build_phase.max(receipt_phase).max(report_phase).max(upload_phase);
     if required>u128::from(limit){return Err(if available.is_none(){HOST_STORAGE_UNVERIFIED}else{HOST_STORAGE_REFUSAL});}
     let lens=shape.arrays()?;
     let mut out=PackedAffine{coordinates:None,prime:q,rank_digits:r,original_generator_count:generators.len(),
@@ -243,6 +279,7 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
         out.decode_offsets.push(out.decode_columns.len() as u64);out.table_offsets.push(0);out.table_lengths.push(0);
     }
     if out.program_bytes()?!=program_bytes{return Err("AFFINE_PACKED_PROGRAM_GEOMETRY");}
+    drop(ranges);drop(origin);drop(pivots);drop(classes);
     let graph_digest=graph.semantic_digest().map_err(|_|"AFFINE_PACKED_GRAPH_DIGEST")?.iter().map(|b|format!("{b:02x}")).collect::<String>();
     let mut hex=String::new();hex.try_reserve_exact(2*wire_bytes).map_err(|_|HOST_STORAGE_REFUSAL)?;
     use std::fmt::Write as _;
@@ -251,7 +288,8 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
         "key_bytes":key_bytes,"original_elements":width,"adapter":if ideal{if synchronize{"matrix-rooted-synchrony-ideal"}else{"matrix-rooted-ideal"}}else if synchronize{"matrix-rooted-synchrony"}else{"matrix-rooted-sparse"},
         "original_generators":graph.generator_names,"packing":if ideal{"le-variable-ideal-bits-v1"}else{"le-bitstring-bytes-v1"},
         "full_reachable_orbit_certified":false,"domain_kind":if ideal{"closed-ideal-box"}else{"closed-modular-box"},
-        "source_graph_digest":graph_digest,"rooted_program":hex});
+        "source_graph_digest":graph_digest});
+    out.receipt["rooted_program"]=serde_json::Value::String(hex);
     if let Some(div)=ideal_divisors{out.receipt["digit_divisors"]=serde_json::json!(div);}
     out.digest=streaming_digest(&out.receipt);out.receipt["program_digest"]=out.digest.clone().into();
     if labels.len()!=generators.len(){out.route_labels=Some(labels);}

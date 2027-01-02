@@ -318,14 +318,14 @@ impl SegmentedDistributedBfs {
             None
         };
         let pinned_owner_cuts = cuts.filter(|_| owner_weights.is_some());
-        let packed_host: Result<_> = match g {
+        let mut packed_host: Result<_> = match g {
             Some(graph) => {
                 crate::permutation_bitmap::PackedAffine::from_env(graph).map_err(str::to_owned)
             }
             None => Ok(None),
         };
         let packed_history_proof=std::cell::Cell::new(None);
-        let config: Result<_> = (|| {
+        let mut config: Result<_> = (|| {
             p.validate(packed_host.as_ref().map_err(Clone::clone)?.as_ref().map_or(g.map_or(1, |graph| graph.generator_count() as u32),|codec|codec.route_generators()))?;
             if let Some(g) = g {
                 g.validate()?;
@@ -1688,7 +1688,6 @@ impl SegmentedDistributedBfs {
             let descriptor = serde_json::json!({"path_parent_abi":nearest_fns.is_some(),"window_abi":window,"target_roots":target_roots,"world":p.world,"shards":p.shards,"elements":p.elements,"state_bytes":p.state_bytes,"batch":p.batch,"queue_capacity":p.queue_capacity,"bitmap":bitmap_mode,"bitmap_banks":bitmap_banks,"bitmap_dense":dense_fns.is_some(),"bitmap_relative_order":relative_order,"bitmap_owner_suffix":owner_suffix,"bitmap_pack4_symbols":pack4.map(|v|v.dictionary.symbols[..v.dictionary.distinct as usize].to_vec()),"strategy":strategy_advertisement,"compact_positions":compact_positions,"hash_bits":bits,"owner_cuts":cuts,"packet_route_lookahead":p.compact_route_lookahead,"packet_ring_slots":p.compact_packet_slots,"packet_receive_slots":p.compact_receive_slots,"packet_control":packet_config.and_then(|config|config.endpoint).map(|endpoint|endpoint.advertised.to_string()),"packet_pack4":packet_config.is_some_and(|config|matches!(config.codec,Some(PacketCodec::Pack4(_)))),"packet_pack4_direct":packet_config.is_some_and(|config|config.pack4_wire_owner.is_some()),"packet_binary":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Binary(bits,_))=>Some(bits+1),_=>None}),"packet_range16_base":packet_config.and_then(|config|match config.codec{Some(PacketCodec::Range16(base,_))=>Some(base),_=>None}),"loop_free_route":loop_free.as_ref().map(LoopFreeRouteSpec::kind),"boundary_moves":loop_free.as_ref().and_then(LoopFreeRouteSpec::moves)});
             let mut descriptor = descriptor;
             if let Some(codec) = packed {
-                descriptor["affine_packed"] = codec.receipt.clone();
                 descriptor["affine_packed_route_labels"]=serde_json::json!(codec.route_labels);
             }
             if local_rank {
@@ -1882,8 +1881,18 @@ impl SegmentedDistributedBfs {
                 affine_sparse_generation,
             ))
         })();
+        // The readiness descriptor needs the exact receipt, but the
+        // host program is not used during agreement. Move the Value
+        // into the descriptor and restore it after the collective.
+        if let (Ok(Some(codec)),Ok(ref mut configured))=(&mut packed_host,&mut config){
+            configured.12["affine_packed"]=std::mem::take(&mut codec.receipt);
+        }
         let descriptor = config.as_ref().ok().map(|x| &x.12);
-        ready.agree("configuration", &config, descriptor)?;
+        let agreement=ready.agree("configuration", &config, descriptor);
+        if let (Ok(Some(codec)),Ok(ref mut configured))=(&mut packed_host,&mut config){
+            codec.receipt=std::mem::take(&mut configured.12["affine_packed"]);
+        }
+        agreement?;
         let (
             p,
             strategy_advertisement,
@@ -1897,7 +1906,7 @@ impl SegmentedDistributedBfs {
             immutable_routes,
             pack4,
             packet_config,
-            _,
+            configuration_descriptor,
             nearest_fns,
             dense_fns,
             relative_order,
@@ -1919,6 +1928,7 @@ impl SegmentedDistributedBfs {
             affine_binary_generation,
             affine_sparse_generation,
         ) = config?;
+        drop(configuration_descriptor);
         let generation_topology_error = if interval_generation_v2 {
             Some("BITMAP_MIXED_INTERVAL_GENERATION_V2_REQUIRES_ONE_NODE_DISTINCT_GPUS")
         } else if weighted_owners.is_some() && generation_parent_format.is_some() {
@@ -1931,7 +1941,8 @@ impl SegmentedDistributedBfs {
         }
         let prepared: Result<_> = (|| {
             crate::segmented_host_ready::injected("base")?;
-            let base = match (packed_host.as_ref().map_err(Clone::clone)?.as_ref(), g) {
+            let packed_host=packed_host?;
+            let base = match (packed_host.as_ref(), g) {
                 (Some(codec), Some(_)) => GenericNativeBfs::new_coordinate_buffer_base(
                     device,
                     tiny,
@@ -1942,20 +1953,18 @@ impl SegmentedDistributedBfs {
                 }
                 (_, None) => GenericNativeBfs::new_rank_buffer_base(device, tiny)?,
             };
-            let packed_device = packed_host
-                .as_ref()
-                .map_err(Clone::clone)?
-                .as_ref()
-                .map(|host| {
-                    affine_packed::Device::new(
-                        host.clone(),
-                        base.device,
-                        base.stream.ptr,
-                        save_all_states,
-                        packed_history_proof.get(),
-                    )
-                })
-                .transpose()?;
+            // The checked host program has no consumer after this
+            // constructor. Transfer ownership, rather than cloning all
+            // primitive arrays and the receipt during ideal upload.
+            let packed_device = packed_host.map(|host| {
+                affine_packed::Device::new(
+                    host,
+                    base.device,
+                    base.stream.ptr,
+                    save_all_states,
+                    packed_history_proof.get(),
+                )
+            }).transpose()?;
             let cold = cold
                 .as_ref()
                 .map(|spec| ColdHistory::new(spec, rank, p.elements, p.state_bytes))

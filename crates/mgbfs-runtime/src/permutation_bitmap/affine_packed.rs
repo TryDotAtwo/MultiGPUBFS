@@ -755,6 +755,38 @@ mod tests {
     }
 
     #[test]
+    fn phase_storage_preserves_wide_composite_sparse_wire_under_legacy_headroom(){
+        let count=64usize;let n=count+2;let q=12u32;
+        let identity=||(0..n*n).map(|i|i64::from(i/n==i%n)).collect::<Vec<_>>();
+        let mut generators=Vec::new();
+        for i in 0..count{
+            let mut a=identity();let (u,v)=if i%2==0{(1,2)}else{(2,1)};
+            a[i*n+count]=u;a[i*n+count+1]=v;
+            generators.push(MatrixGeneratorV2{matrix:a,modulo:q});
+            let mut a=identity();a[i*n+i]=-1;
+            generators.push(MatrixGeneratorV2{matrix:a,modulo:q});
+        }
+        let mut start=vec![0i64;2*count];start.extend([1,0,0,1]);
+        let graph=GraphDefinitionV2{schema:2,name:"wide composite phase control".into(),
+            generator_names:(0..generators.len()).map(|i|i.to_string()).collect(),expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:n as u32,cols:2,generators},start};
+        let actual=PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,true,||None).unwrap();
+        let ample=PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,true,||Some(u64::MAX)).unwrap();
+        assert_eq!(actual.receipt,ample.receipt);assert_eq!(actual.key_bytes,64);
+        assert_eq!(actual.program_bytes(),ample.program_bytes());
+        assert!(PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,true,||Some(0)).is_err());
+        let ideal=PackedAffine::compile_layout(&graph,"matrix-rooted-ideal",false,true,||Some(u64::MAX)).unwrap();
+        assert_eq!(ideal.key_bytes,56);
+        for seed in 0..3{
+            let digits=(0..actual.rank_digits).map(|i|((i+seed)%q as usize)as u32).collect::<Vec<_>>();
+            let key=actual.pack(&digits).unwrap();let physical=program_decode(&actual,&key);
+            for label in 0..graph.generator_count(){
+                assert_eq!(program_decode(&actual,&program_step(&actual,label,&key)),graph.successor(&physical,label).unwrap());
+            }
+        }
+    }
+
+    #[test]
     fn synchronized_rooted_codec_preserves_all_labelled_deviations(){
         use std::collections::BTreeSet;
         for q in 2u32..=7{for cols in [1usize,2]{
