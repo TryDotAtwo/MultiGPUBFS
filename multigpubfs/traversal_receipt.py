@@ -91,7 +91,7 @@ def read_rank_state_archive(rank_output, native_report, *, disk_budget=None):
     width = plan.get("elements", rank["state_width"])
     resident = plan.get("resident_state")
     if resident is not None:
-        from .affine_packed import validate_certificate, reduced_route_labels
+        from .affine_packed import validate_certificate, reduced_route_labels, wide_key_geometry, PACKED_SEPARATE_PAYLOAD
 
         certificate = native_report.get("segment_memory", {}).get("affine_packed")
         if not validate_certificate(certificate):
@@ -106,8 +106,12 @@ def read_rank_state_archive(rank_output, native_report, *, disk_budget=None):
                     or len(labels)==len(certificate["original_generators"])):
                 raise RuntimeError("STATE_ARCHIVE_RANK_RECEIPT_WIDTH")
             expected["route_labels"]=labels
+        execution=native_report.get("segment_memory",{}).get("affine_packed_execution")
         if (not _count(source_width) or not 1 <= source_width < 1 << 32
-                or not _count(key_bytes) or not 1 <= key_bytes <= 24
+                or not _count(key_bytes) or not (1<=key_bytes<=24 or wide_key_geometry(certificate)
+                    and isinstance(execution,dict) and execution.get("route_payload")==PACKED_SEPARATE_PAYLOAD
+                    and type(execution.get("route_payload_bytes")) is int and execution["route_payload_bytes"]==key_bytes
+                    and execution.get("program_digest")==certificate["program_digest"])
                 or type(plan.get("elements")) is not int or plan["elements"] != key_bytes
                 or type(plan.get("state_bytes")) is not int or plan["state_bytes"] != 1
                 or not isinstance(resident, dict)

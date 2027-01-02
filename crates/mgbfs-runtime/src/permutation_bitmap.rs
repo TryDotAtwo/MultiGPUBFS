@@ -11,7 +11,7 @@ mod affine;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub(crate) use affine::AffineRank;
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
-pub(crate) use affine::PackedAffine;
+pub(crate) use affine::{PackedAffine,PACKED_AFFINE_MAX_KEY_BYTES};
 
 #[cfg(any(test, all(feature = "cuda", target_os = "linux")))]
 mod binary_matrix;

@@ -1,8 +1,11 @@
 //! Exact byte coordinates for segmented hash. No scalar hull rank is required.
-use super::{addmul, layout, AffineCoordinates, Physical, MAX_PROGRAM};
+use super::{addmul, layout, AffineCoordinates, Physical, MAX_PROGRAM, MAX_WIDTH};
 use mgbfs_core::graph_definition::GraphDefinitionV2;
 
-pub(crate) const MAX_KEY_BYTES: usize = 24;
+// A packed record stores at most 24 bytes inline. The exact key
+// itself is a finite-ring digit word; the separately allocated payload
+// is bounded by the existing affine coordinate rank and u32 digits.
+pub(crate) const MAX_KEY_BYTES: usize = MAX_WIDTH * std::mem::size_of::<u32>();
 // The historical Dense tagged limit does not constrain sparse v1 arrays.
 // Larger sparse programs still require known host headroom and ordinary
 // live native device admission. Keep the old limit for unknown host resources.
@@ -262,6 +265,7 @@ impl PackedAffine {
             AffineCoordinates::compile(graph, adapter)?
         };
         let r = coordinates.basis.len();
+        if r>MAX_WIDTH{return Err("AFFINE_PACKED_RANK_DIGITS_LIMIT");}
         let p = coordinates.prime;
         let digit_bits = 32 - (p - 1).leading_zeros();
         let key_bytes = r
@@ -525,6 +529,50 @@ mod tests {
                 }
             })
             .collect()
+    }
+    #[test]
+    fn wide_packed_key_beyond_inline_record_preserves_every_physical_layer(){
+        use std::collections::BTreeSet;
+        // Independent coordinate reflections: full affine chart over a
+        // high prime, but exactly 2^r reachable states. The key is 28
+        // bytes, exceeding the inline record without changing semantics.
+        let r=7usize;let q=2147483647u32;
+        let matrices=(0..r).map(|axis|{
+            let matrix=(0..r).flat_map(|i|(0..r).map(move |j|if i==j{if i==axis{-1}else{1}}else{0})).collect();
+            MatrixGeneratorV2{matrix,modulo:q}
+        }).collect();
+        let g=GraphDefinitionV2{schema:2,name:"wide key reflections".into(),start:vec![1;r],
+            generator_names:(0..r).map(|i|i.to_string()).collect(),expected_max_unique_states:Some(1<<r),
+            action:GraphAction::Matrix{rows:r as u32,cols:1,generators:matrices}};
+        let codec=PackedAffine::compile(&g,"matrix").unwrap();
+        assert_eq!((codec.coordinates.basis.len(),codec.key_bytes),(r,28));
+        let mut original=BTreeSet::from([g.start.clone()]);
+        let mut physical_seen=original.clone();
+        let mut frontier=BTreeSet::from([codec.seed()]);
+        let mut seen=frontier.clone();
+        while !original.is_empty(){
+            assert_eq!(frontier.iter().map(|x|program_decode(&codec,x)).collect::<BTreeSet<_>>(),original);
+            let mut next=BTreeSet::new();let mut physical_next=BTreeSet::new();
+            for key in &frontier{
+                let physical=program_decode(&codec,key);
+                assert_eq!(codec.pack(&codec.coordinates.encode_digits(&physical).unwrap()).unwrap(),*key);
+                for label in 0..r{
+                    let target=program_step(&codec,label,key);
+                    let want=g.successor(&physical,label).unwrap();
+                    assert_eq!(program_decode(&codec,&target),want);
+                    if seen.insert(target.clone()){next.insert(target);}
+                }
+            }
+            for physical in &original{for label in 0..r{
+                let want=g.successor(physical,label).unwrap();
+                if physical_seen.insert(want.clone()){physical_next.insert(want);}
+            }}
+            frontier=next;original=physical_next;
+        }
+        assert!(frontier.is_empty());
+        assert_eq!((seen.len(),physical_seen.len()),(1<<r,1<<r));
+        let mut bad=codec.seed();*bad.last_mut().unwrap()|=128;
+        assert!(codec.unpack(&bad).is_err());
     }
     #[test]
     fn affine_word_module_lowering_matches_native_residue_program() {

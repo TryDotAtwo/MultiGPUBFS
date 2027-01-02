@@ -502,7 +502,7 @@ class Cluster:
                                        resolve_traversal_memory, weighted_generation_requested, weighted_interval_action,
                                        traversal_policy_environment, weighted_rotation_max_degree)
         from .native_distribution import native_runtime
-        from .affine_packed import (PACKED_AFFINE_ABI, PACKED_DYNAMIC_PROGRAM_ABI,
+        from .affine_packed import (PACKED_AFFINE_ABI, PACKED_DYNAMIC_PROGRAM_ABI, PACKED_WIDE_PAYLOAD_ABI,
                                    packed_limit_record, intersect_packed_limit_records)
 
         native, env = native_runtime(job["executable"], devices=(self._local_device(),))
@@ -674,7 +674,7 @@ class Cluster:
             agreement["dihedral_modes"] = modes
             if PACKED_AFFINE_ABI in features:
                 agreement["packed_limits"] = intersect_packed_limit_records(
-                    [peer.get("packed_limits", {}) for peer in peers], dynamic=PACKED_DYNAMIC_PROGRAM_ABI in features)
+                    [peer.get("packed_limits", {}) for peer in peers], dynamic=PACKED_DYNAMIC_PROGRAM_ABI in features,wide=PACKED_WIDE_PAYLOAD_ABI in features)
             if BITMAP_WEIGHTED_ROTATION_ABI in features:
                 agreement[BITMAP_WEIGHTED_ROTATION_MAX_DEGREE] = min(
                     peer.get(BITMAP_WEIGHTED_ROTATION_MAX_DEGREE, 13) for peer in peers

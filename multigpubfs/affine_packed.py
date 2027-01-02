@@ -45,6 +45,10 @@ def key_byte_width(coordinates):
 # limit, not a performance heuristic or an estimate of peak GPU memory.
 NATIVE_PACKED_PROGRAM_LIMIT = 8192 * 8
 PACKED_DYNAMIC_PROGRAM_ABI = "segmented_affine_packed_dynamic_program_v1"
+PACKED_WIDE_PAYLOAD_ABI = "segmented_affine_packed_wide_payload_v1"
+PACKED_SEPARATE_PAYLOAD = "separate-exact-byte-soa-v1"
+PACKED_RANK_DIGITS_LIMIT = 256
+PACKED_KEY_BYTES_LIMIT = PACKED_RANK_DIGITS_LIMIT * 4
 PACKED_GENERATOR_REDUCTION_ABI = "segmented_affine_packed_generator_reduction_v1"
 PACKED_SHARED_OUTPUT_ABI = "segmented_affine_packed_shared_output_v1"
 PACKED_STORAGE_LEGACY = "live-host-and-native-vram-v1"
@@ -67,7 +71,11 @@ def packed_native_limits(capabilities):
     program=capabilities.get(PACKED_MAX_PROGRAM_BYTES,0 if dynamic else NATIVE_PACKED_PROGRAM_LIMIT)
     if any(type(v) is not int or v<=0 for v in (key,rank)) or type(program) is not int or program<0 or program==0 and not dynamic:
         raise ValueError("AFFINE_PACKED_NATIVE_LIMIT_INVALID")
-    return min(key,24),min(rank,256),(None if dynamic and program==0 else min(program,NATIVE_PACKED_PROGRAM_LIMIT) if not dynamic else program)
+    rank=min(rank,PACKED_RANK_DIGITS_LIMIT)
+    # Wide payload requires an explicit negotiated route capability.
+    # Four bytes per admitted u32 digit is the exact upper geometry.
+    key_cap=rank*4 if capabilities.get(PACKED_WIDE_PAYLOAD_ABI) is True else 24
+    return min(key,key_cap),rank,(None if dynamic and program==0 else min(program,NATIVE_PACKED_PROGRAM_LIMIT) if not dynamic else program)
 
 
 def packed_limit_record(capabilities):
@@ -76,10 +84,10 @@ def packed_limit_record(capabilities):
             PACKED_MAX_PROGRAM_BYTES:0 if program is None else program}
 
 
-def intersect_packed_limit_records(records, *, dynamic):
+def intersect_packed_limit_records(records, *, dynamic, wide=False):
     """The weakest advertised limit, with legacy defaults for old peers."""
     values=[packed_native_limits(dict(row, **{PACKED_DYNAMIC_PROGRAM_ABI:dynamic or
-        row.get(PACKED_MAX_PROGRAM_BYTES)==0})) for row in records]
+        row.get(PACKED_MAX_PROGRAM_BYTES)==0,PACKED_WIDE_PAYLOAD_ABI:wide})) for row in records]
     key=min(v[0] for v in values);rank=min(v[1] for v in values)
     limits=[v[2] for v in values if v[2] is not None]
     if not dynamic:limits.append(NATIVE_PACKED_PROGRAM_LIMIT)
@@ -290,6 +298,14 @@ def certificate(graph, coordinates, *, bridge=None):
     return value
 
 
+def wide_key_geometry(value):
+    """Check the exact u32 digit word bound, not the 24-byte inline record."""
+    width,rank,q,bits=(value.get(k) for k in ("key_bytes","rank_digits","prime","digit_bits"))
+    return (all(type(v) is int for v in (width,rank,q,bits)) and 24<width<=PACKED_KEY_BYTES_LIMIT
+            and 0<=rank<=PACKED_RANK_DIGITS_LIMIT and 2<=q<=0xffffffff
+            and bits==(q-1).bit_length() and width==max(1,(rank*bits+7)//8))
+
+
 def validate_certificate(value, expected=None):
     if not isinstance(value, dict):
         return False
@@ -370,6 +386,11 @@ def execution_evidence(report, expected, *, archive=False, reduced=None):
                 or not 0 <= proof["route_launches"] < 1 << 64
                 or archive and proof.get("archive_output") != "gpu-original-i64-v1"):
             return None
+        if expected["key_bytes"]>24 and (not wide_key_geometry(expected)
+                or proof.get("route_payload")!=PACKED_SEPARATE_PAYLOAD
+                or type(proof.get("route_payload_bytes")) is not int
+                or proof["route_payload_bytes"]!=expected["key_bytes"]):
+            return None
         route_labels = proof.get("route_labels")
         if (route_labels is not None and (route_labels != expected_labels
                 or any(type(x) is not int for x in route_labels))
@@ -439,6 +460,9 @@ def execution_evidence(report, expected, *, archive=False, reduced=None):
         identity = {key: proof[key] for key in (
             "generation", "equality", "state_bytes", "elements", "source_elements",
             "program_digest", "original_generators", "original_output")}
+        if expected["key_bytes"]>24:
+            identity["route_payload"]=proof["route_payload"]
+            identity["route_payload_bytes"]=proof["route_payload_bytes"]
         if route_labels is not None:
             identity["route_labels"]=route_labels
         if proofs and identity.get("route_labels")!=proofs[0].get("route_labels"):
@@ -497,6 +521,17 @@ def check_admission(admission, expected, *, reduced=None):
                           program_bytes=geometry["native_program_bytes"],generator_bytes=geometry["native_generator_bytes"])
     if policy==PACKED_STORAGE_SHARED:
         expected_storage["output_chunk_rows"]=geometry["output_chunk_rows"]
+    if actual["key_bytes"]>24:
+        if policy!=PACKED_STORAGE_SHARED or not wide_key_geometry(actual):
+            raise RuntimeError("AFFINE_PACKED_ADMISSION_WIDE_PAYLOAD_MISMATCH")
+        expected_storage.update(route_payload=PACKED_SEPARATE_PAYLOAD,route_payload_bytes=actual["key_bytes"])
+        # Both independently admitted local padded and multi-rank compact
+        # routes store a separate complete byte word, never a packed record.
+        if any(type(plan.get("world")) is not int or not 1<=plan["world"]<=128
+               or plan.get("shards")!=1 or plan["world"]>1 and plan.get("compact_transport") is not True
+               for plan in plans):
+            raise RuntimeError("AFFINE_PACKED_ADMISSION_WIDE_PAYLOAD_MISMATCH")
+
     if ((storage is not None or geometry["native_program_bytes"] > NATIVE_PACKED_PROGRAM_LIMIT)
             and storage != expected_storage or any(type(plan.get("generator_bytes")) is not int
                    or plan["generator_bytes"] < geometry["native_generator_bytes"] for plan in plans)):

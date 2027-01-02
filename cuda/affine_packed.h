@@ -94,6 +94,10 @@ int mgbfs_segmented_affine_packed_validate_v1(MgbfsAffinePackedProgramV1 program
  * error invalidates the whole tile, as for the existing route. */
 int mgbfs_segmented_compact_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
  void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream);
+/* Same exact key producer, but separate payload is padded to queue capacity.
+ * Native one-rank wide keys use this ABI, never compact stride as padded. */
+int mgbfs_segmented_padded_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+ void* scratch, size_t scratch_bytes, uint32_t max_output_rows, void* stream);
 /* Bounded original-i64 SoA extraction only. input points to packed_bytes planes
  * of input_stride bytes; output has output_elements planes of output_stride
  * i64 values. Output starts at row zero. Every input key is checked first.

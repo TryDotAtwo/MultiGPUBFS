@@ -81,6 +81,7 @@ struct Functions {
     validate: Validate,
     residue: Option<Validate>,
     route: Route,
+    padded: Option<Route>,
     decode: Decode,
 }
 impl Functions {
@@ -104,6 +105,7 @@ impl Functions {
                 residue: symbol(b"mgbfs_segmented_affine_packed_validate_residue_v1\0"),
                 validate: symbol(b"mgbfs_segmented_affine_packed_validate_v1\0")?,
                 route: symbol(b"mgbfs_segmented_compact_affine_packed_route_v1\0")?,
+                padded: symbol(b"mgbfs_segmented_padded_affine_packed_route_v1\0"),
                 decode: symbol(b"mgbfs_segmented_affine_packed_decode_v1\0")?,
             })
         }
@@ -112,6 +114,7 @@ impl Functions {
 pub(super) fn residue_ready() -> bool {
     Functions::load().and_then(|f| f.residue).is_some()
 }
+pub(super) fn wide_ready()->bool{Functions::load().and_then(|f|f.padded).is_some()}
 pub(super) fn ready() -> bool {
     Functions::load().is_some()
 }
@@ -232,9 +235,11 @@ impl Device {
         bytes: usize,
         max_rows: u32,
         stream: *mut c_void,
+        padded:bool,
     ) -> Result<()> {
+        let route=if padded{self.functions.padded.ok_or("AFFINE_PACKED_WIDE_PAYLOAD_ABI_MISSING")?}else{self.route};
         crate::generic_native::checked!(mgbfs_segmented_compact_affine_packed_route_v1, unsafe {
-            (self.route)(args, scratch, bytes, max_rows, stream)
+            route(args, scratch, bytes, max_rows, stream)
         })?;
         self.route_launches
             .set(self.route_launches.get().saturating_add(1));
@@ -342,6 +347,7 @@ impl Device {
             "original_generators":self.host.coordinates.move_linear.len(),
             "route_launches":self.route_launches.get()});
         if let Some(labels)=&self.host.route_labels {result["route_labels"]=serde_json::json!(labels);}
+        if self.host.key_bytes>24{result["route_payload"]="separate-exact-byte-soa-v1".into();result["route_payload_bytes"]=self.host.key_bytes.into();}
         result
     }
 }

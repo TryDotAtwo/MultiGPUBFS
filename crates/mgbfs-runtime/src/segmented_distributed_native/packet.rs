@@ -4632,7 +4632,7 @@ impl SegmentedDistributedBfs {
                     shards: p.shards,
                     queue_capacity: p.queue_capacity,
                     hash_bits: self.bits,
-                    inline_payload: 1,
+                    inline_payload: u32::from(p.packed_candidates()),
                     reserved: 0,
                     owner_to_rank: self.map.ptr.cast(),
                     owner_cuts: self.cuts.as_ref().map_or(ptr::null(), |v| v.ptr.cast()),
@@ -4645,6 +4645,7 @@ impl SegmentedDistributedBfs {
                 scratch.bytes,
                 transport.producer_rows,
                 stream,
+                false,
             )?;
         } else if let Some(route) = &self.loop_free_route {
             let route_bound = route.route_bound(self.base.generators);

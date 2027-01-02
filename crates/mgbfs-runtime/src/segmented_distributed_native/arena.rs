@@ -352,6 +352,7 @@ impl SegmentedDistributedBfs {
                     || (p.world == 1 && p.shards != 1)
                     || (p.world > 1 && !p.compact_transport)
                     || !affine_packed::ready()
+                    || (!p.packed_candidates()&&!affine_packed::wide_ready())
                 {
                     return Err("AFFINE_PACKED_RESIDENT_IDENTITY".into());
                 }
@@ -808,7 +809,7 @@ impl SegmentedDistributedBfs {
             let tiny = GenericMemoryPlan::with_storage(p.elements, 1, p.state_bytes)?;
             // Permutations preserve the root alphabet. Encode only a proven domain
             // and keep the entire state for the owner's collision comparison.
-            let byte_packet_bits = if !route_provenance
+            let byte_packet_bits = if packed.is_none() && !route_provenance
                 && std::env::var("MGBFS_SEGMENT_PACKET_BINARY").as_deref() == Ok("1")
                 && !bitmap_mode
                 && p.state_bytes == 1

@@ -47,7 +47,7 @@ impl SegmentedDistributedBfs {
                         shards: p.shards,
                         queue_capacity: p.queue_capacity,
                         hash_bits: self.bits,
-                        inline_payload: 1,
+                        inline_payload: u32::from(p.packed_candidates()),
                         reserved: 0,
                         owner_to_rank: self.map.ptr.cast(),
                         owner_cuts: self.cuts.as_ref().map_or(ptr::null(), |v| v.ptr.cast()),
@@ -61,6 +61,7 @@ impl SegmentedDistributedBfs {
                     u32::try_from(send.records.bytes / 32)
                         .map_err(|_| "AFFINE_PACKED_ROUTE_SIZE")?,
                     st,
+                    !p.packed_candidates(),
                 )?;
             } else if let Some(packed) = self.pack4 {
                 let b = self.bitmap.as_ref().ok_or("BITMAP_PACK4_REQUIRES_BITMAP")?;

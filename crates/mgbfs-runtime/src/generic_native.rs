@@ -246,7 +246,7 @@ impl GenericNativeBfs {
     ) -> Result<Self> {
         if plan.capacity != 1
             || plan.state_bytes != 1
-            || !(1..=24).contains(&plan.elements)
+            || !(1..=crate::permutation_bitmap::PACKED_AFFINE_MAX_KEY_BYTES as u32).contains(&plan.elements)
             || generators == 0
             || generators >= 0x7fff_ffff
         {

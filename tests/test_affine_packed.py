@@ -66,6 +66,13 @@ def _proof():
     graph = _matrix()
     return graph, packed.certificate(graph, compile_matrix_coordinates(graph, precompress=False))
 
+def _wide_key_graph():
+    r=7;q=2147483647
+    moves=[([(-1 if i==axis else 1) if i==j else 0 for i in range(r) for j in range(r)],q)
+           for axis in range(r)]
+    return GraphDefinition.matrix(r,1,moves,[1]*r,expected_max_unique_states=1<<r)
+
+
 
 def _scalar_binary_reference(coordinates):
     """The former scalar closure/proof, independent of packed XOR operations."""
@@ -183,7 +190,7 @@ def _admission(proof):
 
 
 @pytest.mark.parametrize("change", [None, "ordinary", "source-width", "key-width", "program",
-                                   "codec", "certificate", "archive-width","reduced","reduced-wrong"])
+                                   "codec", "certificate", "archive-width","reduced","reduced-wrong","wide","wide-wrong"])
 def test_rank_archive_reader_binds_original_width_to_exact_resident_program(tmp_path, change):
     from multigpubfs.traversal_receipt import read_rank_state_archive
 
@@ -191,6 +198,10 @@ def test_rank_archive_reader_binds_original_width_to_exact_resident_program(tmp_
     if change in ("reduced","reduced-wrong"):
         graph=GraphDefinition.matrix(1,1,[([1],3),([2],3),([2],3)],[1])
         proof=packed.certificate(graph,compile_matrix_coordinates(graph,precompress=False))
+    if change in ("wide","wide-wrong"):
+        graph=_wide_key_graph()
+        proof=packed.certificate(graph,compile_matrix_coordinates(graph,precompress=False))
+        assert proof["key_bytes"]==28
     width = graph.state_elements if change != "archive-width" else 1
     states = struct.pack(f"<{width}q", *graph.start[:width])
     layer = dict(depth=0, rows=1, byte_offset=0, bytes=len(states), sha256=sha256(states).hexdigest())
@@ -226,7 +237,10 @@ def test_rank_archive_reader_binds_original_width_to_exact_resident_program(tmp_
         report["segment_memory"] = {}
     if change in ("reduced","reduced-wrong"):
         resident["route_labels"]=[1] if change=="reduced" else [2]
-    if change in (None, "ordinary","reduced"):
+    if change in ("wide","wide-wrong"):
+        report["segment_memory"]["affine_packed_execution"]=dict(program_digest=proof["program_digest"],
+            route_payload=packed.PACKED_SEPARATE_PAYLOAD,route_payload_bytes=28 if change=="wide" else 24)
+    if change in (None, "ordinary","reduced","wide"):
         actual = read_rank_state_archive(tmp_path, report)
         assert actual["state_width"] == graph.state_elements
         assert actual["states"]["bytes"] == 8 * graph.state_elements
@@ -1196,4 +1210,45 @@ def test_packed_future_image_is_independent_of_declined_return_radius():
     assert packed.execution_evidence(report,proof) is None
     report=deepcopy(original)
     report["segment_memory_by_rank"][1]["future_history"]["route_labels"]=[0]
+    assert packed.execution_evidence(report,proof) is None
+
+
+def test_wide_packed_payload_uses_capability_and_exact_receipts():
+    graph=_wide_key_graph()
+    caps={**_features(),packed.PACKED_MAX_KEY_BYTES:1024}
+    d={}
+    inventory=lambda:[dict(free_bytes=1<<30)]
+    assert policy.automatic_packed_affine_hash(graph,"maxmemory",caps,{}, {},inventory,
+        adapter="matrix",diagnostics=d) is None
+    assert d["reason"]=="AFFINE_PACKED_KEY_BYTES_LIMIT" and d["key_bytes"]==28 and d["supported"]==24
+    caps.update({packed.PACKED_WIDE_PAYLOAD_ABI:True,packed.PACKED_SHARED_OUTPUT_ABI:True})
+    arm=policy.automatic_packed_affine_hash(graph,"maxmemory",caps,{}, {},inventory,adapter="matrix")
+    assert arm is not None and arm.recipe.certificate["key_bytes"]==28
+    proof=arm.recipe.certificate
+    assert packed.wide_key_geometry(proof)
+    assert packed.packed_native_limits(caps)[:2]==(1024,256)
+    record=packed.packed_limit_record(caps)
+    assert packed.intersect_packed_limit_records([record,{}],dynamic=False,wide=False)[packed.PACKED_MAX_KEY_BYTES]==24
+    assert packed.intersect_packed_limit_records([record,record],dynamic=False,wide=True)[packed.PACKED_MAX_KEY_BYTES]==1024
+    geometry=packed.native_program_geometry(proof,shared_output=True)
+    admission=_admission(proof)
+    for row in [admission["plan"],*admission["rank_plans"]]:
+        row.update(world=2,shards=1,compact_transport=True,generator_bytes=geometry["native_generator_bytes"])
+    admission["affine_packed_storage"]=dict(allocation_policy=packed.PACKED_STORAGE_SHARED,
+        program_bytes=geometry["native_program_bytes"],generator_bytes=geometry["native_generator_bytes"],
+        output_chunk_rows=geometry["output_chunk_rows"],route_payload=packed.PACKED_SEPARATE_PAYLOAD,
+        route_payload_bytes=28)
+    assert packed.check_admission(admission,proof)==geometry
+    invalid=deepcopy(admission);invalid["rank_plans"][1]["compact_transport"]=False
+    with pytest.raises(RuntimeError,match="WIDE_PAYLOAD"):
+        packed.check_admission(invalid,proof)
+    invalid=deepcopy(admission);invalid["affine_packed_storage"]["route_payload_bytes"]=24
+    with pytest.raises(RuntimeError,match="PROGRAM_STORAGE"):
+        packed.check_admission(invalid,proof)
+    report=_report(proof)
+    assert packed.execution_evidence(report,proof) is None
+    for r in report["segment_memory_by_rank"]:
+        r["affine_packed_execution"].update(route_payload=packed.PACKED_SEPARATE_PAYLOAD,route_payload_bytes=28)
+    assert packed.execution_evidence(report,proof)
+    report["segment_memory_by_rank"][1]["affine_packed_execution"]["route_payload_bytes"]=24
     assert packed.execution_evidence(report,proof) is None

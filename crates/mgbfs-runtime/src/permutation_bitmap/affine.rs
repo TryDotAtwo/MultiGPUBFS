@@ -22,7 +22,7 @@ mod residue_span;
 mod sparse;
 #[path = "matrix_structural.rs"]
 mod structural;
-pub(crate) use packed::PackedAffine;
+pub(crate) use packed::{PackedAffine,MAX_KEY_BYTES as PACKED_AFFINE_MAX_KEY_BYTES};
 // Ambient physical width is independent of the compressed scalar rank width.
 const MAX_WIDTH: usize = 256;
 // CUDA bounds each final absolute offset in permutation_bitmap.cuh and

@@ -709,6 +709,10 @@ fn admit(
     if packed.is_some() && !crate::segmented_strategy::affine_packed_output_abi_ready() {
         return Err("AFFINE_PACKED_NATIVE_ABI_MISSING".into());
     }
+    if packed.as_ref().is_some_and(|codec|codec.key_bytes>24)
+        && !crate::segmented_strategy::affine_packed_wide_payload_abi_ready(){
+        return Err("AFFINE_PACKED_WIDE_PAYLOAD_ABI_MISSING".into());
+    }
     let resident_elements = packed
         .as_ref()
         .map_or(g.start.len() as u32, |p| p.key_bytes);
@@ -1041,6 +1045,13 @@ fn admit(
             "program_bytes":packed.program_bytes().map_err(str::to_owned)?,
             "generator_bytes":packed.generator_bytes().map_err(str::to_owned)?,
         });
+        if packed.key_bytes>24{
+            if rank_plans.iter().any(|p|p.queue_payload_bytes()!=packed.key_bytes as usize){
+                return Err("AFFINE_PACKED_WIDE_PAYLOAD_GEOMETRY".into());
+            }
+            receipt["affine_packed_storage"]["route_payload"]="separate-exact-byte-soa-v1".into();
+            receipt["affine_packed_storage"]["route_payload_bytes"]=packed.key_bytes.into();
+        }
     }
     if let Some((ends, rotation)) = weighted_ends {
         receipt["weighted_dense_owner_ends"] = serde_json::json!(ends);

@@ -1354,6 +1354,16 @@ pub fn affine_packed_output_abi_ready() -> bool {
 pub fn affine_packed_abi_ready() -> bool {
     affine_packed_output_abi_ready()
 }
+/// A complete separate byte payload including the local padded route.
+pub fn affine_packed_wide_payload_abi_ready()->bool{
+    #[cfg(all(feature="cuda",target_os="linux"))]
+    {affine_packed_output_abi_ready()&&!unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_segmented_padded_affine_packed_route_v1\0".as_ptr().cast())}.is_null()}
+    #[cfg(not(all(feature="cuda",target_os="linux")))]
+    false
+}
+pub fn affine_packed_key_limit()->u32{
+    if affine_packed_wide_payload_abi_ready(){crate::permutation_bitmap::PACKED_AFFINE_MAX_KEY_BYTES as u32}else{24}
+}
 /// Sparse v1 accepts dynamically sized programs only with visible host
 /// headroom. Every actual compile checks the full allocation again.
 pub fn affine_packed_dynamic_program_abi_ready() -> bool {

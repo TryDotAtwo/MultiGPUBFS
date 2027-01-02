@@ -15,7 +15,9 @@
 static MGBFS_PACKED_FUTURE_HD inline bool mgbfs_future_packed_shape(const MgbfsFutureCoverV3& c){
     if(!mgbfs_future_shape_v3(c)||c.modulus<2||c.cols!=1)return false;
     const uint32_t bits=mgbfs_affine_packed_digit_bits(uint32_t(c.modulus));
-    return mgbfs_affine_packed_key_bytes(c.rows-1,bits)<=24; // resident packed v1 ABI
+    // The coordinate compiler admits at most 256 u32 digits; the key
+    // may live in a separately allocated byte-SoA row beyond inline 24.
+    return c.rows-1<=256 && mgbfs_affine_packed_key_bytes(c.rows-1,bits)<=256*sizeof(uint32_t);
 }
 
 struct MgbfsFuturePackedGetter{

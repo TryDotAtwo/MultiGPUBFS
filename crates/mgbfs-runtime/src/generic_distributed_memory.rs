@@ -1452,7 +1452,7 @@ impl GenericDistributedMemoryPlan {
             if spec.codec != "affine-packed-v1"
                 || spec.route_labels.as_ref().is_some_and(|labels|labels.len()!=generators as usize || labels.windows(2).any(|w|w[0]>=w[1]))
                 || spec.source_elements == 0
-                || !(1..=24).contains(&spec.key_bytes)
+                || !(1..=crate::permutation_bitmap::PACKED_AFFINE_MAX_KEY_BYTES as u32).contains(&spec.key_bytes)
                 || self.state_bytes != 1
                 || self.elements != spec.key_bytes
                 || spec.program_digest.len() != 64
@@ -1865,6 +1865,21 @@ mod packet_plan_tests {
         let wide = TargetLookupLayout::new(32768).unwrap();
         assert_eq!(wide.rows, 1);
         assert_eq!(wide.device_bytes().unwrap(), 262172);
+    }
+
+    #[test]
+    fn wide_affine_resident_geometry_requires_separate_exact_queue_payload(){
+        let limit=crate::permutation_bitmap::PACKED_AFFINE_MAX_KEY_BYTES as u32;
+        for width in [24,25,28,limit]{
+            for world in [1,2,3,5]{
+                let mut plan=Plan::with_storage_layout(width,world,1,128,32,3,65536,1,world>1,false).unwrap();
+                plan.resident_state=Some(super::ResidentStateSpec{codec:"affine-packed-v1".into(),
+                    source_elements:256,key_bytes:width,program_digest:"c".repeat(64),route_labels:None});
+                plan.validate(3).unwrap();
+                assert_eq!(plan.queue_payload_bytes(),if width<=24{0}else{width as usize});
+                assert_eq!(plan.source_elements(),256);
+            }
+        }
     }
 
     #[test]

@@ -2840,19 +2840,21 @@ extern "C" int mgbfs_segmented_affine_packed_validate_residue_v1(MgbfsAffinePack
  return int(cudaGetLastError());
 }
 
-extern "C" int mgbfs_segmented_compact_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+template<bool Compact>
+static int affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
  void* scratch,size_t scratch_bytes,uint32_t max_output_rows,void* opaque_stream){
  const auto& p=args.program;
  const uint64_t children=uint64_t(args.count)*p.generators;
+ const uint64_t output_rows=Compact?children:uint64_t(args.world)*args.shards*args.queue_capacity;
  if(!affine_packed_shape(p)||!args.program_status||!args.parents||!args.records||!args.counts||!args.error||
     args.reserved||args.inline_payload>1||(args.inline_payload&&p.packed_bytes>packed_route_max_elements)||
     (!args.inline_payload&&!args.payload)||!args.world||args.world>128||args.source>=args.world||
     !args.shards||args.shards>4096||!args.queue_capacity||args.hash_bits>64||
     args.count>args.parent_stride||args.parent_begin>UINT64_MAX-args.count||
-    children>=0x7fffffffULL||children>max_output_rows||
+    children>=0x7fffffffULL||children>max_output_rows||output_rows>max_output_rows||
     !affine_packed_span(args.parent_stride,p.packed_bytes,1)||
-    !affine_packed_bytes(children,sizeof(GenericRouteRecord))||
-    !affine_packed_span(children,p.packed_bytes,1))return int(cudaErrorInvalidValue);
+    !affine_packed_bytes(output_rows,sizeof(GenericRouteRecord))||
+    !affine_packed_span(output_rows,p.packed_bytes,1))return int(cudaErrorInvalidValue);
  BatchWorkspace workspace{};
  cudaError_t rc=layout(uint32_t(children),args.world*args.shards,&workspace);
  if(rc!=cudaSuccess)return int(rc);
@@ -2864,12 +2866,23 @@ extern "C" int mgbfs_segmented_compact_affine_packed_route_v1(MgbfsAffinePackedR
   if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
  }
  const AffinePackedAction action{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error};
- if(args.inline_payload)return launch<uint8_t,false,true,true,true>(action,{},0,args.seed,args.hash_bits,
+ if(args.inline_payload)return launch<uint8_t,false,true,true,Compact>(action,{},0,args.seed,args.hash_bits,
   args.world,args.source,args.shards,args.queue_capacity,args.parent_begin,args.owner_to_rank,args.owner_cuts,
   args.records,args.counts,args.error,args.payload,scratch,workspace,stream,0,0);
- return launch<uint8_t,false,false,true,true>(action,{},0,args.seed,args.hash_bits,
+ return launch<uint8_t,false,false,true,Compact>(action,{},0,args.seed,args.hash_bits,
   args.world,args.source,args.shards,args.queue_capacity,args.parent_begin,args.owner_to_rank,args.owner_cuts,
   args.records,args.counts,args.error,args.payload,scratch,workspace,stream,0,0);
+}
+
+extern "C" int mgbfs_segmented_compact_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+ void* scratch,size_t scratch_bytes,uint32_t max_output_rows,void* opaque_stream){
+ return affine_packed_route_v1<true>(args,scratch,scratch_bytes,max_output_rows,opaque_stream);
+}
+// Rectangular owner input uses queue_capacity as the byte-SoA stride.
+// It is distinct from compact packets whose payload is strided by live rows.
+extern "C" int mgbfs_segmented_padded_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+ void* scratch,size_t scratch_bytes,uint32_t max_output_rows,void* opaque_stream){
+ return affine_packed_route_v1<false>(args,scratch,scratch_bytes,max_output_rows,opaque_stream);
 }
 
 extern "C" int mgbfs_segmented_affine_packed_decode_v1(MgbfsAffinePackedDecodeArgsV1 args,
