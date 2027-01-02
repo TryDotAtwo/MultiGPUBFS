@@ -5,7 +5,7 @@ from collections import deque
 from sys import getsizeof
 from .graph_definition import I64_MAX
 from .affine_coordinates import AffineBudgetExceeded
-from .structural_storage import ProofStorage,optional_proof
+from .structural_storage import ProofStorage,ProofStorageExceeded,optional_proof
 
 
 def compile_rooted_sparse_certificate(graph,deadline=None,*,synchronize=False):
@@ -22,25 +22,48 @@ def compile_rooted_sparse_certificate(graph,deadline=None,*,synchronize=False):
     if synchronize:
         storage.fits(width*(getsizeof((0,0))+getsizeof(0)*8+storage.pointer*12))
     bias_classes=[0]*width if synchronize else None;bias_count=0
-    def delta(matrix,i):
+    sparse_bytes=0
+    def sparse_matrix(matrix,*,discover=False):
+        nonlocal sparse_bytes
+        # A label's physical rows are shared by all columns. The row
+        # cache is optional: under a tight host lease we still enumerate
+        # the original row directly, with exactly the same output.
+        result=[];bytes_=0
+        cell=getsizeof((0,0))+2*getsizeof(q)+2*storage.pointer
+        row_cap=storage.tuple_bytes(n)+n*cell
+        for i in range(n):
+            row=matrix[i*n:(i+1)*n]
+            if discover and q&(q-1) and sum(map(abs,row))*(q-1)>I64_MAX:return None
+            try:storage.fits(bytes_+row_cap+getsizeof(row))
+            except ProofStorageExceeded:cache=None
+            else:cache=[]
+            for j,v in enumerate(row):
+                x=v%q
+                if x:
+                    if discover:dependents[j].add(i)
+                    if cache is not None:cache.append((j,x))
+            # A full row does not eliminate any coefficient visits.
+            if cache is not None and len(cache)<n:
+                terms=tuple(cache);bytes_+=getsizeof(terms)+len(terms)*cell+storage.pointer
+            else:terms=None
+            result.append(terms)
+        sparse_bytes=bytes_
+        return result
+    def terms_for(rows,matrix,row):
+        terms=rows[row]
+        return terms if terms is not None else enumerate(matrix[row*n:(row+1)*n])
+    def delta(rows,matrix,i):
         row,col=divmod(i,c)
-        return (sum(matrix[row*n+k]*root[k*c+col] for k in range(n))-root[i])%q
+        return (sum(v*root[j*c+col] for j,v in terms_for(rows,matrix,row))-root[i])%q
     for g in moves:
         check()
         if g["modulo"]!=q:return None
-        m=g["matrix"]
-        for i in range(n):
-            row=m[i*n:(i+1)*n]
-            if q&(q-1) and sum(map(abs,row))*(q-1)>I64_MAX:return None
-            for j,v in enumerate(row):
-                if v%q:dependents[j].add(i)
-        # Root displacement is already required by support closure.
-        # Its exact partition is a necessary refinement of every
-        # stable synchrony chart; reuse it instead of rereading biases
-        # from the all-zero partition in a separate sweep.
+        rows=None;matrix=g["matrix"];rows=sparse_matrix(matrix,discover=True)
+        if rows is None:return None
+        # The exact root bias partition is obtained on the same pass.
         ids={};new=[]
         for i in range(width):
-            d=delta(m,i)
+            d=delta(rows,matrix,i)
             if d:variable.add(i)
             if synchronize:
                 old=bias_classes[i]
@@ -64,13 +87,13 @@ def compile_rooted_sparse_certificate(graph,deadline=None,*,synchronize=False):
         while True:
             check();before=count
             for g in moves:
-                check();m=g["matrix"]
+                check();rows=None;matrix=g["matrix"];rows=sparse_matrix(matrix)
                 def signature(i):
                     row,col=divmod(i,c);sums=[0]*(count+1)
-                    for j in range(n):
+                    for j,v in terms_for(rows,matrix,row):
                         block=classes[j*c+col]
-                        if block:sums[block]=(sums[block]+m[row*n+j])%q
-                    return classes[i],delta(m,i),tuple(sums[1:])
+                        if block:sums[block]=(sums[block]+v)%q
+                    return classes[i],delta(rows,matrix,i),tuple(sums[1:])
                 hashes=[];representative=[width]*width
                 for i in range(width):
                     check();sig=signature(i)
@@ -103,31 +126,61 @@ def compile_rooted_sparse_certificate(graph,deadline=None,*,synchronize=False):
         if len(pivots)!=rank:raise ValueError("ROOTED_SYNCHRONY_SHAPE")
     # Encode one deterministic little-endian finite sparse program:
     # origin, pivots, then every original label's sorted changed rows.
-    wire=bytearray()
+    wire=bytearray();rows=None;sparse_bytes=0
     def write(*values):
-        storage.retain(4*len(values));wire.extend(pack("<"+"I"*len(values),*values))
+        nonlocal rows,sparse_bytes
+        # The retained wire and the optional cache must fit together.
+        # Discard the cache, not the proof, if those lifetimes overlap
+        # a tight lease. Every subsequent row uses its raw coefficients.
+        needed=4*len(values)
+        try:storage.fits(sparse_bytes+needed)
+        except ProofStorageExceeded:
+            rows=[None]*n;sparse_bytes=0
+        storage.retain(needed);wire.extend(pack("<"+"I"*len(values),*values))
     write(*root);write(*(tuple(b-1 if b else rank for b in classes) if synchronize else pivots))
+    pivot_index={x:i for i,x in enumerate(pivots)}
+    by_column=[[] for _ in range(c)]
+    for i,p in enumerate(pivots):
+        row,col=divmod(p,c);by_column[col].append((i,row))
     for g in moves:
-        check();m=g["matrix"]
+        check();rows=None;matrix=g["matrix"];rows=sparse_matrix(matrix)
         at=len(wire);write(0);changed=0
         for i,dst in enumerate(pivots):
-            check();row,col=divmod(dst,c);bias=delta(m,dst);terms=[]
+            check();row,col=divmod(dst,c);bias=delta(rows,matrix,dst);terms=[]
             if synchronize:
                 sums=[0]*rank
-                for j in range(n):
+                for j,v in terms_for(rows,matrix,row):
                     block=classes[j*c+col]
-                    if block:sums[block-1]=(sums[block-1]+m[row*n+j])%q
+                    if block:sums[block-1]=(sums[block-1]+v)%q
                 sums[i]=(sums[i]-1)%q
                 terms=[(j,v) for j,v in enumerate(sums) if v]
             else:
-                for j,src in enumerate(pivots):
-                    v=m[row*n+src//c]%q if src%c==col else 0
-                    v=(v-int(i==j))%q
-                    if v:terms.append((j,v))
+                # Either visit the actual nonzeros or the admitted
+                # coordinates of this physical column. Both enumerate
+                # the same coefficients in increasing coordinate order.
+                # Select by exact number of visits, not a density cutoff.
+                if rows[row] is not None and len(rows[row])<len(by_column[col]):
+                    diagonal=False
+                    for j,v in rows[row]:
+                        k=pivot_index.get(j*c+col)
+                        if k is None:continue
+                        if not diagonal and k>=i:
+                            if k!=i:terms.append((i,q-1))
+                            diagonal=True
+                        if k==i:v=(v-1)%q
+                        if v:terms.append((k,v))
+                    if not diagonal:terms.append((i,q-1))
+                else:
+                    for k,j in by_column[col]:
+                        v=(matrix[row*n+j]-int(i==k))%q
+                        if v:terms.append((k,v))
             if bias or terms:
-                changed+=1;write(i,bias,len(terms))
-                for j,v in terms:write(j,v)
+                changed+=1
+                # The entire checked row is one binary write. It is
+                # bounded by rank and preserves the canonical byte order.
+                write(i,bias,len(terms),*(v for term in terms for v in term))
         wire[at:at+4]=pack("<I",changed)
+    rows=None;sparse_bytes=0
     storage.fits(3*len(wire))
     bits=(q-1).bit_length()
     proof=dict(schema=3 if synchronize else 2,prime=q,rank_digits=rank,digit_bits=bits,
@@ -279,9 +332,17 @@ def synchronize_rooted_sparse_certificate(proof,deadline=None):
     mapping=[count]*w
     for i,z in zip(pivots,classes):
         if z:mapping[i]=z-1
-    wire=bytearray()
+    wire=bytearray();rows=None;sparse_bytes=0
     def write(*values):
-        storage.retain(4*len(values));wire.extend(pack("<"+"I"*len(values),*values))
+        nonlocal rows,sparse_bytes
+        # The retained wire and the optional cache must fit together.
+        # Discard the cache, not the proof, if those lifetimes overlap
+        # a tight lease. Every subsequent row uses its raw coefficients.
+        needed=4*len(values)
+        try:storage.fits(sparse_bytes+needed)
+        except ProofStorageExceeded:
+            rows=[None]*n;sparse_bytes=0
+        storage.retain(needed);wire.extend(pack("<"+"I"*len(values),*values))
     write(*origin);write(*mapping)
     for rows in labels():
         at=len(wire);write(0);changed=0

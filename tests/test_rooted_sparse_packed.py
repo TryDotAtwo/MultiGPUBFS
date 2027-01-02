@@ -213,3 +213,50 @@ def test_synchrony_zero_class_cancellation():
     decode,step,mapping=_decode_synchrony(p);assert mapping==[0,0,1,1]
     for z in range(5):
         for label in range(g.generator_count):assert decode(step([z],label))==g.successor(decode([z]),label)
+
+
+def test_row_cache_refusal_keeps_exact_direct_program(monkeypatch):
+    from multigpubfs.structural_storage import ProofStorage,ProofStorageExceeded
+    import random
+    rng=random.Random(247)
+    q=7;n=48
+    graph=GraphDefinition.matrix(n,1,[(list(rng.randrange(q) for _ in range(n*n)),q)
+                                      for _ in range(2)],[rng.randrange(q) for _ in range(n)])
+    expected=compile_rooted_sparse_certificate(graph)
+    # The original wire and closure fit; the optional dense-like row
+    # cache does not. Derive the lease from mandatory proof geometry.
+    wire=len(expected["rooted_program"])//2
+    limit=4*wire+n*n*ProofStorage.pointer
+    monkeypatch.setattr("multigpubfs.structural_storage.inventory",
+                       lambda:{"available_bytes":limit})
+    orig=ProofStorage.fits;declined=[]
+    def track(self,size):
+        try:return orig(self,size)
+        except ProofStorageExceeded:declined.append(size);raise
+    monkeypatch.setattr(ProofStorage,"fits",track)
+    actual=compile_rooted_sparse_certificate(graph)
+    assert declined and actual==expected
+
+
+def test_arbitrary_mixed_column_programs_match_every_label():
+    from multigpubfs.rooted_crt_coordinates import _chart
+    import random
+    rng=random.Random(13);certified=0
+    for case in range(120):
+        q=rng.randrange(2,13);n=rng.randrange(1,6);c=rng.randrange(1,4)
+        graph=GraphDefinition.matrix(n,c,[(list(rng.randrange(-q,q) for _ in range(n*n)),q)
+                  for _ in range(3)],[rng.randrange(q) for _ in range(n*c)])
+        for sync in (False,True):
+            proof=compile_rooted_sparse_certificate(graph,synchronize=sync)
+            if proof is None:continue
+            certified+=1
+            _,r,origin,mapping,labels=_chart(proof)
+            def decode(z):
+                return [(v+(z[j] if j<r else 0))%q for v,j in zip(origin,mapping)]
+            for _ in range(3):
+                z=[rng.randrange(q) for _ in range(r)]
+                for g,label in enumerate(labels):
+                    y=z.copy()
+                    for i,b,terms in label:y[i]=(z[i]+b+sum(a*z[j] for j,a in terms))%q
+                    assert decode(y)==graph.successor(decode(z),g)
+    assert certified>=120
