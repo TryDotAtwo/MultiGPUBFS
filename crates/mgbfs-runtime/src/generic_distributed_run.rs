@@ -834,6 +834,10 @@ fn admit(
         traversal_history_layers(effective_graph,path_mode,full_segment_history,cold_segment_history)?
     };
     let route_generators = packed.as_ref().map_or(effective_graph.generator_count() as u32,|codec|codec.route_generators());
+    let (rooted_upper,rooted_upper_evidence)=if requested.is_none() && !bidirectional &&
+            (!sorted||!inventory.iter().all(|v|v.get("local_sorted_plan").is_some())) {
+        crate::generic_memory::state_space_bound_with_evidence(g)
+    }else{(None,None)};
     let mut queue_admission = None;
     let (mut rank_plans, owner_cuts) = if sorted {
         if inventory
@@ -892,7 +896,7 @@ fn admit(
                 .unwrap_or(shards.min(4));
             let upper = requested
                 .map(u64::from)
-                .or_else(|| crate::generic_memory::state_space_bound(g));
+                .or(rooted_upper);
             let mut plans = Vec::new();
             for (&device, item) in devices.iter().zip(&inventory) {
                 let slots = item["sm_count"]
@@ -962,7 +966,7 @@ fn admit(
         let upper = match requested {
             Some(capacity) => Some(u64::from(capacity)),
             None if bidirectional => None,
-            None => crate::generic_memory::state_space_bound(g),
+            None => rooted_upper,
         };
         // A legacy window join iterates in WINDOW_JOIN_ROWS slices. This
         // scratch allocation does not bound the number of parents routed.
@@ -1026,6 +1030,7 @@ fn admit(
         false => None,
     };
     let mut receipt = serde_json::json!({"size_profile_capability":1,"graph_digest":digest(g)?,"devices":devices,"inventory":inventory,"plan":plan,"rank_plans":rank_plans,"path_arena_copies":arenas,"path_workspace_bytes":path_workspace,"shared_path_queue_bytes":shared_path_queue_bytes,"owner_cuts":owner_cuts,"additional_reserve_bytes":reserve,"reserve_policy":"ABSOLUTE_BYTES_COLD_2GIB_WARM_256MIB","profile_status":"MEMORY_ADMITTED_NOT_THROUGHPUT_TUNED"});
+    if let Some(evidence)=rooted_upper_evidence {receipt["rooted_state_space_bound"]=evidence;}
     if let Some(evidence) = queue_admission {
         let name = if segmented_path {
             "path_queue_admission"

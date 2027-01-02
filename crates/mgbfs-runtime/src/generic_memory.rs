@@ -1,3 +1,4 @@
+mod rooted_coordinate_box;
 pub(crate) const STATE_ARCHIVE_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_ARENA_CAPACITY: u32 = 0x7fff_fffe;
 use mgbfs_core::Result;
@@ -300,14 +301,28 @@ fn matched_orbit_bound(
     (actual == digest).then_some(count)
 }
 
-pub fn state_space_bound(graph: &mgbfs_core::graph_definition::GraphDefinitionV2) -> Option<u64> {
-    let intrinsic = intrinsic_state_space_bound(graph);
-    let coordinator = std::env::var("MGBFS_CERTIFIED_ORBIT_BOUND").ok()
-        .and_then(|binding| matched_orbit_bound(graph, &binding));
-    match (intrinsic, coordinator) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+fn bound_with_box(graph:&mgbfs_core::graph_definition::GraphDefinitionV2)
+    ->(Option<u64>,Option<rooted_coordinate_box::Bound>){
+    let intrinsic=intrinsic_state_space_bound(graph);
+    let coordinator=std::env::var("MGBFS_CERTIFIED_ORBIT_BOUND").ok()
+        .and_then(|binding|matched_orbit_bound(graph,&binding));
+    let prior=match (intrinsic,coordinator){(Some(a),Some(b))=>Some(a.min(b)),(a,b)=>a.or(b)};
+    let boxed=rooted_coordinate_box::compute(graph,prior);
+    (boxed.as_ref().map(|v|v.upper).or(prior),boxed)
+}
+pub fn state_space_bound(graph:&mgbfs_core::graph_definition::GraphDefinitionV2)->Option<u64>{
+    bound_with_box(graph).0
+}
+pub(crate) fn state_space_bound_with_evidence(graph:&mgbfs_core::graph_definition::GraphDefinitionV2)
+    ->(Option<u64>,Option<serde_json::Value>){
+    let (upper,boxed)=bound_with_box(graph);
+    (upper,boxed.map(|boxed|serde_json::json!({
+        "method":"rooted-coordinate-product-closure-v1","upper_bound":boxed.upper,
+        "work":boxed.work,"work_budget":boxed.work_budget,
+        "values":boxed.values,"value_budget":boxed.value_budget,
+        "coordinate_cardinalities_column_major":boxed.cardinalities,
+        "scope":"rooted-all-reachable-upper-bound-not-cardinality",
+    })))
 }
 
 fn intrinsic_state_space_bound(graph: &mgbfs_core::graph_definition::GraphDefinitionV2) -> Option<u64> {
