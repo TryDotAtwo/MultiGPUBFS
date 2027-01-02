@@ -121,13 +121,13 @@ def automatic(output, devices, seconds, large):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpus", type=int, required=True)
-    parser.add_argument("--seconds", type=float, required=True,
+    parser.add_argument("--seconds", type=int, required=True,
                         help="per-case preparation or public traversal budget; external wall deadline required")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("diagnostic", "auto", "rapaport-prefix"), required=True)
     parser.add_argument("--case", choices=tuple(x[0] for x in controls()))
     args = parser.parse_args()
-    if args.gpus < 1 or not 0 < args.seconds < float("inf"):
+    if args.gpus < 1 or args.seconds < 1:
         parser.error("positive finite budget and GPU count required")
     if (args.case is not None) != (args.mode == "diagnostic"):
         parser.error("select exactly one explicit native diagnostic with --case")

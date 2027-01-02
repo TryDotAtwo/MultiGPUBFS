@@ -1,7 +1,6 @@
 """Offline acceptance-receipt checks; no physical test is claimed here."""
 import importlib.util
 from pathlib import Path
-import sys
 import pytest
 
 
