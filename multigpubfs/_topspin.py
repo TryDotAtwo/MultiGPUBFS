@@ -881,6 +881,42 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
                 max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],graded_plan=plan,**push)
 
 
+def ternary_sparse_lease(plan,inventory,domain,capabilities,serial):
+    """Exact optional owner-local ring lease for an already admitted arena."""
+    sparse={}
+    if not serial and capabilities.get("ternary_permutation_hybrid_v1") is True:
+        active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
+        if len(active)==1:
+            i=active[0];id_bytes=8 if domain>2**32 else 4
+            reserve=inventory[i].get("additional_reserve_bytes",0)
+            slack=max(0,inventory[i]["free_bytes"]-reserve-plan["guarded_bytes"][i])
+            entries=max(0,min(domain,(slack-16)//id_bytes))
+            if entries:
+                sparse=dict(ternary_sparse_entries=entries,ternary_sparse_rank=i,
+                            ternary_sparse_id_bytes=id_bytes,ternary_sparse_headroom=reserve+_DENSE_CONTEXT_GUARD)
+    # Multiple arena owners use independently bounded, owner-local
+    # lists. The native ABI reports its per-peer metadata size.
+    metadata=capabilities.get("ternary_permutation_owned_hybrid_metadata_bytes",0)
+    active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
+    if not serial and len(active)>1 and type(metadata) is int and metadata>0:
+        id_bytes=8 if domain>2**32 else 4
+        entries=[0]*len(inventory);headroom=[0]*len(inventory)
+        fixed=16+metadata*len(inventory)
+        previous=0
+        for i,end in enumerate(plan["owner_word_ends"]):
+            owned=max(0,min(domain,20*end)-20*previous)
+            previous=end
+            if i not in active:continue
+            reserve=inventory[i].get("additional_reserve_bytes",0)
+            slack=max(0,inventory[i]["free_bytes"]-reserve-plan["guarded_bytes"][i])
+            entries[i]=max(0,min(owned,(slack-fixed)//id_bytes))
+            headroom[i]=reserve+_DENSE_CONTEXT_GUARD
+        if any(entries):
+            sparse=dict(ternary_sparse_entries_by_rank=entries,ternary_sparse_headroom_by_rank=headroom,
+                        ternary_sparse_id_bytes=id_bytes,ternary_sparse_metadata_bytes=metadata)
+    return sparse
+
+
 def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, devices, inventory,
                                          *, reachable, deadline, native, witnessed_capacity_stop=False):
     """The same capacity-only alternative for inverse-closed multiset actions."""
@@ -955,37 +991,7 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
                 plan=dict(plan,allocation_bytes=allocation,guarded_bytes=guarded)
                 dihedral=dict(ternary_dihedral=True,ternary_dihedral_move_bytes=move_bytes,
                               ternary_dihedral_local_generators=orbit.local_generators)
-    sparse={}
-    if not serial and capabilities.get("ternary_permutation_hybrid_v1") is True:
-        active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
-        if len(active)==1:
-            i=active[0];id_bytes=8 if proof.domain>2**32 else 4
-            reserve=inventory[i].get("additional_reserve_bytes",0)
-            slack=max(0,inventory[i]["free_bytes"]-reserve-plan["guarded_bytes"][i])
-            entries=max(0,min(proof.domain,(slack-16)//id_bytes))
-            if entries:
-                sparse=dict(ternary_sparse_entries=entries,ternary_sparse_rank=i,
-                            ternary_sparse_id_bytes=id_bytes,ternary_sparse_headroom=reserve+_DENSE_CONTEXT_GUARD)
-    # Multiple arena owners use independently bounded, owner-local
-    # lists. The native ABI reports its per-peer metadata size.
-    metadata=capabilities.get("ternary_permutation_owned_hybrid_metadata_bytes",0)
-    active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
-    if not serial and len(active)>1 and type(metadata) is int and metadata>0:
-        id_bytes=8 if proof.domain>2**32 else 4
-        entries=[0]*len(devices);headroom=[0]*len(devices)
-        fixed=16+metadata*len(devices)
-        previous=0
-        for i,end in enumerate(plan["owner_word_ends"]):
-            owned=max(0,min(proof.domain,20*end)-20*previous)
-            previous=end
-            if i not in active:continue
-            reserve=inventory[i].get("additional_reserve_bytes",0)
-            slack=max(0,inventory[i]["free_bytes"]-reserve-plan["guarded_bytes"][i])
-            entries[i]=max(0,min(owned,(slack-fixed)//id_bytes))
-            headroom[i]=reserve+_DENSE_CONTEXT_GUARD
-        if any(entries):
-            sparse=dict(ternary_sparse_entries_by_rank=entries,ternary_sparse_headroom_by_rank=headroom,
-                        ternary_sparse_id_bytes=id_bytes,ternary_sparse_metadata_bytes=metadata)
+    sparse=ternary_sparse_lease(plan,inventory,proof.domain,capabilities,serial)
     return dict(ternary_permutation=True,low_bit_bounded_finite=max_seconds is not None,n=len(proof.coordinates),mode="dense",
                 rank_layout=rank_layout,rank_domain=proof.domain,allocated_rank_domain=proof.domain,
                 rotation_moves=moves,rotation_shifts=0,rotation_full_domain=True,

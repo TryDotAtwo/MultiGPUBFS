@@ -190,3 +190,13 @@ host inventory with five 60-GiB ranks and a mutually accessible subset
 of three ranks admits an exact one-bit S15 arena that previously failed
 the all-rank topology check; this is a capacity calculation, not an
 observed physical multi-GPU run.
+
+For matched small **distributed diagnostic** checks use `--all-owners`
+on each requested GPU count (including one). This selects the same
+expanded independent graph per case, queries the actual reciprocal
+peer support, and redistributes the already certified words using
+the normal capacity estimator and exact fixed allocation. The optional
+push metadata/ring lease is recalculated using the actual free memory;
+every requested rank must receive positive words, otherwise the
+diagnostic refuses rather than reporting a false distributed result.
+The regular public selector is not changed or forced by this flag.
