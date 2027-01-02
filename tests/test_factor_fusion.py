@@ -86,17 +86,19 @@ def test_large_public_nonfunctional_pair_fusion_and_inconsistent_target(tmp_path
         for label in range(0,2*n,2):t=g.successor(t,label)
         bad=list(t);off=n*6
         bad[off:off+6]=[0,0,0,0,1,0]
-        # The public path contract was separately replayed on this
-        # input; keep regression focused on the fused compiler, not
-        # repeatedly paying unrelated cold path portfolio stages.
-        from multigpubfs.commuting_nearest import compile_commuting_nearest
-        p=compile_commuting_nearest(g,[(0,tuple(bad)),(1,tuple(t))])
-        assert p.witness[0]==n and p.witness[1]==1
-        assert p.facts["factor_fusion_inconsistent_targets"]==1
-        assert p.backend=="analytic_symbolic_product_path"
+        # Full public auto path includes the cold selector.
+        z=perf_counter()
+        p=s.solve(g,targets=[bad,t])
+        assert p.report["d_min"]==n
+        assert p.report["factor_fusion_inconsistent_targets"]==1
+        assert p.report["backend"]=="analytic_symbolic_product_path"
+        word=list(p.iter_paths())[0]
+        assert word["target_index"]==1
         q=g.start
-        for label in p.witness[3]:q=g.successor(q,label)
+        for label in word["generator_ids"]:q=g.successor(q,label)
         assert q==t
+        print("full fused path",perf_counter()-z)
+
 
 
 def test_small_complete_fused_decoder_and_symbolic_plan():
@@ -107,3 +109,18 @@ def test_small_complete_fused_decoder_and_symbolic_plan():
     p=compile_commuting_profiles(rows,moves,lambda:None,exact_local_orbits=True)
     assert p is not None and p.layer_sizes()==_expected(10)
     assert p.cross_orbit["factor_fusion_retained_factors"]==10
+
+
+def test_public_nonfunctional_pair_window_original_words(tmp_path):
+    from math import factorial
+    from multigpubfs import open_session
+    n=8;g=_physical(n);t=g.start
+    for i in range(0,2*n,2):t=g.successor(t,i)
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        p=s.solve(g,targets=[t],goal_mode="window",extra_steps=0,max_paths=3)
+        assert p.report["d_min"]==n
+        assert p.report["exact_window_word_count"]==factorial(n)
+        for r in p.iter_paths():
+            q=g.start
+            for i in r["generator_ids"]:q=g.successor(q,i)
+            assert q==t

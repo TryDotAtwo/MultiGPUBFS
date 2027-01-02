@@ -118,3 +118,26 @@ def test_clock_resume_retains_exact_proposal_after_block_deferral(monkeypatch):
     result=R.session_radix_layers(g,check,None,traversal=True,resume_clock=pending)
     assert not pending and calls==["scaled","project"]
     assert result==R.compile_radix_layers(g,check)
+
+
+def test_path_hidden_clock_is_resumed_if_product_refuses(monkeypatch):
+    from time import perf_counter
+    from multigpubfs import radix_layers as R, commuting_nearest as N, path_search as P
+    n=4;_,moves=_shared_resets(n);w=4;size=w*n
+    matrices=[]
+    for move in moves:
+        M=[0]*(size*size)
+        for f,m in enumerate(move):
+            for i,j in enumerate(m):M[(f*w+j)*size+f*w+i]=1
+        matrices.append((M,2))
+    g=GraphDefinition.matrix(size,1,matrices,[1,0,0,0]*n)
+    calls=[];project=R._project_clock
+    def observe_project(*a):
+        calls.append("clock");return project(*a)
+    def refuse_product(*a):
+        calls.append("product");return None
+    monkeypatch.setattr(R,"_project_clock",observe_project)
+    monkeypatch.setattr(N,"compile_commuting_nearest",refuse_product)
+    P._select_analytic_path(g,"nearest",None,perf_counter(),tune="auto",
+                            native_requested=False,targets=[g.successor(g.start,0)],target_count=1)
+    assert calls==["product","clock"]

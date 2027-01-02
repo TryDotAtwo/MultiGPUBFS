@@ -1124,7 +1124,9 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     deadline = _deadline(max_seconds, started)
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}, None
-    options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count, session=session)
+    deferred_clock = []
+    options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count,
+                                    session=session, deferred_clock=deferred_clock)
     if not options and targets and (deadline is None or perf_counter()<deadline):
         from .commuting_nearest import compile_commuting_nearest
         from .structural_storage import timed_check
@@ -1143,6 +1145,21 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                 options={"_analytic_product":witness}
         except _Stopped:
             return deadline, {"_selection_timed_out":True}, None
+    if not options and deferred_clock:
+        # A physical product proof has now had its chance. The pending
+        # hidden clock is not excluded; resume its exact proof before
+        # dropping to the general portfolio.
+        from .radix_layers import session_radix_layers
+
+        def check():
+            if deadline is not None and perf_counter() >= deadline:
+                raise _Stopped("TIME_LIMIT")
+        try:
+            product = session_radix_layers(graph, check, session, resume_clock=deferred_clock)
+            if product is not None:
+                options = {"_analytic_product": product}
+        except _Stopped:
+            return deadline, {"_selection_timed_out": True}, None
     if not options and targets:
         from .path_invariants import outside_path_domain
 
@@ -1179,7 +1196,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     return deadline, options, None if options else distance_proof
 
 
-def analytic_path_options(graph, mode, *, deadline=None, target_count=None, session=None):
+def analytic_path_options(graph, mode, *, deadline=None, target_count=None, session=None, deferred_clock=None):
     from .permutation_coordinates import StarTranspositionPaths, XorOrbit
     from .workload_geometry import (
         CyclicTranslationLayers, IndependentPermutationLayers, MatrixBlockProductLayers, MatrixTranslationProductLayers,
@@ -1230,7 +1247,7 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None, sess
             if product is None:
                 from .radix_layers import session_radix_layers
 
-                product = session_radix_layers(graph, check, session)
+                product = session_radix_layers(graph, check, session, deferred_clock=deferred_clock)
             if product is None:
                 product = MatrixBlockProductLayers.compile(graph, check=deadline_check)
             if product is None:
