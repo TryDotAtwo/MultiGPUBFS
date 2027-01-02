@@ -160,8 +160,11 @@ impl Device {
             Ok(ptr)
         }
         let mut arrays = Vec::new();
+        let ideal=host.key_layout.is_some();
+        if ideal&&!crate::segmented_strategy::affine_packed_ideal_abi_ready(){return Err("AFFINE_PACKED_IDEAL_ABI_UNAVAILABLE".into());}
+        let normalized=host.ideal_device_arrays()?;
         let program = Program {
-            abi_version: if host.sparse_rows{2}else{1},
+            abi_version: if ideal{if host.sparse_rows{4}else{3}}else if host.sparse_rows{2}else{1},
             struct_bytes: 152,
             prime: host.prime,
             rank: host.rank_digits as u32,
@@ -173,20 +176,20 @@ impl Device {
             transition_nnz: host.transition_coefficients.len() as u64,
             decode_nnz: host.decode_columns.len() as u64,
             decode_table_values: host.tables.len() as u64,
-            transition_row_offsets: upload(&host.transition_offsets, device, &mut arrays)?,
+            transition_row_offsets: upload(normalized.as_ref().map_or(&host.transition_offsets,|v|&v.offsets), device, &mut arrays)?,
             transition_columns: upload(&host.transition_columns, device, &mut arrays)?,
-            transition_coefficients: upload(&host.transition_coefficients, device, &mut arrays)?,
-            transition_bias: upload(&host.transition_bias, device, &mut arrays)?,
+            transition_coefficients: upload(normalized.as_ref().map_or(&host.transition_coefficients,|v|&v.coefficients), device, &mut arrays)?,
+            transition_bias: upload(normalized.as_ref().map_or(&host.transition_bias,|v|&v.bias), device, &mut arrays)?,
             decode_row_offsets: upload(&host.decode_offsets, device, &mut arrays)?,
             decode_columns: upload(&host.decode_columns, device, &mut arrays)?,
-            decode_coefficients: upload(&host.decode_coefficients, device, &mut arrays)?,
+            decode_coefficients: upload(normalized.as_ref().map_or(&host.decode_coefficients,|v|&v.decode), device, &mut arrays)?,
             decode_bias: upload(&host.decode_bias, device, &mut arrays)?,
             decode_table_offsets: upload(&host.table_offsets, device, &mut arrays)?,
             decode_table_lengths: upload(&host.table_lengths, device, &mut arrays)?,
             decode_tables: upload(&host.tables, device, &mut arrays)?,
         };
         let status = Buffer::new(8, device)?;
-        if host.receipt["adapter"] == "matrix-residue" || host.receipt["adapter"]=="matrix-rooted-sparse" || host.receipt["adapter"]=="matrix-rooted-synchrony" {
+        if ideal || host.receipt["adapter"] == "matrix-residue" || host.receipt["adapter"]=="matrix-rooted-sparse" || host.receipt["adapter"]=="matrix-rooted-synchrony" {
             let validate = functions
                 .residue
                 .ok_or("AFFINE_PACKED_RESIDUE_ABI_REQUIRED")?;
@@ -344,6 +347,8 @@ impl Device {
             "original_output":"gpu-original-i64-v1","program_digest":self.host.digest,
             "archive_output":self.archive_output.then_some("gpu-original-i64-v1"),
             "rolling_history_proof":self.rolling_history_proof,
+            "variable_ideal_key":self.program.abi_version>=3,
+            "packed_future_membership_supported":self.program.abi_version<3&&crate::segmented_strategy::packed_future_history_abi_ready(),
             "original_generators":self.host.original_generator_count,
             "route_launches":self.route_launches.get()});
         if self.host.sparse_rows {

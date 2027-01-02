@@ -151,7 +151,7 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
     # A smaller layout is an offer. Require one actual candidate to beat
     # every admitted comparable baseline on worst-rank capacity, no claims
     # about uniform ownership, graph orbit equality to the box or speed.
-    from .affine_packed import PACKED_ROOTED_BOX_ABI,PACKED_ROOTED_SPARSE_ABI,PACKED_ROOTED_SYNCHRONY_ABI
+    from .affine_packed import PACKED_ROOTED_BOX_ABI,PACKED_ROOTED_SPARSE_ABI,PACKED_ROOTED_SYNCHRONY_ABI,PACKED_IDEAL_ABI
     winner=None;winner_score=None
     for native,chart in charts:
         if deadline is not None and monotonic()>=deadline:
@@ -181,7 +181,7 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
                 winner_score=score;winner=(native,chart,evidence,min(caps))
             return True
         direct_gain=False
-        for flag,adapter in ((PACKED_ROOTED_SPARSE_ABI,"matrix-rooted-sparse"),(PACKED_ROOTED_SYNCHRONY_ABI,"matrix-rooted-synchrony"),(PACKED_ROOTED_BOX_ABI,"matrix-residue")):
+        for flag,adapter in ((PACKED_IDEAL_ABI,"matrix-rooted-ideal"),(PACKED_IDEAL_ABI,"matrix-rooted-synchrony-ideal"),(PACKED_ROOTED_SPARSE_ABI,"matrix-rooted-sparse"),(PACKED_ROOTED_SYNCHRONY_ABI,"matrix-rooted-synchrony"),(PACKED_ROOTED_BOX_ABI,"matrix-residue")):
             if capabilities.get(flag) is not True:continue
             direct=automatic_packed_affine_hash(native,"maxmemory",capabilities,env,{},lambda:inventory,
                 adapter=adapter,deadline=deadline,diagnostics=diagnostics,

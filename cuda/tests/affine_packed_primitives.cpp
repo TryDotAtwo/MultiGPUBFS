@@ -78,7 +78,7 @@ static std::vector<uint8_t> step(const MgbfsAffinePackedProgramV1& p,const std::
  // Nontrivial stride and row test the real resident byte-SoA addressing.
  constexpr uint64_t stride=3,row=1;std::vector<uint8_t> soa(uint64_t(p.packed_bytes)*stride,0x93);
  for(uint32_t b=0;b<p.packed_bytes;++b)soa[uint64_t(b)*stride+row]=input[b];
- check(mgbfs_affine_packed_key_is_canonical(soa.data(),stride,row,p.prime,p.rank,p.digit_bits,p.packed_bytes),"source canonical");
+ check(mgbfs_affine_packed_program_key_is_canonical(&p,soa.data(),stride,row),"source canonical");
  std::vector<uint8_t> output(p.packed_bytes);
  auto cursor=mgbfs_affine_packed_cursor(&p,soa.data(),stride,row,g);
  for(uint32_t b=0;b<p.packed_bytes;++b){
@@ -86,10 +86,12 @@ static std::vector<uint8_t> step(const MgbfsAffinePackedProgramV1& p,const std::
   output[b]=mgbfs_affine_packed_cursor_next(&cursor);
   check(output[b]==byte,"cursor agrees with random-access byte");
  }
- check(cursor.next_digit==p.rank,"each digit row evaluated exactly once");
- if(p.abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2)check(cursor.changed==cursor.end_changed,"every sparse changed row consumed");
+ if(!mgbfs_affine_packed_ideal(&p)){
+  check(cursor.next_digit==p.rank,"each digit row evaluated exactly once");
+  if(mgbfs_affine_packed_sparse(&p))check(cursor.changed==cursor.end_changed,"every sparse changed row consumed");
+ }else for(uint32_t i=cursor.next_digit;i<p.rank;++i)check(mgbfs_affine_packed_digit_width(&p,i)==0,"only unstored zero digits skipped");
  check(cursor.word==0,"canonical stream tail drained");
- check(mgbfs_affine_packed_key_is_canonical(output.data(),1,0,p.prime,p.rank,p.digit_bits,p.packed_bytes),"destination canonical");
+ check(mgbfs_affine_packed_program_key_is_canonical(&p,output.data(),1,0),"destination canonical");
  return output;
 }
 static std::vector<int64_t> decode(const MgbfsAffinePackedProgramV1& p,const std::vector<uint8_t>& bytes){
@@ -253,7 +255,70 @@ static void streaming_all_digit_widths(){
  std::printf("exact row visits on geometry grid: bytewise %llu, streamed %llu\n",
   (unsigned long long)old_rows,(unsigned long long)new_rows);
 }
+struct IdealView {
+ MgbfsAffinePackedProgramV1 p;
+ std::vector<uint64_t> offsets;
+ explicit IdealView(const MgbfsAffinePackedProgramV1& old,const std::vector<uint32_t>& mods):p(old){
+  uint64_t bit=0;
+  for(auto mod:mods){offsets.push_back((bit<<32)|mod);bit+=mgbfs_affine_packed_digit_bits(mod);}
+  offsets.push_back(bit<<32);
+  p.packed_bytes=uint32_t(std::max<uint64_t>(1,(bit+7)/8));
+  bool sparse=old.abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2;
+  uint64_t n=old.transition_rows+1+(sparse?old.generators+1:0);
+  offsets.insert(offsets.end(),old.transition_row_offsets,old.transition_row_offsets+n);
+  p.transition_row_offsets=offsets.data();
+  p.abi_version=sparse?MGBFS_AFFINE_PACKED_IDEAL_SPARSE_V4:MGBFS_AFFINE_PACKED_IDEAL_DENSE_V3;
+ }
+};
+static std::vector<uint8_t> pack_ideal(const std::vector<uint32_t>& mod,const std::vector<uint32_t>& ord){
+ uint32_t n=0;for(auto m:mod)n+=mgbfs_affine_packed_digit_bits(m);
+ std::vector<uint8_t> out(std::max(1u,(n+7)/8),0);uint32_t at=0;
+ for(size_t i=0;i<mod.size();++i){
+  check(ord[i]<mod[i],"independent ideal ordinal");
+  auto w=mgbfs_affine_packed_digit_bits(mod[i]);
+  for(uint32_t j=0;j<w;++j,++at)out[at/8]|=((ord[i]>>j)&1u)<<(at%8);
+ }
+ return out;
+}
+static void variable_ideal_digits(){
+ const uint32_t q=60;const std::vector<uint32_t> mod{60,5,3,1,2,1};
+ std::vector<uint32_t> div;for(auto m:mod)div.push_back(q/m);
+ uint32_t r=uint32_t(mod.size());Program source(q,r,3,r);
+ std::vector<std::vector<uint32_t>> physical;
+ std::vector<uint32_t> biases;
+ for(uint32_t g=0;g<3;++g)for(uint32_t i=0;i<r;++i){
+  std::vector<uint32_t> row(r),normalized(r);
+  for(uint32_t j=0;j<r;++j){
+   uint32_t a=(g+1)*(i+2)*(j+3)%q;
+   while(a&&uint64_t(a)*div[j]%div[i])--a;
+   row[j]=a;normalized[j]=uint32_t(uint64_t(a)*div[j]%q)/div[i];
+  }
+  uint32_t bias=((g+i)%mod[i])*div[i];
+  physical.push_back(row);biases.push_back(bias);source.transition(bias/div[i],normalized);
+ }
+ for(uint32_t i=0;i<r;++i){std::vector<uint32_t> row(r);row[i]=div[i]%q;source.output(i,row);}
+ auto plain=source.view();SparseView sparse(plain);
+ IdealView dense(plain,mod),compact(sparse.p,mod);
+ check(dense.p.packed_bytes==2&&plain.packed_bytes==5,"heterogeneous key size");
+ for(uint32_t a=0;a<60;++a)for(uint32_t b=0;b<5;++b)for(uint32_t c=0;c<3;++c)for(uint32_t d=0;d<2;++d){
+  std::vector<uint32_t> ord{a,b,c,0,d,0};auto key=pack_ideal(mod,ord);
+  std::vector<int64_t> x;for(uint32_t i=0;i<r;++i)x.push_back((i+ord[i]*div[i])%q);
+  check(decode(dense.p,key)==x&&decode(compact.p,key)==x,"scaled physical output");
+  for(uint32_t g=0;g<3;++g){std::vector<uint32_t> next(r);
+   for(uint32_t i=0;i<r;++i){uint64_t v=uint64_t(ord[i])*div[i]+biases[g*r+i];
+    for(uint32_t j=0;j<r;++j)v+=uint64_t(physical[g*r+i][j])*ord[j]*div[j];
+    v%=q;check(v%div[i]==0,"independent closure");next[i]=uint32_t(v)/div[i];
+   }
+   auto expected=pack_ideal(mod,next);
+   check(step(dense.p,key,g)==expected&&step(compact.p,key,g)==expected,"variable normalized rows");
+  }
+ }
+ auto invalid=pack_ideal(mod,std::vector<uint32_t>(r));invalid.back()|=0x80;
+ check(!mgbfs_affine_packed_program_key_is_canonical(&dense.p,invalid.data(),1,0),"reject unused tail");
+ invalid={0xff,0};check(!mgbfs_affine_packed_program_key_is_canonical(&dense.p,invalid.data(),1,0),"reject noncanonical ordinal");
+ std::puts("PASS variable ideal ordinal transition/decode, 1800 keys");
+}
 int main(){
- streaming_all_digit_widths();shared_output_windows();unitriangular();wide_cycle();dependent_phases(3);dependent_phases(5);odd_byte_crossing();zero_and_wide_prime();
+ variable_ideal_digits();streaming_all_digit_widths();shared_output_windows();unitriangular();wide_cycle();dependent_phases(3);dependent_phases(5);odd_byte_crossing();zero_and_wide_prime();
  std::puts("PASS affine packed shared transition/decode vs original matrix/permutation arithmetic");return 0;
 }

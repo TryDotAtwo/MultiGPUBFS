@@ -1373,6 +1373,18 @@ pub fn affine_packed_sparse_rows_abi_ready()->bool{
     #[cfg(not(all(feature="cuda",target_os="linux")))]
     false
 }
+pub fn affine_packed_ideal_abi_ready()->bool{
+    #[cfg(all(feature="cuda",target_os="linux"))]
+    {
+        if !affine_packed_residue_abi_ready(){return false;}
+        let symbol=unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_segmented_affine_packed_ideal_v1\0".as_ptr().cast())};
+        if symbol.is_null(){return false;}
+        let version:unsafe extern "C" fn()->i32=unsafe{std::mem::transmute(symbol)};
+        unsafe{version()==1}
+    }
+    #[cfg(not(all(feature="cuda",target_os="linux")))]
+    false
+}
 pub fn affine_packed_key_limit()->u32{
     if affine_packed_wide_payload_abi_ready(){crate::permutation_bitmap::PACKED_AFFINE_MAX_KEY_BYTES as u32}else{24}
 }

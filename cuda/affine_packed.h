@@ -10,6 +10,8 @@
 enum {
  MGBFS_AFFINE_PACKED_ABI_V1 = 1,
  MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2 = 2,
+ MGBFS_AFFINE_PACKED_IDEAL_DENSE_V3 = 3,
+ MGBFS_AFFINE_PACKED_IDEAL_SPARSE_V4 = 4,
  MGBFS_AFFINE_PACKED_READY_V1 = 0x41504631u,
  MGBFS_AFFINE_PACKED_BAD_PROGRAM = 1u << 16,
  MGBFS_AFFINE_PACKED_BAD_KEY = 1u << 17,
@@ -26,6 +28,11 @@ typedef struct MgbfsAffinePackedProgramV1 {
   * generator directory [generators+1], then CSR term offsets [rows+1].
   * columns begins with [rows] sorted changed digit IDs (within each
   * generator), then [nnz] term columns. Omitted rows are exactly identity.
+  * v3/v4: same dense/sparse directories after a rank+1 u64 prefix.
+  * Prefix entry i stores (bit_offset << 32) | digit_modulus; final
+  * entry stores total bits and zero modulus. Per-digit transitions
+  * are normalized to ordinals z_i/d_i modulo q/d_i. Decoder coefficients
+  * are scaled by d_i and still operate modulo the physical prime.
   * Coefficients encode M-I, not M. All digits read the ORIGINAL parent. */
  const uint64_t* transition_row_offsets;
  const uint32_t* transition_columns;
@@ -82,6 +89,7 @@ extern "C" {
 int mgbfs_segmented_affine_packed_abi_v1(void);
 int mgbfs_segmented_affine_packed_output_abi_v1(void);
 int mgbfs_segmented_affine_packed_sparse_rows_v2(void);
+int mgbfs_segmented_affine_packed_ideal_v1(void);
 /* Validate the full immutable device program ONCE per job, asynchronously.
  * This clears status[2], checks every CSR bound/coefficient/column/table range,
  * then publishes READY only if status[0]==0. The host checks the same descriptor
@@ -142,15 +150,43 @@ static MGBFS_AFFINE_PACKED_HD inline uint64_t mgbfs_affine_packed_key_bytes(uint
  const uint64_t total=(uint64_t)rank*bits;
  return total?(total+7)/8:1;
 }
-static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_read_digit(
- const uint8_t* input,uint64_t stride,uint64_t row,uint32_t bits,uint32_t digit) {
- const uint64_t first=(uint64_t)digit*bits;
+static MGBFS_AFFINE_PACKED_HD inline bool mgbfs_affine_packed_ideal(const MgbfsAffinePackedProgramV1* p){
+ return p->abi_version==MGBFS_AFFINE_PACKED_IDEAL_DENSE_V3 || p->abi_version==MGBFS_AFFINE_PACKED_IDEAL_SPARSE_V4;
+}
+static MGBFS_AFFINE_PACKED_HD inline bool mgbfs_affine_packed_sparse(const MgbfsAffinePackedProgramV1* p){
+ return p->abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2 || p->abi_version==MGBFS_AFFINE_PACKED_IDEAL_SPARSE_V4;
+}
+static MGBFS_AFFINE_PACKED_HD inline const uint64_t* mgbfs_affine_packed_offsets(const MgbfsAffinePackedProgramV1* p){
+ return p->transition_row_offsets+(mgbfs_affine_packed_ideal(p)?uint64_t(p->rank)+1:0);
+}
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_digit_modulus(const MgbfsAffinePackedProgramV1* p,uint32_t digit){
+ return mgbfs_affine_packed_ideal(p)?uint32_t(p->transition_row_offsets[digit]):p->prime;
+}
+static MGBFS_AFFINE_PACKED_HD inline uint64_t mgbfs_affine_packed_bit_offset(const MgbfsAffinePackedProgramV1* p,uint32_t digit){
+ return mgbfs_affine_packed_ideal(p)?p->transition_row_offsets[digit]>>32:uint64_t(digit)*p->digit_bits;
+}
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_digit_width(const MgbfsAffinePackedProgramV1* p,uint32_t digit){
+ if(!mgbfs_affine_packed_ideal(p))return p->digit_bits;
+ return uint32_t(mgbfs_affine_packed_bit_offset(p,digit+1)-mgbfs_affine_packed_bit_offset(p,digit));
+}
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_read_at(
+ const uint8_t* input,uint64_t stride,uint64_t row,uint32_t bits,uint64_t first) {
+ if(!bits)return 0;
  const uint32_t shift=(uint32_t)(first&7u);
  const uint32_t bytes=(shift+bits+7)/8;
  uint64_t word=0;
  for(uint32_t j=0;j<bytes;++j)word|=(uint64_t)input[((first>>3)+j)*stride+row]<<(8*j);
  const uint64_t mask=bits==32?UINT64_C(0xffffffff):((UINT64_C(1)<<bits)-1);
  return (uint32_t)((word>>shift)&mask);
+}
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_read_digit(
+ const uint8_t* input,uint64_t stride,uint64_t row,uint32_t bits,uint32_t digit) {
+ return mgbfs_affine_packed_read_at(input,stride,row,bits,uint64_t(digit)*bits);
+}
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_read_program_digit(
+ const MgbfsAffinePackedProgramV1* p,const uint8_t* input,uint64_t stride,uint64_t row,uint32_t digit){
+ return mgbfs_affine_packed_read_at(input,stride,row,mgbfs_affine_packed_digit_width(p,digit),
+   mgbfs_affine_packed_bit_offset(p,digit));
 }
 static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_add_product(
  uint32_t accumulator,uint32_t coefficient,uint32_t value,uint32_t prime) {
@@ -167,34 +203,49 @@ static MGBFS_AFFINE_PACKED_HD inline int mgbfs_affine_packed_key_is_canonical(
   if(mgbfs_affine_packed_read_digit(input,stride,row,bits,digit)>=prime)return 0;
  return 1;
 }
+static MGBFS_AFFINE_PACKED_HD inline int mgbfs_affine_packed_program_key_is_canonical(
+ const MgbfsAffinePackedProgramV1* p,const uint8_t* input,uint64_t stride,uint64_t row){
+ if(!mgbfs_affine_packed_ideal(p))
+  return mgbfs_affine_packed_key_is_canonical(input,stride,row,p->prime,p->rank,p->digit_bits,p->packed_bytes);
+ const uint64_t used=mgbfs_affine_packed_bit_offset(p,p->rank);
+ if(!used)return input[row]==0;
+ const uint32_t tail=uint32_t(used&7u);
+ if(tail&&(input[(uint64_t(p->packed_bytes)-1)*stride+row]>>tail))return 0;
+ for(uint32_t digit=0;digit<p->rank;++digit)
+  if(mgbfs_affine_packed_read_program_digit(p,input,stride,row,digit)>=mgbfs_affine_packed_digit_modulus(p,digit))return 0;
+ return 1;
+}
 /* These exact operations are shared by the device producer/decoder and the
  * independent host selectors. Sparse rows always read the unchanged parent;
  * no in-place row update or integer addition modulo p^rank is permitted. */
 static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_transition_row(
  const MgbfsAffinePackedProgramV1* program,const uint8_t* input,uint64_t stride,
  uint64_t parent,uint32_t digit,uint64_t row) {
- const int sparse=program->abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2;
- const uint64_t* offsets=program->transition_row_offsets+(sparse?(uint64_t)program->generators+1:0);
+ const int sparse=mgbfs_affine_packed_sparse(program);
+ const uint64_t* offsets=mgbfs_affine_packed_offsets(program)+(sparse?(uint64_t)program->generators+1:0);
  const uint32_t* columns=(sparse&&program->transition_rows?program->transition_columns+program->transition_rows:program->transition_columns);
- uint32_t value=mgbfs_affine_packed_read_digit(input,stride,parent,program->digit_bits,digit);
+ const uint32_t modulus=mgbfs_affine_packed_digit_modulus(program,digit);
+ if(modulus==1)return 0;
+ uint32_t value=mgbfs_affine_packed_read_program_digit(program,input,stride,parent,digit);
  // Both operands were validated below q; their exact sum is <2q.
  const uint64_t sum=(uint64_t)value+program->transition_bias[row];
- value=(uint32_t)(sum>=program->prime?sum-program->prime:sum);
+ value=(uint32_t)(sum>=modulus?sum-modulus:sum);
  for(uint64_t j=offsets[row];j<offsets[row+1];++j)
   value=mgbfs_affine_packed_add_product(value,program->transition_coefficients[j],
-   mgbfs_affine_packed_read_digit(input,stride,parent,program->digit_bits,columns[j]),program->prime);
+   mgbfs_affine_packed_read_program_digit(program,input,stride,parent,columns[j]),modulus);
  return value;
 }
 static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_transition_digit(
  const MgbfsAffinePackedProgramV1* program,const uint8_t* input,uint64_t stride,
  uint64_t parent,uint32_t generator,uint32_t digit) {
- if(program->abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2){
-  const uint64_t end=program->transition_row_offsets[generator+1];
-  uint64_t lo=program->transition_row_offsets[generator],hi=end;
+ if(mgbfs_affine_packed_sparse(program)){
+  const uint64_t* directory=mgbfs_affine_packed_offsets(program);
+  const uint64_t end=directory[generator+1];
+  uint64_t lo=directory[generator],hi=end;
   while(lo<hi){const uint64_t mid=lo+(hi-lo)/2;
    if(program->transition_columns[mid]<digit)lo=mid+1;else hi=mid;}
   if(lo==end||program->transition_columns[lo]!=digit)
-   return mgbfs_affine_packed_read_digit(input,stride,parent,program->digit_bits,digit);
+   return mgbfs_affine_packed_read_program_digit(program,input,stride,parent,digit);
   return mgbfs_affine_packed_transition_row(program,input,stride,parent,digit,lo);
  }
  return mgbfs_affine_packed_transition_row(program,input,stride,parent,digit,(uint64_t)generator*program->rank+digit);
@@ -204,11 +255,14 @@ static MGBFS_AFFINE_PACKED_HD inline uint8_t mgbfs_affine_packed_transition_byte
  uint64_t parent,uint32_t generator,uint32_t byte) {
  if(!program->rank)return 0;
  const uint64_t start=(uint64_t)byte*8;
- const uint64_t first=start/program->digit_bits,last=(start+7)/program->digit_bits;
+ const bool ideal=mgbfs_affine_packed_ideal(program);
+ const uint64_t first=ideal?0:start/program->digit_bits,last=ideal?program->rank-1:(start+7)/program->digit_bits;
  uint32_t out=0;
  for(uint64_t digit=first;digit<=last && digit<program->rank;++digit){
+  const uint64_t bit=mgbfs_affine_packed_bit_offset(program,uint32_t(digit));
+  const uint32_t width=mgbfs_affine_packed_digit_width(program,uint32_t(digit));
+  if(!width||bit>=start+8||bit+width<=start)continue;
   const uint32_t value=mgbfs_affine_packed_transition_digit(program,input,stride,parent,generator,(uint32_t)digit);
-  const uint64_t bit=digit*program->digit_bits;
   out|=bit<=start?value>>(uint32_t)(start-bit):value<<(uint32_t)(bit-start);
  }
  return (uint8_t)out;
@@ -227,9 +281,10 @@ static MGBFS_AFFINE_PACKED_HD inline MgbfsAffinePackedCursor mgbfs_affine_packed
  const MgbfsAffinePackedProgramV1* program,const uint8_t* input,uint64_t stride,
  uint64_t parent,uint32_t generator) {
  MgbfsAffinePackedCursor cursor={program,input,stride,parent,0,0,0,generator,0,0,program->rank};
- if(program->abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2){
-  cursor.changed=program->transition_row_offsets[generator];
-  cursor.end_changed=program->transition_row_offsets[generator+1];
+ if(mgbfs_affine_packed_sparse(program)){
+  const uint64_t* directory=mgbfs_affine_packed_offsets(program);
+  cursor.changed=directory[generator];
+  cursor.end_changed=directory[generator+1];
   if(cursor.changed<cursor.end_changed)cursor.changed_digit=program->transition_columns[cursor.changed];
  }
  return cursor;
@@ -240,15 +295,15 @@ static MGBFS_AFFINE_PACKED_HD inline uint8_t mgbfs_affine_packed_cursor_next(
  while(cursor->pending<8 && cursor->next_digit<p->rank){
   const uint32_t digit=cursor->next_digit++;
   uint32_t value;
-  if(p->abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2){
+  if(mgbfs_affine_packed_sparse(p)){
    if(cursor->changed_digit==digit){
     value=mgbfs_affine_packed_transition_row(p,cursor->input,cursor->stride,cursor->parent,digit,cursor->changed++);
     cursor->changed_digit=cursor->changed<cursor->end_changed?p->transition_columns[cursor->changed]:p->rank;
-   }else value=mgbfs_affine_packed_read_digit(cursor->input,cursor->stride,cursor->parent,p->digit_bits,digit);
+   }else value=mgbfs_affine_packed_read_program_digit(p,cursor->input,cursor->stride,cursor->parent,digit);
   }else value=mgbfs_affine_packed_transition_row(p,cursor->input,cursor->stride,cursor->parent,digit,
       (uint64_t)cursor->generator*p->rank+digit);
   cursor->word|=(uint64_t)value<<cursor->pending;
-  cursor->pending+=p->digit_bits;
+  cursor->pending+=mgbfs_affine_packed_digit_width(p,digit);
  }
  const uint8_t result=(uint8_t)cursor->word;
  cursor->word>>=8;
@@ -262,6 +317,11 @@ static MGBFS_AFFINE_PACKED_HD inline uint8_t mgbfs_affine_packed_cursor_next(
  * This is operation-count comparison, not a measured speed guarantee. */
 static MGBFS_AFFINE_PACKED_HD inline int mgbfs_affine_packed_has_repeated_digits(
  const MgbfsAffinePackedProgramV1* p) {
+ if(mgbfs_affine_packed_ideal(p)){
+  for(uint32_t i=0;i<p->rank;++i){auto a=mgbfs_affine_packed_bit_offset(p,i),b=mgbfs_affine_packed_bit_offset(p,i+1);
+   if(a<b&&a/8!=(b-1)/8)return 1;}
+  return 0;
+ }
  return p->packed_bytes>1 && p->digit_bits && 8%p->digit_bits!=0;
 }
 static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_decode_field(
@@ -270,7 +330,7 @@ static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_decode_field(
  uint32_t value=program->decode_bias[element];
  for(uint64_t j=program->decode_row_offsets[element];j<program->decode_row_offsets[element+1];++j)
   value=mgbfs_affine_packed_add_product(value,program->decode_coefficients[j],
-   mgbfs_affine_packed_read_digit(input,stride,row,program->digit_bits,program->decode_columns[j]),program->prime);
+   mgbfs_affine_packed_read_program_digit(program,input,stride,row,program->decode_columns[j]),program->prime);
  return value;
 }
 static MGBFS_AFFINE_PACKED_HD inline int mgbfs_affine_packed_decode_element(

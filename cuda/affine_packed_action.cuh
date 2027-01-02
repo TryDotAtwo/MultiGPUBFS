@@ -24,7 +24,7 @@ struct AffinePackedAction {
   return mgbfs_affine_packed_cursor(&program,parents,stride,child/generators,child%generators);
  }
  __device__ bool stream_preferred()const {
-  return program.abi_version==MGBFS_AFFINE_PACKED_SPARSE_ROWS_V2 || mgbfs_affine_packed_has_repeated_digits(&program);
+  return mgbfs_affine_packed_ideal(&program) || mgbfs_affine_packed_sparse(&program) || mgbfs_affine_packed_has_repeated_digits(&program);
  }
  __device__ uint64_t hash(uint32_t child,uint64_t seed,uint32_t bits)const {
   if(*error)return 0;

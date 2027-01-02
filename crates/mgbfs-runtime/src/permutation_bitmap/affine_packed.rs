@@ -214,6 +214,7 @@ pub(crate) struct PackedAffine {
     pub(crate) original_generator_count:usize,
     pub(crate) route_labels: Option<Vec<usize>>,
     pub(crate) digit_bits: u32,
+    pub(crate) key_layout: Option<Vec<u64>>,
     pub(crate) key_bytes: u32,
     pub(crate) output_elements: u32,
     pub(crate) sparse_rows: bool,
@@ -232,6 +233,13 @@ pub(crate) struct PackedAffine {
     pub(crate) digest: String,
 }
 
+pub(crate) struct IdealDeviceArrays {
+    pub(crate) offsets:Vec<u64>,
+    pub(crate) coefficients:Vec<u32>,
+    pub(crate) bias:Vec<u32>,
+    pub(crate) decode:Vec<u32>,
+}
+
 impl PackedAffine {
     pub(crate) fn requested() -> Result<Option<String>, &'static str> {
         match std::env::var("MGBFS_SEGMENT_AFFINE_PACKED") {
@@ -240,7 +248,7 @@ impl PackedAffine {
             Ok(value)
                 if matches!(
                     value.as_str(),
-                    "matrix" | "cyclic" | "permutation" | "matrix-structural" | "matrix-residue" | "matrix-rooted-sparse" | "matrix-rooted-synchrony"
+                    "matrix" | "cyclic" | "permutation" | "matrix-structural" | "matrix-residue" | "matrix-rooted-sparse" | "matrix-rooted-synchrony" | "matrix-rooted-ideal" | "matrix-rooted-synchrony-ideal"
                 ) =>
             {
                 Ok(Some(value))
@@ -264,6 +272,7 @@ impl PackedAffine {
         if sparse && !crate::segmented_strategy::affine_packed_sparse_rows_abi_ready(){
             return Err("AFFINE_PACKED_SPARSE_ROWS_ABI_UNAVAILABLE");
         }
+        if adapter.ends_with("-ideal")&&!crate::segmented_strategy::affine_packed_ideal_abi_ready(){return Err("AFFINE_PACKED_IDEAL_ABI_UNAVAILABLE");}
         let program = Self::compile_layout(graph, &adapter, std::env::var("MGBFS_SEGMENT_REDUCE_GENERATORS").as_deref()==Ok("1"),sparse,live_program_headroom)?;
         match std::env::var("MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED") {
             Ok(expected) if expected != program.digest => {
@@ -295,8 +304,8 @@ impl PackedAffine {
     }
     fn compile_layout(graph:&GraphDefinitionV2, adapter:&str, reduce:bool,sparse_requested:bool,
         headroom:impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
-        if adapter=="matrix-rooted-sparse"||adapter=="matrix-rooted-synchrony" {
-            return rooted_sparse::compile(graph,reduce,sparse_requested,adapter=="matrix-rooted-synchrony",headroom);
+        if matches!(adapter,"matrix-rooted-sparse"|"matrix-rooted-synchrony"|"matrix-rooted-ideal"|"matrix-rooted-synchrony-ideal") {
+            return rooted_sparse::compile(graph,reduce,sparse_requested,adapter.contains("synchrony"),adapter.ends_with("-ideal"),headroom);
         }
         let coordinates = if adapter == "matrix-residue" {
             AffineCoordinates::residue_coordinates(graph, false, true)?
@@ -348,7 +357,7 @@ impl PackedAffine {
         let lens=shape.arrays()?;
         let mut out=Self {
             original_generator_count:coordinates.move_linear.len(),prime:p,rank_digits:r,
-            coordinates:Some(coordinates),route_labels:None,digit_bits,key_bytes:key_bytes as u32,output_elements:shape.outputs as u32,sparse_rows:shape.sparse_rows,
+            coordinates:Some(coordinates),route_labels:None,digit_bits,key_layout:None,key_bytes:key_bytes as u32,output_elements:shape.outputs as u32,sparse_rows:shape.sparse_rows,
             transition_offsets:reserved(lens[0].0)?,transition_columns:reserved(lens[1].0)?,
             transition_coefficients:reserved(lens[2].0)?,transition_bias:reserved(lens[3].0)?,
             decode_offsets:reserved(lens[4].0)?,decode_columns:reserved(lens[5].0)?,
@@ -444,7 +453,7 @@ impl PackedAffine {
         self.route_labels.as_ref().map_or(self.original_generator_count,Vec::len) as u32
     }
     pub(crate) fn program_bytes(&self) -> Result<u64, &'static str> {
-        let mut bytes = 152usize + 8;
+        let mut bytes = 152usize + 8 + self.key_layout.as_ref().map_or(0,|v|v.len()*8);
         for (length, width) in [
             (self.transition_offsets.len(), 8),
             (self.transition_columns.len(), 4),
@@ -519,37 +528,77 @@ impl PackedAffine {
     pub(crate) fn seed(&self) -> Vec<u8> {
         vec![0; self.key_bytes as usize]
     }
-    pub(crate) fn pack(&self, digits: &[u32]) -> Result<Vec<u8>, &'static str> {
-        if digits.len() != self.rank_digits
-            || digits.iter().any(|&v| v >= self.prime)
-        {
-            return Err("AFFINE_PACKED_KEY_CANONICAL");
+    /// Lower the already certified residue CSR to ordinal arithmetic,
+    /// without changing the host semantic program used by proofs.
+    pub(crate) fn ideal_device_arrays(&self)->Result<Option<IdealDeviceArrays>,&'static str>{
+        let Some(layout)=&self.key_layout else{return Ok(None);};
+        if layout.len()!=self.rank_digits+1||layout.first().map_or(true,|v|v>>32!=0)
+            ||layout.last().map_or(true,|v|*v as u32!=0){return Err("AFFINE_PACKED_IDEAL_SHAPE");}
+        let mut divisors=reserved::<u32>(self.rank_digits)?;
+        for i in 0..self.rank_digits{
+            let modulus=layout[i]as u32;
+            if modulus==0||self.prime%modulus!=0
+                ||(layout[i]>>32)+u64::from(32-(modulus-1).leading_zeros())!=layout[i+1]>>32{
+                return Err("AFFINE_PACKED_IDEAL_SHAPE");}
+            divisors.push(self.prime/modulus);
         }
-        let mut key = self.seed();
-        for (i, &digit) in digits.iter().enumerate() {
-            for bit in 0..self.digit_bits as usize {
-                let at = i * self.digit_bits as usize + bit;
-                key[at / 8] |= (((digit >> bit) & 1) as u8) << (at % 8);
+        let bits=(layout[self.rank_digits]>>32)as usize;
+        if ((bits+7)/8).max(1)!=self.key_bytes as usize{return Err("AFFINE_PACKED_IDEAL_SHAPE");}
+        let mut out=IdealDeviceArrays{
+            offsets:reserved(layout.len()+self.transition_offsets.len())?,
+            coefficients:reserved(self.transition_coefficients.len())?,
+            bias:reserved(self.transition_bias.len())?,
+            decode:reserved(self.decode_coefficients.len())?};
+        out.offsets.extend(layout);out.offsets.extend(&self.transition_offsets);
+        let offbase=if self.sparse_rows{self.route_generators()as usize+1}else{0};
+        let colbase=if self.sparse_rows{self.transition_bias.len()}else{0};
+        for(row,&b)in self.transition_bias.iter().enumerate(){
+            let i=if self.sparse_rows{self.transition_columns[row]as usize}else{row%self.rank_digits};
+            let d=divisors[i];if b%d!=0{return Err("AFFINE_PACKED_IDEAL_CLOSURE");}
+            out.bias.push(b/d);
+            for k in self.transition_offsets[offbase+row]as usize..self.transition_offsets[offbase+row+1]as usize{
+                let j=self.transition_columns[colbase+k]as usize;
+                let v=(u64::from(self.transition_coefficients[k])*u64::from(divisors[j])%u64::from(self.prime))as u32;
+                if v%d!=0{return Err("AFFINE_PACKED_IDEAL_CLOSURE");}
+                out.coefficients.push(v/d);
             }
+        }
+        if out.coefficients.len()!=self.transition_coefficients.len(){return Err("AFFINE_PACKED_IDEAL_SHAPE");}
+        for(&j,&a)in self.decode_columns.iter().zip(&self.decode_coefficients){
+            out.decode.push((u64::from(a)*u64::from(divisors[j as usize])%u64::from(self.prime))as u32);
+        }
+        Ok(Some(out))
+    }
+    pub(crate) fn digit_geometry(&self,i:usize)->(usize,usize,u32){
+        if let Some(layout)=&self.key_layout{
+            let a=(layout[i]>>32) as usize;let b=(layout[i+1]>>32) as usize;
+            (a,b-a,self.prime/(layout[i] as u32))
+        }else{(i*self.digit_bits as usize,self.digit_bits as usize,1)}
+    }
+    pub(crate) fn pack(&self, digits: &[u32]) -> Result<Vec<u8>, &'static str> {
+        if digits.len()!=self.rank_digits{return Err("AFFINE_PACKED_KEY_CANONICAL");}
+        let mut key=self.seed();
+        for(i,&digit)in digits.iter().enumerate(){
+            let(at,bits,div)=self.digit_geometry(i);
+            if digit>=self.prime||digit%div!=0{return Err("AFFINE_PACKED_KEY_CANONICAL");}
+            let value=digit/div;
+            for bit in 0..bits{let k=at+bit;key[k/8]|=(((value>>bit)&1)as u8)<<(k%8);}
         }
         Ok(key)
     }
-    pub(crate) fn unpack(&self, key: &[u8]) -> Result<Vec<u32>, &'static str> {
-        if key.len() != self.key_bytes as usize {
-            return Err("AFFINE_PACKED_KEY_CANONICAL");
+    pub(crate) fn unpack(&self,key:&[u8])->Result<Vec<u32>,&'static str>{
+        if key.len()!=self.key_bytes as usize{return Err("AFFINE_PACKED_KEY_CANONICAL");}
+        let mut digits=vec![0u32;self.rank_digits];
+        for(i,digit)in digits.iter_mut().enumerate(){
+            let(at,bits,div)=self.digit_geometry(i);let mut value=0;
+            for bit in 0..bits{let k=at+bit;value|=u32::from((key[k/8]>>(k%8))&1)<<bit;}
+            if value>=self.prime/div{return Err("AFFINE_PACKED_KEY_CANONICAL");}
+            *digit=value*div;
         }
-        let mut digits = vec![0u32; self.rank_digits];
-        for (i, digit) in digits.iter_mut().enumerate() {
-            for bit in 0..self.digit_bits as usize {
-                let at = i * self.digit_bits as usize + bit;
-                *digit |= u32::from((key[at / 8] >> (at % 8)) & 1) << bit;
-            }
-        }
-        if self.pack(&digits)? != key {
-            return Err("AFFINE_PACKED_KEY_CANONICAL");
-        }
+        if self.pack(&digits)?!=key{return Err("AFFINE_PACKED_KEY_CANONICAL");}
         Ok(digits)
     }
+
 }
 
 #[cfg(test)]
@@ -742,6 +791,68 @@ mod tests {
             for label in 0..graph.generator_count(){assert_eq!(program_decode(&sync,&program_step(&sync,label,&key)),graph.successor(&x,label).unwrap());}}
     }
 
+    #[test]
+    fn ideal_variable_key_preserves_actual_residues_and_all_labels(){
+        let q=60u32;let orders=[2u32,3,4,5,6,10].repeat(4);let n=orders.len()+2;
+        let root=(0..n).map(|i|if i+1==n{1}else{i as i64%i64::from(q)}).collect::<Vec<_>>();
+        let mut generators=Vec::new();
+        for(i,&order)in orders.iter().enumerate(){
+            let mut a=(0..n*n).map(|k|i64::from(k/n==k%n)).collect::<Vec<_>>();
+            a[i*n+n-1]=i64::from(q/order);
+            generators.push(MatrixGeneratorV2{matrix:a,modulo:q});
+        }
+        let mut a=(0..n*n).map(|k|i64::from(k/n==k%n)).collect::<Vec<_>>();
+        a[(n-2)*n]=i64::from(orders[0]);a[(n-2)*n+n-1]=(-i64::from(orders[0])*root[0]).rem_euclid(i64::from(q));
+        generators.push(MatrixGeneratorV2{matrix:a,modulo:q});
+        let mut a=(0..n*n).map(|k|i64::from(k/n==k%n)).collect::<Vec<_>>();
+        a[4*n+1]=1;a[4*n+n-1]=(-root[1]).rem_euclid(i64::from(q));
+        generators.push(MatrixGeneratorV2{matrix:a,modulo:q});
+        let graph=GraphDefinitionV2{schema:2,name:"variable ideal control".into(),
+            generator_names:(0..generators.len()).map(|i|i.to_string()).collect(),
+            action:GraphAction::Matrix{rows:n as u32,cols:1,generators},start:root,expected_max_unique_states:None};
+        let old=PackedAffine::compile_layout_with_headroom_for_test(&graph,"matrix-rooted-sparse",false,true,u64::MAX).unwrap();
+        let ideal=PackedAffine::compile_layout_with_headroom_for_test(&graph,"matrix-rooted-ideal",false,true,u64::MAX).unwrap();
+        assert_eq!(ideal.rank_digits,25);assert!(ideal.key_bytes<old.key_bytes);
+        assert_eq!(ideal.receipt["digit_divisors"][24],60);assert_eq!(ideal.receipt["schema"],4);
+        assert_eq!(ideal.program_bytes().unwrap(),old.program_bytes().unwrap()+8*(ideal.rank_digits+1)as u64);
+        let device=ideal.ideal_device_arrays().unwrap().unwrap();
+        assert_eq!(&device.offsets[..ideal.rank_digits+1],ideal.key_layout.as_ref().unwrap());
+        assert_eq!(&device.offsets[ideal.rank_digits+1..],&ideal.transition_offsets);
+        for seed in 0..10{
+            let digits=orders.iter().enumerate().map(|(i,&o)|((i+seed)as u32%o)*(q/o)).chain([0]).collect::<Vec<_>>();
+            let key=ideal.pack(&digits).unwrap();assert_eq!(ideal.unpack(&key).unwrap(),digits);
+            for g in 0..graph.generator_count(){
+                let expected=old.unpack(&program_step(&old,g,&old.pack(&digits).unwrap())).unwrap();
+                assert_eq!(ideal.unpack(&program_step(&ideal,g,&key)).unwrap(),expected);
+                let ord=digits.iter().enumerate().map(|(i,&z)|z/ideal.digit_geometry(i).2).collect::<Vec<_>>();
+                let mut actual=digits.clone();
+                let lo=ideal.transition_offsets[g]as usize;let hi=ideal.transition_offsets[g+1]as usize;
+                let ob=ideal.route_generators()as usize+1;let cb=ideal.transition_bias.len();
+                for row in lo..hi{
+                    let i=ideal.transition_columns[row]as usize;let d=ideal.digit_geometry(i).2;let m=q/d;
+                    let mut v=u64::from(ord[i])+u64::from(device.bias[row]);
+                    for k in ideal.transition_offsets[ob+row]as usize..ideal.transition_offsets[ob+row+1]as usize{
+                        v+=u64::from(device.coefficients[k])*u64::from(ord[ideal.transition_columns[cb+k]as usize]);
+                    }
+                    actual[i]=(v%u64::from(m))as u32*d;
+                }
+                assert_eq!(actual,expected);
+                for i in 0..ideal.output_elements as usize{
+                    let mut v=u64::from(ideal.decode_bias[i]);
+                    for k in ideal.decode_offsets[i]as usize..ideal.decode_offsets[i+1]as usize{
+                        v+=u64::from(device.decode[k])*u64::from(ord[ideal.decode_columns[k]as usize]);
+                    }
+                    let mut physical=u64::from(ideal.decode_bias[i]);
+                    for k in ideal.decode_offsets[i]as usize..ideal.decode_offsets[i+1]as usize{
+                        physical+=u64::from(ideal.decode_coefficients[k])*u64::from(digits[ideal.decode_columns[k]as usize]);
+                    }
+                    assert_eq!(v%u64::from(q),physical%u64::from(q));
+                }
+            }
+        }
+        let mut invalid=vec![0u32;ideal.rank_digits];invalid[0]=1;
+        assert!(ideal.pack(&invalid).is_err());
+    }
     #[test]
     fn rooted_packed_box_accepts_wide_prime_and_word_divisor_without_span() {
         let n=71usize;

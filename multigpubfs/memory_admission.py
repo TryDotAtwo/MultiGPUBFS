@@ -14,7 +14,7 @@ from .host_memory import (
 )
 from .affine_packed import (
     PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI, PACKED_AFFINE_ARCHIVE_ABI,
-    PACKED_AFFINE_STRUCTURAL_ABI, PACKED_RESIDUE_ABI, PACKED_ROOTED_BOX_ABI, PACKED_ROOTED_SPARSE_ABI, PACKED_ROOTED_SYNCHRONY_ABI,
+    PACKED_AFFINE_STRUCTURAL_ABI, PACKED_RESIDUE_ABI, PACKED_ROOTED_BOX_ABI, PACKED_ROOTED_SPARSE_ABI, PACKED_ROOTED_SYNCHRONY_ABI, PACKED_IDEAL_ABI,
     PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV, PACKED_SPARSE_ROWS_ENV, PackedAffineHashRecipe,
 )
 
@@ -2197,6 +2197,16 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
         if sync is not None:
             arms.append(sync)
             if stop_after_first and (not callable(stop_after_first) or stop_after_first(sync)):return tuple(arms)
+    if not dense_only and graph.action_kind=="matrix" and capabilities.get(PACKED_IDEAL_ABI) is True:
+        for adapter in ("matrix-rooted-ideal","matrix-rooted-synchrony-ideal"):
+            status={}
+            arm=automatic_packed_affine_hash(graph,preset,capabilities,env,options,load_inventory,
+                adapter=adapter,compact_allowed=compact_allowed,save_all_states=save_all_states,
+                diagnostics=status,deadline=deadline,semantic_cache=semantic_cache)
+            if diagnostics is not None:diagnostics[status.get("candidate","hash_affine_packed_"+adapter)]=status
+            if arm is not None:
+                arms.append(arm)
+                if stop_after_first and (not callable(stop_after_first) or stop_after_first(arm)):return tuple(arms)
     matrix_key_limit = None
     for codec, compile_coordinates in (() if packed_only else (
         (CYCLIC_PHASE_COORDINATES, automatic_cyclic_phase),
@@ -2275,6 +2285,7 @@ def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inv
         native_program_geometry,canonical)
     from .rooted_sparse_packed import (compile_rooted_sparse_certificate,compact_shape,
         synchronize_rooted_sparse_certificate)
+    from .rooted_ideal_key import idealize_rooted_certificate
     from .affine_coordinates import AffineBudgetExceeded
     from .structural_storage import ProofUnavailable
     from .affine_semantic_cache import active_scope,_graph_identity
@@ -2285,7 +2296,8 @@ def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inv
             or any(k in env for k in (DENSE_AFFINE_ENV,DENSE_AFFINE_LAYOUT_ENV,PACKED_AFFINE_ENV,PACKED_AFFINE_EXPECTED_ENV))
             or env.get("MGBFS_DENSE_PRODUCT_RANK")=="1"):return refuse("EXPLICIT_CONFIGURATION")
     need=[PACKED_AFFINE_ABI,PACKED_AFFINE_OUTPUT_ABI,PACKED_RESIDUE_ABI,
-          PACKED_ROOTED_SYNCHRONY_ABI if adapter=="matrix-rooted-synchrony" else PACKED_ROOTED_SPARSE_ABI]
+          PACKED_ROOTED_SYNCHRONY_ABI if "synchrony" in adapter else PACKED_ROOTED_SPARSE_ABI]
+    if adapter.endswith("-ideal"):need.append(PACKED_IDEAL_ABI)
     if save_all_states:need.extend((PACKED_AFFINE_ARCHIVE_ABI,"graph_save_all_states_v1"))
     if not all(capabilities.get(k) is True for k in need):return refuse("AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE")
     if not bounded_hash_available(capabilities,env):return refuse("AFFINE_PACKED_REQUIRES_BATCH")
@@ -2298,19 +2310,25 @@ def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inv
         key=cache_key(adapter)
         if key is not None and key in cache:proof=cache[key][0]
         else:
-            base_key=cache_key("matrix-rooted-sparse") if adapter=="matrix-rooted-synchrony" else None
-            reused=base_key is not None and base_key in cache
-            if reused:
-                try:
-                    proof=synchronize_rooted_sparse_certificate(cache[base_key][0],deadline)
-                except (ProofUnavailable,MemoryError):
-                    # The sparse shared route may need more scratch than
-                    # direct streaming. A failed acquisition is not a
-                    # structural exclusion.
-                    reused=False
-            if not reused:
-                proof=compile_rooted_sparse_certificate(graph,deadline,synchronize=adapter=="matrix-rooted-synchrony")
-            if proof is not None and key is not None:cache[key]=(proof,None)
+            if adapter.endswith("-ideal"):
+                base_adapter="matrix-rooted-synchrony" if "synchrony" in adapter else "matrix-rooted-sparse"
+                base_key=cache_key(base_adapter)
+                base=cache[base_key][0] if base_key is not None and base_key in cache else compile_rooted_sparse_certificate(graph,deadline,synchronize="synchrony" in adapter)
+                proof=idealize_rooted_certificate(base,deadline) if base is not None else None
+            else:
+                base_key=cache_key("matrix-rooted-sparse") if adapter=="matrix-rooted-synchrony" else None
+                reused=base_key is not None and base_key in cache
+                if reused:
+                    try:
+                        proof=synchronize_rooted_sparse_certificate(cache[base_key][0],deadline)
+                    except (ProofUnavailable,MemoryError):
+                        # The sparse shared route may need more scratch than
+                        # direct streaming. A failed acquisition is not a
+                        # structural exclusion.
+                        reused=False
+                if not reused:
+                    proof=compile_rooted_sparse_certificate(graph,deadline,synchronize=adapter=="matrix-rooted-synchrony")
+            if key is not None:cache[key]=(proof,None)
         if proof is None:return refuse("NO_ROOTED_SPARSE_CERTIFICATE")
         key_limit,rank_limit,program_limit=packed_native_limits(capabilities)
         if proof["key_bytes"]>key_limit or proof["rank_digits"]>rank_limit:return refuse("AFFINE_PACKED_KEY_OR_RANK_LIMIT")
@@ -2355,7 +2373,7 @@ def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inv
 def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load_inventory, *,
                                  adapter, compact_allowed=False, save_all_states=False,
                                  diagnostics=None, deadline=None, semantic_cache=None):
-    if adapter in ("matrix-rooted-sparse","matrix-rooted-synchrony"):
+    if adapter in ("matrix-rooted-sparse","matrix-rooted-synchrony","matrix-rooted-ideal","matrix-rooted-synchrony-ideal"):
         return _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inventory,
             adapter=adapter,compact_allowed=compact_allowed,save_all_states=save_all_states,diagnostics=diagnostics,deadline=deadline,semantic_cache=semantic_cache)
     def reject(reason, *, status="EXCLUDED", **details):
@@ -3806,7 +3824,7 @@ class WorkerPlan:
     affine_binary: Literal["1"] | None = None
     affine_sparse: Literal["1"] | None = None
     affine_program: Literal["delta"] | None = None
-    affine_packed: Literal["matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue", "matrix-rooted-sparse", "matrix-rooted-synchrony"] | None = None
+    affine_packed: Literal["matrix", "cyclic", "permutation", "matrix-structural", "matrix-residue", "matrix-rooted-sparse", "matrix-rooted-synchrony", "matrix-rooted-ideal", "matrix-rooted-synchrony-ideal"] | None = None
     affine_packed_expected: str | None = None
     affine_sparse_rows: Literal["1"] | None = None
     xor_pull: Literal["0", "1", "auto", "mixed", "mixed-auto"] | None = None

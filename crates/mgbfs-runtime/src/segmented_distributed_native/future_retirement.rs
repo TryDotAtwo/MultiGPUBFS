@@ -292,6 +292,11 @@ impl FutureHistory {
     /// pressure. The ordinary exact packed traversal remains the fallback.
     pub(super) fn new_packed(g:&GraphDefinitionV2,p:&Plan,
         codec:&crate::permutation_bitmap::PackedAffine)->Option<Self>{
+        // The current future-cover CUDA reader is a uniform-width key ABI.
+        // Do not interpret variable-width bytes with that reader. Return-age
+        // retirement still uses the exact physical host delta program.
+        if codec.key_layout.is_some(){return None;}
+
         let spec=p.resident_state.as_ref()?;
         let graph_digest=g.semantic_digest().ok()?.iter().map(|v|format!("{v:02x}")).collect::<String>();
         if p.history_layers!=1 || p.generator_backend!="cuda" || p.state_bytes!=1

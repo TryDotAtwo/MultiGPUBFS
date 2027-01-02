@@ -144,12 +144,22 @@ def compact_shape(proof,reduced=False,*,label_rows=False,decode_nnz=False):
     """Validate bounded binary layout; count actual rows/nnz and aliases."""
     q,r,w=proof["prime"],proof["rank_digits"],proof["original_elements"]
     schema=proof.get("schema")
-    if ((schema,proof.get("adapter")) not in ((2,"matrix-rooted-sparse"),(3,"matrix-rooted-synchrony"))
+    ideal=schema in (4,5)
+    if ((schema,proof.get("adapter")) not in ((2,"matrix-rooted-sparse"),(3,"matrix-rooted-synchrony"),
+            (4,"matrix-rooted-ideal"),(5,"matrix-rooted-synchrony-ideal"))
             or not 2<=q<1<<31 or not 0<=r<=w<=256
             or proof.get("digit_bits")!=(q-1).bit_length()
-            or proof.get("key_bytes")!=max(1,(r*(q-1).bit_length()+7)//8)
             or proof.get("full_reachable_orbit_certified") is not False):
         raise ValueError("ROOTED_SPARSE_SHAPE")
+    uniform=max(1,(r*(q-1).bit_length()+7)//8)
+    if ideal:
+        div=proof.get("digit_divisors")
+        if (not isinstance(div,list) or len(div)!=r or any(type(d)!=int or d<1 or q%d for d in div)
+                or proof.get("packing")!="le-variable-ideal-bits-v1" or proof.get("domain_kind")!="closed-ideal-box"):
+            raise ValueError("ROOTED_IDEAL_SHAPE")
+        key=max(1,(sum((q//d-1).bit_length() for d in div)+7)//8)
+        if key>=uniform or proof.get("key_bytes")!=key:raise ValueError("ROOTED_IDEAL_SHAPE")
+    elif proof.get("key_bytes")!=uniform:raise ValueError("ROOTED_SPARSE_SHAPE")
     raw=bytes.fromhex(proof["rooted_program"]);at=0
     def read():
         nonlocal at
@@ -157,7 +167,7 @@ def compact_shape(proof,reduced=False,*,label_rows=False,decode_nnz=False):
         v=unpack_from("<I",raw,at)[0];at+=4;return v
     origin=[read() for _ in range(w)]
     if any(x>=q for x in origin):raise ValueError("ROOTED_SPARSE_SHAPE")
-    if schema==2:
+    if schema in (2,4):
         pivots=[read() for _ in range(r)]
         if pivots!=sorted(set(pivots)) or any(x>=w for x in pivots):raise ValueError("ROOTED_SPARSE_SHAPE")
         decoder=r
@@ -178,10 +188,12 @@ def compact_shape(proof,reduced=False,*,label_rows=False,decode_nnz=False):
             row,bias,terms=read(),read(),read()
             if not previous<row<r or bias>=q or terms>r or not (bias or terms):
                 raise ValueError("ROOTED_SPARSE_SHAPE")
+            if ideal and bias%div[row]:raise ValueError("ROOTED_IDEAL_CLOSURE")
             previous=row;col=-1
             for _ in range(terms):
                 j,v=read(),read()
                 if not col<j<r or not 0<v<q:raise ValueError("ROOTED_SPARSE_SHAPE")
+                if ideal and v*div[j]%div[row]:raise ValueError("ROOTED_IDEAL_CLOSURE")
                 col=j
             count+=terms
         key=raw[begin:at]

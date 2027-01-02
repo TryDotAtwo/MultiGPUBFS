@@ -29,7 +29,7 @@ fn streaming_digest(value:&serde_json::Value)->String {
     format!("{:x}",writer.0.finalize())
 }
 
-pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool,synchronize:bool,
+pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool,synchronize:bool,ideal:bool,
     headroom:impl FnOnce()->Option<u64>)->Result<PackedAffine,&'static str>{
     let GraphAction::Matrix{rows,cols,generators}=&graph.action else{return Err("ROOTED_SPARSE_ACTION");};
     let (n,c)=(*rows as usize,*cols as usize);let width=graph.start.len();
@@ -125,7 +125,7 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
         if reps.len()!=count{return Err("ROOTED_SYNCHRONY_SHAPE");}pivots=reps;classes=Some(map);
     }
     let r=pivots.len();
-    let bits=32-(q-1).leading_zeros();let key_bytes=((r*bits as usize+7)/8).max(1);
+    let bits=32-(q-1).leading_zeros();let mut key_bytes=((r*bits as usize+7)/8).max(1);
     let row_coefficients=|m:&[i64],i:usize,out:&mut [u32]|{
         let dst=pivots[i];
         if let Some(map)=classes.as_ref(){out.fill(0);let(row,col)=(dst/c,dst%c);
@@ -160,6 +160,38 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
         ranges.push((begin,wire.len()));
     }
     if wire.len()!=wire_words{return Err("ROOTED_SPARSE_SHAPE");}
+    let mut key_layout=None;let mut ideal_divisors=None;let mut ideal_scratch=0u128;
+    if ideal{
+        fn gcd(mut a:u64,mut b:u64)->u64{while b!=0{let c=a%b;a=b;b=c;}a}
+        // All original labels participate before any edge alias reduction.
+        // Bound adjacency allocation including amortized Vec growth.
+        let all_nnz=lengths.iter().map(|&(_,n)|n as u128).sum::<u128>();
+        ideal_scratch=2*all_nnz*std::mem::size_of::<(usize,u32)>() as u128+
+            r as u128*(std::mem::size_of::<Vec<(usize,u32)>>()+
+            4*std::mem::size_of::<usize>()+2*std::mem::size_of::<u32>())as u128;
+        if wire_bytes as u128+scratch as u128+ideal_scratch>u128::from(limit){return Err(HOST_STORAGE_REFUSAL);}
+        let mut div=vec![q;r];let mut edges=vec![Vec::<(usize,u32)>::new();r];
+        for &(a,b)in &ranges{let mut at=a+1;
+            while at<b{let i=wire[at]as usize;let bias=wire[at+1];let n=wire[at+2]as usize;at+=3;
+                div[i]=gcd(u64::from(div[i]),u64::from(bias))as u32;
+                for _ in 0..n{let j=wire[at]as usize;let v=wire[at+1];at+=2;if i!=j{edges[j].push((i,v));}}
+            }
+        }
+        let mut pending=div.iter().map(|&d|d<q).collect::<Vec<_>>();
+        let mut queue=(0..r).filter(|&i|pending[i]).collect::<VecDeque<_>>();
+        while let Some(j)=queue.pop_front(){pending[j]=false;
+            for &(i,a)in &edges[j]{let d=gcd(u64::from(div[i]),u64::from(a)*u64::from(div[j]))as u32;
+                if d!=div[i]{div[i]=d;if !pending[i]{pending[i]=true;queue.push_back(i);}}
+            }
+        }
+        let mut meta=reserved::<u64>(r+1)?;let mut offset=0u64;
+        for &d in &div{let modulus=q/d;meta.push((offset<<32)|u64::from(modulus));
+            offset+=u64::from(32-(modulus-1).leading_zeros());}
+        meta.push(offset<<32);
+        let new_bytes=((offset as usize+7)/8).max(1);
+        if new_bytes>=key_bytes{return Err("ROOTED_IDEAL_NO_REDUCTION");}
+        key_bytes=new_bytes;key_layout=Some(meta);ideal_divisors=Some(div);
+    }
     let mut labels=reserved::<usize>(generators.len())?;let mut seen=BTreeSet::new();
     for(i,&(a,b))in ranges.iter().enumerate(){if !reduce||(lengths[i].0!=0&&seen.insert(&wire[a..b])){labels.push(i);}}
     if labels.is_empty(){labels.push(0);}
@@ -170,19 +202,20 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
         generators:labels.len(),sparse_rows:false,outputs:width,decode_nnz,table_entries:0};
     let shape=if sparse_requested{let sparse=ProgramShape{sparse_rows:true,..full};
         if sparse.bytes()?>=full.bytes()?{return Err("AFFINE_PACKED_SPARSE_ROWS_NOT_SMALLER");}sparse}else{full};
-    let program_bytes=shape.bytes()?;
+    let program_bytes=shape.bytes()?.checked_add(key_layout.as_ref().map_or(0,|v|8*v.len()as u64)).ok_or(HOST_STORAGE_REFUSAL)?;
     // Wire + hex receipt, report clone/serialization, compact Value and
     // label text, live sparse program and bounded dependency/range scratch.
     // The eight-wire bound covers these simultaneous string phases without
     // a dense JSON tree or full tagged program. Unknown host headroom uses
     // the historical allocation allowance, never an assumed large budget.
     let label_bytes=graph.generator_names.iter().map(|s|s.len() as u128).sum::<u128>();
-    let required=u128::from(program_bytes)+8*wire_bytes as u128+scratch as u128+
+    let required=u128::from(program_bytes)+8*wire_bytes as u128+scratch as u128+ideal_scratch+
+        if ideal{u128::from(program_bytes)+r as u128*4*std::mem::size_of::<serde_json::Value>()as u128}else{0}+
         label_bytes*8+(graph.generator_names.len() as u128+24)*2*std::mem::size_of::<serde_json::Value>() as u128;
     if required>u128::from(limit){return Err(if available.is_none(){HOST_STORAGE_UNVERIFIED}else{HOST_STORAGE_REFUSAL});}
     let lens=shape.arrays()?;
     let mut out=PackedAffine{coordinates:None,prime:q,rank_digits:r,original_generator_count:generators.len(),
-        route_labels:None,digit_bits:bits,key_bytes:key_bytes as u32,output_elements:width as u32,sparse_rows:shape.sparse_rows,
+        route_labels:None,digit_bits:bits,key_layout,key_bytes:key_bytes as u32,output_elements:width as u32,sparse_rows:shape.sparse_rows,
         transition_offsets:reserved(lens[0].0)?,transition_columns:reserved(lens[1].0)?,
         transition_coefficients:reserved(lens[2].0)?,transition_bias:reserved(lens[3].0)?,
         decode_offsets:reserved(lens[4].0)?,decode_columns:reserved(lens[5].0)?,
@@ -214,11 +247,12 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
     let mut hex=String::new();hex.try_reserve_exact(2*wire_bytes).map_err(|_|HOST_STORAGE_REFUSAL)?;
     use std::fmt::Write as _;
     for v in wire{for b in v.to_le_bytes(){write!(&mut hex,"{b:02x}").map_err(|_|"ROOTED_SPARSE_SHAPE")?;}}
-    out.receipt=serde_json::json!({"schema":if synchronize{3}else{2},"prime":q,"rank_digits":r,"digit_bits":bits,
-        "key_bytes":key_bytes,"original_elements":width,"adapter":if synchronize{"matrix-rooted-synchrony"}else{"matrix-rooted-sparse"},
-        "original_generators":graph.generator_names,"packing":"le-bitstring-bytes-v1",
-        "full_reachable_orbit_certified":false,"domain_kind":"closed-modular-box",
+    out.receipt=serde_json::json!({"schema":if ideal{if synchronize{5}else{4}}else if synchronize{3}else{2},"prime":q,"rank_digits":r,"digit_bits":bits,
+        "key_bytes":key_bytes,"original_elements":width,"adapter":if ideal{if synchronize{"matrix-rooted-synchrony-ideal"}else{"matrix-rooted-ideal"}}else if synchronize{"matrix-rooted-synchrony"}else{"matrix-rooted-sparse"},
+        "original_generators":graph.generator_names,"packing":if ideal{"le-variable-ideal-bits-v1"}else{"le-bitstring-bytes-v1"},
+        "full_reachable_orbit_certified":false,"domain_kind":if ideal{"closed-ideal-box"}else{"closed-modular-box"},
         "source_graph_digest":graph_digest,"rooted_program":hex});
+    if let Some(div)=ideal_divisors{out.receipt["digit_divisors"]=serde_json::json!(div);}
     out.digest=streaming_digest(&out.receipt);out.receipt["program_digest"]=out.digest.clone().into();
     if labels.len()!=generators.len(){out.route_labels=Some(labels);}
     Ok(out)

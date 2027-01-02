@@ -152,19 +152,19 @@ def packed_translation_bound(proof,deadline=None):
     from .affine_packed import validate_certificate
     def check():
         if deadline is not None and monotonic()>=deadline:raise ProofUnavailable("TRANSLATION_PROOF_DEADLINE")
-    if not isinstance(proof,dict) or proof.get("schema") not in (1,2,3):return None
-    if proof.get("domain_kind") not in ("closed-modular-box","invariant-affine-hull"):return None
+    if not isinstance(proof,dict) or proof.get("schema") not in (1,2,3,4,5):return None
+    if proof.get("domain_kind") not in ("closed-modular-box","invariant-affine-hull","closed-ideal-box"):return None
     q,r=proof.get("prime"),proof.get("rank_digits")
     if type(q)!=int or type(r)!=int or not 2<=q or not 0<=r:return None
     storage=ProofStorage(check)
     cell=getsizeof((0,0,0))+getsizeof(q)*3+4*storage.pointer
-    if proof["schema"] in (2,3):
+    if proof["schema"] in (2,3,4,5):
         raw_hex=proof.get("rooted_program");w=proof.get("original_elements")
         if not isinstance(raw_hex,str) or type(w)!=int or w<r:return None
         storage.fits(len(raw_hex)//8*cell+len(raw_hex)*2)
         if not validate_certificate(proof):return None
         raw=bytes.fromhex(raw_hex)
-        at=4*(w+(w if proof["schema"]==3 else r))
+        at=4*(w+(w if proof["schema"] in (3,5) else r))
         def read():
             nonlocal at
             x=unpack_from("<I",raw,at)[0];at+=4;return x
@@ -192,4 +192,4 @@ def packed_translation_bound(proof,deadline=None):
                 terms=tuple((j,(v-int(i==j))%q) for j,v in enumerate(row) if (v-int(i==j))%q)
                 if b or terms:rows.append((i,b,terms))
             labels.append(tuple(rows))
-    return rooted_translation_bound(q,(1,)*r,labels,check)
+    return rooted_translation_bound(q,tuple(proof.get("digit_divisors",[1]*r)),labels,check)
