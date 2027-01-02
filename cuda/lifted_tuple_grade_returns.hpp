@@ -64,12 +64,32 @@ struct ReturnVerifier {
             if(compose(starts[j],fwd[j])!=identity[0]||compose(fwd[j],starts[j])!=identity[0])return false;
         return true;
     }
-    bool verify(const uint64_t* witness,unsigned history){
-        if(!witness||!history||history==UINT32_MAX)return false;
+    void initialize(){
         for(unsigned k=c.n;k;--k){unsigned i=k-1;Row row;row.reserve(c.radices[i]);
             for(unsigned d=0;d<c.radices[i];++d)row.emplace_back(d,identity[i+1]);
             identity[i]=intern(i,std::move(row));}
         starts=import_chart(c);
+    }
+    bool verify_words(const uint64_t* witness,uint64_t count,unsigned history){
+        if(!witness||!history||history==UINT32_MAX)return false;
+        initialize();uint64_t at=0,largest=0;
+        for(unsigned j=0;j<c.labels;++j){
+            add(1);if(at>=count)return false;uint64_t len=witness[at++];
+            if(!len||len>=uint64_t(history)*c.m||(len+1)%c.m||len>count-at)return false;
+            uint32_t b=identity[0];
+            for(uint64_t k=len;k;--k){
+                auto label=witness[at+k-1];if(label>=c.labels)return false;
+                b=compose(starts[label],b);
+            }
+            at+=len;
+            if(compose(starts[j],b)!=identity[0]||compose(b,starts[j])!=identity[0])return false;
+            largest=std::max(largest,len);
+        }
+        return at==count&&(largest+1)/c.m==history;
+    }
+    bool verify(const uint64_t* witness,unsigned history){
+        if(!witness||!history||history==UINT32_MAX)return false;
+        initialize();
         uint64_t largest=0;
         for(unsigned j=0;j<c.labels;++j){
             auto a=starts[j];auto kind=witness[2*uint64_t(j)],v=witness[2*uint64_t(j)+1];

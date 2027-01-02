@@ -68,7 +68,19 @@ def verify_machine_returns(machine,storage,*,lease,receipt=None,forward=None):
             return result
         actual={row:i for i,row in enumerate(g.moves)}
         for i,(a,bound) in enumerate(zip(starts,g.return_bounds)):
-            if bound==1 and g.inverse_moves[i] in actual:
+            if g.positive_words:
+                add(1)
+                word=g.positive_words[i]
+                if len(word)!=bound or not bound or (bound+1)%g.period or any(not 0<=j<len(starts) for j in word):
+                    raise RuntimeError("GRADED_RETURN_WORD_WITNESS")
+                # Inverse of the positive forward word is the reverse
+                # sequence of inverse actions, equal to the original
+                # generator on the complete physical digit language.
+                b=identity[0]
+                for j in reversed(word):b=compose(starts[j],b)
+                if compose(a,b)!=identity[0] or compose(b,a)!=identity[0]:
+                    raise RuntimeError("GRADED_RETURN_WORD_WITNESS")
+            elif bound==1 and g.inverse_moves[i] in actual:
                 j=actual[g.inverse_moves[i]]
                 if compose(starts[j],a)!=identity[0] or compose(a,starts[j])!=identity[0]:
                     raise RuntimeError("GRADED_RETURN_DIRECT_WITNESS")

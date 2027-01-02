@@ -9,7 +9,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     affine=bool(request.get("graded_affine"))
     lifted=bool(request.get("lifted_tuple_grade"))
     rolling=bool(request.get("rolling_graded"))
-    word_stream=bool(rolling and (request.get("affine_word_witnesses") if affine else request.get("permutation_word_witnesses")))
+    word_stream=bool(rolling and (request.get("lifted_word_witnesses") if lifted else request.get("affine_word_witnesses") if affine else request.get("permutation_word_witnesses")))
     prefix="mgbfs_lifted_tuple_grade" if lifted else "mgbfs_rolling_graded_affine" if rolling and affine else "mgbfs_rolling_graded_permutation" if rolling else "mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
     mark_fn=getattr(library,prefix+"_pull_v1",None)
     function=getattr(library,prefix+"_traverse_v1",None)
@@ -203,8 +203,8 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 graded_types.extend([ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64)])
                 graded_args.extend([(u64*world)(*request["graded_push_auxiliary"]),graded_aux,compact_rows])
     if lifted and graded_request:
-        compact_marker=getattr(library,prefix+("_rolling_push_v1" if request["rolling_history"]>1 else "_compact_push_v1"),None)
-        compact_function=getattr(library,prefix+"_traverse_compact_push_v1",None)
+        compact_marker=getattr(library,prefix+("_word_push_v1" if word_stream else "_rolling_push_v1" if request["rolling_history"]>1 else "_compact_push_v1"),None)
+        compact_function=getattr(library,prefix+("_traverse_word_push_v1" if word_stream else "_traverse_compact_push_v1"),None)
         if (compact_marker is not None and compact_function is not None
                 and compact_marker()==request["graded_push_compact_metadata_bytes"]):
             try:compact_rows=(u64*((len(layers)+1)*world*4))()
@@ -246,8 +246,8 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                     (u64*world)(*request["graded_push_headroom"]),graded_core,graded_aux,ct.byref(graded_flags),
                     graded_stats,compact_rows,graded_costs])
     if compact_rows is not None and graded_native and not rolling_sparse:
-        cost_marker=getattr(library,prefix+"_compact_cost_v1",None)
-        cost_function=getattr(library,prefix+"_traverse_compact_cost_v1",None)
+        cost_marker=getattr(library,prefix+("_word_cost_v1" if word_stream else "_compact_cost_v1"),None)
+        cost_function=getattr(library,prefix+("_traverse_word_cost_v1" if word_stream else "_traverse_compact_cost_v1"),None)
         if __package__:
             from .graded_layer_cost import FIELDS as graded_cost_fields
         else:

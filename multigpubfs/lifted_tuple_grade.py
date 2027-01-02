@@ -4,7 +4,7 @@ A lifted Schreier certificate computes the phase subgroup of the actual
 root stabilizer without enumerating the global physical orbit.
 """
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 from math import gcd,lcm,prod
 from sys import getsizeof
 
@@ -29,6 +29,7 @@ class LiftedTupleGrade:
     inverse_moves:tuple
     return_bounds:tuple
     work:int
+    positive_words:tuple=()
 
     @property
     def radices(self):return tuple(map(len,self.digit_values))
@@ -38,6 +39,25 @@ class LiftedTupleGrade:
     def class_size(self):return self.domain//self.period
     @property
     def history(self):return (max(self.return_bounds)+1)//self.period
+
+    @optional_proof
+    def shorten_to_capacity(self,history_limit,check,*,receipt=None):
+        """Exact positive relations on the actual projected tuple orbit.
+
+        Each local projection is surjective by construction. Since
+        actions are componentwise, equality on all reachable tuples
+        is exactly equality of the maps on these local projections.
+        No global orbit or residual digit table is needed for search.
+        """
+        from .positive_map_words import positive_inverse_words
+        if type(history_limit) is not int or not 1<=history_limit<self.history:return None
+        identity=tuple(tuple(range(len(v))) for v in self.local_values)
+        def compose(a,b):
+            check();return tuple(tuple(x[y] for y in row) for x,row in zip(a,b))
+        words=positive_inverse_words(identity,self.moves,self.inverse_moves,self.period,
+            history_limit*self.period-1,compose,lambda a:a,check,receipt=receipt)
+        if words is None:return None
+        return replace(self,return_bounds=tuple(map(len,words)),positive_words=words)
 
     def encode(self,codes):
         if len(codes)!=len(self.local_values):return None
@@ -385,7 +405,9 @@ def decode_lifted_ordinal(decoder,ordinal):
 
 
 def machine_witnesses(machine):
-    g=machine.grade;actual={row:i for i,row in enumerate(g.moves)};out=[]
+    g=machine.grade
+    if g.positive_words:return tuple(v for word in g.positive_words for v in (len(word),*word))
+    actual={row:i for i,row in enumerate(g.moves)};out=[]
     for i,bound in enumerate(g.return_bounds):
         if bound==1 and g.inverse_moves[i] in actual:out.extend((1,actual[g.inverse_moves[i]]))
         else:out.extend((0,bound))

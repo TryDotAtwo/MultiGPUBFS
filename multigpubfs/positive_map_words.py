@@ -4,7 +4,7 @@ from .structural_storage import ProofStorage,ProofProgress
 
 
 def object_bytes(value):
-    return getsizeof(value)+(sum(map(getsizeof,value)) if isinstance(value,tuple) else 0)
+    return getsizeof(value)+(sum(map(object_bytes,value)) if isinstance(value,tuple) else 0)
 
 
 def shortest_positive_word(identity,matrices,inverses,target,limit,compose,key_of,check,storage):

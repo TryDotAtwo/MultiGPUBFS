@@ -1681,6 +1681,21 @@ pub fn lifted_tuple_grade_pull_abi_ready() -> bool {
     false
 }
 
+pub fn lifted_tuple_grade_word_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,
+            b"mgbfs_lifted_tuple_grade_word_v1\0".as_ptr().cast()) };
+        let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,
+            b"mgbfs_lifted_tuple_grade_traverse_word_v1\0".as_ptr().cast()) };
+        if marker.is_null() || traverse.is_null() { return false; }
+        let version: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(marker) };
+        (unsafe { version() }) == 1
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn rolling_graded_affine_pull_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
@@ -1783,6 +1798,19 @@ pub fn lifted_tuple_grade_rolling_push_metadata_bytes() -> u32 {
     {
         let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_lifted_tuple_grade_rolling_push_v1\0".as_ptr().cast()) };
         let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_lifted_tuple_grade_traverse_compact_push_v1\0".as_ptr().cast()) };
+        if marker.is_null()||traverse.is_null(){return 0;}
+        let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
+        unsafe{size()}
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    0
+}
+
+pub fn lifted_tuple_grade_word_push_metadata_bytes() -> u32 {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_lifted_tuple_grade_word_push_v1\0".as_ptr().cast()) };
+        let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_lifted_tuple_grade_traverse_word_push_v1\0".as_ptr().cast()) };
         if marker.is_null()||traverse.is_null(){return 0;}
         let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
         unsafe{size()}

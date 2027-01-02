@@ -743,6 +743,8 @@ def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,in
 def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devices,inventory,
                                         *,deadline,witnessed_capacity_stop=False):
     """A proof-priced capacity arm for actual finite permutation orbits."""
+    from dataclasses import replace
+    from .rooted_cyclic_grade import rolling_history_limit
     from .memory_admission import explicit_frontier_environment
     from .work_limits import normalize
     from .structural_storage import ProofStorage,ProofUnavailable
@@ -761,7 +763,16 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
     if not available:return None
     def check():
         if time.monotonic()>=deadline:raise ProofUnavailable("LIFTED_GRADE_DEADLINE")
+    check.remaining_seconds=lambda:deadline-time.monotonic()
     prepared_at=time.monotonic()
+    can_word=capabilities.get("lifted_tuple_grade_word_v1") is True
+    def shorten(g,fixed):
+        if not can_word:return None
+        old_slots=radix_geometry(g.history+1) or 0
+        reserve=fixed+8+8*_TERMINAL_CAPACITY+_DENSE_CONTEXT_GUARD
+        words=sum(max(0,(row["free_bytes"]-row.get("additional_reserve_bytes",0)-reserve)//(4*g.period)) for row in inventory)
+        limit=min(g.history-1,rolling_history_limit(g,words,allow_one=True,min_slots=old_slots+1))
+        return g.shorten_to_capacity(limit,check)
     try:
         # Ordinary arms have refused or a committed run exhausted memory.
         # The existing absolute selection deadline and live host storage
@@ -770,9 +781,19 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
         chart=compile_permutation_grade(graph,storage,lease=None,receipt=chart_receipt)
         if chart is None:return None
         g=chart.grade;domain=g.domain
-        if domain>=2**64 or g.period>=2**32 or not 1<=g.history<2**32-1 or len(g.radices)>63:return None
-        slots=radix_geometry(g.history+1);words=(g.class_size+slots-1)//slots
-        if available<4*g.period*words or (not witnessed_capacity_stop and available>=(2*domain+7)//8):return None
+        if domain>=2**64 or g.period>=2**32 or not g.history or len(g.radices)>63:return None
+        if not witnessed_capacity_stop and available>=(2*domain+7)//8:return None
+        slots=radix_geometry(g.history+1);words=(g.class_size+slots-1)//slots if slots else 0
+        # A necessary capacity refusal can justify a smaller positive
+        # return certificate before buying the digit transducer.
+        base_guard=8+8*_TERMINAL_CAPACITY+_DENSE_CONTEXT_GUARD
+        word_capacity=sum(max(0,(row["free_bytes"]-row.get("additional_reserve_bytes",0)-base_guard)//(4*g.period)) for row in inventory)
+        if not slots or g.history>=2**32-1 or words>word_capacity:
+            shorter=shorten(g,0)
+            if shorter is None:return None
+            g=shorter;chart=replace(chart,grade=g);slots=radix_geometry(g.history+1)
+            words=(g.class_size+slots-1)//slots
+        if available<4*g.period*words:return None
         storage.refresh();machine_receipt={}
         machine=compile_graded_digit_machine(g,storage,lease=None,receipt=machine_receipt)
         if machine is None:return None
@@ -796,18 +817,33 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
         return estimate_word_arena(words,4*g.period,fixed,domain,32/slots,inventory,peers,
                                    _TERMINAL_CAPACITY,_DENSE_CONTEXT_GUARD)
     plan=estimate([[i==j for j in range(len(devices))] for i in range(len(devices))])
+    peers=None
     if plan is None and len(devices)>1:
         from .gpu_memory import discover_arena_peers
         peers=discover_arena_peers(devices,env,deadline)
-        if peers is None:return None
-        plan=estimate([[i==j or peers.get((devices[i],devices[j]))==1 for j in range(len(devices))]
+        if peers is not None:plan=estimate([[i==j or peers.get((devices[i],devices[j]))==1 for j in range(len(devices))]
                        for i in range(len(devices))])
+    if plan is None and not g.positive_words:
+        try:
+            shorter=shorten(g,fixed)
+            if shorter is not None:
+                g=shorter;chart=replace(chart,grade=g);machine=replace(machine,grade=g)
+                slots=radix_geometry(g.history+1);words=(g.class_size+slots-1)//slots
+                storage.refresh();return_receipt={}
+                if not verify_machine_returns(machine,storage,lease=None,receipt=return_receipt):return None
+                witnesses=machine_witnesses(machine)
+                digest=hashlib.sha256(json.dumps([program,suffix,witnesses],separators=(",",":")).encode()).hexdigest()
+                decoder=chart.decoder_payload();plan=estimate([[i==j for j in range(len(devices))] for i in range(len(devices))])
+                if plan is None and peers is not None:
+                    plan=estimate([[i==j or peers.get((devices[i],devices[j]))==1 for j in range(len(devices))]
+                        for i in range(len(devices))])
+        except (ProofUnavailable,MemoryError,OverflowError):return None
     if plan is None or time.monotonic()>=deadline:return None
     push={}
     # Root's expansion has one actual source. If even its edge count
     # is not smaller than neutral-state work, do not purchase a forward
     # proof solely because spare memory exists.
-    marker=capabilities.get("lifted_tuple_grade_compact_push_metadata_bytes" if g.history==1 else "lifted_tuple_grade_rolling_push_metadata_bytes",0)
+    marker=capabilities.get("lifted_tuple_grade_word_push_metadata_bytes" if g.positive_words else "lifted_tuple_grade_compact_push_metadata_bytes" if g.history==1 else "lifted_tuple_grade_rolling_push_metadata_bytes",0)
     if normalize(max_seconds) is None and type(marker) is int and marker>0 and len(g.labels)<g.class_size:
         from .graded_plane_push import lease
         minimum_forward=4*(len(g.labels)+3*(len(g.radices)+1)+2*sum(g.radices))
@@ -830,7 +866,7 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
             except (ProofUnavailable,MemoryError,OverflowError):
                 pass # The independent pure arm has already passed exact admission.
     return dict(lifted_tuple_grade=True,rolling_graded=True,rolling_history=g.history,rolling_slots=slots,
-                lifted_period=g.period,lifted_program=program,lifted_suffix=suffix,lifted_witnesses=witnesses,
+                lifted_period=g.period,lifted_program=program,lifted_suffix=suffix,lifted_witnesses=witnesses,lifted_word_witnesses=bool(g.positive_words),
                 lifted_labels=len(payload["starts"]),lifted_states=len(payload["levels"]),
                 lifted_edges=len(payload["edges"])//2,lifted_phases=len(payload["phases"]),
                 lifted_return_work=return_receipt["work"],lifted_return_nodes=return_receipt["nodes"],

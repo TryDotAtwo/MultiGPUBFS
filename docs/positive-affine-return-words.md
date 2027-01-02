@@ -126,3 +126,51 @@ layers of a 720-vertex source graph with the shorter return bound;
 1,020 random positive permutation relations and 73,440 individual
 position checks of the native verifier, including malformed
 and truncated word streams.
+
+## Correlated tuple orbits and repeated-token states
+
+The lifted Schreier chart supplies another exact map group without
+enumerating its physical orbit. Each local coordinate is restricted
+to its actual projected reachable orbit. Every such projection is
+surjective by construction. Since the action is componentwise,
+two local-row products are equal on the entire correlated physical
+orbit if and only if they agree on every value of every restricted
+local projection. This follows in both directions: any differing
+local value occurs in at least one physical tuple. Consequently
+the same positive relation search can use componentwise permutation
+rows instead of materializing the entire digit transducer or the
+global group orbit.
+
+If the ordinary return bound refuses the live arena capacity, the
+planner derives the necessary history bound from actual word capacity.
+When the refusal precedes digit compilation it searches on the local
+maps first; if the refusal only occurs after accounting for actual
+metadata and peer cuts, it reuses the already compiled digit machine.
+The positive words are subsequently composed again on the exact
+canonical residual digit machine. Native verification performs the
+independent same check: invert each positive forward word by applying
+inverse labels in reverse order, then verify both compositions with
+the actual inverse label. The finite pure and optional sparse paths
+have separate versioned word-proof capability markers. The old
+power/direct witness ABI is unchanged.
+
+An illustrative repeated-token graph consists of eight independent
+pairs of one marked position on a cycle of length 3 and a cycle of
+length 6. Each label rotates the first cycle by one place and the
+second by one, two or three places. Independent local explicit BFS
+visits all 18 local states. The product has 18^8 = 11,019,960,576
+reachable states, maximal grade period 3. Positive words shorten
+J=2 to J=1. The 1,536 MiB synthetic-rank plan, previously refused
+by the lifted rolling arm, uses 1,377,540,844 base bytes and
+1,444,649,708 guarded; optional forward digit machine costs
+12,168 bytes and the auxiliary lease is 165,950,860 bytes.
+The host plan was about 0.12 s in this environment.
+
+Among 480 offered small tuple map groups, 32 have a nontrivial
+grade and an old history greater than one. For each eligible
+control the bounded existence decision and all supplied words
+match explicit BFS on maps of the actual reachable orbit. The
+positive-word native verifier additionally accepts the independently
+compiled real capacity case before device access and rejects
+invalid indices and truncated streams. No physical GPU timing or
+allocation is asserted.
