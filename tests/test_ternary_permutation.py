@@ -251,3 +251,73 @@ def test_serial_peer_capacity_without_native_atomic_links(monkeypatch):
     evidence["atomic_peer_access"]=[[True,True],[True,True]]
     plan=offer()
     assert plan["ternary_serial_peer"] is False and "ternary_sparse_entries_by_rank" in plan
+
+def test_ternary_dihedral_offer_is_structural_and_charges_descriptor():
+    from multigpubfs import _topspin
+    path=Path(__file__).parents[1]/"benchmarks/preset-capacity/rapaport_auto.py"
+    spec=importlib.util.spec_from_file_location("rapaport_auto",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    caps={"ternary_permutation_pull_v1":True,"ternary_permutation_dihedral_move_bytes":3}
+    for n,k,gib in ((14,1,18),(15,4,12)):
+        g=module.graph(n,k);inv=[dict(free_bytes=gib<<30)]
+        def offer(cap,inventory=inv):
+            return _topspin.ternary_permutation_capacity_request(g,None,cap,{},[0],inventory,
+                    reachable=None,deadline=None,native="native")
+        plain=offer({"ternary_permutation_pull_v1":True})
+        orbit=offer(caps)
+        assert orbit["ternary_dihedral"] and orbit["rank_layout"]=="ternary_dihedral"
+        assert orbit["ternary_dihedral_local_generators"]==2
+        assert orbit["rank_domain"]==plain["rank_domain"]
+        assert orbit["graded_plan"]["allocation_bytes"][0]==plain["graded_plan"]["allocation_bytes"][0]+9
+        exact_floor=[dict(free_bytes=plain["graded_plan"]["guarded_bytes"][0])]
+        fallback=offer(caps,exact_floor)
+        assert fallback and fallback["rank_layout"]=="ternary_lex"
+
+def test_ternary_dihedral_terminal_ids_restore_original_coordinates(monkeypatch,tmp_path):
+    from multigpubfs import _topspin
+    from multigpubfs.orbit_actions import discover_dihedral_orbit,decode_dihedral_multiset_id
+    from multigpubfs.ternary_permutation import TernaryPermutation
+    import json,pytest
+    path=Path(__file__).parents[1]/"benchmarks/preset-capacity/rapaport_auto.py"
+    spec=importlib.util.spec_from_file_location("rapaport_auto",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    for k in (1,2):
+        g=module.graph(7,k);o=discover_dihedral_orbit(g);assert o and o.full_domain
+        proof=TernaryPermutation.compile(g)
+        plan=proof.estimate([dict(free_bytes=1<<30)],[[True]],terminal_capacity=4096,context_guard=64<<20)
+        extra=len(o.moves)*3
+        plan=dict(plan,allocation_bytes=[plan["allocation_bytes"][0]+extra],
+                  guarded_bytes=[plan["guarded_bytes"][0]+extra])
+        tokens=o.start_tokens or tuple(range(7))
+        labels=o.labels or tuple(g.start[i] for i in o.coordinates)
+        ids={}
+        for identifier in range(o.rank_domain):
+            coordinate_state=decode_dihedral_multiset_id(identifier,labels,tokens)
+            state=list(g.start)
+            for p,v in zip(o.coordinates,coordinate_state):state[p]=v
+            ids[tuple(state)]=identifier
+        assert len(ids)==o.rank_domain
+        layers=g.exact_layers(o.rank_domain)
+        req=dict(ternary_permutation=True,ternary_dihedral=True,ternary_dihedral_move_bytes=3,
+                 ternary_dihedral_local_generators=o.local_generators,n=7,mode="dense",
+                 rank_layout="ternary_dihedral",rank_domain=o.rank_domain,allocated_rank_domain=o.rank_domain,
+                 rotation_moves=o.moves,rotation_shifts=0,rotation_full_domain=True,
+                 orbit_reachable_states=o.rank_domain,orbit_kind="ternary_permutation",
+                 coordinates=o.coordinates,start_tokens=tokens,token_labels=labels,
+                 ring_capacity=0,max_seconds=None,owner_word_ends=plan["owner_word_ends"],graded_plan=plan)
+        result=dict(ternary_permutation=True,ternary_dihedral=True,ternary_peer_mode=1,
+                    ternary_dihedral_local_generators=o.local_generators,
+                    allocated_bytes=plan["allocation_bytes"],sampled_used_bytes=plan["allocation_bytes"],
+                    frontier_peak_bytes=4*proof.words,layers=list(map(len,layers)),states=o.rank_domain,status=0,
+                    wall_ns=100,previous_ids=[ids[tuple(s)] for s in layers[-2]],
+                    terminal_ids=[ids[tuple(s)] for s in layers[-1]],sent_bytes=0,sent_messages=0,peer_bytes=None)
+        monkeypatch.setattr(_topspin,"_frontier_dependency",lambda *a:({"cuda_library_sha256":"mock"},"mock"))
+        monkeypatch.setattr(_topspin,"_invoke",lambda *a,**k:result)
+        report=_topspin.traverse(g,tmp_path/f"result{k}","mock",{},[0],req)
+        assert report["ternary_dihedral_local_generators"]==2
+        assert report["ternary_peer_mode"]=="SINGLE_OWNER"
+        out=json.loads((tmp_path/f"result{k}"/"states.json").read_bytes())
+        assert out["current"]==sorted(map(list,layers[-1]))
+        assert out["previous_small"]==sorted(map(list,layers[-2]))
+        with pytest.raises(RuntimeError,match="TERNARY_DIHEDRAL_RECEIPT"):
+            _topspin._observed_allocation(req,dict(result,ternary_dihedral=False),1)

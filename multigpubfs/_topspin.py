@@ -628,6 +628,30 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
                                 terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
             serial=plan is not None
     if plan is None:return None
+    rank_layout="ternary_lex";coordinates=proof.coordinates;moves=proof.moves
+    tokens=proof.start_tokens;labels=proof.labels;dihedral={}
+    # Reuse an independently found free cyclic/reflection frame. Actual
+    # local actions become phase arithmetic; the generic full multiset
+    # chart stays available if even the small descriptor does not fit.
+    move_bytes=capabilities.get("ternary_permutation_dihedral_move_bytes",0)
+    if type(move_bytes) is int and move_bytes>0:
+        from .orbit_actions import discover_dihedral_orbit
+        orbit=discover_dihedral_orbit(graph)
+        if (orbit is not None and orbit.rank_domain==proof.domain
+                and orbit.allocated_rank_domain==proof.domain and orbit.local_generators>0
+                and len(orbit.coordinates)==len(proof.coordinates) and len(orbit.moves)==len(proof.moves)):
+            extra=move_bytes*len(orbit.moves)
+            allocation=tuple(size+extra if size else 0 for size in plan["allocation_bytes"])
+            guarded=tuple(size+extra if size else 0 for size in plan["guarded_bytes"])
+            if all(size<=max(0,row["free_bytes"]-row.get("additional_reserve_bytes",0))
+                   for size,row in zip(guarded,inventory)):
+                coordinates,moves=orbit.coordinates,orbit.moves
+                tokens=orbit.start_tokens if orbit.start_tokens is not None else tuple(range(len(coordinates)))
+                labels=orbit.labels if orbit.labels is not None else tuple(graph.start[i] for i in coordinates)
+                rank_layout="ternary_dihedral"
+                plan=dict(plan,allocation_bytes=allocation,guarded_bytes=guarded)
+                dihedral=dict(ternary_dihedral=True,ternary_dihedral_move_bytes=move_bytes,
+                              ternary_dihedral_local_generators=orbit.local_generators)
     sparse={}
     if not serial and capabilities.get("ternary_permutation_hybrid_v1") is True:
         active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
@@ -660,12 +684,12 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
             sparse=dict(ternary_sparse_entries_by_rank=entries,ternary_sparse_headroom_by_rank=headroom,
                         ternary_sparse_id_bytes=id_bytes,ternary_sparse_metadata_bytes=metadata)
     return dict(ternary_permutation=True,n=len(proof.coordinates),mode="dense",
-                rank_layout="ternary_lex",rank_domain=proof.domain,allocated_rank_domain=proof.domain,
-                rotation_moves=proof.moves,rotation_shifts=0,rotation_full_domain=True,
+                rank_layout=rank_layout,rank_domain=proof.domain,allocated_rank_domain=proof.domain,
+                rotation_moves=moves,rotation_shifts=0,rotation_full_domain=True,
                 orbit_reachable_states=proof.domain,orbit_kind="ternary_permutation",
-                coordinates=proof.coordinates,start_tokens=proof.start_tokens,token_labels=proof.labels,
+                coordinates=coordinates,start_tokens=tokens,token_labels=labels,
                 ring_capacity=0,max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],
-                graded_plan=plan,ternary_serial_peer=serial,**sparse)
+                graded_plan=plan,ternary_serial_peer=serial,**sparse,**dihedral)
 
 
 def _dihedral_owner_plan(request, inventory, *, weighted):
@@ -1386,6 +1410,10 @@ def _decode_ids(ids, count, labels, rank_layout, rank_domain, request=None):
             state,_ = _unrank(identifier,labels)
             states.append(state)
             continue
+        if rank_layout == "ternary_dihedral":
+            from .orbit_actions import decode_dihedral_multiset_id
+            states.append(list(decode_dihedral_multiset_id(identifier,request["token_labels"],request["start_tokens"])))
+            continue
         if rank_layout == "ternary_lex":
             from collections import Counter
             counts=Counter(request["start_tokens"])
@@ -1496,6 +1524,10 @@ def _observed_allocation(request, native_result, world):
         plan=request["graded_plan"]
         if request.get("ternary_serial_peer") and native_result.get("ternary_peer_mode") not in (2,3):
             raise RuntimeError("TERNARY_PEER_MODE_RECEIPT")
+        if request.get("ternary_dihedral"):
+            if (native_result.get("ternary_dihedral") is not True or native_result.get("ternary_peer_mode") not in (1,2,3)
+                    or native_result.get("ternary_dihedral_local_generators")!=request["ternary_dihedral_local_generators"]):
+                raise RuntimeError("TERNARY_DIHEDRAL_RECEIPT")
         allocation=native_result.get("allocated_bytes")
         expected=list(plan["allocation_bytes"])
         scratch=[0]*world
@@ -1729,8 +1761,11 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     if request.get("graded_permutation") or request.get("ternary_permutation"):
         report["ternary_permutation_full_domain_scan" if request.get("ternary_permutation") else "graded_permutation_full_domain_scan"]=True
         report["peer_load_traffic"]="UNMEASURED"
-        if request.get("ternary_serial_peer"):
-            report["ternary_peer_mode"]={2:"PARALLEL_NATIVE_ATOMIC",3:"SERIAL_IMMUTABLE_REMOTE"}[native_result["ternary_peer_mode"]]
+        if request.get("ternary_serial_peer") or request.get("ternary_dihedral"):
+            report["ternary_peer_mode"]={1:"SINGLE_OWNER",2:"PARALLEL_NATIVE_ATOMIC",3:"SERIAL_IMMUTABLE_REMOTE"}[native_result["ternary_peer_mode"]]
+        if request.get("ternary_dihedral"):
+            report["ternary_dihedral_local_generators"]=request["ternary_dihedral_local_generators"]
+            report["ternary_dihedral_move_bytes"]=request["ternary_dihedral_move_bytes"]
         if request.get("ternary_sparse_entries_by_rank"):
             report["peer_atomic_and_append_traffic"]="UNMEASURED"
         if native_result.get("ternary_sparse") is not None:

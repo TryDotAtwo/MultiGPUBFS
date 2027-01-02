@@ -65,7 +65,22 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     requested_owned=request.get("ternary_sparse_entries_by_rank")
     actual_owned=(u64*world)()
     peer_mode=ct.c_uint32(0)
-    if ternary and request.get("ternary_serial_peer"):
+    dihedral=bool(ternary and request.get("ternary_dihedral"));actual_local=ct.c_uint32(0)
+    if dihedral:
+        orbit_marker=getattr(library,prefix+"_dihedral_v1",None)
+        orbit_function=getattr(library,prefix+"_traverse_dihedral_v1",None)
+        if (orbit_marker is None or orbit_function is None
+                or orbit_marker()!=request["ternary_dihedral_move_bytes"]):
+            return {"unavailable":"TERNARY_DIHEDRAL_ABI_UNAVAILABLE"}
+        function=orbit_function
+        entries=list(requested_owned or [0]*world)
+        heads=list(request.get("ternary_sparse_headroom_by_rank") or [0]*world)
+        if requested:
+            rank=request["ternary_sparse_rank"]
+            entries[rank]=requested;heads[rank]=request["ternary_sparse_headroom"]
+        hybrid_types=[ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u32),ct.POINTER(u32)]
+        hybrid_args=[(u64*world)(*entries),(u64*world)(*heads),actual_owned,statistics,ct.byref(peer_mode),ct.byref(actual_local)]
+    elif ternary and request.get("ternary_serial_peer"):
         mode_marker=getattr(library,prefix+"_peer_modes_v1",None)
         mode_function=getattr(library,prefix+"_traverse_peer_modes_v1",None)
         if mode_marker is None or mode_marker()!=1 or mode_function is None:
@@ -114,10 +129,11 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     elif ternary and requested:
         # The old exact ABI remains usable if the library changed after
         # discovery. Do not invent counters that it did not return.
-        sparse=dict(requested_entries=requested,actual_entries=actual.value,
+        sparse=dict(requested_entries=requested,actual_entries=actual_owned[request["ternary_sparse_rank"]] if dihedral else actual.value,
                     statistics=list(statistics) if hybrid_args else None)
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
-                ternary_peer_mode=peer_mode.value if peer_mode.value else None,
+                ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
+                ternary_dihedral_local_generators=actual_local.value if dihedral else None,
                 graded_permutation=not ternary,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
                 wall_ns=result.wall_ns,frontier_peak_bytes=result.frontier_peak_bytes,
                 previous_ids=ids(previous,result.penultimate_count),terminal_ids=ids(terminal,result.terminal_count),

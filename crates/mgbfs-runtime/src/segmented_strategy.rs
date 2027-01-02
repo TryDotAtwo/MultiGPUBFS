@@ -1562,6 +1562,19 @@ pub fn dihedral_multiset_adjacent_rank_abi_ready() -> bool {
     false
 }
 
+pub fn ternary_permutation_dihedral_move_bytes() -> u32 {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker=unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_ternary_permutation_dihedral_v1\0".as_ptr().cast())};
+        let traverse=unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_ternary_permutation_traverse_dihedral_v1\0".as_ptr().cast())};
+        if marker.is_null()||traverse.is_null(){return 0;}
+        let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
+        unsafe{size()}
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    0
+}
+
 pub fn ternary_permutation_peer_modes_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

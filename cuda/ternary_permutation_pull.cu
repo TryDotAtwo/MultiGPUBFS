@@ -1,6 +1,7 @@
 #define MGBFS_TOPSPIN_BUILD
 #include "ternary_permutation_pull.h"
 #include "ternary_permutation_index.hpp"
+#include "ternary_dihedral_index.hpp"
 #include <cuda_runtime.h>
 #include <cuda/atomic>
 #include <algorithm>
@@ -22,6 +23,26 @@ void check(cudaError_t status,const char* what){
 #define CHECK(x) check(x,#x)
 __device__ __constant__ uint32_t powers[20]={1,3,9,27,81,243,729,2187,6561,19683,
     59049,177147,531441,1594323,4782969,14348907,43046721,129140163,387420489,1162261467};
+struct Codec:Chart {
+    mgbfs::ternary_dihedral::Chart dihedral{};
+    bool use_dihedral=false;
+};
+template<bool Dihedral> struct StateTransition;
+template<> struct StateTransition<false> {
+    uint8_t lexical[max_degree]{};
+    __device__ StateTransition(const Codec& codec,uint64_t id){decode(codec,id,lexical);}
+    __device__ uint64_t next(const Codec& codec,const uint8_t* rows,unsigned,unsigned j){
+        return encode(codec,lexical,rows+j*codec.n);
+    }
+};
+template<> struct StateTransition<true> {
+    mgbfs::ternary_dihedral::Transition orbit;
+    __device__ StateTransition(const Codec& codec,uint64_t id):orbit(codec.dihedral,id){}
+    __device__ uint64_t next(const Codec& codec,const uint8_t* rows,unsigned labels,unsigned j){
+        const auto* info=reinterpret_cast<const mgbfs::ternary_dihedral::Move*>(rows+labels*codec.n);
+        return orbit.neighbor(codec.dihedral,rows+j*codec.n,info[j]);
+    }
+};
 struct View {
     uint32_t* words[max_ranks]{};
     uint64_t ends[max_ranks]{};
@@ -43,8 +64,8 @@ struct View {
         return (a.load(cuda::memory_order_relaxed)/powers[index%trits_per_word])%3==current;
     }
 };
-template<cuda::thread_scope Scope,bool RemoteImmutable=false>
-__global__ void step(Chart chart,unsigned current,uint64_t begin,uint64_t words,
+template<cuda::thread_scope Scope,bool RemoteImmutable=false,bool Dihedral=false>
+__global__ void step(Codec chart,unsigned current,uint64_t begin,uint64_t words,
                      const uint8_t* rows,unsigned labels,View view,uint32_t* arena,Counter* count){
     const unsigned lane=threadIdx.x%warp,previous=3-current;
     uint64_t word=(uint64_t(blockIdx.x)*blockDim.x+threadIdx.x)/warp;
@@ -63,9 +84,9 @@ __global__ void step(Chart chart,unsigned current,uint64_t begin,uint64_t words,
             const uint32_t p=powers[lane],value=old/p%3;
             if(value==current)contribution=p*current;
             else if(value==0){
-                uint8_t values[max_degree];decode(chart,index,values);
+                StateTransition<Dihedral> state(chart,index);
                 for(unsigned j=0;j<labels;++j){
-                    const uint64_t neighbor=encode(chart,values,rows+j*chart.n);
+                    const uint64_t neighbor=state.next(chart,rows,labels,j);
                     if(view.contains<Scope,RemoteImmutable>(neighbor,current)){next=true;break;}
                 }
                 if(next)contribution=p*previous;
@@ -104,8 +125,8 @@ __global__ void collect(unsigned color,uint64_t domain,uint64_t begin,uint64_t w
 // an exact first discovery. The old previous list is a separate witness;
 // clear it only after all generation completes. List overflow never loses
 // a vertex: membership and count have already been committed in the arena.
-template<class Id>
-__global__ void sparse_push(Chart chart,unsigned previous,uint32_t* arena,
+template<class Id,bool Dihedral=false>
+__global__ void sparse_push(Codec chart,unsigned previous,uint32_t* arena,
     const uint8_t* rows,unsigned labels,Id* ring,uint64_t capacity,uint64_t head,
     uint64_t prev_count,uint64_t cur_count,Counter* next_count){
     uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -113,9 +134,9 @@ __global__ void sparse_push(Chart chart,unsigned previous,uint32_t* arena,
     const uint64_t used=prev_count+cur_count,free=capacity-used;
     for(;i<cur_count;i+=stride){
         const uint64_t id=ring[(head+prev_count+i)%capacity];
-        uint8_t values[max_degree];decode(chart,id,values);
+        StateTransition<Dihedral> state(chart,id);
         for(unsigned j=0;j<labels;++j){
-            const uint64_t target=encode(chart,values,rows+j*chart.n);
+            const uint64_t target=state.next(chart,rows,labels,j);
             const uint32_t p=powers[target%trits_per_word];
             cuda::atomic_ref<uint32_t,cuda::thread_scope_device> a(arena[target/trits_per_word]);
             uint32_t old=a.load(cuda::memory_order_relaxed);
@@ -139,8 +160,8 @@ struct SparseMeta {
     uint64_t end,capacity,head,used;
 };
 static_assert(sizeof(SparseMeta)==56);
-template<class Id>
-__global__ void sparse_push_owned(Chart chart,unsigned previous,const uint8_t* rows,unsigned labels,
+template<class Id,bool Dihedral=false>
+__global__ void sparse_push_owned(Codec chart,unsigned previous,const uint8_t* rows,unsigned labels,
     Id* ring,uint64_t capacity,uint64_t head,uint64_t prev_count,uint64_t cur_count,
     const SparseMeta* owners,unsigned world){
     uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -148,9 +169,9 @@ __global__ void sparse_push_owned(Chart chart,unsigned previous,const uint8_t* r
     for(;i<cur_count;i+=stride){
         cuda::atomic_ref<Id,cuda::thread_scope_system> source_entry(ring[(head+prev_count+i)%capacity]);
         const uint64_t source=source_entry.load(cuda::memory_order_relaxed);
-        uint8_t values[max_degree];decode(chart,source,values);
+        StateTransition<Dihedral> state(chart,source);
         for(unsigned j=0;j<labels;++j){
-            const uint64_t target=encode(chart,values,rows+j*chart.n),word=target/trits_per_word;
+            const uint64_t target=state.next(chart,rows,labels,j),word=target/trits_per_word;
             unsigned lo=0,hi=world;
             while(lo<hi){unsigned m=(lo+hi)/2;if(word<owners[m].end)hi=m;else lo=m+1;}
             const auto& dst=owners[lo];const uint64_t begin=lo?owners[lo-1].end:0;
@@ -315,7 +336,7 @@ static int traverse_ternary(
     uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
     void* context,char* error,size_t error_capacity,uint64_t* allocated,
     const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics,
-    bool allow_serial,uint32_t* actual_mode){
+    bool allow_serial,uint32_t* actual_mode,bool use_dihedral,uint32_t* actual_local){
     if(error&&error_capacity)error[0]=0;
     try{
         if(!result||!devices||!owner_ends||!layers||!layer_capacity||!allocated||
@@ -325,9 +346,10 @@ static int traverse_ternary(
         if(actual_entries)std::fill_n(actual_entries,device_count,uint64_t{0});
         if(statistics)std::fill_n(statistics,6,uint64_t{0});
         if(actual_mode)*actual_mode=0;
-        const auto rows=verify_rows(n,moves,move_count);
+        if(actual_local)*actual_local=0;
+        auto rows=verify_rows(n,moves,move_count);
         if(!tokens)throw std::invalid_argument("ternary pull requires root tokens");
-        Chart chart{};chart.n=n;
+        Codec chart{};chart.n=n;
         uint8_t root[max_degree]{};
         for(unsigned i=0;i<n;++i){
             if(tokens[i]>=n)throw std::invalid_argument("ternary pull token outside chart");
@@ -339,8 +361,32 @@ static int traverse_ternary(
             if(!chart.counts[i])throw std::invalid_argument("ternary pull token gap");
             chart.domain/=mgbfs::graded_permutation::factorial(chart.counts[i]);
         }
+        std::vector<mgbfs::ternary_dihedral::Move> info;
+        if(use_dihedral){
+            auto& d=chart.dihedral;d.n=n;d.labels=chart.labels;
+            if(n>mgbfs::ternary_dihedral::degree_limit)throw std::invalid_argument("ternary dihedral degree");
+            std::copy_n(chart.counts,chart.labels,d.counts);
+            if(!mgbfs::ternary_dihedral::initialize(d)||d.domain!=chart.domain)
+                throw std::invalid_argument("ternary dihedral free-anchor chart");
+            // Internal unlabelled traversal may test cheaper local actions
+            // first. No original nonidentity action is removed or synthesized.
+            std::vector<uint8_t> ordered;
+            for(unsigned pass=0;pass<2;++pass){
+                for(unsigned j=0;j<rows.size()/n;++j){
+                    auto m=mgbfs::ternary_dihedral::classify(n,rows.data()+j*n);
+                    if(bool(m.kind)!=(pass==0))continue;
+                    ordered.insert(ordered.end(),rows.begin()+j*n,rows.begin()+(j+1)*n);
+                    info.push_back(m);
+                }
+            }
+            if(info.empty()||!info.front().kind)throw std::invalid_argument("ternary dihedral local actions missing");
+            if(actual_local)*actual_local=unsigned(std::count_if(info.begin(),info.end(),[](auto m){return m.kind!=0;}));
+            rows.swap(ordered);chart.use_dihedral=true;
+        }
         const uint64_t domain=chart.domain,words=(domain+trits_per_word-1)/trits_per_word;
-        const uint64_t root_id=encode(chart,root,nullptr),root_word=root_id/trits_per_word;
+        const uint64_t root_id=chart.use_dihedral?mgbfs::ternary_dihedral::encode(chart.dihedral,root):encode(chart,root,nullptr);
+        const uint64_t root_word=root_id/trits_per_word;
+        const size_t row_bytes=rows.size()+info.size()*sizeof(mgbfs::ternary_dihedral::Move);
         const uint32_t root_code=power3(unsigned(root_id%trits_per_word));
         Restore restore;CHECK(cudaGetDevice(&restore.device));
         int available=0;CHECK(cudaGetDeviceCount(&available));
@@ -385,7 +431,11 @@ static int traverse_ternary(
             cudaDeviceProp prop{};CHECK(cudaGetDeviceProperties(&prop,r.device));
             if(prop.warpSize!=warp||!prop.unifiedAddressing)throw std::invalid_argument("ternary pull warp geometry unavailable");
             int blocks=0,threads=0;
-            if(serial)CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,(step<cuda::thread_scope_device,true>),0,0));
+            if(chart.use_dihedral){
+                if(serial)CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,(step<cuda::thread_scope_device,true,true>),0,0));
+                else if(active>1)CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,(step<cuda::thread_scope_system,false,true>),0,0));
+                else CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,(step<cuda::thread_scope_device,false,true>),0,0));
+            }else if(serial)CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,(step<cuda::thread_scope_device,true>),0,0));
             else if(active>1)CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,step<cuda::thread_scope_system>,0,0));
             else CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,step<cuda::thread_scope_device>,0,0));
             if(blocks<=0||threads<warp||threads%warp)throw std::runtime_error("ternary pull no full-warp launch");
@@ -397,12 +447,13 @@ static int traverse_ternary(
             const size_t bytes=size_t(r.words)*sizeof(uint32_t);
             CHECK(cudaMalloc(&r.arena,bytes));CHECK(cudaMemset(r.arena,0,bytes));
             if(!rows.empty()){
-                CHECK(cudaMalloc(&r.rows,rows.size()));
+                CHECK(cudaMalloc(&r.rows,row_bytes));
                 CHECK(cudaMemcpy(r.rows,rows.data(),rows.size(),cudaMemcpyHostToDevice));
+                if(!info.empty())CHECK(cudaMemcpy(r.rows+rows.size(),info.data(),info.size()*sizeof(info[0]),cudaMemcpyHostToDevice));
             }
             CHECK(cudaMalloc(&r.count,sizeof(Counter)));
             if(cap)CHECK(cudaMalloc(&r.sample,size_t(cap)*sizeof(uint64_t)));
-            allocated[i]=bytes+rows.size()+sizeof(Counter)+uint64_t(cap)*sizeof(uint64_t);
+            allocated[i]=bytes+row_bytes+sizeof(Counter)+uint64_t(cap)*sizeof(uint64_t);
             result->frontier_peak_bytes+=bytes;
             if(i<2)result->allocated_bytes[i]=result->sampled_used_bytes[i]=allocated[i];
             if(root_word>=r.begin&&root_word<r.begin+r.words){
@@ -435,13 +486,19 @@ static int traverse_ternary(
                     (!metadata_bytes||optional(cudaMalloc(&sp.metadata,metadata_bytes)));
                 bool shape=false;
                 if(storage&&wide){
-                    shape=(active>1?cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push_owned<uint64_t>,0,0):
-                        cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push<uint64_t>,0,0))==cudaSuccess&&
+                    shape=(chart.use_dihedral?
+                        (active>1?cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push_owned<uint64_t,true>,0,0):
+                         cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push<uint64_t,true>,0,0)):
+                        (active>1?cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push_owned<uint64_t>,0,0):
+                         cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push<uint64_t>,0,0)))==cudaSuccess&&
                         cudaOccupancyMaxPotentialBlockSize(&sp.clear_blocks,&sp.clear_threads,sparse_clear<uint64_t>,0,0)==cudaSuccess&&
                         cudaOccupancyMaxPotentialBlockSize(&sp.rebuild_blocks,&sp.rebuild_threads,sparse_rebuild<uint64_t>,0,0)==cudaSuccess;
                 }else if(storage){
-                    shape=(active>1?cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push_owned<uint32_t>,0,0):
-                        cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push<uint32_t>,0,0))==cudaSuccess&&
+                    shape=(chart.use_dihedral?
+                        (active>1?cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push_owned<uint32_t,true>,0,0):
+                         cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push<uint32_t,true>,0,0)):
+                        (active>1?cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push_owned<uint32_t>,0,0):
+                         cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push<uint32_t>,0,0)))==cudaSuccess&&
                         cudaOccupancyMaxPotentialBlockSize(&sp.clear_blocks,&sp.clear_threads,sparse_clear<uint32_t>,0,0)==cudaSuccess&&
                         cudaOccupancyMaxPotentialBlockSize(&sp.rebuild_blocks,&sp.rebuild_threads,sparse_rebuild<uint32_t>,0,0)==cudaSuccess;
                 }
@@ -573,6 +630,20 @@ static int traverse_ternary(
                     auto& r=ranks[i];auto& sp=r.sparse;
                     if(!r.cur_count)continue;
                     CHECK(cudaSetDevice(r.device));
+                    if(chart.use_dihedral){
+                    if(active>1){
+                        CHECK(cudaMemcpy(sp.metadata,metadata.data(),device_count*sizeof(SparseMeta),cudaMemcpyHostToDevice));
+                        if(wide)sparse_push_owned<uint64_t,true><<<sp.push_blocks,sp.push_threads>>>(chart,3-color,r.rows,
+                            unsigned(labels),static_cast<uint64_t*>(sp.ring),sp.capacity,sp.head,r.prev_count,r.cur_count,sp.metadata,device_count);
+                        else sparse_push_owned<uint32_t,true><<<sp.push_blocks,sp.push_threads>>>(chart,3-color,r.rows,
+                            unsigned(labels),static_cast<uint32_t*>(sp.ring),sp.capacity,sp.head,r.prev_count,r.cur_count,sp.metadata,device_count);
+                    }else{
+                        if(wide)sparse_push<uint64_t,true><<<sp.push_blocks,sp.push_threads>>>(chart,3-color,r.arena,r.rows,
+                            unsigned(labels),static_cast<uint64_t*>(sp.ring),sp.capacity,sp.head,r.prev_count,r.cur_count,r.count);
+                        else sparse_push<uint32_t,true><<<sp.push_blocks,sp.push_threads>>>(chart,3-color,r.arena,r.rows,
+                            unsigned(labels),static_cast<uint32_t*>(sp.ring),sp.capacity,sp.head,r.prev_count,r.cur_count,r.count);
+                    }
+                    }else{
                     if(active>1){
                         CHECK(cudaMemcpy(sp.metadata,metadata.data(),device_count*sizeof(SparseMeta),cudaMemcpyHostToDevice));
                         if(wide)sparse_push_owned<uint64_t><<<sp.push_blocks,sp.push_threads>>>(chart,3-color,r.rows,
@@ -584,6 +655,7 @@ static int traverse_ternary(
                             unsigned(labels),static_cast<uint64_t*>(sp.ring),sp.capacity,sp.head,r.prev_count,r.cur_count,r.count);
                         else sparse_push<uint32_t><<<sp.push_blocks,sp.push_threads>>>(chart,3-color,r.arena,r.rows,
                             unsigned(labels),static_cast<uint32_t*>(sp.ring),sp.capacity,sp.head,r.prev_count,r.cur_count,r.count);
+                    }
                     }
                     CHECK(cudaGetLastError());
                 }
@@ -618,6 +690,16 @@ static int traverse_ternary(
                 for(unsigned i=0;i<device_count;++i){
                     auto& r=ranks[i];r.following=0;if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                     CHECK(cudaMemset(r.count,0,sizeof(Counter)));
+                    if(chart.use_dihedral){
+                    if(serial){
+                        source.local_rank=i;
+                        step<cuda::thread_scope_device,true,true><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
+                            unsigned(rows.size()/n),source,r.arena,r.count);
+                    }else if(active>1)step<cuda::thread_scope_system,false,true><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
+                        unsigned(rows.size()/n),source,r.arena,r.count);
+                    else step<cuda::thread_scope_device,false,true><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
+                        unsigned(rows.size()/n),source,r.arena,r.count);
+                    }else{
                     if(serial){
                         source.local_rank=i;
                         step<cuda::thread_scope_device,true><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
@@ -626,6 +708,7 @@ static int traverse_ternary(
                         unsigned(rows.size()/n),source,r.arena,r.count);
                     else step<cuda::thread_scope_device><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
                         unsigned(rows.size()/n),source,r.arena,r.count);
+                    }
                     CHECK(cudaGetLastError());
                     if(serial)CHECK(cudaDeviceSynchronize());
                 }
@@ -659,7 +742,7 @@ extern "C" int mgbfs_ternary_permutation_traverse_v1(
     uint32_t layer_capacity,uint64_t* previous,uint64_t* terminal,uint32_t cap,MgbfsTopspinResultV1* result,
     int (*cancel)(void*),void* context,char* error,size_t error_capacity,uint64_t* allocated){
     return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
-        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,nullptr,nullptr,nullptr,nullptr,false,nullptr);
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,nullptr,nullptr,nullptr,nullptr,false,nullptr,false,nullptr);
 }
 extern "C" uint32_t mgbfs_ternary_permutation_hybrid_v1(void){return 1;}
 extern "C" int mgbfs_ternary_permutation_traverse_hybrid_v1(
@@ -674,7 +757,7 @@ extern "C" int mgbfs_ternary_permutation_traverse_hybrid_v1(
     for(unsigned i=0;i<device_count;++i){if(owner_ends[i]>begin){++active;last=i;}begin=owner_ends[i];}
     if(active==1){entries[last]=requested_entries;headroom[last]=scratch_headroom;}
     int status=traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
-        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,entries.data(),headroom.data(),actual.data(),statistics,false,nullptr);
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,entries.data(),headroom.data(),actual.data(),statistics,false,nullptr,false,nullptr);
     *actual_entries=active==1?actual[last]:0;
     return status;
 }
@@ -687,7 +770,7 @@ extern "C" int mgbfs_ternary_permutation_traverse_owned_hybrid_v1(
     const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics){
     if(!requested_entries||!scratch_headroom||!actual_entries||!statistics)return 1;
     return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
-        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,actual_entries,statistics,false,nullptr);
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,actual_entries,statistics,false,nullptr,false,nullptr);
 }
 
 extern "C" int mgbfs_ternary_permutation_traverse_peer_modes_v1(
@@ -697,5 +780,19 @@ extern "C" int mgbfs_ternary_permutation_traverse_peer_modes_v1(
     int (*cancel)(void*),void* context,char* error,size_t error_capacity,uint64_t* allocated,uint32_t* actual_mode){
     if(!actual_mode)return 1;
     return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
-        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,nullptr,nullptr,nullptr,nullptr,true,actual_mode);
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,nullptr,nullptr,nullptr,nullptr,true,actual_mode,false,nullptr);
+}
+
+extern "C" uint32_t mgbfs_ternary_permutation_dihedral_v1(void){return sizeof(mgbfs::ternary_dihedral::Move);}
+extern "C" int mgbfs_ternary_permutation_traverse_dihedral_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,
+    const uint32_t* devices,uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* previous,uint64_t* terminal,uint32_t cap,MgbfsTopspinResultV1* result,
+    int (*cancel)(void*),void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics,
+    uint32_t* actual_mode,uint32_t* actual_local){
+    if(!requested_entries||!scratch_headroom||!actual_entries||!statistics||!actual_mode||!actual_local)return 1;
+    return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,
+        actual_entries,statistics,true,actual_mode,true,actual_local);
 }
