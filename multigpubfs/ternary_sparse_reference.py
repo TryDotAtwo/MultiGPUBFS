@@ -1,0 +1,106 @@
+"""Reference for lossless sparse push in a ternary resident arena.
+
+The previous list is the exclusion witness. Overflow of the next list
+must not undo an exact arena update or discard a discovered vertex.
+"""
+from dataclasses import dataclass
+
+@dataclass
+class SparseStats:
+    push_layers:int=0
+    pull_layers:int=0
+    rebuilt_lists:int=0
+    overflow_layers:int=0
+    push_edges:int=0
+    pull_neutral:int=0
+
+def sparse_ternary_layers(neighbors,root,capacity,*,degrees=None):
+    if not 0<=root<len(neighbors) or capacity<0:raise ValueError("bad domain or capacity")
+    n=len(neighbors)
+    if any(u not in neighbors[v] for u,adj in enumerate(neighbors) for v in adj):
+        raise ValueError("inverse closure required")
+    # Circular lists: previous, current and a possibly partial next.
+    ring=[None]*capacity;head=0;prev_count=0;cur_count=1
+    valid=capacity>=1
+    if valid:ring[0]=root
+    bits=[0]*n;bits[root]=1
+    color=1;out=[{root}];seen={root};stats=SparseStats()
+    degree=degrees if degrees is not None else max(map(len,neighbors),default=0)
+    def at(offset):return ring[(head+offset)%capacity]
+    while True:
+        previous=3-color
+        neutral=n-prev_count-cur_count
+        # For the actual permutation alphabet, push's rank evaluations are
+        # bounded by cur_count*degree and pull evaluates every neutral state.
+        # This is a work-count screen, not a measured speed guarantee.
+        useful=degree>0 and cur_count*degree<neutral
+        if not valid and useful and prev_count+cur_count<=capacity:
+            previous_ids=[v for v,x in enumerate(bits) if x==previous]
+            current_ids=[v for v,x in enumerate(bits) if x==color]
+            assert len(previous_ids)==prev_count and len(current_ids)==cur_count
+            ring[:prev_count+cur_count]=previous_ids+current_ids
+            head=0;valid=True;stats.rebuilt_lists+=1
+        if valid and useful:
+            next_count=0
+            tail=prev_count+cur_count
+            free=capacity-tail
+            # Old previous remains a blocker throughout the entire push.
+            for i in range(cur_count):
+                v=at(prev_count+i)
+                assert bits[v]==color
+                for u in neighbors[v]:
+                    stats.push_edges+=1
+                    if bits[u]:continue
+                    bits[u]=previous
+                    if next_count<free:ring[(head+tail+next_count)%capacity]=u
+                    next_count+=1
+            # Clear only exact previous IDs after generation. New digits
+            # of the same colour are not in this list.
+            for i in range(prev_count):
+                v=at(i);assert bits[v]==previous;bits[v]=0
+            head=(head+prev_count)%capacity
+            valid=next_count<=free
+            stats.push_layers+=1
+            if not valid:stats.overflow_layers+=1
+        else:
+            next_count=0
+            # Current predicate cannot change, so arbitrary update order is safe.
+            for v in range(n):
+                if bits[v]==color:continue
+                if bits[v]==previous:bits[v]=0
+                else:
+                    stats.pull_neutral+=1
+                    if any(bits[u]==color for u in neighbors[v]):
+                        bits[v]=previous;next_count+=1
+            valid=False;stats.pull_layers+=1
+        next_set={v for v,c in enumerate(bits) if c==previous}
+        assert next_count==len(next_set)
+        if not next_count:return out,stats
+        assert not seen&next_set
+        seen|=next_set;out.append(next_set)
+        prev_count,cur_count=cur_count,next_count;color=previous
+
+def replay_full_domain_counts(domain,counts,degree,capacity):
+    """Exact mode/work-count replay for a previously known complete orbit.
+
+    This does not predict CUDA seconds, contention, memory traffic,
+    or future layer sizes. It is not consulted by automatic selection.
+    """
+    if (not counts or counts[0]!=1 or any(type(c) is not int or c<=0 for c in counts)
+            or sum(counts)!=domain or degree<=0 or capacity<0):
+        raise ValueError("complete exact domain required")
+    stats=SparseStats();valid=capacity>=1;prev=0;baseline=0
+    for i,cur in enumerate(counts[:-1]):
+        following=counts[i+1];neutral=domain-prev-cur
+        baseline+=neutral
+        useful=neutral>0 and cur<=(neutral-1)//degree
+        if not valid and useful and prev+cur<=capacity:
+            valid=True;stats.rebuilt_lists+=1
+        if valid and useful:
+            stats.push_layers+=1;stats.push_edges+=cur*degree
+            valid=prev+cur+following<=capacity
+            if not valid:stats.overflow_layers+=1
+        else:
+            stats.pull_layers+=1;stats.pull_neutral+=neutral;valid=False
+        prev=cur
+    return stats,baseline

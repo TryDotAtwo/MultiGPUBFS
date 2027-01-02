@@ -51,13 +51,23 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     if ternary:
         token_args=[(u32*n)(*request["start_tokens"])]
         token_types=[ct.POINTER(u32)]
+    hybrid_args=[];hybrid_types=[]
+    requested=request.get("ternary_sparse_entries",0)
+    actual=ct.c_uint64(0);statistics=(u64*6)()
+    if ternary and requested:
+        hy_marker=getattr(library,"mgbfs_ternary_permutation_hybrid_v1",None)
+        hy_function=getattr(library,"mgbfs_ternary_permutation_traverse_hybrid_v1",None)
+        if hy_marker is not None and hy_function is not None and hy_marker()==1:
+            function=hy_function
+            hybrid_types=[u64,u64,ct.POINTER(u64),ct.POINTER(u64)]
+            hybrid_args=[requested,request["ternary_sparse_headroom"],ct.byref(actual),statistics]
     function.argtypes=[u32,*token_types,ct.POINTER(u32),u32,ct.POINTER(u32),u32,ct.POINTER(u64),
                        ct.POINTER(u64),u32,ct.POINTER(u64),ct.POINTER(u64),u32,
-                       ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64)]
+                       ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64),*hybrid_types]
     function.restype=ct.c_int
     mark("READY",0)
     code=function(n,*token_args,moves,len(rows),devices,world,ends,layers,len(layers),
-                  previous,terminal,terminal_capacity,ct.byref(result),cancel,None,error,len(error),allocated)
+                  previous,terminal,terminal_capacity,ct.byref(result),cancel,None,error,len(error),allocated,*hybrid_args)
     mark("RETURNED",result.layer_count)
     if code:
         message=error.value.decode(errors="replace")
@@ -70,7 +80,13 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         if count==2**32-1:return None
         if count>len(array):raise RuntimeError("GRADED_PERMUTATION_INVALID_EVIDENCE_COUNT")
         return array[:count]
-    return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,
+    sparse=None
+    if ternary and requested:
+        # The old exact ABI remains usable if the library changed after
+        # discovery. Do not invent counters that it did not return.
+        sparse=dict(requested_entries=requested,actual_entries=actual.value,
+                    statistics=list(statistics) if hybrid_args else None)
+    return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 graded_permutation=not ternary,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
                 wall_ns=result.wall_ns,frontier_peak_bytes=result.frontier_peak_bytes,
                 previous_ids=ids(previous,result.penultimate_count),terminal_ids=ids(terminal,result.terminal_count),

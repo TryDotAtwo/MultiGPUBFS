@@ -622,13 +622,24 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
         plan=proof.estimate(inventory,peer.get("atomic_peer_access") or (),
                             terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
     if plan is None:return None
+    sparse={}
+    if capabilities.get("ternary_permutation_hybrid_v1") is True:
+        active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
+        if len(active)==1:
+            i=active[0];id_bytes=8 if proof.domain>2**32 else 4
+            reserve=inventory[i].get("additional_reserve_bytes",0)
+            slack=max(0,inventory[i]["free_bytes"]-reserve-plan["guarded_bytes"][i])
+            entries=max(0,min(proof.domain,(slack-16)//id_bytes))
+            if entries:
+                sparse=dict(ternary_sparse_entries=entries,ternary_sparse_rank=i,
+                            ternary_sparse_id_bytes=id_bytes,ternary_sparse_headroom=reserve+_DENSE_CONTEXT_GUARD)
     return dict(ternary_permutation=True,n=len(proof.coordinates),mode="dense",
                 rank_layout="ternary_lex",rank_domain=proof.domain,allocated_rank_domain=proof.domain,
                 rotation_moves=proof.moves,rotation_shifts=0,rotation_full_domain=True,
                 orbit_reachable_states=proof.domain,orbit_kind="ternary_permutation",
                 coordinates=proof.coordinates,start_tokens=proof.start_tokens,token_labels=proof.labels,
                 ring_capacity=0,max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],
-                graded_plan=plan)
+                graded_plan=plan,**sparse)
 
 
 def _dihedral_owner_plan(request, inventory, *, weighted):
@@ -1458,17 +1469,44 @@ def _observed_allocation(request, native_result, world):
         flag="ternary_permutation" if ternary else "graded_permutation"
         plan=request["graded_plan"]
         allocation=native_result.get("allocated_bytes")
+        expected=list(plan["allocation_bytes"])
+        scratch=[0]*world
+        sparse=native_result.get("ternary_sparse")
+        if sparse is not None:
+            entries=sparse.get("actual_entries")
+            stats=sparse.get("statistics")
+            required=request.get("ternary_sparse_entries",0)
+            if (not ternary or type(entries) is not int or not 0<=entries<=required
+                    or sparse.get("requested_entries")!=required
+                    or stats is None and entries!=0
+                    or stats is not None and (not isinstance(stats,list) or len(stats)!=6
+                        or any(type(v) is not int or not 0<=v<2**64 for v in stats)
+                        or stats[3]>stats[0] or stats[2]>stats[0]
+                        or entries==0 and (stats[0] or stats[2] or stats[3]))):
+                raise RuntimeError("TERNARY_SPARSE_RECEIPT")
+            sizes=native_result.get("layers")
+            if stats is not None and sizes and stats[0]+stats[1]!=len(sizes)-1:
+                raise RuntimeError("TERNARY_SPARSE_LAYER_RECEIPT")
+            if entries:
+                rank=request["ternary_sparse_rank"]
+                if (not 0<=rank<world or request["ternary_sparse_id_bytes"]!=(8 if request["rank_domain"]>2**32 else 4)
+                        or not expected[rank]):
+                    raise RuntimeError("TERNARY_SPARSE_RANK_RECEIPT")
+                scratch[rank]=entries*request["ternary_sparse_id_bytes"]+16
+                expected[rank]+=scratch[rank]
+        elif request.get("ternary_sparse_entries"):
+            raise RuntimeError("TERNARY_SPARSE_MISSING_RECEIPT")
         if (native_result.get(flag) is not True or len(allocation or ())!=world
-                or tuple(allocation)!=tuple(plan["allocation_bytes"])
+                or tuple(allocation)!=tuple(expected)
                 or tuple(request["owner_word_ends"])!=tuple(plan["owner_word_ends"])):
             raise RuntimeError("GRADED_PERMUTATION_ALLOCATION_RECEIPT")
         ends=plan["owner_word_ends"]
         arena=[(4 if ternary else 8)*(end-begin) for begin,end in zip((0,*ends),ends)]
-        if native_result.get("frontier_peak_bytes")!=sum(arena):
+        if native_result.get("frontier_peak_bytes")!=sum(arena)+sum(scratch):
             raise RuntimeError("GRADED_PERMUTATION_ARENA_RECEIPT")
         return dict(scope="FIXED_DEVICE_ARENAS",domain=request["rank_domain"],bits=1.6 if ternary else 1,
                     owner_ends=list(ends),owner_units="ternary_words" if ternary else "parity_plane_words",
-                    arena_bytes_by_rank=arena,allocated_bytes_by_rank=list(allocation))
+                    arena_bytes_by_rank=arena,scratch_bytes_by_rank=scratch,allocated_bytes_by_rank=list(allocation))
     storage = native_result.get("rank_storage")
     if storage is None:
         # Existing dihedral V2 records a prevalidated owner plan and the
@@ -1637,6 +1675,13 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     if request.get("graded_permutation") or request.get("ternary_permutation"):
         report["ternary_permutation_full_domain_scan" if request.get("ternary_permutation") else "graded_permutation_full_domain_scan"]=True
         report["peer_load_traffic"]="UNMEASURED"
+        if native_result.get("ternary_sparse") is not None:
+            sparse=native_result["ternary_sparse"]
+            stats=sparse["statistics"] or [None]*6
+            report["ternary_sparse"]=dict(requested_entries=sparse["requested_entries"],
+                actual_entries=sparse["actual_entries"],push_layers=stats[0],pull_layers=stats[1],
+                rebuilt_lists=stats[2],overflow_layers=stats[3],push_edges=stats[4],pull_neutral=stats[5])
+            report["ternary_permutation_full_domain_scan"]=stats[1] is None or stats[1]>0 or stats[2]>0
     if report.get("layer_limit_at_commit") and native_result.get("last_peer_bytes") is not None:
         report["last_peer_bytes"] = native_result["last_peer_bytes"]
     report["orbit_full_domain_certified"] = reachable == rank_domain

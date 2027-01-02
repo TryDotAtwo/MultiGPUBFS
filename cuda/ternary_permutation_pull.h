@@ -23,6 +23,18 @@ MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_traverse_v1(
     uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
     uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
     void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank);
+// Optional sparse circular frontier cache. Statistics: push layers, pull
+// layers, rebuilt lists, list overflow layers, push labelled edges, pull
+// neutral rank decodes. UINT64_MAX means a saturated statistic. Actual
+// scratch capacity can shrink after a live allocation refusal.
+MGBFS_TERNARY_EXPORT uint32_t mgbfs_ternary_permutation_hybrid_v1(void);
+MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_traverse_hybrid_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,
+    const uint32_t* devices,uint32_t device_count,const uint64_t* owner_word_ends,
+    uint64_t* layers,uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,
+    uint64_t requested_entries,uint64_t scratch_headroom,uint64_t* actual_entries,uint64_t* statistics);
 #ifdef __cplusplus
 }
 #endif

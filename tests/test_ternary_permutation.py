@@ -140,3 +140,27 @@ def test_ternary_worker_restores_arbitrary_multiset_lex_ranks(monkeypatch,tmp_pa
     assert state["previous_small"]==[[17,-3,17]]
     with pytest.raises(RuntimeError,match="GRADED_PERMUTATION_ARENA_RECEIPT"):
         _topspin._observed_allocation(req,dict(result,frontier_peak_bytes=8),1)
+
+def test_optional_sparse_receipt_accounts_every_byte_and_preserves_base():
+    from multigpubfs import GraphDefinition,_topspin
+    from multigpubfs.ternary_permutation import TernaryPermutation
+    import pytest
+    g=GraphDefinition.permutation([[1,0,2],[0,2,1]],[17,-3,17])
+    proof=TernaryPermutation.compile(g)
+    plan=proof.estimate([dict(free_bytes=1<<30)],[[True]],terminal_capacity=4096,context_guard=64<<20)
+    req=dict(ternary_permutation=True,graded_plan=plan,owner_word_ends=plan["owner_word_ends"],
+             rank_domain=3,ternary_sparse_entries=3,ternary_sparse_rank=0,ternary_sparse_id_bytes=4)
+    base=plan["allocation_bytes"][0]
+    result=dict(ternary_permutation=True,frontier_peak_bytes=32,layers=[1,2],
+                allocated_bytes=[base+28],ternary_sparse=dict(requested_entries=3,actual_entries=3,
+                                                               statistics=[1,0,0,0,2,0]))
+    receipt=_topspin._observed_allocation(req,result,1)
+    assert receipt["scratch_bytes_by_rank"]==[28]
+    assert receipt["allocated_bytes_by_rank"]==[base+28]
+    with pytest.raises(RuntimeError,match="GRADED_PERMUTATION_ALLOCATION_RECEIPT"):
+        _topspin._observed_allocation(req,dict(result,allocated_bytes=[base+27]),1)
+    pure=dict(result,frontier_peak_bytes=4,allocated_bytes=[base],ternary_sparse=dict(requested_entries=3,actual_entries=0,
+                                                              statistics=[0,1,0,0,0,2]))
+    assert _topspin._observed_allocation(req,pure,1)["scratch_bytes_by_rank"]==[0]
+    no_abi=dict(pure,ternary_sparse=dict(requested_entries=3,actual_entries=0,statistics=None))
+    assert _topspin._observed_allocation(req,no_abi,1)["scratch_bytes_by_rank"]==[0]

@@ -95,6 +95,81 @@ __global__ void collect(unsigned color,uint64_t domain,uint64_t begin,uint64_t w
         }
     }
 }
+// While old previous digits remain present, CAS neutral->previous is
+// an exact first discovery. The old previous list is a separate witness;
+// clear it only after all generation completes. List overflow never loses
+// a vertex: membership and count have already been committed in the arena.
+template<class Id>
+__global__ void sparse_push(Chart chart,unsigned previous,uint32_t* arena,
+    const uint8_t* rows,unsigned labels,Id* ring,uint64_t capacity,uint64_t head,
+    uint64_t prev_count,uint64_t cur_count,Counter* next_count){
+    uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
+    const uint64_t used=prev_count+cur_count,free=capacity-used;
+    for(;i<cur_count;i+=stride){
+        const uint64_t id=ring[(head+prev_count+i)%capacity];
+        uint8_t values[max_degree];decode(chart,id,values);
+        for(unsigned j=0;j<labels;++j){
+            const uint64_t target=encode(chart,values,rows+j*chart.n);
+            const uint32_t p=powers[target%trits_per_word];
+            cuda::atomic_ref<uint32_t,cuda::thread_scope_device> a(arena[target/trits_per_word]);
+            uint32_t old=a.load(cuda::memory_order_relaxed);
+            while((old/p)%3==0){
+                const uint32_t desired=old+previous*p;
+                if(a.compare_exchange_weak(old,desired,cuda::memory_order_relaxed,cuda::memory_order_relaxed)){
+                    const Counter slot=atomicAdd(next_count,Counter(1));
+                    if(slot<free)ring[(head+used+slot)%capacity]=Id(target);
+                    break;
+                }
+            }
+        }
+    }
+}
+template<class Id>
+__global__ void sparse_clear(unsigned previous,uint32_t* arena,const Id* ring,
+    uint64_t capacity,uint64_t head,uint64_t prev_count,Counter* errors){
+    uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
+    for(;i<prev_count;i+=stride){
+        uint64_t id=ring[(head+i)%capacity];const uint32_t p=powers[id%trits_per_word];
+        cuda::atomic_ref<uint32_t,cuda::thread_scope_device> a(arena[id/trits_per_word]);
+        uint32_t old=a.load(cuda::memory_order_relaxed);
+        while(true){
+            if((old/p)%3!=previous){atomicAdd(errors,Counter(1));break;}
+            if(a.compare_exchange_weak(old,old-previous*p,cuda::memory_order_relaxed,cuda::memory_order_relaxed))break;
+        }
+    }
+}
+template<class Id>
+__global__ void sparse_rebuild(unsigned current,uint64_t domain,const uint32_t* arena,
+    uint64_t words,Id* ring,uint64_t prev_count,uint64_t cur_count,Counter* counts){
+    uint64_t word=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
+    for(;word<words;word+=stride){
+        uint32_t code=arena[word];
+        for(unsigned lane=0;lane<trits_per_word;++lane){
+            const uint64_t id=word*trits_per_word+lane;
+            if(id>=domain)break;
+            const unsigned trit=code%3;code/=3;
+            if(!trit)continue;
+            const unsigned list=trit==current?1:0;
+            const Counter slot=atomicAdd(counts+list,Counter(1));
+            if(slot<(list?cur_count:prev_count))ring[(list?prev_count:0)+slot]=Id(id);
+        }
+    }
+}
+struct Sparse {
+    void* ring=nullptr;
+    Counter* counts=nullptr;
+    uint64_t capacity=0,head=0;
+    bool wide=false,valid=false;
+    int push_blocks=0,push_threads=0,clear_blocks=0,clear_threads=0,rebuild_blocks=0,rebuild_threads=0;
+    ~Sparse(){if(ring)cudaFree(ring);if(counts)cudaFree(counts);}
+    uint64_t bytes()const{return capacity*(wide?8:4)+(capacity?2*sizeof(Counter):0);}
+};
+void accumulate(uint64_t& present,uint64_t value){
+    present=value>UINT64_MAX-present?UINT64_MAX:present+value;
+}
 struct Rank {
     int device=-1;
     uint64_t begin=0,words=0;
@@ -104,6 +179,7 @@ struct Rank {
     uint64_t* sample=nullptr;
     unsigned blocks=0,threads=0,collect_blocks=0,collect_threads=0;
     std::vector<int> enabled;
+    Sparse sparse;
     ~Rank(){
         if(device<0||!words)return;
         cudaSetDevice(device);cudaDeviceSynchronize();
@@ -164,18 +240,21 @@ extern "C" int mgbfs_ternary_permutation_peers_v1(
     }
     return 0;
 }
-extern "C" int mgbfs_ternary_permutation_traverse_v1(
+static int traverse_ternary(
     uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
     uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
     uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
     uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
-    void* context,char* error,size_t error_capacity,uint64_t* allocated){
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t requested_entries,uint64_t scratch_headroom,uint64_t* actual_entries,uint64_t* statistics){
     if(error&&error_capacity)error[0]=0;
     try{
         if(!result||!devices||!owner_ends||!layers||!layer_capacity||!allocated||
            !device_count||device_count>max_ranks||(cap&&(!penultimate_ids||!terminal_ids)))
             throw std::invalid_argument("invalid ternary pull buffers");
         *result={};result->terminal_count=result->penultimate_count=UINT32_MAX;
+        if(actual_entries)*actual_entries=0;
+        if(statistics)std::fill_n(statistics,6,uint64_t{0});
         const auto rows=verify_rows(n,moves,move_count);
         if(!tokens)throw std::invalid_argument("ternary pull requires root tokens");
         Chart chart{};chart.n=n;
@@ -251,8 +330,82 @@ extern "C" int mgbfs_ternary_permutation_traverse_v1(
                 CHECK(cudaMemcpy(r.arena+root_word-r.begin,&root_code,sizeof(root_code),cudaMemcpyHostToDevice));
         }
         for(unsigned i=0;i<device_count;++i)if(ranks[i].words){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());}
+        Rank* local=nullptr;
+        if(active==1&&requested_entries){
+            for(unsigned i=0;i<device_count;++i)if(ranks[i].words){local=&ranks[i];break;}
+            auto& r=*local;auto& sp=r.sparse;CHECK(cudaSetDevice(r.device));
+            sp.wide=domain>uint64_t(UINT32_MAX)+1;
+            const uint64_t id_bytes=sp.wide?8:4;
+            const uint64_t entry_limit=std::min(domain,requested_entries);
+            size_t free=0,total=0;CHECK(cudaMemGetInfo(&free,&total));
+            // The caller supplied the exact post-arena usable slack.
+            // A changed live allocation can only shrink this optional cache.
+            const uint64_t usable=free>scratch_headroom?free-scratch_headroom:0;
+            const uint64_t available=usable>=2*sizeof(Counter)?(usable-2*sizeof(Counter))/id_bytes:0;
+            sp.capacity=std::min(entry_limit,available);
+            if(sp.capacity){
+                auto status=cudaMalloc(&sp.ring,size_t(sp.capacity)*id_bytes);
+                if(status==cudaErrorMemoryAllocation){cudaGetLastError();sp.capacity=0;}
+                else CHECK(status);
+                if(sp.capacity){
+                    status=cudaMalloc(&sp.counts,2*sizeof(Counter));
+                    if(status==cudaErrorMemoryAllocation){
+                        cudaGetLastError();CHECK(cudaFree(sp.ring));sp.ring=nullptr;sp.capacity=0;
+                    }else CHECK(status);
+                }
+                if(sp.capacity){
+                    bool shape=false;
+                    if(sp.wide){
+                        shape=cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push<uint64_t>,0,0)==cudaSuccess&&
+                              cudaOccupancyMaxPotentialBlockSize(&sp.clear_blocks,&sp.clear_threads,sparse_clear<uint64_t>,0,0)==cudaSuccess&&
+                              cudaOccupancyMaxPotentialBlockSize(&sp.rebuild_blocks,&sp.rebuild_threads,sparse_rebuild<uint64_t>,0,0)==cudaSuccess;
+                    }else{
+                        shape=cudaOccupancyMaxPotentialBlockSize(&sp.push_blocks,&sp.push_threads,sparse_push<uint32_t>,0,0)==cudaSuccess&&
+                              cudaOccupancyMaxPotentialBlockSize(&sp.clear_blocks,&sp.clear_threads,sparse_clear<uint32_t>,0,0)==cudaSuccess&&
+                              cudaOccupancyMaxPotentialBlockSize(&sp.rebuild_blocks,&sp.rebuild_threads,sparse_rebuild<uint32_t>,0,0)==cudaSuccess;
+                    }
+                    shape=shape&&sp.push_blocks>0&&sp.push_threads>0&&sp.clear_blocks>0&&sp.clear_threads>0&&
+                          sp.rebuild_blocks>0&&sp.rebuild_threads>0;
+                    if(!shape){
+                        // Optional kernels may be unavailable on an otherwise
+                        // valid pull device. The arena has not been modified.
+                        cudaGetLastError();
+                        CHECK(cudaFree(sp.ring));CHECK(cudaFree(sp.counts));
+                        sp.ring=nullptr;sp.counts=nullptr;sp.capacity=0;
+                    }else{
+                        if(sp.wide)CHECK(cudaMemcpy(sp.ring,&root_id,sizeof(uint64_t),cudaMemcpyHostToDevice));
+                        else{uint32_t id=uint32_t(root_id);CHECK(cudaMemcpy(sp.ring,&id,sizeof(id),cudaMemcpyHostToDevice));}
+                        sp.valid=true;
+                        unsigned rank=unsigned(local-ranks.data());
+                        allocated[rank]+=sp.bytes();
+                        result->frontier_peak_bytes+=sp.bytes();
+                        if(rank<2)result->allocated_bytes[rank]=result->sampled_used_bytes[rank]=allocated[rank];
+                        if(actual_entries)*actual_entries=sp.capacity;
+                    }
+                }
+            }
+        }
+        uint64_t previous_size=0;
         auto snapshot=[&](unsigned color,uint64_t* out,uint64_t expected){
             if(expected>cap)throw std::logic_error("ternary pull snapshot capacity");
+            if(local&&local->sparse.valid){
+                auto& sp=local->sparse;CHECK(cudaSetDevice(local->device));
+                // This lambda snapshots only the current committed colour.
+                uint64_t offset=(sp.head+previous_size)%sp.capacity;
+                const uint64_t first=std::min(expected,sp.capacity-offset),second=expected-first;
+                if(sp.wide){
+                    auto* ring=static_cast<uint64_t*>(sp.ring);
+                    if(first)CHECK(cudaMemcpy(out,ring+offset,first*sizeof(uint64_t),cudaMemcpyDeviceToHost));
+                    if(second)CHECK(cudaMemcpy(out+first,ring,second*sizeof(uint64_t),cudaMemcpyDeviceToHost));
+                }else{
+                    auto* ring=static_cast<uint32_t*>(sp.ring);std::vector<uint32_t> tmp(expected);
+                    if(first)CHECK(cudaMemcpy(tmp.data(),ring+offset,first*sizeof(uint32_t),cudaMemcpyDeviceToHost));
+                    if(second)CHECK(cudaMemcpy(tmp.data()+first,ring,second*sizeof(uint32_t),cudaMemcpyDeviceToHost));
+                    std::copy(tmp.begin(),tmp.end(),out);
+                }
+                if(expected)std::sort(out,out+expected);
+                return;
+            }
             uint64_t pos=0;
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
@@ -281,10 +434,55 @@ extern "C" int mgbfs_ternary_permutation_traverse_v1(
             }
             if(result->layer_count==layer_capacity){result->status=MGBFS_TOPSPIN_LAYER_CAPACITY;break;}
             if(cancel&&cancel(context)){result->status=MGBFS_TOPSPIN_CANCELLED;break;}
+            const uint64_t neutral=domain-current-previous_size;
+            const uint64_t labels=rows.size()/n;
+            const bool useful=labels&&neutral&&current<=(neutral-1)/labels;
+            if(local&&local->sparse.capacity&&!local->sparse.valid&&useful&&
+               current+previous_size<=local->sparse.capacity){
+                auto& r=*local;auto& sp=r.sparse;CHECK(cudaSetDevice(r.device));
+                CHECK(cudaMemset(sp.counts,0,2*sizeof(Counter)));
+                if(sp.wide)sparse_rebuild<uint64_t><<<sp.rebuild_blocks,sp.rebuild_threads>>>(color,domain,r.arena,r.words,
+                    static_cast<uint64_t*>(sp.ring),previous_size,current,sp.counts);
+                else sparse_rebuild<uint32_t><<<sp.rebuild_blocks,sp.rebuild_threads>>>(color,domain,r.arena,r.words,
+                    static_cast<uint32_t*>(sp.ring),previous_size,current,sp.counts);
+                CHECK(cudaGetLastError());Counter got[2]{};
+                CHECK(cudaMemcpy(got,sp.counts,sizeof(got),cudaMemcpyDeviceToHost));
+                if(got[0]!=previous_size||got[1]!=current)throw std::runtime_error("ternary sparse rebuild mismatch");
+                sp.head=0;sp.valid=true;
+                if(statistics)accumulate(statistics[2],1);
+            }
             View source{};source.world=device_count;
             for(unsigned i=0;i<device_count;++i){source.words[i]=ranks[i].arena;source.ends[i]=owner_ends[i];}
             // Preserve the current sample until nonemptiness is known.
             if(current<=cap)snapshot(color,terminal_ids,current);
+            uint64_t following=0;
+            if(local&&local->sparse.valid&&useful){
+                auto& r=*local;auto& sp=r.sparse;CHECK(cudaSetDevice(r.device));
+                CHECK(cudaMemset(r.count,0,sizeof(Counter)));
+                const unsigned old_previous=3-color;
+                if(sp.wide)sparse_push<uint64_t><<<sp.push_blocks,sp.push_threads>>>(chart,old_previous,r.arena,r.rows,
+                    unsigned(labels),static_cast<uint64_t*>(sp.ring),sp.capacity,sp.head,previous_size,current,r.count);
+                else sparse_push<uint32_t><<<sp.push_blocks,sp.push_threads>>>(chart,old_previous,r.arena,r.rows,
+                    unsigned(labels),static_cast<uint32_t*>(sp.ring),sp.capacity,sp.head,previous_size,current,r.count);
+                CHECK(cudaGetLastError());Counter got=0;
+                CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));following=got;
+                CHECK(cudaMemset(sp.counts,0,sizeof(Counter)));
+                if(sp.wide)sparse_clear<uint64_t><<<sp.clear_blocks,sp.clear_threads>>>(old_previous,r.arena,
+                    static_cast<uint64_t*>(sp.ring),sp.capacity,sp.head,previous_size,sp.counts);
+                else sparse_clear<uint32_t><<<sp.clear_blocks,sp.clear_threads>>>(old_previous,r.arena,
+                    static_cast<uint32_t*>(sp.ring),sp.capacity,sp.head,previous_size,sp.counts);
+                CHECK(cudaGetLastError());Counter errors=0;
+                CHECK(cudaMemcpy(&errors,sp.counts,sizeof(errors),cudaMemcpyDeviceToHost));
+                if(errors)throw std::runtime_error("ternary sparse previous list mismatch");
+                sp.head=(sp.head+previous_size)%sp.capacity;
+                sp.valid=following<=sp.capacity-current-previous_size;
+                if(statistics){
+                    accumulate(statistics[0],1);accumulate(statistics[4],current*labels);
+                    if(!sp.valid)accumulate(statistics[3],1);
+                }
+            }else{
+                if(local)local->sparse.valid=false;
+                if(statistics){accumulate(statistics[1],1);accumulate(statistics[5],neutral);}
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 CHECK(cudaMemset(r.count,0,sizeof(Counter)));
@@ -294,12 +492,13 @@ extern "C" int mgbfs_ternary_permutation_traverse_v1(
                     unsigned(rows.size()/n),source,r.arena,r.count);
                 CHECK(cudaGetLastError());
             }
-            uint64_t following=0;
+
             // Complete all peer reads before switching the meaning of the two colours.
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 CHECK(cudaDeviceSynchronize());Counter got=0;
                 CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));following+=got;
+            }
             }
             if(!following){
                 if(current<=cap)result->terminal_count=uint32_t(current);
@@ -308,9 +507,29 @@ extern "C" int mgbfs_ternary_permutation_traverse_v1(
             }
             previous_count=UINT32_MAX;previous_sample.clear();
             if(current<=cap){previous_sample.assign(terminal_ids,terminal_ids+current);previous_count=uint32_t(current);}
-            current=following;color=3-color;
+            previous_size=current;current=following;color=3-color;
         }
         result->wall_ns=ns(start);
         return 0;
     }catch(const std::exception& e){if(error&&error_capacity)std::snprintf(error,error_capacity,"%s",e.what());return 1;}
+}
+
+extern "C" int mgbfs_ternary_permutation_traverse_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,
+    const uint32_t* devices,uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* previous,uint64_t* terminal,uint32_t cap,MgbfsTopspinResultV1* result,
+    int (*cancel)(void*),void* context,char* error,size_t error_capacity,uint64_t* allocated){
+    return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,0,0,nullptr,nullptr);
+}
+extern "C" uint32_t mgbfs_ternary_permutation_hybrid_v1(void){return 1;}
+extern "C" int mgbfs_ternary_permutation_traverse_hybrid_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,
+    const uint32_t* devices,uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* previous,uint64_t* terminal,uint32_t cap,MgbfsTopspinResultV1* result,
+    int (*cancel)(void*),void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t requested_entries,uint64_t scratch_headroom,uint64_t* actual_entries,uint64_t* statistics){
+    if(!actual_entries||!statistics)return 1;
+    return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,actual_entries,statistics);
 }
