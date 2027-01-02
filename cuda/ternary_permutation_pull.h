@@ -1,0 +1,26 @@
+#pragma once
+#include "topspin_frontier.h"
+#if defined(_WIN32) && defined(MGBFS_TOPSPIN_BUILD)
+#define MGBFS_TERNARY_EXPORT __declspec(dllexport)
+#else
+#define MGBFS_TERNARY_EXPORT
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+// Optional exact count/terminal-rank ABI. Actual rows must be inverse-closed.
+// Contiguous root ordinals may repeat; IDs are ordinary multiset lexicographic
+// ranks. Owner intervals partition 20-state uint32 words. Every participating
+// ordered peer pair must support native system-scope atomics.
+MGBFS_TERNARY_EXPORT uint32_t mgbfs_ternary_permutation_pull_v1(void);
+MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_traverse_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_word_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank);
+#ifdef __cplusplus
+}
+#endif
+
+#undef MGBFS_TERNARY_EXPORT

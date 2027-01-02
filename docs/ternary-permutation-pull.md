@@ -1,0 +1,83 @@
+# In-place ternary pull, including undirected graphs with same-layer edges
+
+For an arbitrary undirected graph rooted at a vertex, an edge goes
+between levels whose distances differ by at most one. Therefore
+`F[t+1] = N(F[t]) \\ (F[t-1] union F[t])`.
+Unlike bipartite retirement, this identity allows same-level edges.
+
+Use the three stored states neutral, current, previous. During a
+pull step, *keep every current digit unchanged*. Clear old previous
+digits to neutral. For each old neutral vertex, mark previous-colour
+if and only if a neighbor has current-colour. All reads of other words
+test only current-colour membership, which is invariant throughout
+the step. One owner writes each packed word once. After all word
+updates complete, exchange the meanings of current and previous.
+This proves the exact transition for arbitrary word update order;
+earlier neutral retired vertices cannot be neighbors of the current
+layer. Identity edges do not matter. It does not apply to arbitrary
+directed graphs whose reverse distances are unbounded.
+
+A uint32 stores 20 trits since 3^20 <= 2^32 < 3^21. Therefore a full
+ambient domain of D vertices needs exactly 4*ceil(D/20) bytes, or
+1.6 bits per vertex up to word padding. This is 20% less than a
+two-bit arena, without an extra generation bitplane. It is not a proof
+of fast push, nor does it exclude more compressed representations.
+
+## Native permutation candidate
+
+The generic multiset rank codec stores arbitrary contiguous physical
+symbol ordinals including repeats. At a suffix with m positions and
+M arrangements, the prefix block for token a has exactly M*c[a]/m
+arrangements; the quotient/remainder split prevents uint64 overflow.
+The root can have arbitrary rank. All actual nonidentity action rows
+are checked for inverse closure before allocating. No specific graph,
+permutation or label count is assumed beyond the native rank bounds
+(20! fits uint64, 21! does not). The Python certificate removes only
+globally fixed coordinates, derives the multiset domain, and can
+certify full reachability through actual transposition conjugates.
+
+CUDA uses one warp per 20-trit word, ballot and reduction to form
+the new word and count new states. In-place reads and writes of an
+atomic word require the correct CUDA scope despite the logical
+invariance; ordinary concurrent loads/stores would be a data race.
+Use device-scope relaxed atomics on one device, or system-scope on
+multiple devices only after both directed peer access and native
+peer atomics have been verified at the actual GPU pair. The official
+[CUDA memory model, sections Atomicity and Data Races](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cuda-cpp-memory-model.html)
+specifies this scope requirement. All devices synchronize before
+switching colours and before freeing storage, including on failure.
+Direct peer read traffic is not measured by explicit send counters.
+
+## Evidence
+
+- 144,555 independent C++ multiset rank controls over degrees 2..20:
+  small domains use lexicographic enumeration; large-domain ranks
+  are also checked by a separate widened-integer counting formula.
+- 400 arbitrary finite undirected graph controls, including loops and
+  disconnected components, randomly ordered word updates. Every
+  complete layer matches ordinary visited BFS. Complete actual
+  Rapaport M2(7,1), M2(7,2), M2(8,2) also match every exact layer.
+- Actual graph certificates for M2(14,1), M2(15,1), M2(15,4) all
+  prove full multiset reachability and inverse closure. Exact arena
+  geometry, in GiB:
+
+| Graph | Vertices | Ternary | Two-bit |
+|---|---:|---:|---:|
+| M2(14,1) | 87,178,291,200 | 16.238 | 20.298 |
+| M2(15,1) | 1,307,674,368,000 | 243.573 | 304.467 |
+| M2(15,4) | 54,486,432,000 | 10.149 | 12.686 |
+
+For M2(15,1), the separate certified one-bit bipartite method remains
+smaller. On M2(15,4), a synthetic 12-GiB usable inventory fits this
+arena including the existing context guard, labels, counter and
+sample capacity. The two-bit arena alone cannot fit. Multi-rank
+estimates require native atomic-link evidence; direct read support
+without atomics is insufficient.
+
+- CUDA is compiled and linked. Physical GPU execution, throughput
+  and memory peaks have not been measured. The native backend and
+  host capacity assessment are a candidate, not yet an ordinary
+  selector alternative. Pull scans the entire ambient domain at each
+  layer, and terminal extraction and remote reads may be expensive.
+  A fitting measured push or one-bit alternative remains preferred
+  unless comparison or witnessed capacity establishes otherwise.

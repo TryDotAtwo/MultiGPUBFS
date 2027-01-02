@@ -22,6 +22,7 @@ target_sources(mgbfs_cuda PRIVATE regenerate.cu hash_first_generate.cu generic_g
 target_sources(mgbfs_cuda PRIVATE generic_path_query.cu)
 target_sources(mgbfs_cuda PRIVATE topspin_frontier.cu)
 target_sources(mgbfs_cuda PRIVATE graded_permutation_pull.cu)
+target_sources(mgbfs_cuda PRIVATE ternary_permutation_pull.cu)
 if(NOT MGBFS_SORTED_FAST_COMPILE STREQUAL "0")
   execute_process(COMMAND "${CMAKE_CUDA_COMPILER}" --help OUTPUT_VARIABLE MGBFS_NVCC_HELP RESULT_VARIABLE MGBFS_NVCC_HELP_STATUS)
   if(NOT MGBFS_NVCC_HELP_STATUS EQUAL 0 OR NOT MGBFS_NVCC_HELP MATCHES "--Ofast-compile")
