@@ -4,6 +4,7 @@
 #include "ternary_dihedral_index.hpp"
 #include "ternary_previous_snapshot.hpp"
 #include "low_bit_deadline.hpp"
+#include "ternary_layer_cost.hpp"
 #include <cuda_runtime.h>
 #include <cuda/atomic>
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -658,7 +660,8 @@ static int traverse_ternary(
     void* context,char* error,size_t error_capacity,uint64_t* allocated,
     const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics,
     bool allow_serial,uint32_t* actual_mode,bool use_dihedral,uint32_t* actual_local,bool allow_mixed=false,bool allow_snapshot=false,bool allow_chunk=false,
-    uint64_t* commits=nullptr,uint32_t* modes=nullptr,uint64_t budget_ns=UINT64_MAX,uint32_t* scan_stop=nullptr){
+    uint64_t* commits=nullptr,uint32_t* modes=nullptr,uint64_t budget_ns=UINT64_MAX,uint32_t* scan_stop=nullptr,
+    uint64_t* costs=nullptr){
     mgbfs::low_bit_deadline::Budget budget(budget_ns);
     if(scan_stop)*scan_stop=0;
     if(error&&error_capacity)error[0]=0;
@@ -953,6 +956,8 @@ static int traverse_ternary(
             return true;
         };
         unsigned color=1;uint64_t current=1;uint32_t last_mode=0;
+        mgbfs::ternary_layer_cost::Row last_cost{};
+        mgbfs::ternary_layer_cost::Evidence evidence;
         std::vector<uint64_t> previous_sample;
         uint32_t previous_count=UINT32_MAX;
         const auto start=Clock::now();
@@ -960,6 +965,8 @@ static int traverse_ternary(
             if(!current||current>domain-result->states)throw std::runtime_error("ternary pull count exceeds domain");
             if(commits)commits[result->layer_count]=ns(start);
             if(modes)modes[result->layer_count]=last_mode;
+            if(costs)std::memcpy(costs+uint64_t(result->layer_count)*mgbfs::ternary_layer_cost::fields,
+                &last_cost,sizeof(last_cost));
             layers[result->layer_count++]=current;result->states+=current;
             if(result->states==domain||rows.empty()){
                 if(current<=cap&&snapshot(color,terminal_ids,current))result->terminal_count=uint32_t(current);
@@ -968,6 +975,10 @@ static int traverse_ternary(
             }
             if(result->layer_count==layer_capacity){result->status=MGBFS_TOPSPIN_LAYER_CAPACITY;break;}
             if(budget.stop(cancel,context)){result->status=MGBFS_TOPSPIN_CANCELLED;if(scan_stop)*scan_stop=1;break;}
+            const auto expansion_start=Clock::now();
+            mgbfs::ternary_layer_cost::Row work{};
+            work.previous=previous_size;work.current=current;
+            auto cost_add=mgbfs::ternary_layer_cost::add;
             const uint64_t neutral=domain-current-previous_size;
             const uint64_t labels=rows.size()/n;
             std::array<bool,max_ranks> push{},compressed{};
@@ -976,9 +987,20 @@ static int traverse_ternary(
             uint64_t push_neutral=0;
             unsigned eligible=0;
             bool scans_ok=true;
+            const bool rank_useful=labels&&neutral&&current<=(neutral-1)/labels;
+            // Only observations of the same single owner with a complete
+            // ring and no sample/rebuild are comparable to this override.
+            unsigned sole=0;
+            bool simple_context=costs&&active==1&&any_sparse&&current>cap&&labels&&
+                current<=UINT64_MAX/labels;
+            if(simple_context){
+                while(sole<device_count&&!ranks[sole].words)++sole;
+                simple_context=sole<device_count&&ranks[sole].sparse.valid&&
+                    ranks[sole].prev_count+ranks[sole].cur_count<=ranks[sole].sparse.capacity;
+            }
             // Source generation is a shared cost; compare against the sum
             // of neutral destinations rather than charging it per owner.
-            if(any_sparse&&labels&&neutral&&current<=(neutral-1)/labels){
+            if(any_sparse&&labels&&neutral&&(rank_useful||(simple_context&&evidence.ready()))){
                 for(unsigned i=0;i<device_count;++i){
                     auto& r=ranks[i];auto& sp=r.sparse;
                     if(!r.words)continue;
@@ -997,7 +1019,21 @@ static int traverse_ternary(
                 }
             }
             bool use_push=scans_ok&&(allow_mixed||eligible==active)&&push_neutral&&current<=(push_neutral-1)/labels;
+            if(simple_context&&scans_ok&&push[sole]&&!compressed[sole]&&evidence.ready()){
+                const auto& r=ranks[sole];
+                work.decision=evidence.choose(current*labels,previous_size,neutral,domain-current,
+                    r.prev_count+r.cur_count==r.sparse.capacity,work);
+                if(work.decision==1)use_push=true;
+                else if(work.decision==2)use_push=false;
+            }
             if(!use_push){push.fill(false);compressed.fill(false);push_neutral=0;}
+            if(costs)for(unsigned i=0;i<device_count;++i){
+                auto& r=ranks[i];if(!r.words)continue;
+                if(push[i]){++work.push_owners;cost_add(work.clear_previous,r.prev_count);
+                    mgbfs::ternary_layer_cost::set_owner(work.push_mask_lo,work.push_mask_hi,i);}
+                else {++work.pull_owners;cost_add(work.pull_words,r.words);
+                    mgbfs::ternary_layer_cost::set_owner(work.pull_mask_lo,work.pull_mask_hi,i);}
+            }
             bool rebuilt=false,scanned_source=false;
             if(use_push){
                 for(unsigned i=0;i<device_count;++i){
@@ -1023,6 +1059,10 @@ static int traverse_ternary(
                             CHECK(cudaMemcpy(&errors,sp.counts,sizeof(errors),cudaMemcpyDeviceToHost));
                             if(errors||got[1]!=g.count||got[0]>launch.geometry.payload_words)
                                 throw std::runtime_error("ternary chunk snapshot encode mismatch");
+                            if(costs){
+                                cost_add(work.prepare_words,r.words);
+                                cost_add(work.snapshot_payload_bytes,16+16*launch.geometry.chunks+4*got[0]);
+                            }
                             continue;
                         }
                         auto* offsets=static_cast<uint64_t*>(sp.ring);
@@ -1044,10 +1084,13 @@ static int traverse_ternary(
                         CHECK(cudaGetLastError());Counter errors=0;
                         CHECK(cudaMemcpy(&errors,sp.counts,sizeof(errors),cudaMemcpyDeviceToHost));
                         if(errors)throw std::runtime_error("ternary previous snapshot encode mismatch");
+                        if(costs){cost_add(work.prepare_words,r.words);cost_add(work.prepare_words,r.words);
+                            cost_add(work.snapshot_payload_bytes,g.bytes());}
                         continue;
                     }
                     if(sp.valid)continue;
                     if(r.prev_count||r.cur_count){
+                        if(costs)cost_add(work.prepare_words,r.words);
                         CHECK(cudaSetDevice(r.device));CHECK(cudaMemset(sp.counts,0,2*sizeof(Counter)));
                         if(wide)sparse_rebuild<uint64_t><<<sp.rebuild_blocks,sp.rebuild_threads>>>(color,domain,r.arena,r.begin,r.words,
                             static_cast<uint64_t*>(sp.ring),r.prev_count,r.cur_count,sp.counts);
@@ -1065,14 +1108,19 @@ static int traverse_ternary(
             for(unsigned i=0;i<device_count;++i)lists_valid&=ranks[i].sparse.valid;
             View source{};source.world=device_count;
             for(unsigned i=0;i<device_count;++i){source.words[i]=ranks[i].arena;source.ends[i]=owner_ends[i];}
+            if(costs)work.prepare_ns=ns(expansion_start);
+            const auto sample_started=Clock::now();
             // Preserve the current sample until nonemptiness is known.
             const bool sampled=current<=cap&&snapshot(color,terminal_ids,current);
+            if(costs&&current<=cap)work.sample_ns=ns(sample_started);
             uint64_t following=0;
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];r.following=0;if(!r.words)continue;
                 CHECK(cudaSetDevice(r.device));CHECK(cudaMemset(r.count,0,sizeof(Counter)));
             }
             if(use_push){
+                const auto push_started=Clock::now();
+                if(costs)work.push_edges=current*labels;
                 std::array<SparseMeta,max_ranks> metadata{};
                 SparseMeta* shared_metadata=nullptr;
                 for(unsigned i=0;i<device_count;++i){
@@ -1093,6 +1141,8 @@ static int traverse_ternary(
                     auto& r=ranks[i];auto& sp=r.sparse;
                     if(!r.cur_count)continue;CHECK(cudaSetDevice(r.device));
                     scanned_source|=!sp.valid;
+                    if(costs&&!sp.valid){cost_add(work.source_scan_words,r.words);
+                        mgbfs::ternary_layer_cost::set_owner(work.scan_mask_lo,work.scan_mask_hi,i);}
                     const auto* meta=sp.metadata?sp.metadata:shared_metadata;
                     if(active>1&&!meta)throw std::logic_error("ternary sparse metadata missing");
 #define MGBFS_PUSH(ID,DIH) do { \
@@ -1113,6 +1163,8 @@ static int traverse_ternary(
                 // All generation completes before any old previous is
                 // cleared; pull destinations never receive these writes.
                 sync_all();
+                if(costs)work.push_ns=ns(push_started);
+                const auto clear_started=Clock::now();
                 bool overflow=false;
                 for(unsigned i=0;i<device_count;++i){
                     auto& r=ranks[i];auto& sp=r.sparse;
@@ -1155,6 +1207,7 @@ static int traverse_ternary(
                     sp.valid=got<=sp.capacity-r.cur_count-r.prev_count;
                     overflow|=!sp.valid;
                 }
+                if(costs)work.clear_ns=ns(clear_started);
                 if(statistics){
                     accumulate(statistics[0],1);accumulate(statistics[4],current*labels);
                     if(overflow)accumulate(statistics[3],1);
@@ -1166,6 +1219,7 @@ static int traverse_ternary(
             }
             // Current colour is unchanged on every owner. Pull on the
             // complement can therefore occur even after push and clear.
+            const auto pull_started=Clock::now();
             bool any_pull=false;
             auto pull_launch=[&](unsigned i,uint64_t offset,uint64_t length){
                 auto& r=ranks[i];CHECK(cudaSetDevice(r.device));
@@ -1222,6 +1276,7 @@ static int traverse_ternary(
                     r.following=got;following+=got;
                     if(!r.cur_count&&!got)r.sparse.valid=true;
                 }
+                if(costs){work.pull_ns=ns(pull_started);work.pull_neutral=neutral-push_neutral;}
                 if(statistics){accumulate(statistics[1],1);accumulate(statistics[5],neutral-push_neutral);
                     if(allow_mixed&&use_push)accumulate(statistics[6],1);}
             }
@@ -1240,6 +1295,13 @@ static int traverse_ternary(
             last_mode=(any_pull?1u:0u)|(use_push?2u:0u)|(rebuilt?16u:0u)|(scanned_source?32u:0u);
             if(std::any_of(compressed.begin(),compressed.end(),[](bool x){return x;}))last_mode|=4u;
             if(std::any_of(chunk_launch.begin(),chunk_launch.end(),[](const auto& c){return c.geometry.chunks!=0;}))last_mode|=8u;
+            if(costs){
+                work.following=following;work.total_ns=ns(expansion_start);last_cost=work;
+                if(simple_context&&(last_mode==1||last_mode==2)){
+                    if(use_push)evidence.observe(true,work.push_edges,previous_size,work.total_ns);
+                    else evidence.observe(false,neutral,domain-current,work.total_ns);
+                }
+            }
             previous_size=current;current=following;color=3-color;
         }
         result->wall_ns=ns(start);
@@ -1370,4 +1432,21 @@ extern "C" int mgbfs_ternary_permutation_traverse_clock_v1(
         previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,
         actual_entries,statistics,allow_serial!=0,actual_mode,use_dihedral!=0,actual_local,true,true,true,
         commits,modes,budget_ns,scan_stop);
+}
+
+extern "C" uint32_t mgbfs_ternary_permutation_cost_v1(void){return mgbfs::ternary_layer_cost::fields;}
+extern "C" int mgbfs_ternary_permutation_traverse_cost_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,
+    const uint32_t* devices,uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* previous,uint64_t* terminal,uint32_t cap,MgbfsTopspinResultV1* result,
+    int (*cancel)(void*),void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics,
+    uint32_t use_dihedral,uint32_t allow_serial,uint32_t* actual_mode,uint32_t* actual_local,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint64_t* costs){
+    if(!requested_entries||!scratch_headroom||!actual_entries||!statistics||!actual_mode||!actual_local||
+        use_dihedral>1||allow_serial>1||!commits||!modes||!scan_stop||!costs)return 1;
+    return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,
+        actual_entries,statistics,allow_serial!=0,actual_mode,use_dihedral!=0,actual_local,true,true,true,
+        commits,modes,budget_ns,scan_stop,costs);
 }

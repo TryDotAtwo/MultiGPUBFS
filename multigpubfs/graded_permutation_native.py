@@ -142,6 +142,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                  (request.get("low_bit_bounded_finite") or request.get("max_seconds") is not None
                   or request.get("work_deadline") is not None))
     commits=(u64*len(layers))();modes=(u32*len(layers))();scan_stop=ct.c_uint32(0);clock_types=[]
+    costs=None
     if timed:
         if ternary and requested_owned:
             owner_marker=getattr(library,prefix+"_owned_hybrid_v1",None)
@@ -161,6 +162,13 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             hybrid_args=[(u64*world)(*entries),(u64*world)(*heads),actual_owned,statistics,
                          int(dihedral),int(dihedral or request.get("ternary_serial_peer",False)),
                          ct.byref(peer_mode),ct.byref(actual_local)]
+            cost_marker=getattr(library,prefix+"_cost_v1",None)
+            cost_function=getattr(library,prefix+"_traverse_cost_v1",None)
+            if cost_marker is not None and cost_function is not None and cost_marker()==29:
+                try:costs=(u64*(len(layers)*29))()
+                except (MemoryError,OverflowError):costs=None
+                if costs is not None:
+                    function=cost_function;clock_types.append(ct.POINTER(u64))
     if affine:
         initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u32)]
         initial_args=[request["affine_modulus"],request["affine_period"],n,
@@ -179,6 +187,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     if timed:
         budget=min(2**64-2,max(0,int((deadline-time.monotonic())*1e9))) if bounded else 2**64-1
         clock_args=[commits,modes,budget,ct.byref(scan_stop)]
+        if costs is not None:clock_args.append(costs)
     code=function(*initial_args,devices,world,ends,layers,len(layers),
                   previous,terminal,terminal_capacity,ct.byref(result),cancel,None,error,len(error),allocated,*hybrid_args,*clock_args)
     mark("RETURNED",result.layer_count)
@@ -209,7 +218,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             if statistics[6]:raise RuntimeError("TERNARY_SINGLE_OWNER_MIXED_RECEIPT")
             sparse["snapshot_layers"]=statistics[7]
         if chunk_snapshot:sparse["chunk_snapshot_layers"]=statistics[8]
-    clock_receipt=None;commit_seconds=None;commit_modes=None
+    clock_receipt=None;commit_seconds=None;commit_modes=None;phase_rows=None
     if timed:
         values=commits[:result.layer_count];commit_modes=modes[:result.layer_count]
         if (any(a>b for a,b in zip(values,values[1:])) or (values and values[-1]>result.wall_ns)
@@ -223,6 +232,13 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         if bounded and sparse is not None and (any(sparse.get("actual_entries_by_rank",[]))
                 or sparse.get("actual_entries",0) or sparse["statistics"][0]):
             raise RuntimeError("LOW_BIT_NATIVE_BOUNDED_SPARSE_RECEIPT")
+        if costs is not None:
+            if __package__:
+                from .ternary_layer_cost import validate_phase_rows
+            else:
+                from ternary_layer_cost import validate_phase_rows
+            phase_rows=validate_phase_rows(costs[:result.layer_count*29],layers[:result.layer_count],
+                                           values,commit_modes,request,sparse,terminal_capacity)
         commit_seconds=[v/1e9 for v in values]
         clock_receipt=dict(mode="COOPERATIVE_PURE_PULL" if bounded else "LAYER_BOUNDARY",
             stop={0:"NONE",1:"EXPIRED_OR_CANCELLED",2:"OBSERVED_CHUNK_DEFERRED"}[scan_stop.value],
@@ -241,5 +257,5 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 # Direct peer loads are not counted as explicit sends.
                 peer_bytes=None,layer_committed_seconds=commit_seconds,
                 layer_commit_clock="NATIVE_STEADY_INCLUDING_PRIOR_ID_EXTRACTION" if timed else None,
-                layer_commit_modes=commit_modes,
+                layer_commit_modes=commit_modes,ternary_layer_phase_costs=phase_rows,
                 low_bit_scan_budget=clock_receipt)

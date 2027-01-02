@@ -1826,6 +1826,12 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         report["layer_commit_modes"]=modes
         report["layer_commit_mode_bits"]={"pull":1,"push":2,"compressed_previous":4,
             "one_pass_chunks":8,"ring_rebuild":16,"scan_current_source":32}
+    if native_result.get("ternary_layer_phase_costs") is not None:
+        phase_costs=native_result["ternary_layer_phase_costs"]
+        if committed is None or not request.get("ternary_permutation") or len(phase_costs)!=len(sizes)-1:
+            raise RuntimeError("TERNARY_PHASE_COST_RECEIPT")
+        report["ternary_layer_phase_costs"]=phase_costs
+        report["ternary_phase_cost_scope"]="COMMITTED_EXPANSIONS_ACTUAL_HOST_STEADY_CLOCK"
     if native_result.get("low_bit_scan_budget") is not None:
         report["low_bit_scan_budget"]=native_result["low_bit_scan_budget"]
     if native_result.get("stopped_at_checkpoint"):
