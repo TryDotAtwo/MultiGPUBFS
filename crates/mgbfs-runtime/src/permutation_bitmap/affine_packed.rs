@@ -367,6 +367,11 @@ impl PackedAffine {
         }
         Ok(bytes as u64)
     }
+    pub(crate) fn inverse_linear(map:&[Vec<u32>],modulus:u32,proceed:&impl Fn()->bool)
+        -> Result<Option<Vec<Vec<u32>>>,()> {
+        super::inverse_history::inverse_with(map,modulus,proceed)
+    }
+
     /// The packed state is injective on the invariant represented hull.
     /// Inverse-labelled affine maps therefore prove each reachable edge
     /// reversible, even if the original ambient matrix is singular.

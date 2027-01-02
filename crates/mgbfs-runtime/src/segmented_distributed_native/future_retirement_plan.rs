@@ -484,4 +484,76 @@ mod return_age_tests{
             }
         }
     }
+    #[test]
+    fn packed_return_age_pages_match_independent_physical_bfs_across_owners(){
+        use mgbfs_core::graph_definition::{GraphAction,GraphDefinitionV2};
+        use crate::return_radius::ReturnVerifier;
+        let components=8usize;
+        let root=(0..(3*components) as i64).collect::<Vec<_>>();
+        let mut moves=Vec::new();
+        for i in 0..components{
+            let mut g=(0..root.len() as u32).collect::<Vec<_>>();let x=3*i;
+            g[x]=x as u32+1;g[x+1]=x as u32+2;g[x+2]=x as u32;moves.push(g);
+        }
+        let graph=GraphDefinitionV2{schema:2,name:"packed age pages".into(),start:root.clone(),
+            generator_names:(0..components).map(|i|i.to_string()).collect(),
+            expected_max_unique_states:None,action:GraphAction::Permutation{degree:root.len() as u32,generators:moves.clone()}};
+        let codec=crate::permutation_bitmap::PackedAffine::compile(&graph,"cyclic").unwrap();
+        let mut proof=ReturnVerifier::PackedPending;
+        assert!(proof.prepare_packed(&codec,usize::MAX,&||true)>0);
+        let radius=proof.bound().unwrap();assert_eq!(radius,2);
+        let mut seen=BTreeSet::from([root.clone()]);let mut frontier=BTreeSet::from([root]);
+        let mut exact=Vec::new();
+        while !frontier.is_empty(){
+            exact.push(frontier.iter().map(|row|codec.pack(&codec.coordinates.encode_digits(row).unwrap()).unwrap()).collect::<BTreeSet<_>>());
+            let mut next=BTreeSet::new();
+            for row in &frontier{for g in &moves{
+                let child=g.iter().map(|&j|row[j as usize]).collect::<Vec<_>>();
+                if seen.insert(child.clone()){next.insert(child);}
+            }}
+            frontier=next;
+        }
+        assert_eq!(seen.len(),6561);
+        let children=|key:&Vec<u8>|{
+            let z=codec.unpack(key).unwrap();let q=u64::from(codec.coordinates.prime);
+            codec.coordinates.move_linear.iter().zip(&codec.coordinates.move_deltas).map(|(a,b)|{
+                let y=a.iter().zip(b).map(|(row,&bias)|row.iter().zip(&z).fold(u64::from(bias),
+                    |s,(&x,&y)|(s+u64::from(x)*u64::from(y))%q) as u32).collect::<Vec<_>>();
+                codec.pack(&y).unwrap()
+            }).collect::<Vec<_>>()
+        };
+        let seed=codec.seed();
+        for width in [7usize,31,128]{for ranks in [1usize,2,3,5]{
+            let mut pages:Vec<Vec<(u64,Vec<Vec<u8>>)>>=vec![Vec::new();ranks];
+            pages[0].push((0,vec![seed.clone()]));
+            let mut resident=BTreeSet::from([seed.clone()]);let mut frontier=BTreeSet::from([seed.clone()]);
+            let mut peak=1usize;let mut retired=0usize;
+            for (depth,want) in exact.iter().enumerate(){
+                assert_eq!(&frontier,want);
+                let depth=depth as u64;let mut scans=Vec::new();let mut leases=Vec::new();
+                for (s,bucket) in pages.iter().enumerate(){for (j,(birth,rows)) in bucket.iter().enumerate(){
+                    if rows.len()==width{scans.push((*birth,PageScan{shard:s,segment:j,initialized:width as u64,cursor:0,bytes:(width*codec.key_bytes as usize) as u64}));}
+                    if *birth>=depth.saturating_sub(1){leases.push(PageId(s,j));}
+                }}
+                let plan=age_plan(&scans,&leases,depth,radius,true).unwrap();
+                for PageId(s,j) in plan.remove.into_iter().rev(){
+                    let (_,rows)=pages[s].remove(j);retired+=rows.len();
+                    for key in rows{assert!(resident.remove(&key));}
+                }
+                let mut next=BTreeSet::new();
+                for key in &frontier{for child in children(key){
+                    if resident.insert(child.clone()){
+                        let owner=child.iter().fold(0usize,|h,&v|h.wrapping_mul(31).wrapping_add(v as usize))%ranks;
+                        let bucket=&mut pages[owner];
+                        if bucket.last().map_or(true,|(_,rows)|rows.len()==width){bucket.push((depth+1,Vec::new()));}
+                        let (birth,rows)=bucket.last_mut().unwrap();*birth=depth+1;rows.push(child.clone());next.insert(child);
+                    }
+                }}
+                peak=peak.max(resident.len());frontier=next;
+            }
+            assert!(frontier.is_empty()&&retired>0&&peak<seen.len());
+            eprintln!("packed-return age owners={ranks} page={width} peak={peak} retired={retired}");
+        }}
+    }
+
 }

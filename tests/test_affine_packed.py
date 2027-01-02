@@ -1081,3 +1081,21 @@ def test_rolling_history_proof_is_bound_to_actual_rank_banks_and_agreement():
     report["segment_memory_by_rank"][1]["banks"]=3
     report["segment_memory_by_rank"][1]["affine_packed_execution"]["rolling_history_proof"]="physical-inverse-closed"
     assert packed.execution_evidence(report,proof) is None
+
+
+def test_positive_return_history_binds_retired_pages_to_actual_packed_program():
+    _,proof=_proof();report=_report(proof)
+    for rank in report["segment_memory_by_rank"]:
+        rank["banks"]=1
+        rank["return_radius_history"]=dict(retired_rows=7,all_time_distinct_rows=20,certificate=dict(
+            model="positive-return-packed-translation-ring-v1",
+            packed_program_digest=proof["program_digest"],radius=2,per_distinct_label_bounds=[1,2]))
+    assert packed.execution_evidence(report,proof) is not None
+    certificate=report["segment_memory_by_rank"][0]["return_radius_history"]["certificate"]
+    certificate["radius"]=None
+    assert packed.execution_evidence(report,proof) is None
+    certificate["radius"]=2;certificate["packed_program_digest"]="a"*64
+    assert packed.execution_evidence(report,proof) is None
+    certificate["packed_program_digest"]=proof["program_digest"]
+    certificate["per_distinct_label_bounds"]=[1,3]
+    assert packed.execution_evidence(report,proof) is None

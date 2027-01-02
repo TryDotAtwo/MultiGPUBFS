@@ -207,6 +207,116 @@ impl MatrixReturnRadius{
     }
 }
 
+// Positive return words on the already-certified packed affine hull.
+// No submitted physical generator clone or signed-word arithmetic: the
+// proof operators are homogeneous coordinate matrices over the exact ring.
+enum PackedPreparation{Ready(MatrixReturnRadius),Translation(ReturnRadius,u32),Declined,Deferred}
+
+fn packed_translation_only(codec:&crate::permutation_bitmap::PackedAffine)->bool{
+    let r=codec.coordinates.basis.len();
+    codec.coordinates.move_linear.iter().all(|m|m.len()==r&&m.iter().enumerate().all(|(i,row)|
+        row.len()==r&&row.iter().enumerate().all(|(j,&v)|v==u32::from(i==j))))
+}
+
+fn packed_translation_prepare(deltas:&[Vec<u32>],q:u32,r:usize,proceed:&impl Fn()->bool)->PackedPreparation{
+    use PackedPreparation::*;
+    let mut idx=Vec::new();if idx.try_reserve_exact(deltas.len()).is_err(){return Deferred;}
+    idx.extend(0..deltas.len());idx.sort_unstable_by(|&i,&j|deltas[i].cmp(&deltas[j]));
+    idx.dedup_by(|i,j|deltas[*i]==deltas[*j]);
+    let mut generators=Vec::new();let mut inverses=Vec::new();let mut bounds=Vec::new();
+    if generators.try_reserve_exact(idx.len()).is_err()||inverses.try_reserve_exact(idx.len()).is_err()
+        ||bounds.try_reserve_exact(idx.len()).is_err(){return Deferred;}
+    for &i in &idx{
+        if !proceed(){return Deferred;}
+        let mut g=Vec::new();let mut inv=Vec::new();
+        if g.try_reserve_exact(r).is_err()||inv.try_reserve_exact(r).is_err(){return Deferred;}
+        g.extend_from_slice(&deltas[i]);
+        inv.extend(g.iter().map(|&v|if v==0{0}else{q-v}));
+        let order=u64::from(q)/g.iter().fold(u64::from(q),|d,&v|gcd(d,u64::from(v)));
+        let bound=if idx.binary_search_by(|&j|deltas[j].cmp(&inv)).is_ok(){(order-1).min(1)}else{order-1};
+        bounds.push(Some(bound));generators.push(g);inverses.push(inv);
+    }
+    Translation(ReturnRadius{generators,inverses,bounds,search:None,compositions:0},q)
+}
+
+fn packed_preparation_bytes(codec:&crate::permutation_bitmap::PackedAffine)->Option<usize>{
+    let r=codec.coordinates.basis.len();
+    let g=codec.coordinates.move_linear.len();
+    if packed_translation_only(codec){
+        return g.checked_mul(r.checked_mul(2*size_of::<u32>())?.checked_add(
+            2*size_of::<Vec<u32>>()+size_of::<Option<u64>>()+size_of::<usize>())?);
+    }
+    let n=r.checked_add(1)?;
+    let array=n.checked_mul(n)?.checked_mul(size_of::<u64>())?;
+    // Two persistent operator/inverse arrays, first-observation indexes,
+    // temporary exact lookup references and vector metadata. The augmented
+    // modular solve, one inverse and one inverse translation are transient.
+    g.checked_mul(array.checked_mul(2)?.checked_add(2*size_of::<Vec<u64>>()
+        +size_of::<Option<u64>>()+size_of::<usize>()+2*size_of::<&[u64]>())?)?
+        .checked_add(array.checked_mul(6)?)
+}
+
+fn packed_return_prepare(codec:&crate::permutation_bitmap::PackedAffine,budget:usize,
+    proceed:&impl Fn()->bool)->PackedPreparation {
+    use PackedPreparation::*;
+    let Some(required)=packed_preparation_bytes(codec) else{return Declined;};
+    if required>budget||!proceed(){return Deferred;}
+    let c=&codec.coordinates;let r=c.basis.len();let n=r+1;let q=u64::from(c.prime);
+    let maps=&c.move_linear;let deltas=&c.move_deltas;
+    if q<2||maps.is_empty()||maps.len()!=deltas.len()
+        ||maps.iter().any(|m|m.len()!=r||m.iter().any(|row|row.len()!=r||row.iter().any(|&v|u64::from(v)>=q)))
+        ||deltas.iter().any(|b|b.len()!=r||b.iter().any(|&v|u64::from(v)>=q)){return Declined;}
+    if packed_translation_only(codec){return packed_translation_prepare(deltas,c.prime,r,proceed);}
+    let mut idx=Vec::new();if idx.try_reserve_exact(maps.len()).is_err(){return Deferred;}
+    idx.extend(0..maps.len());
+    idx.sort_unstable_by(|&i,&j|maps[i].cmp(&maps[j]).then_with(||deltas[i].cmp(&deltas[j])));
+    idx.dedup_by(|i,j|maps[*i]==maps[*j]&&deltas[*i]==deltas[*j]);
+    let mut generators=Vec::new();let mut inverses=Vec::new();let mut bounds=Vec::new();
+    if generators.try_reserve_exact(idx.len()).is_err()||inverses.try_reserve_exact(idx.len()).is_err()
+        ||bounds.try_reserve_exact(idx.len()).is_err(){return Deferred;}
+    let mut last=None;let mut inverse:Option<Vec<Vec<u32>>>=None;
+    for &i in &idx{
+        if !proceed(){return Deferred;}
+        if last.map_or(true,|j:usize|maps[j]!=maps[i]){
+            let identity=maps[i].iter().enumerate().all(|(k,row)|row.iter().enumerate().all(|(l,&v)|v==u32::from(k==l)));
+            inverse=if identity{None}else{
+                match crate::permutation_bitmap::PackedAffine::inverse_linear(&maps[i],c.prime,proceed){
+                    Ok(Some(a))=>Some(a),Ok(None)=>return Declined,Err(())=>return Deferred,
+                }
+            };
+            last=Some(i);
+        }
+        let linear=inverse.as_ref().unwrap_or(&maps[i]);
+        let mut g=Vec::new();let mut inv=Vec::new();
+        if g.try_reserve_exact(n*n).is_err()||inv.try_reserve_exact(n*n).is_err(){return Deferred;}
+        for k in 0..r{
+            g.extend(maps[i][k].iter().map(|&v|u64::from(v)));g.push(u64::from(deltas[i][k]));
+            inv.extend(linear[k].iter().map(|&v|u64::from(v)));
+            let d=if inverse.is_none(){u64::from(deltas[i][k])}else{
+                linear[k].iter().zip(&deltas[i]).fold(0u64,|s,(&a,&b)|(s+u64::from(a)*u64::from(b))%q)
+            };
+            inv.push((q-d)%q);
+        }
+        g.extend(std::iter::repeat(0).take(r));g.push(1);
+        inv.extend(std::iter::repeat(0).take(r));inv.push(1);
+        // The exact additive order over Z/q of a translation b is
+        // q/gcd(q,b_1,...,b_r); no factorization or operator search.
+        let bound=if inverse.is_none(){
+            Some(q/deltas[i].iter().fold(q,|d,&v|gcd(d,u64::from(v)))-1)
+        }else{None};
+        generators.push(g);inverses.push(inv);bounds.push(bound);
+    }
+    let mut available=HashSet::new();if available.try_reserve(generators.len()).is_err(){return Deferred;}
+    available.extend(generators.iter().map(Vec::as_slice));
+    for (inv,bound) in inverses.iter().zip(&mut bounds){
+        if available.contains(inv.as_slice()){
+            *bound=Some(bound.unwrap_or(u64::MAX).min(1));
+        }
+    }
+    drop(available);
+    Ready(MatrixReturnRadius{n,q,generators,inverses,bounds,search:None,compositions:0})
+}
+
 enum ModulePreparation{Ready(ModuleReturnRadius),NonSurjective(RootModuleEvidence),Declined,Deferred}
 pub(crate) struct ModuleReturnRadius{
     n:usize,q:u64,root:Vec<u64>,generators:Vec<Vec<u64>>,
@@ -315,6 +425,10 @@ pub(crate) enum ReturnVerifier{
     MatrixModule(ModuleReturnRadius),
     MatrixDeclined,
     MatrixDeclinedWithRoot(RootModuleEvidence),
+    PackedPending,
+    Packed(MatrixReturnRadius),
+    PackedTranslation(ReturnRadius,u32),
+    PackedDeclined,
 }
 impl ReturnVerifier{
     pub(crate) fn new(g:&GraphDefinitionV2,budget:usize)->Option<Self>{
@@ -332,17 +446,29 @@ impl ReturnVerifier{
             }
         }
     }
+    pub(crate) fn prepare_packed(&mut self,codec:&crate::permutation_bitmap::PackedAffine,
+        budget:usize,proceed:&impl Fn()->bool)->usize{
+        if !matches!(self,Self::PackedPending){return 0;}
+        let Some(required)=packed_preparation_bytes(codec) else{*self=Self::PackedDeclined;return 0;};
+        match packed_return_prepare(codec,budget,proceed){
+            PackedPreparation::Ready(proof)=>{*self=Self::Packed(proof);required}
+            PackedPreparation::Translation(proof,q)=>{*self=Self::PackedTranslation(proof,q);required}
+            PackedPreparation::Declined=>{*self=Self::PackedDeclined;0}
+            PackedPreparation::Deferred=>0,
+        }
+    }
+    pub(crate) fn is_packed_pending(&self)->bool{matches!(self,Self::PackedPending)}
     pub(crate) fn model(&self)->&'static str{
-        match self{Self::Permutation(_)=>"positive-return-word-v1",Self::MatrixModule(_)=>"positive-return-matrix-module-v1",_=>"positive-return-matrix-ring-v1"}
+        match self{Self::Permutation(_)=>"positive-return-word-v1",Self::MatrixModule(_)=>"positive-return-matrix-module-v1",Self::PackedPending|Self::Packed(_)|Self::PackedDeclined=>"positive-return-packed-affine-ring-v1",Self::PackedTranslation(..)=>"positive-return-packed-translation-ring-v1",_=>"positive-return-matrix-ring-v1"}
     }
     pub(crate) fn bound(&self)->Option<u64>{
-        match self{Self::Permutation(r)=>r.bound(),Self::Matrix(r)=>r.bound(),Self::MatrixModule(r)=>radius(&r.bounds),_=>None}
+        match self{Self::Permutation(r)|Self::PackedTranslation(r,_)=>r.bound(),Self::Matrix(r)|Self::Packed(r)=>r.bound(),Self::MatrixModule(r)=>radius(&r.bounds),_=>None}
     }
     pub(crate) fn certificate_bounds(&self)->&[Option<u64>]{
-        match self{Self::Permutation(r)=>r.certificate_bounds(),Self::Matrix(r)=>&r.bounds,Self::MatrixModule(r)=>&r.bounds,_=>&[]}
+        match self{Self::Permutation(r)|Self::PackedTranslation(r,_)=>r.certificate_bounds(),Self::Matrix(r)|Self::Packed(r)=>&r.bounds,Self::MatrixModule(r)=>&r.bounds,_=>&[]}
     }
     pub(crate) fn compositions(&self)->u64{
-        match self{Self::Permutation(r)=>r.compositions(),Self::Matrix(r)=>r.compositions,Self::MatrixModule(r)=>r.compositions,_=>0}
+        match self{Self::Permutation(r)|Self::PackedTranslation(r,_)=>r.compositions(),Self::Matrix(r)|Self::Packed(r)=>r.compositions,Self::MatrixModule(r)=>r.compositions,_=>0}
     }
     pub(crate) fn root_evidence(&self)->Option<&RootModuleEvidence>{
         if let Self::MatrixDeclinedWithRoot(e)=self{Some(e)}else{None}
@@ -351,10 +477,10 @@ impl ReturnVerifier{
         if matches!(self,Self::MatrixDeclinedWithRoot(_)){*self=Self::MatrixDeclined;}
     }
     pub(crate) fn matrix_surjective(&self)->bool{
-        matches!(self,Self::Matrix(_)|Self::MatrixModule(_))
+        matches!(self,Self::Matrix(_)|Self::MatrixModule(_)|Self::Packed(_)|Self::PackedTranslation(..))
     }
     pub(crate) fn may_refine(&self)->bool{
-        !matches!(self,Self::MatrixDeclined|Self::MatrixDeclinedWithRoot(_))
+        !matches!(self,Self::MatrixDeclined|Self::MatrixDeclinedWithRoot(_)|Self::PackedDeclined)
     }
     #[cfg(test)]
     pub(crate) fn refine(&mut self,target:u64,budget:usize,proceed:impl Fn()->bool){
@@ -388,7 +514,14 @@ impl ReturnVerifier{
         }
         match self{
             Self::Permutation(r)=>r.refine(target,remaining,proceed),
-            Self::Matrix(r)=>r.refine(target,remaining,proceed),
+            Self::Matrix(r)|Self::Packed(r)=>r.refine(target,remaining,proceed),
+            Self::PackedTranslation(r,q)=>{
+                let modulus=u64::from(*q);
+                refine_products(&r.generators,&r.inverses,&mut r.bounds,&mut r.search,&mut r.compositions,
+                    target,remaining,proceed,|n|vec![0;n],
+                    |g,current,child|child.extend(g.iter().zip(current).map(|(&a,&b)|
+                        ((u64::from(a)+u64::from(b))%modulus) as u32)));
+            },
             Self::MatrixModule(r)=>r.refine(target,remaining,proceed),
             _=>{}
         }
@@ -423,6 +556,72 @@ mod tests{
             action:GraphAction::Matrix{rows:n,cols:1,generators:matrices.into_iter()
                 .map(|matrix|MatrixGeneratorV2{matrix,modulo:q}).collect()},
             start,expected_max_unique_states:None}
+    }
+    fn packed_shift_graph(modulus:u32,shifts:&[i64])->GraphDefinitionV2{
+        matrix_graph(modulus,3,shifts.iter().map(|&x|vec![1,0,x,0,0,0,0,0,1]).collect(),vec![0,0,1])
+    }
+    #[test]
+    fn packed_translation_return_words_resume_and_make_old_layers_discardable(){
+        let graph=packed_shift_graph(97,&[1,-2]);
+        let codec=crate::permutation_bitmap::PackedAffine::compile(&graph,"matrix").unwrap();
+        assert!(!graph.inverse_closed().unwrap());
+        let required=packed_preparation_bytes(&codec).unwrap();
+        let mut proof=ReturnVerifier::PackedPending;
+        assert_eq!(proof.prepare_packed(&codec,required-1,&||true),0);
+        assert!(proof.is_packed_pending());
+        assert_eq!(proof.prepare_packed(&codec,usize::MAX,&||false),0);
+        assert!(proof.is_packed_pending());
+        assert_eq!(proof.prepare_packed(&codec,required,&||true),required);
+        assert!(matches!(proof,ReturnVerifier::PackedTranslation(..)));
+        assert_eq!(proof.bound(),Some(96));
+        proof.refine(2,0,||true);assert_eq!(proof.bound(),Some(96));
+        proof.refine(2,usize::MAX,||true);assert_eq!(proof.bound(),Some(2));
+        assert_edges(&graph,2);
+        let exact=graph.exact_layers(97).unwrap();
+        // Compare every complete layer while retaining only possible
+        // predecessor ages, using the actual lossless packed key.
+        let mut history:std::collections::BTreeMap<Vec<u8>,u64>=std::collections::BTreeMap::new();
+        let mut frontier=vec![graph.start.clone()];
+        history.insert(codec.seed(),0);let mut retired=0;
+        for (d,want) in exact.into_iter().enumerate(){
+            let d=d as u64;
+            assert_eq!(frontier.iter().cloned().collect::<std::collections::BTreeSet<_>>(),
+                want.into_iter().collect::<std::collections::BTreeSet<_>>());
+            let before=history.len();history.retain(|_,age|*age>=d.saturating_sub(2));
+            retired+=before-history.len();
+            let mut next=Vec::new();
+            for state in &frontier{for j in 0..graph.generator_count(){
+                let y=graph.successor(state,j).unwrap();let key=codec.pack(&codec.coordinates.encode_digits(&y).unwrap()).unwrap();
+                if let std::collections::btree_map::Entry::Vacant(entry)=history.entry(key){
+                    entry.insert(d+1);next.push(y);
+                }
+            }}
+            frontier=next;
+        }
+        assert!(frontier.is_empty()&&retired>0);
+    }
+    #[test]
+    fn packed_general_affine_inverse_words_and_singular_refusal(){
+        let graph=matrix_graph(7,2,vec![vec![2,0,0,0]],vec![1,0]);
+        let codec=crate::permutation_bitmap::PackedAffine::compile(&graph,"matrix").unwrap();
+        let mut proof=ReturnVerifier::PackedPending;
+        assert!(proof.prepare_packed(&codec,usize::MAX,&||true)>0);
+        assert!(matches!(proof,ReturnVerifier::Packed(_)));
+        assert_eq!(proof.bound(),None);
+        proof.refine(2,usize::MAX,||true);assert_eq!(proof.bound(),Some(2));
+        assert_edges(&graph,2);
+        // The finite composite residue box uses the same exact operator
+        // product; no field-only inverse assumption.
+        let composite=matrix_graph(6,2,vec![vec![2,3,3,2]],vec![1,0]);
+        let codec=crate::permutation_bitmap::PackedAffine::compile(&composite,"matrix-residue").unwrap();
+        let mut proof=ReturnVerifier::PackedPending;
+        assert!(proof.prepare_packed(&codec,usize::MAX,&||true)>0);
+        assert_eq!(proof.bound(),Some(1));assert_edges(&composite,1);
+        let singular=matrix_graph(7,1,vec![vec![0]],vec![1]);
+        let codec=crate::permutation_bitmap::PackedAffine::compile(&singular,"matrix").unwrap();
+        let mut proof=ReturnVerifier::PackedPending;
+        assert_eq!(proof.prepare_packed(&codec,usize::MAX,&||true),0);
+        assert!(!proof.may_refine());assert_eq!(proof.bound(),None);
     }
     fn assert_edges(g:&GraphDefinitionV2,radius:u64){
         let layers=g.exact_layers(10000).unwrap();

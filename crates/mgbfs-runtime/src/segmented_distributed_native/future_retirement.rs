@@ -249,6 +249,7 @@ impl FutureHistory {
 }
 pub(super) struct ReturnHistory{
     verifier:crate::return_radius::ReturnVerifier,
+    packed_program_digest:Option<String>,
     proof_ns:u64,
     total_ns:u64,
     proof_attempts:u64,
@@ -260,21 +261,37 @@ pub(super) struct ReturnHistory{
     batch_upload_bytes:u64,
 }
 impl ReturnHistory{
-    pub(super) fn new(g:&GraphDefinitionV2,p:&Plan)->Option<Self>{
+    pub(super) fn new(g:&GraphDefinitionV2,p:&Plan,packed:Option<&crate::permutation_bitmap::PackedAffine>)->Option<Self>{
         let started=std::time::Instant::now();
         let elements=match &g.action{
             GraphAction::Permutation{degree,..}=>*degree,
             GraphAction::Matrix{rows,cols,..}=>rows.checked_mul(*cols)?,
         };
-        if elements!=p.elements || p.history_layers!=1 || p.resident_state.is_some(){return None;}
-        let host=usize::try_from(host_headroom()?.checked_div(u64::from(p.world))?).ok()?;
-        let verifier=crate::return_radius::ReturnVerifier::new(g,host)?;
+        if p.history_layers!=1{return None;}
+        let (verifier,packed_program_digest)=if let Some(codec)=packed{
+            let spec=p.resident_state.as_ref()?;
+            let digest=g.semantic_digest().ok()?.iter().map(|v|format!("{v:02x}")).collect::<String>();
+            if spec.codec!="affine-packed-v1"||p.state_bytes!=1||p.elements!=codec.key_bytes
+                ||spec.source_elements!=elements||codec.output_elements!=elements
+                ||spec.key_bytes!=codec.key_bytes||spec.program_digest!=codec.digest
+                ||p.generator_bytes<codec.generator_bytes().ok()?
+                ||codec.receipt["original_generators"]!=serde_json::json!(g.generator_names)
+                ||codec.receipt["source_graph_digest"].as_str()!=Some(digest.as_str()){return None;}
+            // No matrix solve or graph clone at startup. Preparation is
+            // bought only at the same actual hard extent pressure.
+            (crate::return_radius::ReturnVerifier::PackedPending,Some(codec.digest.clone()))
+        }else{
+            if elements!=p.elements||p.resident_state.is_some(){return None;}
+            let host=usize::try_from(host_headroom()?.checked_div(u64::from(p.world))?).ok()?;
+            (crate::return_radius::ReturnVerifier::new(g,host)?,None)
+        };
         let ns=elapsed_ns(started);
-        Some(Self{verifier,proof_ns:ns,total_ns:ns,proof_attempts:0,retired_pages:0,batch_removed_runs:0,
+        Some(Self{verifier,packed_program_digest,proof_ns:ns,total_ns:ns,proof_attempts:0,retired_pages:0,batch_removed_runs:0,
             batch_released_snapshot_bytes:0,batch_deferred_shards:0,batch_readback_bytes:0,batch_upload_bytes:0})
     }
     pub(super) fn diagnostics(&self)->serde_json::Value{
         serde_json::json!({"model":self.verifier.model(),"radius":self.verifier.bound(),
+            "packed_program_digest":self.packed_program_digest,
             "per_distinct_label_bounds":self.verifier.certificate_bounds(),
             "proof_attempts":self.proof_attempts,"compositions":self.verifier.compositions(),
             "proof_ns":self.proof_ns,"optional_total_ns":self.total_ns,"retired_pages":self.retired_pages,
@@ -421,13 +438,13 @@ impl SegmentedDistributedBfs {
 
     fn common_retirement_allowed(&self)->bool {
         self.depth!=0 && self.layout.banks==1
-            && self.bitmap.is_none() && self.pack4.is_none() && self.affine_packed.is_none()
+            && self.bitmap.is_none() && self.pack4.is_none()
             && self.nearest.is_none() && self.window.is_none() && self.ownership.is_none()
             && self.cold_history.is_none() && self.generation_staging.is_none()
             && !self.plan.parent_transport && !self.packet_resource
     }
     fn private_retirement_allowed(&self)->bool {
-        self.common_retirement_allowed() && self.strategy!=SegmentStrategy::Batch
+        self.common_retirement_allowed() && self.affine_packed.is_none() && self.strategy!=SegmentStrategy::Batch
             && self.hash_shards.iter().all(Option::is_none)
     }
     fn return_retirement_allowed(&self)->bool {
@@ -659,7 +676,16 @@ impl SegmentedDistributedBfs {
             let start=std::time::Instant::now();
             history.proof_attempts=history.proof_attempts.saturating_add(1);
             let retain=self.future_history.as_ref().is_some_and(|f|f.root_seed.is_some()&&!f.disabled);
-            history.verifier.refine_shared(target,host-metadata,retain,||boundary_stop()==0);
+            let mut budget=host-metadata;
+            if history.verifier.is_packed_pending(){
+                let codec=self.affine_packed.as_ref().ok_or("RETURN_PACKED_PROGRAM_MISSING")?;
+                if history.packed_program_digest.as_deref()!=Some(codec.host.digest.as_str()){
+                    return Err("RETURN_PACKED_PROGRAM_IDENTITY".into());
+                }
+                let used=history.verifier.prepare_packed(&codec.host,budget,&||boundary_stop()==0);
+                budget=budget.checked_sub(used).ok_or("RETURN_PACKED_HOST_BUDGET")?;
+            }
+            history.verifier.refine_shared(target,budget,retain,||boundary_stop()==0);
             history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(start));
         }
         if history.verifier.matrix_surjective(){
@@ -1114,5 +1140,44 @@ impl SegmentedDistributedBfs {
             &&cover.fixed_span()&&history.root_seed.is_some();
         history.catchup = hard_pressure;
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod packed_return_binding_tests{
+    use super::*;
+    #[test]
+    fn packed_age_history_binds_native_codec_and_never_accepts_unrelated_resident_state(){
+        use mgbfs_core::graph_definition::MatrixGeneratorV2;
+        let g=GraphDefinitionV2{schema:2,name:"packed age binding".into(),start:vec![0,0,1],
+            generator_names:vec!["forward".into(),"minus-two".into()],expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:3,cols:1,generators:vec![
+                MatrixGeneratorV2{matrix:vec![1,0,1,0,0,0,0,0,1],modulo:97},
+                MatrixGeneratorV2{matrix:vec![1,0,-2,0,0,0,0,0,1],modulo:97}]}};
+        let codec=crate::permutation_bitmap::PackedAffine::compile(&g,"matrix").unwrap();
+        let mut plan=Plan::with_storage_history(codec.key_bytes,1,1,128,32,2,codec.generator_bytes().unwrap(),1,1).unwrap();
+        plan.resident_state=Some(crate::generic_distributed_memory::ResidentStateSpec{
+            codec:"affine-packed-v1".into(),source_elements:codec.output_elements,
+            key_bytes:codec.key_bytes,program_digest:codec.digest.clone()});
+        let mut history=ReturnHistory::new(&g,&plan,Some(&codec)).unwrap();
+        assert!(history.verifier.is_packed_pending());
+        assert_eq!(history.packed_program_digest.as_deref(),Some(codec.digest.as_str()));
+        assert!(ReturnHistory::new(&g,&plan,None).is_none());
+        let mut wrong=plan.clone();wrong.resident_state.as_mut().unwrap().program_digest="a".repeat(64);
+        assert!(ReturnHistory::new(&g,&wrong,Some(&codec)).is_none());
+        let mut wrong_graph=g.clone();wrong_graph.start[0]=1;
+        assert!(ReturnHistory::new(&wrong_graph,&plan,Some(&codec)).is_none());
+        let mut relabel=g.clone();relabel.generator_names[0]="other".into();
+        assert!(ReturnHistory::new(&relabel,&plan,Some(&codec)).is_none());
+        let mut rolling=plan.clone();rolling.history_layers=3;
+        assert!(ReturnHistory::new(&g,&rolling,Some(&codec)).is_none());
+        assert!(history.verifier.prepare_packed(&codec,usize::MAX,&||true)>0);
+        history.verifier.refine_shared(2,usize::MAX,false,||true);
+        assert_eq!(history.verifier.bound(),Some(2));
+        let pages=[(1,PageScan{shard:0,segment:0,initialized:32,cursor:0,bytes:512}),
+                   (4,PageScan{shard:0,segment:1,initialized:32,cursor:0,bytes:512})];
+        let selected=super::super::future_retirement_plan::age_plan(&pages,&[],6,2,true).unwrap();
+        assert_eq!(selected.remove,vec![PageId(0,0)]);
+        assert_eq!(selected.rows,32);
     }
 }

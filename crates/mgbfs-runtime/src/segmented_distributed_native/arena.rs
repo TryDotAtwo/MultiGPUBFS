@@ -3548,15 +3548,15 @@ impl SegmentedDistributedBfs {
         let private_history = !save_all_states && !route_provenance &&
             matches!(roots, RootSpec::Single) &&
             layout.banks == 1 && bitmap.is_none() && pack4.is_none() &&
-            affine_packed.is_none() && cold_history.is_none() &&
+            cold_history.is_none() &&
             generation_staging.is_none() && !p.parent_transport &&
             std::env::var("MGBFS_SEGMENT_FULL_HISTORY").as_deref()!=Ok("1");
-        let future_history = if private_history && strategy!=SegmentStrategy::Batch {
+        let future_history = if private_history && affine_packed.is_none() && strategy!=SegmentStrategy::Batch {
             g.and_then(|graph| super::future_retirement::FutureHistory::new(graph,&p))
         } else {None};
         let return_history = if private_history && (strategy!=SegmentStrategy::Batch
             || super::future_retirement::batch_return_abi_ready()) {
-            g.and_then(|graph| super::future_retirement::ReturnHistory::new(graph,&p))
+            g.and_then(|graph| super::future_retirement::ReturnHistory::new(graph,&p,affine_packed.as_ref().map(|v|&v.host)))
         } else {None};
         let mut result = Self {
             nearest,

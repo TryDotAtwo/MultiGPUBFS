@@ -337,6 +337,25 @@ def execution_evidence(report, expected, *, archive=False):
         history=proof.get("rolling_history_proof")
         if history is not None and (not isinstance(history,str) or history not in _PACKED_ROLLING_PROOFS or rank.get("banks")!=3):
             return None
+        age=rank.get("return_radius_history")
+        if age is not None:
+            if not isinstance(age,dict) or archive or rank.get("banks")!=1:
+                return None
+            certificate=age.get("certificate")
+            retired,total=age.get("retired_rows"),age.get("all_time_distinct_rows")
+            if (not isinstance(certificate,dict) or
+                    certificate.get("model") not in ("positive-return-packed-affine-ring-v1",
+                                                      "positive-return-packed-translation-ring-v1") or
+                    certificate.get("packed_program_digest")!=expected["program_digest"] or
+                    type(retired) is not int or type(total) is not int or not 0<=retired<=total<1<<64):
+                return None
+            if retired:
+                radius=certificate.get("radius")
+                bounds=certificate.get("per_distinct_label_bounds")
+                if (type(radius) is not int or not 0<=radius<1<<64 or not isinstance(bounds,list) or not bounds
+                        or len(bounds)>len(expected["original_generators"])
+                        or any(type(x) is not int or not 0<=x<=radius for x in bounds) or max(bounds)!=radius):
+                    return None
         exercised |= proof["route_launches"] > 0
         # Pilot and full BFS have different launch counts. Bind only the
         # validated execution identity; retain counters in the original report.

@@ -21,8 +21,8 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--devices",default="0")
     p.add_argument("--worlds",default="1,2,3,5")
-    p.add_argument("--action",choices=("permutation","matrix","restricted-matrix"),default="permutation")
-    p.add_argument("--strategies",default="atomic,warp,batch")
+    p.add_argument("--action",choices=("permutation","matrix","restricted-matrix","packed-cyclic"),default="permutation")
+    p.add_argument("--strategies")
     p.add_argument("--seconds",type=float,default=180)
     p.add_argument("--output",type=Path)
     a=p.parse_args()
@@ -30,6 +30,10 @@ def main():
     capabilities=json.loads(subprocess.check_output([native,"key-info"],text=True))
     if not capabilities.get("segmented_return_radius_history_v1"):
         print("UNVERIFIED_RETURN_RADIUS_ABI");return 77
+    packed=a.action=="packed-cyclic"
+    strategies=a.strategies.split(",") if a.strategies else (["batch"] if packed else ["atomic","warp","batch"])
+    if packed and (strategies!=["batch"] or not capabilities.get("segmented_packed_affine_return_radius_v1")):
+        print("UNVERIFIED_PACKED_RETURN_ABI_OR_STRATEGY");return 77
     devices=list(map(int,a.devices.split(",")))
     worlds=[int(v) for v in a.worlds.split(",") if int(v)<=len(devices)]
     root=a.output or Path(tempfile.mkdtemp(prefix="return-radius-native-"))
@@ -55,17 +59,26 @@ def main():
     base=dict(os.environ,MGBFS_SEGMENT_ROWS=str(width),MGBFS_SEGMENT_LAYER_STATS="1")
     for key in ("MGBFS_SEGMENT_TEST_BYTES","MGBFS_SEGMENT_TEST_LIMIT","MGBFS_SEGMENT_FULL_HISTORY"):
         base.pop(key,None)
+    packed_proof=None
+    if packed:
+        from multigpubfs.affine_coordinates import compile_cyclic_phase_coordinates
+        from multigpubfs.affine_packed import certificate
+        coords=compile_cyclic_phase_coordinates(graph)
+        packed_proof=certificate(graph,coords)
+        base.update(MGBFS_SEGMENT_AFFINE_PACKED="cyclic",
+                    MGBFS_SEGMENT_AFFINE_PACKED_EXPECTED=packed_proof["program_digest"])
     evidence=[]
     def trial(label,world,strategy,env):
         path=root/label
         started=perf_counter()
+        transport={"transport":"compact"} if packed and world>1 else {}
         report=run_graph(graph,path,devices=devices[:world],shards=1,owner_lanes=1,
-            segment_rows=width,segment_strategy=strategy,memory_backend="segmented",
+            segment_rows=width,segment_strategy=strategy,memory_backend="segmented24" if packed else "segmented",
             autotune=False,queue_capacity=256,_batch=32,max_seconds=a.seconds,
-            executable=native,_native_env=env)
+            executable=native,_native_env=env,**transport)
         return path,report,perf_counter()-started
     for world in worlds:
-        for strategy in a.strategies.split(","):
+        for strategy in strategies:
             if strategy=="batch" and not capabilities.get("segmented_batch_return_radius_history_v1"):
                 print("UNVERIFIED_BATCH_RETURN_ABI");return 77
             name=f"{a.action}-w{world}-{strategy}"
@@ -124,6 +137,12 @@ def main():
                 if not any(r["certificate"]["model"]=="positive-return-matrix-module-v1"
                            and r["retired_rows"] for r in histories):
                     print("UNVERIFIED_RESTRICTED_RETURN_LIVE_ADMISSION",name);return 77
+            if packed:
+                from multigpubfs.affine_packed import execution_evidence
+                assert execution_evidence(report,packed_proof) is not None
+                assert all(r["certificate"]["packed_program_digest"]==packed_proof["program_digest"] for r in histories)
+                assert all(r["certificate"]["model"]=="positive-return-packed-translation-ring-v1"
+                           for r in histories if r["retired_rows"])
             if strategy=="batch":
                 assert sum(r["certificate"]["batch_removed_runs"] for r in histories)>0
                 assert sum(r["certificate"]["batch_readback_bytes"] for r in histories)>0

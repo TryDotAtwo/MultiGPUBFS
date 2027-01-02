@@ -20,7 +20,10 @@ fn reserve<T>(n:usize)->Result<Vec<T>,()> {
 /// Modular Gaussian elimination with unit pivots constructed by unimodular
 /// integer row combinations. Works without factoring the modulus, even
 /// when no entry in a column is individually a unit.
-fn inverse(map:&[Vec<u32>],modulus:u32)->Result<Option<Vec<Vec<u32>>>,()>{
+pub(super) fn inverse(map:&[Vec<u32>],modulus:u32)->Result<Option<Vec<Vec<u32>>>,()>{
+    inverse_with(map,modulus,&||true)
+}
+pub(super) fn inverse_with(map:&[Vec<u32>],modulus:u32,proceed:&impl Fn()->bool)->Result<Option<Vec<Vec<u32>>>,()>{
     let n=map.len();
     if modulus<2{return Err(());}
     if n==0{return Ok(Some(Vec::new()));}
@@ -34,10 +37,12 @@ fn inverse(map:&[Vec<u32>],modulus:u32)->Result<Option<Vec<Vec<u32>>>,()>{
         a[i*width+n+i]=1;
     }
     for col in 0..n {
+        if !proceed(){return Err(());}
         // The gcd of the remaining column and m must be one for an
         // invertible matrix. Pairwise Bezout transformations preserve
         // left invertibility and accumulate that gcd in the pivot.
         for r in col+1..n {
+            if !proceed(){return Err(());}
             let x=i128::from(a[col*width+col]);
             if egcd(x,m).0==1 {break;}
             let y=i128::from(a[r*width+col]);
@@ -57,6 +62,7 @@ fn inverse(map:&[Vec<u32>],modulus:u32)->Result<Option<Vec<Vec<u32>>>,()>{
             a[col*width+j]=(i128::from(a[col*width+j])*s).rem_euclid(m) as u32;
         }
         for r in 0..n {
+            if !proceed(){return Err(());}
             if r==col {continue;}
             let scale=i128::from(a[r*width+col]);
             if scale==0 {continue;}
