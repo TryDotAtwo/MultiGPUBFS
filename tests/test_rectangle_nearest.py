@@ -33,6 +33,7 @@ def _verify(moves,labels,eligible,d,best):
 def test_arbitrary_total_maps_exact_preimages_and_target_priority():
     rng=Random(1197)
     controls=0;dominated=0;expanded=0;accepted=0;refused=0
+    wins=losses=ties=mixed=0;pure_work=hybrid_work=0
     for _ in range(180):
         sizes=tuple(rng.randrange(2,6) for _ in range(rng.randrange(2,5)))
         rows=[tuple(range(s)) for s in sizes]
@@ -48,6 +49,13 @@ def test_arbitrary_total_maps_exact_preimages_and_target_priority():
             eligible.reverse()
             best,info=rectangle_nearest(rows,moves,labels,eligible,ProofStorage(None),work_guard=False)
             _verify(moves,labels,eligible,d,best);controls+=1
+            pure,pure_info=rectangle_nearest(rows,moves,labels,eligible,ProofStorage(None),
+                                            work_guard=False,bidirectional=False)
+            _verify(moves,labels,eligible,d,pure)
+            a,b=pure_info["rectangle_work"],info["rectangle_work"]
+            pure_work+=a;hybrid_work+=b
+            wins+=b<a;losses+=b>a;ties+=b==a
+            mixed+=info["rectangle_forward_layers"]>0
             dominated+=info["rectangle_dominated"]
             expanded+=info["rectangle_max_preimage_volume"]>1
             try:
@@ -57,8 +65,10 @@ def test_arbitrary_total_maps_exact_preimages_and_target_priority():
                 _verify(moves,labels,eligible,d,best);accepted+=1
     assert controls==360 and expanded>0 and dominated>0
     assert accepted+refused==controls and accepted>0 and refused>0
+    assert mixed>0 and wins>0
     print("rectangular controls",controls,"dominances",dominated,"compressed",expanded,
           "production accepted",accepted,"refused",refused)
+    print("paired hybrid",wins,losses,ties,"forward",mixed,"accounted work",pure_work,hybrid_work)
 
 
 def _prime_cycle_resets(primes):
@@ -96,9 +106,11 @@ def test_large_noncommuting_synchronized_physical_matrix(tmp_path):
     f=proof.evidence()
     assert f["rectangle_max_preimage_volume"]>=prod(p-4 for p in primes)
     assert f["rectangle_compression_observed"]
+    assert f["rectangle_forward_layers"]>0
     print("physical graph",prod(primes),"states; rectangle volume",f["rectangle_max_preimage_volume"],
           "nodes",f["rectangle_nodes"],"transitions",f["rectangle_transitions"],
-          "seconds",perf_counter()-started)
+          "forward",f["rectangle_forward_states"],f["rectangle_forward_transitions"],
+          "accounted",f["rectangle_work"],"seconds",perf_counter()-started)
     started=perf_counter()
     with open_session(gpus=1,output_root=tmp_path) as s:
         r=s.solve(g,targets=[t])
