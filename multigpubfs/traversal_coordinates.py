@@ -213,16 +213,19 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             graph, ProofStorage(check_schreier), maximum_elements=native.state_elements-1)
         if chart is not None and chart.graph.state_elements < native.state_elements:
             pending_schreier = (chart.graph, _SchreierProof(chart))
-    pending_finite=None
+    pending_finite=[]
     if (preset=="maxmemory" and deferred_projection is not None and graph.action_kind=="matrix"
             and pending_word is None and pending_schreier is None and native.state_elements>1
             and (deadline is None or monotonic()<deadline)):
-        from .finite_domain_coordinates import compile_finite_domain_graph
-        finite=compile_finite_domain_graph(graph,deadline=deadline)
-        if (finite is not None and finite.graph.digest()!=native.digest()
-                and finite.bits<64*native.state_elements):
-            pending_finite=(finite.graph,_FiniteDomainProof(finite))
-    if ((proof is None and pending_word is None and pending_schreier is None and pending_finite is None)
+        from .finite_domain_coordinates import compile_finite_domain_portfolio
+        finite=compile_finite_domain_portfolio(graph,deadline=deadline)
+        if finite is not None:
+            for chart in finite.charts:
+                if chart.graph.digest()==native.digest() or chart.bits>=64*native.state_elements:continue
+                receipt=_FiniteDomainProof(chart)
+                receipt.acquisition_attempts=finite.attempts
+                pending_finite.append((chart.graph,receipt))
+    if ((proof is None and pending_word is None and pending_schreier is None and not pending_finite)
             or deadline is not None and monotonic() >= deadline):
         return graph, None
     if output is not None:
@@ -246,19 +249,20 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             orbit_bounds.update(graph_digest=native.digest(),
                                 certified_reachable_states=pending_schreier[1]["reachable_states"])
 
-    elif pending_finite is not None:
+    elif pending_finite:
         # A box alone is not an orbit count. A matching independent
-        # lower certificate is an exact count in *either* chart.
-        deferred_projection.append(pending_finite)
-        count=pending_finite[1].get("reachable_states")
-        if orbit_bounds is not None and count is not None:
-            previous=orbit_bounds.get("certified_reachable_states",count)
-            if previous!=count:
-                raise RuntimeError("FINITE_DOMAIN_CONFLICTING_ORBIT_CERTIFICATES")
-            orbit_bounds.update(graph_digest=native.digest(),certified_reachable_states=count)
-            diameter=pending_finite[1].get("diameter_bound")
-            if diameter is not None:
-                orbit_bounds["certified_diameter_bound"]=min(diameter,orbit_bounds.get("certified_diameter_bound",diameter))
+        # lower certificate is an exact count in every exact chart.
+        deferred_projection.extend(pending_finite)
+        for _,receipt in pending_finite:
+            count=receipt.get("reachable_states")
+            if orbit_bounds is not None and count is not None:
+                previous=orbit_bounds.get("certified_reachable_states",count)
+                if previous!=count:
+                    raise RuntimeError("FINITE_DOMAIN_CONFLICTING_ORBIT_CERTIFICATES")
+                orbit_bounds.update(graph_digest=native.digest(),certified_reachable_states=count)
+                diameter=receipt.get("diameter_bound")
+                if diameter is not None:
+                    orbit_bounds["certified_diameter_bound"]=min(diameter,orbit_bounds.get("certified_diameter_bound",diameter))
 
     # Smaller vectors alone do not justify changing the balanced GPU plan.
     if preset == "balanced" and isinstance(proof, _OrbitProof):

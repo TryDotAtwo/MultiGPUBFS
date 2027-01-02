@@ -273,7 +273,8 @@ def _free_span(q, origin, names, moves, biases, n, m, variable_count, budget):
     return MatrixResidueSpan(q, origin, tuple(names), tuple(pivots), tuple(basis), maps, offsets, q**r)
 
 
-def compile_matrix_residue(graph, *, deadline=None, check=None, span=False, packed=False, maximum_work=None):
+def compile_matrix_residue(graph, *, deadline=None, check=None, span=False, packed=False,
+                           packed_extended=False, maximum_work=None):
     """Return a checked native-sized coordinate plan or None for unsupported inputs.
 
     Work or deadline exhaustion raises AffineBudgetExceeded before publishing
@@ -282,7 +283,8 @@ def compile_matrix_residue(graph, *, deadline=None, check=None, span=False, pack
     """
     budget = _Budget(maximum_work, deadline, check)
     budget.charge()
-    if not isinstance(graph, GraphDefinition) or not 1 <= graph.state_elements <= 64:
+    extended=bool(packed and packed_extended and not span)
+    if not isinstance(graph, GraphDefinition) or not 1 <= graph.state_elements <= (256 if extended else 64):
         return None
     # Read the validated action in place. GraphDefinition.action deep-copies
     # every generator before even the first budget check. No reference to the
@@ -295,12 +297,13 @@ def compile_matrix_residue(graph, *, deadline=None, check=None, span=False, pack
     origin = tuple(graph.start)
     if not 2 <= q < 1 << 31 or any(not 0 <= v < q for v in origin):
         return None
-    for divisor in range(2, isqrt(q) + 1):
-        budget.charge()
-        if q % divisor == 0:
-            break
-    else:
-        return None
+    if not extended:
+        for divisor in range(2, isqrt(q) + 1):
+            budget.charge()
+            if q % divisor == 0:
+                break
+        else:
+            return None
 
     n, m = action["rows"], action["cols"]
     width = n * m
@@ -319,7 +322,7 @@ def compile_matrix_residue(graph, *, deadline=None, check=None, span=False, pack
             row = matrix[i*n:(i+1)*n]
             # Prove the actual wrap_i64 dot product cannot overflow on any
             # canonical input before doing reduction in Z/qZ.
-            if sum(map(abs, row)) * (q - 1) > I64_MAX:
+            if not (extended and q&(q-1)==0) and sum(map(abs, row)) * (q - 1) > I64_MAX:
                 return None
             for k, a in enumerate(row):
                 if a % q:
@@ -350,8 +353,12 @@ def compile_matrix_residue(graph, *, deadline=None, check=None, span=False, pack
     domain = q**r
     # Native AffineRank stores the size itself in u64. Its tagged transition
     # program has four header words and one bias and square map per label.
-    if (not packed and (r >= 64 or domain >= 1 << 64)) or 4 + len(moves) * r * (r + 1) > 8192:
+    if (not packed and (r >= 64 or domain >= 1 << 64)) or (not extended and
+            4 + len(moves) * r * (r + 1) > 8192):
         return None
+    if extended:
+        from .affine_coordinates import _check_map_storage
+        _check_map_storage(r,len(moves),budget)
     budget.charge(width * r + len(moves) * (1 + r + r*r))
     basis = tuple(tuple(int(j == pos) for j in range(width)) for pos in pivots)
     linear, biases = [], []

@@ -283,7 +283,7 @@ impl PackedAffine {
     fn compile_layout(graph:&GraphDefinitionV2, adapter:&str, reduce:bool,sparse_requested:bool,
         headroom:impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
         let coordinates = if adapter == "matrix-residue" {
-            AffineCoordinates::residue_coordinates(graph, false)?
+            AffineCoordinates::residue_coordinates(graph, false, true)?
         } else {
             AffineCoordinates::compile(graph, adapter)?
         };
@@ -646,6 +646,35 @@ mod tests {
         let mut bad=codec.seed();*bad.last_mut().unwrap()|=128;
         assert!(codec.unpack(&bad).is_err());
     }
+    #[test]
+    fn rooted_packed_box_accepts_wide_prime_and_word_divisor_without_span() {
+        let n=71usize;
+        for q in [2u32,3,4,5] {
+            let mut matrix=vec![0i64;n*n];
+            for i in 0..n-1 {
+                matrix[i*n+i]=if q.is_power_of_two(){i64::MAX}else{-1};
+                matrix[i*n+n-1]=1;
+            }
+            matrix[n*n-1]=1;
+            let graph=GraphDefinitionV2{schema:2,name:"rooted packed box".into(),
+                start:(0..n).map(|i|i64::from(i==n-1)).collect(),
+                generator_names:vec!["map".into()],expected_max_unique_states:None,
+                action:GraphAction::Matrix{rows:n as u32,cols:1,
+                    generators:vec![MatrixGeneratorV2{matrix,modulo:q}]}};
+            assert!(AffineCoordinates::residue_coordinates(&graph,false,false).is_err());
+            let codec=PackedAffine::compile(&graph,"matrix-residue").unwrap();
+            assert_eq!((codec.coordinates.basis.len(),codec.coordinates.prime),(n-1,q));
+            assert_eq!(codec.receipt["full_reachable_orbit_certified"],false);
+            for k in 0..q {
+                let digits=(0..n-1).map(|i|(i as u32+k)%q).collect::<Vec<_>>();
+                let key=codec.pack(&digits).unwrap();
+                let physical=program_decode(&codec,&key);
+                let child=program_step(&codec,0,&key);
+                assert_eq!(program_decode(&codec,&child),graph.successor(&physical,0).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn affine_word_module_lowering_matches_native_residue_program() {
         use std::collections::BTreeSet;

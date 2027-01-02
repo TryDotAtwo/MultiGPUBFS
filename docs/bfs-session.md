@@ -1852,3 +1852,16 @@ python -m scripts.benchmark_segmented_presets --n 12 --devices 0,1 \
 `--pressure-mib` keeps an initialized CUDA allocation on each selected GPU throughout both legs. `--segment-budget-bytes` caps only the segmented storage. Full S13 and depths 34вЂ“44 have separate verdicts. Use `--max-depth 44` for the fixed heavy window only. The benchmark writes native rank receipts and checks exact terminal state sets on exhausted runs. The benchmark exercises explicitly selected recipes. Its verdicts do not change public preset selection.
 
 `python -m scripts.benchmark_path_lineage_pressure --help` lists the window pressure test. It uses adjacent swaps and a strictly increasing counter. Its independent oracle checks the CSR byte range and the exact route output. The acceptance requires the committed CSR to be at least twice the declared rank 0 RSS budget and the measured rank 0 peak bound to stay within that budget. Run the script through `multigpubfs cluster` to exercise native reads from owner ranks. Put the lineage directory on the GPU host's scratch disk.
+
+For packed HASH, workers advertising
+`segmented_affine_packed_rooted_box_v1` may additionally compile the
+rooted independent coordinate box of any uniform canonical modulus,
+including prime moduli, up to the existing packed physical dimension and
+digit ABI. This is a closed box, not a claim of a full reachable orbit.
+The tagged Dense program limit is unchanged for Dense; packed admission
+uses the negotiated packed program limit and live host/device checks.
+When a finite-domain projection offers several independently certified
+charts, the capacity comparison retains actual per-rank geometry for
+each acquired chart and the shared baseline. It does not equate a lower
+key bit count with a measured speed improvement. Unacquired proofs and
+the broader native catalog remain explicitly deferred.

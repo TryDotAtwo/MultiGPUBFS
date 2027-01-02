@@ -434,7 +434,13 @@ def _lower_field_polynomial(graph,domains,program,prime,storage,work):
     return plan
 
 
-def _compile(graph,deadline=None,supplied=None):
+@dataclass(frozen=True)
+class FiniteDomainPortfolio:
+    charts:tuple
+    attempts:tuple
+
+
+def _compile(graph,deadline=None,supplied=None,*,portfolio=False):
     if graph.action_kind!="matrix":return None
     def check():
         if deadline is not None and monotonic()>=deadline:raise ProofUnavailable("FINITE_DOMAIN_DEADLINE")
@@ -446,7 +452,7 @@ def _compile(graph,deadline=None,supplied=None):
         supplied.get("domains") if supplied is not None else None)
     # Either lowering is bounded by the same actual root expansion. The
     # product tables have already been computed; never re-enumerate them.
-    choices=[]
+    choices=[];attempts=[]
     requested=supplied.get("mode") if supplied is not None else None
     for mode in ("index","binary-function","binary-polynomial","field-polynomial"):
         if requested is not None and mode!=requested:continue
@@ -460,23 +466,33 @@ def _compile(graph,deadline=None,supplied=None):
                 from .finite_domain_polynomial import compile_field_polynomial_program
                 prime=_smallest_prime(max(map(len,domains)),lease)
                 program=compile_field_polynomial_program(domains,rules,tables,by_target,lease,graph.generator_count,prime)
-                if program is None:continue
+                if program is None:
+                    attempts.append(dict(mode=mode,status="NO_CERTIFICATE"));continue
                 plan=_lower_field_polynomial(graph,domains,program,prime,storage,work)
             else:
                 program=_index_program(domains,rules,tables,lease) if mode=="index" else _binary_program(domains,rules,tables,by_target,lease)
-                if program is None:continue
+                if program is None:
+                    attempts.append(dict(mode=mode,status="NO_CERTIFICATE"));continue
                 plan=_lower(graph,domains,program,storage,work)
-            if plan is not None:choices.append(plan)
+            if plan is not None:
+                choices.append(plan);attempts.append(dict(mode=mode,status="CERTIFIED",bits=plan.bits))
+            else:attempts.append(dict(mode=mode,status="NO_CERTIFICATE"))
             # Exact injectivity on the full box gives this information lower
             # bound. When index reaches it, no binary chart has a smaller
             # complete-domain bit count. Avoid an unnecessary second proof.
-            if requested is None and plan is not None and plan.bits==(plan.hull_size-1).bit_length():break
-        except ProofUnavailable:continue
+            if requested is None and plan is not None and plan.bits==(plan.hull_size-1).bit_length():
+                # This ends the bit-width acquisition, not a proof of
+                # native capacity/throughput dominance. Later modes have
+                # not been acquired.
+                break
+        except ProofUnavailable:
+            attempts.append(dict(mode=mode,status="PROOF_DEFERRED"));continue
     if not choices:return None
     selected=min(choices,key=lambda p:(p.bits,p.graph.state_elements))
     # A box alone establishes only an upper bound. Independently controllable
     # coordinates and joint surjective assignments can certify the lower.
     # Historical receipts must retain their original proof semantics.
+    control=None
     if ((supplied is None and selected.lower_bound<selected.hull_size)
             or (supplied is not None and "control" in supplied)):
         from .finite_domain_control import certify_control
@@ -484,11 +500,27 @@ def _compile(graph,deadline=None,supplied=None):
                                 _Lease(work,entries+graph.state_elements,storage),graph.generator_count)
         if control is not None and control["lower_bound"]>selected.lower_bound:
             selected=replace(selected,control_certificate=control)
-    return selected
+    if not portfolio:return selected
+    # Every acquired exact chart is an executable offer. Reuse the one
+    # physical controllability certificate; no recomputation per mode.
+    offered={}
+    for plan in sorted(choices,key=lambda p:(p.bits,p.graph.state_elements)):
+        if control is not None and control["lower_bound"]>plan.lower_bound:
+            plan=replace(plan,control_certificate=control)
+        offered.setdefault(plan.graph.digest(),plan)
+    seen={r["mode"] for r in attempts}
+    for mode in ("index","binary-function","binary-polynomial","field-polynomial"):
+        if mode not in seen:attempts.append(dict(mode=mode,status="UNACQUIRED_AFTER_BIT_FLOOR"))
+    return FiniteDomainPortfolio(tuple(offered.values()),tuple(attempts))
 
 
 def compile_finite_domain_graph(graph,*,deadline=None):
     try:return _compile(graph,deadline)
+    except (ProofUnavailable,MemoryError):return None
+
+
+def compile_finite_domain_portfolio(graph,*,deadline=None):
+    try:return _compile(graph,deadline,portfolio=True)
     except (ProofUnavailable,MemoryError):return None
 
 

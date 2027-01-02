@@ -360,7 +360,7 @@ impl AffineRank {
         }
         if matches!(adapter, "matrix-residue" | "matrix-residue-span") {
             let coordinates =
-                AffineCoordinates::residue_coordinates(graph, adapter == "matrix-residue-span")?;
+                AffineCoordinates::residue_coordinates(graph, adapter == "matrix-residue-span", false)?;
             return Self::from_coordinates(coordinates);
         }
         Self::from_coordinates(AffineCoordinates::compile(graph, adapter)?)
@@ -383,7 +383,7 @@ impl AffineRank {
 impl AffineCoordinates {
     /// A closed box or free submodule over Z/qZ. Dense direct push and packed hash
     /// call this constructor. Never send a composite modulus to field reduction.
-    fn residue_coordinates(graph: &GraphDefinitionV2, span: bool) -> Result<Self, &'static str> {
+    fn residue_coordinates(graph: &GraphDefinitionV2, span: bool, packed_extended: bool) -> Result<Self, &'static str> {
         let GraphAction::Matrix {
             rows,
             cols,
@@ -394,7 +394,9 @@ impl AffineCoordinates {
         };
         let (rows, cols) = (*rows as usize, *cols as usize);
         let width = graph.start.len();
-        if !(1..=64).contains(&width)
+        let extended = packed_extended && !span;
+        let width_limit=if extended { MAX_WIDTH } else { 64 };
+        if !(1..=width_limit).contains(&width)
             || rows.checked_mul(cols) != Some(width)
             || generators.is_empty()
             || generators.len() != graph.generator_names.len()
@@ -403,7 +405,7 @@ impl AffineCoordinates {
         }
         let q = generators[0].modulo;
         if !(2..(1 << 31)).contains(&q)
-            || is_prime(q)
+            || (!extended && is_prime(q))
             || generators.iter().any(|g| g.modulo != q)
             || graph.start.iter().any(|&v| v < 0 || v >= i64::from(q))
         {
@@ -416,12 +418,13 @@ impl AffineCoordinates {
                 .ok_or("BITMAP_AFFINE_COMPILE_WORK_LIMIT")?,
         )?;
         let origin: Vec<_> = graph.start.iter().map(|&v| v as u32).collect();
-        let mut dependents = [0u64; 64];
-        let mut variable = 0u64;
+        let mut dependents = vec![vec![false;width];width];
+        let mut variable = vec![false;width];
         let mut biases = Vec::with_capacity(generators.len());
         for g in generators {
             if g.matrix.len() != rows * rows
-                || g.matrix.chunks_exact(rows).any(|row| row_may_wrap(row, q))
+                || (!(extended && q.is_power_of_two()) &&
+                    g.matrix.chunks_exact(rows).any(|row| row_may_wrap(row, q)))
             {
                 return Err("BITMAP_AFFINE_MATRIX_WRAP_PROOF");
             }
@@ -432,12 +435,12 @@ impl AffineCoordinates {
                     let src = k * cols + dst % cols;
                     let a = g.matrix[(dst / cols) * rows + k].rem_euclid(i64::from(q)) as u32;
                     if a != 0 {
-                        dependents[src] |= 1u64 << dst;
+                        dependents[src][dst] = true;
                         image = addmul(image, a, origin[src], q);
                     }
                 }
                 if image != origin[dst] {
-                    variable |= 1u64 << dst;
+                    variable[dst] = true;
                 }
                 bias.push((image + q - origin[dst]) % q);
             }
@@ -446,12 +449,14 @@ impl AffineCoordinates {
         // For an omitted destination every seed displacement vanishes and
         // every coefficient from a variable source is zero modulo q. Hence
         // that coordinate remains exactly at its original value for all words.
-        let mut pending = variable;
-        while pending != 0 {
-            let src = pending.trailing_zeros() as usize;
-            pending &= pending - 1;
-            pending |= dependents[src] & !variable;
-            variable |= dependents[src];
+        let mut pending:VecDeque<_>=(0..width).filter(|&i|variable[i]).collect();
+        while let Some(src)=pending.pop_front() {
+            for (dst,&reads) in dependents[src].iter().enumerate() {
+                if reads && !variable[dst] {
+                    variable[dst]=true;
+                    pending.push_back(dst);
+                }
+            }
         }
         // The closed box itself need not fit a scalar rank or program. Its
         // smaller invariant submodule has independent ABI and size checks.
@@ -461,16 +466,28 @@ impl AffineCoordinates {
                 cols,
                 origin,
                 biases,
-                variable.count_ones() as usize,
+                variable.iter().filter(|&&v|v).count(),
                 &mut budget,
             );
         }
         let pivot_columns: Vec<_> = (0..width)
-            .filter(|&i| variable & (1u64 << i) != 0)
+            .filter(|&i| variable[i])
             .collect();
         let r = pivot_columns.len();
-        if generators.len() * r * (r + 1) + 4 > MAX_PROGRAM {
+        if !extended && generators.len() * r * (r + 1) + 4 > MAX_PROGRAM {
             return Err("BITMAP_MATRIX_RESIDUE_PROGRAM_LIMIT");
+        }
+        let map_bytes=map_entries(r,generators.len())?
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or("BITMAP_AFFINE_DIMENSION_LIMIT")?;
+        if extended && map_bytes>MAX_PROGRAM*std::mem::size_of::<u64>() {
+            #[cfg(target_os="linux")]
+            let available=crate::future_host_memory::live_headroom();
+            #[cfg(not(target_os="linux"))]
+            let available=None::<u64>;
+            if available.is_some_and(|n|map_bytes as u128>u128::from(n)) {
+                return Err("AFFINE_PACKED_PROGRAM_HOST_MEMORY");
+            }
         }
         budget.charge(r * width + generators.len() * r * (r + 1))?;
         let basis = pivot_columns
@@ -485,28 +502,27 @@ impl AffineCoordinates {
             .iter()
             .map(|bias| pivot_columns.iter().map(|&i| bias[i]).collect())
             .collect();
-        let move_linear = generators
-            .iter()
-            .map(|g| {
-                pivot_columns
-                    .iter()
-                    .map(|&dst| {
-                        pivot_columns
-                            .iter()
-                            .map(|&src| {
-                                if src % cols == dst % cols {
-                                    g.matrix[dst / cols * rows + src / cols]
-                                        .rem_euclid(i64::from(q))
-                                        as u32
-                                } else {
-                                    0
-                                }
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect();
+        // The source already carries the same physical matrix dimensions.
+        // Reserve every new dense host row fallibly; larger native program
+        // allocations still undergo the existing explicit live headroom
+        // requirement in PackedAffine.
+        let mut move_linear=Vec::new();
+        move_linear.try_reserve_exact(generators.len()).map_err(|_|"AFFINE_PACKED_PROGRAM_HOST_MEMORY")?;
+        for g in generators {
+            let mut map=Vec::new();
+            map.try_reserve_exact(r).map_err(|_|"AFFINE_PACKED_PROGRAM_HOST_MEMORY")?;
+            for &dst in &pivot_columns {
+                let mut row=Vec::new();
+                row.try_reserve_exact(r).map_err(|_|"AFFINE_PACKED_PROGRAM_HOST_MEMORY")?;
+                for &src in &pivot_columns {
+                    row.push(if src%cols==dst%cols {
+                        g.matrix[dst/cols*rows+src/cols].rem_euclid(i64::from(q)) as u32
+                    }else{0});
+                }
+                map.push(row);
+            }
+            move_linear.push(map);
+        }
         Ok(Self {
             prime: q,
             origin,

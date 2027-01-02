@@ -1681,17 +1681,35 @@ class BfsSession:
 
             def choose_projection(inventory, capabilities, env, cutoff, *, topology=None,native_plan_query=None):
                 nonlocal graph, coordinates, output, release_publication_reserve
-                from .traversal_coordinates import capacity_projection
+                from .traversal_coordinates import capacity_projection,_FiniteDomainProof
 
                 started_projection=time.perf_counter()
                 diagnostic={"scope":"coordinates","stage":"live_projection"}
-                accepted=capacity_projection(deferred_projection[0], inventory, capabilities, env,
-                                       cutoff, save_all_states, topology=topology,
-                                       baseline=graph, preset=preset, diagnostics=diagnostic,native_plan_query=native_plan_query)
+                chosen=None
+                if (len(deferred_projection)>1 and all(isinstance(p,_FiniteDomainProof) for _,p in deferred_projection)
+                        and inventory and not save_all_states and preset=="maxmemory" and native_plan_query is not None
+                        and not any(k.startswith("MGBFS_DENSE_") for k in env)):
+                    from .finite_domain_projection import compare_finite_domain_portfolio
+                    comparison=compare_finite_domain_portfolio(graph,
+                        tuple((candidate,p.plan) for candidate,p in deferred_projection),
+                        inventory,capabilities,env,cutoff,topology,native_plan_query)
+                    diagnostic.update(outcome=comparison["status"],reason=comparison["reason"],
+                        comparison=comparison,acquisition=list(getattr(deferred_projection[0][1],"acquisition_attempts",())))
+                    if comparison["status"]=="CANDIDATE":
+                        chosen=next((c for c in deferred_projection if c[0].digest()==comparison["selected_chart_digest"]),None)
+                        if chosen is None:raise RuntimeError("FINITE_DOMAIN_PORTFOLIO_SELECTED_UNKNOWN")
+                else:
+                    accepted=capacity_projection(deferred_projection[0], inventory, capabilities, env,
+                                           cutoff, save_all_states, topology=topology,
+                                           baseline=graph, preset=preset, diagnostics=diagnostic,native_plan_query=native_plan_query)
+                    if accepted:chosen=deferred_projection[0]
+                    if len(deferred_projection)>1:diagnostic["other_offers"]="DEFERRED_INCOMPATIBLE_PORTFOLIO"
+                    if isinstance(deferred_projection[0][1],_FiniteDomainProof):
+                        diagnostic["acquisition"]=list(getattr(deferred_projection[0][1],"acquisition_attempts",()))
                 diagnostic["seconds"]=time.perf_counter()-started_projection
                 structural_attempts.append(diagnostic)
-                if accepted:
-                    graph, coordinates = deferred_projection[0]
+                if chosen is not None:
+                    graph, coordinates = chosen
                     orbit_bounds["graph_digest"] = graph.digest()
                     output, release_publication_reserve = select_output(graph, coordinates)
                     if proof_scope is not None:

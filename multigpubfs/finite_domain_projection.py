@@ -3,15 +3,25 @@ from time import monotonic
 
 
 def compare_finite_domain_projection(baseline,native,chart,inventory,capabilities,env,deadline,topology,query):
-    from .memory_admission import (automatic_coordinate_arms,automatic_dense,
+    return compare_finite_domain_portfolio(baseline,((native,chart),),inventory,capabilities,env,deadline,topology,query)
+
+
+def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,deadline,topology,query):
+    from .memory_admission import (automatic_coordinate_arms,automatic_dense,automatic_packed_affine_hash,
         bounded_hash_available,TraversalMemory,TraversalArm)
     from .packed_projection_admission import _plan_geometry
     world=len(inventory);start=monotonic();prior=[];new=[];slowest=0
     common=dict(compact_allowed=world>1,save_all_states=False)
-    upper=chart.hull_size
+    if not charts:raise ValueError("FINITE_DOMAIN_EMPTY_PORTFOLIO")
+    upper=charts[0][1].hull_size
+    binding=charts[0][1].source_digest
+    if any(chart.source_digest!=binding or chart.hull_size!=upper or graph.digest()!=chart.graph.digest()
+           for graph,chart in charts):raise ValueError("FINITE_DOMAIN_PORTFOLIO_BINDING")
+    lower=max(chart.lower_bound for _,chart in charts)
+    attempts=[]
     def done(status,reason,**extra):
-        return dict(status=status,reason=reason,baseline=prior,candidate=new,
-                    bounded_box_states=upper if upper<1<<64 else None,reachable_lower_bound=chart.lower_bound,
+        return dict(status=status,reason=reason,baseline=prior,candidate=new,portfolio=attempts,
+                    bounded_box_states=upper if upper<1<<64 else None,reachable_lower_bound=lower,
                     seconds=monotonic()-start,**extra)
     if not bounded_hash_available(capabilities,env) or (world>1 and capabilities.get("segmented_packet_transport_v1") is not True):
         return done("RETAINED_BASELINE","FINITE_DOMAIN_HASH_ABI_UNAVAILABLE")
@@ -62,7 +72,7 @@ def compare_finite_domain_projection(baseline,native,chart,inventory,capabilitie
     # Do not exclude an existing admissible Dense representation merely by
     # making a raw-vs-packed contrast. A complete matching comparison with
     # it is a separate decision.
-    if chart.lower_bound<1<<64:
+    if lower<1<<64:
         base_dense,base_rank=automatic_dense(baseline,capabilities,env,{},lambda:inventory,
             rank_nodes=topology[1] if topology else None,**common)
         if base_dense is not None and base_rank is not None:
@@ -83,20 +93,66 @@ def compare_finite_domain_projection(baseline,native,chart,inventory,capabilitie
         if evidence is None:return done("UNVERIFIED","FINITE_DOMAIN_BASELINE_NATIVE_UNVERIFIED")
         if all(v["capacity"]>=upper for v in evidence["geometry"]["ranks"]):
             return done("RETAINED_BASELINE","FINITE_DOMAIN_BASELINE_ADMITS_ENTIRE_PROVED_BOX")
-    candidate_arms,candidate_diag=arms(native)
     # A smaller layout is an offer. Require one actual candidate to beat
     # every admitted comparable baseline on worst-rank capacity, no claims
     # about uniform ownership, graph orbit equality to the box or speed.
-    for arm in (*candidate_arms[1:],raw):
-        evidence=examine(native,arm,new)
-        if evidence is None:continue
-        geo=evidence["geometry"];caps=[min(upper,v["capacity"]) for v in geo["ranks"]]
-        success=True
-        for old in prior:
-            b=old["geometry"];old_caps=[min(upper,v["capacity"]) for v in b["ranks"]]
-            if (geo["owner_cuts"]!=b["owner_cuts"] or [(v["history_layers"],v["table_layout"]) for v in geo["ranks"]]!=[(v["history_layers"],v["table_layout"]) for v in b["ranks"]]
-                    or any(x<y for x,y in zip(caps,old_caps)) or min(caps)<=min(old_caps)):
-                success=False;break
-        if success:return done("CANDIDATE","FINITE_DOMAIN_MATCHED_NATIVE_CAPACITY_GAIN",selected=evidence["candidate"],
-                               effective_minimum_rank_capacity=min(caps),speed_status="UNVERIFIED")
+    from .affine_packed import PACKED_ROOTED_BOX_ABI
+    winner=None;winner_score=None
+    for native,chart in charts:
+        if deadline is not None and monotonic()>=deadline:
+            attempts.append(dict(mode=chart.mode,graph_digest=native.digest(),status="DEFERRED_DEADLINE"))
+            continue
+        checked=[];diagnostics={}
+        def offer(arm):
+            nonlocal winner,winner_score
+            evidence=examine(native,arm,new)
+            if evidence is None:return False
+            evidence["chart_mode"]=chart.mode;evidence["chart_digest"]=native.digest()
+            checked.append(evidence["candidate"])
+            geo=evidence["geometry"];caps=[min(upper,v["capacity"]) for v in geo["ranks"]]
+            for old in prior:
+                b=old["geometry"];old_caps=[min(upper,v["capacity"]) for v in b["ranks"]]
+                if (geo["owner_cuts"]!=b["owner_cuts"] or
+                    [(v["history_layers"],v["table_layout"]) for v in geo["ranks"]]!=
+                    [(v["history_layers"],v["table_layout"]) for v in b["ranks"]] or
+                    any(x<y for x,y in zip(caps,old_caps)) or min(caps)<=min(old_caps)):
+                    return False
+            # Maximize sorted rank capacities lexicographically: robust
+            # worst-rank capacity, then the next possible bottleneck.
+            # For identical capacities prefer lower actual allocation.
+            score=(tuple(sorted(caps)),-max(v["device_bytes"] for v in geo["ranks"]),
+                   -sum(v["device_bytes"] for v in geo["ranks"]))
+            if winner_score is None or score>winner_score:
+                winner_score=score;winner=(native,chart,evidence,min(caps))
+            return True
+        direct_gain=False
+        if capabilities.get(PACKED_ROOTED_BOX_ABI) is True:
+            direct=automatic_packed_affine_hash(native,"maxmemory",capabilities,env,{},lambda:inventory,
+                adapter="matrix-residue",deadline=deadline,diagnostics=diagnostics,
+                compact_allowed=world>1,save_all_states=False)
+            if direct is not None:
+                for arm in (direct,*direct.alternatives):
+                    direct_gain=offer(arm) or direct_gain
+        if direct_gain:
+            # This is a live capacity offer, not an exclusion of
+            # smaller affine hulls. The chosen worker graph still enters
+            # the ordinary native portfolio; avoid reacquiring those
+            # expensive proofs here merely to rediscover admission.
+            attempts.append(dict(mode=chart.mode,graph_digest=native.digest(),status="CANDIDATE",
+                checked=checked,rooted_box=diagnostics,broader_catalog="DEFERRED_TO_NATIVE_SELECTION"))
+            continue
+        candidate_arms,candidate_diag=arms(native)
+        gain=False
+        for arm in (*candidate_arms[1:],raw):
+            name=arm.recipe.candidate if arm.recipe else "raw"
+            if name in checked:continue
+            gain=offer(arm) or gain
+        attempts.append(dict(mode=chart.mode,graph_digest=native.digest(),
+            status="CANDIDATE" if gain else "NO_VERIFIED_GAIN",checked=checked,
+            rooted_box=diagnostics,catalog=candidate_diag))
+    if winner is not None:
+        native,chart,evidence,capacity=winner
+        return done("CANDIDATE","FINITE_DOMAIN_MATCHED_NATIVE_CAPACITY_GAIN",selected=evidence["candidate"],
+                    selected_chart_digest=native.digest(),selected_chart_mode=chart.mode,
+                    effective_minimum_rank_capacity=capacity,speed_status="UNVERIFIED")
     return done("RETAINED_BASELINE","FINITE_DOMAIN_NO_VERIFIED_CAPACITY_GAIN")

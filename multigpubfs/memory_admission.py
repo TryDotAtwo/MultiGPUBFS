@@ -14,7 +14,7 @@ from .host_memory import (
 )
 from .affine_packed import (
     PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI, PACKED_AFFINE_ARCHIVE_ABI,
-    PACKED_AFFINE_STRUCTURAL_ABI, PACKED_RESIDUE_ABI,
+    PACKED_AFFINE_STRUCTURAL_ABI, PACKED_RESIDUE_ABI, PACKED_ROOTED_BOX_ABI,
     PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV, PACKED_SPARSE_ROWS_ENV, PackedAffineHashRecipe,
 )
 
@@ -2286,8 +2286,20 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         if adapter == "matrix-residue":
             # Packed keys need no scalar rank. Ignore cached dense u64 refusals.
             from .matrix_residue import compile_matrix_residue
-            coordinates = compile_matrix_residue(
-                graph, deadline=deadline, packed=True, maximum_work=_legacy_compile_limit(adapter, capabilities))
+            from .affine_semantic_cache import active_scope
+            scope=active_scope()
+            extended=capabilities.get(PACKED_ROOTED_BOX_ABI) is True
+            key=scope.key(graph,"matrix-residue-packed-extended" if extended else "matrix-residue-packed",
+                          capabilities) if scope is not None else None
+            if key is not None and key in scope.values:
+                coordinates,_=scope.values[key]
+            else:
+                coordinates = compile_matrix_residue(
+                    graph, deadline=deadline, packed=True,packed_extended=extended,
+                    maximum_work=_legacy_compile_limit(adapter, capabilities))
+                if (key is not None and coordinates is not None and
+                        (deadline is None or monotonic()<deadline)):
+                    scope.values[key]=(coordinates,None)
             bridge = None
         else:
             coordinates, bridge = _compile_affine_semantics(graph, adapter, capabilities, env, deadline, semantic_cache)

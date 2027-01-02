@@ -14,6 +14,7 @@ PACKED_SPARSE_ROWS_ENV = "MGBFS_SEGMENT_AFFINE_SPARSE_ROWS"
 PACKED_SPARSE_ROWS_ABI = "segmented_affine_packed_sparse_rows_v2"
 PACKED_SPARSE_ROWS_LAYOUT = "sparse-changed-delta-rows-v2"
 PACKED_RESIDUE_ABI = "segmented_affine_packed_residue_v1"
+PACKED_ROOTED_BOX_ABI = "segmented_affine_packed_rooted_box_v1"
 PACKED_AFFINE_PROGRAMS = {
     "matrix": "matrix-left-gx",
     "cyclic": "cyclic-complete-local-tables",
