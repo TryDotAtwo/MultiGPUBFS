@@ -537,7 +537,7 @@ def dihedral_conjugate_candidate(request,capabilities,env,inventory):
 
 
 def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, devices, inventory,
-                                        *, reachable, deadline):
+                                        *, reachable, deadline, witnessed_capacity_stop=False):
     """Capacity-only option: no speculative speed order or replacement of a
     fitting conventional exact arena. A finite reachable count is separate
     from the grade and must already be independently established.
@@ -560,7 +560,7 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
     budgets = [max(0, row["free_bytes"] - row.get("additional_reserve_bytes", 0)) for row in inventory]
     # Necessary impossibility for a two-bit full-domain arena, irrespective of
     # owner cuts. This is not an exclusion of other exact representations.
-    if sum(budgets) >= (2*proof.domain+7)//8:
+    if not witnessed_capacity_stop and sum(budgets) >= (2*proof.domain+7)//8:
         return None
     if sum(budgets) < 8*proof.words:
         return None
@@ -590,7 +590,7 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
 
 
 def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, devices, inventory,
-                                         *, reachable, deadline, native):
+                                         *, reachable, deadline, native, witnessed_capacity_stop=False):
     """The same capacity-only alternative for inverse-closed multiset actions."""
     from .ternary_permutation import TernaryPermutation
     from .memory_admission import explicit_frontier_environment
@@ -608,7 +608,7 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
            or row.get("additional_reserve_bytes",0)<0 for row in inventory):
         return None
     available=sum(max(0,row["free_bytes"]-row.get("additional_reserve_bytes",0)) for row in inventory)
-    if not 4*proof.words <= available < (2*proof.domain+7)//8:
+    if available<4*proof.words or (not witnessed_capacity_stop and available>=(2*proof.domain+7)//8):
         return None
     serial=False
     unknown=[[i==j for j in range(len(devices))] for i in range(len(devices))]

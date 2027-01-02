@@ -2122,3 +2122,78 @@ def local_recovery(output, report, execution, configs, admitted, launch, *, dead
     if split_refusal:
         receipt["split_archive_excluded"] = split_refusal
     return report, plan
+
+
+def late_low_bit_recovery(output, report, execution, offer, launch, *, deadline):
+    """Try an independently proved fixed arena after ordinary memory recovery.
+
+    A bounded full restart has no established completion cost merely because
+    its representation fits. Do not spend a finite remainder speculatively.
+    Preserve the old sealed generation until an exact private attempt supplies
+    longer coverage or a completed BFS.
+    """
+    from ._topspin import FrontierUnavailable
+    from os.path import samestat
+
+    stop=capacity_stop(report)
+    if stop is None or stop=="LAYER_CAPACITY_LIMIT" or report.get("state_archive"):
+        return report,execution,False
+    old=report.get("capacity_recovery") or {}
+    selected=execution["selected"]
+    attempts=list(old.get("attempts") or [attempt_record(selected,report)])
+    selected_index=old.get("selected_attempt_index")
+    if selected_index is None:
+        selected_index=next((i for i in range(len(attempts)-1,-1,-1)
+                             if attempts[i].get("candidate")==selected
+                             and attempts[i].get("completed_depth")==len(report["layer_sizes"])-1),None)
+    def annotate(current,key,index,outcome):
+        receipt=annotate_recovery(current,attempts,selected=key,selected_index=index)
+        for field in ("workspace","split_archive_excluded","pilot_stop"):
+            if field in old:receipt[field]=old[field]
+        if "blocked" in old:
+            receipt["ordinary_recovery_blocked"]=old["blocked"]
+            if outcome.get("status")!="PUBLISHED":receipt["blocked"]=old["blocked"]
+        receipt["low_bit_restart"]=outcome
+    if deadline is not None:
+        annotate(report,selected,selected_index,dict(status="DEFERRED",reason="FULL_RESTART_COST_UNVERIFIED"))
+        return report,execution,False
+    with counts_retry_evidence(attempts,"low_bit_capacity",selected,report,output,stage="READMISSION"):
+        proposal=offer()
+    if proposal is None:
+        annotate(report,selected,selected_index,dict(status="NOT_OFFERED",reason="NO_CERTIFIED_FIXED_ARENA"))
+        return report,execution,False
+    key,request=proposal
+    if any(a.get("candidate")==key for a in attempts):
+        annotate(report,selected,selected_index,dict(status="DEFERRED",reason="ALREADY_ATTEMPTED"))
+        return report,execution,False
+    output=Path(output)
+    with tempfile.TemporaryDirectory(prefix=".mgbfs-low-bit-recovery-",dir=output.parent) as directory:
+        trial=Path(directory)/"trial"
+        with counts_retry_evidence(attempts,key,selected,report,output,stage="RETRY"):
+            try:
+                result=launch(request,trial)
+            except FrontierUnavailable as error:
+                attempts.append(dict(candidate=key,status="NOT_ADMITTED",reason=str(error)))
+                annotate(report,selected,selected_index,dict(status="NATIVE_ADMISSION_REFUSED",candidate=key))
+                return report,execution,False
+            check_overlap(report,result)
+            check_recovery_reference(execution,result)
+            if not (trial/"states.json").is_file():
+                raise RuntimeError("CAPACITY_RECOVERY_MISSING_TERMINAL_STATE_FILE")
+            attempts.append(attempt_record(key,result))
+        if result["status"]!="COMPLETE" and len(result["layer_sizes"])<=len(report["layer_sizes"]):
+            annotate(report,selected,selected_index,dict(status="NO_LONGER_PREFIX",candidate=key))
+            return report,execution,False
+        previous_dir=output.stat()
+        def still_published():
+            return output.exists() and samestat(previous_dir,output.stat())
+        with counts_retry_evidence(attempts[:-1],key,selected,report,output,stage="PUBLISH",archive_guard=still_published):
+            _exchange_generation(trial,output)
+        annotate(result,key,len(attempts)-1,dict(status="PUBLISHED",candidate=key))
+        fresh={k:execution[k] for k in ("cpu_prefix","candidates","excluded","attempts","seconds",
+                    "pilot_capacity_replan","cache_decision","pilot_skip_reason") if k in execution}
+        fresh["candidates"]=list(dict.fromkeys([*fresh.get("candidates",()),key]))
+        fresh.update(status="CAPACITY_REPLANNED",selected=key,speed_status="UNVERIFIED",
+                     public_balanced_slowdown_status="UNVERIFIED",launch_memory_preset="maxmemory",
+                     launch_memory_backend=result["backend"],launch_segment_strategy="exact_low_bit")
+        return result,fresh,True

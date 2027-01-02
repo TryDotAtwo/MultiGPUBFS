@@ -128,3 +128,36 @@ The original CPU arbitrary word order tests also cover every
 serialized owner ordering; the new host tests check direct-only
 admission, missing reciprocal link refusal and atomic-plan priority.
 No physical GPU timing or traffic measurement is available.
+
+## Recovery after a witnessed growing-history memory stop
+
+A successful streaming admission is not evidence that all later BFS
+layers fit. For an ordinary local count-only maxmemory request that
+has already exhausted the existing memory-recovery portfolio, a
+recognized, committed memory stop now permits a separate low-bit
+full-arena restart. The selector releases the old resident workspace,
+reads live capacity and native capabilities, and establishes the
+same independent grade, inverse-closure, reachability and peer
+proofs. An actual memory failure of the ordinary portfolio can
+justify offering the low-bit fixed arena even when the aggregate
+two-bit lower floor alone was not a proof of impossibility.
+
+The old sealed output remains visible. The candidate runs in a
+private generation and may replace it only after matching the
+common exact layer prefix (and any already known complete reference)
+and supplying strictly longer coverage or completion. A native
+admission refusal or a shorter attempt leaves the original output
+intact; a disagreement is a fatal correctness error with the previous
+prefix retained, not mistaken for permission to try another method.
+Sequential attempts are included in the capacity recovery receipt,
+without transferring prior timings or claiming a speed comparison.
+Layer-count-limit, explicit settings, archive contracts and
+unverified ordinary errors do not justify this memory recovery.
+
+A finite remaining deadline is conservatively not spent on an
+unpriced full restart. The receipt records this deferral rather than
+calling the candidate impossible; the unbounded ordinary
+maxmemory path can attempt the independently admitted exact arena.
+This is not a native checkpoint conversion. Tests exercise the
+normal session wiring, private replacement, refusal, finite
+deferral, and preservation of the previous result on a mismatch.

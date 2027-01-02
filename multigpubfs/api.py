@@ -1964,6 +1964,7 @@ class BfsSession:
                 tuning["startup_deadline"] = deadline
 
             execution_selection = None
+            graded_reachable = None
             frontier_selection = None
             execution_cache_key = None
             execution_cache_pressure = None
@@ -3394,6 +3395,47 @@ class BfsSession:
                     elif execution_selection["selected"] in retry_pressure:
                         execution_cache_pressure = retry_pressure[execution_selection["selected"]]
                     memory = configurations[execution_selection["selected"]].memory
+                    # An early streaming admission is not a proof that its
+                    # growing history fits. After genuinely exhausted ordinary
+                    # capacity recovery, allow the separate fixed-domain proof
+                    # to rescue count-only traversals. Do not spend an
+                    # unpriced finite remainder on a full restart.
+                    if (not save_all_states and capacity_stop(report)
+                            and not self._pool.poisoned
+                            and "MGBFS_ORBIT_BITS" not in env and "MGBFS_DIHEDRAL_BITS" not in env
+                            and (capabilities.get("graded_permutation_pull_v1") is True
+                                 or capabilities.get("ternary_permutation_pull_v1") is True)):
+                        from .capacity_recovery import late_low_bit_recovery
+                        from ._topspin import (graded_permutation_capacity_request,
+                                              ternary_permutation_capacity_request,
+                                              traverse as low_bit_traverse)
+                        def offer_low_bit():
+                            try:
+                                self._pool.release_memory()
+                                live=self._live_inventory(native,devices,env)
+                                end=time.monotonic()+profile_timeout(startup_timeout(env))
+                                with profile_budget(end):
+                                    candidate=graded_permutation_capacity_request(
+                                        graph,None,capabilities,env,devices,live,reachable=graded_reachable,
+                                        deadline=end,witnessed_capacity_stop=True)
+                                    if candidate is not None:return "graded_permutation_dense",candidate
+                                    candidate=ternary_permutation_capacity_request(
+                                        graph,None,capabilities,env,devices,live,reachable=graded_reachable,
+                                        deadline=end,native=native,witnessed_capacity_stop=True)
+                                    return ("ternary_permutation_dense",candidate) if candidate is not None else None
+                            except (ProfileBudgetExpired,subprocess.TimeoutExpired):
+                                return None
+                        def launch_low_bit(request,target):
+                            return low_bit_traverse(graph,target,native,env,devices,request)
+                        report,execution_selection,low_bit_recovered=late_low_bit_recovery(
+                            output,report,execution_selection,offer_low_bit,launch_low_bit,deadline=production_end)
+                        if low_bit_recovered:
+                            execution_cache_key=None;execution_replay_geometry=None
+                            record_execution(report)
+                            policy=dict(preset=preset,memory_backend=report["backend"],
+                                        selection_reason="EXACT_LOW_BIT_CAPACITY_RECOVERY")
+                            _record_capacity_policy(policy,report)
+                            return finish(report,policy)
             if execution_selection is not None:
                 record_execution(report)
             if frontier_selection is not None:
