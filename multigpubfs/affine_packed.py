@@ -40,6 +40,131 @@ def key_byte_width(coordinates):
     return max(1, (len(coordinates.basis) * (prime - 1).bit_length() + 7) // 8)
 
 
+# v1 native ABI: permutation_bitmap/affine.rs MAX_PROGRAM (u64 words)
+# and affine_packed.rs PackedAffine::program_bytes. This is a wire/program
+# limit, not a performance heuristic or an estimate of peak GPU memory.
+NATIVE_PACKED_PROGRAM_LIMIT = 8192 * 8
+
+
+def _program_bytes(digits, generators, outputs, transition_nnz, decode_nnz, table_entries):
+    lengths = ((generators * digits + 1, 8), (transition_nnz, 4),
+               (transition_nnz, 4), (generators * digits, 4),
+               (outputs + 1, 8), (decode_nnz, 4), (decode_nnz, 4),
+               (outputs, 4), (outputs, 8), (outputs, 4), (table_entries, 8))
+    return 152 + 8 + sum(max(1, length) * width for length, width in lengths)
+
+
+def native_program_floor(graph, coordinates):
+    """Mandatory descriptor arrays alone, before serializing a proof."""
+    return _program_bytes(len(coordinates.basis), graph.generator_count,
+                          graph.state_elements, 0, 0, 0)
+
+
+def native_program_geometry(proof, *, deadline=None):
+    """Count exact native v1 sparse delta, inverse, and table arrays.
+
+    The certificate is unchanged. The count is not a scalar-rank bound,
+    serialized JSON size, or a physical peak. Structural output rows are
+    the *composed* sparse D B modulo p; counting D or B separately would
+    reject valid cancellations or accept an oversized compiled inverse.
+    """
+    from time import monotonic
+    from .affine_coordinates import AffineBudgetExceeded
+
+    def check():
+        if deadline is not None and monotonic() >= deadline:
+            raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
+
+    p, r, outputs = proof["prime"], proof["rank_digits"], proof["original_elements"]
+    basis, maps = proof["basis"], proof["move_linear"]
+    if len(basis) != r or len(maps) != len(proof["original_generators"]):
+        raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
+    transition_nnz = 0
+    for move in maps:
+        check()
+        transition_nnz += sum(value != int(i == j) for i, row in enumerate(move)
+                              for j, value in enumerate(row))
+    meta = proof["source_metadata"]
+    ambient, kind, at = meta[1], meta[3], meta[5]
+    if len(meta) < at or any(len(row) != ambient for row in basis):
+        raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
+    table_entries = 0
+    if kind in (0, 1):
+        if ambient != outputs:
+            raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
+        decode_nnz = sum(value != 0 for row in basis for value in row)
+        if kind == 1:
+            # Native clones the entire signed-symbol table per output row.
+            table_entries = outputs * len(proof["source_symbols"])
+    elif kind == 2:
+        active = 0
+        decode_nnz = 0
+        for axis in range(ambient):
+            check()
+            length = meta[at + 3 * axis]
+            active += length
+            decode_nnz += length * sum(vector[axis] != 0 for vector in basis)
+        if active > outputs:
+            raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
+        # Every active position has p exact decoded values; fixed positions
+        # use one signed i64 table entry and have no nonzero coefficients.
+        table_entries = active * p + outputs - active
+    elif kind == 3:
+        # Certified metadata: version,width,E_nnz,D_nnz,h,CSR(E),CSR(D).
+        if tuple(meta[at:at + 2]) != (1, outputs):
+            raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
+        e_nnz, d_nnz = meta[at + 2:at + 4]
+        start = at + 4 + outputs + ambient + 1 + 2 * e_nnz
+        offsets = meta[start:start + outputs + 1]
+        entries = meta[start + outputs + 1:]
+        if (len(offsets) != outputs + 1 or offsets[0] != 0 or offsets[-1] != d_nnz
+                or len(entries) != 2 * d_nnz):
+            raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
+        decode_nnz = 0
+        for first, last in zip(offsets, offsets[1:]):
+            check()
+            row = tuple((entries[2 * i], entries[2 * i + 1]) for i in range(first, last))
+            decode_nnz += sum(sum(coef * vector[axis] for axis, coef in row) % p != 0
+                              for vector in basis)
+    else:
+        raise ValueError("AFFINE_PACKED_PROGRAM_SHAPE")
+    check()
+    size = _program_bytes(r, len(maps), outputs, transition_nnz, decode_nnz, table_entries)
+    return dict(native_program_bytes=size, native_generator_bytes=size + outputs * 8 * 1024 + 8,
+                transition_nnz=transition_nnz, decode_nnz=decode_nnz, table_entries=table_entries)
+
+
+def native_geometry_for_coordinates(graph, coordinates, *, bridge=None, deadline=None):
+    """Use the same count without copying/hashing an over-budget wire proof.
+
+    Only already-certified coordinate data is consumed. The small descriptor
+    below contains references, not a substitute or published certificate.
+    """
+    adapter = coordinates.adapter_kind
+    p = coordinates.modulus if adapter == "matrix-residue" else coordinates.prime
+    r, ambient = len(coordinates.basis), len(coordinates.origin)
+    symbols = ()
+    if adapter in ("matrix-left-gx", "matrix-residue"):
+        meta = (p, ambient, r, 0, 0, 6)
+    elif adapter == "permutation-symbols":
+        symbols = tuple(sorted(set(graph.start)))
+        meta = (p, ambient, r, 1, len(symbols), 6)
+    elif adapter == "cyclic-complete-local-tables":
+        if len(coordinates.physical_components) != ambient:
+            raise ValueError("AFFINE_PACKED_CYCLIC_INVERSE_MISSING")
+        meta = (p, ambient, r, 2, graph.state_elements, 6) + tuple(
+            item for positions, _ in coordinates.physical_components for item in (len(positions), 0, 0))
+    elif adapter == "matrix-structural":
+        if (bridge is None or bridge.coordinates is not coordinates or bridge.graph_digest != graph.digest()):
+            raise ValueError("AFFINE_PACKED_STRUCTURAL_INVERSE_MISSING")
+        meta = bridge.device_metadata
+    else:
+        raise ValueError("AFFINE_PACKED_ADAPTER_UNSUPPORTED")
+    return native_program_geometry(dict(prime=p, rank_digits=r, original_elements=graph.state_elements,
+        basis=coordinates.basis, move_linear=coordinates.move_linear, original_generators=coordinates.labels,
+        source_metadata=meta, source_symbols=symbols), deadline=deadline)
+
+
 def certificate(graph, coordinates, *, bridge=None):
     """The native no-layout physical metadata from one already proved closure."""
     width, digits = len(coordinates.origin), len(coordinates.basis)
@@ -185,6 +310,15 @@ def check_admission(admission, expected):
                         or plan.get("elements") != actual["key_bytes"]
                         or plan.get("state_bytes") != 1 or plan.get("resident_state") != resident for plan in plans):
         raise RuntimeError("AFFINE_PACKED_ADMISSION_RESIDENT_LAYOUT_MISMATCH")
+    # Native validates at least this generator allocation at launch. Also
+    # bind the host admission to the actual sparse descriptor charge, not
+    # merely to key width and a receipt identity. Larger reservations are
+    # allowed, as they are in native launch validation.
+    geometry = native_program_geometry(actual)
+    if (geometry["native_program_bytes"] > NATIVE_PACKED_PROGRAM_LIMIT
+            or any(type(plan.get("generator_bytes")) is not int
+                   or plan["generator_bytes"] < geometry["native_generator_bytes"] for plan in plans)):
+        raise RuntimeError("AFFINE_PACKED_ADMISSION_PROGRAM_STORAGE_MISMATCH")
 
 
 def request_digest(env, capabilities, *, archive=False, path=False):

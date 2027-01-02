@@ -2250,7 +2250,8 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
     if not bounded_hash_available(capabilities, env):
         return reject("AFFINE_PACKED_REQUIRES_BATCH")
     from .affine_coordinates import AffineBudgetExceeded
-    from .affine_packed import certificate, canonical, key_byte_width
+    from .affine_packed import (certificate, canonical, key_byte_width, native_program_floor,
+                               native_geometry_for_coordinates, NATIVE_PACKED_PROGRAM_LIMIT)
     try:
         if adapter == "matrix-residue":
             # Packed keys need no scalar rank. Ignore cached dense u64 refusals.
@@ -2265,6 +2266,14 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         width = key_byte_width(coordinates)
         if width > 24:
             return reject("AFFINE_PACKED_KEY_BYTES_LIMIT", key_bytes=width, supported=24)
+        floor = native_program_floor(graph, coordinates)
+        if floor > NATIVE_PACKED_PROGRAM_LIMIT:
+            return reject("AFFINE_PACKED_PROGRAM_LIMIT", native_program_minimum_bytes=floor,
+                          supported_program_bytes=NATIVE_PACKED_PROGRAM_LIMIT, key_bytes=width)
+        geometry = native_geometry_for_coordinates(graph, coordinates, bridge=bridge, deadline=deadline)
+        if geometry["native_program_bytes"] > NATIVE_PACKED_PROGRAM_LIMIT:
+            return reject("AFFINE_PACKED_PROGRAM_LIMIT", supported_program_bytes=NATIVE_PACKED_PROGRAM_LIMIT,
+                          key_bytes=width, **geometry)
         proof = certificate(graph, coordinates, bridge=bridge)
     except AffineBudgetExceeded as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED",
@@ -2286,7 +2295,7 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
         diagnostics.update(status="CANDIDATE", resident_state_bytes=1, resident_elements=proof["key_bytes"],
             source_state_elements=graph.state_elements, scalar_rank_domain=None,
             hull_prime=None if adapter == "matrix-residue" else proof["prime"], modulus=proof["prime"], hull_dimension=len(coordinates.basis),
-            reached_capacity="GUARDED_HASH_NATIVE_ADMISSION", coordinate_certificate=proof)
+            reached_capacity="GUARDED_HASH_NATIVE_ADMISSION", coordinate_certificate=proof, **geometry)
         if bridge is not None:
             diagnostics["canonical_control_exclusion"] = bridge.canonical_exclusion
     return TraversalArm(memory, preset, recipe=recipe)

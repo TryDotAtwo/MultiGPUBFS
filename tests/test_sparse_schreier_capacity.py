@@ -124,3 +124,29 @@ def test_public_controller_selects_sparse_projection_and_restores_original_layer
     assert set(map(tuple,result.get_layer(result.completed_depth)))==set(map(tuple,expected[-1]))
     live=next(a for a in result.report["session_policy"]["structural_selection_attempts"] if a["stage"]=="live_projection")
     assert live["reason"]=="SCHREIER_PACKED_HASH_CAPACITY_SCREEN" and live["key_bytes"]==3
+
+
+def test_program_limit_recovers_sparse_chart_even_when_both_packed_keys_fit(monkeypatch):
+    from multigpubfs import memory_admission as ma
+    graph,_,_=_matrix_source(12,4);pending=[]
+    baseline,_=compile_traversal_coordinates(graph,preset="maxmemory",env={},deferred_projection=pending)
+    candidate,=pending;native,proof=candidate
+    assert baseline.state_elements==141 and native.state_elements==48
+    assert proof["reachable_states"] < 1<<64
+    # No existing full ranked bitmap can fit even a single compulsory bit
+    # per reachable state. Never re-probe ranked codecs on the baseline.
+    original=ma.automatic_dense
+    def dense(g,*args,**kwargs):
+        assert g.digest()!=baseline.digest()
+        return original(g,*args,**kwargs)
+    monkeypatch.setattr(ma,"automatic_dense",dense)
+    rows=[{"free_bytes":4<<30}]*3;d={}
+    assert capacity_projection(candidate,rows,_features(),{},None,False,
+        baseline=baseline,preset="maxmemory",diagnostics=d)
+    assert d["dense_storage_excluded"] and not d["scalar_rank_excluded"]
+    assert d["baseline"]["reason"]=="EXACT_ORBIT_VISITED_PLANE_EXCEEDS_AGGREGATE_VRAM"
+    old=d["baseline_coordinates"]
+    for name in ("matrix","matrix-structural"):
+        a=old[f"hash_affine_packed_{name}"]
+        assert (a["reason"],a["key_bytes"],a["native_program_bytes"])==("AFFINE_PACKED_PROGRAM_LIMIT",18,70912)
+    assert d["key_bytes"]==9 and d["candidate_coordinates"]["hash_affine_packed_permutation"]["native_program_bytes"]==14576

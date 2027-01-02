@@ -240,7 +240,7 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
     route geometry, not a physical capacity, throughput or completion claim.
     """
     from .memory_admission import (automatic_dense, automatic_coordinate_arms,
-        distributed_rotation_arm, permutation_state_bytes, bounded_hash_available)
+        distributed_rotation_arm, permutation_state_bytes, bounded_hash_available, _dense_rank_budgets)
     from .affine_packed import PackedAffineHashRecipe
 
     common = dict(compact_allowed=len(inventory)>1, save_all_states=save_all_states)
@@ -256,9 +256,23 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
         return outcome("RETAINED_BASELINE", "BASELINE_ALREADY_HAS_INLINE_HASH", candidate=dense_detail)
     # Every existing ranked codec uses a scalar u64. An exact projection with
     # N >= 2**64 excludes those *catalogued* codecs, not all possible storage.
-    scalar_rank_excluded = proof["reachable_states"] >= 1 << 64
+    reachable = proof["reachable_states"]
+    scalar_rank_excluded = reachable >= 1 << 64
+    # All catalogued bitmap variants allocate at least one bit per
+    # rank-domain state (colored storage needs two). No owner partition
+    # can reduce that aggregate floor. This excludes only these fully
+    # resident bitmap plans; it says nothing about sparse HASH or other
+    # future representations.
+    dense_domain_floor = (reachable + 7) // 8
+    dense_budget = sum(_dense_rank_budgets(inventory))
+    dense_storage_excluded = dense_domain_floor > dense_budget
+    ranked_excluded = scalar_rank_excluded or dense_storage_excluded
     prior, old_coordinates, new_coordinates = {}, {}, {}
-    if not scalar_rank_excluded:
+    if ranked_excluded:
+        prior.update(status="EXCLUDED", reason=("EXACT_ORBIT_EXCEEDS_SCALAR_RANK" if scalar_rank_excluded
+                     else "EXACT_ORBIT_VISITED_PLANE_EXCEEDS_AGGREGATE_VRAM"),
+                     dense_domain_floor_bytes=dense_domain_floor, dense_available_bytes=dense_budget)
+    else:
         old_memory, old_rank = automatic_dense(baseline, capabilities, env, {}, lambda:inventory,
             diagnostics=prior, rank_nodes=topology[1] if topology else None, **common)
         if old_memory is not None and old_rank is not None:
@@ -275,21 +289,23 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
         return outcome("RETAINED_BASELINE", "SCHREIER_NO_PACKED_HASH_CANDIDATE", candidate=dense_detail,
                        candidate_coordinates=new_coordinates)
     old = automatic_coordinate_arms(baseline,preset,capabilities,env,{},lambda:inventory,
-        diagnostics=old_coordinates,deadline=deadline,topology=topology,packed_only=scalar_rank_excluded,stop_after_first=True,**common)
+        diagnostics=old_coordinates,deadline=deadline,topology=topology,packed_only=ranked_excluded,stop_after_first=True,**common)
     def summarize(catalog):
         # Diagnostics bind the actual recipe but do not duplicate entire
         # transition programmes/decoders into the public selection receipt.
         result={}
         for name,status in catalog.items():
             row={k:status[k] for k in ("status","reason","key_bytes","supported","rank_domain",
-                    "resident_elements","resident_state_bytes","source_state_elements") if k in status}
+                    "resident_elements","resident_state_bytes","source_state_elements","native_program_bytes",
+                    "native_program_minimum_bytes","native_generator_bytes","supported_program_bytes") if k in status}
             certificate=status.get("coordinate_certificate")
             if isinstance(certificate,dict) and "key_bytes" in certificate:
                 row.update(key_bytes=certificate["key_bytes"], program_digest=certificate["program_digest"])
             result[name]=row
         return result
     fields=dict(candidate=dense_detail,baseline=prior,candidate_coordinates=summarize(new_coordinates),
-                baseline_coordinates=summarize(old_coordinates),scalar_rank_excluded=scalar_rank_excluded)
+                baseline_coordinates=summarize(old_coordinates),scalar_rank_excluded=scalar_rank_excluded,
+                dense_storage_excluded=dense_storage_excluded)
     if deadline is not None and monotonic() >= deadline:
         return outcome("RETAINED_BASELINE", "SCHREIER_PROJECTION_DEADLINE", **fields)
     if any(a.memory.backend=="permutation_bitmap" for a in old):

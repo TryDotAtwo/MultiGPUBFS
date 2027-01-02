@@ -177,7 +177,8 @@ def _report(proof, *, archive=False, route_launches=(1, 1)):
 def _admission(proof):
     resident = dict(codec="affine-packed-v1", source_elements=proof["original_elements"],
                     key_bytes=proof["key_bytes"], program_digest=proof["program_digest"])
-    plan = dict(elements=proof["key_bytes"], state_bytes=1, resident_state=resident)
+    plan = dict(elements=proof["key_bytes"], state_bytes=1, resident_state=resident,
+                generator_bytes=packed.native_program_geometry(proof)["native_generator_bytes"])
     return dict(affine_packed=proof, plan=plan, rank_plans=[deepcopy(plan), deepcopy(plan)])
 
 
@@ -522,7 +523,7 @@ def test_common_catalog_preserves_complete_hash_program_and_ordered_devices(stru
         TraversalCatalog.receive(catalog.wire(), replace(request, rank_nodes=("node-a", "node-b")), context={})
 
 
-@pytest.mark.parametrize("bad", ["width", "source", "digest"])
+@pytest.mark.parametrize("bad", ["width", "source", "digest", "program-bytes", "missing-program-bytes"])
 def test_native_plan_consumer_refuses_wrong_resident_sizing_before_workers(tmp_path, monkeypatch, bad):
     from multigpubfs import distributed_launch
 
@@ -532,6 +533,10 @@ def test_native_plan_consumer_refuses_wrong_resident_sizing_before_workers(tmp_p
         admission["rank_plans"][1]["elements"] = proof["original_elements"]
     elif bad == "source":
         admission["rank_plans"][1]["resident_state"]["source_elements"] += 1
+    elif bad == "program-bytes":
+        admission["rank_plans"][1]["generator_bytes"] -= 1
+    elif bad == "missing-program-bytes":
+        admission["rank_plans"][1].pop("generator_bytes")
     else:
         admission["affine_packed"] = dict(proof, program_digest="0" * 64)
     monkeypatch.setattr(distributed_launch, "native_query", lambda *_args, **_kwargs:
@@ -917,3 +922,55 @@ def test_left_action_proof_keeps_columns_factored(monkeypatch, prime):
         state = graph.successor(graph.start, j)
         assert source.decode_digits(source.encode_digits(state)) == tuple(state)
         assert source.encode_digits(state) == source.c[j]
+
+
+def test_native_program_exact_byte_boundary_and_duplicate_labels():
+    # All repeated labels are physically generated; the runtime stores one
+    # sparse delta row per label, even when their action is identical.
+    # ABI formula in this actual one-digit one-output case: 216 + 20 G.
+    limit=packed.NATIVE_PACKED_PROGRAM_LIMIT
+    gmax=(limit-216)//20
+    for count,allowed in ((gmax-1,True),(gmax,True),(gmax+1,False)):
+        graph=GraphDefinition.matrix(1,1,[([2],3)]*count,[1])
+        d={}
+        arm=policy.automatic_packed_affine_hash(graph,"maxmemory",_features(),{}, {},
+            lambda:[{"free_bytes":1<<30}],adapter="matrix",diagnostics=d)
+        assert (arm is not None)==allowed
+        assert d["native_program_bytes"]==216+20*count
+        assert d["native_generator_bytes"]==216+20*count+8192+8
+        if not allowed:
+            assert d["reason"]=="AFFINE_PACKED_PROGRAM_LIMIT" and d["supported_program_bytes"]==limit
+        else:
+            assert packed.native_program_geometry(arm.recipe.certificate)["transition_nnz"]==count
+
+
+def test_native_program_geometry_charges_physical_decoders_not_hull_rank():
+    from multigpubfs.matrix_native_bridge import CAPABILITY,compile_matrix_structural_bridge
+    graph=_wide_structural_matrix(3)
+    bridge=compile_matrix_structural_bridge(graph,{CAPABILITY:True},require_dense_domain=False)
+    proof=packed.certificate(graph,bridge.coordinates,bridge=bridge)
+    d=packed.native_program_geometry(proof)
+    assert d["decode_nnz"]==200 and d["transition_nnz"]==0 and d["table_entries"]==0
+    assert d["native_program_bytes"]==11428 and d["native_generator_bytes"]==3288236
+    # Cyclic physical output: one length-3 phase factor and one fixed slot.
+    graph=GraphDefinition.permutation([[1,2,0,3],[2,0,1,3]],[0,1,2,99])
+    coordinates=compile_cyclic_phase_coordinates(graph)
+    d=packed.native_program_geometry(packed.certificate(graph,coordinates))
+    assert (d["decode_nnz"],d["table_entries"],d["native_program_bytes"])==(3,10,408)
+    # Alphabet codec copies its complete table even for a fixed output.
+    graph=GraphDefinition.permutation([[1,2,0,3],[0,2,1,3]],[0,1,2,5])
+    coordinates=compile_permutation_coordinates(graph)
+    d=packed.native_program_geometry(packed.certificate(graph,coordinates))
+    assert (d["decode_nnz"],d["table_entries"],d["native_program_bytes"])==(4,16,528)
+
+
+def test_proven_program_overflow_does_not_copy_or_hash_wire_certificate(monkeypatch):
+    count=(packed.NATIVE_PACKED_PROGRAM_LIMIT-216)//20+1
+    graph=GraphDefinition.matrix(1,1,[([2],3)]*count,[1])
+    def forbidden(*args,**kwargs):
+        pytest.fail("an excluded program must not serialize its wire certificate")
+    monkeypatch.setattr(packed,"certificate",forbidden)
+    d={}
+    assert policy.automatic_packed_affine_hash(graph,"maxmemory",_features(),{}, {},
+        lambda:[{"free_bytes":1<<30}],adapter="matrix",diagnostics=d) is None
+    assert d["reason"]=="AFFINE_PACKED_PROGRAM_LIMIT" and d["native_program_bytes"]==65556
