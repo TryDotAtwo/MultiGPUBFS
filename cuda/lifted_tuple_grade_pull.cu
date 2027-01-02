@@ -170,7 +170,7 @@ static int traverse_lifted(
     uint64_t pair_work=0,uint64_t pair_nodes=0,
     const uint64_t* requested_core=nullptr,const uint64_t* requested_snapshot=nullptr,const uint64_t* headroom=nullptr,
     uint64_t* actual_core=nullptr,uint64_t* actual_snapshot=nullptr,uint32_t* push_flags=nullptr,uint64_t* push_stats=nullptr,
-    const uint64_t* requested_aux=nullptr,uint64_t* actual_aux=nullptr,uint64_t* owner_rows=nullptr,uint64_t* cost_rows=nullptr,bool word_stream=false){
+    const uint64_t* requested_aux=nullptr,uint64_t* actual_aux=nullptr,uint64_t* owner_rows=nullptr,uint64_t* cost_rows=nullptr,bool word_stream=false,bool cost_v2=false){
     mgbfs::low_bit_deadline::Budget budget(budget_ns);if(scan_stop)*scan_stop=0;
 
     if(push_flags)*push_flags=0;if(push_stats)std::fill_n(push_stats,8,uint64_t{0});
@@ -442,7 +442,7 @@ static int traverse_lifted(
                 };
                 auto out=mgbfs::rolling_grade_advance::advance(ranks,device_count,owner_ends,chart.class_size,radix,
                     period,history,color,slot,target_color,target_slot,result->layer_count,current,chart.labels,
-                    layers,owner_rows,actual_aux,core_ready,cost,launch_push,launch_pull);
+                    layers,owner_rows,actual_aux,core_ready,cost,cost_v2?cost_rows:nullptr,cap,launch_push,launch_pull);
                 following=out.next;actual_mode=out.mode;
                 if(!following)push_stats[7]=actual_mode;
             }else{
@@ -725,3 +725,41 @@ extern "C" int mgbfs_lifted_tuple_grade_traverse_word_push_v1(
     return traverse_lifted(period,n,labels,states,edges_count,phase_count,domain_expected,program,program_words,suffix_data,suffix_count,witnesses,witness_count,proof_work,proof_nodes,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,forward_program,forward_words,forward_states,forward_edges,pair_work,pair_nodes,requested_core,requested_snapshot,headroom,actual_core,actual_snapshot,push_flags,push_stats,requested_aux,actual_aux,owner_rows,nullptr,true);
 }
 
+
+extern "C" uint32_t mgbfs_lifted_tuple_grade_compact_cost_v2(void){return mgbfs::graded_layer_cost::WIDTH;}
+extern "C" int mgbfs_lifted_tuple_grade_traverse_compact_cost_v2(
+    uint32_t period,uint32_t n,uint32_t labels,uint32_t states,uint32_t edges_count,uint32_t phase_count,uint64_t domain_expected,
+    const uint32_t* program,uint64_t program_words,const uint64_t* suffix_data,uint64_t suffix_count,
+    const uint64_t* witnesses,uint64_t witness_count,uint64_t proof_work,uint64_t proof_nodes,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,const uint64_t* requested_core,const uint64_t* requested_snapshot,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_snapshot,uint32_t* push_flags,uint64_t* push_stats,
+    const uint64_t* requested_aux,uint64_t* actual_aux,uint64_t* owner_rows,uint32_t history_expected,
+    const uint32_t* forward_program,uint64_t forward_words,uint32_t forward_states,uint32_t forward_edges,
+    uint64_t pair_work,uint64_t pair_nodes,uint64_t* cost_rows){
+    if(!cost_rows)return 1;
+    if(!requested_core||!requested_snapshot||!headroom||!actual_core||!actual_snapshot||!push_flags||!push_stats||!requested_aux||!actual_aux||!owner_rows||!history_expected)return 1;
+    return traverse_lifted(period,n,labels,states,edges_count,phase_count,domain_expected,program,program_words,suffix_data,suffix_count,witnesses,witness_count,proof_work,proof_nodes,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,forward_program,forward_words,forward_states,forward_edges,pair_work,pair_nodes,requested_core,requested_snapshot,headroom,actual_core,actual_snapshot,push_flags,push_stats,requested_aux,actual_aux,owner_rows,cost_rows,false,true);
+}
+
+extern "C" uint32_t mgbfs_lifted_tuple_grade_word_cost_v2(void){return mgbfs::graded_layer_cost::WIDTH;}
+extern "C" int mgbfs_lifted_tuple_grade_traverse_word_cost_v2(
+    uint32_t period,uint32_t n,uint32_t labels,uint32_t states,uint32_t edges_count,uint32_t phase_count,uint64_t domain_expected,
+    const uint32_t* program,uint64_t program_words,const uint64_t* suffix_data,uint64_t suffix_count,
+    const uint64_t* witnesses,uint64_t witness_count,uint64_t proof_work,uint64_t proof_nodes,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,const uint64_t* requested_core,const uint64_t* requested_snapshot,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_snapshot,uint32_t* push_flags,uint64_t* push_stats,
+    const uint64_t* requested_aux,uint64_t* actual_aux,uint64_t* owner_rows,uint32_t history_expected,
+    const uint32_t* forward_program,uint64_t forward_words,uint32_t forward_states,uint32_t forward_edges,
+    uint64_t pair_work,uint64_t pair_nodes,uint64_t* cost_rows){
+    if(!cost_rows)return 1;
+    if(!requested_core||!requested_snapshot||!headroom||!actual_core||!actual_snapshot||!push_flags||!push_stats||!requested_aux||!actual_aux||!owner_rows||!history_expected)return 1;
+    return traverse_lifted(period,n,labels,states,edges_count,phase_count,domain_expected,program,program_words,suffix_data,suffix_count,witnesses,witness_count,proof_work,proof_nodes,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,forward_program,forward_words,forward_states,forward_edges,pair_work,pair_nodes,requested_core,requested_snapshot,headroom,actual_core,actual_snapshot,push_flags,push_stats,requested_aux,actual_aux,owner_rows,cost_rows,true,true);
+}

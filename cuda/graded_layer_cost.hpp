@@ -82,4 +82,71 @@ inline bool prefer_pull(Row& current,const uint64_t* records,uint64_t layer,uint
     return false;
 #endif
 }
+// Multi-age expansion forecasts split fixed setup, generation/sweep and
+// retirement. A feature interval is scaled outward; zero observed
+// support for newly possible work leaves the upper bound unbounded.
+#if defined(__SIZEOF_INT128__)
+struct PhaseBand {
+    uint64_t time,lo,hi;
+    explicit PhaseBand(uint64_t t):time(t),lo(t),hi(t){}
+    void feature(uint64_t a,uint64_t b,uint64_t old_lo,uint64_t old_hi){
+        if(!old_hi){if(b)hi=UINT64_MAX;return;}
+        lo=std::min(lo,Envelope::scale(time,a,old_hi,false));
+        if(!old_lo){if(b)hi=UINT64_MAX;}
+        else hi=std::max(hi,Envelope::scale(time,b,old_lo,true));
+    }
+};
+inline void pool(Envelope& out,uint64_t lo,uint64_t hi){
+    out.lo=std::min(out.lo,lo);out.hi=std::max(out.hi,hi);
+}
+#endif
+inline bool prefer_rolling_pull(Row& current,const uint64_t* records,const uint64_t* layers,
+    uint64_t layer,uint64_t p,uint64_t R,uint64_t f,uint64_t C,uint64_t k,
+    unsigned period,unsigned history,uint32_t cap,unsigned kind){
+#if !defined(__SIZEOF_INT128__)
+    (void)current;(void)records;(void)layers;(void)layer;(void)p;(void)R;(void)f;(void)C;(void)k;
+    (void)period;(void)history;(void)cap;(void)kind;return false;
+#else
+    if(!current.out||!records||!layers||history<=1||f<=cap||!k||f>UINT64_MAX/k||
+        p>C||R>p||C-p>UINT64_MAX/k||(kind!=2&&kind!=3))return false;
+    const uint64_t E=k*f,N=C-p,glo=f>p?f-p:0,ghi=std::min(E,N);
+    if(glo>ghi)return false;
+    const uint64_t age=uint64_t(history)*period;
+    Envelope push,pull;
+    for(uint64_t i=1;i<layer;++i){
+        const auto* r=records+i*WIDTH;
+        if(r[CURRENT]<=cap||r[PREP_FAILED]||r[PREP_MASK_LO]||r[PREP_MASK_HI]||
+           !r[TOTAL]||r[CURRENT]>C||r[OLD]>C||r[CURRENT]>UINT64_MAX/k)continue;
+        const uint64_t prevE=k*r[CURRENT],prevN=C-r[OLD],G=r[FOLLOWING],
+            prevR=i>=age?layers[i-age]:0;
+        if(G>std::min(prevE,prevN)||prevR>r[OLD]||prevN>UINT64_MAX/k)continue;
+        if(r[MODE]==2&&r[KIND]==kind&&r[PUSH]&&r[PUSH]<=r[TOTAL]&&r[CLEAR]<=r[TOTAL]-r[PUSH]){
+            // Same mode/arena: preparation, sampling and host remainder fixed.
+            const uint64_t fixed=r[TOTAL]-r[PUSH]-r[CLEAR];
+            PhaseBand generate(r[PUSH]),retire(r[CLEAR]);
+            generate.feature(E,E,prevE,prevE);
+            generate.feature(glo,ghi,G,G);
+            generate.feature(E-ghi,E-glo,prevE-G,prevE-G);
+            if(kind==3)retire.feature(R,R,prevR,prevR);
+            pool(push,add(fixed,add(generate.lo,retire.lo)),add(fixed,add(generate.hi,retire.hi)));
+        }else if(r[MODE]==1&&r[PULL]&&r[PULL]<=r[TOTAL]&&prevN&&r[PULL_NEUTRAL]==prevN){
+            // Same complete packed sweep. Inverse attempts lie in [N,kN].
+            const uint64_t fixed=r[TOTAL]-r[PULL];
+            PhaseBand sweep(r[PULL]);
+            sweep.feature(N,N,prevN,prevN);
+            sweep.feature(N,k*N,prevN,k*prevN);
+            sweep.feature(R,R,prevR,prevR);
+            sweep.feature(glo,ghi,G,G);
+            sweep.feature(N-ghi,N-glo,prevN-G,prevN-G);
+            pool(pull,add(fixed,sweep.lo),add(fixed,sweep.hi));
+        }
+    }
+    if(!push.valid()||!pull.valid())return false;
+    current.v[PUSH_LO]=push.lo;current.v[PUSH_HI]=push.hi;
+    current.v[PULL_LO]=pull.lo;current.v[PULL_HI]=pull.hi;
+    if(pull.hi<push.lo){current.v[DECISION]=1;return true;}
+    return false;
+#endif
+}
+
 }

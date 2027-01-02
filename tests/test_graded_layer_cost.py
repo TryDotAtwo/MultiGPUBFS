@@ -119,3 +119,34 @@ def test_rolling_snapshot_only_retires_reused_age_but_all_ages_block():
     phases[4*len(FIELDS)+FIELDS.index("clear_old")]=21 # wrong retirement of all old ages
     with pytest.raises(RuntimeError,match="GRADED_PHASE_COST_RECEIPT"):
         validate_phase_rows(phases,layers,commits,modes,req,receipt,6000,1)
+
+
+def test_multi_age_phase_cost_override_and_unknown_support():
+    from multigpubfs.graded_layer_cost import _rolling_bounds
+    req=dict(owner_word_ends=[50],rank_domain=2000,rolling_history=2,rolling_slots=20,
+        lifted_tuple_grade=True,lifted_period=2,lifted_labels=2,
+        graded_push_core=[0],graded_push_snapshot=[200],graded_push_auxiliary=[200])
+    layers=[1,10,20,30,40,30,10];modes=[0,2,2,2,2,1,1]
+    commits=[0,1000,2000,3000,14000,15000,16000]
+    owners=[[0,0,0,1],[2,0,1,10],[2,1,10,20],[2,10,20,30],[3,21,30,40],[1,40,40,30],[1,60,30,10]]
+    receipt=validate_compact_receipt(req,[0],[200],1,[v for row in owners for v in row],layers,modes,3,sum(layers),False,0)
+    rows=[
+        _row(total_ns=100,push_ns=50,old=0,current=1,following=10,mode=2,kind=2,source_scan_words=50,push_edges=2),
+        _row(total_ns=100,push_ns=50,old=1,current=10,following=20,mode=2,kind=2,source_scan_words=50,push_edges=20),
+        _row(total_ns=100,push_ns=50,old=10,current=20,following=30,mode=2,kind=2,source_scan_words=50,push_edges=40),
+        _row(total_ns=10000,push_ns=500,clear_ns=100,prepare_ns=9000,old=21,current=30,following=40,
+             mode=2,kind=3,source_scan_words=50,push_edges=60,copied_old_words=50,clear_old=1),
+        _row(total_ns=100,pull_ns=80,old=40,current=40,following=30,mode=1,pull_words=50,pull_neutral=960),
+        _row(total_ns=100,pull_ns=80,old=60,current=30,following=10,mode=1,pull_words=50,pull_neutral=940,
+            decision=1,push_lo=9500,push_hi=12900,pull_lo=20,pull_hi=180)]
+    flat=[0]*len(FIELDS)+[row[k] for row in rows for k in FIELDS]
+    assert validate_phase_rows(flat,layers,commits,modes,req,receipt,17000,1)==rows
+    for key,value in (("push_hi",12899),("pull_hi",179),("decision",0)):
+        bad=flat.copy();bad[-len(FIELDS)+FIELDS.index(key)]=value
+        with pytest.raises(RuntimeError,match="GRADED_PHASE_COST_RECEIPT"):
+            validate_phase_rows(bad,layers,commits,modes,req,receipt,17000,1)
+    # A prior pull with no reused-age work cannot establish the upper
+    # rate for newly possible retirement work. Keep that uncertainty.
+    other=rows[:5]
+    other[1]=dict(other[1],mode=1,kind=0,pull_ns=70,pull_neutral=999)
+    assert _rolling_bounds(other,layers,6,60,20,30,1000,2,2,2,3,1)[-1]==2**64-1

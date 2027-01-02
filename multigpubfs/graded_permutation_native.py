@@ -226,8 +226,12 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     graded_costs=None
     rolling_sparse=False
     if rolling and not lifted and graded_request and not bounded:
-        marker=getattr(library,prefix+("_word_push_v1" if word_stream else "_rolling_push_v1"),None)
-        arm=getattr(library,prefix+("_traverse_word_push_v1" if word_stream else "_traverse_rolling_push_v1"),None)
+        stem="word_push" if word_stream else "rolling_push"
+        marker=getattr(library,prefix+"_"+stem+"_v2",None)
+        arm=getattr(library,prefix+"_traverse_"+stem+"_v2",None)
+        if marker is None or arm is None or marker()!=request["graded_push_compact_metadata_bytes"]:
+            marker=getattr(library,prefix+"_"+stem+"_v1",None)
+            arm=getattr(library,prefix+"_traverse_"+stem+"_v1",None)
         if marker is not None and arm is not None and marker()==request["graded_push_compact_metadata_bytes"]:
             if __package__:
                 from .graded_layer_cost import FIELDS as graded_cost_fields
@@ -246,12 +250,16 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                     (u64*world)(*request["graded_push_headroom"]),graded_core,graded_aux,ct.byref(graded_flags),
                     graded_stats,compact_rows,graded_costs])
     if compact_rows is not None and graded_native and not rolling_sparse:
-        cost_marker=getattr(library,prefix+("_word_cost_v1" if word_stream else "_compact_cost_v1"),None)
-        cost_function=getattr(library,prefix+("_traverse_word_cost_v1" if word_stream else "_traverse_compact_cost_v1"),None)
         if __package__:
             from .graded_layer_cost import FIELDS as graded_cost_fields
         else:
             from graded_layer_cost import FIELDS as graded_cost_fields
+        stem="word_cost" if word_stream else "compact_cost"
+        cost_marker=getattr(library,prefix+"_"+stem+"_v2",None)
+        cost_function=getattr(library,prefix+"_traverse_"+stem+"_v2",None)
+        if cost_marker is None or cost_function is None or cost_marker()!=len(graded_cost_fields):
+            cost_marker=getattr(library,prefix+"_"+stem+"_v1",None)
+            cost_function=getattr(library,prefix+"_traverse_"+stem+"_v1",None)
         if cost_marker is not None and cost_function is not None and cost_marker()==len(graded_cost_fields):
             try:graded_costs=(u64*((len(layers)+1)*len(graded_cost_fields)))()
             except (MemoryError,OverflowError):graded_costs=None

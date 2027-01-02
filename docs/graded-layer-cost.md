@@ -67,3 +67,49 @@ Absent comparable observations or exact arithmetic, there is no
 empirical override. The existing pure and older compact ABIs remain
 available. No physical GPU timing has been produced by the portable
 tests or CUDA compilation.
+
+## Multi-age rolling comparisons
+
+The multi-age controller can now veto an otherwise logically eligible
+single-owner zero/full-snapshot push based on completed observations
+in the same invocation. The old ABI still makes its original decision;
+the worker selects separately exported v2 entry points only when
+their actual marker and function are both present. The physical
+observation requirement is not replaced by simulated throughput.
+
+Let C be the class size, p the number of all live blocked old states,
+R the reused-old subset, f the current frontier size, k the number of
+actual bijective labels. N=C-p and E=kf. The number G of new neighbors
+is unknown before expansion, but max(0,f-p) <= G <= min(N,E):
+any one bijective label gives f distinct targets, and at most p are
+blocked; the total labeled edges and eligible domain bound the upper
+side. Pull performs between N and kN inverse tests.
+
+A conditional nonnegative phase-cost model separately prices:
+- same-mode fixed preparation, sampling and host remainder;
+- push generation from E, G, E-G and constant scan work;
+- full snapshot retirement from R and constant word scan;
+- pull sweep from N, inverse-test interval, R, G, N-G and fixed scan.
+
+For a past phase duration t, the minimum and maximum ratios of new
+to observed feature counts (including one for fixed work) give
+outward-rounded bounds for any nonnegative contribution weights in
+that model. A newly possible contribution with no past support has
+an unbounded upper side, not a fabricated zero rate. Prior phase
+samples must be completed, with no sample extraction (frontier
+larger than output cap) or failed/discarded compressed preparation.
+Push samples match the actual reused-age snapshot kind; pull always
+uses the same packed sweep. The phase intervals sum with observed
+fixed remainder, and the union over all compatible observations
+retains timing variation. The model is conditional: contention,
+data-dependent device effects and nonlinearity are not guaranteed
+to obey it. It does not claim deterministic wall-time bounds.
+
+Only if the pull upper endpoint lies strictly below the push lower
+endpoint do we override the logical candidate. Otherwise retain the
+ordinary exact decision. No forced probes, hardware-model constants,
+invented priors or cross-invocation timing transfers. The Python
+receipt recomputes the complete interval from prior actual rows,
+including reused-age counts and unknown output bounds, then verifies
+the recorded mode and decision. Tests use synthetic phase times
+solely to test the arithmetic, including newly unsupported work.

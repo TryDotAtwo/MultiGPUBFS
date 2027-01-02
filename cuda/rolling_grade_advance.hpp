@@ -86,7 +86,7 @@ Outcome advance(std::array<Rank,Max>& ranks,unsigned world,const uint64_t* ends,
     uint64_t C,Radix radix,unsigned period,unsigned history,unsigned grade,unsigned slot,
     unsigned target_grade,unsigned target_slot,uint64_t index,uint64_t current,uint64_t labels,
     const uint64_t* layers,uint64_t* owner_rows,const uint64_t* aux,bool core_ready,
-    gc::Row& cost,Push push,Pull pull){
+    gc::Row& cost,const uint64_t* cost_rows,uint32_t sample_cap,Push push,Pull pull){
     auto receipt=[&](uint64_t i,unsigned r,unsigned f)->uint64_t&{return owner_rows[(i*world+r)*4+f];};
     const uint64_t ages=std::min<uint64_t>(history,index/period);
     uint64_t old=0;for(uint64_t j=1;j<=ages;++j)old+=layers[index-j*period];
@@ -113,6 +113,14 @@ Outcome advance(std::array<Rank,Max>& ranks,unsigned world,const uint64_t* ends,
     }
     if(old_check!=old||src_check!=current)throw std::runtime_error("rolling owner receipt mismatch");
     bool use_push=useful&&relevant&&current<=(relevant-1)/labels;
+    if(use_push&&active==1&&cost_rows){
+        for(unsigned i=0;i<world;++i)if(ranks[i].words){
+            if(mode[i]==2||mode[i]==3)
+                use_push=!gc::prefer_rolling_pull(cost,cost_rows,layers,index,old,reused[i],current,C,labels,
+                    period,history,sample_cap,mode[i]);
+            break;
+        }
+    }
     if(use_push){
         for(unsigned i=0;i<world;++i)if(mode[i]==4){
             auto& r=ranks[i];check(cudaSetDevice(r.device),"rolling prepare device");

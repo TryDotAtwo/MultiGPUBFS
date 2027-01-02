@@ -185,6 +185,14 @@ def test_rolling_native_sparse_normal_plan_receipt_and_fallback():
     assert out["graded_plane_push"]["core_admitted"] and out["layer_commit_modes"][1]==2
     assert out["graded_layer_phase_costs"][1]["old"]==1
     assert _topspin._observed_allocation(plan,out,1)["scratch_bytes_by_rank"]==[12]
+    called=[]
+    def new(*a):
+        called.append(True);return hybrid(*a)
+    lib.mgbfs_rolling_graded_permutation_rolling_push_v2=lambda:32
+    lib.mgbfs_rolling_graded_permutation_traverse_rolling_push_v2=new
+    out=native_call(plan,lib,_topspin._Result,_topspin._Cancel,8,32)
+    assert called and out["graded_plane_push"]["core_admitted"]
+    lib.mgbfs_rolling_graded_permutation_rolling_push_v2=lambda:31
     lib.mgbfs_rolling_graded_permutation_rolling_push_v1=lambda:0
     out=native_call(plan,lib,_topspin._Result,_topspin._Cancel,8,32)
     assert not out["graded_plane_push"]["core_admitted"] and out["layer_commit_modes"][1]==1
