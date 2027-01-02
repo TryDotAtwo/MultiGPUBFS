@@ -7,7 +7,7 @@ index chart or a closed binary function basis; no whole-state enumeration.
 from collections import deque
 from dataclasses import dataclass, replace
 from itertools import product
-from math import isqrt, prod
+from math import gcd, isqrt, lcm, prod
 from sys import getsizeof
 from time import monotonic
 
@@ -161,6 +161,175 @@ def _index_program(domains,rules,tables,lease):
     return prime,features,output,"index"
 
 
+def _cyclic_index_program(domains,rules,tables,lease):
+    """Exact homomorphisms between the actual finite cyclic index domains.
+
+    A_i = Z/m_i. Embed A_i as (Q/m_i) Z/Q, Q=lcm_i m_i.
+    Affine index functions must also respect the cyclic quotient: the
+    coefficient a_ij is admissible iff m_i divides a_ij*m_j.
+    """
+    orders=tuple(map(len,domains));q=1
+    for n in orders:
+        lease.charge();q=lcm(q,n)
+        if q>1<<31:return None # GraphDefinition's actual modulus contract
+    if q<2:return None
+    # All transitions are still checked; the preceding exact bit-floor
+    # gate already avoids redundant uniform prime representations.
+    features=tuple((1,) if n>1 else () for n in orders)
+    output=[{} for _ in features]
+    for row,table in zip(rules,tables,strict=True):
+        label,target,sources,_,_=row;mi=orders[target]
+        if mi==1:continue
+        base=(0,)*len(sources);bias=table[base];coeff=[]
+        for j,source in enumerate(sources):
+            mj=orders[source]
+            if mj==1:continue
+            point=list(base);point[j]=1
+            a=(table[tuple(point)]-bias)%mi
+            if a*mj%mi:return None
+            c=(a*mj//mi)%mj
+            # Equivalent on the admitted ideal; choose smaller signed
+            # representative to minimize the worst signed-word sum.
+            if 2*c>mj:c-=mj
+            coeff.append((j,source,a,c))
+        for point,value in table.items():
+            lease.charge(1+len(coeff))
+            if (bias+sum(a*point[j] for j,_,a,_ in coeff))%mi!=value:return None
+        physical_bias=(q//mi)*bias
+        if q&(q-1):
+            lower=upper=physical_bias
+            for _,source,_,c in coeff:
+                extent=q-q//orders[source]
+                lower+=min(0,c*extent);upper+=max(0,c*extent)
+            # This bound also suffices for every intermediate partial sum:
+            # all signed terms lie in intervals containing zero.
+            if lower<I64_MIN or upper>I64_MAX:return None
+        output[target][label,0]=(physical_bias,tuple((source,0,c) for _,source,_,c in coeff if c))
+    return q,features,output,"cyclic-index"
+
+
+
+def _composed_cycle(slices,n,lease):
+    """Offer a full cyclic orbit from actual local permutation powers.
+
+    In an abelian transitive action the image acts regularly. It is
+    cyclic precisely when its exponent equals n. Prime-power parts
+    of actual generators then supply a generator without enumerating
+    the group. We verify the resulting full cycle even for other
+    actions; failure does not exclude a different representation.
+    """
+    factors=[];rest=n;d=2
+    while d*d<=rest:
+        lease.charge()
+        if rest%d==0:
+            part=1
+            while rest%d==0:
+                lease.charge();rest//=d;part*=d
+            factors.append(part)
+        d+=1
+    if rest>1:factors.append(rest)
+    if not factors:return None
+    best=[None]*len(factors)
+    for m in slices:
+        lease.charge(n)
+        lease.storage.fits(n*(5*lease.storage.pointer+getsizeof(n)))
+        if len(set(m))!=n:continue
+        seen=[False]*n;order=1
+        for i in range(n):
+            if seen[i]:continue
+            x=i;length=0
+            while not seen[x]:
+                lease.charge();seen[x]=True;x=m[x];length+=1
+            order=lcm(order,length)
+        for j,part in enumerate(factors):
+            lease.charge()
+            if order%part==0:
+                exponent=order//part
+                if best[j] is None or exponent.bit_length()<best[j][0].bit_length():
+                    lease.storage.retain(getsizeof(m)+getsizeof(exponent)+2*lease.storage.pointer)
+                    best[j]=(exponent,m)
+    if any(x is None for x in best):return None
+    identity=tuple(range(n))
+    lease.storage.fits(4*lease.storage.tuple_bytes(n))
+    def compose(a,b):
+        lease.charge(n);return tuple(a[x] for x in b)
+    result=identity
+    for exponent,m in best:
+        power=identity
+        while exponent:
+            if exponent&1:power=compose(m,power)
+            exponent>>=1
+            if exponent:m=compose(m,m)
+        result=compose(power,result)
+    seq=[];seen=set();x=0
+    while x not in seen:
+        lease.charge();seen.add(x);seq.append(x);x=result[x]
+    return tuple(seq) if x==0 and len(seq)==n else None
+
+def _cycle_index_order(domains,rules,tables,by_target,lease):
+    """Discover coordinate order from actual rooted full-cycle slices.
+
+    The slice need not be independent of other coordinates. It is only
+    a proposed basis: the complete original local tables are checked
+    after reindexing. No combinations of speculative permutations.
+    """
+    lease.storage.fits(sum(map(len,domains))*4*lease.storage.pointer)
+    orders=[]
+    for i,domain in enumerate(domains):
+        n=len(domain);chosen=None
+        if n>1:
+            for key in by_target[i]:
+                lease.charge();sources=rules[key][2]
+                if i not in sources:continue
+                pos=sources.index(i);point=[0]*len(sources);seen=set();seq=[];x=0
+                lease.storage.fits(n*(5*lease.storage.pointer+getsizeof(n)))
+                while x not in seen:
+                    lease.charge(1+len(sources));seen.add(x);seq.append(x)
+                    point[pos]=x;x=tables[key][tuple(point)]
+                if x==0 and len(seq)==n:
+                    chosen=tuple(seq);break
+            if chosen is None:
+                def slices():
+                    for key in by_target[i]:
+                        lease.charge();sources=rules[key][2]
+                        if i not in sources:continue
+                        pos=sources.index(i);point=[0]*len(sources);m=[]
+                        lease.storage.fits(lease.storage.tuple_bytes(n))
+                        for x in range(n):
+                            lease.charge(1+len(sources));point[pos]=x
+                            m.append(tables[key][tuple(point)])
+                        yield tuple(m)
+                chosen=_composed_cycle(slices(),n,lease)
+        orders.append(chosen if chosen is not None else tuple(range(n)))
+    if all(all(i==v for i,v in enumerate(seq)) for seq in orders):return None
+    return _reindex_tables(domains,rules,tables,orders,lease)
+
+
+def _reindex_tables(domains,rules,tables,orders,lease):
+    """Transport original checked tables; never repeat physical expansion."""
+    inverse=[None]*len(domains);changed=[];permuted=set()
+    for i,(domain,seq) in enumerate(zip(domains,orders,strict=True)):
+        lease.charge(len(domain))
+        inv=[0]*len(seq)
+        for j,k in enumerate(seq):
+            inv[k]=j
+            if k!=j:permuted.add(i)
+        inverse[i]=tuple(inv);changed.append(tuple(domain[k] for k in seq))
+    new=[]
+    for row,table in zip(rules,tables,strict=True):
+        _,target,sources,_,_=row
+        if target not in permuted and not any(i in permuted for i in sources):
+            new.append(table);continue
+        mapped={}
+        for point,value in table.items():
+            lease.charge(1+len(sources));out=tuple(inverse[i][v] for i,v in zip(sources,point,strict=True))
+            lease.retain(getsizeof(out)+getsizeof(value)+4*lease.storage.pointer)
+            mapped[out]=inverse[target][value]
+        if len(mapped)!=len(table):raise RuntimeError("FINITE_CYCLIC_REINDEX")
+        new.append(mapped)
+    return tuple(changed),tuple(new)
+
+
 class _BinaryBasis:
     """Stable original feature list; reduced pivot vectors carry coefficients."""
     def __init__(self):self.features=[];self.pivots={}
@@ -231,10 +400,11 @@ class FiniteDomainGraph:
     translation_rank:int=0
     joint_features:tuple=()
     control_certificate:dict|None=None
+    cyclic_translation_lower:int=1
 
     @property
     def lower_bound(self):
-        return max(self.prime**self.translation_rank,
+        return max(self.prime**self.translation_rank,self.cyclic_translation_lower,
                    self.control_certificate["lower_bound"] if self.control_certificate else 1)
 
     @property
@@ -242,6 +412,7 @@ class FiniteDomainGraph:
 
     @property
     def bits(self):
+        if self.mode=="cyclic-index":return sum((len(d)-1).bit_length() for d in self.domains)
         return (len(self.joint_features) if self.mode in ("binary-polynomial","field-polynomial") else sum(map(len,self.features)))*(self.prime-1).bit_length()
 
     def encode(self,state):
@@ -252,8 +423,8 @@ class FiniteDomainGraph:
             if x not in d:raise ValueError("FINITE_DOMAIN_PHYSICAL")
             index=d.index(x);indices.append(index)
             if self.mode in ("binary-polynomial","field-polynomial"):continue
-            if self.mode=="index":
-                if features:out.append(index)
+            if self.mode in ("index","cyclic-index"):
+                if features:out.append(index*(self.prime//len(d) if self.mode=="cyclic-index" else 1))
             else:out.extend((f>>index)&1 for f in features)
         if self.mode=="binary-polynomial":
             from .finite_domain_polynomial import evaluate
@@ -270,8 +441,12 @@ class FiniteDomainGraph:
         out=[];at=0;indices=[]
         for d,features in zip(self.domains,self.features,strict=True):
             k=len(features)
-            if self.mode in ("index","field-polynomial"):
+            if self.mode in ("index","field-polynomial","cyclic-index"):
                 index=state[at] if k else 0
+                if self.mode=="cyclic-index" and k:
+                    divisor=self.prime//len(d)
+                    if index%divisor:raise ValueError("FINITE_DOMAIN_NATIVE_IDEAL")
+                    index//=divisor
                 if index>=len(d):raise ValueError("FINITE_DOMAIN_NATIVE")
             elif self.mode=="binary-polynomial":
                 index=sum(state[at+i]<<i for i in range(k))
@@ -298,6 +473,9 @@ class FiniteDomainGraph:
             mode=self.mode,prime=self.prime,anchor=self.anchor,domains=[list(v) for v in self.domains],
             feature_basis=[[hex(f) for f in fs] for fs in self.features],key_bits=self.bits,
             translation_rank=self.translation_rank,reachable_lower_bound=self.lower_bound)
+        if self.mode=="cyclic-index":
+            value["cyclic_orders"]=list(map(len,self.domains))
+            value["cyclic_translation_lower"]=self.cyclic_translation_lower
         if self.control_certificate is not None:value["control"]=self.control_certificate
         if self.lower_bound==self.hull_size:
             value["reachable_states"]=self.hull_size
@@ -310,7 +488,7 @@ class FiniteDomainGraph:
         return value
 
 
-def _lower(graph,domains,program,storage,work):
+def _lower(graph,domains,program,storage,work,*,cyclic_claim=None):
     prime,features,output,mode=program
     k=sum(map(len,features))
     # The affine anchor is needed only if some actual pullback has bias.
@@ -327,7 +505,7 @@ def _lower(graph,domains,program,storage,work):
     storage.retain(matrix_payload)
     offsets=[];at=0
     for f in features:offsets.append(at);at+=len(f)
-    matrices=[];translation_basis={};rank_work=work
+    matrices=[];translation_basis={};rank_work=work;cyclic_vectors=[]
     for label in range(generators):
         storage.check()
         a=[0]*(width*width);pure=True;delta=[0]*k
@@ -340,7 +518,9 @@ def _lower(graph,domains,program,storage,work):
                 if anchor:a[row*width+width-1]=bias
         if anchor:a[-1]=1
         matrices.append((a,prime))
-        if pure:
+        if pure and mode=="cyclic-index":
+            if any(delta):cyclic_vectors.append(tuple(delta))
+        elif pure:
             # The positive semigroup of pure translations contains every
             # vector in their F_p span. A partially processed basis is
             # still a sound lower bound if this optional work is exhausted.
@@ -357,7 +537,39 @@ def _lower(graph,domains,program,storage,work):
     expected=min(hint,bound) if hint is not None else bound
     native=GraphDefinition.matrix(width,1,matrices,[0]*k+([1] if anchor else []),
         name=graph._data["name"],generator_names=graph.generator_names,expected_max_unique_states=expected if expected<1<<64 else None)
-    plan=FiniteDomainGraph(graph.digest(),native,domains,features,prime,mode,anchor,len(translation_basis))
+    lower=1
+    if mode=="cyclic-index" and cyclic_vectors:
+        from .incoming_credit import _modular_reduce
+        # A positive semigroup of translations over a finite ring is
+        # the subgroup they generate. Exact module diagonalization,
+        # not field rank, gives its cardinality.
+        from .structural_storage import ProofUnavailable
+        # Independent literal axis shifts already yield an exact cheap
+        # subgroup and remain a sound lower bound if the more general
+        # reduction cannot earn its actual input-sized work lease.
+        divisors=[prime]*k
+        for v in cyclic_vectors:
+            support=[i for i,a in enumerate(v) if a]
+            if len(support)==1:
+                i=support[0];divisors[i]=gcd(divisors[i],v[i])
+        lower=prod(prime//d for d in divisors)
+        # If all generators are axial, this is the full translation
+        # subgroup. Otherwise use exact modular elimination when admitted.
+        if (cyclic_claim!=lower and any(sum(bool(a) for a in v)>1 for v in cyclic_vectors)):
+            remaining=work
+            def tick():
+                nonlocal remaining
+                storage.check();remaining-=max(k,len(cyclic_vectors))
+                if remaining<0:raise ProofUnavailable("FINITE_CYCLIC_TRANSLATION_WORK")
+            try:
+                matrix=tuple(v[i] for i in range(k) for v in cyclic_vectors)
+                _,diag,_,_=_modular_reduce(matrix,k,prime,tick,columns=len(cyclic_vectors))
+                lower=prod(prime//gcd(prime,d) for d in diag)
+            except (ProofUnavailable,MemoryError):pass
+        storage.check()
+    if mode=="cyclic-index" and cyclic_claim is not None and lower!=cyclic_claim:return None
+    plan=FiniteDomainGraph(graph.digest(),native,domains,features,prime,mode,anchor,len(translation_basis),
+                           cyclic_translation_lower=lower)
     if plan.lower_bound>plan.hull_size:raise RuntimeError("FINITE_DOMAIN_TRANSLATION_BOUND")
     if plan.decode(native.start)!=graph.start or plan.encode(graph.start)!=native.start:raise RuntimeError("FINITE_DOMAIN_ROOT")
     return plan
@@ -452,11 +664,12 @@ def _compile(graph,deadline=None,supplied=None,*,portfolio=False):
         supplied.get("domains") if supplied is not None else None)
     # Either lowering is bounded by the same actual root expansion. The
     # product tables have already been computed; never re-enumerate them.
-    choices=[];attempts=[]
+    choices=[];attempts=[];table_context={}
     requested=supplied.get("mode") if supplied is not None else None
-    for mode in ("index","binary-function","binary-polynomial","field-polynomial"):
+    for mode in ("index","cyclic-index","binary-function","binary-polynomial","field-polynomial"):
         if requested is not None and mode!=requested:continue
         lease=_Lease(work,entries+graph.state_elements,storage)
+        selected_domains,selected_tables=domains,tables
         try:
             if mode=="binary-polynomial":
                 from .finite_domain_polynomial import compile_polynomial_program
@@ -470,12 +683,21 @@ def _compile(graph,deadline=None,supplied=None,*,portfolio=False):
                     attempts.append(dict(mode=mode,status="NO_CERTIFICATE"));continue
                 plan=_lower_field_polynomial(graph,domains,program,prime,storage,work)
             else:
-                program=_index_program(domains,rules,tables,lease) if mode=="index" else _binary_program(domains,rules,tables,by_target,lease)
+                program=(_index_program(domains,rules,tables,lease) if mode=="index" else
+                         _cyclic_index_program(domains,rules,tables,lease) if mode=="cyclic-index" else
+                         _binary_program(domains,rules,tables,by_target,lease))
+                if program is None and mode=="cyclic-index" and supplied is None:
+                    reordered=_cycle_index_order(domains,rules,tables,by_target,lease)
+                    if reordered is not None:
+                        selected_domains,selected_tables=reordered
+                        program=_cyclic_index_program(selected_domains,rules,selected_tables,lease)
                 if program is None:
                     attempts.append(dict(mode=mode,status="NO_CERTIFICATE"));continue
-                plan=_lower(graph,domains,program,storage,work)
+                plan=_lower(graph,selected_domains,program,storage,work,
+                            cyclic_claim=supplied.get("cyclic_translation_lower") if supplied is not None and mode=="cyclic-index" else None)
             if plan is not None:
                 choices.append(plan);attempts.append(dict(mode=mode,status="CERTIFIED",bits=plan.bits))
+                if selected_domains!=domains:table_context[plan.graph.digest()]=selected_tables
             else:attempts.append(dict(mode=mode,status="NO_CERTIFICATE"))
             # Exact injectivity on the full box gives this information lower
             # bound. When index reaches it, no binary chart has a smaller
@@ -492,24 +714,33 @@ def _compile(graph,deadline=None,supplied=None,*,portfolio=False):
     # A box alone establishes only an upper bound. Independently controllable
     # coordinates and joint surjective assignments can certify the lower.
     # Historical receipts must retain their original proof semantics.
-    control=None
-    if ((supplied is None and selected.lower_bound<selected.hull_size)
-            or (supplied is not None and "control" in supplied)):
-        from .finite_domain_control import certify_control
-        control=certify_control(domains,rules,tables,by_target,
+    control_cache={}
+    def with_control(plan):
+        if not ((supplied is None and plan.lower_bound<plan.hull_size)
+                or (supplied is not None and "control" in supplied)):
+            return plan
+        if plan.domains not in control_cache:
+            from .finite_domain_control import certify_control
+            rows=table_context.get(plan.graph.digest(),tables)
+            control_cache[plan.domains]=certify_control(plan.domains,rules,rows,by_target,
                                 _Lease(work,entries+graph.state_elements,storage),graph.generator_count)
-        if control is not None and control["lower_bound"]>selected.lower_bound:
-            selected=replace(selected,control_certificate=control)
+        control=control_cache[plan.domains]
+        if control is not None and control["lower_bound"]>plan.lower_bound:
+            return replace(plan,control_certificate=control)
+        return plan
+    selected=with_control(selected)
     if not portfolio:return selected
-    # Every acquired exact chart is an executable offer. Reuse the one
-    # physical controllability certificate; no recomputation per mode.
+    # Reuse physical controllability proof for the same coordinate
+    # order. A different certified indexing has its own replay context
+    # (including deterministic acquisition budget), not a guessed proof.
     offered={}
     for plan in sorted(choices,key=lambda p:(p.bits,p.graph.state_elements)):
+        control=control_cache.get(plan.domains)
         if control is not None and control["lower_bound"]>plan.lower_bound:
             plan=replace(plan,control_certificate=control)
         offered.setdefault(plan.graph.digest(),plan)
     seen={r["mode"] for r in attempts}
-    for mode in ("index","binary-function","binary-polynomial","field-polynomial"):
+    for mode in ("index","cyclic-index","binary-function","binary-polynomial","field-polynomial"):
         if mode not in seen:attempts.append(dict(mode=mode,status="UNACQUIRED_AFTER_BIT_FLOOR"))
     return FiniteDomainPortfolio(tuple(offered.values()),tuple(attempts))
 
@@ -527,7 +758,13 @@ def compile_finite_domain_portfolio(graph,*,deadline=None):
 def restore_finite_domain_graph(graph,supplied):
     if (not isinstance(supplied,dict) or supplied.get("kind")!="matrix-finite-domain-v1"
             or supplied.get("original_graph_sha256")!=graph.digest() or not isinstance(supplied.get("domains"),list)
-            or supplied.get("mode") not in ("index","binary-function","binary-polynomial","field-polynomial")):return None
+            or supplied.get("mode") not in ("index","cyclic-index","binary-function","binary-polynomial","field-polynomial")):return None
+    if supplied.get("mode")=="cyclic-index":
+        lower=supplied.get("cyclic_translation_lower");orders=supplied.get("cyclic_orders")
+        if (type(lower) is not int or lower<1 or not isinstance(orders,list)
+                or any(type(n) is not int or n<1 for n in orders)
+                or orders!=[len(d) if isinstance(d,list) else -1 for d in supplied["domains"]]):
+            return None
     try:
         plan=_compile(graph,supplied=supplied)
         return plan if plan is not None and plan.proof()==supplied else None
