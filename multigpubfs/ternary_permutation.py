@@ -43,8 +43,8 @@ class TernaryPermutation:
     def words(self):
         return (self.domain+19)//20
 
-    def estimate(self,inventory,atomic_peer_access,*,terminal_capacity,context_guard):
+    def estimate(self,inventory,atomic_peer_access,*,terminal_capacity,context_guard,deadline=None):
         """Only actual native peer atomic capability certifies a multi-rank plan."""
         return estimate_word_arena(self.words,4,len(self.coordinates)*len(self.moves),
                                   self.domain,1.6,inventory,atomic_peer_access,
-                                  terminal_capacity,context_guard)
+                                  terminal_capacity,context_guard,deadline=deadline)

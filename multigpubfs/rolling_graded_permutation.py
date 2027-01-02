@@ -48,9 +48,9 @@ class RollingGradedPermutation:
     @property
     def arena_bytes(self):return 4*self.period*self.words
 
-    def estimate(self,inventory,peers,*,terminal_capacity,context_guard):
+    def estimate(self,inventory,peers,*,terminal_capacity,context_guard,deadline=None):
         return estimate_word_arena(self.words,8,len(self.coordinates)*len(self.moves),
-            self.domain,32/self.slots,inventory,peers,terminal_capacity,context_guard)
+            self.domain,32/self.slots,inventory,peers,terminal_capacity,context_guard,deadline=deadline)
 
     def shorten_to_capacity(self,history_limit,check,*,receipt=None):
         """Optional exact positive relations, never a graph-name rule."""

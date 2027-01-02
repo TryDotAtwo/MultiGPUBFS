@@ -576,7 +576,7 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
         peer = [[i==j or edges.get((devices[i],devices[j]))==1 for j in range(len(devices))]
                 for i in range(len(devices))]
         plan = proof.estimate(inventory,peer,terminal_capacity=_TERMINAL_CAPACITY,
-                               context_guard=_DENSE_CONTEXT_GUARD)
+                               context_guard=_DENSE_CONTEXT_GUARD,deadline=deadline)
     if plan is None:
         return None
     from .graded_plane_push import lease
@@ -634,7 +634,7 @@ def rolling_graded_permutation_capacity_request(graph, max_seconds, capabilities
                 if edges is None:return None
                 peer=[[i==j or edges.get((devices[i],devices[j]))==1 for j in range(len(devices))]
                         for i in range(len(devices))]
-            plan=p.estimate(inventory,peer,terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
+            plan=p.estimate(inventory,peer,terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD,deadline=deadline)
         return plan
     plan=estimate(proof)
     if plan is None and deadline is not None and capabilities.get("rolling_graded_permutation_word_v1") is True:
@@ -715,16 +715,16 @@ def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,in
     words=(g.class_size+slots-1)//slots
     if available<4*g.period*words or (not witnessed_capacity_stop and available>=(2*domain+7)//8):return None
     n=extra["n"];row_bytes=4*len(extra["rotation_moves"])*n*(n+1)
-    def estimate(peers):
+    def estimate(peers,search_deadline=None):
         return estimate_word_arena(words,4*g.period,row_bytes,domain,32/slots if rolling else 1,inventory,peers,
-                                   _TERMINAL_CAPACITY,_DENSE_CONTEXT_GUARD)
+                                   _TERMINAL_CAPACITY,_DENSE_CONTEXT_GUARD,deadline=search_deadline)
     plan=estimate([[i==j for j in range(len(devices))] for i in range(len(devices))])
     if plan is None and len(devices)>1:
         from .gpu_memory import discover_arena_peers
         edges=discover_arena_peers(devices,env,deadline)
         if edges is None:return None
         plan=estimate([[i==j or edges.get((devices[i],devices[j]))==1 for j in range(len(devices))]
-                       for i in range(len(devices))])
+                       for i in range(len(devices))],deadline)
     if plan is None:return None
     from .graded_plane_push import lease
     push=lease(plan,inventory,capabilities.get("graded_affine_push_metadata_bytes",0),row_bytes,
@@ -813,16 +813,16 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
         digest=hashlib.sha256(json.dumps([program,suffix,witnesses],separators=(",",":")).encode()).hexdigest()
         check()
     except (ProofUnavailable,MemoryError,OverflowError):return None
-    def estimate(peers):
+    def estimate(peers,search_deadline=None):
         return estimate_word_arena(words,4*g.period,fixed,domain,32/slots,inventory,peers,
-                                   _TERMINAL_CAPACITY,_DENSE_CONTEXT_GUARD)
+                                   _TERMINAL_CAPACITY,_DENSE_CONTEXT_GUARD,deadline=search_deadline)
     plan=estimate([[i==j for j in range(len(devices))] for i in range(len(devices))])
     peers=None
     if plan is None and len(devices)>1:
         from .gpu_memory import discover_arena_peers
         peers=discover_arena_peers(devices,env,deadline)
         if peers is not None:plan=estimate([[i==j or peers.get((devices[i],devices[j]))==1 for j in range(len(devices))]
-                       for i in range(len(devices))])
+                       for i in range(len(devices))],deadline)
     if plan is None and not g.positive_words:
         try:
             shorter=shorten(g,fixed)
@@ -836,7 +836,7 @@ def lifted_tuple_grade_capacity_request(graph,max_seconds,capabilities,env,devic
                 decoder=chart.decoder_payload();plan=estimate([[i==j for j in range(len(devices))] for i in range(len(devices))])
                 if plan is None and peers is not None:
                     plan=estimate([[i==j or peers.get((devices[i],devices[j]))==1 for j in range(len(devices))]
-                        for i in range(len(devices))])
+                        for i in range(len(devices))],deadline)
         except (ProofUnavailable,MemoryError,OverflowError):return None
     if plan is None or time.monotonic()>=deadline:return None
     push={}
@@ -913,12 +913,23 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
             peer=_invoke(dict(**probe,probe_abi=True,library=library,devices=devices,max_seconds=None),env,deadline)
         except (FrontierUnavailable,ProfileBudgetExpired,subprocess.TimeoutExpired):
             return None
-        plan=proof.estimate(inventory,peer.get("atomic_peer_access") or (),
-                            terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
+        atomic=peer.get("atomic_peer_access") or ()
+        direct=peer.get("direct_peer_access") or ()
+        def estimate(edges,search_deadline=None):
+            return proof.estimate(inventory,edges,terminal_capacity=_TERMINAL_CAPACITY,
+                                  context_guard=_DENSE_CONTEXT_GUARD,deadline=search_deadline)
+        plan=estimate(atomic)
         if plan is None and modes:
-            plan=proof.estimate(inventory,peer.get("direct_peer_access") or (),
-                                terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
-            serial=plan is not None
+            plan=estimate(direct)
+        if plan is None and deadline is not None:
+            # Search the broader feasible direct-read graph once. Avoid
+            # spending the whole proof lease on a narrower atomic graph
+            # before checking the exact serial alternative.
+            plan=estimate(direct if modes else atomic,deadline)
+        if plan is not None:
+            active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
+            serial=any(i!=j and (len(atomic)!=len(devices) or len(atomic[i])!=len(devices)
+                        or atomic[i][j] is not True) for i in active for j in active)
     if plan is None:return None
     rank_layout="ternary_lex";coordinates=proof.coordinates;moves=proof.moves
     tokens=proof.start_tokens;labels=proof.labels;dihedral={}

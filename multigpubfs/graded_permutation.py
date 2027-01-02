@@ -5,6 +5,7 @@ module does not yet replace the measured ordinary execution selector.
 """
 from dataclasses import dataclass
 from math import factorial
+from time import monotonic
 
 _MAX_DEGREE = 20  # Largest factorial representable by native uint64 IDs.
 _WORD_BITS = 32   # Native per-warp bitmap word width.
@@ -74,7 +75,7 @@ class GradedPermutation:
     def words(self):
         return (self.domain // 2 + _WORD_BITS - 1) // _WORD_BITS
 
-    def estimate(self, inventory, peer_access, *, terminal_capacity, context_guard):
+    def estimate(self, inventory, peer_access, *, terminal_capacity, context_guard, deadline=None):
         """Exact fixed allocation plus caller's existing context headroom.
 
         Peer availability must be determined for the actual ordered pairs;
@@ -83,10 +84,10 @@ class GradedPermutation:
         """
         return estimate_word_arena(self.words,2*_WORD_BYTES,
                                    len(self.coordinates)*len(self.moves),self.domain,1,
-                                   inventory,peer_access,terminal_capacity,context_guard)
+                                   inventory,peer_access,terminal_capacity,context_guard,deadline=deadline)
 
 def estimate_word_arena(words,bytes_per_word,immutable_bytes,domain,bits_per_state,
-                        inventory,peer_access,terminal_capacity,context_guard):
+                        inventory,peer_access,terminal_capacity,context_guard,*,deadline=None):
     world = len(inventory)
     if not 1 <= world <= 128 or type(terminal_capacity) is not int or not 0 <= terminal_capacity < 2**32:
         raise ValueError("graded permutation arena shape")
@@ -127,12 +128,15 @@ def estimate_word_arena(words,bytes_per_word,immutable_bytes,domain,bits_per_sta
     counts = balanced(capacities)
     participating = [i for i, count in enumerate(counts) if count]
     if any(peer_access[i][j] is not True for i in participating for j in participating if i != j):
-        # A single-rank plan needs no peer information. A partial-clique
-        # search is a separate optional planning problem, not excluded.
-        if max(capacities) < words:
-            return None
-        i = max(range(world), key=capacities.__getitem__)
-        counts = [words if j == i else 0 for j in range(world)]
+        # A single-rank plan needs no peer information; retain it rather
+        # than buy a topology search. Otherwise seek a certified subset.
+        if max(capacities) >= words:
+            i = max(range(world), key=capacities.__getitem__)
+            counts = [words if j == i else 0 for j in range(world)]
+        else:
+            owners = capacity_clique(capacities,peer_access,words,deadline=deadline)
+            if owners is None:return None
+            counts=balanced(tuple(cap if i in owners else 0 for i,cap in enumerate(capacities)))
     ends=[]
     for count in counts:
         ends.append((ends[-1] if ends else 0)+count)
@@ -141,3 +145,59 @@ def estimate_word_arena(words,bytes_per_word,immutable_bytes,domain,bits_per_sta
                 guarded_bytes=tuple(size+context_guard if size else 0 for size in allocation),
                 rank_domain=domain, bits_per_state=bits_per_state,
                 full_domain_scan=True, performance="UNMEASURED")
+
+
+def capacity_clique(capacities,peer_access,required,*,deadline=None):
+    """Find mutually accessible owners with enough aggregate word capacity.
+
+    Only reciprocally verified edges are admitted. Polynomial seeded
+    witnesses precede exact branch-and-bound inside the existing time lease.
+    The coloring bound is the sum of maximum weights in independent color
+    classes. Deadline refusal is not a proof of infeasibility.
+    """
+    order=tuple(sorted((i for i,c in enumerate(capacities) if c),
+                       key=lambda i:(-capacities[i],i)))
+    limit=lambda: deadline is not None and monotonic()>=deadline
+    if not order or sum(capacities[i] for i in order)<required:return None
+    edges={i:sum(1<<j for j in order if j!=i and
+                 peer_access[i][j] is True and peer_access[j][i] is True) for i in order}
+    universe=sum(1<<i for i in order)
+    # Greedy witnesses are cheap and often enough for complete NVLink or
+    # PCIe islands. They certify only feasibility, not fastest placement.
+    for seed in order:
+        if limit():return None
+        group={seed};total=capacities[seed];pending=edges[seed]
+        for j in order:
+            if total>=required:return frozenset(group)
+            if pending>>j&1:
+                group.add(j);total+=capacities[j];pending&=edges[j]
+        if total>=required:return frozenset(group)
+    if deadline is None:return None # No unbounded exponential purchase.
+    def upper(mask):
+        # Partition the candidate-induced graph into independent sets.
+        # Each clique takes at most one member from each such set.
+        bound=0
+        while mask:
+            available=mask;largest=0
+            for j in order:
+                bit=1<<j
+                if available&bit:
+                    available&=~(edges[j]|bit);mask&=~bit
+                    largest=max(largest,capacities[j])
+            bound+=largest
+        return bound
+    def search(mask,remaining,chosen):
+        if remaining<=0:return frozenset(chosen)
+        if not mask or limit() or upper(mask)<remaining:return None
+        # Exclude each considered first vertex from later branches;
+        # every possible clique occurs in exactly one of these branches.
+        for j in order:
+            bit=1<<j
+            if not mask&bit:continue
+            if limit():return None
+            mask&=~bit
+            found=search(mask&edges[j],remaining-capacities[j],(*chosen,j))
+            if found is not None:return found
+            if upper(mask)<remaining:return None
+        return None
+    return search(universe,required,())

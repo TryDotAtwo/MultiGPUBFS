@@ -159,3 +159,34 @@ v2; the worker independently checks any exceptional push against
 actual owner geometry and recomputes its phase bounds before
 accepting a receipt. This is a forecast under the stated model,
 not a physical timing guarantee.
+
+### Capacity of a verified peer island
+
+A packed grade arena needs reciprocal direct access among its active
+owners (or native reciprocal atomic support for the parallel ternary
+arm). This is a weighted-clique feasibility question: each available
+rank has a word capacity after its exact immutable allocation,
+terminal buffers, and guard; find a clique whose capacities sum to at
+least the required number of words. Inactive ranks receive zero words.
+A failed all-rank layout is not proof that the available devices
+cannot support traversal.
+
+The estimator keeps an already fitting all-rank or single-rank plan.
+Otherwise it tries deterministic capacity-ranked clique witnesses.
+If necessary, branch and bound runs only under the existing selection
+deadline. Partition the candidate-induced graph into independent sets;
+a clique can take at most one vertex from each set, so the sum of the
+maximum capacities of those sets is an upper bound. Exclusion and
+reciprocal-neighbor intersection enumerate all cliques if the proof
+lease suffices. Unknown/asymmetric links are never treated as mutual.
+No guessed bandwidth or speed prior is used; a found witness certifies
+capacity only. Timeout is a refusal of this candidate, not a proof of
+infeasibility. Ternary planning tries cheap atomic and direct witnesses
+before searching the broader direct-read graph (when serial execution
+is supported).
+
+The exact layout and native peer checks remain unchanged. An illustrative
+host inventory with five 60-GiB ranks and a mutually accessible subset
+of three ranks admits an exact one-bit S15 arena that previously failed
+the all-rank topology check; this is a capacity calculation, not an
+observed physical multi-GPU run.
