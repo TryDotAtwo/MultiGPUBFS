@@ -570,7 +570,7 @@ class Cluster:
             policy_env["packet_bind_configured"] = _PACKET_BIND in env
         strategies = capabilities.get("segmented_strategies_v1")
         artifacts = _native_artifact_hashes(native, env) if world > 1 else None
-        from ._topspin import (dihedral_request, dihedral_storage_candidates, prioritize_dihedral_capacity,
+        from ._topspin import (dihedral_request, dihedral_storage_candidates, prioritize_dihedral_capacity, dihedral_rank_edit_requests,
                                rotation_execution_candidates)
 
         automatic_execution = (job["tune"] == "auto" and not manual and transport is None and packet_slots is None
@@ -1251,12 +1251,15 @@ class Cluster:
                     candidates = [key for key in configs if admitted.get(key)]
                     orbit_requests = dict(rotations) if orbit_devices else {}
                     if orbit is not None:
+                        orbit, decoded_rank_edit = dihedral_rank_edit_requests(orbit,capabilities,env)
                         orbit_requests["dihedral_dense"] = orbit
                         if orbit.get("dihedral_abi") == 2:
                             for request in dihedral_storage_candidates(
                                     graph, native, env, orbit_devices, orbit, inventory,
                                     capabilities.get("dihedral_frontier_arena_modes", 0) or 0, deadline):
                                 orbit_requests[f'dihedral_dense_{request["dihedral_bits"]}bit'] = request
+                        if decoded_rank_edit is not None:
+                            orbit_requests["dihedral_dense_decoded"] = decoded_rank_edit
                     candidates.extend(orbit_requests)
                     # Dihedral frontiers passed their own live ABI/memory admission;
                     # rotation descriptors still require execution comparison.

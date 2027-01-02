@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda/atomic>
+#include "topspin_factoradic_edits.hpp"
 
 namespace mgbfs::topspin {
 
@@ -951,19 +952,33 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
             discovered = admit<N, false, layout, Colored>(owner, ring, within);
             if (moves.count) {
                 Word distance = Multiset ? Word(ring / multiset.suffix_count) + 1 : 0;
-                const auto packed = Blocked ? decode_block_ring<N>(ring, blocks, distance)
-                                    : Multiset ? decode_dihedral_multiset_ring<N>(ring, multiset, distance)
-                                             : decode_dihedral_ring<N>(ring);
+                DihedralTokens<N> packed;
+                bool decoded = false;
                 while (phases) {
                     const Word phase = first_phase(phases);
                     for (Word move = 0; move < moves.count; ++move) {
-                        const auto id = Blocked
-                            ? Identity<N, layout>(block_destination<N>(packed, phase, distance, moves.move[move],
-                                                                       moves.inverse[move], blocks))
-                            : Multiset
-                            ? dihedral_multiset_destination<N>(packed, phase, distance, moves.move[move],
-                                                                moves.inverse[move], multiset)
-                            : dihedral_destination<N>(packed, phase, moves.move[move], moves.inverse[move]);
+                        Identity<N, layout> id = 0;
+                        bool direct = false;
+                        if constexpr (!Multiset && !Blocked) {
+                            uint64_t edited = 0;
+                            direct = rank_edits::dihedral<N>(ring,phase,moves.adjacent[move],edited);
+                            if (direct) id = Identity<N, layout>(edited);
+                        }
+                        if (!direct) {
+                            if (!decoded) {
+                                packed = Blocked ? decode_block_ring<N>(ring, blocks, distance)
+                                       : Multiset ? decode_dihedral_multiset_ring<N>(ring, multiset, distance)
+                                                  : decode_dihedral_ring<N>(ring);
+                                decoded = true;
+                            }
+                            id = Blocked
+                                ? Identity<N, layout>(block_destination<N>(packed, phase, distance, moves.move[move],
+                                                                           moves.inverse[move], blocks))
+                                : Multiset
+                                ? dihedral_multiset_destination<N>(packed, phase, distance, moves.move[move],
+                                                                    moves.inverse[move], multiset)
+                                : dihedral_destination<N>(packed, phase, moves.move[move], moves.inverse[move]);
+                        }
                         const auto target = id / (2 * N);
                         if (target >= owner.begin && target < owner.end) {
                             discovered += admit<N, false, layout, Colored>(

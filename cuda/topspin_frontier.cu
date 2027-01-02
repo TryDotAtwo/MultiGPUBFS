@@ -1238,7 +1238,7 @@ bool parse_rotations(Word n, const Word* permutations, Word move_count, Rotation
         throw std::invalid_argument("invalid rotation traversal action dimensions");
     bool even = true;
     const char* compiled_steps = std::getenv("MGBFS_ORBIT_DIRECT_STEPS");
-    const bool direct = !dihedral && (!compiled_steps || compiled_steps[0] != '0');
+    const bool direct = !compiled_steps || compiled_steps[0] != '0';
     for (Word move = 0; move < move_count; ++move) {
         const Word* row = permutations + move * n;
         Word used = 0, parity = 0;
@@ -1390,6 +1390,7 @@ extern "C" uint32_t mgbfs_topspin_max_devices_v3(void) {
 }
 
 extern "C" uint32_t mgbfs_dihedral_antipodal_v1(void) { return 1; }
+extern "C" uint32_t mgbfs_dihedral_adjacent_rank_v1(void) { return 1; }
 
 extern "C" uint32_t mgbfs_dihedral_max_degree_v1(void) {
     return mgbfs::topspin::dihedral_degree_limit;

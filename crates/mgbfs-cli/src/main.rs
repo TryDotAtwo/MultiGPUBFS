@@ -414,6 +414,7 @@ fn key_info() -> serde_json::Value {
         ("bitmap_dense_grouped_prefix_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_grouped_prefix_abi_ready())),
         ("bitmap_dense_wide_index_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_wide_index_abi_ready())),
         ("dihedral_frontier_v2", Value::from(mgbfs_runtime::segmented_strategy::dihedral_frontier_abi_ready())),
+        ("dihedral_adjacent_rank_v1", Value::from(mgbfs_runtime::segmented_strategy::dihedral_adjacent_rank_abi_ready())),
         ("dihedral_frontier_arena_modes", Value::from(mgbfs_runtime::segmented_strategy::dihedral_frontier_arena_modes())),
         ("bitmap_dense_relative_adjacent_rank_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_relative_adjacent_rank_abi_ready())),
         ("bitmap_dense_product_rank_v1", Value::from(mgbfs_runtime::segmented_strategy::bitmap_dense_product_rank_abi_ready())),

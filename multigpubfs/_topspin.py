@@ -193,6 +193,15 @@ def dihedral_request(graph, max_seconds):
                "rotation_moves": orbit.moves, "orbit_kind": "dihedral",
                "orbit_local_generators": orbit.local_generators, "rotation_full_domain": orbit.full_domain,
                "ring_capacity": 0, "max_seconds": normalize(max_seconds)}
+    # Complete actual rows certify cyclic adjacent support. Do not use
+    # the graph name or the expected number of affected layers.
+    n=request["n"]
+    adjacent=0
+    for row in orbit.moves:
+        support=tuple(i for i,x in enumerate(row) if i!=x)
+        if len(support)==2 and support[1]-support[0] in (1,n-1):
+            adjacent+=1
+    request["rotation_adjacent_moves"]=adjacent
     if orbit.start_tokens is not None:
         request.update(rank_layout="dihedral_multiset", start_tokens=orbit.start_tokens, token_labels=orbit.labels)
     blocks = orbit.block_codec(graph.start)
@@ -663,6 +672,24 @@ def dihedral_storage_candidates(graph, native, env, devices, orbit, inventory, m
             continue
 
 
+def dihedral_rank_edit_requests(request,capabilities,env):
+    """One matched decoded contrast; other arena widths keep their
+    ordinary default. The common prefix selector prices the actual pilot.
+    """
+    if (request.get("rank_layout")!="dihedral_permutations"
+            or request.get("n",0)<5 or not request.get("rotation_adjacent_moves")
+            or capabilities.get("dihedral_adjacent_rank_v1") is not True):
+        return request,None
+    override=env.get("MGBFS_ORBIT_DIRECT_STEPS")
+    primary=dict(request,dihedral_rank_edit_supported=True,
+                 rotation_direct_steps=override is None or not override.startswith("0"))
+    # The phase geometry is a proof of applicability, not a traffic or
+    # throughput prediction; actual reachable frontier phases vary.
+    primary["dihedral_rank_edit_phases_per_adjacent_label"]=2*(request["n"]-4)
+    contrast=None if override is not None else dict(primary,rotation_direct_steps=False)
+    return primary,contrast
+
+
 def storage_candidates(requests, preset, env, *, explore=False):
     for request in requests:
         if (_ORBIT_BITS_ENV in env or "arena" in request or
@@ -755,6 +782,7 @@ def _native_call(request):
     rotation_types, rotation_args = [], []
     profiled = getattr(library, "mgbfs_orbit_traverse_profile_v1", None)
     committed = rank_storage = permutations = start_tokens = owner_ends = None
+    rank_edit=False
     stop_at_commit = profiled is not None and "pilot_layers" in request
     # Only the profiled ABI exposes committed counts, clocks and placement.
     # Retain the original stop for older libraries and explicit depth calls.
@@ -775,6 +803,13 @@ def _native_call(request):
         orbit = request.get("orbit_kind", "rotation")
         if orbit == "dihedral":
             function, abi = _dihedral_function(library, request)
+            rank_edit=getattr(library,"mgbfs_dihedral_adjacent_rank_v1",None)
+            if rank_edit is not None:
+                rank_edit.argtypes=[];rank_edit.restype=u32
+                rank_edit=rank_edit()==1
+            else:rank_edit=False
+            if request.get("dihedral_rank_edit_supported") and not rank_edit:
+                raise FrontierUnavailable("DIHEDRAL_ADJACENT_RANK_ABI_CHANGED")
             if request.get("probe_abi"):
                 return {"dihedral_abi": abi, "dihedral_modes": _arena_flags(library) if abi >= 2 else 0,
                         "block_codec": hasattr(library, "mgbfs_dihedral_blocks_v1")}
@@ -1033,7 +1068,10 @@ def _native_call(request):
         width_choice = dict(zip(("sampled_tiles", "completed_comparisons", "promoted_layers",
                                  "deployed_wide_tiles"), counters))
 
-    return {"last_peer_bytes": last_peer_bytes, "peer_bytes": peer_bytes, "width_choice": width_choice, "layers": layers[:result.layer_count], "status": result.status, "states": result.states,
+    return {"dihedral_rank_edit_enabled": bool(rank_edit and request.get("rank_layout")=="dihedral_permutations"
+            and request.get("n",0)>=5 and request.get("rotation_adjacent_moves")
+            and os.environ.get("MGBFS_ORBIT_DIRECT_STEPS","1")[:1]!="0"),
+            "last_peer_bytes": last_peer_bytes, "peer_bytes": peer_bytes, "width_choice": width_choice, "layers": layers[:result.layer_count], "status": result.status, "states": result.states,
             "live_decision": decision,
             "layer_committed_seconds": None if committed is None else [value / 1e9 for value in committed[:result.layer_count]],
             "layer_limit_at_commit": stop_at_commit, "stopped_at_checkpoint": stopped_at_checkpoint,
@@ -1262,6 +1300,8 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         env = dict(env, MGBFS_ORBIT_DIRECT_STEPS="1" if request["rotation_direct_steps"] else "0")
     native_result = (_invoke(arguments, env) if pilot_deadline is None
                      else _invoke(arguments, env, pilot_deadline))
+    if request.get("dihedral_rank_edit_supported") and native_result.get("dihedral_rank_edit_enabled") is not request.get("rotation_direct_steps"):
+        raise RuntimeError("DIHEDRAL_ADJACENT_RANK_RECEIPT")
     sizes = native_result["layers"]
     rank_layout = request["rank_layout"]
     rank_domain = request["rank_domain"]
@@ -1367,6 +1407,10 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         report["orbit_storage_bits_per_state"] = request.get("dihedral_bits", 3)
         report["orbit_local_generators"] = request["orbit_local_generators"]
         report["orbit_crossing_generators"] = len(request["rotation_moves"]) - request["orbit_local_generators"]
+        if "dihedral_rank_edit_enabled" in native_result:
+            report["dihedral_rank_edit_enabled"]=native_result["dihedral_rank_edit_enabled"]
+        if request.get("dihedral_rank_edit_supported"):
+            report["dihedral_rank_edit_phases_per_adjacent_label"]=request["dihedral_rank_edit_phases_per_adjacent_label"]
         if request.get("block_codec"):
             report["orbit_block_stride"] = request["block_codec"]["stride"]
             report["ambient_rank_domain"] = request["ambient_rank_domain"]

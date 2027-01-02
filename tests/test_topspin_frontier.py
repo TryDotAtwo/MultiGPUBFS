@@ -619,3 +619,48 @@ def test_free_width_peer_group_beyond_one_exchange(monkeypatch):
     bits.pop()
     assert snapshot() is None
     assert (6, 1) in options(8)
+
+
+def test_dihedral_rank_edit_contrast_uses_actual_certified_support_and_abi():
+    from math import factorial
+    for n in (5,8,14,17):
+        # Arbitrarily relabel physical positions. Actual row geometry, not
+        # graph names or degree, establishes the dihedral coordinate.
+        positions=list(range(n));positions=positions[::2]+positions[1::2]
+        def lift(row):
+            result=list(range(n))
+            for i,j in enumerate(row):result[positions[i]]=positions[j]
+            return result
+        cycle=[(i+1)%n for i in range(n)]
+        reflection=[(-i)%n for i in range(n)]
+        swap=list(range(n));swap[0],swap[-1]=swap[-1],swap[0]
+        graph=GraphDefinition.permutation(list(map(lift,(cycle,reflection,swap))),list(range(n)))
+        request=_topspin.dihedral_request(graph,None)
+        assert request["rank_domain"]==factorial(n)
+        assert request["rotation_adjacent_moves"]==1
+        direct,decoded=_topspin.dihedral_rank_edit_requests(request,{"dihedral_adjacent_rank_v1":True},{})
+        assert direct["rotation_direct_steps"] is True
+        assert decoded["rotation_direct_steps"] is False
+        assert direct["dihedral_rank_edit_phases_per_adjacent_label"]==2*(n-4)
+        assert {k:v for k,v in direct.items() if k!="rotation_direct_steps"}=={k:v for k,v in decoded.items() if k!="rotation_direct_steps"}
+        for flag in ("0","1"):
+            one,other=_topspin.dihedral_rank_edit_requests(request,{"dihedral_adjacent_rank_v1":True},{"MGBFS_ORBIT_DIRECT_STEPS":flag})
+            assert one["rotation_direct_steps"] is (flag=="1") and other is None
+        assert _topspin.dihedral_rank_edit_requests(request,{}, {})==(request,None)
+        repeated=dict(request,rank_layout="dihedral_multiset")
+        assert _topspin.dihedral_rank_edit_requests(repeated,{"dihedral_adjacent_rank_v1":True},{})==(repeated,None)
+        nonlocal_move=dict(request,rotation_adjacent_moves=0)
+        assert _topspin.dihedral_rank_edit_requests(nonlocal_move,{"dihedral_adjacent_rank_v1":True},{})==(nonlocal_move,None)
+
+
+def test_dihedral_direct_rank_refuses_stale_worker_capability_and_wrong_receipt(tmp_path,monkeypatch):
+    request=dict(n=7,mode="dense",rank_layout="dihedral_permutations",rotation_moves=(),
+                 orbit_kind="dihedral",dihedral_rank_edit_supported=True,rotation_direct_steps=True)
+    monkeypatch.setattr(_topspin.ct,"CDLL",lambda _:SimpleNamespace())
+    monkeypatch.setattr(_topspin,"_dihedral_function",lambda *_:(None,2))
+    with pytest.raises(_topspin.FrontierUnavailable,match="DIHEDRAL_ADJACENT_RANK_ABI_CHANGED"):
+        _topspin._native_call(dict(request,library="fixture"))
+    monkeypatch.setattr(_topspin,"_frontier_dependency",lambda *_:(None,"fixture"))
+    monkeypatch.setattr(_topspin,"_invoke",lambda *a,**k:{"dihedral_rank_edit_enabled":False})
+    with pytest.raises(RuntimeError,match="DIHEDRAL_ADJACENT_RANK_RECEIPT"):
+        _topspin.traverse(None,tmp_path/"result",None,{},(0,),request)

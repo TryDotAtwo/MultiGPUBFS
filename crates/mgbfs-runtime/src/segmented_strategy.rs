@@ -1536,6 +1536,19 @@ pub fn dihedral_frontier_abi_ready() -> bool {
     false
 }
 
+pub fn dihedral_adjacent_rank_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,
+            b"mgbfs_dihedral_adjacent_rank_v1\0".as_ptr().cast()) };
+        if marker.is_null() { return false; }
+        let version: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(marker) };
+        (unsafe { version() }) == 1
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn dihedral_frontier_arena_modes() -> u32 {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
