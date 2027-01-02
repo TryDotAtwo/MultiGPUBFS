@@ -2,6 +2,37 @@
 from time import monotonic
 
 
+def _unavailable_dense_twin_bound(arm,observed,capabilities):
+    """A capacity-only ceiling, never a fabricated native admission.
+
+    Only the exact sparse changed-row twin of the same rooted program is
+    used. Its actual one-parent plan maximizes history before the batch
+    selector. Increasing immutable program bytes cannot increase that
+    one-parent maximum; every possible dense batch is bounded by it.
+    """
+    from dataclasses import replace
+    from .affine_packed import native_program_geometry,PACKED_SHARED_OUTPUT_ABI
+    recipe=arm.recipe
+    if recipe is None or recipe.sparse_rows or recipe.certificate.get("schema") not in (2,3,4,5):return None
+    for other,evidence in observed:
+        if (other.recipe is None or not other.recipe.sparse_rows
+                or replace(other.recipe,sparse_rows=False)!=recipe
+                or other.preset!=arm.preset or other.memory.backend!=arm.memory.backend
+                or other.memory.strategy!=arm.memory.strategy or other.memory.launch_options!=arm.memory.launch_options
+                or replace(other.memory.workers,affine_sparse_rows=None)!=arm.memory.workers):continue
+        geo=evidence["geometry"];ceil=geo.get("one_parent_capacity_ceiling")
+        if ceil is None or any(x["history_layers"]!=1 for x in geo["ranks"]):continue
+        shared=capabilities.get(PACKED_SHARED_OUTPUT_ABI) is True
+        dense=native_program_geometry(recipe.certificate,shared_output=shared,reduced=recipe.reduced,allow_sparse_rows=False)
+        sparse=native_program_geometry(other.recipe.certificate,shared_output=shared,reduced=recipe.reduced,allow_sparse_rows=True)
+        d,s=dense["native_generator_bytes"],sparse["native_generator_bytes"]
+        if d<=s or any(row["generator_bytes"]!=s for row in geo["ranks"]):continue
+        return dict(method="EXACT_ROOTED_TWIN_ONE_PARENT_UPPER_V1",witness=other.recipe.candidate,
+                    capacity_upper_by_rank=list(ceil),dense_generator_bytes=d,sparse_generator_bytes=s,
+                    admission="UNVERIFIED",comparison_scope="CAPACITY_ONLY")
+    return None
+
+
 def compare_finite_domain_projection(baseline,native,chart,inventory,capabilities,env,deadline,topology,query):
     return compare_finite_domain_portfolio(baseline,((native,chart),),inventory,capabilities,env,deadline,topology,query)
 
@@ -125,6 +156,7 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
     has_compact=any(a.recipe.adapter=="matrix-rooted-sparse" for a in candidates)
     if has_compact:
         candidates=sorted(candidates,key=lambda a:a.recipe.adapter!="matrix-residue")
+    observed=[];pending_unverified=[]
     for arm in candidates:
         match=alias(arm)
         if deadline is not None and monotonic()>=deadline:
@@ -136,9 +168,13 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
             continue
         evidence=examine(baseline,arm,prior)
         if evidence is None:
-            unavailable.append(dict(candidate=arm.recipe.candidate,reason=last_error))
+            missing=dict(candidate=arm.recipe.candidate,reason=last_error)
+            unavailable.append(missing)
+            if last_error=="AFFINE_PACKED_PROGRAM_HOST_MEMORY_UNVERIFIED":
+                pending_unverified.append((arm,missing));continue
             return done("UNVERIFIED","FINITE_DOMAIN_BASELINE_NATIVE_UNVERIFIED",
                         admission_diagnostic=last_error)
+        observed.append((arm,evidence))
         if all(v["capacity"]>=upper for v in evidence["geometry"]["ranks"]):
             return done("RETAINED_BASELINE","FINITE_DOMAIN_BASELINE_ADMITS_ENTIRE_PROVED_BOX")
         if (has_compact and arm.recipe.adapter=="matrix-residue"
@@ -148,6 +184,12 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
                 proof=arm.recipe.certificate;cached_wires[key]=(proof,residue_support_wire(proof,deadline))
             proof,wire=cached_wires[key]
             if wire is not None:aliases.append((arm,evidence,proof,wire))
+    for arm,missing in pending_unverified:
+        bound=_unavailable_dense_twin_bound(arm,observed,capabilities)
+        if bound is None:
+            return done("UNVERIFIED","FINITE_DOMAIN_BASELINE_NATIVE_UNVERIFIED",
+                        admission_diagnostic=missing["reason"])
+        missing.update(bound)
     # A smaller layout is an offer. Require one actual candidate to beat
     # every admitted comparable baseline on worst-rank capacity, no claims
     # about uniform ownership, graph orbit equality to the box or speed.
@@ -172,6 +214,12 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
                     [(v["history_layers"],v["table_layout"]) for v in b["ranks"]] or
                     any(x<y for x,y in zip(caps,old_caps)) or min(caps)<=min(old_caps)):
                     return False
+            # Unknown ownership is not claimed to match. Require strict
+            # domination on every rank even at the unavailable plan's
+            # most optimistic legal one-parent memory floor.
+            for missing in unavailable:
+                bound=missing.get("capacity_upper_by_rank")
+                if bound is None or any(x<=min(upper,y) for x,y in zip(caps,bound)):return False
             # Maximize sorted rank capacities lexicographically: robust
             # worst-rank capacity, then the next possible bottleneck.
             # For identical capacities prefer lower actual allocation.
@@ -209,7 +257,10 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
             rooted_box=diagnostics,catalog=candidate_diag))
     if winner is not None:
         native,chart,evidence,capacity=winner
-        return done("CANDIDATE","FINITE_DOMAIN_MATCHED_NATIVE_CAPACITY_GAIN",selected=evidence["candidate"],
+        return done("CANDIDATE","FINITE_DOMAIN_CAPACITY_GAIN_WITH_PROVED_UNAVAILABLE_UPPER" if unavailable else "FINITE_DOMAIN_MATCHED_NATIVE_CAPACITY_GAIN",selected=evidence["candidate"],
                     selected_chart_digest=native.digest(),selected_chart_mode=chart.mode,
                     effective_minimum_rank_capacity=capacity,speed_status="UNVERIFIED")
+    if unavailable:
+        return done("UNVERIFIED","FINITE_DOMAIN_UNAVAILABLE_CEILING_NOT_DOMINATED",
+                    admission_diagnostic="AFFINE_PACKED_PROGRAM_HOST_MEMORY_UNVERIFIED")
     return done("RETAINED_BASELINE","FINITE_DOMAIN_NO_VERIFIED_CAPACITY_GAIN")

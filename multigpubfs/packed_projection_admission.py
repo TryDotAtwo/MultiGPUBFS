@@ -82,7 +82,20 @@ def _plan_geometry(plan, graph, arm, inventory):
                     and not (row["history_layers"]==3 and row.get("table_layout")=="THREE_BANK_SHARED_TOMBSTONE_HISTORY"))):return None
         if len(inventory)>1 and row.get("compact_transport") is not True:return None
         result.append(dict({key:row[key] for key in fields},history_algorithm=row["history_algorithm"],table_layout=row["table_layout"]))
-    return dict(owner_cuts=cuts,ranks=result)
+    geometry=dict(owner_cuts=cuts,ranks=result)
+    # The native common-resource envelope evaluates the exact
+    # maximum history at a one-parent batch before choosing its tile.
+    # It is an upper bound on any chosen tile, not another admission.
+    note=plan.get("batch_admission")
+    if isinstance(note,dict) and note.get("method")=="COMMON_RESOURCE_ENVELOPE_V1" and note.get("scope")=="PLAN_ONLY":
+        floor=note.get("max_history_rows_by_rank");batch=note.get("batch")
+        if (isinstance(floor,list) and len(floor)==len(result)
+                and type(batch) is int and batch>0
+                and type(note.get("largest_common_batch")) is int and note["largest_common_batch"]>=batch
+                and all(type(x) is int and row["capacity"]<=x<=0x7fff_fffe and row["batch"]==batch
+                        for x,row in zip(floor,result))):
+            geometry["one_parent_capacity_ceiling"]=floor
+    return geometry
 
 
 def compare_packed_projection(query, baseline, old_arms, candidate, new_arm, inventory, reachable, deadline, old_stats):
