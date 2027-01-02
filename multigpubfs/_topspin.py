@@ -610,20 +610,26 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
     available=sum(max(0,row["free_bytes"]-row.get("additional_reserve_bytes",0)) for row in inventory)
     if not 4*proof.words <= available < (2*proof.domain+7)//8:
         return None
+    serial=False
     unknown=[[i==j for j in range(len(devices))] for i in range(len(devices))]
     plan=proof.estimate(inventory,unknown,terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
     if plan is None and len(devices)>1:
         try:
             _,library=_frontier_dependency(native,env)
-            peer=_invoke(dict(probe_ternary_peers=True,probe_abi=True,library=library,
-                             devices=devices,max_seconds=None),env,deadline)
+            modes=capabilities.get("ternary_permutation_peer_modes_v1") is True
+            probe={"probe_ternary_modes":True} if modes else {"probe_ternary_peers":True}
+            peer=_invoke(dict(**probe,probe_abi=True,library=library,devices=devices,max_seconds=None),env,deadline)
         except (FrontierUnavailable,ProfileBudgetExpired,subprocess.TimeoutExpired):
             return None
         plan=proof.estimate(inventory,peer.get("atomic_peer_access") or (),
                             terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
+        if plan is None and modes:
+            plan=proof.estimate(inventory,peer.get("direct_peer_access") or (),
+                                terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
+            serial=plan is not None
     if plan is None:return None
     sparse={}
-    if capabilities.get("ternary_permutation_hybrid_v1") is True:
+    if not serial and capabilities.get("ternary_permutation_hybrid_v1") is True:
         active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
         if len(active)==1:
             i=active[0];id_bytes=8 if proof.domain>2**32 else 4
@@ -637,7 +643,7 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
     # lists. The native ABI reports its per-peer metadata size.
     metadata=capabilities.get("ternary_permutation_owned_hybrid_metadata_bytes",0)
     active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
-    if len(active)>1 and type(metadata) is int and metadata>0:
+    if not serial and len(active)>1 and type(metadata) is int and metadata>0:
         id_bytes=8 if proof.domain>2**32 else 4
         entries=[0]*len(devices);headroom=[0]*len(devices)
         fixed=16+metadata*len(devices)
@@ -659,7 +665,7 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
                 orbit_reachable_states=proof.domain,orbit_kind="ternary_permutation",
                 coordinates=proof.coordinates,start_tokens=proof.start_tokens,token_labels=proof.labels,
                 ring_capacity=0,max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],
-                graded_plan=plan,**sparse)
+                graded_plan=plan,ternary_serial_peer=serial,**sparse)
 
 
 def _dihedral_owner_plan(request, inventory, *, weighted):
@@ -978,7 +984,7 @@ def _native_call(request):
         library = ct.CDLL(request["library"])
     except OSError as error:
         raise FrontierUnavailable("TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild the CUDA library") from error
-    if request.get("graded_permutation") or request.get("ternary_permutation") or request.get("probe_ternary_peers"):
+    if request.get("graded_permutation") or request.get("ternary_permutation") or request.get("probe_ternary_peers") or request.get("probe_ternary_modes"):
         if __package__:
             from .graded_permutation_native import native_call
         else:
@@ -1488,6 +1494,8 @@ def _observed_allocation(request, native_result, world):
         ternary=bool(request.get("ternary_permutation"))
         flag="ternary_permutation" if ternary else "graded_permutation"
         plan=request["graded_plan"]
+        if request.get("ternary_serial_peer") and native_result.get("ternary_peer_mode") not in (2,3):
+            raise RuntimeError("TERNARY_PEER_MODE_RECEIPT")
         allocation=native_result.get("allocated_bytes")
         expected=list(plan["allocation_bytes"])
         scratch=[0]*world
@@ -1721,6 +1729,8 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     if request.get("graded_permutation") or request.get("ternary_permutation"):
         report["ternary_permutation_full_domain_scan" if request.get("ternary_permutation") else "graded_permutation_full_domain_scan"]=True
         report["peer_load_traffic"]="UNMEASURED"
+        if request.get("ternary_serial_peer"):
+            report["ternary_peer_mode"]={2:"PARALLEL_NATIVE_ATOMIC",3:"SERIAL_IMMUTABLE_REMOTE"}[native_result["ternary_peer_mode"]]
         if request.get("ternary_sparse_entries_by_rank"):
             report["peer_atomic_and_append_traffic"]="UNMEASURED"
         if native_result.get("ternary_sparse") is not None:

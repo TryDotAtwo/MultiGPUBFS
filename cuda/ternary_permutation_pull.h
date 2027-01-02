@@ -46,6 +46,18 @@ MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_traverse_owned_hybrid_v1(
     void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,
     const uint64_t* requested_entries,const uint64_t* scratch_headroom,
     uint64_t* actual_entries,uint64_t* statistics);
+// Peer modes probe returns 0=no direct read, 1=direct read, 3=also
+// native atomics. Execution reports 1=single, 2=parallel atomic,
+// 3=serialized owners with immutable remote reads.
+MGBFS_TERNARY_EXPORT uint32_t mgbfs_ternary_permutation_peer_modes_v1(void);
+MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_probe_peer_modes_v1(
+    const uint32_t* devices,uint32_t world,uint32_t* matrix);
+MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_traverse_peer_modes_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,
+    const uint32_t* devices,uint32_t device_count,const uint64_t* owner_word_ends,
+    uint64_t* layers,uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,uint32_t* actual_mode);
 #ifdef __cplusplus
 }
 #endif

@@ -1562,6 +1562,20 @@ pub fn dihedral_multiset_adjacent_rank_abi_ready() -> bool {
     false
 }
 
+pub fn ternary_permutation_peer_modes_abi_ready() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker=unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_ternary_permutation_peer_modes_v1\0".as_ptr().cast())};
+        let probe=unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_ternary_permutation_probe_peer_modes_v1\0".as_ptr().cast())};
+        let traverse=unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_ternary_permutation_traverse_peer_modes_v1\0".as_ptr().cast())};
+        if marker.is_null()||probe.is_null()||traverse.is_null(){return false;}
+        let version:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
+        (unsafe{version()})==1
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    false
+}
+
 pub fn ternary_permutation_owned_hybrid_metadata_bytes() -> u32 {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

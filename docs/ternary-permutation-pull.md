@@ -70,9 +70,9 @@ Direct peer read traffic is not measured by explicit send counters.
 For M2(15,1), the separate certified one-bit bipartite method remains
 smaller. On M2(15,4), a synthetic 12-GiB usable inventory fits this
 arena including the existing context guard, labels, counter and
-sample capacity. The two-bit arena alone cannot fit. Multi-rank
-estimates require native atomic-link evidence; direct read support
-without atomics is insufficient.
+sample capacity. The two-bit arena alone cannot fit. Concurrent multi-rank
+estimates require native atomic-link evidence; direct-only serialized
+owner sweeps are separately described below.
 
 - CUDA is compiled and linked. Physical GPU execution, throughput
   and memory peaks have not been measured. The native backend and
@@ -92,9 +92,39 @@ proved reachability and actual usable memory must place the full arena
 below the two-bit necessary floor. For multi-device placement a separate
 native probe checks both access and atomic-link capability for every
 ordered GPU pair; the execution repeats the checks before allocating.
+The direct-only serialized alternative below preserves the same memory
+geometry without concurrent remote mutation.
 No peer probe is needed when a single GPU suffices. The worker verifies
 array bytes and restores exact multiset lexicographic terminal ranks,
 including arbitrary repeated/non-sorted root labels. The receipt records
 20 trits per word explicitly, and leaves timing and peer traffic
 unmeasured. This is a capacity-only option; existing layered performance
 reviews and external worker paths are unchanged.
+
+## Direct peer reads without native peer atomics
+
+The original concurrent owner sweeps require system-scope atomics on
+all participating directed links. This is not a necessary condition
+for the mathematical recurrence. If reciprocal direct access exists
+but native atomic support is missing, process one physical owner
+at a time. During a given launch only that owner's words change:
+use device-scope atomic accesses to its own arena and ordinary
+read-only accesses to every other owner's immutable arena. Synchronize
+the active owner before launching the next. The current-colour
+predicate remains unchanged even on previously updated owners, so
+the order of owner sweeps has no effect on the next layer. This is a
+capacity alternative, not a claim that serialized devices are fast.
+
+The new native probe distinguishes direct read access from native
+atomic support on the actual directed pairs. The ordinary capacity
+selector prefers an independently admitted atomic placement; only
+if that is unavailable does it consider direct-only owner sweeps.
+The native execution rechecks the topology and reports the actual
+parallel-atomic or serialized-immutable-remote mode. The distributed
+sparse push cache is not offered for a direct-only topology, because
+its concurrent remote first-discovery and list appends require
+system-scope atomics. No access to a non-peer GPU is assumed.
+The original CPU arbitrary word order tests also cover every
+serialized owner ordering; the new host tests check direct-only
+admission, missing reciprocal link refusal and atomic-plan priority.
+No physical GPU timing or traffic measurement is available.

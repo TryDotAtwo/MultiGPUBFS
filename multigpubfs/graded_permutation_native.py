@@ -5,22 +5,30 @@ import time
 
 
 def native_call(request, library, result_type, cancel_type, terminal_capacity, layer_capacity):
-    ternary = bool(request.get("ternary_permutation") or request.get("probe_ternary_peers"))
+    ternary = bool(request.get("ternary_permutation") or request.get("probe_ternary_peers") or request.get("probe_ternary_modes"))
     prefix="mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
     mark_fn=getattr(library,prefix+"_pull_v1",None)
     function=getattr(library,prefix+"_traverse_v1",None)
     if mark_fn is None or function is None or mark_fn()!=1:
         return {"unavailable":"LOW_BIT_PERMUTATION_ABI_UNAVAILABLE"}
     u32,u64=ct.c_uint32,ct.c_uint64
-    if request.get("probe_ternary_peers"):
-        peers=getattr(library,prefix+"_peers_v1",None)
+    if request.get("probe_ternary_peers") or request.get("probe_ternary_modes"):
+        modes=bool(request.get("probe_ternary_modes"))
+        if modes:
+            mode_marker=getattr(library,prefix+"_peer_modes_v1",None)
+            if mode_marker is None or mode_marker()!=1:
+                return {"unavailable":"TERNARY_PEER_MODES_ABI_UNAVAILABLE"}
+        peers=getattr(library,prefix+("_probe_peer_modes_v1" if modes else "_peers_v1"),None)
         if peers is None:return {"unavailable":"TERNARY_PERMUTATION_PEER_ABI_UNAVAILABLE"}
         world=len(request["devices"]);devs=(u32*world)(*request["devices"])
         matrix=(u32*(world*world))()
         peers.argtypes=[ct.POINTER(u32),u32,ct.POINTER(u32)]
         peers.restype=ct.c_int
-        if peers(devs,world,matrix) or any(x not in (0,1) for x in matrix):
+        if peers(devs,world,matrix) or any(x not in ((0,1,3) if modes else (0,1)) for x in matrix):
             return {"unavailable":"TERNARY_PERMUTATION_PEER_CAPABILITY_UNAVAILABLE"}
+        if modes:
+            return {"atomic_peer_access":[[x==3 for x in matrix[i*world:(i+1)*world]] for i in range(world)],
+                    "direct_peer_access":[[bool(x&1) for x in matrix[i*world:(i+1)*world]] for i in range(world)]}
         return {"atomic_peer_access":[list(map(bool,matrix[i*world:(i+1)*world])) for i in range(world)]}
     n=request["n"];rows=request["rotation_moves"];world=len(request["devices"])
     devices=(u32*world)(*request["devices"]);ends=(u64*world)(*request["owner_word_ends"])
@@ -56,7 +64,15 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     actual=ct.c_uint64(0);statistics=(u64*6)()
     requested_owned=request.get("ternary_sparse_entries_by_rank")
     actual_owned=(u64*world)()
-    if ternary and requested_owned:
+    peer_mode=ct.c_uint32(0)
+    if ternary and request.get("ternary_serial_peer"):
+        mode_marker=getattr(library,prefix+"_peer_modes_v1",None)
+        mode_function=getattr(library,prefix+"_traverse_peer_modes_v1",None)
+        if mode_marker is None or mode_marker()!=1 or mode_function is None:
+            return {"unavailable":"TERNARY_PEER_MODES_ABI_UNAVAILABLE"}
+        function=mode_function
+        hybrid_types=[ct.POINTER(u32)];hybrid_args=[ct.byref(peer_mode)]
+    elif ternary and requested_owned:
         owner_marker=getattr(library,"mgbfs_ternary_permutation_owned_hybrid_v1",None)
         owner_function=getattr(library,"mgbfs_ternary_permutation_traverse_owned_hybrid_v1",None)
         if (owner_marker is not None and owner_function is not None
@@ -101,6 +117,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         sparse=dict(requested_entries=requested,actual_entries=actual.value,
                     statistics=list(statistics) if hybrid_args else None)
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
+                ternary_peer_mode=peer_mode.value if peer_mode.value else None,
                 graded_permutation=not ternary,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
                 wall_ns=result.wall_ns,frontier_peak_bytes=result.frontier_peak_bytes,
                 previous_ids=ids(previous,result.penultimate_count),terminal_ids=ids(terminal,result.terminal_count),

@@ -25,8 +25,8 @@ __device__ __constant__ uint32_t powers[20]={1,3,9,27,81,243,729,2187,6561,19683
 struct View {
     uint32_t* words[max_ranks]{};
     uint64_t ends[max_ranks]{};
-    uint32_t world=0;
-    template<cuda::thread_scope Scope>
+    uint32_t world=0,local_rank=0;
+    template<cuda::thread_scope Scope,bool RemoteImmutable=false>
     __device__ bool contains(uint64_t index,unsigned current)const {
         uint64_t word=index/trits_per_word;
         uint32_t lo=0,hi=world;
@@ -34,11 +34,16 @@ struct View {
         const uint64_t begin=lo?ends[lo-1]:0;
         // The *current* predicate is invariant throughout this launch.
         // Whole-word relaxed atomics prevent a concurrent read/write race.
+        if constexpr(RemoteImmutable){
+            // Only this owner is writing in this launch; all other
+            // ranks, including already updated owners, are immutable.
+            if(lo!=local_rank)return (words[lo][word-begin]/powers[index%trits_per_word])%3==current;
+        }
         cuda::atomic_ref<uint32_t,Scope> a(words[lo][word-begin]);
         return (a.load(cuda::memory_order_relaxed)/powers[index%trits_per_word])%3==current;
     }
 };
-template<cuda::thread_scope Scope>
+template<cuda::thread_scope Scope,bool RemoteImmutable=false>
 __global__ void step(Chart chart,unsigned current,uint64_t begin,uint64_t words,
                      const uint8_t* rows,unsigned labels,View view,uint32_t* arena,Counter* count){
     const unsigned lane=threadIdx.x%warp,previous=3-current;
@@ -61,7 +66,7 @@ __global__ void step(Chart chart,unsigned current,uint64_t begin,uint64_t words,
                 uint8_t values[max_degree];decode(chart,index,values);
                 for(unsigned j=0;j<labels;++j){
                     const uint64_t neighbor=encode(chart,values,rows+j*chart.n);
-                    if(view.contains<Scope>(neighbor,current)){next=true;break;}
+                    if(view.contains<Scope,RemoteImmutable>(neighbor,current)){next=true;break;}
                 }
                 if(next)contribution=p*previous;
             }
@@ -284,13 +289,33 @@ extern "C" int mgbfs_ternary_permutation_peers_v1(
     }
     return 0;
 }
+extern "C" uint32_t mgbfs_ternary_permutation_peer_modes_v1(void){return 1;}
+extern "C" int mgbfs_ternary_permutation_probe_peer_modes_v1(
+    const uint32_t* devices,uint32_t world,uint32_t* matrix){
+    if(!devices||!matrix||!world||world>max_ranks)return 1;
+    int count=0;if(cudaGetDeviceCount(&count)!=cudaSuccess)return 1;
+    for(unsigned i=0;i<world;++i){
+        if(devices[i]>=unsigned(count)||std::find(devices,devices+i,devices[i])!=devices+i)return 1;
+        for(unsigned j=0;j<world;++j){
+            if(devices[j]>=unsigned(count))return 1;
+            if(i==j){matrix[i*world+j]=3;continue;}
+            int access=0,atomic=0;
+            if(cudaDeviceCanAccessPeer(&access,devices[i],devices[j])!=cudaSuccess)return 1;
+            if(access&&cudaDeviceGetP2PAttribute(&atomic,cudaDevP2PAttrNativeAtomicSupported,
+                devices[i],devices[j])!=cudaSuccess){cudaGetLastError();atomic=0;}
+            matrix[i*world+j]=access?(atomic?3:1):0;
+        }
+    }
+    return 0;
+}
 static int traverse_ternary(
     uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
     uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
     uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
     uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
     void* context,char* error,size_t error_capacity,uint64_t* allocated,
-    const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics){
+    const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics,
+    bool allow_serial,uint32_t* actual_mode){
     if(error&&error_capacity)error[0]=0;
     try{
         if(!result||!devices||!owner_ends||!layers||!layer_capacity||!allocated||
@@ -299,6 +324,7 @@ static int traverse_ternary(
         *result={};result->terminal_count=result->penultimate_count=UINT32_MAX;
         if(actual_entries)std::fill_n(actual_entries,device_count,uint64_t{0});
         if(statistics)std::fill_n(statistics,6,uint64_t{0});
+        if(actual_mode)*actual_mode=0;
         const auto rows=verify_rows(n,moves,move_count);
         if(!tokens)throw std::invalid_argument("ternary pull requires root tokens");
         Chart chart{};chart.n=n;
@@ -331,27 +357,36 @@ static int traverse_ternary(
         if(begin!=words)throw std::invalid_argument("ternary pull intervals do not cover domain");
         unsigned active=0;
         for(unsigned i=0;i<device_count;++i)active+=ranks[i].words!=0;
-        // System-scope atomics also need native inter-device atomic support.
-        // Ordinary remote reads alone cannot justify concurrent word updates.
+        // Without native peer atomics, a serialized owner sweep avoids
+        // every concurrent remote read/write conflict, not just the CAS.
+        bool all_atomic=true;
         for(unsigned i=0;i<device_count;++i){
             auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
             for(unsigned j=0;j<device_count;++j){
                 if(j==i||!ranks[j].words)continue;
                 int access=0;CHECK(cudaDeviceCanAccessPeer(&access,r.device,ranks[j].device));
                 if(!access)throw std::invalid_argument("ternary pull requires direct peer access");
-                int atomic=0;CHECK(cudaDeviceGetP2PAttribute(&atomic,cudaDevP2PAttrNativeAtomicSupported,r.device,ranks[j].device));
-                if(!atomic)throw std::invalid_argument("ternary pull requires native peer atomics");
+                int atomic=0;auto atomic_status=cudaDeviceGetP2PAttribute(&atomic,cudaDevP2PAttrNativeAtomicSupported,r.device,ranks[j].device);
+                if(atomic_status!=cudaSuccess){
+                    if(!allow_serial)CHECK(atomic_status);
+                    cudaGetLastError();atomic=0;
+                }
+                if(!atomic&&!allow_serial)throw std::invalid_argument("ternary pull requires native peer atomics");
+                all_atomic&=atomic!=0;
                 auto status=cudaDeviceEnablePeerAccess(ranks[j].device,0);
                 if(status==cudaErrorPeerAccessAlreadyEnabled)cudaGetLastError();
                 else{CHECK(status);r.enabled.push_back(ranks[j].device);}
             }
         }
+        const bool serial=active>1&&!all_atomic;
+        if(actual_mode)*actual_mode=active==1?1:serial?3:2;
         for(unsigned i=0;i<device_count;++i){
             auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
             cudaDeviceProp prop{};CHECK(cudaGetDeviceProperties(&prop,r.device));
             if(prop.warpSize!=warp||!prop.unifiedAddressing)throw std::invalid_argument("ternary pull warp geometry unavailable");
             int blocks=0,threads=0;
-            if(active>1)CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,step<cuda::thread_scope_system>,0,0));
+            if(serial)CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,(step<cuda::thread_scope_device,true>),0,0));
+            else if(active>1)CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,step<cuda::thread_scope_system>,0,0));
             else CHECK(cudaOccupancyMaxPotentialBlockSize(&blocks,&threads,step<cuda::thread_scope_device>,0,0));
             if(blocks<=0||threads<warp||threads%warp)throw std::runtime_error("ternary pull no full-warp launch");
             r.blocks=blocks;r.threads=threads;
@@ -380,7 +415,7 @@ static int traverse_ternary(
         const bool wide=domain>uint64_t(UINT32_MAX)+1;
         const uint64_t id_bytes=wide?8:4;
         const uint64_t metadata_bytes=active>1?uint64_t(device_count)*sizeof(SparseMeta):0;
-        if(requested_entries&&scratch_headroom){
+        if(requested_entries&&scratch_headroom&&!serial){
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words||!requested_entries[i])continue;
                 auto& sp=r.sparse;CHECK(cudaSetDevice(r.device));sp.wide=wide;
@@ -583,11 +618,16 @@ static int traverse_ternary(
                 for(unsigned i=0;i<device_count;++i){
                     auto& r=ranks[i];r.following=0;if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                     CHECK(cudaMemset(r.count,0,sizeof(Counter)));
-                    if(active>1)step<cuda::thread_scope_system><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
+                    if(serial){
+                        source.local_rank=i;
+                        step<cuda::thread_scope_device,true><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
+                            unsigned(rows.size()/n),source,r.arena,r.count);
+                    }else if(active>1)step<cuda::thread_scope_system><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
                         unsigned(rows.size()/n),source,r.arena,r.count);
                     else step<cuda::thread_scope_device><<<r.blocks,r.threads>>>(chart,color,r.begin,r.words,r.rows,
                         unsigned(rows.size()/n),source,r.arena,r.count);
                     CHECK(cudaGetLastError());
+                    if(serial)CHECK(cudaDeviceSynchronize());
                 }
                 sync_all();
                 for(unsigned i=0;i<device_count;++i){
@@ -619,7 +659,7 @@ extern "C" int mgbfs_ternary_permutation_traverse_v1(
     uint32_t layer_capacity,uint64_t* previous,uint64_t* terminal,uint32_t cap,MgbfsTopspinResultV1* result,
     int (*cancel)(void*),void* context,char* error,size_t error_capacity,uint64_t* allocated){
     return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
-        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,nullptr,nullptr,nullptr,nullptr);
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,nullptr,nullptr,nullptr,nullptr,false,nullptr);
 }
 extern "C" uint32_t mgbfs_ternary_permutation_hybrid_v1(void){return 1;}
 extern "C" int mgbfs_ternary_permutation_traverse_hybrid_v1(
@@ -634,7 +674,7 @@ extern "C" int mgbfs_ternary_permutation_traverse_hybrid_v1(
     for(unsigned i=0;i<device_count;++i){if(owner_ends[i]>begin){++active;last=i;}begin=owner_ends[i];}
     if(active==1){entries[last]=requested_entries;headroom[last]=scratch_headroom;}
     int status=traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
-        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,entries.data(),headroom.data(),actual.data(),statistics);
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,entries.data(),headroom.data(),actual.data(),statistics,false,nullptr);
     *actual_entries=active==1?actual[last]:0;
     return status;
 }
@@ -647,5 +687,15 @@ extern "C" int mgbfs_ternary_permutation_traverse_owned_hybrid_v1(
     const uint64_t* requested_entries,const uint64_t* scratch_headroom,uint64_t* actual_entries,uint64_t* statistics){
     if(!requested_entries||!scratch_headroom||!actual_entries||!statistics)return 1;
     return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
-        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,actual_entries,statistics);
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,requested_entries,scratch_headroom,actual_entries,statistics,false,nullptr);
+}
+
+extern "C" int mgbfs_ternary_permutation_traverse_peer_modes_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,
+    const uint32_t* devices,uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* previous,uint64_t* terminal,uint32_t cap,MgbfsTopspinResultV1* result,
+    int (*cancel)(void*),void* context,char* error,size_t error_capacity,uint64_t* allocated,uint32_t* actual_mode){
+    if(!actual_mode)return 1;
+    return traverse_ternary(n,tokens,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,
+        previous,terminal,cap,result,cancel,context,error,error_capacity,allocated,nullptr,nullptr,nullptr,nullptr,true,actual_mode);
 }

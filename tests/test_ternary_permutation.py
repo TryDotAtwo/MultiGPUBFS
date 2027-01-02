@@ -215,3 +215,39 @@ def test_owned_sparse_receipt_charges_real_metadata_on_each_admitted_rank():
                     actual_entries_by_rank=[5,0],statistics=[1,0,0,1,4,0]))
     with pytest.raises(RuntimeError,match="TERNARY_OWNED_SPARSE_RECEIPT"):
         _topspin._observed_allocation(req,invalid,2)
+
+def test_serial_peer_capacity_without_native_atomic_links(monkeypatch):
+    from multigpubfs import _topspin
+    path=Path(__file__).parents[1]/"benchmarks/preset-capacity/rapaport_auto.py"
+    spec=importlib.util.spec_from_file_location("rapaport_auto",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    graph=module.graph(15,4)
+    monkeypatch.setattr(_topspin,"_frontier_dependency",lambda *a:({},"library"))
+    evidence=dict(atomic_peer_access=[[True,False],[False,True]],
+                  direct_peer_access=[[True,True],[True,True]])
+    calls=[]
+    def probe(req,*a):
+        calls.append(req)
+        return evidence
+    monkeypatch.setattr(_topspin,"_invoke",probe)
+    caps={"ternary_permutation_pull_v1":True,"ternary_permutation_peer_modes_v1":True,
+          "ternary_permutation_hybrid_v1":True,"ternary_permutation_owned_hybrid_metadata_bytes":56}
+    inv=[dict(free_bytes=6<<30)]*2
+    def offer():return _topspin.ternary_permutation_capacity_request(graph,None,caps,{},[0,1],inv,
+            reachable=None,deadline=None,native="native")
+    plan=offer()
+    assert plan["ternary_serial_peer"] is True and calls[-1]["probe_ternary_modes"]
+    assert "ternary_sparse_entries_by_rank" not in plan
+    base=list(plan["graded_plan"]["allocation_bytes"])
+    result=dict(ternary_permutation=True,allocated_bytes=base,frontier_peak_bytes=4*((plan["rank_domain"]+19)//20),
+                ternary_peer_mode=3)
+    assert _topspin._observed_allocation(plan,result,2)["bits"]==1.6
+    import pytest
+    with pytest.raises(RuntimeError,match="TERNARY_PEER_MODE_RECEIPT"):
+        _topspin._observed_allocation(plan,dict(result,ternary_peer_mode=0),2)
+    evidence["direct_peer_access"]=[[True,True],[False,True]]
+    assert offer() is None
+    evidence["direct_peer_access"]=[[True,True],[True,True]]
+    evidence["atomic_peer_access"]=[[True,True],[True,True]]
+    plan=offer()
+    assert plan["ternary_serial_peer"] is False and "ternary_sparse_entries_by_rank" in plan
