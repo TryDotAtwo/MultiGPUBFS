@@ -8,7 +8,7 @@ from sys import getsizeof
 from .modular_affine_chart import compile_modular_affine_chart,identity_columns,apply,add,sub
 from .modular_affine_normal_nearest import _advance,modular_shared_group_bound
 from .modular_translation_metric import compile_modular_translation_metric
-from .structural_storage import ProofStorage,ProofProgress,optional_proof
+from .structural_storage import ProofStorage,ProofProgress,ProofUnavailable,optional_proof
 
 
 def _partition(chart,check):
@@ -117,13 +117,100 @@ def _local_profiles(chart,axes,macros,storage):
     return entries,histogram,len(by_profile),len(metrics)
 
 
-def _convolve(a,b,storage,physical_lower):
+@optional_proof
+def _prefix_bounds(entries,macros,check,physical_lower=None):
+    """Exact maximum local cost differences for every remaining prefix.
+
+    A None entry means a finite target of the second column has no
+    finite first-column distance, hence no domination can be proved.
+    """
+    storage=ProofStorage(check);check=storage.check;m=len(macros)
+    # A count of the proposed comparisons, not a hardware constant.
+    # If even the preparation cannot certify a strict row advantage
+    # over the known physical orbit, keep the exact unpruned method.
+    if physical_lower is not None and m*m*sum(len(rows) for rows in entries)>=physical_lower:return None
+    storage.fits((len(entries)+1)*m*m*(storage.pointer+getsizeof(0)))
+    current=tuple((0,)*m for _ in range(m));out=[current]
+    progress=ProofProgress(check)
+    for block in entries:
+        check();rows=tuple(dict.fromkeys(rel for rel,_,_ in block))
+        storage.fits(m*len(rows)*storage.pointer)
+        eligible=tuple(tuple(row for row in rows if row[j] is not None) for j in range(m))
+        if any(not group for group in eligible):return None
+        child=[]
+        for i in range(m):
+            values=[]
+            for j in range(m):
+                check()
+                if current[i][j] is None:values.append(None);continue
+                group=eligible[j]
+                if any(row[i] is None for row in group):values.append(None);continue
+                values.append(current[i][j]+max(row[i]-row[j] for row in group))
+            child.append(tuple(values))
+        current=tuple(child);out.append(current)
+        progress.advance(m*m,(len(entries)+1-len(out))*m*m)
+    return tuple(out)
+
+
+def _prune_rel(rel,bounds,costs):
+    if bounds is None:return rel,0,0
+    live=tuple(i for i,v in enumerate(rel) if v is not None)
+    if len(live)<2:return rel,0,0
+    scores=tuple(None if v is None else v+h for v,h in zip(rel,costs))
+    def dominates(i,j):
+        b=bounds[i][j]
+        return b is not None and scores[i]+b<=scores[j]
+    removed=set()
+    for j in live:
+        for i in live:
+            if i==j:continue
+            if dominates(i,j) and (i<j or not dominates(j,i)):
+                removed.add(j);break
+    if not removed:return rel,0,0
+    result=_normalize(tuple(None if i in removed else v for i,v in enumerate(rel)))
+    if result is None:raise RuntimeError("MODULAR_NORMAL_DOMINANCE_CYCLE")
+    return *result,len(removed)
+
+
+def _project_entries(entries,keep,storage):
+    groups={};check=storage.check
+    for rel,base,rows in entries:
+        check();normalized=_normalize(tuple(rel[j] for j in keep))
+        if normalized is None:continue
+        values,shift=normalized;scalar=base+shift;key=values,scalar
+        if key not in groups:
+            storage.retain(getsizeof(key)+getsizeof(values)+len(values)*getsizeof(0)+3*storage.pointer)
+            groups[key]=[]
+        storage.retain(len(rows)*storage.pointer)
+        groups[key].extend(rows)
+    output=tuple((rel,base,tuple(rows)) for (rel,base),rows in groups.items())
+    histogram={}
+    for rel,base,rows in output:histogram.setdefault(rel,Counter())[base]=len(rows)
+    return output,histogram
+
+
+def _convolve(a,b,storage,physical_lower,bounds=None,costs=None):
     check=storage.check;out={};progress=ProofProgress(check);left=len(a)*len(b);done=0;rows=0
+    pruned=0;pruned_rows=0;cache={}
     for p,pa in a.items():
         for s,pb in b.items():
             check();joined=_join(p,s);done+=1
             if joined is not None:
                 rel,shift=joined
+                if bounds is not None:
+                    cached=cache.get(rel)
+                    if cached is None:
+                        cached=_prune_rel(rel,bounds,costs)
+                        # Cache only exact relative rows under the same
+                        # prefix certificate; optional memory refusal
+                        # simply recomputes the comparison.
+                        from .structural_storage import ProofStorageExceeded
+                        try:
+                            storage.retain(getsizeof(rel)+getsizeof(cached)+len(rel)*getsizeof(0)+4*storage.pointer)
+                            cache[rel]=cached
+                        except ProofStorageExceeded:pass
+                    rel,extra,removed=cached;shift+=extra
+                    pruned+=removed;pruned_rows+=bool(removed)
                 if rel not in out:
                     storage.retain(getsizeof(rel)+len(rel)*getsizeof(0)+4*storage.pointer)
                     out[rel]=Counter()
@@ -137,7 +224,7 @@ def _convolve(a,b,storage,physical_lower):
                             if rows>=physical_lower:return None
                         hist[k]+=w*z
             progress.advance(1,left-done)
-    return out
+    return out,pruned,pruned_rows
 
 
 @dataclass(frozen=True)
@@ -183,7 +270,7 @@ class ModularNormalLayers:
 
 
 @optional_proof
-def compile_modular_normal_layers(graph,check,*,require_coupled=False):
+def compile_modular_normal_layers(graph,check,*,require_coupled=False,use_dominance=True):
     storage=ProofStorage(check);check=storage.check
     chart=compile_modular_affine_chart(graph,check)
     if chart is None:return None
@@ -211,11 +298,32 @@ def compile_modular_normal_layers(graph,check,*,require_coupled=False):
         if result is None:return None
         e,h,p,m=result;entries.append(e);hists.append(h);profile_counts.append(p);metric_counts.append(m)
         storage.refresh()
-    suffix=[None]*(len(blocks)+1);shared_cost=tuple(x[0] for x in macros)
-    suffix[-1]={(0,)*len(macros):Counter({0:1})}
+    shared_cost=tuple(x[0] for x in macros)
+    bounds=_prefix_bounds(entries,macros,check,chart.lower_bound) if use_dominance else None
+    global_removed=0
+    if bounds is not None:
+        rel,_,global_removed=_prune_rel((0,)*len(macros),bounds[-1],shared_cost)
+        if global_removed:
+            keep=tuple(i for i,v in enumerate(rel) if v is not None)
+            try:
+                projected=tuple(_project_entries(rows,keep,storage) for rows in entries)
+                smaller=tuple(tuple(tuple(row[j] for j in keep) for i,row in enumerate(matrix) if i in keep) for matrix in bounds)
+            except (ProofUnavailable,MemoryError):
+                # A projection workspace refusal should not discard
+                # already acquired full exact local evidence.
+                global_removed=0
+            else:
+                entries=[e for e,_ in projected];hists=[h for _,h in projected]
+                bounds=smaller;shared_cost=tuple(shared_cost[j] for j in keep)
+            storage.refresh()
+    suffix=[None]*(len(blocks)+1)
+    suffix[-1]={(0,)*len(shared_cost):Counter({0:1})}
+    pruned=[];pruned_rows=[]
     for i in reversed(range(len(blocks))):
-        check();suffix[i]=_convolve(hists[i],suffix[i+1],storage,chart.lower_bound)
-        if suffix[i] is None:return None
+        check();result=_convolve(hists[i],suffix[i+1],storage,chart.lower_bound,
+                                 None if bounds is None else bounds[i],shared_cost)
+        if result is None:return None
+        suffix[i],p,r=result;pruned.append(p);pruned_rows.append(r)
         storage.refresh()
     counts=Counter()
     for rel,hist in suffix[0].items():
@@ -228,5 +336,9 @@ def compile_modular_normal_layers(graph,check,*,require_coupled=False):
         raise RuntimeError("MODULAR_NORMAL_LAYER_HISTOGRAM")
     facts=dict(modular_affine_chart=chart.evidence(),shared_group=bound,macro_states=len(macros),
                local_domains=list(local_sizes),local_profile_counts=profile_counts,local_metric_counts=metric_counts,
-               relative_histogram_rows=[sum(len(x) for x in row.values()) for row in suffix])
+               relative_histogram_rows=[sum(len(x) for x in row.values()) for row in suffix],
+               conditional_dominance=bounds is not None,globally_dominated_macros=global_removed,
+               retained_macro_columns=len(shared_cost),
+               dominated_column_incidents_by_suffix=list(reversed(pruned)),
+               pruned_profile_pairs_by_suffix=list(reversed(pruned_rows)))
     return ModularNormalLayers(chart,blocks,tuple(entries),tuple(suffix),shared_cost,sizes,facts)
