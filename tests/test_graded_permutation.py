@@ -157,7 +157,10 @@ def test_worker_receipt_and_lex_sample_restore(monkeypatch,tmp_path):
     with pytest.raises(RuntimeError,match="GRADED_PERMUTATION_ALLOCATION_RECEIPT"):
         _topspin._observed_allocation(req,bad,1)
 
-def test_ordinary_local_selector_keeps_graded_capacity_only(monkeypatch,tmp_path):
+import pytest
+
+@pytest.mark.parametrize("ternary",[False,True])
+def test_ordinary_local_selector_keeps_graded_capacity_only(monkeypatch,tmp_path,ternary):
     import json
     import multigpubfs.api as api
     from multigpubfs import _topspin, distributed_launch, memory_admission, profile_selection, open_session
@@ -189,18 +192,25 @@ def test_ordinary_local_selector_keeps_graded_capacity_only(monkeypatch,tmp_path
         assert graph.digest()==g.digest() and k["reachable"]==24
         calls.append("offer")
         return {"graded_permutation":True}
-    monkeypatch.setattr(_topspin,"graded_permutation_capacity_request",offer)
+    if ternary:
+        monkeypatch.setattr(_topspin,"graded_permutation_capacity_request",lambda *a,**k:None)
+        def ternary_offer(graph,*a,**k):
+            offer(graph,*a,**k)
+            return {"ternary_permutation":True}
+        monkeypatch.setattr(_topspin,"ternary_permutation_capacity_request",ternary_offer)
+    else:
+        monkeypatch.setattr(_topspin,"graded_permutation_capacity_request",offer)
     def traverse(graph,output,native,env,devices,request):
-        assert request["graded_permutation"]
+        assert request["ternary_permutation" if ternary else "graded_permutation"]
         calls.append("traverse")
         layers=graph.exact_layers(24)
         output.mkdir()
         (output/"states.json").write_text(json.dumps({"current":sorted(layers[-1]),"previous_small":sorted(layers[-2])}))
-        return dict(backend="graded_permutation_dense_frontier",status="COMPLETE",
+        return dict(backend=("ternary" if ternary else "graded")+"_permutation_dense_frontier",status="COMPLETE",
                     layer_sizes=list(map(len,layers)),graph_digest=graph.digest())
     monkeypatch.setattr(_topspin,"traverse",traverse)
     with open_session(devices=(0,),output_root=tmp_path,tune="auto") as session:
         result=session.bfs(g,max_seconds=None)
     assert result.bfs_completed and calls==["offer","traverse"]
-    assert result.report["execution_selection"]["selected"]=="graded_permutation_dense"
+    assert result.report["execution_selection"]["selected"]==("ternary" if ternary else "graded")+"_permutation_dense"
     assert result.report["execution_selection"]["speed_status"]=="UNVERIFIED"

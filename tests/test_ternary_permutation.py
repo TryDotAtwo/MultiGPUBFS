@@ -81,3 +81,62 @@ def test_native_geometry_reaches_actual_m2_and_requires_atomic_link():
     assert proof.estimate(inv,[[True,True],[None,True]],terminal_capacity=4096,context_guard=64<<20) is None
     assert proof.estimate(inv,[[True,True],[True,True]],terminal_capacity=4096,context_guard=64<<20)
     assert TernaryPermutation.compile(GraphDefinition.permutation([[1,2,0]],[0,1,2])) is None
+
+def test_ternary_capacity_offer_requires_actual_atomic_peer_evidence(monkeypatch):
+    from multigpubfs import _topspin
+    path=Path(__file__).parents[1]/"benchmarks/preset-capacity/rapaport_auto.py"
+    spec=importlib.util.spec_from_file_location("rapaport_auto",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    graph=module.graph(15,4)
+    calls=[]
+    monkeypatch.setattr(_topspin,"_frontier_dependency",lambda *a:({},"library"))
+    def probe(request,env,deadline):
+        calls.append(request)
+        return dict(atomic_peer_access=[[True,True],[True,True]])
+    monkeypatch.setattr(_topspin,"_invoke",probe)
+    def offer(inventory,devices=(3,5),cap=True,env=None):
+        return _topspin.ternary_permutation_capacity_request(graph,None,
+            {"ternary_permutation_pull_v1":cap},env or {},devices,inventory,
+            reachable=None,deadline=None,native="native")
+    inv=[dict(free_bytes=6<<30)]*2
+    assert offer(inv,cap=False) is None and not calls
+    assert offer(inv,env={"MGBFS_ORBIT_BITS":"2"}) is None and not calls
+    assert offer([dict(free_bytes=7<<30)]*2) is None and not calls
+    assert offer([dict(free_bytes=4<<30)]*2) is None and not calls
+    plan=offer(inv)
+    assert plan and plan["rank_domain"]==factorial(15)//factorial(4)
+    assert plan["graded_plan"]["bits_per_state"]==1.6
+    assert calls and calls[0]["probe_ternary_peers"] and calls[0]["devices"]==(3,5)
+    calls.clear()
+    assert offer([dict(free_bytes=12<<30)],devices=(7,)) and not calls
+    monkeypatch.setattr(_topspin,"_invoke",lambda *a:dict(atomic_peer_access=[[True,True],[False,True]]))
+    assert offer(inv) is None
+
+def test_ternary_worker_restores_arbitrary_multiset_lex_ranks(monkeypatch,tmp_path):
+    from multigpubfs import GraphDefinition,_topspin
+    from multigpubfs.ternary_permutation import TernaryPermutation
+    import json,pytest
+    g=GraphDefinition.permutation([[1,0,2],[0,2,1]],[17,-3,17])
+    proof=TernaryPermutation.compile(g)
+    plan=proof.estimate([dict(free_bytes=1<<30)],[[True]],terminal_capacity=4096,context_guard=64<<20)
+    req=dict(ternary_permutation=True,n=3,mode="dense",rank_layout="ternary_lex",
+             rank_domain=3,allocated_rank_domain=3,rotation_moves=proof.moves,rotation_shifts=0,
+             rotation_full_domain=True,orbit_reachable_states=3,orbit_kind="ternary_permutation",
+             coordinates=proof.coordinates,start_tokens=proof.start_tokens,token_labels=proof.labels,
+             ring_capacity=0,max_seconds=None,owner_word_ends=plan["owner_word_ends"],graded_plan=plan)
+    alloc=list(plan["allocation_bytes"])
+    result=dict(ternary_permutation=True,allocated_bytes=alloc,sampled_used_bytes=alloc,
+                frontier_peak_bytes=4,layers=[1,2],states=3,status=0,wall_ns=100,
+                previous_ids=[1],terminal_ids=[0,2],sent_bytes=0,sent_messages=0,peer_bytes=None)
+    monkeypatch.setattr(_topspin,"_frontier_dependency",lambda *a:({"cuda_library_sha256":"mock"},"mock"))
+    monkeypatch.setattr(_topspin,"_invoke",lambda *a,**k:result)
+    report=_topspin.traverse(g,tmp_path/"result","mock",{},[0],req)
+    assert report["orbit_storage_bits_per_state"]==1.6
+    assert report["orbit_storage_slots_per_word"]==20
+    assert report["orbit_storage_layout"]=="base3_word_packed"
+    assert report["orbit_full_domain_allocation"]["owner_units"]=="ternary_words"
+    state=json.loads((tmp_path/"result"/"states.json").read_bytes())
+    assert state["current"]==[[-3,17,17],[17,17,-3]]
+    assert state["previous_small"]==[[17,-3,17]]
+    with pytest.raises(RuntimeError,match="GRADED_PERMUTATION_ARENA_RECEIPT"):
+        _topspin._observed_allocation(req,dict(result,frontier_peak_bytes=8),1)

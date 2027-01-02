@@ -1,15 +1,27 @@
-"""Isolated-worker bridge for the graded ABI; no physical GPU claim."""
+"""Isolated-worker bridge for exact low-bit permutation pull ABIs."""
 import ctypes as ct
 import os
 import time
 
 
 def native_call(request, library, result_type, cancel_type, terminal_capacity, layer_capacity):
-    mark_fn=getattr(library,"mgbfs_graded_permutation_pull_v1",None)
-    function=getattr(library,"mgbfs_graded_permutation_traverse_v1",None)
+    ternary = bool(request.get("ternary_permutation") or request.get("probe_ternary_peers"))
+    prefix="mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
+    mark_fn=getattr(library,prefix+"_pull_v1",None)
+    function=getattr(library,prefix+"_traverse_v1",None)
     if mark_fn is None or function is None or mark_fn()!=1:
-        return {"unavailable":"GRADED_PERMUTATION_ABI_UNAVAILABLE"}
+        return {"unavailable":"LOW_BIT_PERMUTATION_ABI_UNAVAILABLE"}
     u32,u64=ct.c_uint32,ct.c_uint64
+    if request.get("probe_ternary_peers"):
+        peers=getattr(library,prefix+"_peers_v1",None)
+        if peers is None:return {"unavailable":"TERNARY_PERMUTATION_PEER_ABI_UNAVAILABLE"}
+        world=len(request["devices"]);devs=(u32*world)(*request["devices"])
+        matrix=(u32*(world*world))()
+        peers.argtypes=[ct.POINTER(u32),u32,ct.POINTER(u32)]
+        peers.restype=ct.c_int
+        if peers(devs,world,matrix) or any(x not in (0,1) for x in matrix):
+            return {"unavailable":"TERNARY_PERMUTATION_PEER_CAPABILITY_UNAVAILABLE"}
+        return {"atomic_peer_access":[list(map(bool,matrix[i*world:(i+1)*world])) for i in range(world)]}
     n=request["n"];rows=request["rotation_moves"];world=len(request["devices"])
     devices=(u32*world)(*request["devices"]);ends=(u64*world)(*request["owner_word_ends"])
     moves=(u32*(len(rows)*n))(*(v for row in rows for v in row))
@@ -34,18 +46,23 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         if result.layer_count>marked:
             marked=result.layer_count;mark("LAYER",marked)
         return int(deadline is not None and time.monotonic()>=deadline)
-    function.argtypes=[u32,ct.POINTER(u32),u32,ct.POINTER(u32),u32,ct.POINTER(u64),
+    token_args=[]
+    token_types=[]
+    if ternary:
+        token_args=[(u32*n)(*request["start_tokens"])]
+        token_types=[ct.POINTER(u32)]
+    function.argtypes=[u32,*token_types,ct.POINTER(u32),u32,ct.POINTER(u32),u32,ct.POINTER(u64),
                        ct.POINTER(u64),u32,ct.POINTER(u64),ct.POINTER(u64),u32,
                        ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64)]
     function.restype=ct.c_int
     mark("READY",0)
-    code=function(n,moves,len(rows),devices,world,ends,layers,len(layers),
+    code=function(n,*token_args,moves,len(rows),devices,world,ends,layers,len(layers),
                   previous,terminal,terminal_capacity,ct.byref(result),cancel,None,error,len(error),allocated)
     mark("RETURNED",result.layer_count)
     if code:
         message=error.value.decode(errors="replace")
-        if ("out of memory" in message.lower() or "peer access" in message.lower() or
-                message.startswith(("cudaDeviceEnablePeerAccess","graded pull warp geometry"))):
+        if ("out of memory" in message.lower() or "peer access" in message.lower() or "peer atomics" in message.lower() or
+                message.startswith(("cudaDeviceEnablePeerAccess","graded pull warp geometry","ternary pull warp geometry"))):
             return {"unavailable":message}
         raise RuntimeError(f"GRADED_PERMUTATION_NATIVE_FAILURE {code}: {message}")
     if result.layer_count>len(layers):raise RuntimeError("GRADED_PERMUTATION_INVALID_LAYER_COUNT")
@@ -54,7 +71,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         if count>len(array):raise RuntimeError("GRADED_PERMUTATION_INVALID_EVIDENCE_COUNT")
         return array[:count]
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,
-                graded_permutation=True,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
+                graded_permutation=not ternary,ternary_permutation=ternary,allocated_bytes=allocated[:],sampled_used_bytes=allocated[:],
                 wall_ns=result.wall_ns,frontier_peak_bytes=result.frontier_peak_bytes,
                 previous_ids=ids(previous,result.penultimate_count),terminal_ids=ids(terminal,result.terminal_count),
                 sent_bytes=result.sent_bytes,sent_messages=result.sent_messages,

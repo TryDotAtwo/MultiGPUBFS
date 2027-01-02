@@ -13,6 +13,10 @@ extern "C" {
 // ranks. Owner intervals partition 20-state uint32 words. Every participating
 // ordered peer pair must support native system-scope atomics.
 MGBFS_TERNARY_EXPORT uint32_t mgbfs_ternary_permutation_pull_v1(void);
+// Matrix in the supplied device order. A true off-diagonal entry requires
+// both direct peer access and native atomics; no allocation or kernel launch.
+MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_peers_v1(
+    const uint32_t* devices,uint32_t world,uint32_t* matrix);
 MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_traverse_v1(
     uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
     uint32_t device_count,const uint64_t* owner_word_ends,uint64_t* layers,

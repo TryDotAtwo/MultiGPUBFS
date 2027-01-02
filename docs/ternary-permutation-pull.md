@@ -76,8 +76,25 @@ without atomics is insufficient.
 
 - CUDA is compiled and linked. Physical GPU execution, throughput
   and memory peaks have not been measured. The native backend and
-  host capacity assessment are a candidate, not yet an ordinary
-  selector alternative. Pull scans the entire ambient domain at each
+  host capacity assessment are a narrowly admitted ordinary local
+  capacity fallback, as described below. Pull scans the entire ambient domain at each
   layer, and terminal extraction and remote reads may be expensive.
   A fitting measured push or one-bit alternative remains preferred
   unless comparison or witnessed capacity establishes otherwise.
+
+## Ordinary local capacity admission
+
+The normal count-only local session now considers this alternative after
+the old default and all other exact arms refused ordinary admission.
+The one-bit certified grade is tried first when it fits, and explicit
+arena overrides or a full archive contract are preserved. Independently
+proved reachability and actual usable memory must place the full arena
+below the two-bit necessary floor. For multi-device placement a separate
+native probe checks both access and atomic-link capability for every
+ordered GPU pair; the execution repeats the checks before allocating.
+No peer probe is needed when a single GPU suffices. The worker verifies
+array bytes and restores exact multiset lexicographic terminal ranks,
+including arbitrary repeated/non-sorted root labels. The receipt records
+20 trits per word explicitly, and leaves timing and peer traffic
+unmeasured. This is a capacity-only option; existing layered performance
+reviews and external worker paths are unchanged.

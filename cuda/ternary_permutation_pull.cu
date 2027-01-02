@@ -146,6 +146,24 @@ std::vector<uint8_t> verify_rows(unsigned n,const uint32_t* rows,unsigned count)
 uint64_t ns(Clock::time_point start){return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();}
 }
 extern "C" uint32_t mgbfs_ternary_permutation_pull_v1(void){return 1;}
+extern "C" int mgbfs_ternary_permutation_peers_v1(
+    const uint32_t* devices,uint32_t world,uint32_t* matrix){
+    if(!devices||!matrix||!world||world>max_ranks)return 1;
+    int count=0;if(cudaGetDeviceCount(&count)!=cudaSuccess)return 1;
+    for(unsigned i=0;i<world;++i){
+        if(devices[i]>=unsigned(count)||std::find(devices,devices+i,devices[i])!=devices+i)return 1;
+        for(unsigned j=0;j<world;++j){
+            if(devices[j]>=unsigned(count))return 1;
+            if(i==j){matrix[i*world+j]=1;continue;}
+            int access=0,atomic=0;
+            if(cudaDeviceCanAccessPeer(&access,devices[i],devices[j])!=cudaSuccess||
+               cudaDeviceGetP2PAttribute(&atomic,cudaDevP2PAttrNativeAtomicSupported,devices[i],devices[j])!=cudaSuccess)
+                return 1;
+            matrix[i*world+j]=access&&atomic?1:0;
+        }
+    }
+    return 0;
+}
 extern "C" int mgbfs_ternary_permutation_traverse_v1(
     uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
     uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,

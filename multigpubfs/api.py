@@ -2333,6 +2333,20 @@ class BfsSession:
                                 graded_structural = 8*grading.words <= available < (2*grading.domain+7)//8
                                 if graded_structural:
                                     graded_reachable=grading.domain
+                    if (not graded_structural and orbit is None and request.automatic and self._tune=="auto"
+                            and not save_all_states and capabilities.get("ternary_permutation_pull_v1") is True
+                            and "MGBFS_ORBIT_BITS" not in env and "MGBFS_DIHEDRAL_BITS" not in env
+                            and not explicit_frontier_environment(env)):
+                        from .ternary_permutation import TernaryPermutation
+                        ternary=TernaryPermutation.compile(graph)
+                        if ternary is not None and ternary.full_domain:
+                            grade_inventory=load_inventory() or ()
+                            if grade_inventory and all(type(row.get("free_bytes")) is int
+                                    and type(row.get("additional_reserve_bytes",0)) is int for row in grade_inventory):
+                                available=sum(max(0,row["free_bytes"]-row.get("additional_reserve_bytes",0))
+                                              for row in grade_inventory)
+                                graded_structural=4*ternary.words<=available<(2*ternary.domain+7)//8
+                                if graded_structural:graded_reachable=ternary.domain
                     rotations = (rotation_execution_candidates(graph, max_seconds, preset, env)
                                  if self._tune == "auto" and not save_all_states else {})
                     excluded = preliminary.excluded
@@ -2548,6 +2562,13 @@ class BfsSession:
                                 reachable=graded_reachable, deadline=phase_limit)
                             if graded is not None:
                                 orbit_requests["graded_permutation_dense"] = graded
+                            else:
+                                from ._topspin import ternary_permutation_capacity_request
+                                ternary=ternary_permutation_capacity_request(
+                                    graph,max_seconds,capabilities,env,devices,load_inventory(),
+                                    reachable=graded_reachable,deadline=phase_limit,native=native)
+                                if ternary is not None:
+                                    orbit_requests["ternary_permutation_dense"]=ternary
                         # Dihedral frontiers passed their own live ABI/memory admission;
                         # rotation descriptors still require execution comparison.
                         admitted.update({key: True for key in orbit_requests if key not in rotations})

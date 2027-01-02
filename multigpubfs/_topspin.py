@@ -589,6 +589,48 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
                 graded_plan=plan)
 
 
+def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, devices, inventory,
+                                         *, reachable, deadline, native):
+    """The same capacity-only alternative for inverse-closed multiset actions."""
+    from .ternary_permutation import TernaryPermutation
+    from .memory_admission import explicit_frontier_environment
+    from .process_control import ProfileBudgetExpired
+    from .work_limits import normalize
+    if (capabilities.get("ternary_permutation_pull_v1") is not True
+            or explicit_frontier_environment(env) or _ORBIT_BITS_ENV in env or _DIHEDRAL_BITS_ENV in env
+            or not inventory or len(devices)!=len(inventory)):
+        return None
+    proof=TernaryPermutation.compile(graph)
+    if proof is None or not (proof.full_domain or reachable==proof.domain):
+        return None
+    if any(type(row.get("free_bytes")) is not int or row["free_bytes"]<0
+           or type(row.get("additional_reserve_bytes",0)) is not int
+           or row.get("additional_reserve_bytes",0)<0 for row in inventory):
+        return None
+    available=sum(max(0,row["free_bytes"]-row.get("additional_reserve_bytes",0)) for row in inventory)
+    if not 4*proof.words <= available < (2*proof.domain+7)//8:
+        return None
+    unknown=[[i==j for j in range(len(devices))] for i in range(len(devices))]
+    plan=proof.estimate(inventory,unknown,terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
+    if plan is None and len(devices)>1:
+        try:
+            _,library=_frontier_dependency(native,env)
+            peer=_invoke(dict(probe_ternary_peers=True,probe_abi=True,library=library,
+                             devices=devices,max_seconds=None),env,deadline)
+        except (FrontierUnavailable,ProfileBudgetExpired,subprocess.TimeoutExpired):
+            return None
+        plan=proof.estimate(inventory,peer.get("atomic_peer_access") or (),
+                            terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
+    if plan is None:return None
+    return dict(ternary_permutation=True,n=len(proof.coordinates),mode="dense",
+                rank_layout="ternary_lex",rank_domain=proof.domain,allocated_rank_domain=proof.domain,
+                rotation_moves=proof.moves,rotation_shifts=0,rotation_full_domain=True,
+                orbit_reachable_states=proof.domain,orbit_kind="ternary_permutation",
+                coordinates=proof.coordinates,start_tokens=proof.start_tokens,token_labels=proof.labels,
+                ring_capacity=0,max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],
+                graded_plan=plan)
+
+
 def _dihedral_owner_plan(request, inventory, *, weighted):
     phases = 2 * request["n"]
     rings = request["allocated_rank_domain"] // phases
@@ -905,7 +947,7 @@ def _native_call(request):
         library = ct.CDLL(request["library"])
     except OSError as error:
         raise FrontierUnavailable("TOPSPIN_FRONTIER_NATIVE_ABI_UNAVAILABLE: rebuild the CUDA library") from error
-    if request.get("graded_permutation"):
+    if request.get("graded_permutation") or request.get("ternary_permutation") or request.get("probe_ternary_peers"):
         if __package__:
             from .graded_permutation_native import native_call
         else:
@@ -1307,6 +1349,21 @@ def _decode_ids(ids, count, labels, rank_layout, rank_domain, request=None):
             state,_ = _unrank(identifier,labels)
             states.append(state)
             continue
+        if rank_layout == "ternary_lex":
+            from collections import Counter
+            counts=Counter(request["start_tokens"])
+            symbols=request["token_labels"]
+            remaining=n;completions=rank_domain;state=[]
+            for _ in range(n):
+                for token in range(len(symbols)):
+                    block=completions*counts[token]//remaining
+                    if identifier>=block:
+                        identifier-=block;continue
+                    state.append(symbols[token]);counts[token]-=1
+                    completions=block;remaining-=1;break
+                else:raise RuntimeError("TERNARY_PERMUTATION_RANK_DECODE")
+            states.append(state)
+            continue
         if rank_layout == "dihedral_blocks":
             from .orbit_actions import decode_block_id
 
@@ -1396,19 +1453,21 @@ def _fixed_dihedral_allocation(request, native_result, world):
 
 def _observed_allocation(request, native_result, world):
     """Validate resident Dense storage separately from any orbit certificate."""
-    if request.get("graded_permutation"):
+    if request.get("graded_permutation") or request.get("ternary_permutation"):
+        ternary=bool(request.get("ternary_permutation"))
+        flag="ternary_permutation" if ternary else "graded_permutation"
         plan=request["graded_plan"]
         allocation=native_result.get("allocated_bytes")
-        if (native_result.get("graded_permutation") is not True or len(allocation or ())!=world
+        if (native_result.get(flag) is not True or len(allocation or ())!=world
                 or tuple(allocation)!=tuple(plan["allocation_bytes"])
                 or tuple(request["owner_word_ends"])!=tuple(plan["owner_word_ends"])):
             raise RuntimeError("GRADED_PERMUTATION_ALLOCATION_RECEIPT")
         ends=plan["owner_word_ends"]
-        arena=[8*(end-begin) for begin,end in zip((0,*ends),ends)]
+        arena=[(4 if ternary else 8)*(end-begin) for begin,end in zip((0,*ends),ends)]
         if native_result.get("frontier_peak_bytes")!=sum(arena):
             raise RuntimeError("GRADED_PERMUTATION_ARENA_RECEIPT")
-        return dict(scope="FIXED_DEVICE_ARENAS",domain=request["rank_domain"],bits=1,
-                    owner_ends=list(ends),owner_units="parity_plane_words",
+        return dict(scope="FIXED_DEVICE_ARENAS",domain=request["rank_domain"],bits=1.6 if ternary else 1,
+                    owner_ends=list(ends),owner_units="ternary_words" if ternary else "parity_plane_words",
                     arena_bytes_by_rank=arena,allocated_bytes_by_rank=list(allocation))
     storage = native_result.get("rank_storage")
     if storage is None:
@@ -1501,7 +1560,7 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     # Its allocation alone gives no independent reachable-size certificate.
     require_full = "arena" in request or request.get("rotation_full_domain", False)
     dihedral = request.get("orbit_kind") == "dihedral"
-    period = 1 if request.get("graded_permutation") else request["n"] * (2 if dihedral else 1)
+    period = 1 if (request.get("graded_permutation") or request.get("ternary_permutation")) else request["n"] * (2 if dihedral else 1)
     if status == "COMPLETE" and (total % period or (require_full and total != rank_domain)):
         raise RuntimeError("TOPSPIN_FRONTIER_INCOMPLETE_ROTATION_ORBIT")
     reachable = _certified_reachability(request)
@@ -1572,11 +1631,11 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
                 (request.get("live_budget") or {}).get("commit_layers") and len(sizes) == _LAYER_CAPACITY)):
             raise RuntimeError("ORBIT_INVALID_COMMIT_LIMIT")
         report.update(native_stop_reason=reason, reason="PROFILE_LAYER_LIMIT", layer_limit_at_commit=True)
-    if (request.get("graded_permutation") and "pilot_layers" in request
+    if ((request.get("graded_permutation") or request.get("ternary_permutation")) and "pilot_layers" in request
             and reason=="LAYER_CAPACITY_LIMIT" and len(sizes)==request["pilot_layers"]):
         report.update(native_stop_reason=reason, reason="PROFILE_LAYER_LIMIT", layer_limit_at_commit=True)
-    if request.get("graded_permutation"):
-        report["graded_permutation_full_domain_scan"]=True
+    if request.get("graded_permutation") or request.get("ternary_permutation"):
+        report["ternary_permutation_full_domain_scan" if request.get("ternary_permutation") else "graded_permutation_full_domain_scan"]=True
         report["peer_load_traffic"]="UNMEASURED"
     if report.get("layer_limit_at_commit") and native_result.get("last_peer_bytes") is not None:
         report["last_peer_bytes"] = native_result["last_peer_bytes"]
@@ -1624,7 +1683,11 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         report["orbit_storage_layout"] = "three_planes" if width == 3 else "word_packed"
         width = 3 if width == "packed3" else width
         report["orbit_storage_bits_per_state"] = width
-        report["orbit_storage_slots_per_word"] = 32 if report["orbit_storage_layout"] == "three_planes" else 32 // width
+        if request.get("ternary_permutation"):
+            report["orbit_storage_layout"]="base3_word_packed"
+            report["orbit_storage_slots_per_word"]=20
+        else:
+            report["orbit_storage_slots_per_word"] = 32 if report["orbit_storage_layout"] == "three_planes" else 32 // width
     if "arena" in request:
         report["topspin_arena"] = request["arena"]
     output.mkdir(parents=True, exist_ok=False)
