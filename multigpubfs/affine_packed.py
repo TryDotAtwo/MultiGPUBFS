@@ -440,6 +440,7 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
             if _transition_bytes(r,g,nnz,changed,sparse=True)>=_transition_bytes(r,g,nnz,changed):return None
             expect_layout=changed
         except (KeyError,TypeError,ValueError,IndexError):return None
+    local_label_geometry=None
     for index, (rank, device) in enumerate(zip(ranks, devices)):
         if not isinstance(rank, dict) or rank.get("rank") != index or rank.get("device") != device:
             return None
@@ -509,13 +510,13 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
                 return None
             cost=image.get("cost")
             retired,total=image.get("retired_rows"),image.get("all_time_distinct_rows")
-            if (not isinstance(cost,dict) or cost.get("model") not in ("packed-homogeneous-span-v1","packed-homogeneous-image-union-v1","packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1")
-                    or (cost.get("model") in ("packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1") and expected.get("schema")!=2)
+            if (not isinstance(cost,dict) or cost.get("model") not in ("packed-homogeneous-span-v1","packed-homogeneous-image-union-v1","packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1","packed-local-homogeneous-union-v1")
+                    or (cost.get("model") in ("packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1","packed-local-homogeneous-union-v1") and expected.get("schema")!=2)
                     or cost.get("packed_program_digest")!=expected["program_digest"]
                     or type(retired) is not int or type(total) is not int or not 0<=retired<=total<1<<64
                     or type(cost.get("image_retired_rows")) is not int or cost.get("image_retired_rows")!=retired):
                 return None
-            if cost["model"] in ("packed-homogeneous-image-union-v1","packed-product-coset-union-v1","packed-stream-homogeneous-union-v1"):
+            if cost["model"] in ("packed-homogeneous-image-union-v1","packed-product-coset-union-v1","packed-stream-homogeneous-union-v1","packed-local-homogeneous-union-v1"):
                 if (type(cost.get("union_steps")) is not int or cost["union_steps"]<=0
                         or type(cost.get("cover_branches")) is not int or cost["cover_branches"]<=0
                         or type(cost.get("union_payload_bytes")) is not int or cost["union_payload_bytes"]<=0):
@@ -528,7 +529,19 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
                         type(local) is not int or type(dense) is not int or local<0 or dense<0 or
                         local+dense!=(len(expected_labels) if expected_labels is not None else len(expected["original_generators"]))):
                         return None
-                if cost["model"] in ("packed-product-coset-union-v1","packed-stream-homogeneous-union-v1") and cost["cover_branches"]>(len(expected_labels) if expected_labels is not None else len(expected["original_generators"])):
+                if cost["model"]=="packed-local-homogeneous-union-v1":
+                    cha=cost.get("local_union_max_changed");scratch=cost.get("local_union_scratch_bytes");labels=cost.get("local_union_labels")
+                    if local_label_geometry is None:
+                        try:
+                            from .rooted_sparse_packed import compact_shape
+                            active,_,_,_,rows=compact_shape(expected,reduced=expected_labels is not None,label_rows=True)
+                            local_label_geometry=(len(active),max(rows))
+                        except (KeyError,TypeError,ValueError):return None
+                    if (type(cost.get("local_union_steps")) is not int or cost["local_union_steps"]!=1 or
+                        type(cost.get("local_union_attempts")) is not int or cost["local_union_attempts"]<=0 or
+                        type(labels) is not int or type(cha) is not int or (labels,cha)!=local_label_geometry or type(scratch) is not int or scratch<=0):
+                        return None
+                if cost["model"] in ("packed-product-coset-union-v1","packed-stream-homogeneous-union-v1","packed-local-homogeneous-union-v1") and cost["cover_branches"]>(len(expected_labels) if expected_labels is not None else len(expected["original_generators"])):
                     return None
             if cost["model"] in ("packed-stream-homogeneous-span-v1","packed-stream-homogeneous-union-v1") and (type(cost.get("stream_attempts")) is not int or cost["stream_attempts"]<=0):
                 return None

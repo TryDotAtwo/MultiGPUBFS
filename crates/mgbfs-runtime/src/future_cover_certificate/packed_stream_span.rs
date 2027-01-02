@@ -21,11 +21,11 @@ fn image_member(im:&Image,x:&[u64])->bool{
 // When the source is the complete homogeneous module, rows outside
 // the actual delta support are unchanged. Eliminate only the affected
 // block A_SS; recovering x_R=y_R makes the lifted constraints exact.
-fn changed_rows(c:&PackedAffine,g:usize)->Option<Vec<usize>>{
+pub(super) fn changed_rows(c:&PackedAffine,g:usize)->Option<Vec<usize>>{
     let mut s=Vec::new();s.try_reserve_exact(c.rank_digits).ok()?;
     for i in 0..c.rank_digits{let(b,_,v)=c.delta_row(g,i);if b!=0||!v.is_empty(){s.push(i);}}Some(s)
 }
-fn local_full_image(c:&PackedAffine,g:usize,changed:&[usize],proceed:&impl Fn()->bool)->Option<Image>{
+pub(super) fn local_full_image(c:&PackedAffine,g:usize,changed:&[usize],proceed:&impl Fn()->bool)->Option<Image>{
     let q=u64::from(c.prime);let m=changed.len();let n=c.rank_digits+1;
     if m==0{return Some(Image{columns:Vec::new(),constraints:Vec::new()});}
     let mut columns=Vec::new();columns.try_reserve_exact(m).ok()?;
@@ -62,7 +62,7 @@ fn local_full_image(c:&PackedAffine,g:usize,changed:&[usize],proceed:&impl Fn()-
 // Independent check of each lifted congruence against the actual
 // complete homogeneous action, equivalent to checking all basis unit
 // images but streamed directly through changed-row CSR.
-fn check_full_annihilator(c:&PackedAffine,g:usize,im:&Image,proceed:&impl Fn()->bool)->Option<()> {
+pub(super) fn check_full_annihilator(c:&PackedAffine,g:usize,im:&Image,proceed:&impl Fn()->bool)->Option<()> {
     let n=c.rank_digits+1;let q=u64::from(c.prime);
     let mut acc=Vec::new();acc.try_reserve_exact(n).ok()?;acc.resize(n,0u64);
     for(d,form)in &im.constraints{
@@ -323,8 +323,17 @@ mod tests{
         let root=(0..n).map(|i|(i%2) as i64).collect();let g=graph(2,n,root,moves);
         let c=PackedAffine::compile_layout_for_test(&g,"matrix-rooted-sparse",false,true).unwrap();assert_eq!(c.rank_digits,n);
         let mut p=PackedProduct::new(&c,usize::MAX).unwrap();assert!(!p.advance(&c,&||true).unwrap().informative());
+        use super::super::packed_direct_local::{self,LocalUnion};
+        let started=std::time::Instant::now();let LocalUnion::Ready(direct,direct_charge,geometry)=packed_direct_local::prepare(&c,&p,usize::MAX,&||true)else{panic!("direct local union refused");};
+        let dt=started.elapsed();assert_eq!(geometry.max_changed,1);assert_eq!(direct.earliest_depth(),1);
+        let budget=geometry.scratch+direct_charge;
+        assert!(matches!(packed_direct_local::prepare(&c,&p,budget-1,&||true),LocalUnion::Deferred));
+        assert!(matches!(packed_direct_local::prepare(&c,&p,budget,&||true),LocalUnion::Ready(..)));
+        assert!(matches!(packed_direct_local::prepare(&c,&p,usize::MAX,&||false),LocalUnion::Deferred));
         let mut span=PackedStreamSpan::from_product(&c,&p).unwrap();assert!(span.advance(&c,&||true).unwrap().fixed_span());
         let start=std::time::Instant::now();let (u,charge)=span.advance_union(&c,usize::MAX,&||true).unwrap();
+        assert_eq!(direct.images.iter().map(|x|&x.constraints).collect::<Vec<_>>(),u.images.iter().map(|x|&x.constraints).collect::<Vec<_>>());
+        eprintln!("direct local wide: scratch {}, receipt {}, matched exact cover construction {:?}",geometry.scratch,direct_charge,dt);
         assert_eq!(u.images.len(),n);assert!(u.informative()&&u.fixed_span());assert_eq!(span.union_geometry(),(n,0));
         let mut z=vec![0u64;n+1];z[n]=1;assert!(!member(&u,&z));z[0]=1;assert!(member(&u,&z));
         for i in 0..n{let mut z=vec![0u64;n+1];z[n]=1;z[i]=1;for label in 0..n{assert!(member(&u,&apply(&c,label,&z).unwrap()));}}
@@ -369,5 +378,19 @@ mod tests{
         while p.next_earliest_depth().is_some(){p.advance(&c,&||true).unwrap();}let mut v=PackedStreamSpan::from_product(&c,&p).unwrap();
         while v.next_earliest_depth().is_some(){v.advance(&c,&||true).unwrap();}assert!(v.advance_union(&c,usize::MAX,&||true).is_none());assert!(v.next_union_earliest_depth().is_none());
         eprintln!("stream correlated union retired exact CPU history records {retired}");assert!(retired>0);
+    }
+    #[test]
+    fn direct_local_union_exact_all_rings_and_full_branch(){
+        use super::super::packed_direct_local::{self,LocalUnion};
+        for q in 2..=7{
+            let g=graph(q,4,vec![0,1,0,1],vec![vec![1,0,0,1,1,0,0,1,0,0,1,0,0,0,0,1],vec![1,0,0,0,0,1,0,1,0,1,0,1,0,0,0,1]]);
+            let c=PackedAffine::compile_layout_for_test(&g,"matrix-rooted-sparse",false,false).unwrap();let mut p=PackedProduct::new(&c,usize::MAX).unwrap();assert!(p.advance(&c,&||true).unwrap().fixed_span());
+            let LocalUnion::Ready(u,_,_)=packed_direct_local::prepare(&c,&p,usize::MAX,&||true)else{panic!("full source refused")};
+            let all=enumerate(u64::from(q),4);let pos=[0,1,2];let actual=all.iter().flat_map(|x|(0..g.generator_count()).map(|label|physical_apply(&g,&c,label,x,&pos))).collect::<BTreeSet<_>>();
+            for x in &all{assert_eq!(member(&u,x),actual.contains(x));}
+        }
+        let g=graph(2,2,vec![0,1],vec![vec![0,1,0,1],vec![1,0,0,1]]);let c=PackedAffine::compile_layout_for_test(&g,"matrix-rooted-sparse",false,false).unwrap();
+        let mut p=PackedProduct::new(&c,usize::MAX).unwrap();while p.next_earliest_depth().is_some(){p.advance(&c,&||true).unwrap();}
+        assert!(matches!(packed_direct_local::prepare(&c,&p,usize::MAX,&||true),LocalUnion::FullBranch));
     }
 }

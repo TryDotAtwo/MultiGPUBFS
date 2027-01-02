@@ -70,7 +70,7 @@ def compile_rooted_sparse_certificate(graph,deadline=None):
     return proof
 
 
-def compact_shape(proof,reduced=False):
+def compact_shape(proof,reduced=False,*,label_rows=False):
     """Validate bounded binary layout; count actual rows/nnz and aliases."""
     q,r,w=proof["prime"],proof["rank_digits"],proof["original_elements"]
     if (proof.get("schema")!=2 or proof.get("adapter")!="matrix-rooted-sparse"
@@ -87,7 +87,7 @@ def compact_shape(proof,reduced=False):
     origin=[read() for _ in range(w)];pivots=[read() for _ in range(r)]
     if any(x>=q for x in origin) or pivots!=sorted(set(pivots)) or any(x>=w for x in pivots):
         raise ValueError("ROOTED_SPARSE_SHAPE")
-    labels=[];seen=set();nnz=changed=0
+    labels=[];seen=set();nnz=changed=0;row_counts=[]
     for label in range(len(proof["original_generators"])):
         begin=at;rows=read();count=0;previous=-1
         if rows>r:raise ValueError("ROOTED_SPARSE_SHAPE")
@@ -104,8 +104,11 @@ def compact_shape(proof,reduced=False):
         key=raw[begin:at]
         if reduced and (rows==0 or key in seen):continue
         seen.add(key);labels.append(label);nnz+=count;changed+=rows
+        if label_rows:row_counts.append(rows)
     if at!=len(raw):raise ValueError("ROOTED_SPARSE_SHAPE")
     if not labels:
         if not proof["original_generators"]:raise ValueError("ROOTED_SPARSE_SHAPE")
         labels=[0]
-    return labels,nnz,changed,len(raw)
+        if label_rows:row_counts=[0]
+    shape=(labels,nnz,changed,len(raw))
+    return (*shape,row_counts) if label_rows else shape

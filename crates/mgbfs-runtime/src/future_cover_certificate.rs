@@ -5,6 +5,7 @@
 
 pub(crate) mod packed_product;
 pub(crate) mod packed_stream_span;
+pub(crate) mod packed_direct_local;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Image {

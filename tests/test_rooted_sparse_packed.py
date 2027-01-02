@@ -109,3 +109,11 @@ def test_product_coset_retirement_receipt_requires_compact_single_cover():
     assert execution_evidence(correlated,p) is not None
     correlated['segment_memory_by_rank'][0]['future_history']['cost']['stream_union_steps']=2
     assert execution_evidence(correlated,p) is None
+    direct=report_for(p)
+    for rank in direct['segment_memory_by_rank']:
+        rank['future_history']['cost'].update(model='packed-local-homogeneous-union-v1',union_steps=1,
+            local_union_steps=1,local_union_attempts=1,local_union_max_changed=1,local_union_labels=4,local_union_scratch_bytes=1234,
+            cover_branches=4,union_payload_bytes=1234)
+    assert execution_evidence(direct,p) is not None
+    direct['segment_memory_by_rank'][0]['future_history']['cost']['local_union_max_changed']=2
+    assert execution_evidence(direct,p) is None

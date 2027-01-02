@@ -1916,3 +1916,11 @@ and unchanged physical rows, each labelled image is solved on the
 actual changed-row block and lifted/checked through the borrowed CSR;
 other labels use the exact generic module form. See
 `research/astra-frontier-retirement/streamed-correlated-label-union.md`.
+
+If the checked fixed product is exactly the whole residue box, a
+full-source local label union may be admitted directly before any
+ambient dense module basis. The actual maximum changed-row dimension
+prices its transient solve, distinct from the retained checked receipt.
+A full-image label proves no all-length ambient future-target
+exclusion; other exact history routes remain available. See
+`research/astra-frontier-retirement/direct-local-full-source-union.md`.

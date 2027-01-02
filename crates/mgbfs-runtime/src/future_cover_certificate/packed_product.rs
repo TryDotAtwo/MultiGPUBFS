@@ -65,6 +65,13 @@ impl PackedProduct{
     }
     /// Reuse the exact fixed product as a homogeneous module seed.
     /// The slice t=1 of this module is exactly the certified coset box.
+    /// The fixed product is exactly the whole residue box, not just
+    /// an arbitrary closed submodule. This permits local row elimination
+    /// without constructing an ambient dense source basis at all.
+    pub(crate) fn fixed_full_level(&self,c:&PackedAffine)->Option<u64>{
+        (self.fixed&&c.digest==self.digest&&c.rank_digits==self.rank&&u64::from(c.prime)==self.q
+            &&self.values.iter().all(|v|v.step==1)).then_some(self.level)
+    }
     pub(crate) fn stream_earliest_depth(&self)->Option<u64>{if self.fixed{self.level.checked_add(1)}else{None}}
     pub(crate) fn stream_seed(&self,c:&PackedAffine)->Option<(u64,Vec<Vec<u64>>)> {
         if !self.fixed||c.digest!=self.digest||c.rank_digits!=self.rank||u64::from(c.prime)!=self.q{return None;}

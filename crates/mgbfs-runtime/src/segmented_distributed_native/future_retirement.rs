@@ -166,6 +166,14 @@ pub(super) struct FutureHistory {
     union_steps:u64,
     union_declines:u64,
     union_last_declined_budget:Option<usize>,
+    local_union_active:bool,
+    local_union_attempts:u64,
+    local_union_steps:u64,
+    local_union_scratch:usize,
+    local_union_max_changed:usize,
+    local_union_labels:usize,
+    local_last_declined_budget:Option<usize>,
+    local_no_gain:bool,
     stream_no_gain:bool,
     stream_attempts:u64,
     stream_union_steps:u64,
@@ -254,7 +262,7 @@ impl FutureHistory {
         let initial_ns = elapsed_ns(started);
         Some(Self {
             proof,packed_program_digest:None,union_active:false,union_payload:0,union_steps:0,union_declines:0,
-            union_last_declined_budget:None,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
+            union_last_declined_budget:None,local_union_active:false,local_union_attempts:0,local_union_steps:0,local_union_scratch:0,local_union_max_changed:0,local_union_labels:0,local_last_declined_budget:None,local_no_gain:false,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
             cover: None,
             scan,
             host_payload: payload.checked_add(root_bytes)?,
@@ -289,7 +297,7 @@ impl FutureHistory {
             return None;
         }
         Some(Self{proof:ProofBuilder::PackedPending,packed_program_digest:Some(codec.digest.clone()),
-            union_active:false,union_payload:0,union_steps:0,union_declines:0,union_last_declined_budget:None,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,
+            union_active:false,union_payload:0,union_steps:0,union_declines:0,union_last_declined_budget:None,local_union_active:false,local_union_attempts:0,local_union_steps:0,local_union_scratch:0,local_union_max_changed:0,local_union_labels:0,local_last_declined_budget:None,local_no_gain:false,stream_no_gain:false,stream_attempts:0,stream_union_steps:0,stream_last_declined_budget:None,
             image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),cover:None,
             scan:scan_symbol(true)?,host_payload:0,root_seed:None,root_bytes:0,root_attempts:0,
             root_rebases:0,root_evidence_reuses:0,no_image_gain_surjective:false,root_retry:false,
@@ -299,7 +307,7 @@ impl FutureHistory {
     pub(super) fn retirement(&self)->(u64,u64){(self.image_retired_rows,self.image_retired_extent_bytes)}
     pub(super) fn diagnostics(&self) -> serde_json::Value {
         let (stream_local,stream_dense)=match &self.proof{ProofBuilder::PackedStream(v)=>v.union_geometry(),_=>(0,0)};
-        serde_json::json!({"optional_total_ns":self.total_ns,"proof_prepare_ns":self.proof_ns,
+        let mut value=serde_json::json!({"optional_total_ns":self.total_ns,"proof_prepare_ns":self.proof_ns,
             "proof_attempts":self.proof_attempts,"proof_declines":self.proof_declines,
             "root_rebase_attempts":self.root_attempts,"root_rebases":self.root_rebases,
             "root_evidence_reuses":self.root_evidence_reuses,
@@ -308,15 +316,27 @@ impl FutureHistory {
             "borrowed_peak_bytes":self.borrowed_peak,"owned_peak_bytes":self.owned_peak,
             "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled,
             "packed_program_digest":self.packed_program_digest,"image_retired_rows":self.image_retired_rows,
-            "model":if matches!(self.proof,ProofBuilder::PackedStream(_)){if self.union_active{"packed-stream-homogeneous-union-v1"}else{"packed-stream-homogeneous-span-v1"}}else if matches!(self.proof,ProofBuilder::PackedProduct(_)){if self.union_active{"packed-product-coset-union-v1"}else{"packed-product-coset-v1"}}else if self.union_active{"packed-homogeneous-image-union-v1"}else if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
-            "stream_attempts":self.stream_attempts,"stream_union_steps":self.stream_union_steps,"stream_union_local_labels":stream_local,"stream_union_dense_labels":stream_dense,"stream_no_gain":self.stream_no_gain,"union_steps":self.union_steps,"union_declines":self.union_declines,"union_payload_bytes":self.union_payload,
+            "model":if matches!(self.proof,ProofBuilder::PackedStream(_)){if self.union_active{"packed-stream-homogeneous-union-v1"}else{"packed-stream-homogeneous-span-v1"}}else if matches!(self.proof,ProofBuilder::PackedProduct(_)){if self.local_union_active{"packed-local-homogeneous-union-v1"}else if self.union_active{"packed-product-coset-union-v1"}else{"packed-product-coset-v1"}}else if self.union_active{"packed-homogeneous-image-union-v1"}else if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
+            "union_steps":self.union_steps,"union_declines":self.union_declines,"union_payload_bytes":self.union_payload,
             "cover_branches":self.cover.as_ref().and_then(|c|c.at_depth(c.earliest_depth())).map(|v|v.len()),
             "cover_generation":self.generation,"cover_earliest_depth":self.cover.as_ref().map(CheckedCover::earliest_depth),
             "cover_shape":self.cover.as_ref().map(CheckedCover::shape),
             "cover_informative":self.cover.as_ref().map(CheckedCover::informative),
             "image_retired_pages":self.image_retired_pages,"batch_removed_runs":self.batch.removed_runs,
             "batch_released_snapshot_bytes":self.batch.released_snapshot_bytes,"batch_deferred_shards":self.batch.deferred_shards,
-            "batch_readback_bytes":self.batch.readback_bytes,"batch_upload_bytes":self.batch.upload_bytes})
+            "batch_readback_bytes":self.batch.readback_bytes,"batch_upload_bytes":self.batch.upload_bytes});
+        value["local_union_attempts"]=self.local_union_attempts.into();
+        value["local_union_steps"]=self.local_union_steps.into();
+        value["local_union_scratch_bytes"]=self.local_union_scratch.into();
+        value["local_union_max_changed"]=self.local_union_max_changed.into();
+        value["local_union_labels"]=self.local_union_labels.into();
+        value["local_no_gain"]=self.local_no_gain.into();
+        value["stream_attempts"]=self.stream_attempts.into();
+        value["stream_union_steps"]=self.stream_union_steps.into();
+        value["stream_union_local_labels"]=stream_local.into();
+        value["stream_union_dense_labels"]=stream_dense.into();
+        value["stream_no_gain"]=self.stream_no_gain.into();
+        value
     }
 }
 #[derive(Default)]
@@ -1007,6 +1027,50 @@ impl SegmentedDistributedBfs {
             }
         }
         let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);
+        // A certified whole fixed product permits an exact label-image
+        // union by changed-row elimination, without acquiring any full
+        // ambient source basis. Only buy it after the cheaper cover
+        // was exhausted and the actual local scratch price improves
+        // on the full streamed basis representation.
+        let local_offer=hard_pressure&&!history.local_union_active&&!history.local_no_gain
+            &&matches!(history.proof,ProofBuilder::PackedProduct(_))
+            &&history.cover.as_ref().is_some_and(|c|c.fixed_span()&&(!c.informative()
+                ||scans.iter().all(|s|self.segments[s.shard][s.segment].future_scan_generation==history.generation)))
+            &&(!history.proof.union_due(self.depth)||history.union_active||
+                history.union_last_declined_budget.is_some_and(|prior|host_remaining<=prior))
+            &&history.local_last_declined_budget.map_or(true,|prior|host_remaining>prior);
+        if local_offer&&boundary_stop()==0{
+            use crate::future_cover_certificate::{packed_direct_local::{self,LocalUnion},packed_stream_span::PackedStreamSpan};
+            if let (ProofBuilder::PackedProduct(product),Some(codec))=(&history.proof,self.affine_packed.as_ref()){
+                if product.fixed_full_level(&codec.host).is_some_and(|d|d<=self.depth){
+                    let stream_payload=codec.host.rank_digits.checked_add(1).and_then(|n|proof_payload_bound(n,0))
+                        .and_then(|b|b.checked_add(PackedStreamSpan::payload_extra(&codec.host)?));
+                    if let Some(geom)=packed_direct_local::geometry(&codec.host){
+                        let header=(codec.host.route_generators() as usize).checked_mul(std::mem::size_of::<crate::future_cover_certificate::Image>())
+                            .and_then(|x|x.checked_add(std::mem::size_of::<CheckedCover>()));
+                        let minimum=header.and_then(|x|x.checked_add(geom.scratch));
+                        if minimum.is_some_and(|x|x<=host_remaining&&stream_payload.map_or(true,|b|x<b)){
+                            let started=std::time::Instant::now();history.local_union_attempts=history.local_union_attempts.saturating_add(1);
+                            match packed_direct_local::prepare(&codec.host,product,host_remaining,&||boundary_stop()==0){
+                                LocalUnion::Ready(cover,charge,actual)=>{
+                                    history.host_payload=history.host_payload.checked_sub(history.union_payload)
+                                        .and_then(|v|v.checked_add(charge)).ok_or("FUTURE_LOCAL_UNION_PAYLOAD")?;
+                                    history.union_payload=charge;history.union_active=true;history.local_union_active=true;
+                                    history.union_steps=history.union_steps.saturating_add(1);history.local_union_steps=history.local_union_steps.saturating_add(1);
+                                    history.local_union_scratch=actual.scratch;history.local_union_max_changed=actual.max_changed;history.local_union_labels=actual.active_labels;
+                                    history.cover=Some(cover);history.generation=history.generation.checked_add(1).ok_or("FUTURE_COVER_GENERATION")?;
+                                    history.local_last_declined_budget=None;
+                                }
+                                LocalUnion::FullBranch=>{history.local_no_gain=true;history.stream_no_gain=true;}
+                                LocalUnion::Deferred=>if boundary_stop()==0{history.local_last_declined_budget=Some(host_remaining);},
+                            }
+                            history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
+                        }else{history.local_last_declined_budget=Some(host_remaining);}
+                    }
+                }
+            }
+        }
+        let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);
         // A product fixed point can be blind to cross-coordinate module
         // relations. Purchase a streamed exact span only after the cheap
         // cover has no unscanned candidate under hard storage pressure.
@@ -1029,7 +1093,10 @@ impl SegmentedDistributedBfs {
                         if v.next_earliest_depth().is_some_and(|d|d<=self.depth){let c=v.advance(&codec.host,&||boundary_stop()==0)?;Some((v,c))}else{None}
                     });
                     if let Some((mut v,cover))=candidate{
-                        let replacement=if cover.fixed_span(){
+                        let replacement=if cover.fixed_span()&&history.local_union_active{
+                            // The exact same full-source labelled union is already installed.
+                            history.stream_no_gain=true;None
+                        }else if cover.fixed_span(){
                             // The fixed common module can hide differing
                             // correlated label images. Buy the exact union
                             // with the residual budget before declaring no gain.
@@ -1047,7 +1114,7 @@ impl SegmentedDistributedBfs {
                         if let Some((cover,charge))=replacement{
                             history.proof=ProofBuilder::PackedStream(v);
                             history.cover=Some(cover);history.host_payload=payload.checked_add(charge).ok_or("FUTURE_STREAM_PAYLOAD")?;
-                            history.union_active=charge!=0;history.union_payload=charge;history.union_last_declined_budget=None;
+                            history.union_active=charge!=0;history.local_union_active=false;history.union_payload=charge;history.union_last_declined_budget=None;
                             if charge!=0{history.union_steps=history.union_steps.saturating_add(1);history.stream_union_steps=history.stream_union_steps.saturating_add(1);}
                             history.generation=history.generation.checked_add(1).ok_or("FUTURE_COVER_GENERATION")?;
                             history.stream_last_declined_budget=None;
