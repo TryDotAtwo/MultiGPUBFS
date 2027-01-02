@@ -28,8 +28,11 @@ def _bezout(a,b):
 
 
 def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False,
-                    columns=None,basis=False):
+                    columns=None,basis=False,column_transform=False):
     """Rectangular diagonalization with optional left map and inverse.
+
+    column_transform additionally returns V with U A V = D. The legacy
+    four-field return and work remain unchanged when it is not requested.
 
     Only invertible row and column operations are used. Smith ordering
     is unnecessary for the image or kernel. A positive pivot strictly
@@ -41,10 +44,13 @@ def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False,
     tick=check if check is not None else lambda:None
     storage=ProofStorage(check)
     storage.fits(n*(storage.tuple_bytes(c)+c*getsizeof(modulus))+
-                 (int(transform)+int(basis))*n*(storage.tuple_bytes(n)+n*getsizeof(modulus)))
+                 (int(transform)+int(basis))*n*(storage.tuple_bytes(n)+n*getsizeof(modulus))+
+                 int(column_transform)*(2*c*(storage.tuple_bytes(c)+c*getsizeof(modulus))+
+                     int(transform)*n*storage.tuple_bytes(n)))
     a=[[matrix[i*c+j]%modulus for j in range(c)] for i in range(n)]
     u=[[int(i==j) for j in range(n)] for i in range(n)] if transform else None
     w=[[int(i==j) for j in range(n)] for i in range(n)] if basis else None
+    v=[[int(i==j) for j in range(c)] for i in range(c)] if column_transform else None
     diagonal=[]
     result=1
     for k in range(min(n,c)):
@@ -59,6 +65,8 @@ def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False,
             for row in w:row[k],row[i]=row[i],row[k]
         for row in a:
             row[k],row[j]=row[j],row[k]
+        if v is not None:
+            for row in v:row[k],row[j]=row[j],row[k]
         while True:
             tick()
             for i in range(k+1,n):
@@ -94,12 +102,19 @@ def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False,
                     quotient=b//p
                     for row in a:
                         row[j]=(row[j]-quotient*row[k])%modulus
+                    if v is not None:
+                        for row in v:row[j]=(row[j]-quotient*row[k])%modulus
                 else:
                     g,s,t=_bezout(p,b)
                     for row in a:
                         x,y=row[k],row[j]
                         row[k]=(s*x+t*y)%modulus
                         row[j]=((-b//g)*x+(p//g)*y)%modulus
+                    if v is not None:
+                        for row in v:
+                            x,y=row[k],row[j]
+                            row[k]=(s*x+t*y)%modulus
+                            row[j]=((-b//g)*x+(p//g)*y)%modulus
                     reduced=True
                     break
             if not reduced:
@@ -107,13 +122,14 @@ def _modular_reduce(matrix,n,modulus,check=None,*,limit=None,transform=False,
         diagonal.append(a[k][k])
         result*=gcd(a[k][k],modulus)
         if limit is not None and result>limit:
-            return limit+1,(),None,None
+            return (limit+1,(),None,None,None) if column_transform else (limit+1,(),None,None)
     pivots=len(diagonal)
     free=c-pivots
     result=result*modulus**free if limit is None else _mul(result,_bounded_power(modulus,free,limit),limit)
     diagonal.extend([0]*(n-pivots))
-    return (result,tuple(diagonal),None if u is None else tuple(tuple(row) for row in u),
+    out=(result,tuple(diagonal),None if u is None else tuple(tuple(row) for row in u),
             None if w is None else tuple(tuple(row) for row in w))
+    return (*out,tuple(tuple(row) for row in v)) if v is not None else out
 
 
 def modular_kernel_size(matrix,n,modulus,check=None,*,limit=None):

@@ -1232,8 +1232,9 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None, sess
             graph, check=deadline_check, nearest_targets=target_count if mode == "nearest" else None,
             window_targets=target_count if mode == "window" else None,
         )
+        phase_memo={}
         if product is None:
-            product = CyclicTranslationLayers.compile(graph, check=deadline_check)
+            product = CyclicTranslationLayers.compile(graph, check=deadline_check,_phase_memo=phase_memo)
         check()
         if product is None:
             binary = XorOrbit.compile_binary_matrix(graph, check=deadline_check)
@@ -1243,7 +1244,10 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None, sess
                 check()
                 if xor_plan is not None:
                     return {"_analytic_xor": xor_plan}
-            product = MatrixTranslationProductLayers.compile(graph, check=deadline_check)
+            product = MatrixTranslationProductLayers.compile(graph, check=deadline_check,_phase_memo=phase_memo)
+            if product is None:
+                from .cyclic_module_translation import CyclicModuleTranslationLayers
+                product = CyclicModuleTranslationLayers.compile(graph,check=deadline_check,_phase_memo=phase_memo)
             if product is None:
                 from .radix_layers import session_radix_layers
 
