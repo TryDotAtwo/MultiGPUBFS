@@ -183,7 +183,7 @@ def test_resident_hash_retry_must_fit_retained_prefix(monkeypatch, external):
 
 @pytest.mark.parametrize("shards,extra_byte,lanes,expected", [
     (2, 0, 1, 1), (2, 1, 1, None),
-    (8, 0, 1, 4), (8, 1, 1, 2), (8, 1, 4, None),
+    (8, 0, 1, 4), (8, 1, 1, 3), (8, 1, 4, None),
 ])
 def test_one_parent_queue_can_release_a_shard_on_every_constrained_rank(shards, extra_byte, lanes, expected):
     from multigpubfs.capacity_recovery import smaller_hash_geometry
@@ -230,7 +230,7 @@ def test_workspace_prices_real_segment_deficit_on_tightest_rank(compact):
                                       reserve_bytes=268435456)
     _, geometry = recovery_portfolio(report, {"selected": "current"}, arms, dict.fromkeys(arms, True),
                                      save_all_states=False, generators=8)
-    assert geometry["queue_capacity"] == (512 if compact else 256)
+    assert geometry["queue_capacity"] == (1024 if compact else 256)
     assert geometry["batch"] == 32
     assert geometry["segment_deficit_limits"][-1]["rank"] == 1
     saved = attempt_record("current", report)["workspace_by_rank"]
@@ -913,3 +913,113 @@ def test_repeated_color_recovery_shares_certified_depth(monkeypatch):
         assert recovery._archive_rows_floor(retained, graph) == len(seen)
         assert recovery_geometry_options(key, arms[key], retained, graph)["resident_next_rows"] == len(seen)
     assert len(seen) == 6 and calls == [1, 2, 3, 4]
+
+
+def test_measured_deficit_small_gap_preserves_geometry_and_actual_owner_lanes():
+    from multigpubfs.capacity_recovery import smaller_hash_geometry
+
+    arms, report = _workspace_case()
+    report["rank_plans"] = [dict(shards=8, batch=128)] * 2
+    for i, row in enumerate(report["segment_memory_by_rank"]):
+        row.update(owner_lanes=8, queues_allocated_bytes=6*8*(4+1024*480))
+        row["resource_detail"] = dict(reason="segment_budget", completed_depth=1,
+            requested_bytes=1, remaining_budget_bytes=0, reserve_bytes=0, device_free_bytes=0)
+    arm, receipt = smaller_hash_geometry(report, arms["current"], 8, {})
+    assert receipt["selection"] == "MEASURED_DEFICIT_RESOURCE_ENVELOPE_V1"
+    assert arm.memory.launch_options == dict(shards=8, queue_capacity=1023, _batch=127)
+    # A malformed later rank is not silently ignored as a known bound.
+    report["segment_memory_by_rank"][1]["resource_detail"]["completed_depth"] = 0
+    _, receipt = smaller_hash_geometry(report, arms["current"], 8, {})
+    assert receipt["selection"] == "UNVERIFIED_LEGACY_SHRINK"
+
+
+def test_compact_peer_status_words_are_not_priced_as_rows():
+    from multigpubfs.capacity_recovery import _compact_producer_stride
+
+    # Both possible fixed-header interpretations divide exactly; the
+    # missing version must not overstate release by one byte per row.
+    world, shards, rows = 3, 2, 3
+    total = 4*(world*shards+2+world)+rows*32
+    assert _compact_producer_stride(dict(rank_prefilter_evidence_model="sampled-peer-v2"),
+                                    rows,total,world,shards) == 32
+    assert _compact_producer_stride({},rows,total,world,shards) == 32
+    assert _compact_producer_stride(dict(rank_prefilter_evidence_model="unknown"),
+                                    rows,total,world,shards) is None
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_measured_deficit_envelope_matches_independent_integer_oracle(compact):
+    import random
+    from fractions import Fraction
+    from multigpubfs.capacity_recovery import _deficit_envelope
+
+    rng = random.Random(37501)
+    for _ in range(180):
+        world = rng.randrange(1,5)
+        gen = rng.randrange(1,5)
+        shards = rng.randrange(1,9)
+        lanes = rng.randrange(1,shards+1)
+        q0 = rng.randrange(gen,gen*7+1)
+        b0 = rng.randrange(1,q0//gen+1)
+        ranks, plans, raw = [], [], []
+        for i in range(world):
+            capacity=q0+(rng.randrange(0,6) if i else 0)
+            batch=b0+(rng.randrange(0,4) if i else 0)
+            stride=32+rng.randrange(0,4)*8
+            plan=dict(shards=shards,batch=batch,compact_transport=compact)
+            row=dict(rank=i,owner_lanes=lanes,admitted_batch=batch,actual_queue_capacity=capacity)
+            if compact:
+                # The old actual producer can be limited below admitted
+                # batches by its transport geometry. Fix the slot class.
+                count=min(batch,max(1,capacity//gen))*gen
+                slots=rng.choice((1,2))
+                extras=world if world>2 else 0
+                tile=4*(world*shards+2+extras)+count*stride
+                ring=0
+                packet=dict(producer_layout="compact_tile",producer_slots=slots,
+                    producer_rows=count,producer_queue_allocated_bytes=tile,
+                    rank_prefilter_evidence_model="sampled-peer-v2" if extras else "total-v1")
+                if slots==2 and world>1 and rng.choice((True,False)):
+                    payload=rng.randrange(0,5)*8
+                    pool=3*(8*min(shards,capacity)+capacity*(32+payload))
+                    packet.update(tx_exchange_slots=3,rx_exchange_slots=3,tx_allocated_bytes=pool,
+                        rx_allocated_bytes=pool,wire_record_bytes_per_row=32,wire_state_bytes_per_row=payload)
+                    ring=6*(32+payload)
+                row.update(packet_transport=packet,queues_allocated_bytes=slots*tile)
+                max_gain=(count-gen)*slots*stride+(capacity-gen)*ring
+                gap=rng.randrange(1,max_gain+2)
+                raw.append((capacity,count,slots*stride,ring,gap))
+            else:
+                banks=world*(2 if world==1 else 3)
+                size=banks*shards*(4+capacity*stride)
+                row["queues_allocated_bytes"]=size
+                max_gain=size-banks*lanes*(4+gen*stride)
+                gap=rng.randrange(1,max_gain+2)
+                raw.append((size,banks,stride,gap))
+            row["resource_detail"]=dict(reason="segment_budget",completed_depth=1,
+                requested_bytes=gap,remaining_budget_bytes=0,reserve_bytes=0,device_free_bytes=0)
+            ranks.append(row);plans.append(plan)
+        report=dict(world=world,status="INCOMPLETE",reason="RESOURCE_10",
+                    layer_sizes=[1,3],rank_plans=plans,segment_memory_by_rank=ranks)
+        before=dict(shards=shards,batch=b0,queue_capacity=q0)
+        feasible=[]
+        for sh in ([shards] if compact else range(lanes,shards+1)):
+            for q in range(gen,q0+1):
+                for b in range(1,min(b0,q//gen)+1):
+                    if compact:
+                        ok=all(b*gen<=n and (n-b*gen)*tile+(cap-q)*ring>=gap
+                               for cap,n,tile,ring,gap in raw)
+                    else:
+                        ok=all(size-banks*sh*(4+q*stride)>=gap for size,banks,stride,gap in raw)
+                    if ok:
+                        score=tuple(sorted((Fraction(sh,shards),Fraction(q,q0),Fraction(b,b0))))
+                        feasible.append((score,(sh,q,b)))
+        expected=max(feasible, default=None)
+        actual=_deficit_envelope(report,gen,before,1)
+        if expected is None or expected[1]==(shards,q0,b0):
+            assert actual is None
+        else:
+            assert actual is not None
+            assert (actual["shards"],actual["queue_capacity"],actual["batch"])==expected[1]
+            assert all(r["released_queue_bytes_lower"]>=r["deficit_bytes"]
+                       for r in actual["queue_release_lower_by_rank"])

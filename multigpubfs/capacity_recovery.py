@@ -149,6 +149,30 @@ def _carousel_stride(packet, capacity, shards):
     return (tx + rx) * (record + payload) if sent == received == 3 * size else 0
 
 
+def _compact_producer_stride(packet, rows, size, world, shards):
+    """Recognize Queue::compact including sampled-peer status words.
+
+    Older receipts without an evidence-model field may be ambiguous.
+    Use the smallest valid row stride rather than crediting fixed header
+    bytes as removable row bytes.
+    """
+    model = packet.get("rank_prefilter_evidence_model")
+    if model == "sampled-peer-v2" and world > 2:
+        extras = (world,)
+    elif model == "total-v1" or model is None and world <= 2:
+        extras = (0,)
+    elif model is None:
+        extras = (0, world)
+    else:
+        return None
+    strides = []
+    for extra in extras:
+        stride, remainder = divmod(size - 4 * (world * shards + 2 + extra), rows)
+        if not remainder and stride >= 32:
+            strides.append(stride)
+    return min(strides, default=None)
+
+
 def _queue_deficit_limits(report, generators, shards, *, shard_limits=None):
     """Price the last failed segment against Queue::new or Queue::compact."""
     world = report["world"]
@@ -166,8 +190,8 @@ def _queue_deficit_limits(report, generators, shards, *, shard_limits=None):
                     or slots > 2 or rows % generators or slots * size > row["queues_allocated_bytes"]):
                 continue
             # Per-slot counts include two status words.
-            stride, remainder = divmod(size - 4 * (world * plan["shards"] + 2), rows)
-            if remainder or stride < 32:
+            stride = _compact_producer_stride(packet, rows, size, world, plan["shards"])
+            if stride is None:
                 continue
             capacity = row["actual_queue_capacity"]
             ring = _carousel_stride(packet, capacity, plan["shards"])
@@ -204,6 +228,178 @@ def _queue_deficit_limits(report, generators, shards, *, shard_limits=None):
         # combinations with host storage instead of forcing a one-row tile.
         if limit >= (1 if field == "batch" else generators):
             yield dict(rank=row["rank"], deficit_bytes=gap, field=field, limit=limit)
+
+
+def _deficit_envelope(report, generators, before, lanes):
+    """Largest retained resource fractions under a *measured* queue deficit.
+
+    This only prices recognized queue allocations at the same transport
+    class; all other admission costs and full completion remain unverified.
+    Unknown, incomplete, or insufficient receipts do not become constraints.
+    """
+    from fractions import Fraction
+
+    if report["reason"] != "RESOURCE_10" or before["queue_capacity"] < generators:
+        return None
+    world, shards = report["world"], before["shards"]
+    if not 1 <= world <= 128 or not 1 <= shards <= 4096 or not 1 <= generators < 0x7fffffff:
+        return None
+    if type(lanes) is not int or not 1 <= lanes <= shards:
+        return None
+    for row in report["segment_memory_by_rank"]:
+        actual = row.get("owner_lanes", 0)
+        if type(actual) is not int or not 0 <= actual <= shards:
+            return None
+        lanes = max(lanes, actual)
+    depth = len(report["layer_sizes"]) - 1
+    rectangular, compact = [], []
+    for plan, row in zip(report["rank_plans"], report["segment_memory_by_rank"]):
+        detail = row.get("resource_detail")
+        if detail is None:
+            continue
+        gap = _segment_deficit(row, depth)
+        if not gap:
+            return None
+        capacity, size = row["actual_queue_capacity"], row["queues_allocated_bytes"]
+        packet = row.get("packet_transport")
+        if packet is None:
+            if plan.get("compact_transport") or plan.get("dense_local_direct_rank") or row.get("dense_local_direct_rank"):
+                return None
+            banks = world * (2 if world == 1 else 3)
+            boxes = banks * shards
+            stride, remainder = divmod(size - 4 * boxes, boxes * capacity)
+            if remainder or stride < 32:
+                return None
+            rectangular.append((row["rank"], gap, size, banks, stride))
+        else:
+            if (not isinstance(packet, dict) or packet.get("producer_layout") != "compact_tile"
+                    or plan.get("compact_transport") is False):
+                return None
+            slots, rows, tile = (packet.get(k) for k in (
+                "producer_slots", "producer_rows", "producer_queue_allocated_bytes"))
+            if (any(type(v) is not int or v <= 0 for v in (slots, rows, tile))
+                    or slots > 2 or rows % generators or slots * tile > size):
+                return None
+            stride = _compact_producer_stride(packet, rows, tile, world, shards)
+            if stride is None:
+                return None
+            if "compact_route_lookahead" in plan and (
+                    type(plan["compact_route_lookahead"]) is not bool
+                    or slots != 1 + int(plan["compact_route_lookahead"])):
+                return None
+            ring = _carousel_stride(packet, capacity, shards) if slots == 2 else 0
+            compact.append((row["rank"], gap, rows, slots * stride, capacity, ring))
+    if not rectangular and not compact or rectangular and compact:
+        return None
+    b0, q0 = before["batch"], before["queue_capacity"]
+
+    # For nonnegative prices on the three retained resource fractions,
+    # their minimum is the worst weighted retention. The sorted tuple
+    # extends that objective without preferring one resource by guesswork.
+    # Equal scores use a deterministic tie, not a throughput prediction.
+    def score(sh, q, b):
+        return tuple(sorted((Fraction(sh, shards), Fraction(q, q0), Fraction(b, b0))))
+
+    def best(candidates):
+        return max(candidates, key=lambda x: (score(*x), x), default=None)
+
+    if rectangular:
+        # Integer local_shards is an actual native contract, not power-of-two.
+        # Changing the hash shard count does not change owner/key semantics;
+        # a new owner/queue allocation still requires live native admission.
+        if any(row.get("packet_transport") is not None or plan.get("compact_transport")
+               or plan.get("dense_local_direct_rank") or row.get("dense_local_direct_rank")
+               for plan, row in zip(report["rank_plans"], report["segment_memory_by_rank"])):
+            return None
+
+        def candidates():
+            for sh in range(lanes, shards + 1):
+                cap = min(q0, min(((size - gap) // (banks * sh) - 4) // stride
+                                  for _, gap, size, banks, stride in rectangular))
+                batch = min(b0, cap // generators)
+                if batch >= 1:
+                    yield sh, cap, batch
+        chosen = best(candidates())
+        if chosen is None:
+            return None
+        sh, cap, batch = chosen
+        limits = [dict(rank=rank, deficit_bytes=gap, field="queue_capacity",
+                       limit=((size - gap) // (banks * sh) - 4) // stride)
+                  for rank, gap, size, banks, stride in rectangular]
+        extra = dict(segment_shard_limits=[
+            dict(rank=rank, max_shards=max(0, (size-gap)//(banks*(4+generators*stride))))
+            for rank,gap,size,banks,stride in rectangular])
+        savings = [dict(rank=rank, deficit_bytes=gap,
+                        released_queue_bytes_lower=size-banks*sh*(4+cap*stride))
+                   for rank,gap,size,banks,stride in rectangular]
+    else:
+        # Keep the descriptor/ring headers and shard geometry fixed. Every
+        # producer can issue at most batch*G complete rows. If the exact
+        # ring receipt is absent, price only the producer and do not assume
+        # any saving from the other buffers.
+        if any(row.get("packet_transport") is None for row in report["segment_memory_by_rank"]):
+            return None
+        sh = shards
+        bmax = min(b0, q0 // generators, *(rows // generators for _, _, rows, _, _, _ in compact))
+
+        def cap_at(batch):
+            cap = q0
+            for _, gap, rows, tile, oldcap, ring in compact:
+                spare = (rows - batch * generators) * tile - gap
+                if ring:
+                    cap = min(cap, oldcap + spare // ring)
+                elif spare < 0:
+                    return -1
+            return cap
+
+        def last_true(lo, hi, predicate):
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if predicate(mid):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return lo
+
+        if bmax < 1 or cap_at(1) < generators:
+            return None
+        bmax = last_true(1, bmax, lambda b: cap_at(b) >= b * generators)
+        # b/b0 increases, q(b)/q0 decreases. The lower envelope peaks
+        # beside their crossing; extend a q plateau for Pareto efficiency.
+        left = last_true(1, bmax, lambda b: b * q0 <= cap_at(b) * b0)
+        choices = []
+        for b in {1, left, min(left+1,bmax), bmax}:
+            q = cap_at(b)
+            end = last_true(b, bmax, lambda t: cap_at(t) == q)
+            choices.append((sh, q, end))
+        chosen = best(choices)
+        sh, cap, batch = chosen
+        limits = []
+        for rank, gap, rows, tile, oldcap, ring in compact:
+            # Each limit is conditional on the other selected coordinate.
+            # Later recovery tightening never grows that coordinate.
+            max_batch = (rows * tile - gap + (oldcap-cap)*ring) // (tile*generators)
+            limits.append(dict(rank=rank, deficit_bytes=gap, field="batch", limit=max_batch))
+            if ring:
+                max_cap = oldcap + ((rows-batch*generators)*tile-gap)//ring
+                limits.append(dict(rank=rank, deficit_bytes=gap, field="queue_capacity",
+                                   limit=max_cap, carousel_bytes_per_row=ring))
+        extra = {}
+        savings = [dict(rank=rank, deficit_bytes=gap,
+                        released_queue_bytes_lower=(rows-batch*generators)*tile+(oldcap-cap)*ring)
+                   for rank,gap,rows,tile,oldcap,ring in compact]
+    if chosen == (shards, q0, b0):
+        # No actual common control changes; cannot certify a resize.
+        return None
+    return dict(shards=sh, queue_capacity=cap, batch=batch,
+                selection="MEASURED_DEFICIT_RESOURCE_ENVELOPE_V1",
+                comparison_scope="SAME_QUEUE_ALLOCATION_CLASS_ONLY",
+                retained_fractions=[[x.numerator, x.denominator] for x in score(*chosen)],
+                segment_deficit_limits=limits,
+                queue_release_lower_by_rank=savings,
+                constrained_ranks=sorted({x["rank"] for x in limits}),
+                previous_queue_rows_by_rank=[r["actual_queue_capacity"] for r in report["segment_memory_by_rank"]],
+                **extra)
 
 
 def smaller_hash_geometry(report, arm, generators, env):
@@ -243,9 +439,18 @@ def smaller_hash_geometry(report, arm, generators, env):
     before = dict(shards=plans[0]["shards"],
                   batch=min(row["admitted_batch"] for row in ranks),
                   queue_capacity=min(row["actual_queue_capacity"] for row in ranks))
-    # Keep a whole parent even with all children going to a single peer.
-    cap = max(generators, before["queue_capacity"] // 2)
     lanes = memory.launch_options.get("owner_lanes") or 1
+    measured = (_deficit_envelope(report, generators, before, lanes)
+                if memory.strategy == "batch" else None)
+    if measured is not None:
+        options = dict(memory.launch_options, shards=measured["shards"],
+                       _batch=measured["batch"], queue_capacity=measured["queue_capacity"])
+        proposed = replace(arm, memory=replace(memory, launch_options=options,
+                           reason="SMALLER_HASH_WORKSPACE"), alternatives=())
+        return proposed, dict(measured, minimum_observed=before, reason="SMALLER_HASH_WORKSPACE")
+    # Unverified legacy proposal: no recognized measured envelope. These
+    # conservative controls are not a claim that the observed deficit fits.
+    cap = max(generators, before["queue_capacity"] // 2)
     shards = before["shards"]
     if shards % 2 == 0 and shards // 2 >= lanes:
         shards //= 2
@@ -305,7 +510,8 @@ def smaller_hash_geometry(report, arm, generators, env):
     proposed = replace(arm, memory=replace(memory, launch_options=options, reason="SMALLER_HASH_WORKSPACE"),
                        alternatives=())
     return proposed, {"minimum_observed": before, "shards": shards, "batch": batch,
-                      "queue_capacity": cap, "reason": "SMALLER_HASH_WORKSPACE", **floor_evidence}
+                      "queue_capacity": cap, "reason": "SMALLER_HASH_WORKSPACE",
+                      "selection": "UNVERIFIED_LEGACY_SHRINK", **floor_evidence}
 
 
 def _queue_savings(report, geometry):
