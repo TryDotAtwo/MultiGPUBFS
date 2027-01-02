@@ -13,7 +13,7 @@ from time import monotonic
 from .affine_coordinates import AffineBudgetExceeded
 from .graph_definition import GraphDefinition,I64_MAX
 from .structural_storage import ProofStorage,ProofUnavailable,optional_proof
-from .rooted_translation_bound import rooted_translation_bound,TranslationBound
+from .rooted_translation_bound import adaptive_rooted_translation_bound,TranslationBound
 from .rooted_sparse_packed import compile_rooted_sparse_certificate
 
 
@@ -348,7 +348,7 @@ def _certify(graph,chart,check,*,translation_mode=None,verify_translation_closur
     lower=None
     if not legacy:
         # Separate reachable certificate, not an assumption about density.
-        try:lower=rooted_translation_bound(q,ideals,chart.transitions,check,mode=translation_mode,
+        try:lower=adaptive_rooted_translation_bound(q,ideals,chart.transitions,check,mode=translation_mode,
             verify_closure=verify_translation_closure)
         except (ProofUnavailable,MemoryError):
             if translation_mode is not None:raise
@@ -401,7 +401,7 @@ def restore_rooted_crt_graph(graph,supplied):
         c=RootedCRT(q,ranks,factors,tuple(graph.start),dec,trans)
         supplied_bound=supplied.get("translation_bound")
         if supplied_bound is not None and (not isinstance(supplied_bound,dict)
-                or supplied_bound.get("mode") not in ("axis","subgroup")
+                or supplied_bound.get("mode") not in ("axis","subgroup","normal")
                 or type(supplied_bound.get("exact_orbit")) is not bool):return None
         p=_certify(graph,c,lambda:None,
             translation_mode=supplied_bound["mode"] if supplied_bound is not None else None,

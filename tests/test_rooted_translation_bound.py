@@ -96,12 +96,12 @@ def test_existing_packed_proofs_prove_proper_orbit_without_new_discovery():
     translate=[1,0,1,0,1,2,0,0,1]
     preserve=[2,0,0,0,2,0,0,0,1]
     disrupt=[2,0,0,0,1,0,0,0,1]
-    for other,exact in ((preserve,True),(disrupt,False)):
+    for other,exact,count in ((preserve,True,5),(disrupt,True,25),([0,0,0,0,1,0,0,0,1],False,5)):
         g=GraphDefinition.matrix(3,1,[(translate,q),(other,q)],[0,0,1])
         for p in (compile_rooted_sparse_certificate(g),
                   certificate(g,compile_matrix_residue(g,packed=True,packed_extended=True))):
             x=packed_translation_bound(p)
-            assert x.count==5 and x.exact_orbit==exact
+            assert x.count==count and x.exact_orbit==exact
             if exact:assert x.count==sum(map(len,g.exact_layers(100)))
             assert packed_translation_bound(p,deadline=0) is None
     g=synchrony_graph(3,3,5)

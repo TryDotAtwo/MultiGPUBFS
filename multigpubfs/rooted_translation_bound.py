@@ -141,6 +141,28 @@ def rooted_translation_bound(q,divisors,labels,check=lambda:None,*,mode=None,ver
         return result
 
 
+def adaptive_rooted_translation_bound(q,divisors,labels,check=lambda:None,*,mode=None,verify_closure=None):
+    """Reuse the inexpensive direct subgroup before asking for conjugates.
+
+    Explicit historical modes retain their original evaluation semantics.
+    A normal-mode archive is recomputed as the same exact proof, not
+    silently replaced by a different admission decision.
+    """
+    from .rooted_normal_translation import normal_translation_bound
+    if mode=="normal":
+        result=normal_translation_bound(q,divisors,labels,check)
+        if result is None:raise ValueError("NORMAL_TRANSLATION_NO_WITNESS")
+        return TranslationBound(result[0],"normal",result[1])
+    base=rooted_translation_bound(q,divisors,labels,check,mode=mode,verify_closure=verify_closure)
+    if mode is not None or base.exact_orbit:return base
+    try:result=normal_translation_bound(q,divisors,labels,check)
+    except (ProofUnavailable,MemoryError):return base
+    if result is None:return base
+    count,exact=result
+    if exact and count<base.count:raise ValueError("NORMAL_TRANSLATION_BOUND")
+    return TranslationBound(count,"normal",exact) if count>base.count or exact else base
+
+
 @optional_proof
 def packed_translation_bound(proof,deadline=None):
     """A generic zero-root affine orbit certificate from an existing packed proof.
@@ -192,4 +214,4 @@ def packed_translation_bound(proof,deadline=None):
                 terms=tuple((j,(v-int(i==j))%q) for j,v in enumerate(row) if (v-int(i==j))%q)
                 if b or terms:rows.append((i,b,terms))
             labels.append(tuple(rows))
-    return rooted_translation_bound(q,tuple(proof.get("digit_divisors",[1]*r)),labels,check)
+    return adaptive_rooted_translation_bound(q,tuple(proof.get("digit_divisors",[1]*r)),labels,check)

@@ -200,3 +200,26 @@ def test_crt_translation_subgroup_proves_proper_orbit():
     assert chart.graph._data["expected_max_unique_states"]==6
     assert sum(map(len,graph.exact_layers(100)))==6
     assert restore_rooted_crt_graph(graph,chart.proof()).proof()==chart.proof()
+
+
+def test_crt_normal_translation_archive_and_forged_count():
+    from multigpubfs.rooted_crt_coordinates import compile_rooted_crt_graph,restore_rooted_crt_graph
+    from copy import deepcopy
+    q=30;n=4;ops=[]
+    for i,p in enumerate(primary_factors(q)):
+        # Equal-linear pairs, no assumption of pure translations. Only
+        # the admitted ideal in this primary component is relevant.
+        for b in (0,q//p):
+            a=[int(j//n==j%n) for j in range(n*n)]
+            a[i*n+i]=-1;a[i*n+n-1]=b
+            ops.append((a,q))
+    graph=GraphDefinition.matrix(n,1,ops,[0,0,0,1])
+    plan=compile_rooted_crt_graph(graph)
+    assert plan is not None
+    assert plan.translation_bound.mode=="normal"
+    assert plan.translation_bound.exact_orbit and plan.lower_bound==30
+    proof=plan.proof()
+    assert restore_rooted_crt_graph(graph,proof).proof()==proof
+    forged=deepcopy(proof);forged["translation_bound"]["lower_bound"]+=1
+    assert restore_rooted_crt_graph(graph,forged) is None
+    assert plan.lower_bound==sum(map(len,graph.exact_layers(100)))
