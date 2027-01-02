@@ -35,7 +35,7 @@ def _support_groups(n, supports, check):
     return tuple(tuple(group) for group in groups.values())
 
 
-def _partition(graph, storage):
+def _partition(graph, storage, *, allow_dense_shared=False):
     a = graph._data["action"]
     n, cols, seed = a["rows"], a["cols"], tuple(graph.start)
     check = storage.check
@@ -137,7 +137,8 @@ def _partition(graph, storage):
                 distinct.add(image)
                 for i in witnessed:
                     root_degree[i] += 1
-        if all(d >= 2 for d in root_degree) and all(not w or len(w)==len(blocks) for w in witnesses):
+        if (not allow_dense_shared and all(d >= 2 for d in root_degree)
+                and all(not w or len(w)==len(blocks) for w in witnesses)):
             # Every effective nonidentity label is witnessed on every
             # factor (root-static unresolved maps were excluded above).
             # No proper commutation component can own a factor.

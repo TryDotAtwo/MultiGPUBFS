@@ -30,9 +30,13 @@ class CommutingNearest:
         return dict(self.facts)
 
 
-def _matrix_factors(graph,storage):
+class CommutingSplitNearest(CommutingNearest):
+    backend="analytic_commuting_split_path"
+
+
+def _matrix_factors(graph,storage,allow_dense_shared=False):
     from .matrix_coupled_layers import _partition,_local_maps
-    data=_partition(graph,storage)
+    data=_partition(graph,storage,allow_dense_shared=allow_dense_shared)
     if data is None:return None
     seed,cols,fixed,blocks,matrices=data
     result=[]
@@ -43,7 +47,7 @@ def _matrix_factors(graph,storage):
     return result
 
 
-def _permutation_factors(graph,storage):
+def _permutation_factors(graph,storage,allow_dense_shared=False):
     from .permutation_coordinates import position_components
     from .coupled_layers import _factor
     seed=tuple(graph.start)
@@ -66,7 +70,7 @@ def _permutation_factors(graph,storage):
             changed[g] += tuple(root[i] for i in p)!=root
         storage.retain(getsizeof(programs)+sum(map(getsizeof,programs))+getsizeof(root)+3*storage.pointer)
         catalogues.append((block,root,programs))
-    if all(not active or count==len(blocks) for active,count in zip(nonidentity,changed)):
+    if not allow_dense_shared and all(not active or count==len(blocks) for active,count in zip(nonidentity,changed)):
         # Every effective label touches every factor, so no proper
         # component can finalize any output before the last one.
         return None
@@ -263,13 +267,13 @@ def _target_trie_path(catalogues,eligible,labels,storage):
     return best,transitions,peak,nodes,expansions
 
 
-def _prepare_model(graph,targets,storage):
+def _prepare_model(graph,targets,storage, *, split_nearest=False):
     check=storage.check
     start=tuple(graph.start)
     if graph.action_kind=="matrix":
-        factors=_matrix_factors(graph,storage)
+        factors=_matrix_factors(graph,storage,allow_dense_shared=split_nearest)
     elif graph.action_kind=="permutation":
-        factors=_permutation_factors(graph,storage)
+        factors=_permutation_factors(graph,storage,allow_dense_shared=split_nearest)
     else:
         return None
     if factors is None or len(factors)<2:
@@ -302,22 +306,61 @@ def _prepare_model(graph,targets,storage):
         # Some factor must finish before the last group in a possible
         # order. The scheduler can enforce this when greedy fails.
         return any(a and len({owner[g] for g in a})<len(groups) for a in active)
+    reversible=None
+    def reverse_labels():
+        nonlocal reversible
+        if reversible is None:
+            # Only buy reverse admission for a candidate lacking the
+            # preferred separator. Check each distinct exact table once.
+            cache={}
+            def bijection(m):
+                check()
+                key=id(m)
+                if key not in cache:
+                    storage.fits(len(m)+getsizeof(bytearray()))
+                    seen=bytearray(len(m))
+                    valid=True
+                    for x in m:
+                        check()
+                        if seen[x]:
+                            valid=False;break
+                        seen[x]=1
+                    storage.retain(getsizeof(key)+3*storage.pointer)
+                    cache[key]=valid
+                return cache[key]
+            reversible=tuple(all(bijection(m) for m in move) for move in moves)
+        return reversible
+    def split_usable(relation):
+        if not split_nearest:return False
+        groups=_commuting_components(relation,check)
+        if len(groups)<2:return False
+        rev=reverse_labels()
+        return any(all(rev[g] for g in group) for group in groups)
+    dense_shared=all(not a or len(a)==len(moves) for a in active)
     class_facts={}
-    if not usable(cert):
-        # Do not price a point query by the full BFS orbit floor.
-        # Missing certificates can be checked once per *local map
-        # class pair*, under one pass over the actual nonidentity
-        # catalogue's entries. Admit only a structurally useful proof.
-        if all(not a or len(a)==len(moves) for a in active):
+    if not usable(cert) and not (dense_shared and split_usable(cert)):
+        if dense_shared and not split_nearest:
             return None
         classes=ClassCommutation(moves,storage,cert,bounded_catalogue=True)
-        cert=classes.refine(max_reads=classes.input_reads,accept=usable)
+        # Retain the existing separator's input-linear proof allowance.
+        # For a fully shared split, no separator can finalize a factor;
+        # count the actual scalar outputs already produced by compulsory
+        # local catalogue construction. A pair proof may spend up to
+        # that geometry in reads, not a wall-time prediction.
+        allowance=classes.input_reads
+        if split_nearest and dense_shared:
+            allowance=max(allowance,sum(len(rr)*len(rr[0])*len(set(mm))
+                                       for rr,mm in zip(rows,maps)))
+        cert=classes.refine(max_reads=allowance,
+            accept=split_usable if dense_shared else usable)
         class_facts=classes.evidence()
-        if not usable(cert):
+        if not usable(cert) and not split_usable(cert):
             return None
     groups=_commuting_components(cert,check)
-    schedule=_separator_order(groups,active,rows,check)
-    if not any(stage[4] for stage in schedule[:-1]):
+    schedule=_separator_order(groups,active,rows,check) if usable(cert) else None
+    if schedule is not None and not any(stage[4] for stage in schedule[:-1]):
+        schedule=None
+    if schedule is None and not split_usable(cert):
         return None
     index=[]
     for rr in rows:
@@ -334,14 +377,17 @@ def _prepare_model(graph,targets,storage):
         codes=tuple(table.get(tuple(target[p] for p in block)) for table,block in zip(index,positions))
         if all(c is not None for c in codes):
             eligible.append((i,target,codes))
-    facts=dict(commuting_path_method="target_constrained_separator",
+    facts=dict(commuting_path_method="target_constrained_separator" if schedule is not None else "cross_commuting_split",
                commuting_path_factors=len(rows),
                commuting_path_local_states=sum(map(len,rows)),
                commuting_path_groups=len(groups),
-               commuting_path_peak_domain=max(prod(len(rows[f]) for f in stage[3]) for stage in schedule),
+               commuting_path_peak_domain=(max(prod(len(rows[f]) for f in stage[3]) for stage in schedule)
+                                             if schedule is not None else prod(map(len,rows))),
                commuting_path_projected_targets=len(eligible),
                commuting_path_requested_targets=len(targets))
     facts.update(class_facts)
+    if schedule is None:
+        schedule=("split",groups,reversible)
     return rows,moves,labels,aliases,tuple(identity_labels),schedule,eligible,facts
 
 
@@ -362,10 +408,15 @@ def compile_commuting_nearest(graph,targets,check=None):
         check()
         if t==start:
             return CommutingNearest((0,i,t,()),{"commuting_path_method":"root"})
-    model=_prepare_model(graph,targets,storage)
+    model=_prepare_model(graph,targets,storage,split_nearest=True)
     if model is None:
         return None
     rows,moves,labels,_,_,schedule,eligible,facts=model
+    if schedule[0]=="split":
+        from .commuting_split import split_nearest
+        best,split_facts=split_nearest(rows,moves,labels,schedule[1],schedule[2],eligible,storage)
+        facts.update(split_facts)
+        return CommutingSplitNearest(best,facts)
     if not eligible:
         return CommutingNearest(None,facts)
     catalogues,reps,component_work=_catalogues(rows,moves,schedule,storage)
