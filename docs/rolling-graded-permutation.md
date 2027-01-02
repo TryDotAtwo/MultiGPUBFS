@@ -53,3 +53,34 @@ counts, for directed permutations and arbitrary grade-advancing
 bijections, including non-full orbits. CUDA compilation and native
 pre-device refusal tests are evidence of build and ABI correctness only.
 No physical GPU performance, allocation or throughput is asserted.
+
+## Rooted affine ideal charts
+
+The same construction extends to the verified rooted affine ideal-box
+chart with an additive cyclic character. The character determines a
+factor-free rank in each equal-size class; the rank does not imply that
+the rooted reachable component fills the box. For label A and grade
+period m, every identity power of A has exponent divisible by m. Find
+the order of B=A^m up to a capacity-derived maximum J, using exact
+baby-step/giant-step collisions of canonical effective affine maps on the
+admitted box. On a coordinate ideal d_i Z/qZ, comparing action columns
+multiplied by d_i and the translation compares the entire actual map,
+not a nominal coefficient matrix. A collision yields a candidate k;
+verify B^k=I on the whole box. If the first collision is not an identity,
+B is not invertible on that box, so it admits no positive identity power.
+The bounded search doubles its horizon, with sqrt(horizon) baby keys,
+live host-memory admission and the existing proof deadline. This finds
+a minimal witnessed same-label return length mk-1; other positive
+return words may be shorter and are not ruled out. Actual grade-two
+direct inverses retain their one-step witness.
+
+The maximum useful history is calculated from the actual aggregate
+available owner words after fixed rows, count/sample storage and
+context guard. If at least w digits per word are required, the largest
+admitted color count c satisfies c^w <= 2^32. J=c-1. The candidate is
+then independently admitted against real owner cuts and peer links.
+No arbitrary search bound is introduced. Native code independently
+checks each positive witness and the exact maximum history before
+allocating; parity and affine backends share the radix helpers and
+finite deadline machinery. The one-bit affine arm remains first when
+short positive witnesses already suffice.

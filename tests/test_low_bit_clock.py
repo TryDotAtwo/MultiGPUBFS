@@ -13,12 +13,13 @@ def fixture(kind,*,finite=False):
     elif kind=="graded_affine":
         req=dict(graded_affine=True,n=1,affine_modulus=3,affine_period=3,affine_divisors=[1],
                  affine_coefficients=[1],affine_witnesses=[2**32-1],rotation_moves=[[1,1]])
+    elif kind=="rolling_graded_affine":req=dict(graded_affine=True,rolling_graded=True,rolling_history=2,n=2,affine_modulus=4,affine_period=4,affine_divisors=[1,1],affine_coefficients=[1,0],affine_witnesses=[0,7],rotation_moves=[[1,0,1,1,1,0]])
     elif kind=="rolling_graded_permutation":req=dict(graded_permutation=True,rolling_graded=True,rolling_history=2,n=4,rotation_moves=[[1,2,3,0],[1,0,2,3]])
     else:req=dict(graded_permutation=True,n=3,rotation_moves=[[1,0,2]])
     return dict(req,devices=[0],owner_word_ends=[1],low_bit_bounded_finite=finite)
 
 
-@pytest.mark.parametrize("kind",["graded_permutation","graded_affine","ternary_permutation","rolling_graded_permutation"])
+@pytest.mark.parametrize("kind",["graded_permutation","graded_affine","ternary_permutation","rolling_graded_permutation","rolling_graded_affine"])
 @pytest.mark.parametrize("finite",[False,True])
 def test_commit_clock_and_native_budget_identity(kind,finite):
     req=fixture(kind,finite=finite);captured={}
@@ -28,11 +29,11 @@ def test_commit_clock_and_native_budget_identity(kind,finite):
     req["pilot_soft_deadline"]=time.monotonic()+100
     def old(*_):raise AssertionError("old ABI selected")
     def timed(*a):
-        if kind=="rolling_graded_permutation":
+        if kind.startswith("rolling_graded_"):
             assert a[-1]==2;commits,modes,budget,stop=a[-5:-1]
         else:commits,modes,budget,stop=a[-4:]
         captured["budget"]=budget
-        pos=8 if kind=="graded_affine" else 4 if kind=="ternary_permutation" else 3
+        pos=8 if kind in ("graded_affine","rolling_graded_affine") else 4 if kind=="ternary_permutation" else 3
         layers=a[pos+3];layers[0]=1;layers[1]=2
         result=ct.cast(a[pos+8],ct.POINTER(_topspin._Result)).contents
         result.layer_count=2;result.states=3;result.wall_ns=3000;result.status=1
@@ -44,7 +45,7 @@ def test_commit_clock_and_native_budget_identity(kind,finite):
             actual[0]=0 if finite else 5
         return 0
     prefix="mgbfs_"+kind
-    lib=SimpleNamespace(**{prefix+"_pull_v1":lambda:1,prefix+"_traverse_v1":timed if kind=="rolling_graded_permutation" else old,
+    lib=SimpleNamespace(**{prefix+"_pull_v1":lambda:1,prefix+"_traverse_v1":timed if kind.startswith("rolling_graded_") else old,
                            prefix+"_clock_v1":lambda:1,prefix+"_traverse_clock_v1":timed})
     out=native_call(req,lib,_topspin._Result,_topspin._Cancel,8,8)
     assert out["layer_committed_seconds"]==[1e-7,2.3e-6]

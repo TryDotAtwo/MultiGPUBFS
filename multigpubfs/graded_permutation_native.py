@@ -8,7 +8,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     ternary = bool(request.get("ternary_permutation") or request.get("probe_ternary_peers") or request.get("probe_ternary_modes"))
     affine=bool(request.get("graded_affine"))
     rolling=bool(request.get("rolling_graded"))
-    prefix="mgbfs_rolling_graded_permutation" if rolling else "mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
+    prefix="mgbfs_rolling_graded_affine" if rolling and affine else "mgbfs_rolling_graded_permutation" if rolling else "mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
     mark_fn=getattr(library,prefix+"_pull_v1",None)
     function=getattr(library,prefix+"_traverse_v1",None)
     if mark_fn is None or function is None or mark_fn()!=1:
@@ -198,10 +198,10 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     if rolling:
         graded_types.append(u32);graded_args.append(request["rolling_history"])
     if affine:
-        initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u32)]
+        initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u64 if rolling else u32)]
         initial_args=[request["affine_modulus"],request["affine_period"],n,
             (u32*n)(*request["affine_divisors"]),(u32*n)(*request["affine_coefficients"]),
-            moves,len(rows),(u32*len(rows))(*request["affine_witnesses"])]
+            moves,len(rows),((u64*(2*len(rows))) if rolling else (u32*len(rows)))(*request["affine_witnesses"])]
     else:
         initial_types=[u32,*token_types,ct.POINTER(u32),u32];initial_args=[n,*token_args,moves,len(rows)]
     function.argtypes=[*initial_types,ct.POINTER(u32),u32,ct.POINTER(u64),

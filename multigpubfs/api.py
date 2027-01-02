@@ -2588,7 +2588,7 @@ class BfsSession:
                                     from ._topspin import graded_affine_capacity_request
                                     affine_grade=graded_affine_capacity_request(graph,max_seconds,capabilities,env,
                                         devices,load_inventory(),deadline=phase_limit)
-                                    if affine_grade is not None:orbit_requests["graded_affine_dense"]=affine_grade
+                                    if affine_grade is not None:orbit_requests[affine_grade["orbit_kind"]+"_dense"]=affine_grade
                                     else:
                                         from ._topspin import rolling_graded_permutation_capacity_request
                                         rolling=rolling_graded_permutation_capacity_request(graph,max_seconds,
@@ -3430,7 +3430,8 @@ class BfsSession:
                             and (capabilities.get("graded_permutation_pull_v1") is True
                                  or capabilities.get("ternary_permutation_pull_v1") is True
                                  or capabilities.get("graded_affine_pull_v1") is True
-                                 or capabilities.get("rolling_graded_permutation_pull_v1") is True)):
+                                 or capabilities.get("rolling_graded_permutation_pull_v1") is True
+                                 or capabilities.get("rolling_graded_affine_pull_v1") is True)):
                         from .capacity_recovery import late_low_bit_recovery
                         from ._topspin import (graded_permutation_capacity_request,
                                               ternary_permutation_capacity_request,graded_affine_capacity_request,rolling_graded_permutation_capacity_request,
@@ -3451,7 +3452,7 @@ class BfsSession:
                                     if candidate is not None:return "ternary_permutation_dense",candidate
                                     candidate=graded_affine_capacity_request(graph,None,capabilities,env,devices,live,
                                         deadline=end,witnessed_capacity_stop=True)
-                                    if candidate is not None:return "graded_affine_dense",candidate
+                                    if candidate is not None:return candidate["orbit_kind"]+"_dense",candidate
                                     candidate=rolling_graded_permutation_capacity_request(graph,None,capabilities,env,
                                         devices,live,reachable=graded_reachable,deadline=end,witnessed_capacity_stop=True)
                                     return ("rolling_graded_permutation_dense",candidate) if candidate is not None else None

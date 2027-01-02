@@ -142,5 +142,31 @@ inline bool verify_returns(const Chart& c,const uint32_t* forward,unsigned label
     }
     return true;
 }
+// A rolling witness is (0, positive same-label exponent) or
+// (1, actual direct inverse label). The witness bound is verified, not
+// inferred from an unsupported nominal group order.
+inline bool verify_rolling_returns(const Chart& c,const uint32_t* forward,unsigned labels,
+    const uint64_t* witness,uint32_t history,std::vector<uint32_t>& inverse){
+    if(!forward||!labels||!witness||history<=1||history==UINT32_MAX)return false;
+    unsigned w=c.n+1;size_t width=size_t(c.n)*w;uint64_t largest=0;
+    inverse.clear();
+    for(unsigned j=0;j<labels;++j)if(!verify_label(c,forward+size_t(j)*width))return false;
+    for(unsigned j=0;j<labels;++j){
+        auto a=homogeneous(c,forward+size_t(j)*width);std::vector<uint32_t> b;
+        uint64_t kind=witness[size_t(j)*2],value=witness[size_t(j)*2+1],length=0;
+        if(kind==0){
+            if(!value||value>=uint64_t(history)*c.m||(value+1)%c.m)return false;
+            length=value;uint64_t k=value;b=identity(w);auto power=a;
+            while(k){if(k&1)b=compose(c.q,w,power,b);k/=2;if(k)power=compose(c.q,w,power,power);}
+        }else if(kind==1&&c.m==2&&value<labels){
+            length=1;b=homogeneous(c,forward+size_t(value)*width);
+        }else return false;
+        if(!identity_on_box(c,compose(c.q,w,a,b))||!identity_on_box(c,compose(c.q,w,b,a)))return false;
+        if(length>largest)largest=length;
+        inverse.insert(inverse.end(),b.begin(),b.begin()+width);
+    }
+    return (largest+1)/c.m==history;
+}
+
 }
 #undef MGBFS_GRADE_HD

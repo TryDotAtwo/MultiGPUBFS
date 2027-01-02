@@ -5,7 +5,7 @@ return witness are separate proofs. Neither alone asserts full orbit,
 GPU availability, or runtime.
 """
 from dataclasses import dataclass
-from math import gcd,prod
+from math import gcd,prod,isqrt
 from sys import getsizeof
 from time import monotonic
 from struct import unpack_from
@@ -194,7 +194,11 @@ class GradeReturns:
     forward_matrices:tuple
 
     @property
-    def radius(self):return self.grade.period-1
+    def radius(self):
+        return max(w[2] if w[0]=="power" else len(w[1]) for w in self.witnesses)
+
+    @property
+    def history(self):return (self.radius+1)//self.grade.period
 
 
 @optional_proof
@@ -232,8 +236,108 @@ def compile_short_returns(grade,labels,check=lambda:None,*,words=None):
     return GradeReturns(grade,tuple(result),tuple(witnesses),tuple(matrices.values()))
 
 
+def _effective_map(q,ds,a):
+    """Canonical affine action on the ideal box, not nominal matrix bytes."""
+    n=len(ds);w=n+1
+    return tuple(v for i in range(n) for v in
+        (*((a[i*w+j]*d)%q for j,d in enumerate(ds)),a[i*w+n]))
+
+
+def _bounded_relative_order(q,ds,a,limit,check):
+    """Find the exact order <=limit, if one exists, via bounded power collisions.
+
+    The caller supplies the capacity-derived limit. Expand the search
+    geometrically to avoid paying for a large bound when the actual order
+    is small; no probabilities or universal order assumption are used.
+    """
+    n=len(ds);w=n+1;identity=tuple(int(i==j) for i in range(w) for j in range(w))
+    if _identity_on_box(q,ds,a):return 1
+    horizon=1
+    while horizon<limit:
+        check();horizon=min(limit,2*horizon)
+        stride=isqrt(horizon-1)+1
+        storage=ProofStorage(check)
+        key_bytes=storage.tuple_bytes(n*w)+n*w*getsizeof(q)
+        # Key/index storage is necessary; actual dict growth is charged
+        # from its observed object size rather than a guessed multiplier.
+        storage.fits(stride*(key_bytes+getsizeof(stride)))
+        baby={};storage.retain(getsizeof(baby));power=identity
+        for j in range(stride):
+            check();key=_effective_map(q,ds,power)
+            if key in baby:
+                k=j-baby[key]
+                return k if _identity_on_box(q,ds,_power(q,n,a,k,check)) else None
+            old_size=getsizeof(baby)
+            storage.fits(key_bytes+getsizeof(j))
+            baby[key]=j
+            storage.retain(getsizeof(key)+sum(map(getsizeof,key))+getsizeof(j)
+                           +getsizeof(baby)-old_size)
+            power=_compose(q,n,a,power,check)
+        giant=power
+        for i in range(1,(horizon+stride-1)//stride+1):
+            check();key=_effective_map(q,ds,giant)
+            if key in baby:
+                k=i*stride-baby[key]
+                if not _identity_on_box(q,ds,_power(q,n,a,k,check)):
+                    # A collision without identity proves noninvertibility
+                    # on the box: no positive power can yield identity.
+                    return None
+                if k<=horizon:return k
+                break
+            if i*stride<horizon:giant=_compose(q,n,power,giant,check)
+    return None
+
+
 @optional_proof
-def packed_grade(proof,deadline=None):
+def compile_rolling_returns(grade,labels,history_limit,check=lambda:None):
+    """Certified positive inverses admitting a finite rolling history.
+
+    Search bounded same-label powers and actual one-step inverses, never
+    claim these exhaust all possible positive words. Require J>1 here;
+    the previous one-bit backend remains the smaller exact arm.
+    """
+    if type(history_limit) is not int or not 2<=history_limit<2**32:return None
+    q,ds=grade.ring,grade.divisors;n=len(ds);w=n+1;m=grade.period
+    storage=ProofStorage(check)
+    storage.fits((len(grade.labels)*2+5)*w*w*(storage.pointer+getsizeof(q)))
+    matrices={i:_matrix(q,n,labels[i]) for i in grade.labels}
+    result=[];witnesses=[]
+    for i,a in matrices.items():
+        check();inverse=None;witness=None
+        # In grade two a direct inverse gives J=1 regardless of order.
+        if m==2:
+            for j,b in matrices.items():
+                if _identity_on_box(q,ds,_compose(q,n,a,b,check)):
+                    inverse=b;witness=("word",(j,));break
+        if inverse is None:
+            relative=_power(q,n,a,m,check)
+            k=_bounded_relative_order(q,ds,relative,history_limit,check)
+            if k is None:return None
+            exponent=k*m-1
+            inverse=_power(q,n,a,exponent,check);witness=("power",i,exponent)
+        if (not _identity_on_box(q,ds,_compose(q,n,a,inverse,check)) or
+            not _identity_on_box(q,ds,_compose(q,n,inverse,a,check))):return None
+        result.append(inverse);witnesses.append(witness)
+    cert=GradeReturns(grade,tuple(result),tuple(witnesses),tuple(matrices.values()))
+    return cert if cert.history>1 and cert.history<=history_limit else None
+
+
+def rolling_history_limit(grade,aggregate_word_capacity):
+    """Maximum representable J from actual total word capacity, before
+    topology/owner cuts. No search if even a radix-3 arena cannot fit."""
+    if aggregate_word_capacity<=0:return 0
+    width=(grade.class_size+aggregate_word_capacity-1)//aggregate_word_capacity
+    if width>20:return 0
+    lo,hi=3,2**32-1
+    while lo<hi:
+        mid=(lo+hi+1)//2
+        if mid**width<=2**32:lo=mid
+        else:hi=mid-1
+    return lo-1
+
+
+@optional_proof
+def packed_grade(proof,deadline=None,*,rolling_limit=None):
     """Reuse the verified rooted packed certificate, not a graph-family tag."""
     from .affine_packed import validate_certificate
     def check():
@@ -272,7 +376,9 @@ def packed_grade(proof,deadline=None):
         ds=least_ideal_key(q,r,labels,check).divisors
     grade=compile_grade(q,ds,labels,check)
     if grade is None:return None
-    return compile_short_returns(grade,labels,check)
+    short=compile_short_returns(grade,labels,check)
+    if short is not None:return short
+    return compile_rolling_returns(grade,labels,rolling_limit(grade),check) if rolling_limit is not None else None
 
 def native_payload(cert,proof):
     """Compact nonfixed digits, retain the exact physical decoder."""
@@ -282,9 +388,14 @@ def native_payload(cert,proof):
     if not n or g.domain>=2**64 or q>=2**31:return None
     index={label:i for i,label in enumerate(g.labels)}
     witnesses=[]
+    rolling=cert.history>1
     for witness in cert.witnesses:
-        if witness[0]=="power":witnesses.append(2**32-1)
-        elif g.period==2 and len(witness[1])==1:witnesses.append(index[witness[1][0]])
+        if witness[0]=="power":
+            if rolling:witnesses.extend((0,witness[2]))
+            else:witnesses.append(2**32-1)
+        elif g.period==2 and len(witness[1])==1:
+            if rolling:witnesses.extend((1,index[witness[1][0]]))
+            else:witnesses.append(index[witness[1][0]])
         else:return None
     moves=tuple(tuple(a[i*w+j] for i in active for j in (*active,r)) for a in cert.forward_matrices)
     if proof["schema"] in (2,3,4,5):
