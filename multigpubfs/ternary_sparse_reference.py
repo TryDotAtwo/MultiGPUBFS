@@ -325,3 +325,22 @@ def replay_previous_snapshot_counts(domain,counts,degree,capacity,id_bytes,tile_
             stats.pull_layers+=1;stats.pull_neutral+=neutral;valid=False
         prev=cur
     return stats,compressed,max_bytes
+
+def previous_chunk_bound(domain,count,budget,words_per_chunk):
+    """Exact worst-case bound, including descriptor/padding/header bytes."""
+    g=previous_snapshot_geometry(domain,count,budget,1)
+    if g is None or not count or words_per_chunk<=0:return None
+    base=g[0]-16
+    words=(domain+19)//20
+    chunks=(words+words_per_chunk-1)//words_per_chunk
+    bound=base+24*chunks+8
+    return (bound,chunks,g[1]) if bound<=budget else None
+
+def minimum_previous_chunk_words(domain,count,budget):
+    g=previous_snapshot_geometry(domain,count,budget,1)
+    if g is None or not count:return None
+    payload=g[0]-16
+    if budget-payload<32:return None
+    words=(domain+19)//20
+    chunks=min(words,(budget-payload-8)//24)
+    return (words+chunks-1)//chunks

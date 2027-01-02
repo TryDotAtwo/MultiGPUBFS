@@ -178,3 +178,27 @@ def test_previous_snapshot_full_actual_m2_histogram():
         assert snapshot_layers==old.pull_layers==45
         print("guarded base",plan["graded_plan"]["guarded_bytes"][0],"ring",capacity*id_bytes,
               "tiles at most",tile_limit,"peak",peak,"old",old,"new",new)
+
+def test_chunk_bound_actual_m2_peak_and_aggregate_padding():
+    from multigpubfs.ternary_sparse_reference import previous_chunk_bound,minimum_previous_chunk_words
+    from multigpubfs import _topspin
+    path=Path(__file__).parents[1]/"benchmarks/preset-capacity/rapaport_auto.py"
+    spec=importlib.util.spec_from_file_location("rapaport_auto",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    plan=_topspin.ternary_permutation_capacity_request(module.graph(15,4),None,
+            {"ternary_permutation_pull_v1":True,"ternary_permutation_hybrid_v1":True,
+             "ternary_permutation_dihedral_move_bytes":3},{},[0],[dict(free_bytes=12<<30)],
+            reachable=None,deadline=None,native="native")
+    domain=plan["rank_domain"];budget=plan["ternary_sparse_entries"]*plan["ternary_sparse_id_bytes"]
+    previous=0;max_words=0;previous_counts=[]
+    for cur in module.REFERENCE[:-1]:
+        if previous+cur>plan["ternary_sparse_entries"] and 3*cur<domain-previous-cur:
+            assert previous
+            least=minimum_previous_chunk_words(domain,previous,budget)
+            assert least and previous_chunk_bound(domain,previous,budget,least)
+            if least>1:assert previous_chunk_bound(domain,previous,budget,least-1) is None
+            max_words=max(max_words,least);previous_counts.append(previous)
+        previous=cur
+    assert len(previous_counts)==45
+    print("highest minimum per chunk words",max_words,"bytes per warp",max_words*4,
+          "peak bound",previous_chunk_bound(domain,max(previous_counts),budget,max_words))

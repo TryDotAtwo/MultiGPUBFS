@@ -46,6 +46,51 @@ static uint64_t verify(uint64_t domain,const std::vector<uint64_t>& ids,uint64_t
         assert(ordinal==offset[t+1]);
     }
     assert(decoded==ids);
+    // Independently encode chunk-local streams in an arbitrary physical
+    // allocation order; the deterministic global padding bound must hold.
+    const uint64_t chunk_words=std::max<uint64_t>(1,words/(tiles?tiles:1));
+    ChunkGeometry cg{};
+    assert(chunk_geometry(g,words,chunk_words,UINT64_MAX,cg));
+    uint64_t cursor=0;
+    std::vector<uint32_t> payload(cg.payload_words);
+    std::vector<Chunk> descriptors(cg.chunks);
+    for(uint64_t c=cg.chunks;c-->0;){
+        auto a=local_boundary(c*chunk_words,domain,20),
+             b=local_boundary(std::min(words,(c+1)*chunk_words),domain,20);
+        auto first=std::lower_bound(ids.begin(),ids.end(),a),
+             last=std::lower_bound(ids.begin(),ids.end(),b);
+        uint64_t p=last-first;
+        descriptors[c]={cursor,p};
+        const auto local_words=chunk_payload_words(b-a,p,g.low_bits);
+        assert(cursor+local_words<=cg.payload_words);
+        if(p){
+            uint64_t lo=ceil_words(p*g.low_bits);
+            for(uint64_t i=0;i<p;++i){
+                uint64_t u=first[i]-a;
+                for(unsigned k=0;k<g.low_bits;++k)
+                    if((u>>k)&1)set(payload,32*cursor+i*g.low_bits+k);
+                set(payload,32*(cursor+lo)+high_boundary(u,i,g.low_bits));
+            }
+        }
+        cursor+=local_words;
+    }
+    decoded.clear();
+    for(uint64_t c=0;c<cg.chunks;++c){
+        auto a=local_boundary(c*chunk_words,domain,20),
+             b=local_boundary(std::min(words,(c+1)*chunk_words),domain,20);
+        auto [off,p]=descriptors[c];
+        if(!p)continue;
+        uint64_t lo=ceil_words(p*g.low_bits),i=0;
+        for(uint64_t pos=0;pos<((b-a)>>g.low_bits)+p;++pos)
+            if(get(payload,32*(off+lo)+pos)){
+                uint64_t digit=0;
+                for(unsigned k=0;k<g.low_bits;++k)
+                    if(get(payload,32*off+i*g.low_bits+k))digit|=uint64_t{1}<<k;
+                decoded.push_back(a+restore(pos,i,digit,g.low_bits));++i;
+            }
+        assert(i==p);
+    }
+    assert(decoded==ids);
     Geometry tight{};assert(choose(domain,ids.size(),words,tiles,g.bytes(),tight));
     assert(tight.bytes()<=g.bytes());
     return ids.size();
@@ -71,5 +116,8 @@ int main(){
     }
     Geometry large{};
     assert(choose(54486432000ull,2272299914ull,(54486432000ull+19)/20,100000,1920473794ull,large));
+    auto min_words=min_chunk_words(large,(large.domain+19)/20,1920473776ull);
+    ChunkGeometry chunk{};assert(chunk_geometry(large,(large.domain+19)/20,min_words,1920473776ull,chunk));
+    std::cout<<"chunk words "<<chunk.chunk_words<<" chunks "<<chunk.chunks<<" bound "<<chunk.bytes()<<"\n";
     std::cout<<"cases "<<cases<<" ids "<<controls<<" large low "<<large.low_bits<<" bytes "<<large.bytes()<<" tiles "<<large.tiles<<"\n";
 }

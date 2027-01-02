@@ -68,5 +68,32 @@ inline bool choose(uint64_t domain,uint64_t count,uint64_t words,uint64_t tile_l
     }
     return found;
 }
+struct Chunk {
+    uint64_t offset=0,count=0;
+};
+static_assert(sizeof(Chunk)==16);
+struct ChunkGeometry {
+    uint64_t domain=0,count=0,chunk_words=0,chunks=0,payload_words=0;
+    unsigned low_bits=0;
+    MGBFS_EF_HD uint64_t bytes()const{return 16+sizeof(Chunk)*chunks+4*payload_words;}
+};
+MGBFS_EF_HD inline uint64_t ceil_div(uint64_t n,uint64_t d){return n/d+(n%d!=0);}
+MGBFS_EF_HD inline uint64_t chunk_payload_words(uint64_t domain,uint64_t count,unsigned bits){
+    return count?ceil_words(count*bits)+ceil_words((domain>>bits)+count):0;
+}
+inline uint64_t min_chunk_words(const Geometry& g,uint64_t words,uint64_t budget){
+    const uint64_t base=4*(g.low_words+g.high_words);
+    if(!g.count||!words||budget<base||budget-base<32)return 0;
+    const uint64_t max_chunks=std::min(words,(budget-base-8)/24);
+    return max_chunks?ceil_div(words,max_chunks):0;
+}
+inline bool chunk_geometry(const Geometry& g,uint64_t words,uint64_t chunk_words,uint64_t budget,ChunkGeometry& out){
+    const uint64_t least=min_chunk_words(g,words,budget);
+    if(!least||chunk_words<least||chunk_words>words)return false;
+    const uint64_t chunks=ceil_div(words,chunk_words);
+    out={g.domain,g.count,chunk_words,chunks,g.low_words+g.high_words+2*(chunks-1),g.low_bits};
+    return out.bytes()<=budget;
+}
+
 }
 #undef MGBFS_EF_HD

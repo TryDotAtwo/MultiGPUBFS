@@ -272,6 +272,21 @@ def test_mixed_receipt_overlap_and_actual_dynamic_dispatch():
     for wrong in (2,-1,True):
         with pytest.raises(RuntimeError,match="TERNARY_SNAPSHOT_RECEIPT"):
             _topspin._observed_allocation(req,dict(result,ternary_sparse=dict(sparse,snapshot_layers=wrong)),2)
+    def chunk(*a):
+        assert len(a[-4])==9
+        a[-5][0]=3
+        for i,v in enumerate([1,1,0,1,4,25,1,1,1]):a[-4][i]=v
+        ct.cast(a[-2],ct.POINTER(ct.c_uint32))[0]=2
+        return 0
+    library.mgbfs_ternary_permutation_chunk_snapshot_v1=lambda:9
+    library.mgbfs_ternary_permutation_traverse_chunk_snapshot_v1=chunk
+    out=native_call(req,library,_topspin._Result,_topspin._Cancel,8,8)
+    assert out["ternary_sparse"]==dict(sparse,snapshot_layers=1,chunk_snapshot_layers=1)
+    assert _topspin._observed_allocation(req,dict(result,ternary_sparse=out["ternary_sparse"]),2)["scratch_bytes_by_rank"]==[scratch,0]
+    for wrong in (2,-1,True):
+        with pytest.raises(RuntimeError,match="TERNARY_CHUNK_SNAPSHOT_RECEIPT"):
+            _topspin._observed_allocation(req,dict(result,ternary_sparse=dict(sparse,snapshot_layers=1,chunk_snapshot_layers=wrong)),2)
+    library.mgbfs_ternary_permutation_chunk_snapshot_v1=lambda:0
     library.mgbfs_ternary_permutation_snapshot_v1=lambda:0
     library.mgbfs_ternary_permutation_mixed_v1=lambda:6
     out=native_call(req,library,_topspin._Result,_topspin._Cancel,8,8)

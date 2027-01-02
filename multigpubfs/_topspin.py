@@ -1590,6 +1590,10 @@ def _observed_allocation(request, native_result, world):
             stats=sparse.get("statistics")
             if type(snapshots) is not int or snapshots<0 or stats is None or snapshots>stats[0]:
                 raise RuntimeError("TERNARY_SNAPSHOT_RECEIPT")
+        if sparse is not None and "chunk_snapshot_layers" in sparse:
+            chunks=sparse["chunk_snapshot_layers"];snapshots=sparse.get("snapshot_layers")
+            if type(chunks) is not int or chunks<0 or snapshots is None or chunks>snapshots:
+                raise RuntimeError("TERNARY_CHUNK_SNAPSHOT_RECEIPT")
         if (native_result.get(flag) is not True or len(allocation or ())!=world
                 or tuple(allocation)!=tuple(expected)
                 or tuple(request["owner_word_ends"])!=tuple(plan["owner_word_ends"])):
@@ -1785,6 +1789,8 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
                 report["ternary_sparse"]["mixed_layers"]=sparse["mixed_layers"]
             if "snapshot_layers" in sparse:
                 report["ternary_sparse"]["snapshot_layers"]=sparse["snapshot_layers"]
+            if "chunk_snapshot_layers" in sparse:
+                report["ternary_sparse"]["chunk_snapshot_layers"]=sparse["chunk_snapshot_layers"]
             if "requested_entries_by_rank" in sparse:
                 report["ternary_sparse"].update(requested_entries_by_rank=sparse["requested_entries_by_rank"],
                     actual_entries_by_rank=sparse["actual_entries_by_rank"])

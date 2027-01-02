@@ -103,12 +103,16 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             function=hy_function
             hybrid_types=[u64,u64,ct.POINTER(u64),ct.POINTER(u64)]
             hybrid_args=[requested,request["ternary_sparse_headroom"],ct.byref(actual),statistics]
-    mixed=False;snapshot=False
+    mixed=False;snapshot=False;chunk_snapshot=False
     if ternary and (requested_owned or requested) and hybrid_args:
+        chunk_marker=getattr(library,prefix+"_chunk_snapshot_v1",None)
+        chunk_function=getattr(library,prefix+"_traverse_chunk_snapshot_v1",None)
         snapshot_marker=getattr(library,prefix+"_snapshot_v1",None)
         snapshot_function=getattr(library,prefix+"_traverse_snapshot_v1",None)
-        if snapshot_marker is not None and snapshot_function is not None and snapshot_marker()==8:
-            snapshot=True;mixed=True;function=snapshot_function;statistics=(u64*8)()
+        chunk_snapshot=chunk_marker is not None and chunk_function is not None and chunk_marker()==9
+        if chunk_snapshot or snapshot_marker is not None and snapshot_function is not None and snapshot_marker()==8:
+            snapshot=True;mixed=True;function=chunk_function if chunk_snapshot else snapshot_function
+            statistics=(u64*(9 if chunk_snapshot else 8))()
             entries=list(requested_owned or [0]*world)
             heads=list(request.get("ternary_sparse_headroom_by_rank") or [0]*world)
             if requested:
@@ -152,6 +156,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                     statistics=list(statistics[:6]) if hybrid_args else None)
         if mixed:sparse["mixed_layers"]=statistics[6]
         if snapshot:sparse["snapshot_layers"]=statistics[7]
+        if chunk_snapshot:sparse["chunk_snapshot_layers"]=statistics[8]
     elif ternary and requested:
         # The old exact ABI remains usable if the library changed after
         # discovery. Do not invent counters that it did not return.
@@ -160,6 +165,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         if snapshot:
             if statistics[6]:raise RuntimeError("TERNARY_SINGLE_OWNER_MIXED_RECEIPT")
             sparse["snapshot_layers"]=statistics[7]
+        if chunk_snapshot:sparse["chunk_snapshot_layers"]=statistics[8]
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
                 ternary_dihedral_local_generators=actual_local.value if dihedral else None,
