@@ -5,7 +5,7 @@ from collections import deque
 from sys import getsizeof
 from .graph_definition import I64_MAX
 from .affine_coordinates import AffineBudgetExceeded
-from .structural_storage import ProofStorage
+from .structural_storage import ProofStorage,optional_proof
 
 
 def compile_rooted_sparse_certificate(graph,deadline=None,*,synchronize=False):
@@ -287,3 +287,41 @@ def synchronize_rooted_sparse_certificate(proof,deadline=None):
     out.pop("program_digest")
     out["program_digest"]=program_digest(out)
     return out
+
+
+@optional_proof
+def residue_support_wire(proof,deadline=None):
+    """Canonical sparse wire for the same independently verified unit box.
+
+    Only the residue identity-basis adapter has exactly the schema-2
+    rooted-support semantics; no comparison across other coordinate bases.
+    Equality of full bytes, not just hashes or reported sizes, is required.
+    """
+    if proof.get("schema")!=1 or proof.get("adapter")!="matrix-residue":return None
+    def check():
+        if deadline is not None and monotonic()>=deadline:
+            from .structural_storage import ProofUnavailable
+            raise ProofUnavailable("RESIDUE_ALIAS_DEADLINE")
+    storage=ProofStorage(check)
+    q,r,w=proof["prime"],proof["rank_digits"],proof["original_elements"]
+    pivots=proof["pivot_columns"];basis=proof["basis"];origin=proof["origin"]
+    if (len(origin)!=w or len(pivots)!=r or pivots!=sorted(set(pivots))
+            or any(not 0<=i<w for i in pivots)
+            or len(basis)!=r or any(len(row)!=w or any(x!=int(j==i) for j,x in enumerate(row))
+                                    for i,row in zip(pivots,basis))
+            or proof["source_metadata"][3]!=0):
+        return None
+    storage.retain(4*(w+r))
+    raw=bytearray(pack("<"+"I"*(w+r),*origin,*pivots))
+    for matrix,bias in zip(proof["move_linear"],proof["move_deltas"],strict=True):
+        check()
+        if len(matrix)!=r or len(bias)!=r:return None
+        storage.retain(4);at=len(raw);raw.extend(pack("<I",0));changed=0
+        for i,(row,b) in enumerate(zip(matrix,bias)):
+            if len(row)!=r:return None
+            terms=[(j,(x-int(i==j))%q) for j,x in enumerate(row) if (x-int(i==j))%q]
+            if b or terms:
+                storage.retain(12+8*len(terms));changed+=1;raw.extend(pack("<III",i,b,len(terms)))
+                for j,x in terms:raw.extend(pack("<II",j,x))
+        raw[at:at+4]=pack("<I",changed)
+    storage.fits(len(raw));return bytes(raw)
