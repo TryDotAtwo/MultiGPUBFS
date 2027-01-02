@@ -336,16 +336,23 @@ class CommutingWindow:
 
 @optional_proof
 def compile_commuting_window(graph,targets,extra,check=None):
+    from time import perf_counter
+    started=perf_counter()
     storage=ProofStorage(check)
     check=storage.check
     targets=tuple(sorted((i,tuple(t)) for i,t in targets))
     if not targets:
         proof=CommutingNearest(None,{"commuting_path_method":"empty_active_targets"})
         return CommutingWindow(proof,(),(),0,{})
-    model=_prepare_model(graph,targets,storage,split_nearest=True,rectangle_nearest=True)
+    model=_prepare_model(graph,targets,storage,split_nearest=True,rectangle_nearest=True,symbolic_nearest=True)
     if model is None:
         return None
     rows,moves,labels,aliases,identity_labels,schedule,eligible,facts=model
+    def symbolic():
+        from .symbolic_word_window import compile_symbolic_word_window
+        facts["symbolic_window_prior_proposal_seconds"]=perf_counter()-started
+        return compile_symbolic_word_window(rows,moves,labels,aliases,identity_labels,eligible,facts,extra,storage)
+    if schedule[0]=="symbolic":return symbolic()
     if schedule[0] in ("split","rectangle"):
         groups=schedule[1];rev=schedule[2]
         if len(groups)>2 or (len(groups)==2 and not all(rev)):
@@ -359,8 +366,14 @@ def compile_commuting_window(graph,targets,extra,check=None):
                     del recovered
             storage.refresh()
         from .factor_word_window import compile_factor_word_window
-        return compile_factor_word_window(rows,moves,labels,aliases,identity_labels,
-                                          schedule,eligible,facts,extra,storage)
+        from .structural_storage import ProofUnavailable
+        try:
+            result=compile_factor_word_window(rows,moves,labels,aliases,identity_labels,
+                                              schedule,eligible,facts,extra,storage)
+        except (ProofUnavailable,MemoryError):
+            result=None
+        if result is not None:return result
+        storage.refresh();return symbolic()
     if not eligible:
         proof=CommutingNearest(None,facts)
         return CommutingWindow(proof,(),(),0,{})

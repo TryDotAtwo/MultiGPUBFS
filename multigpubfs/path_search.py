@@ -1362,7 +1362,7 @@ def _write_star_words(stars, relative, distance, index, length, parity, check, a
 def _run_analytic_product(product, graph, targets, check, report, writer):
     check()
     counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
-                     "analytic_rectangular_word_window","analytic_component_quotient_window")
+                     "analytic_rectangular_word_window","analytic_component_quotient_window","analytic_symbolic_product_window")
     if product.backend in ("analytic_marker_window", "analytic_reversal_window",*counted_windows):
         proof = product.proof
         witness=proof.nearest(targets, check)
