@@ -171,7 +171,7 @@ def sparse_ternary_owned_layers(neighbors,root,owner,capacities,*,degree):
         seen|=next_set;layers.append(next_set)
         previous_count,current_count=current_count,following;color=old_previous
 
-def sparse_ternary_mixed_layers(neighbors,root,owner,capacities,*,degree):
+def sparse_ternary_mixed_layers(neighbors,root,owner,capacities,*,degree,snapshot_budget=None):
     """Owner-local push/pull and independent list validity reference.
 
     Ring content is modeled as disjoint immutable previous/current and
@@ -189,14 +189,36 @@ def sparse_ternary_mixed_layers(neighbors,root,owner,capacities,*,degree):
     valid=[cur[r]<=capacities[r] for r in range(world)]
     if valid[owner[root]]:current_lists[owner[root]]=[root]
     out=[{root}];seen={root};stats=SparseStats()
-    mixed=scan_sources=0
+    mixed=scan_sources=compressed_layers=0
     while True:
         previous=3-color;following=[0]*world
         neutral=[len(owners[r])-prev[r]-cur[r] for r in range(world)]
         eligible={r for r in range(world) if owners[r] and prev[r]+cur[r]<=capacities[r]}
+        compressed={}
+        if snapshot_budget is not None:
+            local={v:i for ids in owners for i,v in enumerate(ids)}
+            for r in range(world):
+                if not owners[r] or r in eligible:continue
+                geometry=previous_snapshot_geometry(len(owners[r]),prev[r],snapshot_budget[r],max(1,len(owners[r])))
+                if geometry is not None:
+                    eligible.add(r);compressed[r]=geometry
         push=eligible if any(capacities) and degree*sum(cur)<sum(neutral[r] for r in eligible) else set()
-        rebuilt=False
+        rebuilt=False;payload={}
         for r in push:
+            if r in compressed:
+                # Physical packed low bits and unary high bits, independent
+                # of subsequent arena contents. Local ordinal space is
+                # sorted by owner ID (arbitrary partition in this oracle).
+                _,bits,_=compressed[r];low=high=ordinal=0
+                for v in owners[r]:
+                    if colors[v]!=previous:continue
+                    u=local[v]
+                    low|=(u&((1<<bits)-1))<<(ordinal*bits)
+                    high|=1<<((u>>bits)+ordinal)
+                    ordinal+=1
+                assert ordinal==prev[r]
+                payload[r]=(bits,low,high);valid[r]=False
+                continue
             if not valid[r]:
                 previous_lists[r]=[v for v in owners[r] if colors[v]==previous]
                 current_lists[r]=[v for v in owners[r] if colors[v]==color]
@@ -205,7 +227,7 @@ def sparse_ternary_mixed_layers(neighbors,root,owner,capacities,*,degree):
         stats.rebuilt_lists+=rebuilt
         new=[[] for _ in range(world)]
         if push:
-            stats.push_layers+=1
+            stats.push_layers+=1;compressed_layers+=bool(payload)
             if any(owners[r] for r in range(world) if r not in push):mixed+=1
             for r in range(world):
                 sources=current_lists[r] if valid[r] else [v for v in owners[r] if colors[v]==color]
@@ -218,10 +240,20 @@ def sparse_ternary_mixed_layers(neighbors,root,owner,capacities,*,degree):
                         dst=owner[u]
                         if dst not in push or colors[u]:continue
                         colors[u]=previous
-                        if following[dst]<capacities[dst]-prev[dst]-cur[dst]:new[dst].append(u)
+                        if dst not in payload and following[dst]<capacities[dst]-prev[dst]-cur[dst]:new[dst].append(u)
                         following[dst]+=1
             overflow=False
             for r in push:
+                if r in payload:
+                    bits,low,high=payload[r];ordinal=0
+                    while high:
+                        pos=(high&-high).bit_length()-1;high&=high-1
+                        u=((pos-ordinal)<<bits)|((low>>(ordinal*bits))&((1<<bits)-1))
+                        v=owners[r][u];assert colors[v]==previous
+                        colors[v]=0;ordinal+=1
+                    assert ordinal==prev[r]
+                    valid[r]=not(cur[r] or following[r])
+                    continue
                 for v in previous_lists[r]:
                     assert colors[v]==previous
                     colors[v]=0
@@ -244,7 +276,7 @@ def sparse_ternary_mixed_layers(neighbors,root,owner,capacities,*,degree):
         actual=[0]*world
         for v in next_set:actual[owner[v]]+=1
         assert actual==following
-        if not next_set:return out,stats,mixed,scan_sources
+        if not next_set:return (out,stats,mixed,scan_sources,compressed_layers) if snapshot_budget is not None else (out,stats,mixed,scan_sources)
         assert not seen&next_set
         seen|=next_set;out.append(next_set)
         for r in range(world):
@@ -252,3 +284,44 @@ def sparse_ternary_mixed_layers(neighbors,root,owner,capacities,*,degree):
                 previous_lists[r]=current_lists[r] if cur[r] else []
                 current_lists[r]=new[r]
         prev,cur=cur,following;color=previous
+
+def previous_snapshot_geometry(domain,count,budget,tile_limit):
+    """Exact aligned Elias–Fano payload and bounded ordinal-prefix table."""
+    if not 0<=count<=domain or domain<=0 or budget<0 or tile_limit<=0:
+        raise ValueError("invalid snapshot geometry")
+    if not count:return (0,0,0)
+    best=None
+    for low in range(64):
+        if count*low>=2**64 or (domain>>low)+count>=2**64:continue
+        lo=(count*low+31)//32
+        hi=((domain>>low)+count+31)//32
+        payload=4*(lo+hi)
+        if payload+16>budget:continue
+        tiles=min((domain+19)//20,tile_limit,(budget-payload)//8-1)
+        if not tiles:continue
+        candidate=(payload,low,tiles)
+        if best is None or candidate[0]<best[0]:best=candidate
+    if best is None:return None
+    payload,low,tiles=best
+    return (payload+8*(tiles+1),low,tiles)
+
+def replay_previous_snapshot_counts(domain,counts,degree,capacity,id_bytes,tile_limit):
+    """Known complete histogram; exact mode counts, not GPU time."""
+    if not counts or counts[0]!=1 or sum(counts)!=domain or degree<=0:
+        raise ValueError("complete domain required")
+    valid=capacity>=1;prev=0;stats=SparseStats();compressed=0;max_bytes=0
+    for i,cur in enumerate(counts[:-1]):
+        following=counts[i+1];neutral=domain-prev-cur
+        useful=degree*cur<neutral
+        if useful and prev+cur<=capacity:
+            if not valid:stats.rebuilt_lists+=1
+            stats.push_layers+=1;stats.push_edges+=degree*cur
+            valid=prev+cur+following<=capacity
+            stats.overflow_layers+=not valid
+        elif useful and (geometry:=previous_snapshot_geometry(domain,prev,capacity*id_bytes,tile_limit)) is not None:
+            compressed+=1;stats.push_layers+=1;stats.push_edges+=degree*cur
+            max_bytes=max(max_bytes,geometry[0]);valid=False
+        else:
+            stats.pull_layers+=1;stats.pull_neutral+=neutral;valid=False
+        prev=cur
+    return stats,compressed,max_bytes

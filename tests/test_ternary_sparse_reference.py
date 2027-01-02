@@ -137,3 +137,44 @@ def test_mixed_actual_m2_heterogeneous_memory():
         actual,s,m,sc=sparse_ternary_mixed_layers(adj,root,owner,capacities,degree=3)
         assert actual==exact and m and sc
         print(world,capacities,old,s,m,sc)
+
+def test_exact_encoded_previous_snapshots_independent_of_arena_mutation():
+    from multigpubfs.ternary_sparse_reference import sparse_ternary_mixed_layers
+    rng=Random(82911);snapshots=mixed=0
+    for n in range(2,101):
+        for _ in range(12):
+            adj=[set() for _ in range(n)]
+            for u in range(n):
+                for v in range(u,n):
+                    if rng.randrange(n+1)==0:adj[u].add(v);adj[v].add(u)
+            root=rng.randrange(n);exact=reference(adj,root)
+            world=rng.randrange(1,8);owner=[rng.randrange(world) for _ in range(n)]
+            capacities=[rng.randrange(1+max(1,n//world//3)) for r in range(world)]
+            id_bytes=4
+            actual,stats,m,sc,s=sparse_ternary_mixed_layers(adj,root,owner,capacities,
+                degree=max(1,max(map(len,adj))),snapshot_budget=[c*id_bytes for c in capacities])
+            assert actual==exact
+            snapshots+=s;mixed+=m
+    print("encoded compressed layers",snapshots,"mixed",mixed)
+    assert snapshots>0 and mixed>0
+
+def test_previous_snapshot_full_actual_m2_histogram():
+    from multigpubfs import _topspin
+    from multigpubfs.ternary_sparse_reference import replay_previous_snapshot_counts,replay_full_domain_counts
+    path=Path(__file__).parents[1]/"benchmarks/preset-capacity/rapaport_auto.py"
+    spec=importlib.util.spec_from_file_location("rapaport_auto",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    plan=_topspin.ternary_permutation_capacity_request(module.graph(15,4),None,
+            {"ternary_permutation_pull_v1":True,"ternary_permutation_hybrid_v1":True,
+             "ternary_permutation_dihedral_move_bytes":3},{},[0],[dict(free_bytes=12<<30)],
+            reachable=None,deadline=None,native="native")
+    assert plan["ternary_dihedral"] and plan["rank_domain"]==sum(module.REFERENCE)
+    capacity=plan["ternary_sparse_entries"];id_bytes=plan["ternary_sparse_id_bytes"]
+    assert plan["graded_plan"]["guarded_bytes"][0]+capacity*id_bytes+16<=12<<30
+    old,_=replay_full_domain_counts(plan["rank_domain"],module.REFERENCE,3,capacity)
+    for tile_limit in (1,32,100000):
+        new,snapshot_layers,peak=replay_previous_snapshot_counts(plan["rank_domain"],module.REFERENCE,3,capacity,id_bytes,tile_limit)
+        assert new.push_layers==len(module.REFERENCE)-1 and new.pull_layers==0
+        assert snapshot_layers==old.pull_layers==45
+        print("guarded base",plan["graded_plan"]["guarded_bytes"][0],"ring",capacity*id_bytes,
+              "tiles at most",tile_limit,"peak",peak,"old",old,"new",new)

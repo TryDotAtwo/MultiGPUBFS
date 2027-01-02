@@ -1585,6 +1585,11 @@ def _observed_allocation(request, native_result, world):
                 expected[rank]+=scratch[rank]
         elif request.get("ternary_sparse_entries") or request.get("ternary_sparse_entries_by_rank"):
             raise RuntimeError("TERNARY_SPARSE_MISSING_RECEIPT")
+        if sparse is not None and "snapshot_layers" in sparse:
+            snapshots=sparse["snapshot_layers"]
+            stats=sparse.get("statistics")
+            if type(snapshots) is not int or snapshots<0 or stats is None or snapshots>stats[0]:
+                raise RuntimeError("TERNARY_SNAPSHOT_RECEIPT")
         if (native_result.get(flag) is not True or len(allocation or ())!=world
                 or tuple(allocation)!=tuple(expected)
                 or tuple(request["owner_word_ends"])!=tuple(plan["owner_word_ends"])):
@@ -1778,13 +1783,15 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
                 rebuilt_lists=stats[2],overflow_layers=stats[3],push_edges=stats[4],pull_neutral=stats[5])
             if "mixed_layers" in sparse:
                 report["ternary_sparse"]["mixed_layers"]=sparse["mixed_layers"]
+            if "snapshot_layers" in sparse:
+                report["ternary_sparse"]["snapshot_layers"]=sparse["snapshot_layers"]
             if "requested_entries_by_rank" in sparse:
                 report["ternary_sparse"].update(requested_entries_by_rank=sparse["requested_entries_by_rank"],
                     actual_entries_by_rank=sparse["actual_entries_by_rank"])
             else:
                 report["ternary_sparse"].update(requested_entries=sparse["requested_entries"],
                     actual_entries=sparse["actual_entries"])
-            report["ternary_permutation_full_domain_scan"]=stats[1] is None or stats[1]>0 or stats[2]>0
+            report["ternary_permutation_full_domain_scan"]=stats[1] is None or stats[1]>0 or stats[2]>0 or sparse.get("snapshot_layers",0)>0
     if report.get("layer_limit_at_commit") and native_result.get("last_peer_bytes") is not None:
         report["last_peer_bytes"] = native_result["last_peer_bytes"]
     report["orbit_full_domain_certified"] = reachable == rank_domain

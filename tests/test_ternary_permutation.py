@@ -258,6 +258,21 @@ def test_mixed_receipt_overlap_and_actual_dynamic_dispatch():
         mgbfs_ternary_permutation_traverse_mixed_v1=mixed)
     out=native_call(req,library,_topspin._Result,_topspin._Cancel,8,8)
     assert out["ternary_sparse"]==sparse and out["ternary_peer_mode"]==2
+    def snapshot(*a):
+        assert len(a[-4])==8
+        a[-5][0]=3
+        for i,v in enumerate([1,1,0,1,4,25,1,1]):a[-4][i]=v
+        ct.cast(a[-2],ct.POINTER(ct.c_uint32))[0]=2
+        return 0
+    library.mgbfs_ternary_permutation_snapshot_v1=lambda:8
+    library.mgbfs_ternary_permutation_traverse_snapshot_v1=snapshot
+    out=native_call(req,library,_topspin._Result,_topspin._Cancel,8,8)
+    assert out["ternary_sparse"]==dict(sparse,snapshot_layers=1)
+    assert _topspin._observed_allocation(req,dict(result,ternary_sparse=out["ternary_sparse"]),2)["scratch_bytes_by_rank"]==[scratch,0]
+    for wrong in (2,-1,True):
+        with pytest.raises(RuntimeError,match="TERNARY_SNAPSHOT_RECEIPT"):
+            _topspin._observed_allocation(req,dict(result,ternary_sparse=dict(sparse,snapshot_layers=wrong)),2)
+    library.mgbfs_ternary_permutation_snapshot_v1=lambda:0
     library.mgbfs_ternary_permutation_mixed_v1=lambda:6
     out=native_call(req,library,_topspin._Result,_topspin._Cancel,8,8)
     assert "mixed_layers" not in out["ternary_sparse"]
