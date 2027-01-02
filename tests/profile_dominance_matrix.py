@@ -1,4 +1,4 @@
-import os
+import os,sys
 from tempfile import TemporaryDirectory
 from test_profile_dominance import controls
 from multigpubfs import GraphDefinition,open_session
@@ -38,7 +38,7 @@ def independent_quotient_histogram(k):
             if w not in layers:layers[w]=depth+1;q.append(w)
     return tuple(counts[i] for i in range(max(counts)+1)),len(layers)
 
-for k in (1,2,4,8):
+for k in tuple(map(int,sys.argv[1:])) if len(sys.argv)>1 else (1,2,4,8):
     dims=d*k;private=p*k;shared=[m*k for m in s]
     base=[];n=sum(dims);at=0
     for m in dims:base.append(at);at+=m
@@ -61,9 +61,9 @@ for k in (1,2,4,8):
     hist,quotient_count=independent_quotient_histogram(k)
     assert hist==plan.layer_sizes()
     print("independent multiplicity quotient",quotient_count,flush=True)
-    if k in (4,8):
+    if k>=4:
         with TemporaryDirectory() as out:
             t=monotonic()
             with open_session(gpus=1,output_root=out) as session:r=session.bfs(g)
-            print('API',r.execution_backend,sum(r.layer_sizes),len(r.layer_sizes),monotonic()-t,flush=True)
+            print('API',r.execution_backend,sum(r.layer_sizes),len(r.layer_sizes),monotonic()-t, {k:v for k,v in r.report.items() if k.startswith('coupled_matrix_group_profile_')},flush=True)
             assert tuple(r.layer_sizes)==plan.layer_sizes()

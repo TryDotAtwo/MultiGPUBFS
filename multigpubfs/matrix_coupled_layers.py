@@ -376,6 +376,11 @@ class _IndependentCoupledLayers:
         self.start, self.components = seed, tuple(components)
         self.factor_state_counts = factor_sizes
         self.group_profile_counts = tuple(plan.profile_count for _,plan in components)
+        self.group_profile_types = tuple(getattr(plan,"profile_factor_types",0) for _,plan in components)
+        self.group_profile_local_advances = tuple(getattr(plan,"profile_local_advances",0) for _,plan in components)
+        self.group_profile_unshared_advances = tuple(getattr(plan,"profile_unshared_local_advances",0) for _,plan in components)
+        self.group_profile_column_values = tuple(getattr(plan,"profile_column_values",0) for _,plan in components)
+        self.group_profile_suffix_removed = tuple(getattr(plan,"profile_suffix_removed",0) for _,plan in components)
         self.group_enumerated_state_counts = tuple(plan.enumerated_states for _,plan in components)
         self.group_state_counts = tuple(plan.domain for _,plan in components)
         self.group_label_applications = tuple(getattr(plan,"label_applications",0) for _,plan in components)

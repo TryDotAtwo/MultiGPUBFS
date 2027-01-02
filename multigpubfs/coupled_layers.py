@@ -75,14 +75,15 @@ def _factor(seed, private, common, storage):
     return rows, edges, actions
 
 
-def _dominates(root, child, depth, check):
+def _dominates(root, child, depth, check, multiplicities=None):
     # The maximum difference over the Cartesian support separates by
     # factor. If the root wins everywhere, the same suffix remains legal
     # and no continuation of this shared word can improve an answer.
     excess = 0
-    for initial, costs in zip(root, child):
+    weights = (1,)*len(root) if multiplicities is None else multiplicities
+    for initial, costs, multiplicity in zip(root, child, weights, strict=True):
         check()
-        excess += max(a-b for a, b in zip(initial, costs) if b != inf)
+        excess += multiplicity*max(a-b for a, b in zip(initial, costs) if b != inf)
         if excess == inf:
             return False
     return excess <= depth
@@ -210,8 +211,9 @@ class _ProfileDominance:
     every probe saves time. Losing the optional support index never changes
     the exact answer.
     """
-    def __init__(self, shared_count, storage):
+    def __init__(self, shared_count, storage, multiplicities=None):
         self.storage = storage
+        self.multiplicities = multiplicities
         self.width = max(0, shared_count-1)
         self.index = {} if self.width else None
         self.checked = self.pruned = 0
@@ -226,7 +228,7 @@ class _ProfileDominance:
     def dominates(self, current, child, depth, profiles):
         check = self.storage.check
         self.checked += 1
-        if _dominates(current, child, 1, check):
+        if _dominates(current, child, 1, check, self.multiplicities):
             self.pruned += 1
             return True
         try:
@@ -238,7 +240,7 @@ class _ProfileDominance:
                 if previous == current:
                     continue
                 self.checked += 1
-                if _dominates(previous, child, depth-profiles[previous], check):
+                if _dominates(previous, child, depth-profiles[previous], check, self.multiplicities):
                     self.pruned += 1
                     return True
             if key not in self.index:
@@ -269,18 +271,25 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
     """
     check = storage.check
     max_distance = prod(map(len, states)) - 1
+    from .profile_factor_types import compress_factor_types
+    types=compress_factor_types(edges,actions,root,storage)
+    edges,actions,root=types.edges,types.actions,types.root
+    multiplicities=types.multiplicities
+    # The same local transform serves all equivalent physical factors.
+    # Cost maxima and dominance still count every factor separately.
+    local_advances=0
 
     def covering_bound(profile, depth):
         # One shared word whose local private closures cover every factor
         # certifies a path to every Cartesian tuple. Its largest additive
         # cost is a much tighter bound than the ambient product size.
         maxima = tuple(map(max, profile))
-        return depth + sum(maxima) if all(v != inf for v in maxima) else max_distance
+        return depth + sum(k*v for k,v in zip(multiplicities,maxima,strict=True)) if all(v != inf for v in maxima) else max_distance
 
     max_distance = min(max_distance, covering_bound(root, 0))
     profiles = {root: 0}
     queue = deque([root])
-    dominance = _ProfileDominance(shared_count,storage)
+    dominance = _ProfileDominance(shared_count,storage,multiplicities)
     storage.refresh()
     size = getsizeof(root) + sum(map(getsizeof, root))
     progress = ProofProgress(check)
@@ -293,6 +302,7 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
             check()
             child = tuple(_advance(row, actions[j][g], edges[j], check)
                           for j, row in enumerate(current))
+            local_advances+=len(current)
             if not invertible:
                 # A globally shortest witness has every private subtotal
                 # <= D-depth. Costs above this cannot participate in such
@@ -303,7 +313,7 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
                 if any(min(row) == inf for row in child):
                     continue
             max_distance = min(max_distance, covering_bound(child, depth))
-            if (child not in profiles and not _dominates(root, child, depth, check)
+            if (child not in profiles and not _dominates(root, child, depth, check,multiplicities)
                     and not dominance.dominates(current, child, depth, profiles)):
                 storage.retain(size + sum(getsizeof(v) for row in child for v in row if v != inf))
                 previous_size = getsizeof(profiles)
@@ -322,26 +332,50 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
     del edges, actions, queue
     dominance.index = None
     storage.refresh()
-    for j, rows in enumerate(states):
+    factor_order=sorted(range(len(states)),key=lambda j:types.factor_types[j])
+    blocks=[blocks[j] for j in factor_order]
+    from .profile_suffix_envelope import SuffixEnvelope
+    suffix=SuffixEnvelope(tuple(profiles),types,storage)
+    current_type=None;bank=None;column_values=0
+    for j in factor_order:
+        rows=states[j]
         check()
         storage.refresh()
         storage.fits(storage.tuple_bytes(len(profiles)))
-        columns = defaultdict(list)
-        for i, row in enumerate(rows):
-            check()
-            column, offset = _normalized(tuple(p[j][i] for p in profiles))
-            if column is not None:
-                key = column, offset
-                if key not in columns:
-                    storage.retain(getsizeof(column) + getsizeof(key) + getsizeof([]))
-                storage.retain(storage.pointer)
-                columns[key].append(row)
+        f=types.factor_types[j]
+        if f!=current_type:
+            # Canonical local columns are identical under the certified
+            # renaming. Retain one bank for the type, then release it
+            # when its last physical factor has been contracted.
+            bank=defaultdict(list)
+            for code in range(len(rows)):
+                check();column_values+=len(profiles)
+                column,offset=_normalized(tuple(p[f][code] for p in profiles))
+                if column is not None:
+                    key=column,offset
+                    if key not in bank:
+                        storage.retain(getsizeof(column)+getsizeof(key)+getsizeof([]))
+                    storage.retain(storage.pointer)
+                    bank[key].append(code)
+            current_type=f
+        mapping=types.indices[j]
+        if mapping is None:
+            canonical_rows=rows
+        else:
+            canonical_rows=[None]*len(rows)
+            for i,code in enumerate(mapping):canonical_rows[code]=rows[i]
+        columns={}
+        for key,codes in bank.items():
+            storage.retain(getsizeof([])+len(codes)*storage.pointer)
+            columns[key]=[canonical_rows[code] for code in codes]
+        suffix.advance(f)
         links = defaultdict(list)
         following = defaultdict(Counter)
         for before, histogram in counts.items():
             for (column, offset), choices in columns.items():
                 check()
-                after, change = _normalized(tuple(a + b for a, b in zip(before, column)))
+                summed=tuple(a+b for a,b in zip(before,column,strict=True))
+                after,change=_normalized(suffix.prune(summed))
                 if after is None:
                     continue
                 delta = offset + change
@@ -366,6 +400,12 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
     storage.fits(storage.tuple_bytes(max(histogram) + 1))
     plan = _CoupledLayers(start, blocks, parents, tuple(histogram[d] for d in range(max(histogram) + 1)))
     plan.profile_count = len(profiles)
+    plan.profile_factor_types = len(types.edges)
+    plan.profile_column_values=column_values
+    plan.profile_suffix_tested=suffix.tested
+    plan.profile_suffix_removed=suffix.removed
+    plan.profile_local_advances = local_advances
+    plan.profile_unshared_local_advances = local_advances//len(types.edges)*len(states)
     plan.profile_dominance_checked = dominance.checked
     plan.profile_dominance_pruned = dominance.pruned
     plan.profile_distance_upper_bound = max_distance
