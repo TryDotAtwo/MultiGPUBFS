@@ -829,6 +829,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_matrix_group_states=list(orbit.group_state_counts),
                           coupled_matrix_group_profiles=list(orbit.group_profile_counts),
                           coupled_matrix_group_profile_types=list(getattr(orbit,"group_profile_types",())),
+                          coupled_matrix_group_profile_quotient=list(getattr(orbit,"group_profile_quotient",())),
                           coupled_matrix_group_profile_local_advances=list(getattr(orbit,"group_profile_local_advances",())),
                           coupled_matrix_group_profile_unshared_advances=list(getattr(orbit,"group_profile_unshared_advances",())),
                           coupled_matrix_group_profile_column_values=list(getattr(orbit,"group_profile_column_values",())),

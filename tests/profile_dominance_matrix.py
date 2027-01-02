@@ -38,7 +38,7 @@ def independent_quotient_histogram(k):
             if w not in layers:layers[w]=depth+1;q.append(w)
     return tuple(counts[i] for i in range(max(counts)+1)),len(layers)
 
-for k in tuple(map(int,sys.argv[1:])) if len(sys.argv)>1 else (1,2,4,8):
+def build_graph(k):
     dims=d*k;private=p*k;shared=[m*k for m in s]
     base=[];n=sum(dims);at=0
     for m in dims:base.append(at);at+=m
@@ -54,9 +54,15 @@ for k in tuple(map(int,sys.argv[1:])) if len(sys.argv)>1 else (1,2,4,8):
         for m in maps:acts.append(matrix(ids[:i]+[m]+ids[i+1:]))
     acts.extend(matrix(m) for m in shared)
     g=GraphDefinition.matrix(n,1,acts,[int(i in base) for i in range(n)])
+    return g,prod(dims)
+
+
+if __name__=="__main__":
+  for k in tuple(map(int,sys.argv[1:])) if len(sys.argv)>1 else (1,2,4,8):
+    g,ambient=build_graph(k)
     t=monotonic();plan=compile_coupled_matrix_layers(g)
     if plan is None:print(k,'declined',flush=True);continue
-    print(k,'actual matrix',g.state_elements,prod(dims),plan.domain,plan.profile_count,monotonic()-t,flush=True)
+    print(k,'actual matrix',g.state_elements,ambient,plan.domain,plan.profile_count,monotonic()-t,flush=True)
     if k<=2:assert plan.layer_sizes()==tuple(map(len,g.exact_layers(plan.domain)))
     hist,quotient_count=independent_quotient_histogram(k)
     assert hist==plan.layer_sizes()

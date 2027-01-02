@@ -45,7 +45,7 @@ def test_general_shared_profile_pruning_preserves_all_distances_and_states():
     for dims,private,shared in controls(20270102):
         rows,edges,actions,root=build(dims,private,shared)
         plan=_profile_product((0,)*len(dims),[(i,) for i in range(len(dims))],
-            rows,edges,actions,root,ProofStorage(None),len(shared))
+            rows,edges,actions,root,ProofStorage(None),len(shared),allow_quotient=False)
         d=reference(dims,private,shared)
         assert plan.layer_sizes()==tuple(sum(v==i for v in d.values()) for i in range(max(d.values())+1))
         for depth in range(len(plan.layer_sizes())):
@@ -63,6 +63,6 @@ def test_optional_index_memory_fallback_preserves_answer(monkeypatch):
     dims,private,shared=list(controls(20270102))[143]
     rows,edges,actions,root=build(dims,private,shared)
     plan=_profile_product((0,)*len(dims),[(i,) for i in range(len(dims))],
-        rows,edges,actions,root,ProofStorage(None),len(shared))
+        rows,edges,actions,root,ProofStorage(None),len(shared),allow_quotient=False)
     d=reference(dims,private,shared)
     assert plan.layer_sizes()==tuple(sum(v==i for v in d.values()) for i in range(max(d.values())+1))

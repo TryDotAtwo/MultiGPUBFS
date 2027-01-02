@@ -26,7 +26,7 @@ def test_rooted_local_renaming_and_private_edge_aliases():
     typ=compress_factor_types(edges,actions,root,ProofStorage(None))
     assert typ.factor_types==(0,0) and typ.multiplicities==(2,)
     assert typ.indices[0]!=typ.indices[1]
-    plan=_profile_product((0,0),[(0,),(1,)],rows,edges,actions,root,ProofStorage(None),1)
+    plan=_profile_product((0,0),[(0,),(1,)],rows,edges,actions,root,ProofStorage(None),1,allow_quotient=False)
     d=reference(dims,private,shared)
     assert plan.profile_factor_types==1
     for depth in range(len(plan.sizes)):
@@ -73,7 +73,7 @@ def test_type_and_envelope_disabled_on_storage_refusal(monkeypatch):
     d,p,s=list(controls(20270102))[143];d=d*2;p=p*2;s=[m*2 for m in s]
     rows,edges,actions,root=build(d,p,s)
     plan=_profile_product((0,)*len(d),[(i,) for i in range(len(d))],
-                          rows,edges,actions,root,ProofStorage(None),len(s))
+                          rows,edges,actions,root,ProofStorage(None),len(s),allow_quotient=False)
     dist=reference(d,p,s)
     assert plan.profile_factor_types==len(d)
     assert plan.sizes==tuple(sum(v==i for v in dist.values()) for i in range(max(dist.values())+1))

@@ -9,7 +9,7 @@ for case,(dims,p,s) in enumerate(controls(20270102)):
     result=[]
     def run():
         return _profile_product((0,)*len(dims),[(i,) for i in range(len(dims))],
-            rows,edges,actions,root,ProofStorage(None),len(s))
+            rows,edges,actions,root,ProofStorage(None),len(s),allow_quotient=False)
     for j in ((0,1) if case%2==0 else (1,0)):
         t=perf_counter()
         if j==0:

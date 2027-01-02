@@ -1,6 +1,7 @@
 """Independent exact controls for partially synchronized deterministic maps."""
 from collections import Counter
 from random import Random
+from math import comb
 
 from multigpubfs import GraphDefinition, open_session
 from multigpubfs.matrix_coupled_layers import compile_coupled_matrix_layers
@@ -32,6 +33,14 @@ def _oracle(graph, plan, capacity):
         assert set(got) == set(map(tuple, rows))
 
 
+def _assert_reset_routes(profiles,enumerated,receipts,groups,q):
+    for p,e,r,n in zip(profiles,enumerated,receipts,groups,strict=True):
+        if r.get("selected"):
+            assert p==0 and e==r["representatives"]==comb(n+q-1,q-1)
+            assert r["multiplicities"]==[n]
+        else:assert p==2 and e==0
+
+
 def test_noninjective_profile_uses_cheapest_preimage():
     # Both sources merge, and the last source does not have the minimum.
     assert _advance((1, 4, 2), (0, 0, 1), ((), (), ()), lambda: None) == (1, 2, float("inf"))
@@ -40,7 +49,9 @@ def test_noninjective_profile_uses_cheapest_preimage():
 def test_actual_api_counts_and_full_archive(tmp_path):
     graph = _reset_product(4)
     plan = compile_coupled_matrix_layers(graph)
-    assert plan.profile_count == 2 and plan.factor_state_counts == (5,)*4
+    assert plan.factor_state_counts == (5,)*4
+    _assert_reset_routes(plan.group_profile_counts, plan.group_enumerated_state_counts,
+                         plan.group_profile_quotient,[4],5)
     _oracle(graph, plan, 625)
     with open_session(gpus=1, output_root=tmp_path) as session:
         result = session.bfs(graph, save_all_states=True)
@@ -72,8 +83,10 @@ def test_large_partial_synchrony_counts_without_global_states(tmp_path):
     assert result.execution_backend == "analytic_coupled_matrix"
     assert result.layer_sizes == expected
     assert sum(expected) == 5**n
-    assert result.report["coupled_matrix_profiles"] == 2
-    assert result.report["coupled_matrix_distance_upper_bound"] == 4*n
+    _assert_reset_routes(result.report["coupled_matrix_group_profiles"],
+        result.report["coupled_matrix_group_enumerated_states"],
+        result.report["coupled_matrix_group_profile_quotient"],[n],5)
+    assert len(expected)-1<=result.report["coupled_matrix_distance_upper_bound"]<=4*n
     assert result.report["coupled_matrix_factor_states"] == [5]*n
 
 
@@ -280,9 +293,10 @@ def test_independent_shared_catalogues_never_multiply_profiles(tmp_path,monkeypa
     assert result.execution_backend=="analytic_coupled_matrix"
     assert result.layer_sizes==[counts[i] for i in range(max(counts)+1)]
     assert sum(counts.values())==q**sum(groups)
-    assert result.report["coupled_matrix_group_profiles"]==[2]*len(groups)
-    assert result.report["coupled_matrix_group_enumerated_states"]==[0]*len(groups)
-    assert result.report["coupled_matrix_profiles"]==2*len(groups)
+    _assert_reset_routes(result.report["coupled_matrix_group_profiles"],
+        result.report["coupled_matrix_group_enumerated_states"],
+        result.report["coupled_matrix_group_profile_quotient"],groups,q)
+    assert result.report["coupled_matrix_profiles"]==sum(result.report["coupled_matrix_group_profiles"])
 
 
 def test_exact_group_archive_iterates_original_interleaved_positions(tmp_path):
@@ -295,7 +309,8 @@ def test_exact_group_archive_iterates_original_interleaved_positions(tmp_path):
           for g in graph.action["generators"]]
     graph=GraphDefinition.matrix(6,1,gens,start)
     plan=compile_coupled_matrix_layers(graph)
-    assert plan.group_profile_counts==(2,2)
+    _assert_reset_routes(plan.group_profile_counts,plan.group_enumerated_state_counts,
+                         plan.group_profile_quotient,[3,2],3)
     _oracle(graph,plan,3**5)
     with open_session(gpus=1,output_root=tmp_path) as session:
         result=session.bfs(graph,save_all_states=True)
@@ -341,5 +356,9 @@ def test_pure_and_profile_components_compose_without_global_enumeration():
     graph=GraphDefinition.matrix(n,1,moves,[1,2,3,4,1])
     plan=compile_coupled_matrix_layers(graph)
     assert plan.group_state_counts==(5,2)
-    assert plan.group_enumerated_state_counts==(0,2)
+    assert plan.group_enumerated_state_counts[1]==2
+    if plan.group_profile_quotient[0].get("selected"):
+        assert plan.group_enumerated_state_counts[0]==4
+        assert plan.group_profile_quotient[0]["representatives"]==4
+    else:assert plan.group_enumerated_state_counts[0]==0
     _oracle(graph,plan,18)

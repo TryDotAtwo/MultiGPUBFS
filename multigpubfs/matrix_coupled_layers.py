@@ -305,7 +305,7 @@ def _compile_group(factors,labels,positions,states,maps,identities,by_label,stor
             actions.append(tuple(p[i] for p in shared))
             root.append(_close([0]+[float("inf")]*(len(state_rows)-1),edges[-1],check))
         plan = _profile_product(seed, blocks, rows, edges, actions, tuple(root), storage,len(shared))
-        plan.enumerated_states = 0
+        if not hasattr(plan,"enumerated_states"):plan.enumerated_states = 0
     return group_positions, plan
 
 
@@ -377,6 +377,7 @@ class _IndependentCoupledLayers:
         self.factor_state_counts = factor_sizes
         self.group_profile_counts = tuple(plan.profile_count for _,plan in components)
         self.group_profile_types = tuple(getattr(plan,"profile_factor_types",0) for _,plan in components)
+        self.group_profile_quotient = tuple(getattr(plan,"profile_quotient",None) for _,plan in components)
         self.group_profile_local_advances = tuple(getattr(plan,"profile_local_advances",0) for _,plan in components)
         self.group_profile_unshared_advances = tuple(getattr(plan,"profile_unshared_local_advances",0) for _,plan in components)
         self.group_profile_column_values = tuple(getattr(plan,"profile_column_values",0) for _,plan in components)

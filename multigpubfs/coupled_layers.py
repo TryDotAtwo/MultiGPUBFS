@@ -260,7 +260,30 @@ class _ProfileDominance:
 
 
 def _profile_product(start, blocks, states, edges, actions, root, storage, shared_count, *,
-                     invertible=False):
+                     invertible=False,allow_quotient=True):
+    # A concurrent optional quotient may occupy memory needed by the
+    # original contraction. Retry only after an actual resource refusal
+    # while that optional state was retained; never retry a deadline.
+    observed=[]
+    try:
+        return _profile_product_impl(start,blocks,states,edges,actions,root,storage,
+            shared_count,invertible=invertible,allow_quotient=allow_quotient,
+            race_state=observed)
+    except (ProofStorageExceeded,MemoryError):
+        if not observed or observed[0].search is None:raise
+        race=observed[0]
+        receipt=race.release()
+    # The failed core frame and its large profile tables are gone.
+    storage.refresh()
+    plan=_profile_product_impl(start,blocks,states,edges,actions,root,storage,
+        shared_count,invertible=invertible,allow_quotient=False,race_state=[])
+    plan.profile_quotient.update(decision="PROFILE_RETRY_AFTER_QUOTIENT_MEMORY",
+                                 discarded_race=receipt)
+    return plan
+
+
+def _profile_product_impl(start, blocks, states, edges, actions, root, storage, shared_count, *,
+                          invertible,allow_quotient,race_state):
     """Exact distances for deterministic finite factors with private/shared labels.
 
     For a fixed ordered shared word, private minima add. A local factor
@@ -278,6 +301,10 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
     # The same local transform serves all equivalent physical factors.
     # Cost maxima and dominance still count every factor separately.
     local_advances=0
+    from .profile_multiplicity_quotient import MultiplicityRace
+    race=MultiplicityRace(start,blocks,states,types,storage)
+    race_state.append(race)
+    if not allow_quotient:race.enabled=False
 
     def covering_bound(profile, depth):
         # One shared word whose local private closures cover every factor
@@ -321,8 +348,12 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
                 queue.append(child)
                 if getsizeof(profiles) != previous_size:
                     storage.refresh()
+        # The other arm starts only after real profile work exists.
+        candidate=race.service()
+        if candidate is not None:return candidate
         progress.advance(shared_count, len(queue)*shared_count)
 
+    race.certify(profiles,local_advances)
     # Translation of every profile cost by the same amount commutes with
     # future additions and minima. Keep one normalized vector and a
     # histogram of its offsets. Backlinks retain the actual state choices.
@@ -371,7 +402,10 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
         suffix.advance(f)
         links = defaultdict(list)
         following = defaultdict(Counter)
+        pairs_left=len(counts)*len(columns)
+        if race.enabled:race.begin_profile_stage()
         for before, histogram in counts.items():
+            if race.enabled:profile_began=race.clock()
             for (column, offset), choices in columns.items():
                 check()
                 summed=tuple(a+b for a,b in zip(before,column,strict=True))
@@ -391,8 +425,13 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
                 link = (before, choices, delta, histogram)
                 storage.retain(getsizeof(link))
                 links[after].append(link)
+            pairs_left-=len(columns)
+            if race.enabled:
+                candidate=race.service(len(columns),pairs_left,race.clock()-profile_began)
+                if candidate is not None:return candidate
         parents.append(links)
         counts = following
+    quotient_receipt=race.release() if race.enabled else dict(selected=False,race_seconds=race.spent,race_pulses=race.pulses)
     histogram = Counter()
     for depths in counts.values():
         check()
@@ -404,6 +443,7 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
     plan.profile_column_values=column_values
     plan.profile_suffix_tested=suffix.tested
     plan.profile_suffix_removed=suffix.removed
+    plan.profile_quotient=quotient_receipt
     plan.profile_local_advances = local_advances
     plan.profile_unshared_local_advances = local_advances//len(types.edges)*len(states)
     plan.profile_dominance_checked = dominance.checked
