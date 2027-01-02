@@ -355,6 +355,11 @@ def _compile_group(factors,labels,positions,states,maps,identities,by_label,stor
             plan = _JoinedLocalLayers(rows,moves,storage,independence)
     else:
         shared = tuple(sorted(shared))
+        from .finite_map_normal_layers import compile_finite_map_normal_layers
+        plan=None if preferred is not None else compile_finite_map_normal_layers(tuple(rows),tuple(private),shared,check)
+        if plan is not None:
+            if count_evidence is not None:count_evidence(plan.domain,plan.profile_distance_upper_bound)
+            return group_positions,plan
         edges, actions, root = [], [], []
         for i, state_rows in enumerate(rows):
             check()
@@ -435,6 +440,8 @@ class _IndependentCoupledLayers:
         self.start, self.components = seed, tuple(components)
         self.factor_state_counts = factor_sizes
         self.group_profile_counts = tuple(plan.profile_count for _,plan in components)
+        self.group_normal_form_evidence=tuple(plan.facts if getattr(plan,"backend",None)=="analytic_finite_map_normal_layers" else None
+                                              for _,plan in components)
         self.group_profile_types = tuple(getattr(plan,"profile_factor_types",0) for _,plan in components)
         self.group_profile_quotient = tuple(getattr(plan,"profile_quotient",None) for _,plan in components)
         self.group_profile_local_advances = tuple(getattr(plan,"profile_local_advances",0) for _,plan in components)

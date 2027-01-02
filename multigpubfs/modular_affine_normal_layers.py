@@ -298,11 +298,22 @@ def compile_modular_normal_layers(graph,check,*,require_coupled=False,use_domina
         if result is None:return None
         e,h,p,m=result;entries.append(e);hists.append(h);profile_counts.append(p);metric_counts.append(m)
         storage.refresh()
-    shared_cost=tuple(x[0] for x in macros)
-    bounds=_prefix_bounds(entries,macros,check,chart.lower_bound) if use_dominance else None
+    result=assemble_macro_histograms(entries,hists,tuple(x[0] for x in macros),chart.lower_bound,chart.domain,
+                                     storage,use_dominance=use_dominance)
+    if result is None:return None
+    entries,suffix,shared_cost,sizes,facts=result
+    facts.update(modular_affine_chart=chart.evidence(),shared_group=bound,macro_states=len(macros),
+                 local_domains=list(local_sizes),local_profile_counts=profile_counts,local_metric_counts=metric_counts)
+    return ModularNormalLayers(chart,blocks,entries,suffix,shared_cost,sizes,facts)
+
+
+@optional_proof
+def assemble_macro_histograms(entries,hists,shared_cost,physical_lower,hull_upper,storage,*,use_dominance=True):
+    check=storage.check
+    bounds=_prefix_bounds(entries,shared_cost,check,physical_lower) if use_dominance else None
     global_removed=0
     if bounds is not None:
-        rel,_,global_removed=_prune_rel((0,)*len(macros),bounds[-1],shared_cost)
+        rel,_,global_removed=_prune_rel((0,)*len(shared_cost),bounds[-1],shared_cost)
         if global_removed:
             keep=tuple(i for i,v in enumerate(rel) if v is not None)
             try:
@@ -316,11 +327,11 @@ def compile_modular_normal_layers(graph,check,*,require_coupled=False,use_domina
                 entries=[e for e,_ in projected];hists=[h for _,h in projected]
                 bounds=smaller;shared_cost=tuple(shared_cost[j] for j in keep)
             storage.refresh()
-    suffix=[None]*(len(blocks)+1)
+    suffix=[None]*(len(entries)+1)
     suffix[-1]={(0,)*len(shared_cost):Counter({0:1})}
     pruned=[];pruned_rows=[]
-    for i in reversed(range(len(blocks))):
-        check();result=_convolve(hists[i],suffix[i+1],storage,chart.lower_bound,
+    for i in reversed(range(len(entries))):
+        check();result=_convolve(hists[i],suffix[i+1],storage,physical_lower,
                                  None if bounds is None else bounds[i],shared_cost)
         if result is None:return None
         suffix[i],p,r=result;pruned.append(p);pruned_rows.append(r)
@@ -332,13 +343,11 @@ def compile_modular_normal_layers(graph,check,*,require_coupled=False,use_domina
     if not counts or counts[0]!=1:raise RuntimeError("MODULAR_NORMAL_LAYER_ROOT")
     storage.fits(storage.tuple_bytes(max(counts)+1))
     sizes=tuple(counts[i] for i in range(max(counts)+1))
-    if any(not x for x in sizes) or not chart.lower_bound<=sum(sizes)<=chart.domain:
+    if any(not x for x in sizes) or not physical_lower<=sum(sizes)<=hull_upper:
         raise RuntimeError("MODULAR_NORMAL_LAYER_HISTOGRAM")
-    facts=dict(modular_affine_chart=chart.evidence(),shared_group=bound,macro_states=len(macros),
-               local_domains=list(local_sizes),local_profile_counts=profile_counts,local_metric_counts=metric_counts,
-               relative_histogram_rows=[sum(len(x) for x in row.values()) for row in suffix],
+    facts=dict(relative_histogram_rows=[sum(len(x) for x in row.values()) for row in suffix],
                conditional_dominance=bounds is not None,globally_dominated_macros=global_removed,
                retained_macro_columns=len(shared_cost),
                dominated_column_incidents_by_suffix=list(reversed(pruned)),
                pruned_profile_pairs_by_suffix=list(reversed(pruned_rows)))
-    return ModularNormalLayers(chart,blocks,tuple(entries),tuple(suffix),shared_cost,sizes,facts)
+    return tuple(entries),tuple(suffix),shared_cost,sizes,facts

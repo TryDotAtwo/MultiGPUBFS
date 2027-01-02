@@ -940,6 +940,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_matrix_factor_states=list(orbit.factor_state_counts),
                           coupled_matrix_group_states=list(orbit.group_state_counts),
                           coupled_matrix_group_profiles=list(orbit.group_profile_counts),
+                          coupled_matrix_group_normal_form=list(getattr(orbit,"group_normal_form_evidence",())),
                           coupled_matrix_group_profile_types=list(getattr(orbit,"group_profile_types",())),
                           coupled_matrix_group_profile_quotient=list(getattr(orbit,"group_profile_quotient",())),
                           coupled_matrix_profile_storage_receipt=getattr(orbit,"profile_storage_receipt",None),
