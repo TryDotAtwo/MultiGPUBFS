@@ -178,3 +178,60 @@ def test_public_unequal_partition_exact_histogram(tmp_path):
         f=r.report["coupled_matrix_group_cross_orbit"][0]
         assert f["factor_fusion_retained_factors"]==n
         assert f["factor_fusion_equal_partition_trials"]==0
+
+
+def test_fusion_accepts_orbit_much_smaller_than_ambient_capacity():
+    n=257
+    rows=(tuple((i,) for i in range(n)),)*2
+    cycle=tuple((i+1)%n for i in range(n));zero=(0,)*n
+    moves=((cycle,zero),(zero,cycle))
+    p=fuse_factors(rows,moves,ProofStorage(None),dominance_only=True)
+    assert p is not None and len(p.rows)==1
+    assert p.facts["factor_fusion_original_capacity"]==n*n
+    assert p.facts["factor_fusion_reduced_capacity"]==2*n-1
+    assert p.facts["factor_fusion_work"]==8*n
+    assert p.project_target((1,1)) is None
+    for i in range(n):
+        assert p.decode(p.project_target((i,0)))==(i,0)
+        assert p.decode(p.project_target((0,i)))==(0,i)
+
+
+def test_wide_pair_can_complete_with_actual_work_lease():
+    n=257
+    rows=(tuple((i,) for i in range(n)),)*2
+    cycle=tuple((i+1)%n for i in range(n));zero=(0,)*n
+    moves=((cycle,zero),(zero,cycle))
+    p=fuse_factors(rows,moves,ProofStorage(None))
+    assert p is not None and p.facts["factor_fusion_wide_trials"]==1
+    assert p.facts["factor_fusion_work"]==8*n
+    assert p.facts["factor_fusion_reduced_capacity"]==2*n-1
+
+
+def test_monotone_pair_refusal_needs_no_full_product():
+    from multigpubfs.factor_fusion import _pair_orbit
+    n=101;rows=(tuple((i,) for i in range(n)),)*2
+    cycle=tuple((i+1)%n for i in range(n));identity=tuple(range(n))
+    moves=((cycle,identity),(identity,cycle))
+    read=0
+    def add(n):
+        nonlocal read
+        read+=n
+    assert _pair_orbit(rows,moves,0,1,ProofStorage(None),add,reject_at=2*n) is None
+    assert read<2+4*2*n
+
+
+def test_pair_orbit_rechecks_live_memory_on_actual_growth(monkeypatch):
+    import pytest
+    from multigpubfs import structural_storage as storage
+    from multigpubfs.factor_fusion import _pair_orbit
+    calls=0
+    def available():
+        nonlocal calls
+        calls+=1
+        return {"available_bytes": (1<<30) if calls==1 else 0}
+    monkeypatch.setattr(storage,"inventory",available)
+    n=17;rows=(tuple((i,) for i in range(n)),)*2
+    cycle=tuple((i+1)%n for i in range(n));zero=(0,)*n
+    with pytest.raises(storage.ProofStorageExceeded):
+        _pair_orbit(rows,((cycle,zero),(zero,cycle)),0,1,ProofStorage(None),lambda n:None,reject_at=2*n)
+    assert calls>=2

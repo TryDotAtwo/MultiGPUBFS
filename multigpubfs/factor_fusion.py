@@ -48,27 +48,49 @@ class Fusion:
         return tuple(v for r,i in zip(self.original_rows,original) for v in r[i])
 
 
-def _pair_orbit(rows,moves,i,j,storage,add):
+def _pair_orbit(rows,moves,i,j,storage,add,*,reject_at):
     check=storage.check
     by_pair={}
     for g,m in enumerate(moves):
-        check();add(1);by_pair.setdefault((m[i],m[j]),[]).append(g)
+        check();add(1);key=m[i],m[j]
+        if key not in by_pair:
+            storage.retain(getsizeof(key)+getsizeof([])+3*storage.pointer)
+            by_pair[key]=[]
+        storage.retain(getsizeof(g)+storage.pointer)
+        by_pair[key].append(g)
     programs=tuple(by_pair);root=(0,0)
+    storage.retain(getsizeof(programs)+getsizeof(root)+getsizeof([root])+getsizeof({root:0})
+                   +len(programs)*(getsizeof([])+storage.pointer))
     states=[root];index={root:0};edges=[[] for _ in programs]
+    # Recheck live host memory at actual allocator growth, not at
+    # every state regardless of allocation. New object storage is
+    # still reserved before insertion; there is no fixed row threshold.
+    def allocated():
+        return getsizeof(index)+getsizeof(states)+sum(map(getsizeof,edges))
+    previous=allocated()
     for x,y in states:
         check()
         for k,(A,B) in enumerate(programs):
             check();add(2);z=A[x],B[y]
             v=index.get(z)
             if v is None:
-                v=len(states);index[z]=v;states.append(z)
+                # Distinct reachable states are a monotone lower
+                # bound; the proposed capacity/storage certificate
+                # cannot pass once this many have actually appeared.
+                if len(states)+1>=reject_at:return None
+                v=len(states)
                 storage.retain(getsizeof(z)+getsizeof(v)+3*storage.pointer)
-            edges[k].append(v);storage.retain(storage.pointer)
-        storage.refresh()
+                index[z]=v;states.append(z)
+            storage.retain(storage.pointer);edges[k].append(v)
+        current=allocated()
+        if current!=previous:
+            storage.refresh();previous=current
+    storage.refresh()
     # All original label programs are retained, even equal maps.
+    storage.retain(storage.tuple_bytes(len(moves))+storage.tuple_bytes(len(states)))
     maps=[None]*len(moves)
     for ids,edge in zip(by_pair.values(),edges):
-        row=tuple(edge);storage.retain(getsizeof(row))
+        storage.retain(storage.tuple_bytes(len(edge)));row=tuple(edge)
         for g in ids:maps[g]=row
     return tuple(states),index,tuple(maps)
 
@@ -90,40 +112,55 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
                                   for i,r in enumerate(rows)))
         # A complete pair transition reads both source coordinates.
         lease*=2
-        work=0;trials=0;full=0;deferred=False;equal_trials=0
-        actual_pairs=[];used=set()
+        work=0;trials=0;full=0;deferred=False;equal_trials=0;rejected=0
+        actual_pairs=[];used=set();wide=[];wide_trials=0
         def add(n):
             nonlocal work
             if work+n>lease:raise ProofUnavailable("FACTOR_FUSION_WORK_LEASE")
             work+=n
-        def attempt(i,j,equal):
-            nonlocal trials,full,deferred,equal_trials
+        def acquire(i,j,equal,capacity,joint_classes,original_entries,reject_at):
+            nonlocal trials,full,equal_trials,rejected
             check()
             if i in used or j in used:return
-            # Number of actual joint action classes, without scanning
-            # full product states or assuming independence.
+            trials+=1;equal_trials+=int(equal)
+            pair=_pair_orbit(rows,moves,i,j,storage,add,reject_at=reject_at)
+            if pair is None:
+                rejected+=1
+                if reject_at==capacity:full+=1
+                return
+            states,index,maps=pair
+            if dominance_only and len(states)*joint_classes>=original_entries:
+                raise RuntimeError("FACTOR_FUSION_DOMINANCE")
+            actual_pairs.append((i,j,states,index,maps,capacity))
+            used.update((i,j))
+        def attempt(i,j,equal):
+            nonlocal rejected
+            check()
+            if i in used or j in used:return
+            # The common refinement counts distinct fused programs.
             classes_joint=set()
             for l in range(g):
                 check();add(1);classes_joint.add(classes[i][l]&classes[j][l])
             capacity=len(rows[i])*len(rows[j])
-            # The joint class count is exact on root-reachable local
-            # domains and an upper bound on any closed supersets.
             original_entries=len(rows[i])*class_counts[i]+len(rows[j])*class_counts[j]
             joint_classes=len(classes_joint)
-            upper=g+2*capacity*len(classes_joint)
+            # A monotone lower bound on reachable pair count suffices
+            # to reject the proposed strict storage/capacity certificate.
+            # This only rejects the certificate, never general search.
+            reject_at=capacity
+            if dominance_only:
+                reject_at=min(reject_at,(original_entries+joint_classes-1)//joint_classes)
+            if reject_at<=1:
+                rejected+=1;return
+            args=(i,j,equal,capacity,joint_classes,original_entries,reject_at)
+            upper=g+2*(reject_at-1)*joint_classes
             if upper>lease-work:
-                deferred=True;return
-            trials+=1;equal_trials+=int(equal)
-            states,index,maps=_pair_orbit(rows,moves,i,j,storage,add)
-            if len(states)==capacity:
-                full+=1;return
-            # The joint partition is an upper bound on the number of
-            # distinct fused maps. Use the completed orbit and actual
-            # map-class counts, allowing unequal partitions when the
-            # total transition table really shrinks.
-            if dominance_only and len(states)*joint_classes>=original_entries:return
-            actual_pairs.append((i,j,states,index,maps,capacity))
-            used.update((i,j))
+                # Preserve cheaper complete proposals first. The
+                # real observed orbit may be much smaller, so this
+                # is only a defer, not a permanent exclusion.
+                storage.retain(storage.tuple_bytes(len(args)+1)+storage.pointer)
+                wide.append((upper,*args));return
+            acquire(*args)
         # Exact identical partitions are a cheap candidate ordering.
         # Then other pairs may be tried within the same overall lease.
         try:
@@ -156,6 +193,13 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
                         storage.retain(storage.tuple_bytes(2)+storage.pointer)
                         crossing.append((i,j))
             for i,j in crossing:attempt(i,j,False)
+            # Use the remaining actual read lease for wide candidates.
+            # Sort by certified upper acquisition work, not hardware,
+            # dimensions alone, or an assumed correlation probability.
+            for _,i,j,*args in sorted(wide):
+                if i in used or j in used:continue
+                wide_trials+=1
+                acquire(i,j,*args)
         except ProofUnavailable:deferred=True
         if not actual_pairs:return None
         owned={i:(i,j,states,index,maps) for i,j,states,index,maps,_ in actual_pairs}
@@ -181,6 +225,8 @@ def fuse_factors(rows,moves,storage,*,dominance_only=False):
                                         for i,j,ss,_,_,cap in actual_pairs],
                    factor_fusion_input_reads=input_reads,factor_fusion_work=work,
                    factor_fusion_work_lease=lease,factor_fusion_pair_trials=trials,
+                   factor_fusion_monotone_certificate_refusals=rejected,
+                   factor_fusion_wide_trials=wide_trials,
                    factor_fusion_equal_partition_trials=equal_trials,
                    factor_fusion_full_pairs=full,factor_fusion_deferred=deferred,
                    factor_fusion_original_capacity=original_capacity,
