@@ -113,3 +113,32 @@ receipt recomputes the complete interval from prior actual rows,
 including reused-age counts and unknown output bounds, then verifies
 the recorded mode and decision. Tests use synthetic phase times
 solely to test the arithmetic, including newly unsupported work.
+
+### Physical acceptance
+
+`benchmarks/preset-capacity/graded_native_smoke.py` is a standalone acceptance
+driver for an independently leased and time-limited CUDA host. It does not
+create a lease, assume any GPU model, or set algorithm/tuning overrides. Run
+one process per test and device count, with an external hard lease deadline.
+
+* `--mode diagnostic --case parity|ternary|rolling_permutation|lifted|rolling_lifted|rolling_affine`
+  uses the actual native capability query and actual free memory, then
+  explicitly requests the corresponding native arm. This is a diagnostic
+  only; the forced capacity-stop witness is not evidence that auto selected it.
+  Small full traversals compare every layer and the final two physical
+  state sets with the independent uncompressed graph oracle. The native
+  traversal is unbounded internally to exercise its hybrid kernel, so the
+  external hard timeout is mandatory.
+* `--mode auto` exercises ordinary public `open_session` on a small M2 graph.
+* `--mode rapaport-prefix` uses ordinary public `open_session` on M2(15,4),
+  with a caller-supplied finite traversal budget, and compares every
+  committed layer to the independent archived reference.
+
+Save environment and acceptance JSON separately. The receipt includes native
+binary hash, actual capabilities, device indices, initial free bytes,
+sampled device-wide NVML peak, full wall time and the unmodified native
+report. A nonroot layer is required for a large bounded prefix; an
+incomplete bounded prefix is not a completed traversal. Physical peak
+absence or incorrect layers fail acceptance. Small cases may intentionally
+fit one rank even with several visible GPUs: owner cuts and actual report,
+not requested GPU count, establish whether a distributed path executed.
