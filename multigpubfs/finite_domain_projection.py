@@ -39,7 +39,7 @@ def compare_finite_domain_projection(baseline,native,chart,inventory,capabilitie
 
 def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,deadline,topology,query):
     from .memory_admission import (automatic_coordinate_arms,automatic_dense,automatic_packed_affine_hash,
-        bounded_hash_available,TraversalMemory,TraversalArm)
+        bounded_hash_available,TraversalMemory,TraversalArm,permutation_state_bytes)
     from .packed_projection_admission import _plan_geometry
     world=len(inventory);start=monotonic();prior=[];new=[];slowest=0
     common=dict(compact_allowed=world>1,save_all_states=False)
@@ -90,9 +90,10 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
             if (not isinstance(ranks,list) or len(ranks)!=world or not isinstance(cuts,list) or len(cuts)!=world+1
                     or cuts[0]!=0 or cuts[-1]!=1<<32 or any(type(x) is not int for x in cuts)
                     or any(a>=b for a,b in zip(cuts,cuts[1:]))):return None
+            raw_state_bytes=permutation_state_bytes(graph) if graph.action_kind=="permutation" else 8
             if any(type(v.get("capacity")) is not int or v["capacity"]<=0
                    or type(v.get("device_bytes")) is not int or not 0<v["device_bytes"]<=r["free_bytes"]-r.get("additional_reserve_bytes",0)
-                   or v.get("elements")!=graph.state_elements or v.get("state_bytes")!=8
+                   or v.get("elements")!=graph.state_elements or v.get("state_bytes")!=raw_state_bytes
                    or v.get("world")!=world or v.get("shards")!=1 or v.get("history_layers") not in (1,3)
                    or v.get("history_algorithm")!="HASH" or v.get("parent_transport") is not False
                    or (v.get("table_layout")!="SHARD_HASH_REGIONS_SHARED_OVERFLOW" and not (

@@ -226,6 +226,16 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
                 and tied.graph._data["action"]["rows"] * tied.graph.state_elements
                     <= native._data["action"]["rows"] * native.state_elements):
             native, proof = tied.graph, _ModuleProof(tied)
+    if (preset=="maxmemory" and graph.action_kind=="permutation"
+            and deferred_projection is not None and not isinstance(proof,_OrbitProof)
+            and (deadline is None or monotonic()<deadline)):
+        # Unlike unitriangular orbit coordinates, an arbitrary invariant
+        # binary hull can retain noncommuting and mixed-period labels.
+        # Only a live native comparison may select this capacity offer.
+        from .permutation_binary_hull import compile_permutation_binary_hull
+        chart=compile_permutation_binary_hull(graph,deadline)
+        if chart is not None and chart.graph.state_elements<native.state_elements:
+            rooted_offers.append((chart.graph,_FiniteDomainProof(chart)))
     pending_schreier = None
     if (preset == "maxmemory" and deferred_projection is not None
             and pending_word is None and native.state_elements > 1

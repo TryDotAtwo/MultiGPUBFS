@@ -606,6 +606,18 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
             phase_memo["fitting_coupled_product"]=result
         return result,None
 
+    def binary_permutation_hull():
+        from .permutation_binary_hull import compile_permutation_binary_hull,BinaryPermutationHullLayers
+        chart=compile_permutation_binary_hull(graph,check=check)
+        if chart is None:return None,None
+        # The compact matrix enters the same exact structural portfolio;
+        # it cannot recurse to this permutation-only proposal.
+        result=_analytic_plan(None,chart.graph,check,selection_deadline,deadline,archive,
+                              scope="binary-permutation-hull")
+        if result is None:return None,None
+        plan,name=result
+        return BinaryPermutationHullLayers(chart,plan,name),None
+
     def candidates():
         # Third item: independent candidate can move before a prefix. Stages
         # sharing phase memo, persistent radix state or swap bounds are not
@@ -648,6 +660,7 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         if graph.action_kind == "permutation":
             yield "coupled_permutation", deferred(".coupled_layers", "compile_coupled_layers",
                 "analytic_coupled_permutation", method=None, kwargs=dict(check=check)), True
+            yield "binary_permutation_hull", binary_permutation_hull, True
         yield "root_row_multiset", root_row, True
         if graph.action_kind == "matrix":
             if not archive:
@@ -822,6 +835,13 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
     }
     if sampling_timed_out:
         report["terminal_sample_stop"] = "TIME_LIMIT"
+    if backend == "analytic_binary_permutation_hull":
+        report["binary_permutation_hull"]=dict(
+            rank=orbit.chart.bits,original_elements=orbit.chart.original_width,
+            native_elements=orbit.chart.graph.state_elements,
+            translation_rank=orbit.chart.translation_rank,compact_backend=orbit.compact_backend,
+            source_graph_sha256=orbit.chart.source_digest,native_graph_sha256=orbit.chart.graph.digest(),
+            reachable_lower_bound=orbit.chart.lower_bound,hull_states=orbit.chart.hull_size)
     if backend == "analytic_affine_action_product":
         report["affine_action_product"]={
             "proof":"rooted-displacement-module-interaction-direct-sum-v1",
@@ -962,6 +982,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_cyclic_module_translation": "CERTIFIED_CYCLIC_SUBMODULE_DIRECT_SUM",
             "analytic_additive_translation_product": "CERTIFIED_FINEST_ADDITIVE_DIRECT_SUM",
             "analytic_affine_action_product": "CERTIFIED_AFFINE_ACTION_DIRECT_SUM",
+            "analytic_binary_permutation_hull": "CERTIFIED_PACKED_BINARY_PERMUTATION_HULL",
             "analytic_matrix_block_product": "CERTIFIED_INDEPENDENT_MATRIX_BLOCKS",
             "analytic_root_row_multiset": "CERTIFIED_ROOT_ROW_NORMALIZER",
             "analytic_root_matrix_conjugation": "CERTIFIED_ROOT_COMPATIBLE_MATRIX_CONJUGATION",

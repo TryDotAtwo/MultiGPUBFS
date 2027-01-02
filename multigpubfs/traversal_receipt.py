@@ -522,6 +522,7 @@ def _column_graph(original, manifest, *, decoders=None):
         from .finite_domain_coordinates import restore_finite_domain_graph
         from .rooted_crt_coordinates import restore_rooted_crt_graph
         from .rooted_flat_module import restore_rooted_flat_module
+        from .permutation_binary_hull import restore_permutation_binary_hull
         from .traversal_coordinates import _ModuleProof
 
         supplied = manifest.get("coordinates")
@@ -531,6 +532,7 @@ def _column_graph(original, manifest, *, decoders=None):
                    "matrix-finite-domain-v1":restore_finite_domain_graph,
                    "matrix-rooted-crt-v1":restore_rooted_crt_graph,
                    "matrix-rooted-flat-module-v1":restore_rooted_flat_module,
+                   "permutation-rooted-binary-span-v1":restore_permutation_binary_hull,
                    "matrix-root-module-v1":restore_root_module_graph}.get(kind)
         plan = restore(original, supplied) if restore is not None else None
         if plan is None:
@@ -613,7 +615,7 @@ def wrap_projected_archive(output, original, native, report, proof):
     _verified_locator(output, storage)
     encoding = (_ORBIT_ENCODING if proof.get("kind") == "unitriangular-orbit-v1" else
                 _SCHREIER_ENCODING if proof.get("kind") in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1","separable-dependency-v2","multi-separable-dependency-v1") else
-                _ROOT_MODULE_ENCODING if proof.get("kind") in ("matrix-root-module-v1", "matrix-affine-module-v1", "matrix-tied-rows-v1","matrix-finite-domain-v1","matrix-rooted-crt-v1","matrix-rooted-flat-module-v1") else
+                _ROOT_MODULE_ENCODING if proof.get("kind") in ("matrix-root-module-v1", "matrix-affine-module-v1", "matrix-tied-rows-v1","matrix-finite-domain-v1","matrix-rooted-crt-v1","matrix-rooted-flat-module-v1","permutation-rooted-binary-span-v1") else
                 _SYNC_ENCODING if original.action_kind == "permutation" else _COLUMN_ENCODING)
     manifest = dict(schema=2, graph_digest=original.digest(), state_width=original.state_elements,
                     state_encoding=encoding, coordinates=proof, storage=storage)
