@@ -116,23 +116,35 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             if proof is not None:
                 plan = plan.compose_synchronized(proof)
             native, proof = plan.graph, _OrbitProof(plan)
-    crt_offer=None
+    rooted_offers=[]
     if (preset=="maxmemory" and graph.action_kind=="matrix"
             and not isinstance(proof,_OrbitProof) and native.state_elements>1
             and (deadline is None or monotonic()<deadline)):
+        from .rooted_sparse_packed import compile_rooted_sparse_certificate
         from .rooted_crt_coordinates import compile_rooted_crt_graph
-        crt=compile_rooted_crt_graph(graph,deadline)
-        if crt is not None and crt.graph.digest()!=native.digest():
-            if deferred_projection is not None and not save_all_states:
-                # Count-only: a smaller key is only an offer until the
-                # ordinary live capacity comparison accepts the chart.
-                crt_offer=(crt.graph,_FiniteDomainProof(crt))
-            elif (crt.graph.state_elements<native.state_elements and
-                  crt.graph._data["action"]["rows"]*crt.graph.state_elements
-                  <= native._data["action"]["rows"]*native.state_elements):
-                # Same raw-width / dense-work contract as the existing
-                # module charts for archives or host-only callers.
-                native,proof=crt.graph,_ModuleProof(crt)
+        from .rooted_flat_module import compile_rooted_flat_module
+        from .affine_coordinates import AffineBudgetExceeded
+        from .structural_storage import ProofUnavailable
+        # Acquire a single checked sparse rooted program; these are
+        # complementary exact reductions, not graph-name special cases.
+        try:source=compile_rooted_sparse_certificate(graph,deadline)
+        except (AffineBudgetExceeded,ProofUnavailable,MemoryError):source=None
+        if source is not None:
+            for compiler in (compile_rooted_crt_graph,compile_rooted_flat_module):
+                if deadline is not None and monotonic()>=deadline:break
+                candidate=compiler(graph,deadline,source=source)
+                if candidate is None or candidate.graph.digest()==native.digest():continue
+                if deferred_projection is not None and not save_all_states:
+                    offer=(candidate.graph,_FiniteDomainProof(candidate))
+                    same=next((i for i,(g,_) in enumerate(rooted_offers)
+                               if g.digest()==candidate.graph.digest()),None)
+                    if same is None:rooted_offers.append(offer)
+                    elif candidate.lower_bound>rooted_offers[same][1].plan.lower_bound:
+                        rooted_offers[same]=offer
+                elif (candidate.graph.state_elements<native.state_elements and
+                      candidate.graph._data["action"]["rows"]*candidate.graph.state_elements
+                      <= native._data["action"]["rows"]*native.state_elements):
+                    native,proof=candidate.graph,_ModuleProof(candidate)
     if (preset == "maxmemory" and graph.action_kind == "matrix"
             and not isinstance(proof, _OrbitProof)
             and (deadline is None or monotonic() < deadline)):
@@ -231,9 +243,10 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
         if chart is not None and chart.graph.state_elements < native.state_elements:
             pending_schreier = (chart.graph, _SchreierProof(chart))
     pending_finite=[]
-    if (crt_offer is not None and pending_word is None and pending_schreier is None
-            and crt_offer[0].digest()!=native.digest() and crt_offer[1].plan.bits<64*native.state_elements):
-        pending_finite.append(crt_offer)
+    if pending_word is None and pending_schreier is None:
+        for candidate in rooted_offers:
+            if candidate[0].digest()!=native.digest() and candidate[1].plan.bits<64*native.state_elements:
+                pending_finite.append(candidate)
     if (preset=="maxmemory" and deferred_projection is not None and graph.action_kind=="matrix"
             and pending_word is None and pending_schreier is None and native.state_elements>1
             and (deadline is None or monotonic()<deadline)):

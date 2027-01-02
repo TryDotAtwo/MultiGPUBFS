@@ -167,7 +167,7 @@ class RootedCRT:
 
 
 @optional_proof
-def compile_rooted_crt(graph,deadline=None):
+def compile_rooted_crt(graph,deadline=None,*,source=None):
     def check():
         if deadline is not None and monotonic()>=deadline:
             raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
@@ -178,8 +178,8 @@ def compile_rooted_crt(graph,deadline=None):
     if len(factors)<2:return None
     # The source chart checks the canonical root and the actual i64
     # wrap semantics at the full source modulus, before projection.
-    source=compile_rooted_sparse_certificate(graph,deadline)
-    if source is None:return None
+    if source is None:source=compile_rooted_sparse_certificate(graph,deadline)
+    if source is None or source.get("source_graph_digest")!=graph.digest():return None
     # Each component stores at most the original sparse rows and terms.
     # Charge tuple/list/dictionary/scalar objects for source, projection,
     # refinement and the retained component outputs before materializing.
@@ -361,11 +361,11 @@ def _certify(graph,chart,check,*,translation_mode=None,verify_translation_closur
 
 
 @optional_proof
-def compile_rooted_crt_graph(graph,deadline=None):
+def compile_rooted_crt_graph(graph,deadline=None,*,source=None):
     def check():
         if deadline is not None and monotonic()>=deadline:raise ProofUnavailable("ROOTED_CRT_DEADLINE")
     try:
-        chart=compile_rooted_crt(graph,deadline)
+        chart=compile_rooted_crt(graph,deadline,source=source)
         return None if chart is None else _certify(graph,chart,check)
     except AffineBudgetExceeded:return None
 
