@@ -81,9 +81,19 @@ def _box(graph,rules,dependents,lease,supplied=None):
             for row,root in zip(domains,graph.start,strict=True)):
         raise ProofUnavailable("FINITE_DOMAIN_ROOT")
     indices=[{v:i for i,v in enumerate(row)} for row in domains]
-    tables=[{} for _ in rules]
-    seen=[[0]*len(row[2]) for row in rules];done=[False]*len(rules)
-    queue=deque(range(len(rules)));pending=set(queue)
+    # Identical physical local programs on the same source/target
+    # coordinates have exactly the same table, irrespective of the
+    # original label. Acquire once; retain the full label-index map.
+    representative={};aliases=[]
+    lease.storage.fits(len(rules)*6*lease.storage.pointer)
+    for key,row in enumerate(rules):
+        lease.charge();aliases.append(representative.setdefault(row[1:],key))
+    canonical=tuple(representative.values())
+    tables=[None]*len(rules)
+    for key in canonical:tables[key]={}
+    seen={key:[0]*len(rules[key][2]) for key in canonical};done=set()
+    watchers=[tuple(dict.fromkeys(aliases[k] for k in keys)) for keys in dependents]
+    queue=deque(canonical);pending=set(queue)
     for row in domains:
         for v in row:lease.retain(getsizeof(v)+5*lease.storage.pointer)
     while queue:
@@ -92,7 +102,7 @@ def _box(graph,rules,dependents,lease,supplied=None):
         old=seen[key];new=[len(domains[j]) for j in sources]
         before=len(domains[target])
         if not sources:
-            pieces=[()] if not done[key] else []
+            pieces=[()] if key not in done else []
         else:
             pieces=[]
             preceding=True
@@ -114,15 +124,16 @@ def _box(graph,rules,dependents,lease,supplied=None):
                     domains[target].append(value);indices[target][value]=code
                 lease.retain(getsizeof(digits)+getsizeof(code)+4*lease.storage.pointer)
                 tables[key][digits]=code
-        seen[key]=new;done[key]=True
+        seen[key]=new;done.add(key)
         if len(domains[target])!=before:
-            for neighbor in dependents[target]:
+            for neighbor in watchers[target]:
                 lease.charge()
                 if neighbor not in pending:pending.add(neighbor);queue.append(neighbor)
-    for row,table in zip(rules,tables,strict=True):
+    for key in canonical:
+        row,table=rules[key],tables[key]
         if len(table)!=prod(len(domains[j]) for j in row[2]):
             raise RuntimeError("FINITE_DOMAIN_INCOMPLETE_TABLE")
-    return tuple(tuple(v) for v in domains),tables
+    return tuple(tuple(v) for v in domains),[tables[key] for key in aliases]
 
 
 def _smallest_prime(n,lease):
@@ -143,10 +154,13 @@ def _smallest_prime(n,lease):
 def _index_program(domains,rules,tables,lease):
     prime=_smallest_prime(max(map(len,domains)),lease)
     features=tuple((1,) if len(d)>1 else () for d in domains)
-    output=[{} for _ in features]
+    output=[{} for _ in features];verified={}
     for row,table in zip(rules,tables,strict=True):
         label,target,sources,_,_=row
         if not features[target]:continue
+        key=id(table),target,sources
+        if key in verified:
+            output[target][label,0]=verified[key];continue
         base=(0,)*len(sources);bias=table[base]
         coeff=[]
         for j,source in enumerate(sources):
@@ -157,7 +171,8 @@ def _index_program(domains,rules,tables,lease):
             lease.charge(1+len(coeff))
             if (bias+sum(a*point[j] for j,_,a in coeff))%prime!=value:
                 return None
-        output[target][label,0]=(bias,tuple((j,0,a) for _,j,a in coeff if a))
+        value=(bias,tuple((j,0,a) for _,j,a in coeff if a))
+        output[target][label,0]=value;lease.storage.retain(getsizeof(key)+4*lease.storage.pointer);verified[key]=value
     return prime,features,output,"index"
 
 
@@ -176,10 +191,13 @@ def _cyclic_index_program(domains,rules,tables,lease):
     # All transitions are still checked; the preceding exact bit-floor
     # gate already avoids redundant uniform prime representations.
     features=tuple((1,) if n>1 else () for n in orders)
-    output=[{} for _ in features]
+    output=[{} for _ in features];verified={}
     for row,table in zip(rules,tables,strict=True):
         label,target,sources,_,_=row;mi=orders[target]
         if mi==1:continue
+        key=id(table),target,sources
+        if key in verified:
+            output[target][label,0]=verified[key];continue
         base=(0,)*len(sources);bias=table[base];coeff=[]
         for j,source in enumerate(sources):
             mj=orders[source]
@@ -204,7 +222,8 @@ def _cyclic_index_program(domains,rules,tables,lease):
             # This bound also suffices for every intermediate partial sum:
             # all signed terms lie in intervals containing zero.
             if lower<I64_MIN or upper>I64_MAX:return None
-        output[target][label,0]=(physical_bias,tuple((source,0,c) for _,source,_,c in coeff if c))
+        value=(physical_bias,tuple((source,0,c) for _,source,_,c in coeff if c))
+        output[target][label,0]=value;lease.storage.retain(getsizeof(key)+4*lease.storage.pointer);verified[key]=value
     return q,features,output,"cyclic-index"
 
 
@@ -315,18 +334,21 @@ def _reindex_tables(domains,rules,tables,orders,lease):
             inv[k]=j
             if k!=j:permuted.add(i)
         inverse[i]=tuple(inv);changed.append(tuple(domain[k] for k in seq))
-    new=[]
+    new=[];reindexed={}
     for row,table in zip(rules,tables,strict=True):
         _,target,sources,_,_=row
         if target not in permuted and not any(i in permuted for i in sources):
             new.append(table);continue
+        key=id(table),target,sources
+        if key in reindexed:
+            new.append(reindexed[key]);continue
         mapped={}
         for point,value in table.items():
             lease.charge(1+len(sources));out=tuple(inverse[i][v] for i,v in zip(sources,point,strict=True))
             lease.retain(getsizeof(out)+getsizeof(value)+4*lease.storage.pointer)
             mapped[out]=inverse[target][value]
         if len(mapped)!=len(table):raise RuntimeError("FINITE_CYCLIC_REINDEX")
-        new.append(mapped)
+        reindexed[key]=mapped;new.append(mapped)
     return tuple(changed),tuple(new)
 
 
@@ -401,6 +423,9 @@ class FiniteDomainGraph:
     joint_features:tuple=()
     control_certificate:dict|None=None
     cyclic_translation_lower:int=1
+    abelian_orders:tuple=()
+    abelian_codes:tuple=()
+    lowering_admission:dict|None=None
 
     @property
     def lower_bound(self):
@@ -413,17 +438,20 @@ class FiniteDomainGraph:
     @property
     def bits(self):
         if self.mode=="cyclic-index":return sum((len(d)-1).bit_length() for d in self.domains)
+        if self.mode=="abelian-index":return sum((d-1).bit_length() for ds in self.abelian_orders for d in ds)
         return (len(self.joint_features) if self.mode in ("binary-polynomial","field-polynomial") else sum(map(len,self.features)))*(self.prime-1).bit_length()
 
     def encode(self,state):
         if len(state)!=len(self.domains) or any(type(v) is not int for v in state):
             raise ValueError("FINITE_DOMAIN_PHYSICAL")
         out=[];indices=[]
-        for x,d,features in zip(state,self.domains,self.features,strict=True):
+        for i,(x,d,features) in enumerate(zip(state,self.domains,self.features,strict=True)):
             if x not in d:raise ValueError("FINITE_DOMAIN_PHYSICAL")
             index=d.index(x);indices.append(index)
             if self.mode in ("binary-polynomial","field-polynomial"):continue
-            if self.mode in ("index","cyclic-index"):
+            if self.mode=="abelian-index":
+                out.extend(v*(self.prime//m) for v,m in zip(self.abelian_codes[i][index],self.abelian_orders[i],strict=True))
+            elif self.mode in ("index","cyclic-index"):
                 if features:out.append(index*(self.prime//len(d) if self.mode=="cyclic-index" else 1))
             else:out.extend((f>>index)&1 for f in features)
         if self.mode=="binary-polynomial":
@@ -439,9 +467,17 @@ class FiniteDomainGraph:
             raise ValueError("FINITE_DOMAIN_NATIVE")
         if self.anchor and state[-1]!=1:raise ValueError("FINITE_DOMAIN_ANCHOR")
         out=[];at=0;indices=[]
-        for d,features in zip(self.domains,self.features,strict=True):
+        for i,(d,features) in enumerate(zip(self.domains,self.features,strict=True)):
             k=len(features)
-            if self.mode in ("index","field-polynomial","cyclic-index"):
+            if self.mode=="abelian-index":
+                code=[]
+                for j,m in enumerate(self.abelian_orders[i]):
+                    divisor=self.prime//m;v=state[at+j]
+                    if v%divisor:raise ValueError("FINITE_DOMAIN_NATIVE_IDEAL")
+                    code.append(v//divisor)
+                try:index=self.abelian_codes[i].index(tuple(code))
+                except ValueError:raise ValueError("FINITE_DOMAIN_NATIVE") from None
+            elif self.mode in ("index","field-polynomial","cyclic-index"):
                 index=state[at] if k else 0
                 if self.mode=="cyclic-index" and k:
                     divisor=self.prime//len(d)
@@ -476,6 +512,11 @@ class FiniteDomainGraph:
         if self.mode=="cyclic-index":
             value["cyclic_orders"]=list(map(len,self.domains))
             value["cyclic_translation_lower"]=self.cyclic_translation_lower
+        if self.mode=="abelian-index":
+            value["abelian_orders"]=[list(ds) for ds in self.abelian_orders]
+            value["abelian_codes"]=[[list(c) for c in rows] for rows in self.abelian_codes]
+            value["cyclic_translation_lower"]=self.cyclic_translation_lower
+        if self.lowering_admission is not None:value["lowering_admission"]=self.lowering_admission
         if self.control_certificate is not None:value["control"]=self.control_certificate
         if self.lower_bound==self.hull_size:
             value["reachable_states"]=self.hull_size
@@ -488,7 +529,65 @@ class FiniteDomainGraph:
         return value
 
 
-def _lower(graph,domains,program,storage,work,*,cyclic_claim=None):
+
+def _expanded_ideal_admission(graph,domains,features,output,q,width,storage,work,abelian_index):
+    """A larger matrix representation can still be a much smaller key.
+
+    Strict structural offer only: the existing rooted sparse wire
+    accepts the shape, the ideal key is strictly narrower than the
+    ordinary physical residue/raw key, and compulsory dense lowering
+    entries are fewer than a certified literal-translation orbit.
+    The latter is a floor on explicit traversal state claims, not
+    a conversion of scalar writes into GPU seconds. Native live
+    capacity/throughput admission remains authoritative.
+    """
+    if not 2<=q<1<<31 or not 1<=width<=256:return None
+    if abelian_index is None:
+        bits=sum((len(d)-1).bit_length() for d in domains)
+    else:bits=sum((m-1).bit_length() for ds in abelian_index[0] for m in ds)
+    mods=tuple(g["modulo"] for g in graph._data["action"]["generators"])
+    physical_bits=64*graph.state_elements
+    if mods and mods[0]>=2 and all(m==mods[0] for m in mods) and all(0<=x<mods[0] for x in graph.start):
+        physical_bits=(mods[0]-1).bit_length()*graph.state_elements
+    if (bits+7)//8>=(physical_bits+7)//8:return None
+    k=sum(map(len,features));div=[q]*k;vectors=[]
+    for label in range(graph.generator_count):
+        storage.check();at=0;pure=True;delta=[]
+        for i,fs in enumerate(features):
+            for j in range(len(fs)):
+                b,coeff=output[i][label,j]
+                if coeff!=((i,j,1),):pure=False;break
+                delta.append(b);at+=1
+            if not pure:break
+        if pure and any(delta):
+            support=[i for i,x in enumerate(delta) if x]
+            if len(support)==1:
+                i=support[0];div[i]=gcd(div[i],delta[i])
+            storage.retain(storage.tuple_bytes(k)+storage.pointer)
+            vectors.append(tuple(delta))
+    lower=prod(q//d for d in div);entries=width*width*graph.generator_count
+    method="AXIAL"
+    if entries>=lower and any(sum(bool(x) for x in v)>1 for v in vectors):
+        # Buy exact coupled-bias subgroup information only when the
+        # cheap axial bound did not settle this structural offer.
+        from .incoming_credit import _modular_reduce
+        remaining=work
+        def tick():
+            nonlocal remaining
+            storage.check();remaining-=max(k,len(vectors))
+            if remaining<0:raise ProofUnavailable("FINITE_CYCLIC_TRANSLATION_WORK")
+        try:
+            matrix=tuple(v[i] for i in range(k) for v in vectors)
+            _,diag,_,_=_modular_reduce(matrix,k,q,tick,columns=len(vectors))
+            lower=prod(q//gcd(q,d) for d in diag);method="MODULAR"
+        except (ProofUnavailable,MemoryError):return None
+    if entries>=lower:return None
+    return dict(method="IDEAL_KEY_AND_LITERAL_ORBIT_GEOMETRY_V1",
+                physical_key_bits=physical_bits,ideal_key_bits=bits,
+                lowering_scalar_entries=entries,source_work_geometry=work,
+                literal_translation_lower=lower,translation_bound_method=method)
+
+def _lower(graph,domains,program,storage,work,*,cyclic_claim=None,abelian_index=None):
     prime,features,output,mode=program
     k=sum(map(len,features))
     # The affine anchor is needed only if some actual pullback has bias.
@@ -496,7 +595,11 @@ def _lower(graph,domains,program,storage,work,*,cyclic_claim=None):
     width=k+int(anchor)
     if not width:return None
     generators=graph.generator_count
-    if width*width*generators>work:return None
+    admission=None
+    if width*width*generators>work:
+        if mode not in ("cyclic-index","abelian-index"):return None
+        admission=_expanded_ideal_admission(graph,domains,features,output,prime,width,storage,work,abelian_index)
+        if admission is None:return None
     matrix_payload=width*width*generators*storage.pointer
     # GraphDefinition constructs and copies the matrix lists. Count the
     # simultaneous references before the allocation; retain the final graph
@@ -518,7 +621,7 @@ def _lower(graph,domains,program,storage,work,*,cyclic_claim=None):
                 if anchor:a[row*width+width-1]=bias
         if anchor:a[-1]=1
         matrices.append((a,prime))
-        if pure and mode=="cyclic-index":
+        if pure and mode in ("cyclic-index","abelian-index"):
             if any(delta):cyclic_vectors.append(tuple(delta))
         elif pure:
             # The positive semigroup of pure translations contains every
@@ -538,7 +641,7 @@ def _lower(graph,domains,program,storage,work,*,cyclic_claim=None):
     native=GraphDefinition.matrix(width,1,matrices,[0]*k+([1] if anchor else []),
         name=graph._data["name"],generator_names=graph.generator_names,expected_max_unique_states=expected if expected<1<<64 else None)
     lower=1
-    if mode=="cyclic-index" and cyclic_vectors:
+    if mode in ("cyclic-index","abelian-index") and cyclic_vectors:
         from .incoming_credit import _modular_reduce
         # A positive semigroup of translations over a finite ring is
         # the subgroup they generate. Exact module diagonalization,
@@ -555,7 +658,9 @@ def _lower(graph,domains,program,storage,work,*,cyclic_claim=None):
         lower=prod(prime//d for d in divisors)
         # If all generators are axial, this is the full translation
         # subgroup. Otherwise use exact modular elimination when admitted.
-        if (cyclic_claim!=lower and any(sum(bool(a) for a in v)>1 for v in cyclic_vectors)):
+        if admission is not None and admission.get("translation_bound_method")=="MODULAR":
+            lower=admission["literal_translation_lower"]
+        elif (cyclic_claim!=lower and any(sum(bool(a) for a in v)>1 for v in cyclic_vectors)):
             remaining=work
             def tick():
                 nonlocal remaining
@@ -567,9 +672,12 @@ def _lower(graph,domains,program,storage,work,*,cyclic_claim=None):
                 lower=prod(prime//gcd(prime,d) for d in diag)
             except (ProofUnavailable,MemoryError):pass
         storage.check()
-    if mode=="cyclic-index" and cyclic_claim is not None and lower!=cyclic_claim:return None
+    if mode in ("cyclic-index","abelian-index") and cyclic_claim is not None and lower!=cyclic_claim:return None
     plan=FiniteDomainGraph(graph.digest(),native,domains,features,prime,mode,anchor,len(translation_basis),
-                           cyclic_translation_lower=lower)
+                           cyclic_translation_lower=lower,
+                           abelian_orders=abelian_index[0] if abelian_index else (),
+                           abelian_codes=abelian_index[1] if abelian_index else (),
+                           lowering_admission=admission)
     if plan.lower_bound>plan.hull_size:raise RuntimeError("FINITE_DOMAIN_TRANSLATION_BOUND")
     if plan.decode(native.start)!=graph.start or plan.encode(graph.start)!=native.start:raise RuntimeError("FINITE_DOMAIN_ROOT")
     return plan
@@ -666,12 +774,24 @@ def _compile(graph,deadline=None,supplied=None,*,portfolio=False):
     # product tables have already been computed; never re-enumerate them.
     choices=[];attempts=[];table_context={}
     requested=supplied.get("mode") if supplied is not None else None
-    for mode in ("index","cyclic-index","binary-function","binary-polynomial","field-polynomial"):
+    for mode in ("index","cyclic-index","abelian-index","binary-function","binary-polynomial","field-polynomial"):
         if requested is not None and mode!=requested:continue
         lease=_Lease(work,entries+graph.state_elements,storage)
         selected_domains,selected_tables=domains,tables
         try:
-            if mode=="binary-polynomial":
+            if mode=="abelian-index":
+                from .finite_regular_abelian_basis import abelian_index_program
+                provided=None
+                if supplied is not None:
+                    provided=(tuple(tuple(ds) for ds in supplied["abelian_orders"]),
+                              tuple(tuple(tuple(c) for c in rows) for rows in supplied["abelian_codes"]))
+                result=abelian_index_program(domains,rules,tables,by_target,lease,supplied=provided)
+                if result is None:
+                    attempts.append(dict(mode=mode,status="NO_CERTIFICATE"));continue
+                program,index=result
+                plan=_lower(graph,domains,program,storage,work,abelian_index=index,
+                            cyclic_claim=supplied.get("cyclic_translation_lower") if supplied is not None else None)
+            elif mode=="binary-polynomial":
                 from .finite_domain_polynomial import compile_polynomial_program
                 program=compile_polynomial_program(domains,rules,tables,by_target,lease,graph.generator_count)
                 plan=_lower_polynomial(graph,domains,program,storage,work)
@@ -740,7 +860,7 @@ def _compile(graph,deadline=None,supplied=None,*,portfolio=False):
             plan=replace(plan,control_certificate=control)
         offered.setdefault(plan.graph.digest(),plan)
     seen={r["mode"] for r in attempts}
-    for mode in ("index","cyclic-index","binary-function","binary-polynomial","field-polynomial"):
+    for mode in ("index","cyclic-index","abelian-index","binary-function","binary-polynomial","field-polynomial"):
         if mode not in seen:attempts.append(dict(mode=mode,status="UNACQUIRED_AFTER_BIT_FLOOR"))
     return FiniteDomainPortfolio(tuple(offered.values()),tuple(attempts))
 
@@ -758,13 +878,19 @@ def compile_finite_domain_portfolio(graph,*,deadline=None):
 def restore_finite_domain_graph(graph,supplied):
     if (not isinstance(supplied,dict) or supplied.get("kind")!="matrix-finite-domain-v1"
             or supplied.get("original_graph_sha256")!=graph.digest() or not isinstance(supplied.get("domains"),list)
-            or supplied.get("mode") not in ("index","cyclic-index","binary-function","binary-polynomial","field-polynomial")):return None
+            or supplied.get("mode") not in ("index","cyclic-index","abelian-index","binary-function","binary-polynomial","field-polynomial")):return None
     if supplied.get("mode")=="cyclic-index":
         lower=supplied.get("cyclic_translation_lower");orders=supplied.get("cyclic_orders")
         if (type(lower) is not int or lower<1 or not isinstance(orders,list)
                 or any(type(n) is not int or n<1 for n in orders)
                 or orders!=[len(d) if isinstance(d,list) else -1 for d in supplied["domains"]]):
             return None
+    if supplied.get("mode")=="abelian-index":
+        lower=supplied.get("cyclic_translation_lower");orders=supplied.get("abelian_orders")
+        codes=supplied.get("abelian_codes")
+        if type(lower) is not int or lower<1 or not isinstance(orders,list) or not isinstance(codes,list):return None
+        if any(not isinstance(ds,list) for ds in orders) or any(not isinstance(rows,list) or
+               any(not isinstance(c,list) for c in rows) for rows in codes):return None
     try:
         plan=_compile(graph,supplied=supplied)
         return plan if plan is not None and plan.proof()==supplied else None
