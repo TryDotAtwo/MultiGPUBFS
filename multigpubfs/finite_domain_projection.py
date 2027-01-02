@@ -72,7 +72,7 @@ def compare_finite_domain_projection(baseline,native,chart,inventory,capabilitie
             diagnostics=status,deadline=deadline,topology=topology,dense_only=True,stop_after_first=True,**common)
         if dense or any(v.get("status")=="ANALYSIS_UNVERIFIED" for v in status.values()):
             return done("RETAINED_BASELINE","FINITE_DOMAIN_BASELINE_DENSE_OR_UNVERIFIED")
-    # A proved translation subgroup with >=2^64 distinct actual vertices
+    # A proved lower bound with >=2^64 distinct actual vertices
     # excludes the current scalar-u64 ranked catalog, not abstract quotient
     # counting or other potential representations.
     baseline_arms,baseline_diag=arms(baseline)

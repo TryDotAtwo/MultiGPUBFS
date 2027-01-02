@@ -81,9 +81,11 @@ def test_signed_wrap_induces_joint_boolean_feature_and_archive(tmp_path,monkeypa
 def test_many_coupled_blocks_no_global_enumeration_and_exact_samples():
     g=or_blocks(22);p=compile_finite_domain_graph(g)
     assert p and p.mode=="binary-polynomial" and p.bits==88 and p.hull_size==1<<66
-    # The current box is a sound upper bound. Do not claim an exact
-    # orbit count from it or from this sampling.
-    assert "reachable_states" not in p.proof()
+    # Independent control and joint surjective assignments, not sampling,
+    # certify the matching lower bound.
+    assert p.proof()["reachable_states"]==1<<66
+    assert len(p.proof()["control"]["unary"])==44
+    assert len(p.proof()["control"]["promotions"])==1
     for pattern in (0,1,(1<<66)-1,0x123456789abcdef):
         x=[p.domains[i][(pattern>>i)&1] if len(p.domains[i])>1 else p.domains[i][0]
            for i in range(g.state_elements)]

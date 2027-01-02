@@ -11,6 +11,7 @@ exe=os.environ['MGBFS_EXECUTABLE']
 env=dict(os.environ)
 caps=json.loads(subprocess.check_output([exe,'key-info'],env=env))
 g=or_blocks(22);chart=compile_finite_domain_graph(g);assert chart and chart.mode=='binary-polynomial'
+assert chart.proof()['reachable_states']==chart.hull_size
 print('chart',chart.bits,chart.hull_size,chart.graph.state_elements,flush=True)
 with affine_semantic_scope():
  for world in (1,2,3,5):
@@ -22,4 +23,4 @@ with affine_semantic_scope():
   assert result["effective_minimum_rank_capacity"]>min(row["capacity"] for row in result["baseline"][0]["geometry"]["ranks"])
   def summarize(entries):
    return [(x['candidate'],[(v['elements'],v['state_bytes'],v['capacity'],v['device_bytes'],v['history_layers'],v['generator_bytes']) for v in x['geometry']['ranks']]) for x in entries]
-  print(world,result['status'],result['reason'],'old',summarize(result['baseline']),'new',summarize(result['candidate']),flush=True)
+  print(world,result['status'],result['reason'], 'seconds',result['seconds'],'old',summarize(result['baseline']),'new',summarize(result['candidate']),flush=True)

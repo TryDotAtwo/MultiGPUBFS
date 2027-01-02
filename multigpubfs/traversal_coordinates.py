@@ -68,7 +68,7 @@ class _ModuleProof(_EncodedProof):
         self.plan = plan
 
 class _FiniteDomainProof(_EncodedProof):
-    """Invariant finite product; not an exact reachable cardinality."""
+    """Invariant finite product with optional independent reachability proof."""
     def __init__(self,plan):
         dict.__init__(self,plan.proof())
         self.plan=plan
@@ -247,10 +247,18 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
                                 certified_reachable_states=pending_schreier[1]["reachable_states"])
 
     elif pending_finite is not None:
-        # A finite box is only an upper bound, never an exact count in the
-        # selection work proof. Defer the new graph until actual native
-        # allocator comparison can show a robust capacity improvement.
+        # A box alone is not an orbit count. A matching independent
+        # lower certificate is an exact count in *either* chart.
         deferred_projection.append(pending_finite)
+        count=pending_finite[1].get("reachable_states")
+        if orbit_bounds is not None and count is not None:
+            previous=orbit_bounds.get("certified_reachable_states",count)
+            if previous!=count:
+                raise RuntimeError("FINITE_DOMAIN_CONFLICTING_ORBIT_CERTIFICATES")
+            orbit_bounds.update(graph_digest=native.digest(),certified_reachable_states=count)
+            diameter=pending_finite[1].get("diameter_bound")
+            if diameter is not None:
+                orbit_bounds["certified_diameter_bound"]=min(diameter,orbit_bounds.get("certified_diameter_bound",diameter))
 
     # Smaller vectors alone do not justify changing the balanced GPU plan.
     if preset == "balanced" and isinstance(proof, _OrbitProof):

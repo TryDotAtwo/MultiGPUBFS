@@ -5,7 +5,7 @@ function, even with signed wrapping and mixed moduli. Learn a small affine
 index chart or a closed binary function basis; no whole-state enumeration.
 """
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from math import isqrt, prod
 from sys import getsizeof
@@ -230,9 +230,12 @@ class FiniteDomainGraph:
     anchor:bool
     translation_rank:int=0
     joint_features:tuple=()
+    control_certificate:dict|None=None
 
     @property
-    def lower_bound(self):return self.prime**self.translation_rank
+    def lower_bound(self):
+        return max(self.prime**self.translation_rank,
+                   self.control_certificate["lower_bound"] if self.control_certificate else 1)
 
     @property
     def hull_size(self):return prod(map(len,self.domains))
@@ -295,7 +298,11 @@ class FiniteDomainGraph:
             mode=self.mode,prime=self.prime,anchor=self.anchor,domains=[list(v) for v in self.domains],
             feature_basis=[[hex(f) for f in fs] for fs in self.features],key_bits=self.bits,
             translation_rank=self.translation_rank,reachable_lower_bound=self.lower_bound)
-        if self.lower_bound==self.hull_size:value["reachable_states"]=self.hull_size
+        if self.control_certificate is not None:value["control"]=self.control_certificate
+        if self.lower_bound==self.hull_size:
+            value["reachable_states"]=self.hull_size
+            if self.control_certificate is not None and self.control_certificate["lower_bound"]==self.hull_size:
+                value["diameter_bound"]=self.control_certificate["fibre_diameter_bound"]
         if self.mode=="binary-polynomial":
             value["joint_feature_basis"]=[[list(map(list,m)) for m in sorted(f)] for f in self.joint_features]
         elif self.mode=="field-polynomial":
@@ -466,7 +473,18 @@ def _compile(graph,deadline=None,supplied=None):
             if requested is None and plan is not None and plan.bits==(plan.hull_size-1).bit_length():break
         except ProofUnavailable:continue
     if not choices:return None
-    return min(choices,key=lambda p:(p.bits,p.graph.state_elements))
+    selected=min(choices,key=lambda p:(p.bits,p.graph.state_elements))
+    # A box alone establishes only an upper bound. Independently controllable
+    # coordinates and joint surjective assignments can certify the lower.
+    # Historical receipts must retain their original proof semantics.
+    if ((supplied is None and selected.lower_bound<selected.hull_size)
+            or (supplied is not None and "control" in supplied)):
+        from .finite_domain_control import certify_control
+        control=certify_control(domains,rules,tables,by_target,
+                                _Lease(work,entries+graph.state_elements,storage),graph.generator_count)
+        if control is not None and control["lower_bound"]>selected.lower_bound:
+            selected=replace(selected,control_certificate=control)
+    return selected
 
 
 def compile_finite_domain_graph(graph,*,deadline=None):
