@@ -260,30 +260,40 @@ class _ProfileDominance:
 
 
 def _profile_product(start, blocks, states, edges, actions, root, storage, shared_count, *,
-                     invertible=False,allow_quotient=True):
+                     invertible=False,allow_quotient=True,count_evidence=None,preferred=None):
     # A concurrent optional quotient may occupy memory needed by the
     # original contraction. Retry only after an actual resource refusal
     # while that optional state was retained; never retry a deadline.
-    observed=[]
+    from time import perf_counter
+    started=perf_counter();observed=[]
     try:
-        return _profile_product_impl(start,blocks,states,edges,actions,root,storage,
+        plan=_profile_product_impl(start,blocks,states,edges,actions,root,storage,
             shared_count,invertible=invertible,allow_quotient=allow_quotient,
-            race_state=observed)
+            race_state=observed,count_evidence=count_evidence,preferred=preferred)
+        plan.profile_quotient["subroute_seconds"]=perf_counter()-started
+        return plan
     except (ProofStorageExceeded,MemoryError):
-        if not observed or observed[0].search is None:raise
-        race=observed[0]
-        receipt=race.release()
+        if not observed or observed[0].search is None:
+            if preferred!="profile" or not allow_quotient:raise
+            retry="quotient";receipt=None
+        else:
+            retry=None;receipt=observed[0].release()
     # The failed core frame and its large profile tables are gone.
     storage.refresh()
     plan=_profile_product_impl(start,blocks,states,edges,actions,root,storage,
-        shared_count,invertible=invertible,allow_quotient=False,race_state=[])
-    plan.profile_quotient.update(decision="PROFILE_RETRY_AFTER_QUOTIENT_MEMORY",
-                                 discarded_race=receipt)
+        shared_count,invertible=invertible,allow_quotient=retry=="quotient",race_state=[],
+        count_evidence=count_evidence,preferred=retry)
+    if retry=="quotient":
+        plan.profile_quotient.update(decision="WARM_PROFILE_MEMORY_REFUSAL",
+                                     subroute_seconds=perf_counter()-started)
+    else:
+        plan.profile_quotient.update(decision="PROFILE_RETRY_AFTER_QUOTIENT_MEMORY",
+                                     discarded_race=receipt,subroute_seconds=perf_counter()-started)
     return plan
 
 
 def _profile_product_impl(start, blocks, states, edges, actions, root, storage, shared_count, *,
-                          invertible,allow_quotient,race_state):
+                          invertible,allow_quotient,race_state,count_evidence,preferred):
     """Exact distances for deterministic finite factors with private/shared labels.
 
     For a fixed ordered shared word, private minima add. A local factor
@@ -305,6 +315,24 @@ def _profile_product_impl(start, blocks, states, edges, actions, root, storage, 
     race=MultiplicityRace(start,blocks,states,types,storage)
     race_state.append(race)
     if not allow_quotient:race.enabled=False
+    warm_refused=False
+    if preferred=="quotient" and race.enabled:
+        from .profile_multiplicity_quotient import MultiplicitySearch
+        began=race.clock()
+        try:
+            q=MultiplicitySearch(start,blocks,states,types,storage)
+            while not q.done:q.step()
+            plan=q.result()
+            plan.profile_quotient.update(decision="WARM_EXACT_SUBROUTE",
+                direct_seconds=race.clock()-began,race_seconds=0.0,race_pulses=0)
+            return plan
+        except (ProofStorageExceeded,MemoryError):
+            # A lower live admission or allocation refusal invalidates
+            # this replay. Do not repeat the same failed quotient arm.
+            warm_refused=True
+        q=None;storage.refresh();race.enabled=False
+    elif preferred=="profile":
+        race.enabled=False
 
     def covering_bound(profile, depth):
         # One shared word whose local private closures cover every factor
@@ -353,7 +381,9 @@ def _profile_product_impl(start, blocks, states, edges, actions, root, storage, 
         if candidate is not None:return candidate
         progress.advance(shared_count, len(queue)*shared_count)
 
-    race.certify(profiles,local_advances)
+    race.certify(profiles,local_advances,force=count_evidence is not None)
+    if race.certificate is not None and count_evidence is not None:
+        count_evidence(race.certificate["physical_reachable"],max_distance)
     # Translation of every profile cost by the same amount commutes with
     # future additions and minima. Keep one normalized vector and a
     # histogram of its offsets. Backlinks retain the actual state choices.
@@ -444,6 +474,12 @@ def _profile_product_impl(start, blocks, states, edges, actions, root, storage, 
     plan.profile_suffix_tested=suffix.tested
     plan.profile_suffix_removed=suffix.removed
     plan.profile_quotient=quotient_receipt
+    if preferred=="profile":plan.profile_quotient["decision"]="WARM_EXACT_SUBROUTE"
+    elif warm_refused:plan.profile_quotient["decision"]="WARM_QUOTIENT_MEMORY_REFUSAL"
+    if race.certificate is not None:
+        if plan.domain!=race.certificate["physical_reachable"]:
+            raise RuntimeError("PROFILE_SUPPORT_PHYSICAL_COUNT_MISMATCH")
+        plan.profile_quotient["support_certificate"]=race.certificate
     plan.profile_local_advances = local_advances
     plan.profile_unshared_local_advances = local_advances//len(types.edges)*len(states)
     plan.profile_dominance_checked = dominance.checked

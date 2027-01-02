@@ -12,7 +12,8 @@ def quotient_support_count(profiles,types,storage,lease):
     word w iff A is contained in w's finite local support. Its number
     of distinct count assignments is C(m-1, |A|-1). Intersect feasible
     shared-word masks across types; discard a zero intersection.
-    The same DP counts the sum of occupied private outdegrees.
+    The same DP counts the sum of occupied private outdegrees and
+    physical tuples with exactly this support (surjections).
     """
     if not profiles:return None
     full=(1<<len(profiles))-1
@@ -22,17 +23,18 @@ def quotient_support_count(profiles,types,storage,lease):
         storage.check()
         work+=amount
         if work>lease:raise _LeaseExhausted
-    def accumulate(dst,key,a,b):
-        if key not in dst:
-            storage.retain(getsizeof(key)+getsizeof(a)+getsizeof(b)+
-                           4*storage.pointer)
-            dst[key]=(a,b)
+    def accumulate(dst,key,*values):
+        prior=dst.get(key)
+        if prior is None:
+            storage.retain(getsizeof(key)+sum(map(getsizeof,values))+
+                           (len(values)+2)*storage.pointer)
+            dst[key]=values
         else:
-            x,y=dst[key];u,v=x+a,y+b
-            storage.retain(max(0,getsizeof(u)+getsizeof(v)-getsizeof(x)-getsizeof(y)))
-            dst[key]=u,v
+            result=tuple(a+b for a,b in zip(prior,values,strict=True))
+            storage.retain(max(0,sum(map(getsizeof,result))-sum(map(getsizeof,prior))))
+            dst[key]=result
     try:
-        total={full:(1,0)}
+        total={full:(1,0,1)}
         for f,m in enumerate(types.multiplicities):
             # DP over occupied local support subsets. Equal feasibility
             # masks and cardinalities coalesce, including across different
@@ -50,25 +52,37 @@ def quotient_support_count(profiles,types,storage,lease):
                     if both and k<m:
                         accumulate(following,(both,k+1),count,arcs+count*degree)
                 bank=following
-            local={}
+            local={};weights={}
             for (mask,k),(count,arcs) in bank.items():
                 step()
                 if not k:continue
-                w=comb(m-1,k-1)
-                accumulate(local,mask,count*w,arcs*w)
+                prior=weights.get(k)
+                if prior is None:
+                    # Occupancy counts and ordered physical assignments
+                    # with exactly the same occupied value subset.
+                    w=comb(m-1,k-1)
+                    surjections=0
+                    for j in range(k+1):
+                        step()
+                        surjections+=(-1 if j&1 else 1)*comb(k,j)*pow(k-j,m)
+                    storage.retain(getsizeof(w)+getsizeof(surjections)+3*storage.pointer)
+                    weights[k]=(w,surjections)
+                else:w,surjections=prior
+                accumulate(local,mask,count*w,arcs*w,count*surjections)
             following={}
-            for a,(ca,da) in total.items():
-                for b,(cb,db) in local.items():
+            for a,(ca,da,pa) in total.items():
+                for b,(cb,db,pb) in local.items():
                     step()
                     mask=a&b
-                    if mask:accumulate(following,mask,ca*cb,da*cb+db*ca)
+                    if mask:accumulate(following,mask,ca*cb,da*cb+db*ca,pa*pb)
             total=following
             storage.refresh()
         count=sum(v[0] for v in total.values())
         private=sum(v[1] for v in total.values())
+        physical=sum(v[2] for v in total.values())
         shared=len(set(zip(*types.actions)))
         return dict(representatives=count,transitions=private+count*shared,
-                    support_work=work,support_classes=len(total))
+                    physical_reachable=physical,support_work=work,support_classes=len(total))
     except (_LeaseExhausted,ProofStorageExceeded,MemoryError):
         storage.refresh()
         return None

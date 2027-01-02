@@ -15,6 +15,40 @@ from .graph_definition import wrap_i64
 from .structural_storage import ProofStorage, ProofProgress, optional_proof
 
 
+class _MeasuredCoupledStorage(ProofStorage):
+    """Receipt for compatible replay; never bypass future live checks."""
+    def __init__(self,check):
+        self.start_available=None;self.minimum_available=None
+        self.total_charge=0
+        super().__init__(check)
+
+    def refresh(self):
+        super().refresh()
+        if self.remaining is not None:
+            if self.start_available is None:self.start_available=self.remaining
+            self.minimum_available=self.remaining if self.minimum_available is None else min(
+                self.minimum_available,self.remaining)
+
+    def retain(self,size):
+        super().retain(size)
+        self.total_charge+=max(0,size)
+        if self.remaining is not None:
+            self.minimum_available=self.remaining if self.minimum_available is None else min(
+                self.minimum_available,self.remaining)
+
+    def receipt(self):
+        measured=None if self.start_available is None or self.minimum_available is None else max(
+            0,self.start_available-self.minimum_available)
+        # All charged allocations are counted even if scratch was released.
+        # This is a conservative replay admission estimate, not a physical
+        # peak guarantee; actual allocations still check the live host.
+        required=None if measured is None else max(measured,self.total_charge)
+        return dict(start_available_bytes=self.start_available,
+                    minimum_available_bytes=self.minimum_available,
+                    cumulative_charge_bytes=self.total_charge,
+                    required_replay_bytes=required)
+
+
 def _support_groups(n, supports, check):
     parent = list(range(n))
 
@@ -213,10 +247,10 @@ def _local_maps(seed, cols, fixed, block, matrices, storage):
 
 
 @optional_proof
-def compile_coupled_matrix_layers(graph, check=None):
+def compile_coupled_matrix_layers(graph, check=None, *, evidence=None,preferred_routes=None):
     if graph.action_kind != "matrix":
         return None
-    storage = ProofStorage(check)
+    storage = _MeasuredCoupledStorage(check)
     check = storage.check
     partition = _partition(graph, storage, allow_dense_shared=True)
     if partition is None:
@@ -249,17 +283,34 @@ def compile_coupled_matrix_layers(graph, check=None):
         if active:
             group_labels[owner[active[0]]].append(label)
     components = []
-    for factors, labels in zip(groups,group_labels):
+    for g,(factors, labels) in enumerate(zip(groups,group_labels,strict=True)):
         check()
+        # Only when all previous independent components are complete
+        # may a count from the last group certify the whole graph, even
+        # if its layer proof subsequently exhausts the deadline.
+        callback=None
+        if evidence is not None and g+1==len(groups):
+            prior_count=prod(plan.domain for _,plan in components)
+            prior_diameter=sum(plan.profile_distance_upper_bound for _,plan in components)
+            def callback(count,diameter):
+                from .execution_selection import _merge_graph_bounds
+                evidence.update(_merge_graph_bounds(evidence,dict(
+                    certified_reachable_states=prior_count*count,
+                    certified_diameter_bound=prior_diameter+diameter)))
         component = _compile_group(factors, labels, positions, states, maps,
-                                   identities, by_label, storage, allow_joined=len(groups)>1)
+                                   identities, by_label, storage, allow_joined=len(groups)>1,
+                                   count_evidence=callback,
+                                   preferred=preferred_routes[g] if preferred_routes is not None and
+                                   len(preferred_routes)==len(groups) else None)
         if component is None:
             return None
         components.append(component)
-    return _IndependentCoupledLayers(seed,components,tuple(map(len,states)),storage)
+    plan=_IndependentCoupledLayers(seed,components,tuple(map(len,states)),storage)
+    plan.profile_storage_receipt=storage.receipt()
+    return plan
 
 
-def _compile_group(factors,labels,positions,states,maps,identities,by_label,storage, *, allow_joined):
+def _compile_group(factors,labels,positions,states,maps,identities,by_label,storage, *, allow_joined,count_evidence=None,preferred=None):
     check = storage.check
     local = {factor:i for i,factor in enumerate(factors)}
     rows = [states[f] for f in factors]
@@ -304,7 +355,8 @@ def _compile_group(factors,labels,positions,states,maps,identities,by_label,stor
             edges.append(tuple(tuple(m[j] for m in own) for j in range(len(state_rows))))
             actions.append(tuple(p[i] for p in shared))
             root.append(_close([0]+[float("inf")]*(len(state_rows)-1),edges[-1],check))
-        plan = _profile_product(seed, blocks, rows, edges, actions, tuple(root), storage,len(shared))
+        plan = _profile_product(seed, blocks, rows, edges, actions, tuple(root), storage,len(shared),
+                                count_evidence=count_evidence,preferred=preferred)
         if not hasattr(plan,"enumerated_states"):plan.enumerated_states = 0
     return group_positions, plan
 

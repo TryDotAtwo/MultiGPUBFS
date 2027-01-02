@@ -565,7 +565,32 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         # portfolio stage can ask. One proof acquisition per actual request.
         if "coupled_matrix" not in phase_memo:
             from .matrix_coupled_layers import compile_coupled_matrix_layers
-            phase_memo["coupled_matrix"] = compile_coupled_matrix_layers(graph,check)
+            from .profile_route_replay import ProfileRouteHistory,available_memory
+            route_key=(graph.digest(),archive,preset,lease,scope)
+            history=getattr(session,"_coupled_subroute_history",None) if session is not None else None
+            routes,available=history.replay(route_key) if history is not None else (None,None)
+            if available is None:available=available_memory()
+            if history is not None and history.key==route_key and evidence is not None:
+                # Cardinality is a previously verified graph invariant;
+                # the exact same graph digest binds it independently of
+                # the new live allocator or timing decision.
+                from .execution_selection import _merge_graph_bounds
+                evidence.update(_merge_graph_bounds(evidence,dict(
+                    certified_reachable_states=history.count,
+                    certified_diameter_bound=history.diameter_bound)))
+            result=compile_coupled_matrix_layers(graph,check,evidence=evidence,preferred_routes=routes)
+            phase_memo["coupled_matrix"]=result
+            if result is not None and session is not None:
+                observed=ProfileRouteHistory.observe(route_key,available,result)
+                # A successful warm replay has no discarded race; retain
+                # the earlier measured comparison rather than erase it.
+                invalidated=any(row is not None and row.get("decision") in (
+                    "WARM_QUOTIENT_MEMORY_REFUSAL","WARM_PROFILE_MEMORY_REFUSAL",
+                    "PROFILE_RETRY_AFTER_QUOTIENT_MEMORY") for row in result.group_profile_quotient
+                    if row is not None and not isinstance(row.get("decision"),dict))
+                if observed is not None and (observed.avoided_seconds>0 or history is None
+                        or history.key!=route_key or invalidated):
+                    session._coupled_subroute_history=observed
         return phase_memo["coupled_matrix"], None
 
     def candidates():
@@ -830,6 +855,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_matrix_group_profiles=list(orbit.group_profile_counts),
                           coupled_matrix_group_profile_types=list(getattr(orbit,"group_profile_types",())),
                           coupled_matrix_group_profile_quotient=list(getattr(orbit,"group_profile_quotient",())),
+                          coupled_matrix_profile_storage_receipt=getattr(orbit,"profile_storage_receipt",None),
                           coupled_matrix_group_profile_local_advances=list(getattr(orbit,"group_profile_local_advances",())),
                           coupled_matrix_group_profile_unshared_advances=list(getattr(orbit,"group_profile_unshared_advances",())),
                           coupled_matrix_group_profile_column_values=list(getattr(orbit,"group_profile_column_values",())),

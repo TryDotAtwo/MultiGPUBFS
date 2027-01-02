@@ -19,9 +19,10 @@ def _multinomial(counts):
 
 
 class MultiplicityLayers:
-    def __init__(self,start,blocks,states,types,layers,sizes,applications,upper):
+    def __init__(self,start,blocks,states,types,layers,sizes,applications,upper,rank_decoder=None):
         self.start=tuple(start)
         self.layers=layers;self.sizes=tuple(sizes);self.domain=sum(sizes)
+        self.rank_decoder=rank_decoder
         self.enumerated_states=sum(map(len,layers))
         self.profile_count=0;self.profile_distance_upper_bound=len(sizes)-1
         self.factor_state_counts=tuple(map(len,states))
@@ -57,6 +58,7 @@ class MultiplicityLayers:
                 seq[i+1:]=reversed(seq[i+1:])
 
         for q in self.layers[depth]:
+            if self.rank_decoder is not None:q=self.rank_decoder(q)
             stack=[iter(assignments(q[0]))]
             while stack:
                 f=len(stack)-1;a=next(stack[-1],None)
@@ -67,7 +69,7 @@ class MultiplicityLayers:
                 else:stack.append(iter(assignments(q[f+1])))
 
 
-class MultiplicitySearch:
+class TupleMultiplicitySearch:
     """Resumable exact traversal; a work/deadline stop publishes no layers."""
     def __init__(self,start,blocks,states,types,storage):
         self.start=start;self.blocks=blocks;self.states=states;self.types=types
@@ -150,6 +152,120 @@ class MultiplicitySearch:
                                   self.layers,self.sizes,self.applications,self.upper)
 
 
+class _LocalOccupancy:
+    """Lazy exact local count IDs and cached rank-stride transitions."""
+    def __init__(self,multiplicity,edges,shared,stride,storage):
+        self.storage=storage;self.stride=stride
+        self.edges=tuple(tuple(dict.fromkeys(row)) for row in edges)
+        self.shared=shared
+        self.radix=comb(multiplicity+len(edges)-1,len(edges)-1)
+        self.rows=[];self.index={};self.weights=[];self.programs=[]
+        self.intern((multiplicity,)+(0,)*(len(edges)-1))
+
+    def intern(self,row):
+        known=self.index.get(row)
+        if known is not None:return known
+        storage=self.storage;storage.check()
+        code=len(self.rows)
+        if code>=self.radix:raise RuntimeError("MULTIPLICITY_LOCAL_RADIX_EXCEEDED")
+        weight=_multinomial(row)
+        storage.retain(getsizeof(row)+sum(map(getsizeof,row))+getsizeof(code)+
+                       getsizeof(weight)+6*storage.pointer)
+        self.index[row]=code;self.rows.append(row)
+        self.weights.append(weight);self.programs.append(None)
+        return code
+
+    def program(self,code):
+        prior=self.programs[code]
+        if prior is not None:return prior
+        check=self.storage.check;row=self.rows[code];private=[];shared=[]
+        for s,c in enumerate(row):
+            if not c:continue
+            for t in self.edges[s]:
+                check()
+                if s==t:continue
+                child=list(row);child[s]-=1;child[t]+=1
+                private.append((self.intern(tuple(child))-code)*self.stride)
+        for move in self.shared:
+            check();child=[0]*len(row)
+            for c,t in zip(row,move,strict=True):child[t]+=c
+            shared.append(self.intern(tuple(child))*self.stride)
+        result=(tuple(private),tuple(shared))
+        self.storage.retain(getsizeof(result)+sum(getsizeof(v)+sum(map(getsizeof,v)) for v in result))
+        self.programs[code]=result
+        return result
+
+
+class MultiplicitySearch:
+    """Exact mixed-radix traversal with a lazy local program bank.
+
+    A digit range is the exact occupancy alphabet size, not a guessed
+    number of reached local states. New local IDs are injectively allocated
+    in that range. No full local or global Cartesian bank is required.
+    """
+    def __init__(self,start,blocks,states,types,storage):
+        self.start=start;self.blocks=blocks;self.states=states;self.types=types
+        self.storage=storage
+        shared=tuple(dict.fromkeys(zip(*types.actions)))
+        self.banks=[];self.shared_count=len(shared)
+        stride=1
+        for f,(m,e) in enumerate(zip(types.multiplicities,types.edges,strict=True)):
+            storage.check()
+            bank=_LocalOccupancy(m,e,tuple(label[f] for label in shared),stride,storage)
+            self.banks.append(bank);stride*=bank.radix
+        self.upper=stride
+        storage.retain(getsizeof({0})+getsizeof([0])+getsizeof([]))
+        self.seen={0};self.layers=[[0]];self.sizes=[]
+        self.depth=self.index=self.count=0
+        self.following=[];self.applications=self.processed=0;self.done=False
+
+    def _add(self,y):
+        self.applications+=1
+        if y in self.seen:return
+        storage=self.storage
+        storage.retain(getsizeof(y)+2*storage.pointer)
+        before=getsizeof(self.seen);self.seen.add(y);self.following.append(y)
+        if getsizeof(self.seen)!=before:storage.refresh()
+
+    def step(self):
+        if self.done:return
+        storage=self.storage;check=storage.check;check()
+        x=self.layers[self.depth][self.index]
+        shared=[0]*self.shared_count;weight=1
+        for bank in self.banks:
+            code=(x//bank.stride)%bank.radix
+            weight*=bank.weights[code]
+            private,outputs=bank.program(code)
+            for delta in private:
+                check();self._add(x+delta)
+            for i,y in enumerate(outputs):shared[i]+=y
+        self.count+=weight
+        for y in shared:
+            check();self._add(y)
+        self.index+=1;self.processed+=1
+        if self.index==len(self.layers[self.depth]):
+            self.sizes.append(self.count)
+            if not self.following:
+                self.done=True;self.seen.clear()
+            else:
+                self.layers.append(self.following);self.following=[]
+                self.depth+=1;self.index=self.count=0
+
+    def result(self):
+        if not self.done:return None
+        # Keep only the immutable local ID decoder, not program/index
+        # tables, in the completed exact iterator.
+        banks=tuple((b.stride,b.radix,tuple(b.rows)) for b in self.banks)
+        def decode(rank):return tuple(rows[(rank//stride)%radix] for stride,radix,rows in banks)
+        plan=MultiplicityLayers(self.start,self.blocks,self.states,self.types,
+            self.layers,self.sizes,self.applications,self.upper,rank_decoder=decode)
+        plan.profile_quotient.update(representation="lazy_mixed_radix",
+            local_occupancies=[len(rows) for _,_,rows in banks],
+            local_programs=sum(sum(v is not None for v in b.programs) for b in self.banks),
+            rank_bits=(self.upper-1).bit_length())
+        return plan
+
+
 class MultiplicityRace:
     """Dovetail two exact algorithms without inventing success priors.
 
@@ -177,8 +293,8 @@ class MultiplicityRace:
         self.stage_priority_used=False;self.priority_attempts=[]
         self.resolution=get_clock_info("perf_counter").resolution
 
-    def certify(self,profiles,local_advances):
-        if not self.enabled:return
+    def certify(self,profiles,local_advances,force=False):
+        if not self.enabled and not force:return
         from .profile_quotient_support import quotient_support_count
         # The optional proof is bounded by actual acquired profile-bank
         # reads or the paid quotient transitions, whichever is larger.
@@ -200,7 +316,8 @@ class MultiplicityRace:
             race_pulses=self.pulses+1,profile_seconds_before_selection=end-self.started-self.spent)
         if self.certificate:
             if (result.enumerated_states!=self.certificate["representatives"]
-                    or result.label_applications!=self.certificate["transitions"]):
+                    or result.label_applications!=self.certificate["transitions"]
+                    or result.domain!=self.certificate["physical_reachable"]):
                 raise RuntimeError("MULTIPLICITY_SUPPORT_COUNT_MISMATCH")
             result.profile_quotient["support_certificate"]=self.certificate
         if self.commit_receipt:result.profile_quotient["decision"]=self.commit_receipt
