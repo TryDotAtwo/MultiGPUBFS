@@ -850,9 +850,13 @@ class Cluster:
             # Reuse the ordinary collective and keep the decoder on rank zero.
             load_inventory()
             if rank == 0:
+                from .packed_projection_admission import native_packed_projection_query
+                planner=native_packed_projection_query(native,capabilities,inventory,env,selection_deadline,
+                    packet_address=self._packet_address if self.placement.packet_port is not None else None,
+                    external_device=self._local_device() if world>1 else None,scratch=self.scratch)
                 choice = job["choose_projection"](
                     inventory, capabilities, env, selection_deadline,
-                    topology=(preflight.get("interval_generation_same_host", False), rank_nodes),
+                    topology=(preflight.get("interval_generation_same_host", False), rank_nodes),native_plan_query=planner,
                 )
                 decision = {}
                 if choice is not None:

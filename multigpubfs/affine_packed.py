@@ -358,6 +358,7 @@ def check_admission(admission, expected):
             and storage != expected_storage or any(type(plan.get("generator_bytes")) is not int
                    or plan["generator_bytes"] < geometry["native_generator_bytes"] for plan in plans)):
         raise RuntimeError("AFFINE_PACKED_ADMISSION_PROGRAM_STORAGE_MISMATCH")
+    return geometry
 
 
 def request_digest(env, capabilities, *, archive=False, path=False):

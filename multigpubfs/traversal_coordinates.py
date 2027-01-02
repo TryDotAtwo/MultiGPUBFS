@@ -232,7 +232,7 @@ def _recovers_width(proof):
 
 
 def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, env,
-                              deadline, save_all_states, topology, preset, dense_detail, outcome):
+                              deadline, save_all_states, topology, preset, dense_detail, outcome, native_plan_query=None):
     """Offer inline exact HASH when the current catalog has no comparable arm.
 
     Native Batch uses a variable-width resident byte arena, but the inline
@@ -244,6 +244,9 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
     from .affine_packed import PackedAffineHashRecipe, NATIVE_PACKED_PROGRAM_LIMIT
 
     common = dict(compact_allowed=len(inventory)>1, save_all_states=save_all_states)
+    # The optional default-plan contrast has no separately certified
+    # archive storage envelope. Keep earlier archive selection semantics.
+    if save_all_states:native_plan_query=None
     if (not bounded_hash_available(capabilities, env)
             or explicit_frontier_environment(env)
             or len(inventory)>1 and capabilities.get("segmented_packet_transport_v1") is not True):
@@ -293,8 +296,20 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
     def comparable(arm):
         if not isinstance(arm.recipe,PackedAffineHashRecipe):return True
         return old_coordinates[arm.recipe.candidate]["native_program_bytes"]<=NATIVE_PACKED_PROGRAM_LIMIT
+    new_stats=new_coordinates[new_packed[0].recipe.candidate]
+    def potential(arm):
+        if not isinstance(arm.recipe,PackedAffineHashRecipe):return False
+        stats=old_coordinates[arm.recipe.candidate]
+        return (native.generator_count==baseline.generator_count
+            and new_stats["resident_elements"]<=stats["resident_elements"]
+            and new_stats["native_generator_bytes"]<=stats["native_generator_bytes"]
+            and (new_stats["resident_elements"]<stats["resident_elements"] or
+                 new_stats["native_generator_bytes"]<stats["native_generator_bytes"]))
+    def stop_baseline(arm):
+        if native_plan_query is not None and potential(arm):return False
+        return comparable(arm)
     old = automatic_coordinate_arms(baseline,preset,capabilities,env,{},lambda:inventory,
-        diagnostics=old_coordinates,deadline=deadline,topology=topology,packed_only=ranked_excluded,stop_after_first=comparable,**common)
+        diagnostics=old_coordinates,deadline=deadline,topology=topology,packed_only=ranked_excluded,stop_after_first=stop_baseline,**common)
     def summarize(catalog):
         # Diagnostics bind the actual recipe but do not duplicate entire
         # transition programmes/decoders into the public selection receipt.
@@ -332,8 +347,17 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
                 and new_stats["native_generator_bytes"]<=old_coordinates[a.recipe.candidate]["native_generator_bytes"]
                 for a in old_packed))
         if not safer:
-            return outcome("RETAINED_BASELINE", "BASELINE_ALREADY_HAS_PACKED_HASH", **fields)
-        fields["comparison"]="LEGACY_PROGRAM_AVOIDS_EXTRA_HOST_ADMISSION_WITH_NO_LARGER_NATIVE_CHARGE"
+            if native_plan_query is None or not all(potential(a) for a in old_packed):
+                return outcome("RETAINED_BASELINE", "BASELINE_ALREADY_HAS_PACKED_HASH", **fields)
+            from .packed_projection_admission import compare_packed_projection
+            comparison=compare_packed_projection(native_plan_query,baseline,old_packed,native,new_packed[0],
+                inventory,reachable,deadline,old_coordinates)
+            fields["native_capacity_comparison"]=comparison
+            if comparison["status"]!="CANDIDATE":
+                return outcome("RETAINED_BASELINE",comparison["reason"],**fields)
+            fields["comparison"]=comparison["reason"]
+        else:
+            fields["comparison"]="LEGACY_PROGRAM_AVOIDS_EXTRA_HOST_ADMISSION_WITH_NO_LARGER_NATIVE_CHARGE"
     return outcome("CANDIDATE", "SCHREIER_PACKED_HASH_CAPACITY_SCREEN", **fields,
                    packed_candidate=witness.candidate, key_bytes=witness.certificate["key_bytes"],
                    baseline_raw_row_bytes=baseline.state_elements*(permutation_state_bytes(baseline)
@@ -341,7 +365,7 @@ def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, 
 
 
 def capacity_projection(candidate, inventory, capabilities, env, deadline, save_all_states, *,
-                        topology=None, baseline=None, preset="balanced", diagnostics=None):
+                        topology=None, baseline=None, preset="balanced", diagnostics=None,native_plan_query=None):
     """Recover a certified packed option or a previously excluded dense option.
 
     A visited plane and two frontier planes need three uint64 words
@@ -373,7 +397,7 @@ def capacity_projection(candidate, inventory, capabilities, env, deadline, save_
                                       diagnostics=detail,rank_nodes=topology[1] if topology else None,**common)
         if memory is None or rank is None or rank[0] != proof["reachable_states"]:
             return _schreier_sparse_capacity(native,proof,baseline,inventory,capabilities,env,
-                deadline,save_all_states,topology,preset,detail,outcome)
+                deadline,save_all_states,topology,preset,detail,outcome,native_plan_query)
         if deadline is not None and monotonic() >= deadline:
             return outcome("RETAINED_BASELINE","SCHREIER_PROJECTION_DEADLINE")
         prior={}

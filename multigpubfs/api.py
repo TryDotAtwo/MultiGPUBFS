@@ -1641,7 +1641,7 @@ class BfsSession:
                         self._warm_continuation = None
                 return replace(result, output=public_output) if coordinates is not None else result
 
-            def choose_projection(inventory, capabilities, env, cutoff, *, topology=None):
+            def choose_projection(inventory, capabilities, env, cutoff, *, topology=None,native_plan_query=None):
                 nonlocal graph, coordinates, output, release_publication_reserve
                 from .traversal_coordinates import capacity_projection
 
@@ -1649,7 +1649,7 @@ class BfsSession:
                 diagnostic={"scope":"coordinates","stage":"live_projection"}
                 accepted=capacity_projection(deferred_projection[0], inventory, capabilities, env,
                                        cutoff, save_all_states, topology=topology,
-                                       baseline=graph, preset=preset, diagnostics=diagnostic)
+                                       baseline=graph, preset=preset, diagnostics=diagnostic,native_plan_query=native_plan_query)
                 diagnostic["seconds"]=time.perf_counter()-started_projection
                 structural_attempts.append(diagnostic)
                 if accepted:
@@ -1729,7 +1729,10 @@ class BfsSession:
             if deferred_projection and registry is None:
                 inventory = startup_control(self._live_inventory, native, devices, env)
                 capabilities = _require_memory_backend(native, env, "segmented24")
-                choose_projection(inventory, capabilities, env, selection_deadline)
+                from .packed_projection_admission import native_packed_projection_query
+                planner=native_packed_projection_query(native,capabilities,inventory,env,selection_deadline,
+                    packet_address=self._local_packet_address)
+                choose_projection(inventory, capabilities, env, selection_deadline,native_plan_query=planner)
                 deferred_projection.clear()
             recipe = None
             if registry is not None:

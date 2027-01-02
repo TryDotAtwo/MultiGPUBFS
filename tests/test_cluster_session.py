@@ -1514,7 +1514,8 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
                 ([1, 1, 0, 0, 1, 0, 0, 0, 1], 4093),
                 ([1, 0, 0, 1, 1, 0, 0, 0, 1], 4093)], [1, 0, 0])
 
-            def choose(rows, features, env, cutoff, *, topology):
+            def choose(rows, features, env, cutoff, *, topology,native_plan_query):
+                assert callable(native_plan_query)
                 assert current_thread() is coordinator and len(rows) == 2
                 assert features["segmented_network_agreement_v1"]
                 return graph, tmp_path / "walk"
