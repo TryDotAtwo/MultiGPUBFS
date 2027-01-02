@@ -1,10 +1,11 @@
 """Exact affine labelled-window streaming with parity-augmented suffix proofs."""
+from collections import deque
 from dataclasses import dataclass
 from sys import getsizeof
 
 from .binary_affine_normal_nearest import _apply,_inverse,_metric,compile_binary_normal_nearest
 from .binary_affine_normal_counts import count_binary_normal_words
-from .structural_storage import ProofStorage,ProofUnavailable,optional_proof
+from .structural_storage import ProofStorage,ProofProgress,ProofUnavailable,optional_proof
 
 
 @dataclass(frozen=True)
@@ -42,10 +43,12 @@ def _compile_suffix_oracle(chart,targets,maximum,check):
         check();labels.setdefault((cols,bias),[]).append(label)
         if cols==identity:pure.append(bias)
         else:shared[cols,bias]=True
-    if not any(pure) or len(shared)!=1:return None
-    A,b=next(iter(shared));inv=_inverse(A,check)
-    if inv is None:return None
-    offset_inv=_apply(inv,b)
+    if not any(pure) or not shared:return None
+    inverses=[]
+    for A,b in shared:
+        inv=_inverse(A,check)
+        if inv is None:return None
+        inverses.append((inv,_apply(inv,b)))
     goals={}
     for index,target in targets:
         check()
@@ -54,19 +57,17 @@ def _compile_suffix_oracle(chart,targets,maximum,check):
         mask=sum(x<<i for i,x in enumerate(row[:-1]))
         if mask in goals and goals[mask]!=index:raise ValueError("DUPLICATE_AFFINE_WINDOW_TARGET")
         goals[mask]=index
-    states=[];seen=set();prefix=identity;offset=0;available=frozenset()
-    metrics={};parity_bit=1<<r
-    for h in range(maximum+1):
-        check();available=available|frozenset(_apply(prefix,v) for v in pure)
-        key=prefix,offset,available,h&1
-        # Same inverse transform, union and shared parity: any later
-        # occurrence has fewer translation slots of the same parity.
-        # The deterministic orbit of these macro states then repeats.
-        if key in seen:break
+    states=[];metrics={};parity_bit=1<<r
+    root=(identity,0,frozenset(pure),0)
+    seen={root};pending=deque([(0,root)]);progress=ProofProgress(check)
+    def retain(key):
+        prefix,offset,available,parity=key
         storage.retain(getsizeof(key)+getsizeof(prefix)+getsizeof(available)+
                        sum(getsizeof(x) for x in prefix)+sum(getsizeof(x) for x in available)+
                        len(goals)*(storage.pointer+getsizeof(offset))+6*storage.pointer)
-        seen.add(key)
+    retain(root)
+    while pending:
+        check();h,key=pending.popleft();prefix,offset,available,parity=key
         if available not in metrics:
             plan=_metric(r+1,tuple(sorted(v|parity_bit for v in available)),check)
             if plan is None:return None
@@ -74,7 +75,19 @@ def _compile_suffix_oracle(chart,targets,maximum,check):
             storage.refresh()
         projected=tuple(_apply(prefix,target)^offset for target in goals)
         states.append(_SuffixProfile(h,projected,metrics[available]))
-        offset^=_apply(prefix,offset_inv);prefix=tuple(_apply(prefix,v) for v in inv)
+        if h>=maximum:continue
+        for inv,offset_inv in inverses:
+            check()
+            next_cols=tuple(_apply(prefix,v) for v in inv)
+            next_offset=offset^_apply(prefix,offset_inv)
+            next_available=available|frozenset(_apply(next_cols,v) for v in pure)
+            child=next_cols,next_offset,next_available,parity^1
+            # Any later occurrence of the identical macro state has
+            # fewer translation slots of the same parity. BFS retains
+            # its minimum shared length, even with many shared maps.
+            if child in seen:continue
+            retain(child);seen.add(child);pending.append((h+1,child))
+        progress.advance(len(inverses),len(pending)*len(inverses))
     return _SuffixOracle(r,tuple(states),tuple((cols,b,tuple(ids)) for (cols,b),ids in labels.items()),goals),len(metrics)
 
 
@@ -141,7 +154,7 @@ def compile_binary_normal_window(chart,targets,extra,check,*,output_bounded=Fals
     if type(extra) is not int or extra<0:raise ValueError("BINARY_NORMAL_WINDOW_LENGTH")
     identity=tuple(1<<j for j in range(chart.bits))
     shared={(cols,bias) for cols,bias in zip(chart.columns,chart.biases) if cols!=identity}
-    if len(shared)!=1:return None
+    if not shared:return None
     proof=compile_binary_normal_nearest(chart,targets,check)
     if proof is None:return None
     if proof.result is None:return BinaryAffineNormalWindow(proof,None,{},0)
@@ -162,6 +175,7 @@ def compile_binary_normal_window(chart,targets,extra,check,*,output_bounded=Fals
             facts["commuting_window_lengths"]=[dict(length=d,count=histogram[d]) for d in range(distance,maximum+1)]
             facts["normal_form_count_character_work"]=max(x[2] for x in details)
             facts["normal_form_count_signature_upper"]=max(x[3] for x in details)
+            facts["normal_form_count_macro_states"]=sum(x[4] for x in details)
             facts["normal_form_window_count_status"]="EXACT"
         else:facts["normal_form_window_count_status"]="OPTIONAL_PROOF_DECLINED"
     else:facts["normal_form_window_count_status"]="DEFERRED_OUTPUT_DEADLINE"

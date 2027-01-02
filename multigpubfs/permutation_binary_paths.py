@@ -90,7 +90,11 @@ def compile_binary_hull_path(chart,targets,mode,max_seconds,started,*,extra_step
     priority=None
     if mode in ("nearest","window") and source_graph is not None and check is not None:
         from .binary_affine_normal_nearest import compile_binary_normal_nearest,single_shared_word_bound
-        priority=single_shared_word_bound(chart,source_graph,check)
+        priority=single_shared_word_bound(chart,source_graph,check);group_bound=None
+        if priority is None:
+            from .binary_affine_order import shared_affine_group_bound
+            group_bound=shared_affine_group_bound(chart,check)
+            if group_bound is not None:priority=group_bound["macro_upper"]
         if priority is not None:
             if mode=="nearest":normal=compile_binary_normal_nearest(chart,targets,check)
             else:
@@ -98,6 +102,7 @@ def compile_binary_hull_path(chart,targets,mode,max_seconds,started,*,extra_step
                 normal=compile_binary_normal_window(chart,targets,index(extra_steps),check,output_bounded=output_bounded)
             if normal is not None:
                 normal.facts["normal_form_shared_macro_upper"]=priority
+                if group_bound is not None:normal.facts["normal_form_shared_group"]=group_bound
                 normal.facts["binary_permutation_hull"]=_receipt(chart,normal.backend)
                 return {"_analytic_product":normal}
     _,options,_=_select_analytic_path(chart.graph,mode,max_seconds,started,tune="auto",native_requested=False,

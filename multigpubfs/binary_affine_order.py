@@ -160,3 +160,78 @@ def single_matrix_shared_bound(chart,check):
     period=binary_map_order_multiple((*cols,bias|1<<r),check)
     if period is not None and 2*period<chart.lower_bound:return 2*period
     return None
+
+
+def _insert_rank(rows,value):
+    while value:
+        p=value.bit_length()-1
+        if p not in rows:rows[p]=value;return
+        value^=rows[p]
+
+
+@optional_proof
+def shared_affine_group_bound(chart,check):
+    """Prove an optional macro bound for arbitrary shared affine maps.
+
+    Every augmented group element fixes the common kernel K pointwise,
+    and its displacement maps into H=sum im(A_i-I). Consequently the
+    group embeds in Hom(V/K,H), which bounds acquisition before any
+    exploration. Actual group closure and the actual conjugate catalogue
+    count then give a strictly smaller macro geometry when available.
+    """
+    from collections import deque
+    from .binary_affine_normal_nearest import _inverse
+    from .structural_storage import ProofProgress
+
+    storage=ProofStorage(check);check=storage.check;r=chart.bits;n=r+1
+    identity=tuple(1<<j for j in range(n));pure=[];shared=set()
+    for cols,bias in zip(chart.columns,chart.biases):
+        check()
+        if cols==identity[:-1]:pure.append(bias)
+        else:shared.add((*cols,bias|1<<r))
+    if not any(pure) or not shared:return None
+    image={};cofixed={};inverses=[]
+    for A in shared:
+        check();inv=_inverse(A,check)
+        if inv is None:return None
+        inverses.append(inv);rows={}
+        for j,v in enumerate(A):
+            check();d=v^identity[j];_insert_rank(image,d)
+            while d:
+                bit=d&-d;i=bit.bit_length()-1
+                rows[i]=rows.get(i,0)^(1<<j);d^=bit
+        for v in rows.values():_insert_rank(cofixed,v)
+    exponent=len(image)*len(cofixed);lower=chart.lower_bound
+    # If even the certified group acquisition upper cannot be smaller
+    # than the physical lower bound, defer this sufficient priority
+    # proof. It does not rule out a much smaller actual group.
+    if exponent>=lower.bit_length():return None
+    group_upper=1<<exponent
+    if group_upper>=lower:return None
+    seen={identity};queue=deque([identity]);catalogues=set();progress=ProofProgress(check)
+    def add_catalogue(A):
+        cat=frozenset(_apply(A,v) for v in pure)
+        if cat not in catalogues:
+            storage.retain(getsizeof(cat)+sum(getsizeof(v) for v in cat)+3*storage.pointer)
+            catalogues.add(cat)
+    def bound():
+        # Root catalogue is always included. Extra parity doubles the
+        # nearest macro bound for exact-length suffix tests.
+        e=max(0,len(catalogues)-1)
+        if e>=lower.bit_length():return lower
+        return 2*len(seen)*(1<<e)
+    add_catalogue(identity)
+    while queue:
+        check();A=queue.popleft()
+        for inv in inverses:
+            check();child=tuple(_apply(A,v) for v in inv)
+            if child in seen:continue
+            storage.retain(getsizeof(child)+sum(getsizeof(v) for v in child)+4*storage.pointer)
+            seen.add(child);queue.append(child);add_catalogue(child)
+            if len(seen)>group_upper:raise RuntimeError("BINARY_SHARED_GROUP_BOUND")
+            if bound()>=lower:return None
+        progress.advance(len(inverses),len(queue)*len(inverses))
+    upper=bound()
+    if upper>=lower:return None
+    return dict(macro_upper=upper,group_elements=len(seen),conjugate_catalogues=len(catalogues),
+                image_rank=len(image),cofixed_rank=len(cofixed),group_order_upper=group_upper)

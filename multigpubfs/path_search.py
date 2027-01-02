@@ -1132,13 +1132,16 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
         def normal_probe(check):
             nonlocal matrix_hull,matrix_probed,normal_attempted
             from .binary_matrix_hull import compile_binary_matrix_hull
-            from .binary_affine_order import single_matrix_shared_bound
+            from .binary_affine_order import single_matrix_shared_bound,shared_affine_group_bound
             from .binary_affine_normal_nearest import compile_binary_normal_nearest
             matrix_probed=True
             matrix_hull=compile_binary_matrix_hull(graph,check)
             if matrix_hull is None:return None
-            macro_bound=single_matrix_shared_bound(matrix_hull,check)
-            if macro_bound is None:return None
+            macro_bound=single_matrix_shared_bound(matrix_hull,check);group_bound=None
+            if macro_bound is None:
+                group_bound=shared_affine_group_bound(matrix_hull,check)
+                if group_bound is None:return None
+                macro_bound=group_bound["macro_upper"]
             normal_attempted=True
             indexed=_active_path_targets(graph,targets,direction)
             if mode=="nearest":
@@ -1149,6 +1152,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                                                      output_bounded=output_bounded)
             if witness is not None:
                 witness.facts["normal_form_shared_macro_upper"]=macro_bound
+                if group_bound is not None:witness.facts["normal_form_shared_group"]=group_bound
                 witness.facts["binary_matrix_hull"]=matrix_hull.evidence()
             return witness
     if graph.action_kind=="matrix" and mode=="window" and targets:

@@ -1,4 +1,4 @@
-"""Exact labelled word counts for a single induced shared affine map.
+"""Exact labelled word counts for general invertible shared affine maps.
 
 For h shared labels, root-conjugate the translation alphabet in every
 gap. In the GF(2) group algebra the gap resolvent is (1-z A_j)^-1.
@@ -149,9 +149,9 @@ def _character_plan(gaps,check,require_gain=False):
 def count_binary_normal_words(chart,targets,limit,check,*,require_gain=False):
     """All lengths 0..limit, keeping all original label multiplicities.
 
-    This optional counting proof is not yet a complete streamed path
-    output plan. It supports arbitrary binary affine charts whenever
-    all nontranslation labels have one common induced affine map.
+    For arbitrary shared sequences, the inverse affine transform and
+    multiset of conjugated gap catalogues determine the entire count.
+    At each shared depth combine weights of identical macro states.
     """
     if type(limit) is not int or limit<0:raise ValueError("BINARY_NORMAL_COUNT_LENGTH")
     storage=ProofStorage(check);check=storage.check
@@ -161,27 +161,57 @@ def count_binary_normal_words(chart,targets,limit,check,*,require_gain=False):
         check()
         if cols==identity:pure.append(bias)
         else:shared[cols,bias]+=1
-    if not any(pure) or len(shared)!=1:return None
-    (A,b),aliases=next(iter(shared.items()));inv=_inverse(A,check)
-    if inv is None:return None
-    inv_bias=_apply(inv,b)
+    if not any(pure) or not shared:return None
+    inverses=[]
+    for (A,b),aliases in shared.items():
+        check();inv=_inverse(A,check)
+        if inv is None:return None
+        inverses.append((inv,_apply(inv,b),aliases))
     goals=[]
     for i,target in targets:
+        check()
         try:row=chart.encode(target)
         except ValueError:continue
         goals.append((i,sum(v<<j for j,v in enumerate(row[:-1]))))
-    counts=[0]*(limit+1);prefix=identity;offset=0;gaps=Counter()
-    metrics=[]
+    counts=[0]*(limit+1);metrics=[]
+    root=(identity,0,((tuple(sorted(pure)),1),));current={root:1}
+    progress=ProofProgress(check);structural_rows=0
+    def retain(key,weight):
+        cols,offset,gaps=key
+        storage.retain(getsizeof(key)+getsizeof(cols)+getsizeof(gaps)+getsizeof(weight)+
+                       sum(getsizeof(v) for v in cols)+sum(getsizeof(cat)+getsizeof(n)+
+                       sum(getsizeof(v) for v in cat) for cat,n in gaps)+8*storage.pointer)
+    retain(root,1)
     for h in range(limit+1):
-        check()
-        catalogue=tuple(sorted(_apply(prefix,v) for v in pure));gaps[catalogue]+=1
-        plan=_character_plan(gaps,check,require_gain=require_gain)
-        if plan is None:return None
-        for _,target in goals:
-            residual=_apply(prefix,target)^offset
-            values=plan.counts(residual,limit-h,ProofStorage(check))
-            weight=aliases**h
-            for t,count in enumerate(values):check();counts[h+t]+=weight*count
-        metrics.append((h,plan.rank,plan.character_work,plan.signature_upper))
-        offset^=_apply(prefix,inv_bias);prefix=tuple(_apply(prefix,v) for v in inv)
+        check();following={};max_rank=max_work=max_signature=0
+        for (prefix,offset,gaps),weight in current.items():
+            check();plan=_character_plan(dict(gaps),check,require_gain=require_gain)
+            if plan is None:return None
+            max_rank=max(max_rank,plan.rank);max_work=max(max_work,plan.character_work)
+            max_signature=max(max_signature,plan.signature_upper)
+            structural_rows+=(plan.character_work+plan.signature_upper)*max(1,len(goals))
+            # The optional factored proposal must keep a strict row
+            # advantage over the full finite-state length table.
+            # This is a structural comparison, not a timing bound.
+            if require_gain and structural_rows>=(limit+1)*(1<<r):return None
+            for _,target in goals:
+                residual=_apply(prefix,target)^offset
+                values=plan.counts(residual,limit-h,ProofStorage(check))
+                for t,count in enumerate(values):check();counts[h+t]+=weight*count
+            if h>=limit:continue
+            for inv,inv_bias,aliases in inverses:
+                check()
+                cols=tuple(_apply(prefix,v) for v in inv)
+                bias=offset^_apply(prefix,inv_bias)
+                catalogue=tuple(sorted(_apply(cols,v) for v in pure))
+                multiset=dict(gaps);multiset[catalogue]=multiset.get(catalogue,0)+1
+                child=cols,bias,tuple(sorted(multiset.items()))
+                add=weight*aliases
+                if child not in following:retain(child,add);following[child]=add
+                else:
+                    old=following[child];new=old+add
+                    storage.retain(max(0,getsizeof(new)-getsizeof(old)));following[child]=new
+            progress.advance(len(inverses),len(following)*len(inverses))
+        metrics.append((h,max_rank,max_work,max_signature,len(current)))
+        current=following;storage.refresh()
     return tuple(counts),tuple(metrics)
