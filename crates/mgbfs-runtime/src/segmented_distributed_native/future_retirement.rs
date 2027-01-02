@@ -94,6 +94,7 @@ fn host_headroom() -> Option<u64> {
 enum ProofBuilder {
     PackedPending,
     PackedProduct(crate::future_cover_certificate::packed_product::PackedProduct),
+    PackedStream(crate::future_cover_certificate::packed_stream_span::PackedStreamSpan),
     Common(CoverVerifier),
     Lift(LiftVerifier),
 }
@@ -102,6 +103,7 @@ impl ProofBuilder {
         match self {
             Self::PackedPending=>Some(1),
             Self::PackedProduct(v)=>v.next_earliest_depth(),
+            Self::PackedStream(v)=>v.next_earliest_depth(),
             Self::Common(v) => v.next_earliest_depth(),
             Self::Lift(v) => v.next_earliest_depth(),
         }
@@ -114,7 +116,7 @@ impl ProofBuilder {
         proceed:&impl Fn()->bool)->RootRebaseOutcome{
         match self{
             Self::Common(v)=>v.root_rebase_with(start,true,evidence,proceed),
-            Self::Lift(_)|Self::PackedPending|Self::PackedProduct(_)=>RootRebaseOutcome::Declined,
+            Self::Lift(_)|Self::PackedPending|Self::PackedProduct(_)|Self::PackedStream(_)=>RootRebaseOutcome::Declined,
         }
     }
     fn union_due(&self,depth:u64)->bool{
@@ -135,6 +137,7 @@ impl ProofBuilder {
         match self {
             Self::PackedPending=>None,
             Self::PackedProduct(v)=>v.advance(packed?,proceed).map(|c|(c,false)),
+            Self::PackedStream(v)=>v.advance(packed?,proceed).map(|c|(c,false)),
             Self::Common(v) => v.advance_span_with(proceed).map(|c| (c, false)),
             Self::Lift(v) => {
                 if let Some(c) = v.advance_with(budget, proceed) {
@@ -162,6 +165,9 @@ pub(super) struct FutureHistory {
     union_steps:u64,
     union_declines:u64,
     union_last_declined_budget:Option<usize>,
+    stream_no_gain:bool,
+    stream_attempts:u64,
+    stream_last_declined_budget:Option<usize>,
     image_retired_rows:u64,
     image_retired_extent_bytes:u64,
     image_retired_pages:u64,
@@ -246,7 +252,7 @@ impl FutureHistory {
         let initial_ns = elapsed_ns(started);
         Some(Self {
             proof,packed_program_digest:None,union_active:false,union_payload:0,union_steps:0,union_declines:0,
-            union_last_declined_budget:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
+            union_last_declined_budget:None,stream_no_gain:false,stream_attempts:0,stream_last_declined_budget:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
             cover: None,
             scan,
             host_payload: payload.checked_add(root_bytes)?,
@@ -281,7 +287,7 @@ impl FutureHistory {
             return None;
         }
         Some(Self{proof:ProofBuilder::PackedPending,packed_program_digest:Some(codec.digest.clone()),
-            union_active:false,union_payload:0,union_steps:0,union_declines:0,union_last_declined_budget:None,
+            union_active:false,union_payload:0,union_steps:0,union_declines:0,union_last_declined_budget:None,stream_no_gain:false,stream_attempts:0,stream_last_declined_budget:None,
             image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),cover:None,
             scan:scan_symbol(true)?,host_payload:0,root_seed:None,root_bytes:0,root_attempts:0,
             root_rebases:0,root_evidence_reuses:0,no_image_gain_surjective:false,root_retry:false,
@@ -299,8 +305,8 @@ impl FutureHistory {
             "borrowed_peak_bytes":self.borrowed_peak,"owned_peak_bytes":self.owned_peak,
             "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled,
             "packed_program_digest":self.packed_program_digest,"image_retired_rows":self.image_retired_rows,
-            "model":if matches!(self.proof,ProofBuilder::PackedProduct(_)){if self.union_active{"packed-product-coset-union-v1"}else{"packed-product-coset-v1"}}else if self.union_active{"packed-homogeneous-image-union-v1"}else if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
-            "union_steps":self.union_steps,"union_declines":self.union_declines,"union_payload_bytes":self.union_payload,
+            "model":if matches!(self.proof,ProofBuilder::PackedStream(_)){"packed-stream-homogeneous-span-v1"}else if matches!(self.proof,ProofBuilder::PackedProduct(_)){if self.union_active{"packed-product-coset-union-v1"}else{"packed-product-coset-v1"}}else if self.union_active{"packed-homogeneous-image-union-v1"}else if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
+            "stream_attempts":self.stream_attempts,"stream_no_gain":self.stream_no_gain,"union_steps":self.union_steps,"union_declines":self.union_declines,"union_payload_bytes":self.union_payload,
             "cover_branches":self.cover.as_ref().and_then(|c|c.at_depth(c.earliest_depth())).map(|v|v.len()),
             "cover_generation":self.generation,"cover_earliest_depth":self.cover.as_ref().map(CheckedCover::earliest_depth),
             "cover_shape":self.cover.as_ref().map(CheckedCover::shape),
@@ -829,8 +835,10 @@ impl SegmentedDistributedBfs {
             return Ok(0);
         }
         let Some((available,hard_pressure))=self.private_history_pressure()? else{return Ok(0);};
+        let stream_possible=matches!(history.proof,ProofBuilder::PackedProduct(_))&&!history.stream_no_gain;
         if history.cover.as_ref().is_some_and(|c|c.fixed_span()&&!c.informative())
-            && (!hard_pressure||(history.root_seed.is_none()&&(history.packed_program_digest.is_none()||history.union_active||
+            && (!hard_pressure||(!stream_possible&&history.root_seed.is_none()&&(history.packed_program_digest.is_none()||history.union_active||
+                matches!(history.proof,ProofBuilder::PackedStream(_))||
                 matches!(history.proof,ProofBuilder::PackedProduct(_))&&!history.proof.union_due(self.depth)))){return Ok(0);}
         let host = host_headroom()
             .and_then(|v| v.checked_div(u64::from(self.plan.world)))
@@ -993,6 +1001,42 @@ impl SegmentedDistributedBfs {
             }else if boundary_stop()==0{
                 history.union_last_declined_budget=Some(host_remaining);
                 history.union_declines=history.union_declines.saturating_add(1);
+            }
+        }
+        let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);
+        // A product fixed point can be blind to cross-coordinate module
+        // relations. Purchase a streamed exact span only after the cheap
+        // cover has no unscanned candidate under hard storage pressure.
+        // Keep the old cover unless the new basis strictly contracts.
+        let stream_offer=hard_pressure&&!history.stream_no_gain
+            &&matches!(&history.proof,ProofBuilder::PackedProduct(v) if v.stream_earliest_depth().is_some_and(|d|d<=self.depth))
+            &&history.cover.as_ref().is_some_and(|c|c.fixed_span()&&(!c.informative()
+                ||scans.iter().all(|s|self.segments[s.shard][s.segment].future_scan_generation==history.generation)))
+            &&(!history.proof.union_due(self.depth)||history.union_active||
+                history.union_last_declined_budget.is_some_and(|prior|host_remaining<=prior))
+            &&history.stream_last_declined_budget.map_or(true,|prior|host_remaining>prior);
+        if stream_offer&&boundary_stop()==0{
+            use crate::future_cover_certificate::packed_stream_span::PackedStreamSpan;
+            if let (ProofBuilder::PackedProduct(product),Some(codec))=(&history.proof,self.affine_packed.as_ref()){
+                let n=codec.host.rank_digits.checked_add(1);
+                let payload=n.and_then(|n|proof_payload_bound(n,0)).and_then(|b|b.checked_add(PackedStreamSpan::payload_extra(&codec.host)?));
+                if let Some(payload)=payload.filter(|&b|b<=host_remaining){
+                    let started=std::time::Instant::now();history.stream_attempts=history.stream_attempts.saturating_add(1);
+                    let candidate=PackedStreamSpan::from_product(&codec.host,product).and_then(|mut v|{
+                        if v.next_earliest_depth().is_some_and(|d|d<=self.depth){let c=v.advance(&codec.host,&||boundary_stop()==0)?;Some((v,c))}else{None}
+                    });
+                    history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
+                    if let Some((v,cover))=candidate{
+                        if cover.fixed_span(){history.stream_no_gain=true;}
+                        else{
+                            history.proof=ProofBuilder::PackedStream(v);
+                            history.cover=Some(cover);history.host_payload=payload;
+                            history.union_active=false;history.union_payload=0;history.union_last_declined_budget=None;
+                            history.generation=history.generation.checked_add(1).ok_or("FUTURE_COVER_GENERATION")?;
+                            history.stream_last_declined_budget=None;
+                        }
+                    }else if boundary_stop()==0{history.stream_last_declined_budget=Some(host_remaining);}
+                }else{history.stream_last_declined_budget=Some(host_remaining);}
             }
         }
         let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);

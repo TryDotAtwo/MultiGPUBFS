@@ -63,6 +63,18 @@ impl PackedProduct{
             range_exclusion:false,earliest_depth:level,fixed_span:fixed,images,branch_bounds:None};
         self.values=next;self.level=level;self.fixed=fixed;Some(cover)
     }
+    /// Reuse the exact fixed product as a homogeneous module seed.
+    /// The slice t=1 of this module is exactly the certified coset box.
+    pub(crate) fn stream_earliest_depth(&self)->Option<u64>{if self.fixed{self.level.checked_add(1)}else{None}}
+    pub(crate) fn stream_seed(&self,c:&PackedAffine)->Option<(u64,Vec<Vec<u64>>)> {
+        if !self.fixed||c.digest!=self.digest||c.rank_digits!=self.rank||u64::from(c.prime)!=self.q{return None;}
+        let n=self.rank+1;let mut basis=Vec::new();basis.try_reserve_exact(n).ok()?;
+        let mut affine=Vec::new();affine.try_reserve_exact(n).ok()?;
+        affine.extend(self.values.iter().map(|v|v.base));affine.push(1);basis.push(affine);
+        for(i,v)in self.values.iter().enumerate(){if v.step==self.q{continue;}
+            let mut x=Vec::new();x.try_reserve_exact(n).ok()?;x.resize(n,0);x[i]=v.step;basis.push(x);}
+        Some((self.level,basis))
+    }
     pub(crate) fn next_union_earliest_depth(&self)->Option<u64>{
         if self.fixed&&!self.union_done{self.level.checked_add(1)}else{None}
     }

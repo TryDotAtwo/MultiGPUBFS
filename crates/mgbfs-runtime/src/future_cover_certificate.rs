@@ -4,6 +4,7 @@
 //! verified necessary congruences may reach a detector-retirement kernel.
 
 pub(crate) mod packed_product;
+pub(crate) mod packed_stream_span;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Image {

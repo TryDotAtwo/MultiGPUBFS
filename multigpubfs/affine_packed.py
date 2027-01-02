@@ -509,8 +509,8 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
                 return None
             cost=image.get("cost")
             retired,total=image.get("retired_rows"),image.get("all_time_distinct_rows")
-            if (not isinstance(cost,dict) or cost.get("model") not in ("packed-homogeneous-span-v1","packed-homogeneous-image-union-v1","packed-product-coset-v1","packed-product-coset-union-v1")
-                    or (cost.get("model") in ("packed-product-coset-v1","packed-product-coset-union-v1") and expected.get("schema")!=2)
+            if (not isinstance(cost,dict) or cost.get("model") not in ("packed-homogeneous-span-v1","packed-homogeneous-image-union-v1","packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1")
+                    or (cost.get("model") in ("packed-product-coset-v1","packed-product-coset-union-v1","packed-stream-homogeneous-span-v1") and expected.get("schema")!=2)
                     or cost.get("packed_program_digest")!=expected["program_digest"]
                     or type(retired) is not int or type(total) is not int or not 0<=retired<=total<1<<64
                     or type(cost.get("image_retired_rows")) is not int or cost.get("image_retired_rows")!=retired):
@@ -523,8 +523,10 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
                 if cost["model"]=="packed-product-coset-union-v1" and (cost["union_steps"]!=1 or
                     cost["cover_branches"]>(len(expected_labels) if expected_labels is not None else len(expected["original_generators"]))):
                     return None
+            if cost["model"]=="packed-stream-homogeneous-span-v1" and (type(cost.get("stream_attempts")) is not int or cost["stream_attempts"]<=0):
+                return None
             if retired:
-                if cost["model"]=="packed-product-coset-v1" and (type(cost.get("cover_branches")) is not int or cost["cover_branches"]!=1):
+                if cost["model"] in ("packed-product-coset-v1","packed-stream-homogeneous-span-v1") and (type(cost.get("cover_branches")) is not int or cost["cover_branches"]!=1):
                     return None
                 # A checked nonempty future-image witness must have been
                 # exercised on sealed pages. Age accounting is independent.

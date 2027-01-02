@@ -96,3 +96,9 @@ def test_product_coset_retirement_receipt_requires_compact_single_cover():
     assert execution_evidence(union,p) is not None
     union['segment_memory_by_rank'][0]['future_history']['cost']['cover_branches']=5
     assert execution_evidence(union,p) is None
+    stream=report_for(p)
+    for rank in stream['segment_memory_by_rank']:
+        rank['future_history']['cost'].update(model='packed-stream-homogeneous-span-v1',stream_attempts=1)
+    assert execution_evidence(stream,p) is not None
+    stream['segment_memory_by_rank'][0]['future_history']['cost']['stream_attempts']=0
+    assert execution_evidence(stream,p) is None

@@ -1898,3 +1898,12 @@ branch whose physical bound is at least the proven residue modulus
 requires no repeated range scan; genuine narrower bounds still use the
 same exact range test. This reduces unnecessary reads for sparse union
 covers without changing their membership or admission contracts.
+
+A compact product/union fixed point can be blind to correlations.
+Under hard extent pressure, after the cheap cover no longer offers an
+unscanned page, a streamed homogeneous module span can reuse the fixed
+product seed and detect arbitrary linear correlations modulo the exact
+ring. It borrows the current delta CSR, stores no dense generator
+collection, and replaces the prior cover only after a strict checked
+contraction and fresh scan generation. See
+`research/astra-frontier-retirement/streamed-packed-future-span.md`.
