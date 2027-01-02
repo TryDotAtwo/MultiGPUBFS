@@ -324,6 +324,7 @@ impl SegmentedDistributedBfs {
             }
             None => Ok(None),
         };
+        let packed_history_proof=std::cell::Cell::new(None);
         let config: Result<_> = (|| {
             p.validate(g.map_or(1, |graph| graph.generator_count() as u32))?;
             if let Some(g) = g {
@@ -779,12 +780,20 @@ impl SegmentedDistributedBfs {
                 }
                 p.history_layers = 3;
             }
-            if cold.is_none()
-                && !bitmap_mode
-                && p.history_layers == 3
-                && !graph()?.inverse_closed()?
-            {
-                return Err("SEGMENTED_ROLLING_REQUIRES_INVERSE_CLOSED".into());
+            if cold.is_none() && !bitmap_mode && p.history_layers == 3 {
+                // Revalidate the same proof on this rank before it can
+                // retire a history bank. No coordinator claim is trusted.
+                let reversible=if let Some(codec)=packed {
+                    if std::env::var("MGBFS_SEGMENT_FULL_HISTORY").as_deref()==Ok("1"){
+                        return Err("AFFINE_PACKED_FULL_HISTORY_PLAN_MISMATCH".into());
+                    }
+                    let proof=codec.rolling_history_proof(graph()?)?;
+                    packed_history_proof.set(proof);
+                    proof.is_some()
+                }else{graph()?.inverse_closed()?};
+                if !reversible {
+                    return Err("SEGMENTED_ROLLING_REQUIRES_INVERSE_CLOSED".into());
+                }
             }
             if let Some(c) = cuts {
                 if c.len() != p.world as usize + 1
@@ -1940,6 +1949,7 @@ impl SegmentedDistributedBfs {
                         base.device,
                         base.stream.ptr,
                         save_all_states,
+                        packed_history_proof.get(),
                     )
                 })
                 .transpose()?;

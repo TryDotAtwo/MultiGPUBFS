@@ -367,6 +367,27 @@ impl PackedAffine {
         }
         Ok(bytes as u64)
     }
+    /// The packed state is injective on the invariant represented hull.
+    /// Inverse-labelled affine maps therefore prove each reachable edge
+    /// reversible, even if the original ambient matrix is singular.
+    pub(crate) fn rolling_history_proof(&self, graph:&GraphDefinitionV2)
+        -> mgbfs_core::Result<Option<&'static str>> {
+        use mgbfs_core::graph_definition::GraphAction;
+        // The direct permutation inverse lookup is inexpensive and already
+        // establishes closure on the whole physical state space.
+        let permutation=matches!(&graph.action,GraphAction::Permutation{..});
+        if permutation && graph.inverse_closed()? {return Ok(Some("physical-inverse-closed"));}
+        match super::inverse_history::inverse_closed(&self.coordinates.move_linear,
+            &self.coordinates.move_deltas,self.coordinates.basis.len(),self.coordinates.prime) {
+            Some(true)=>Ok(Some("packed-affine-hull-inverse-closed-v1")),
+            Some(false)=>Ok(None),
+            // Resource/shape uncertainty is not a negative proof. Retain
+            // the original independently valid physical closure route.
+            None if !permutation && graph.inverse_closed()?=>Ok(Some("physical-inverse-closed")),
+            None=>Ok(None),
+        }
+    }
+
     pub(crate) fn output_chunk_rows(&self) -> Result<usize, &'static str> {
         let row_bytes=(self.output_elements as usize).checked_mul(8)
             .filter(|&bytes|bytes!=0).ok_or("AFFINE_PACKED_OUTPUT_RANGE")?;
@@ -712,6 +733,43 @@ mod tests {
             state=graph.successor(&state,0).unwrap();
         }
         assert_eq!(state,graph.start);
+    }
+
+    #[test]
+    fn singular_ambient_but_inverse_closed_packed_hull_has_exact_rolling_layers() {
+        use std::collections::BTreeSet;
+        let mut graph=GraphDefinitionV2{
+            schema:2,name:"singular ambient translation".into(),start:vec![0,0,1],
+            generator_names:vec!["forward".into(),"backward".into()],
+            expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:3,cols:1,generators:vec![
+                MatrixGeneratorV2{matrix:vec![1,0,1,0,0,0,0,0,1],modulo:97},
+                MatrixGeneratorV2{matrix:vec![1,0,-1,0,0,0,0,0,1],modulo:97},
+            ]},
+        };
+        assert!(!graph.inverse_closed().unwrap());
+        let codec=PackedAffine::compile(&graph,"matrix").unwrap();
+        assert_eq!(codec.rolling_history_proof(&graph).unwrap(),Some("packed-affine-hull-inverse-closed-v1"));
+        let reference=graph.exact_layers(97).unwrap();
+        let mut previous=BTreeSet::new();
+        let mut current=BTreeSet::from([codec.seed()]);
+        for expected in reference {
+            assert_eq!(current.iter().map(|k|program_decode(&codec,k)).collect::<BTreeSet<_>>(),
+                expected.into_iter().collect::<BTreeSet<_>>());
+            let mut next=BTreeSet::new();
+            for key in &current {
+                for label in 0..graph.generator_count() {
+                    let child=program_step(&codec,label,key);
+                    if !current.contains(&child)&&!previous.contains(&child){next.insert(child);}
+                }
+            }
+            previous=current;current=next;
+        }
+        assert!(current.is_empty());
+        graph.generator_names.pop();
+        if let GraphAction::Matrix{generators,..}=&mut graph.action{generators.pop();}
+        let directed=PackedAffine::compile(&graph,"matrix").unwrap();
+        assert_eq!(directed.rolling_history_proof(&graph).unwrap(),None);
     }
 
     #[test]

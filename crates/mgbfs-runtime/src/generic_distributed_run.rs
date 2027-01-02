@@ -821,12 +821,14 @@ fn admit(
     }
     let reduced = reduced_segmented_traversal(g, segmented && !path_mode && !sorted);
     let effective_graph = reduced.as_ref().unwrap_or(g);
-    let history_layers = traversal_history_layers(
-        effective_graph,
-        path_mode,
-        full_segment_history,
-        cold_segment_history,
-    )?;
+    let packed_history = if !path_mode && !full_segment_history && !cold_segment_history {
+        packed.as_ref().map(|codec|codec.rolling_history_proof(g)).transpose()?.flatten()
+    } else {None};
+    let history_layers = if packed.is_some() && !path_mode && !full_segment_history && !cold_segment_history {
+        if packed_history.is_some(){3}else{1}
+    } else {
+        traversal_history_layers(effective_graph,path_mode,full_segment_history,cold_segment_history)?
+    };
     let route_generators = effective_graph.generator_count() as u32;
     let mut queue_admission = None;
     let (mut rank_plans, owner_cuts) = if sorted {
@@ -1029,6 +1031,9 @@ fn admit(
     }
     if let Some(packed) = &packed {
         receipt["affine_packed"] = packed.receipt.clone();
+        if let Some(proof)=packed_history {
+            receipt["affine_packed_history_proof"]=proof.into();
+        }
         receipt["affine_packed_storage"] = serde_json::json!({
             "allocation_policy":"live-host-and-native-vram-shared-output-v1",
             "output_chunk_rows":packed.output_chunk_rows().map_err(str::to_owned)?,

@@ -48,6 +48,7 @@ PACKED_DYNAMIC_PROGRAM_ABI = "segmented_affine_packed_dynamic_program_v1"
 PACKED_SHARED_OUTPUT_ABI = "segmented_affine_packed_shared_output_v1"
 PACKED_STORAGE_LEGACY = "live-host-and-native-vram-v1"
 PACKED_STORAGE_SHARED = "live-host-and-native-vram-shared-output-v1"
+_PACKED_ROLLING_PROOFS = frozenset(("physical-inverse-closed", "packed-affine-hull-inverse-closed-v1"))
 PACKED_MAX_PROGRAM_BYTES = "segmented_affine_packed_max_program_bytes"
 PACKED_MAX_KEY_BYTES = "segmented_affine_packed_max_key_bytes"
 PACKED_MAX_RANK_DIGITS = "segmented_affine_packed_max_rank_digits"
@@ -333,6 +334,9 @@ def execution_evidence(report, expected, *, archive=False):
                 or not 0 <= proof["route_launches"] < 1 << 64
                 or archive and proof.get("archive_output") != "gpu-original-i64-v1"):
             return None
+        history=proof.get("rolling_history_proof")
+        if history is not None and (not isinstance(history,str) or history not in _PACKED_ROLLING_PROOFS or rank.get("banks")!=3):
+            return None
         exercised |= proof["route_launches"] > 0
         # Pilot and full BFS have different launch counts. Bind only the
         # validated execution identity; retain counters in the original report.
@@ -341,6 +345,10 @@ def execution_evidence(report, expected, *, archive=False):
             "program_digest", "original_generators", "original_output")}
         if archive:
             identity["archive_output"] = proof["archive_output"]
+        if history is not None:
+            identity["rolling_history_proof"]=history
+        if proofs and identity.get("rolling_history_proof")!=proofs[0].get("rolling_history_proof"):
+            return None
         proofs.append(identity)
     if not exercised and any(type(size) is int and size > 0 for size in report.get("layer_sizes", ())[1:]):
         return None
@@ -360,6 +368,10 @@ def check_admission(admission, expected):
                         or plan.get("elements") != actual["key_bytes"]
                         or plan.get("state_bytes") != 1 or plan.get("resident_state") != resident for plan in plans):
         raise RuntimeError("AFFINE_PACKED_ADMISSION_RESIDENT_LAYOUT_MISMATCH")
+    history=admission.get("affine_packed_history_proof")
+    if history is not None and (not isinstance(history,str) or history not in _PACKED_ROLLING_PROOFS or
+            any(plan.get("history_layers")!=3 for plan in plans)):
+        raise RuntimeError("AFFINE_PACKED_ADMISSION_HISTORY_PROOF_MISMATCH")
     # Native validates at least this generator allocation at launch. Also
     # bind the host admission to the actual sparse descriptor charge, not
     # merely to key width and a receipt identity. Larger reservations are

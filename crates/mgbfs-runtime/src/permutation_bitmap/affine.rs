@@ -12,6 +12,8 @@ mod binary;
 mod layout;
 #[path = "affine_packed.rs"]
 mod packed;
+#[path = "affine_inverse_history.rs"]
+mod inverse_history;
 #[path = "matrix_quadratic.rs"]
 mod quadratic;
 #[path = "matrix_residue_span.rs"]

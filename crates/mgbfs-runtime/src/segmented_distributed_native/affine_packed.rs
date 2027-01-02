@@ -123,6 +123,7 @@ pub(super) struct Device {
     route: Route,
     route_launches: Cell<u64>,
     archive_output: bool,
+    rolling_history_proof: Option<&'static str>,
     functions: Functions,
     _arrays: Vec<Buffer>,
     output: Buffer,
@@ -137,6 +138,7 @@ impl Device {
         device: i32,
         stream: *mut c_void,
         archive_output: bool,
+        rolling_history_proof: Option<&'static str>,
     ) -> Result<Self> {
         let functions = Functions::load().ok_or("AFFINE_PACKED_NATIVE_ABI_MISSING")?;
         fn upload<T: Copy>(
@@ -213,6 +215,7 @@ impl Device {
             route: functions.route,
             route_launches: Cell::new(0),
             archive_output,
+            rolling_history_proof,
             functions,
             _arrays: arrays,
             output,
@@ -335,6 +338,7 @@ impl Device {
             "state_bytes":1,"elements":self.host.key_bytes,"source_elements":self.host.output_elements,
             "original_output":"gpu-original-i64-v1","program_digest":self.host.digest,
             "archive_output":self.archive_output.then_some("gpu-original-i64-v1"),
+            "rolling_history_proof":self.rolling_history_proof,
             "original_generators":self.host.coordinates.move_linear.len(),
             "route_launches":self.route_launches.get()})
     }

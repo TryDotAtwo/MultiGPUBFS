@@ -1059,3 +1059,25 @@ def test_shared_alphabet_is_single_exact_native_buffer():
     assert new["table_entries"]==4 and old["table_entries"]==16
     assert old["native_program_bytes"]-new["native_program_bytes"]==96
     assert new==packed.native_geometry_for_coordinates(g,c,shared_output=True)
+
+
+def test_rolling_history_proof_is_bound_to_actual_rank_banks_and_agreement():
+    _,proof=_proof()
+    evidence="packed-affine-hull-inverse-closed-v1"
+    admission=_admission(proof);admission["affine_packed_history_proof"]=evidence
+    for row in [admission["plan"],*admission["rank_plans"]]:row["history_layers"]=3
+    assert packed.check_admission(admission,proof)
+    admission["rank_plans"][1]["history_layers"]=1
+    with pytest.raises(RuntimeError,match="HISTORY_PROOF_MISMATCH"):
+        packed.check_admission(admission,proof)
+    report=_report(proof)
+    for rank in report["segment_memory_by_rank"]:
+        rank["banks"]=3;rank["affine_packed_execution"]["rolling_history_proof"]=evidence
+    accepted=packed.execution_evidence(report,proof)
+    assert accepted is not None
+    assert all(row["rolling_history_proof"]==evidence for row in accepted["shape"])
+    report["segment_memory_by_rank"][1]["banks"]=1
+    assert packed.execution_evidence(report,proof) is None
+    report["segment_memory_by_rank"][1]["banks"]=3
+    report["segment_memory_by_rank"][1]["affine_packed_execution"]["rolling_history_proof"]="physical-inverse-closed"
+    assert packed.execution_evidence(report,proof) is None
