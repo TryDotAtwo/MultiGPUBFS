@@ -1,0 +1,359 @@
+"""Exact finite product-map BFS with shared multi-valued decision diagrams.
+
+A node denotes a set of suffix tuples at one fixed coordinate level.
+Noninjective images union all colliding suffixes; visited subtraction
+is exact. No commutation or inverse assumption.
+"""
+from collections import defaultdict
+from sys import getsizeof
+from math import prod
+from .structural_storage import ProofUnavailable,ProofProgress
+
+
+class _Diagram:
+    def __init__(self,rows,moves,storage):
+        self.rows=rows;self.moves=moves;self.storage=storage
+        self.width=len(rows);self.check=storage.check
+        self.nodes=[None,None];self.counts=[0,1];self.intern={}
+        self.unions={};self.multiunions={};self.diffs={};self.images={}
+        self.work=0;self.limit=sum(len(m) for a in moves for m in a)
+        # Suffix action interning shares exact equal future map programs.
+        self.actions=[None];self.action_index={};self.label_actions=[]
+        self.image_cache_hits=0;self.apply_calls=0;self.extend=None
+        for move in moves:
+            suffix=0
+            for local in reversed(move):
+                self.check();self.add(len(local))
+                key=local,suffix
+                j=self.action_index.get(key)
+                if j is None:
+                    j=len(self.actions)
+                    storage.retain(getsizeof(key)+getsizeof(j)+4*storage.pointer)
+                    self.action_index[key]=j;self.actions.append(key)
+                suffix=j
+            self.label_actions.append(suffix)
+
+    def add(self,n=1):
+        self.work+=n
+        if self.work>self.limit:
+            if self.extend is not None:
+                more=self.extend(self.work)
+                if more is not None:self.limit=max(self.limit,more)
+            if self.work>self.limit:raise ProofUnavailable("SYMBOLIC_IMAGE_WORK_LEASE")
+
+    def node(self,level,edges):
+        self.check()
+        edges=tuple((v,c) for v,c in edges if c)
+        if not edges:return 0
+        self.add(len(edges))
+        key=level,edges
+        j=self.intern.get(key)
+        if j is not None:return j
+        count=sum(self.counts[c] for _,c in edges)
+        j=len(self.nodes)
+        self.storage.retain(getsizeof(key)+getsizeof(edges)+sum(map(getsizeof,edges))
+                            +getsizeof(count)+getsizeof(j)+5*self.storage.pointer)
+        self.nodes.append(key);self.counts.append(count);self.intern[key]=j
+        return j
+
+    def binary(self,a,b,difference=False):
+        if difference:
+            if not a or a==b:return 0
+            if not b:return a
+            memo=self.diffs;key=a,b
+        else:
+            if not a or a==b:return b
+            if not b:return a
+            memo=self.unions;key=(a,b) if a<b else (b,a)
+        old=memo.get(key)
+        if old is not None:return old
+        self.check();self.add()
+        level,A=self.nodes[a];other,B=self.nodes[b]
+        if level!=other:raise RuntimeError("SYMBOLIC_NODE_LEVEL")
+        i=j=0;edges=[]
+        while i<len(A) or j<len(B):
+            self.check();self.add()
+            if j==len(B) or i<len(A) and A[i][0]<B[j][0]:
+                edges.append(A[i]);i+=1
+            elif i==len(A) or B[j][0]<A[i][0]:
+                if not difference:edges.append(B[j])
+                j+=1
+            else:
+                v,x=A[i];y=B[j][1]
+                edges.append((v,self.binary(x,y,difference)));i+=1;j+=1
+        result=self.node(level,edges)
+        self.storage.retain(getsizeof(key)+3*self.storage.pointer)
+        memo[key]=result
+        return result
+
+    def multiunion(self,nodes):
+        key=tuple(sorted(set(nodes)-{0}))
+        if len(key)<2:return key[0] if key else 0
+        old=self.multiunions.get(key)
+        if old is not None:return old
+        self.check();self.add()
+        level=self.nodes[key[0]][0];by_value=defaultdict(set)
+        for u in key:
+            check_level,edges=self.nodes[u]
+            if check_level!=level:raise RuntimeError("SYMBOLIC_NODE_LEVEL")
+            for v,c in edges:
+                self.check();self.add()
+                if c not in by_value[v]:
+                    self.storage.retain(3*self.storage.pointer)
+                    by_value[v].add(c)
+        result=self.node(level,((v,self.multiunion(c)) for v,c in sorted(by_value.items())))
+        self.storage.retain(getsizeof(key)+3*self.storage.pointer)
+        self.multiunions[key]=result
+        return result
+
+    def image(self,node,action):
+        if node<2:return node
+        key=node,action
+        old=self.images.get(key)
+        if old is not None:self.image_cache_hits+=1;return old
+        self.check();self.add();self.apply_calls+=1
+        level,edges=self.nodes[node];local,suffix=self.actions[action]
+        children=defaultdict(set)
+        for v,c in edges:
+            self.check();self.add()
+            y=local[v];z=self.image(c,suffix)
+            if z not in children[y]:
+                self.storage.retain(3*self.storage.pointer);children[y].add(z)
+        result=self.node(level,((v,self.multiunion(nodes)) for v,nodes in sorted(children.items())))
+        self.storage.retain(getsizeof(key)+3*self.storage.pointer)
+        self.images[key]=result
+        return result
+
+    def root(self):
+        self.limit+=self.width
+        node=1
+        for i in range(self.width-1,-1,-1):node=self.node(i,((0,node),))
+        return node
+
+    def from_states(self,states):
+        # Bottom-up exact trie reduction, one scan of actual rows.
+        current={x:1 for x in states}
+        for level in range(self.width-1,-1,-1):
+            self.check();groups=defaultdict(list)
+            for x,child in current.items():
+                self.check();self.add()
+                prefix=x[:-1]
+                if prefix not in groups:
+                    self.storage.retain(getsizeof(prefix)+getsizeof([])+3*self.storage.pointer)
+                self.storage.retain(self.storage.tuple_bytes(2)+self.storage.pointer)
+                groups[prefix].append((x[-1],child))
+            current={x:self.node(level,sorted(edges)) for x,edges in groups.items()}
+            self.storage.refresh()
+        return current.get((),0)
+
+    def compact(self,layers):
+        check=self.check
+        reachable=set(layers);todo=list(layers)
+        self.storage.fits(len(self.nodes)*(3*self.storage.pointer+getsizeof(1)))
+        for u in todo:
+            check();level,edges=self.nodes[u]
+            self.add(1+len(edges))
+            for _,v in edges:
+                if v>1 and v not in reachable:
+                    reachable.add(v);todo.append(v)
+        # Bottom-up IDs ensure every mapped child already exists.
+        remap={0:0,1:1};nodes=[None,None];counts=[0,1]
+        for u in sorted(reachable):
+            check();level,edges=self.nodes[u]
+            self.add(1+len(edges))
+            key=level,tuple((v,remap[c]) for v,c in edges)
+            self.storage.retain(getsizeof(key)+getsizeof(key[1])+sum(map(getsizeof,key[1]))
+                                +getsizeof(self.counts[u])+4*self.storage.pointer)
+            remap[u]=len(nodes);nodes.append(key);counts.append(self.counts[u])
+        roots=tuple(remap[u] for u in layers)
+        self.nodes=nodes;self.counts=counts
+        return roots
+
+    def iter_states(self,node):
+        stack=[iter(self.nodes[node][1])];prefix=[]
+        while stack:
+            item=next(stack[-1],None)
+            if item is None:
+                stack.pop()
+                if prefix:prefix.pop()
+                continue
+            v,c=item
+            if c==1:yield tuple(prefix+[v])
+            else:
+                prefix.append(v);stack.append(iter(self.nodes[c][1]))
+
+
+
+class _ProjectionFloor:
+    """Resumable cheaper projection, used only on an actual work deficit.
+
+    Distinct projected reachable states witness at least as many
+    full states. The projection's own map reads are deducted. Its
+    speculative acquisition lease is the actual local input geometry,
+    not an assumed graph size or timing.
+    """
+    def __init__(self,rows,moves,storage,lease):
+        self.rows=rows;self.moves=moves;self.storage=storage
+        self.check=storage.check;self.lease=lease;self.reads=0
+        self.unit=len(rows)*len(moves)
+        self.order=sorted(range(len(rows)),key=lambda f:(-len(rows[f]),f))
+        self.k=0;self.gross_floor=0;self.seen=None
+        self.subsets=0;self.max_witnesses=0
+    def _next(self,required):
+        capacity=prod(len(self.rows[f]) for f in self.order[:self.k])
+        while self.k<len(self.rows)-1 and (self.k==0 or capacity*self.unit<required+self.reads):
+            self.k+=1;capacity*=len(self.rows[self.order[self.k-1]])
+        if not self.k or self.k>=len(self.rows) or capacity*self.unit<required+self.reads:return False
+        subset=self.order[:self.k]
+        self.projected=tuple(tuple(m[f] for f in subset) for m in self.moves)
+        root=(0,)*self.k
+        self.seen={root};self.todo=[root];self.parent=self.label=0
+        self.subsets+=1
+        self.storage.retain(getsizeof(root)+getsizeof(self.seen)+getsizeof(self.todo)
+                            +len(self.moves)*self.storage.tuple_bytes(self.k))
+        self.storage.refresh()
+        return True
+    @property
+    def floor(self):return max(0,self.gross_floor-self.reads)
+    def extend(self,required):
+        check=self.check
+        if self.floor>=required:return self.floor
+        while self.reads<self.lease:
+            check()
+            if self.seen is None:
+                if not self._next(required):return None
+            while self.parent<len(self.todo):
+                check()
+                while self.label<len(self.projected):
+                    check()
+                    if self.reads+self.k>self.lease:return None
+                    m=self.projected[self.label];self.label+=1
+                    self.reads+=self.k
+                    y=tuple(t[x] for t,x in zip(m,self.todo[self.parent]))
+                    if y not in self.seen:
+                        self.storage.retain(getsizeof(y)+3*self.storage.pointer)
+                        self.seen.add(y);self.todo.append(y)
+                        self.max_witnesses=max(self.max_witnesses,len(self.seen))
+                    self.gross_floor=max(self.gross_floor,len(self.seen)*self.unit)
+                    if self.floor>=required:return self.floor
+                self.parent+=1;self.label=0
+            # This projection is exhausted. A larger genuine projection
+            # may distinguish more tuples; its earlier cost stays paid.
+            if self.k>=len(self.rows)-1:return None
+            self.k+=1;self.seen=None;self.todo=None;self.projected=None
+            self.storage.refresh()
+        return None
+
+
+class SymbolicJoinedLayers:
+    central_labels=0
+    label_applications=0
+    separator_peak_factors=0
+    separator_peak_domain=0
+    separator_profile_entries=0
+
+    def __init__(self,diagram,layers,facts):
+        self.diagram=diagram;self.layers=layers
+        self.sizes=tuple(diagram.counts[u] for u in layers)
+        self.domain=sum(self.sizes);self.cross_orbit=facts
+        self.profile_distance_upper_bound=len(layers)-1
+        self.profile_count=len(diagram.nodes)-2
+        self.enumerated_states=0
+        self.component_count=len(diagram.rows)
+        self.component_states=sum(map(len,diagram.rows))
+        self.component_applications=diagram.apply_calls
+        self.core_states=self.profile_count
+        self.exponent_transitions=diagram.work
+
+    def layer_sizes(self):return self.sizes
+
+    def iter_layer_states(self,depth):
+        if 0<=depth<len(self.layers):
+            for state in self.diagram.iter_states(self.layers[depth]):
+                yield tuple(v for f,i in enumerate(state) for v in self.diagram.rows[f][i])
+
+
+def compile_symbolic_joined_layers(rows,moves,storage):
+    """Proposal must earn its local input and explicit-frontier geometry.
+
+    No fitted rate or state-count estimate is used. A decline is not
+    a statement about the graph; the ordinary exact backend remains.
+    """
+    try:
+        f=len(rows);g=len(moves);check=storage.check
+        if not f or not g:return None
+        # Recursive exact DAG operations require one stack frame per
+        # local coordinate (binary merge can nest through an image).
+        from sys import getrecursionlimit
+        if 2*f>=getrecursionlimit():return None
+        d=_Diagram(rows,moves,storage)
+        root=(0,)*f
+        # These are actual reachable witnesses, even without exact
+        # local-orbit assumptions. Their count gives a direct-work
+        # floor before the first symbolic image has been built.
+        storage.fits((g+1)*(storage.tuple_bytes(f)+3*storage.pointer))
+        first={root}
+        for move in moves:
+            check();first.add(tuple(m[0] for m in move))
+        floor=len(first)*g*f
+        setup=d.limit+g*f
+        d.limit=setup+floor
+        d.add(g*f)
+        root_node=d.root();setup+=f
+        first.discard(root)
+        front=d.from_states(first) if first else 0
+        visited=d.binary(root_node,front);layers=[root_node]+([front] if front else [])
+        direct=g*f;peak=d.counts[front]
+        del first
+        projection=_ProjectionFloor(rows,moves,storage,setup)
+        def extend(required):
+            value=projection.extend(required-setup)
+            return None if value is None else setup+max(max(floor,direct)-projection.reads,value)
+        d.extend=extend
+        progress=ProofProgress(check)
+        while front:
+            check();explicit=d.counts[front]*g*f
+            direct+=explicit;d.limit=setup+max(max(floor,direct)-projection.reads,projection.floor)
+            images=[]
+            for i,action in enumerate(d.label_actions):
+                check();images.append(d.image(front,action))
+                progress.advance(1,g-i-1)
+            following=d.binary(d.multiunion(images),visited,True)
+            if not following:break
+            visited=d.binary(visited,following);layers.append(following)
+            front=following
+            peak=max(peak,d.counts[front]);storage.refresh()
+        domain=sum(d.counts[u] for u in layers)
+        if domain!=d.counts[visited] or direct!=domain*g*f:
+            raise RuntimeError("SYMBOLIC_LAYER_COUNT")
+        if d.work+projection.reads>=direct:return None
+        d.extend=None
+        facts=dict(method="symbolic_product_frontier",domain=domain,
+                   symbolic_nodes=len(d.nodes)-2,symbolic_action_suffixes=len(d.actions)-1,
+                   symbolic_image_calls=d.apply_calls,symbolic_image_cache_hits=d.image_cache_hits,
+                   symbolic_union_entries=len(d.unions),symbolic_multiunion_entries=len(d.multiunions),
+                   symbolic_difference_entries=len(d.diffs),symbolic_image_entries=len(d.images),
+                   symbolic_projection_reads=projection.reads,symbolic_projection_witnesses=projection.max_witnesses,
+                   symbolic_projection_subsets=projection.subsets,
+                   explicit_map_read_geometry=direct,peak_frontier=peak)
+        # Retain no acquisition caches in the immutable result.
+        d.intern.clear();d.unions.clear();d.multiunions.clear();d.diffs.clear();d.images.clear()
+        d.actions.clear();d.action_index.clear();d.label_actions.clear()
+        storage.refresh()
+        # Every allocated node and edge is an upper bound for work of
+        # the two compacting passes. Do not buy optional compaction
+        # where even this conservative price would consume the gain.
+        if d.work+projection.reads+len(d.nodes)-2<direct:
+            d.limit=direct-projection.reads-1
+            d.add(len(d.nodes)-2)
+            compact_cap=2*sum(1+len(d.nodes[u][1]) for u in range(2,len(d.nodes)))
+            if d.work+projection.reads+compact_cap<direct:
+                try:layers=d.compact(layers)
+                except (ProofUnavailable,MemoryError):pass
+        d.moves=()
+        if d.work+projection.reads>=direct:return None
+        facts.update(symbolic_retained_nodes=len(d.nodes)-2,
+                     accounted_candidate_geometry=d.work+projection.reads)
+        return SymbolicJoinedLayers(d,tuple(layers),facts)
+    except (ProofUnavailable,MemoryError,RecursionError):
+        return None

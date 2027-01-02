@@ -342,7 +342,32 @@ def _separator_profiles(rows,moves,active,cert,storage,*,schedule=None):
     return plan
 
 
-def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_local_orbits=False):
+def compile_commuting_profiles(rows,moves,check,independence=None,*,exact_local_orbits=False):
+    """Try algebraic products, then a general finite product-map frontier."""
+    from time import perf_counter
+    from .structural_storage import ProofUnavailable
+    started=perf_counter()
+    moves=tuple(moves)
+    try:plan=_compile_commuting_profiles(rows,moves,check,independence,
+                                         exact_local_orbits=exact_local_orbits)
+    except (ProofUnavailable,MemoryError):
+        if not exact_local_orbits:raise
+        plan=None
+    if plan is not None or not exact_local_orbits:return plan
+    # Global identity and equal unit-cost maps cannot alter a distance.
+    # The symbolic method is independent of any commutation evidence.
+    storage=ProofStorage(check)
+    identities=tuple(tuple(range(len(r))) for r in rows)
+    effective=tuple(dict.fromkeys(m for m in moves if m!=identities))
+    prior_seconds=perf_counter()-started
+    from .symbolic_joined_layers import compile_symbolic_joined_layers
+    plan=compile_symbolic_joined_layers(rows,effective,storage)
+    if plan is not None:
+        plan.cross_orbit["symbolic_prior_proposal_seconds"]=prior_seconds
+    return plan
+
+
+def _compile_commuting_profiles(rows,moves,check,independence=None, *, exact_local_orbits=False):
     """One exact sparse min-plus interface per distinct private assignment.
 
     A certified central subset can be separated from an arbitrary core.
