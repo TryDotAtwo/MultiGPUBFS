@@ -219,11 +219,11 @@ __global__ void scatter_exact(Action action,uint32_t source,uint32_t shards,uint
   const uint32_t row=i-begins[queue];
   const uint64_t output_row=Compact?i:uint64_t(queue)*capacity+row;
   if constexpr(Packed){
-   if constexpr(std::is_same_v<Action,AffinePackedAction>)output[output_row]=action.inline_record(child,identity[slot]);
+   if constexpr(is_affine_packed_action<Action>)output[output_row]=action.inline_record(child,identity[slot]);
    else output[output_row]=pack_route_state(action,child,identity[slot]);
   }else{
    output[output_row]={identity[slot],begin+child/action.generators,source,child%action.generators,queue%shards,0};
-   if constexpr(std::is_same_v<Action,AffinePackedAction>){
+   if constexpr(is_affine_packed_action<Action>){
     static_assert(std::is_same_v<T,uint8_t>);
     const uint64_t stride=Compact?ends[queue]-begins[queue]:capacity;
     const uint64_t base=Compact?uint64_t(begins[queue])*action.elements+row:
@@ -2919,13 +2919,20 @@ static int affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
    args.parents,args.parent_stride,0,args.count,args.error);
   if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
  }
- const AffinePackedAction action{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error};
- if(args.inline_payload)return launch<uint8_t,false,true,true,Compact>(action,{},0,args.seed,args.hash_bits,
-  args.world,args.source,args.shards,args.queue_capacity,args.parent_begin,args.owner_to_rank,args.owner_cuts,
-  args.records,args.counts,args.error,args.payload,scratch,workspace,stream,0,0);
- return launch<uint8_t,false,false,true,Compact>(action,{},0,args.seed,args.hash_bits,
-  args.world,args.source,args.shards,args.queue_capacity,args.parent_begin,args.owner_to_rank,args.owner_cuts,
-  args.records,args.counts,args.error,args.payload,scratch,workspace,stream,0,0);
+ // The dense/uncertain path retains its original kernel and register
+ // allocation. Both alternatives use the same identity, exact scatter,
+ // scratch geometry and complete original label enumeration.
+ const auto route=[&](auto action){
+  if(args.inline_payload)return launch<uint8_t,false,true,true,Compact>(action,{},0,args.seed,args.hash_bits,
+   args.world,args.source,args.shards,args.queue_capacity,args.parent_begin,args.owner_to_rank,args.owner_cuts,
+   args.records,args.counts,args.error,args.payload,scratch,workspace,stream,0,0);
+  return launch<uint8_t,false,false,true,Compact>(action,{},0,args.seed,args.hash_bits,
+   args.world,args.source,args.shards,args.queue_capacity,args.parent_begin,args.owner_to_rank,args.owner_cuts,
+   args.records,args.counts,args.error,args.payload,scratch,workspace,stream,0,0);
+ };
+ if(mgbfs_affine_packed_overlay_preferred(&p))
+  return route(AffinePackedOverlayAction{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error});
+ return route(AffinePackedAction{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error});
 }
 
 extern "C" int mgbfs_segmented_compact_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,

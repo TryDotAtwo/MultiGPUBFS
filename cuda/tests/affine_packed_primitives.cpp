@@ -81,15 +81,21 @@ static std::vector<uint8_t> step(const MgbfsAffinePackedProgramV1& p,const std::
  check(mgbfs_affine_packed_program_key_is_canonical(&p,soa.data(),stride,row),"source canonical");
  std::vector<uint8_t> output(p.packed_bytes);
  auto cursor=mgbfs_affine_packed_cursor(&p,soa.data(),stride,row,g);
+ const bool sparse=mgbfs_affine_packed_sparse(&p);
+ MgbfsAffinePackedSparseCursor overlay{};
+ if(sparse)overlay=mgbfs_affine_packed_sparse_cursor(&p,soa.data(),stride,row,g);
  for(uint32_t b=0;b<p.packed_bytes;++b){
   const uint8_t byte=mgbfs_affine_packed_transition_byte(&p,soa.data(),stride,row,g,b);
   output[b]=mgbfs_affine_packed_cursor_next(&cursor);
   check(output[b]==byte,"cursor agrees with random-access byte");
+  if(sparse)check(mgbfs_affine_packed_sparse_cursor_next(&overlay)==byte,
+      "sparse overlay equals independently packed byte");
  }
  if(!mgbfs_affine_packed_ideal(&p)){
   check(cursor.next_digit==p.rank,"each digit row evaluated exactly once");
   if(mgbfs_affine_packed_sparse(&p))check(cursor.changed==cursor.end_changed,"every sparse changed row consumed");
  }else for(uint32_t i=cursor.next_digit;i<p.rank;++i)check(mgbfs_affine_packed_digit_width(&p,i)==0,"only unstored zero digits skipped");
+ if(sparse)check(overlay.changed==overlay.end_changed&&!overlay.word&&!overlay.mask,"all nonzero sparse intervals consumed");
  check(cursor.word==0,"canonical stream tail drained");
  check(mgbfs_affine_packed_program_key_is_canonical(&p,output.data(),1,0),"destination canonical");
  return output;
@@ -225,10 +231,10 @@ static void streaming_all_digit_widths(){
  for(uint32_t b=1;b<=32;++b){
   const uint32_t q=uint32_t((uint64_t(1)<<(b-1))+1);
   for(uint32_t rank:{0u,1u,7u,17u,256u}){
-   Program source(q,rank,2,1);
-   for(uint32_t g=0;g<2;++g)for(uint32_t d=0;d<rank;++d){
+   Program source(q,rank,3,1);
+   for(uint32_t g=0;g<3;++g)for(uint32_t d=0;d<rank;++d){
     std::vector<uint32_t> delta(rank,0);
-    const bool changed=!g||d%3==0;
+    const bool changed=!g||(g==1&&d%3==0);
     if(changed)delta[(d+1)%rank]=q-1;
     source.transition(changed?(d+g)%q:0,delta);
    }
@@ -242,14 +248,24 @@ static void streaming_all_digit_widths(){
    }
    check(bool(mgbfs_affine_packed_has_repeated_digits(&p))==(visits>rank),"exact structural stream selector");
    old_rows+=visits;new_rows+=rank;
-   for(uint32_t g=0;g<2;++g){
+   uint64_t total_intersections=0;
+   for(uint32_t g=0;g<3;++g){
     std::vector<uint32_t> z(rank),expected(rank);
     for(uint32_t d=0;d<rank;++d)z[d]=(uint64_t(q-1)*(d+1))%q;
     for(uint32_t d=0;d<rank;++d)
-     expected[d]=(!g||d%3==0)?(uint64_t(z[d])+(d+g)%q+(uint64_t(q-1)*z[(d+1)%rank])%q)%q:z[d];
+     expected[d]=(!g||(g==1&&d%3==0))?(uint64_t(z[d])+(d+g)%q+(uint64_t(q-1)*z[(d+1)%rank])%q)%q:z[d];
     check(step(p,pack(p,z),g)==pack(p,expected),"all widths exact modular sparse stream");
     check(step(sparse.p,pack(p,z),g)==pack(p,expected),"all widths exact changed-row directory");
+    uint64_t intersections=0;
+    for(uint64_t row=sparse.offsets[g];row<sparse.offsets[g+1];++row){
+     const uint64_t bit=uint64_t(sparse.columns[row])*b;
+     intersections+=(bit+b-1)/8-bit/8+1;
+    }
+    total_intersections+=intersections;
    }
+   if(mgbfs_affine_packed_overlay_preferred(&sparse.p))
+    check(total_intersections<uint64_t(rank)*p.generators||!total_intersections,"structural scheduling bound");
+   check(!mgbfs_affine_packed_overlay_preferred(&p),"dense keeps original kernel");
   }
  }
  std::printf("exact row visits on geometry grid: bytewise %llu, streamed %llu\n",
@@ -318,7 +334,27 @@ static void variable_ideal_digits(){
  invalid={0xff,0};check(!mgbfs_affine_packed_program_key_is_canonical(&dense.p,invalid.data(),1,0),"reject noncanonical ordinal");
  std::puts("PASS variable ideal ordinal transition/decode, 1800 keys");
 }
+static void sparse_variable_overlap(){
+ const uint32_t q=UINT32_MAX;
+ const std::vector<uint32_t> mod{1,3,65537,1,q,17,1,257,1};
+ const uint32_t r=uint32_t(mod.size());
+ Program source(q,r,r+1,0);
+ for(uint32_t g=0;g<=r;++g)for(uint32_t d=0;d<r;++d)
+  source.transition(g==d&&mod[d]>1?mod[d]-1:0,std::vector<uint32_t>(r));
+ auto p=source.view();SparseView sparse(p);IdealView ideal(sparse.p,mod);
+ uint64_t random=0x987654321ull;
+ for(uint32_t trial=0;trial<256;++trial){
+  std::vector<uint32_t> z;
+  for(auto m:mod){random=random*6364136223846793005ULL+1;z.push_back(uint32_t(random>>32)%m);}
+  auto key=pack_ideal(mod,z);
+  for(uint32_t g=0;g<=r;++g){
+   auto expected=z;
+   if(g<r&&mod[g]>1)expected[g]=uint32_t((uint64_t(z[g])+mod[g]-1)%mod[g]);
+   check(step(ideal.p,key,g)==pack_ideal(mod,expected),"sparse mixed zero and 32-bit interval crossings");
+  }
+ }
+}
 int main(){
- variable_ideal_digits();streaming_all_digit_widths();shared_output_windows();unitriangular();wide_cycle();dependent_phases(3);dependent_phases(5);odd_byte_crossing();zero_and_wide_prime();
+ sparse_variable_overlap();variable_ideal_digits();streaming_all_digit_widths();shared_output_windows();unitriangular();wide_cycle();dependent_phases(3);dependent_phases(5);odd_byte_crossing();zero_and_wide_prime();
  std::puts("PASS affine packed shared transition/decode vs original matrix/permutation arithmetic");return 0;
 }

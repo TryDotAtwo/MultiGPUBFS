@@ -310,6 +310,82 @@ static MGBFS_AFFINE_PACKED_HD inline uint8_t mgbfs_affine_packed_cursor_next(
  cursor->pending=cursor->pending>=8?cursor->pending-8:0;
  return result;
 }
+/* Sparse byte overlay. Sorted changed digit intervals are disjoint, and
+ * every other bit equals the original canonical parent. Evaluate changed
+ * rows only once; unchanged digit values need not be unpacked/repacked.
+ * A byte fully covered by changed intervals does not read the parent at all.
+ * No materialized child, additional program arrays or hash change. */
+typedef struct MgbfsAffinePackedSparseCursor {
+ const MgbfsAffinePackedProgramV1* program;
+ const uint8_t* input;
+ uint64_t stride,parent,changed,end_changed,word,mask;
+ uint32_t bit,next_byte;
+} MgbfsAffinePackedSparseCursor;
+// Native admission bounds rank<=256 and width<=32; bit offsets <=8192.
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_sparse_next_bit(
+ const MgbfsAffinePackedSparseCursor* c){
+ return c->changed<c->end_changed?
+  uint32_t(mgbfs_affine_packed_bit_offset(c->program,c->program->transition_columns[c->changed])):UINT32_MAX;
+}
+static MGBFS_AFFINE_PACKED_HD inline MgbfsAffinePackedSparseCursor mgbfs_affine_packed_sparse_cursor(
+ const MgbfsAffinePackedProgramV1* p,const uint8_t* input,uint64_t stride,
+ uint64_t parent,uint32_t generator){
+ const uint64_t* directory=mgbfs_affine_packed_offsets(p);
+ MgbfsAffinePackedSparseCursor c={p,input,stride,parent,directory[generator],
+   directory[generator+1],0,0,0,0};
+ c.bit=mgbfs_affine_packed_sparse_next_bit(&c);
+ return c;
+}
+static MGBFS_AFFINE_PACKED_HD inline uint8_t mgbfs_affine_packed_sparse_cursor_next(
+ MgbfsAffinePackedSparseCursor* c){
+ const uint32_t byte=c->next_byte++;
+ const uint32_t start=byte*8,end=start+8;
+ while(c->bit<end){
+  const uint32_t digit=c->program->transition_columns[c->changed];
+  const uint32_t width=mgbfs_affine_packed_digit_width(c->program,digit);
+  if(width){
+   const uint32_t shift=c->bit-start;
+   // At most 7+32 bits; disjoint intervals, all read original parent.
+   c->mask|=((UINT64_C(1)<<width)-1)<<shift;
+   c->word|=uint64_t(mgbfs_affine_packed_transition_row(c->program,c->input,c->stride,
+       c->parent,digit,c->changed))<<shift;
+  }
+  ++c->changed;
+  c->bit=mgbfs_affine_packed_sparse_next_bit(c);
+ }
+ uint32_t valid=255;
+ if(byte+1==c->program->packed_bytes){
+  const uint64_t used=mgbfs_affine_packed_bit_offset(c->program,c->program->rank);
+  valid=(1u<<uint32_t(used>start?used-start:0))-1;
+  // Any trailing zero-width rows have no destination bits or effect.
+  c->changed=c->end_changed;c->bit=UINT32_MAX;
+ }
+ uint32_t mask=uint8_t(c->mask),out=uint8_t(c->word);
+ if(mask!=valid)out|=uint32_t(c->input[uint64_t(byte)*c->stride+c->parent])&~mask;
+ c->word>>=8;c->mask>>=8;
+ return uint8_t(out);
+}
+/* Select an independent kernel for the entire complete-label producer.
+ * The old cursor visits at least ceil(stored_bits / max_digit_width)
+ * digits per label, exactly rank for uniform widths. A changed interval
+ * intersects at most ceil((width + max_start_offset)/8) bytes. Uniform
+ * offsets are multiples of gcd(width,8). The packed-byte width provides a
+ * lower bound on actual stored bits without reading device arrays.
+ * Strict total scheduling-work reduction is structural, not a measured
+ * speed claim. Dense/uncertain programs use the unchanged original kernel. */
+static MGBFS_AFFINE_PACKED_HD inline bool mgbfs_affine_packed_overlay_preferred(
+ const MgbfsAffinePackedProgramV1* p){
+ if(!mgbfs_affine_packed_sparse(p)||p->rank>256)return false;
+ if(!p->transition_rows)return true;
+ const uint32_t width=p->digit_bits;
+ const bool ideal=mgbfs_affine_packed_ideal(p);
+ const uint32_t low=width&(~width+1u);
+ const uint32_t offset=ideal?7:8-(low<8?low:8);
+ const uint32_t max_cover=(width+offset+7)/8;
+ const uint64_t minimum_digits=ideal?
+  ((uint64_t(p->packed_bytes)-1)*8+width)/width:p->rank;
+ return p->transition_rows*max_cover<minimum_digits*p->generators;
+}
 /* A strict savings certificate for row evaluations: a digit is repeated
  * exactly when an internal byte boundary lies inside that digit. The first
  * such boundary exists iff there is an internal byte boundary and 8 is not
