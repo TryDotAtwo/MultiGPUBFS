@@ -1895,15 +1895,22 @@ class _EnumeratedTranslationFactor:
     period: int
 
     @classmethod
-    def compile(cls, positions, seed, modulus, moves, state_limit, check):
+    def compile(cls, positions, seed, modulus, moves, state_limit, check, *, known_count=None, keep_paths=True):
         if state_limit < 1:
             return None
         # Repeating one shift already reaches its exact additive order.
         minimum = max(modulus // gcd(modulus, *shift) for shift, _ in moves)
+        if known_count is not None:
+            if type(known_count) is not int or known_count < minimum:
+                raise ValueError("TRANSLATION_FACTOR_CERTIFIED_COUNT")
+            minimum=known_count
         if minimum > state_limit:
             return None
         table = LocalTable(check, total=minimum)
-        table.storage.fits(minimum*table.storage.tuple_bytes(len(seed)))
+        minimum_bytes=minimum*table.storage.tuple_bytes(len(seed))
+        if known_count is not None and keep_paths:
+            minimum_bytes+=(minimum-1)*table.storage.tuple_bytes(2)
+        table.storage.fits(minimum_bytes)
         distances, parents, layers = {seed: 0}, {}, [(seed,)]
         period = 0
         while True:
@@ -1916,15 +1923,21 @@ class _EnumeratedTranslationFactor:
                     child = _add_modular_shift(state, shift, modulus)
                     if child not in distances:
                         if len(distances) == state_limit:
+                            if known_count==state_limit:
+                                raise RuntimeError("TRANSLATION_FACTOR_CERTIFIED_COUNT")
                             return None
                         distances[child] = depth
-                        parents[child] = state, label
-                        table.add(child, parents[child])
+                        if keep_paths:
+                            parents[child] = state, label
+                            table.add(child, parents[child])
+                        else:table.add(child)
                         following.append(child)
-                    elif period != 1:
+                    elif keep_paths and period != 1:
                         period = gcd(period, depth - distances[child])
             table.advance(distances, len(layers[-1]))
             if not following:
+                if known_count is not None and len(distances)!=known_count:
+                    raise RuntimeError("TRANSLATION_FACTOR_CERTIFIED_COUNT")
                 return cls(positions, seed, modulus, tuple(layers), distances, parents, period)
             layers.append(tuple(following))
 

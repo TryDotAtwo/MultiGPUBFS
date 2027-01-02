@@ -614,6 +614,8 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
                 graph, check=check, _phase_memo=phase_memo), None), False
             yield "cyclic_module_translation", deferred(".cyclic_module_translation",
                 "CyclicModuleTranslationLayers", kwargs=dict(check=check,_phase_memo=phase_memo)), False
+            yield "additive_translation_product", deferred(".additive_translation_product",
+                "AdditiveTranslationProductLayers", kwargs=dict(check=check,_phase_memo=phase_memo,paths=False)), False
             yield "matrix_row_coordinates", deferred(".workload_geometry", "MatrixRowCoordinates",
                 kwargs=dict(check=check, evidence=evidence)), False
             yield "tree_frame", deferred(".tree_frame", "TreeFrame",
@@ -805,6 +807,15 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
     }
     if sampling_timed_out:
         report["terminal_sample_stop"] = "TIME_LIMIT"
+    if backend == "analytic_additive_translation_product":
+        report["additive_translation_product"]={
+            "proof":"forced-minimal-dependency-merge-v1",
+            "factor_orders":[chart.count for chart in orbit.charts],
+            "factor_coordinate_widths":[len(f.seed) for f in orbit.components],
+            "label_factors":[None if move is None else move[0] for move in orbit.moves_by_label],
+            "rank_oracle_calls":orbit.proof_work[0],"rank_oracle_cache_hits":orbit.proof_work[1],
+            "certified_reachable_states":orbit.domain,
+        }
     if backend == "analytic_cyclic_module_translation":
         report["cyclic_module_translation"] = {
             "proof":"direct-sum-image-cardinality-v1",
@@ -912,6 +923,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",
             "analytic_matrix_translation_product": "CERTIFIED_MODULAR_TRANSLATION_PRODUCT",
             "analytic_cyclic_module_translation": "CERTIFIED_CYCLIC_SUBMODULE_DIRECT_SUM",
+            "analytic_additive_translation_product": "CERTIFIED_FINEST_ADDITIVE_DIRECT_SUM",
             "analytic_matrix_block_product": "CERTIFIED_INDEPENDENT_MATRIX_BLOCKS",
             "analytic_root_row_multiset": "CERTIFIED_ROOT_ROW_NORMALIZER",
             "analytic_root_matrix_conjugation": "CERTIFIED_ROOT_COMPATIBLE_MATRIX_CONJUGATION",

@@ -1249,6 +1249,9 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None, sess
                 from .cyclic_module_translation import CyclicModuleTranslationLayers
                 product = CyclicModuleTranslationLayers.compile(graph,check=deadline_check,_phase_memo=phase_memo)
             if product is None:
+                from .additive_translation_product import AdditiveTranslationProductLayers
+                product = AdditiveTranslationProductLayers.compile(graph,check=deadline_check,_phase_memo=phase_memo)
+            if product is None:
                 from .radix_layers import session_radix_layers
 
                 product = session_radix_layers(graph, check, session, deferred_clock=deferred_clock)
