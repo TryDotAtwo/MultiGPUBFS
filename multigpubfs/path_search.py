@@ -1117,7 +1117,7 @@ def _path_options(
 
 
 def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_requested, target_count=None,
-                          targets=None, extra_steps=0, session=None, direction="forward"):
+                          targets=None, extra_steps=0, session=None, direction="forward",output_bounded=False):
     if tune != "auto" or native_requested or mode not in ("nearest", "window"):
         return None, {}, None
     distance_proof = None
@@ -1143,7 +1143,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                 from .fitting_shared_paths import compile_fitting_shared_paths
                 witness=compile_fitting_shared_paths(graph,indexed,checked,
                     extra=None if mode=="nearest" else operator.index(extra_steps),
-                    require_hidden=True,require_private=True)
+                    require_hidden=True,require_private=True,output_bounded=output_bounded)
             if witness is None:
                 if mode=="nearest":
                     witness=compile_commuting_nearest(graph,indexed,checked)
@@ -1155,7 +1155,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                 # never an exclusion of other exact invariant coordinates.
                 witness=compile_fitting_shared_paths(graph,indexed,checked,
                     extra=None if mode=="nearest" else operator.index(extra_steps),
-                    require_hidden=False)
+                    require_hidden=False,output_bounded=output_bounded)
             if witness is not None:
                 options={"_analytic_product":witness}
         except _Stopped:
@@ -1409,7 +1409,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
         witness=proof.nearest(targets, check)
         if witness is None:
             report.update(proof.evidence(),status="UNREACHABLE",distance_backend=proof.backend)
-            if product.backend in counted_windows:
+            if product.backend in counted_windows or product.backend=="analytic_fitting_shared_window":
                 report["exact_window_word_count"]=0
             return
         distance, _, _, _ = witness
@@ -1422,10 +1422,16 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
         _prepare_analytic_path_output(distance, report, writer)
         ids = {target: index for index, target in targets}
         exact_lengths=({row["length"]:row["count"] for row in product.facts["commuting_window_lengths"]}
-                       if product.backend in counted_windows else None)
+                       if (product.backend in counted_windows or
+                           product.backend=="analytic_fitting_shared_window" and product.exact_count is not None)
+                       else None)
         for length in range(distance, report["max_length"] + 1):
             check()
             emitted=0
+            if (product.backend=="analytic_fitting_shared_window" and exact_lengths is not None
+                    and not exact_lengths.get(length)):
+                report["completed_through_length"]=length
+                continue
             if exact_lengths is not None and exact_lengths.get(length):
                 writer.require_space(length)
             for word, terminal in product.candidates(length, check):
@@ -1946,6 +1952,15 @@ def solve(
             report["completed_through_length"] = prefix if prefix >= report["d_min"] else None
     report["counts"] = [{"length": length, "count": count} for length, count in sorted(writer.counts.items())]
     report["path_count"] = writer.total
+    if (report["backend"]=="analytic_fitting_shared_window" and report["status"]=="COMPLETE"
+            and "exact_window_word_count" not in report):
+        # The optional pre-count may have declined, but a complete
+        # verified artifact itself is an exact histogram. Never do this
+        # for a resource-limited prefix.
+        report["shared_window_count_before_output"]=report.get("shared_window_count_status")
+        report["shared_window_count_status"]="EXACT_FROM_COMPLETE_OUTPUT"
+        report["commuting_window_lengths"]=list(report["counts"])
+        report["exact_window_word_count"]=writer.total
     report["elapsed_seconds"] = perf_counter() - started
     # JSON round-trip keeps the immediate result identical to the saved report.
     report = json.loads(json.dumps(report))

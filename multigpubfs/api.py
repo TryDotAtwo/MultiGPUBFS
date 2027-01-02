@@ -3428,6 +3428,7 @@ class BfsSession:
                 extra_steps=extra_steps,
                 native_requested=native_requested, target_count=target_count, session=self,
                 targets=targets if target_count is not None else None, direction=direction,
+                output_bounded=options.get("max_paths") is not None or options.get("max_output_bytes") is not None,
             )
             started = selection_started if deadline is not None else None
             if analytic:

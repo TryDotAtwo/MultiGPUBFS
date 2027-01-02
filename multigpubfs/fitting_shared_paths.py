@@ -238,9 +238,11 @@ class FittingSharedWindow:
     alphabet:object
     targets:tuple
     facts:dict
-    exact_count=None
-    count=None
+    exact_count:int|None=None
     backend="analytic_fitting_shared_window"
+
+    @property
+    def count(self):return self.exact_count
 
     def evidence(self):return dict(self.facts)
 
@@ -275,7 +277,7 @@ class FittingSharedWindow:
 
 @optional_proof
 def compile_fitting_shared_paths(graph,targets,check=None,*,extra=None,require_hidden=True,
-                                 require_private=False):
+                                 require_private=False,output_bounded=False):
     storage=ProofStorage(check);check=storage.check
     model=compile_fitting_maps(graph,check,storage=storage,paths=True,require_hidden=require_hidden,
                                require_private=require_private)
@@ -319,7 +321,7 @@ def compile_fitting_shared_paths(graph,targets,check=None,*,extra=None,require_h
         best,info=_nearest_profiles(alphabet,eligible,storage);facts.update(info)
     proof=FittingSharedNearest(best,facts)
     if extra is None:return proof
-    if best is None:return FittingSharedWindow(proof,None,(),{})
+    if best is None:return FittingSharedWindow(proof,None,(),{"shared_window_count_status":"EXACT"},0)
     maximum=best[0]+extra
     if maximum>I64_MAX:return FittingSharedWindow(proof,None,(),{"shared_window_length_range":False})
     suffix=[];work=0;count=0
@@ -328,6 +330,18 @@ def compile_fitting_shared_paths(graph,targets,check=None,*,extra=None,require_h
         if not p.feasible((0,)*len(alphabet.sizes),maximum,check):continue
         suffix.append((idx,codes,p));work+=p.advances;count+=len(p.rows)
     if not suffix:raise RuntimeError("FITTING_SHARED_WINDOW_NEAREST")
-    return FittingSharedWindow(proof,alphabet,tuple(suffix),
-         dict(shared_window_reverse_profiles=count,shared_window_reverse_advances=work,
-              shared_window_target_count=len(suffix)))
+    window_facts=dict(shared_window_reverse_profiles=count,shared_window_reverse_advances=work,
+                      shared_window_target_count=len(suffix))
+    exact=None
+    # Counting is optional evidence. Under a real output deadline do
+    # not spend time needed by the already certified streaming route.
+    if getattr(check,"remaining_seconds",None) is None:
+        from .shared_schedule_counts import count_shared_window
+        histogram,receipt=count_shared_window(alphabet,tuple(suffix),best[0],maximum,check,
+                                               output_bounded=output_bounded)
+        window_facts.update(receipt)
+        if histogram is not None:
+            exact=sum(n for _,n in histogram)
+            window_facts["commuting_window_lengths"]=[dict(length=d,count=n) for d,n in histogram]
+    else:window_facts["shared_window_count_status"]="DEFERRED_OUTPUT_DEADLINE"
+    return FittingSharedWindow(proof,alphabet,tuple(suffix),window_facts,exact)
