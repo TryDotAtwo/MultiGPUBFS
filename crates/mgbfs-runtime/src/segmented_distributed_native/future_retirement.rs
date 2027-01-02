@@ -93,6 +93,7 @@ fn host_headroom() -> Option<u64> {
 
 enum ProofBuilder {
     PackedPending,
+    PackedProduct(crate::future_cover_certificate::packed_product::PackedProduct),
     Common(CoverVerifier),
     Lift(LiftVerifier),
 }
@@ -100,6 +101,7 @@ impl ProofBuilder {
     fn next_due(&self, depth: u64) -> bool {
         match self {
             Self::PackedPending=>Some(1),
+            Self::PackedProduct(v)=>v.next_earliest_depth(),
             Self::Common(v) => v.next_earliest_depth(),
             Self::Lift(v) => v.next_earliest_depth(),
         }
@@ -112,22 +114,27 @@ impl ProofBuilder {
         proceed:&impl Fn()->bool)->RootRebaseOutcome{
         match self{
             Self::Common(v)=>v.root_rebase_with(start,true,evidence,proceed),
-            Self::Lift(_)|Self::PackedPending=>RootRebaseOutcome::Declined,
+            Self::Lift(_)|Self::PackedPending|Self::PackedProduct(_)=>RootRebaseOutcome::Declined,
         }
     }
     fn union_due(&self,depth:u64)->bool{
-        matches!(self,Self::Common(v) if v.next_union_earliest_depth().is_some_and(|d|d<=depth))
+        match self{
+            Self::Common(v)=>v.next_union_earliest_depth().is_some_and(|d|d<=depth),
+            Self::PackedProduct(v)=>v.next_union_earliest_depth().is_some_and(|d|d<=depth),_=>false,
+        }
     }
-    fn advance_union(&mut self,budget:usize,proceed:&impl Fn()->bool)->Option<(CheckedCover,usize)>{
-        match self{Self::Common(v)=>v.advance_union_with(budget,proceed),_=>None}
+    fn advance_union(&mut self,budget:usize,packed:Option<&crate::permutation_bitmap::PackedAffine>,proceed:&impl Fn()->bool)->Option<(CheckedCover,usize)>{
+        match self{Self::Common(v)=>v.advance_union_with(budget,proceed),Self::PackedProduct(v)=>v.advance_union(packed?,budget,proceed),_=>None}
     }
     fn advance(
         &mut self,
         budget: usize,
+        packed:Option<&crate::permutation_bitmap::PackedAffine>,
         proceed: &impl Fn() -> bool,
     ) -> Option<(CheckedCover, bool)> {
         match self {
             Self::PackedPending=>None,
+            Self::PackedProduct(v)=>v.advance(packed?,proceed).map(|c|(c,false)),
             Self::Common(v) => v.advance_span_with(proceed).map(|c| (c, false)),
             Self::Lift(v) => {
                 if let Some(c) = v.advance_with(budget, proceed) {
@@ -292,7 +299,7 @@ impl FutureHistory {
             "borrowed_peak_bytes":self.borrowed_peak,"owned_peak_bytes":self.owned_peak,
             "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled,
             "packed_program_digest":self.packed_program_digest,"image_retired_rows":self.image_retired_rows,
-            "model":if self.union_active{"packed-homogeneous-image-union-v1"}else if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
+            "model":if matches!(self.proof,ProofBuilder::PackedProduct(_)){if self.union_active{"packed-product-coset-union-v1"}else{"packed-product-coset-v1"}}else if self.union_active{"packed-homogeneous-image-union-v1"}else if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
             "union_steps":self.union_steps,"union_declines":self.union_declines,"union_payload_bytes":self.union_payload,
             "cover_branches":self.cover.as_ref().and_then(|c|c.at_depth(c.earliest_depth())).map(|v|v.len()),
             "cover_generation":self.generation,"cover_earliest_depth":self.cover.as_ref().map(CheckedCover::earliest_depth),
@@ -823,7 +830,8 @@ impl SegmentedDistributedBfs {
         }
         let Some((available,hard_pressure))=self.private_history_pressure()? else{return Ok(0);};
         if history.cover.as_ref().is_some_and(|c|c.fixed_span()&&!c.informative())
-            && (!hard_pressure||(history.root_seed.is_none()&&(history.packed_program_digest.is_none()||history.union_active))){return Ok(0);}
+            && (!hard_pressure||(history.root_seed.is_none()&&(history.packed_program_digest.is_none()||history.union_active||
+                matches!(history.proof,ProofBuilder::PackedProduct(_))&&!history.proof.union_due(self.depth)))){return Ok(0);}
         let host = host_headroom()
             .and_then(|v| v.checked_div(u64::from(self.plan.world)))
             .and_then(|v| usize::try_from(v).ok())
@@ -902,18 +910,29 @@ impl SegmentedDistributedBfs {
             if history.packed_program_digest.as_deref()!=Some(codec.host.digest.as_str()){
                 return Err("FUTURE_PACKED_PROGRAM_IDENTITY".into());
             }
-            let Some(c)=codec.host.coordinates.as_ref() else{return Ok(0);};
-            let rank=c.basis.len();
-            let Some(payload)=rank.checked_add(1).and_then(|n|proof_payload_bound(n,codec.host.route_generators() as usize)) else{return Ok(0);};
-            if payload>host_remaining{return Ok(0);}
             let started=std::time::Instant::now();
-            history.proof_attempts=history.proof_attempts.saturating_add(1);
-            let proof=CoverVerifier::packed_homogeneous(rank,c.prime,&c.move_linear,&c.move_deltas,
-                codec.host.route_labels.as_deref(),&||boundary_stop()==0);
-            history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
-            let Some(proof)=proof else{return Ok(0);};
-            history.proof=ProofBuilder::Common(proof);
-            history.host_payload=payload;
+            if let Some(c)=codec.host.coordinates.as_ref(){
+                let rank=c.basis.len();
+                let Some(payload)=rank.checked_add(1).and_then(|n|proof_payload_bound(n,codec.host.route_generators() as usize)) else{return Ok(0);};
+                if payload>host_remaining{return Ok(0);}
+                history.proof_attempts=history.proof_attempts.saturating_add(1);
+                let proof=CoverVerifier::packed_homogeneous(rank,c.prime,&c.move_linear,&c.move_deltas,
+                    codec.host.route_labels.as_deref(),&||boundary_stop()==0);
+                history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
+                let Some(proof)=proof else{return Ok(0);};
+                history.proof=ProofBuilder::Common(proof);
+                history.host_payload=payload;
+            }else{
+                use crate::future_cover_certificate::packed_product::PackedProduct;
+                let Some(payload)=PackedProduct::payload_bound(&codec.host) else{return Ok(0);};
+                if payload>host_remaining{return Ok(0);}
+                history.proof_attempts=history.proof_attempts.saturating_add(1);
+                let proof=PackedProduct::new(&codec.host,host_remaining);
+                history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(started));
+                let Some(proof)=proof else{return Ok(0);};
+                history.proof=ProofBuilder::PackedProduct(proof);
+                history.host_payload=payload;
+            }
         }
         let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);
         // One new structural step per pressured committed boundary;
@@ -925,7 +944,7 @@ impl SegmentedDistributedBfs {
             history.proof_attempts = history.proof_attempts.saturating_add(1);
             let proposal = history
                 .proof
-                .advance(host_remaining, &|| boundary_stop() == 0);
+                .advance(host_remaining, self.affine_packed.as_ref().map(|c|&c.host), &|| boundary_stop() == 0);
             history.proof_ns = history.proof_ns.saturating_add(elapsed_ns(start));
             if let Some((c, changed_builder)) = proposal {
                 // A proved fixed span equals the previous exact span.
@@ -957,16 +976,17 @@ impl SegmentedDistributedBfs {
             &&boundary_stop()==0{
             let began=std::time::Instant::now();
             history.proof_attempts=history.proof_attempts.saturating_add(1);
-            let proposal=history.proof.advance_union(host_remaining,&||boundary_stop()==0);
+            let proposal=history.proof.advance_union(host_remaining,self.affine_packed.as_ref().map(|c|&c.host),&||boundary_stop()==0);
             history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(began));
             if let Some((cover,charge))=proposal{
+                let first_union=!history.union_active;
                 history.union_active=true;
                 history.union_steps=history.union_steps.saturating_add(1);
                 history.host_payload=history.host_payload.checked_sub(history.union_payload)
                     .and_then(|v|v.checked_add(charge)).ok_or("FUTURE_UNION_HOST_PAYLOAD")?;
                 history.union_payload=charge;
                 history.union_last_declined_budget=None;
-                if !cover.fixed_span(){
+                if first_union||!cover.fixed_span(){
                     history.generation=history.generation.checked_add(1).ok_or("FUTURE_COVER_GENERATION")?;
                 }
                 history.cover=Some(cover);

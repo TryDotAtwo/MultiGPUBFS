@@ -423,6 +423,19 @@ impl PackedAffine {
         if labels.len()!=coordinates.move_linear.len() {out.route_labels=Some(labels);}
         Ok(out)
     }
+    /// Exact homogeneous delta CSR row of a verified worker program.
+    /// Missing sparse rows are identity rows, i.e. zero delta.
+    pub(crate) fn delta_row(&self,g:usize,i:usize)->(u32,&[u32],&[u32]){
+        let (a,offset,col)=if self.sparse_rows{
+            let lo=self.transition_offsets[g] as usize;let hi=self.transition_offsets[g+1] as usize;
+            match self.transition_columns[lo..hi].binary_search(&(i as u32)){
+                Ok(at)=>(lo+at,self.route_generators() as usize+1,self.transition_bias.len()),
+                Err(_)=>return (0,&[],&[]),
+            }
+        }else{(g*self.rank_digits+i,0,0)};
+        let lo=self.transition_offsets[offset+a] as usize;let hi=self.transition_offsets[offset+a+1] as usize;
+        (self.transition_bias[a],&self.transition_columns[col+lo..col+hi],&self.transition_coefficients[lo..hi])
+    }
     pub(crate) fn route_generators(&self)->u32 {
         self.route_labels.as_ref().map_or(self.original_generator_count,Vec::len) as u32
     }

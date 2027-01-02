@@ -3,6 +3,8 @@
 //! must have a checked factorization through a target basis. Only the
 //! verified necessary congruences may reach a detector-retirement kernel.
 
+pub(crate) mod packed_product;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Image {
     /// Column vectors spanning a module over the physical residue ring.

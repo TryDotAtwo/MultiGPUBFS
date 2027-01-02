@@ -1884,3 +1884,11 @@ acyclic nilpotence over the exact residue ring and explicit inverse
 pairs. Only a finite bound for every active route allows the existing
 age-based exact reclamation path. Unknown/declined bounds preserve full
 history. See `research/astra-frontier-retirement/sparse-return-operator-certificates.md`.
+
+Compact rooted sparse coordinates also support noninvertible future
+history through exact modular product-coset covers of all active
+labelled suffixes. A fixed common cover that cannot clear a sealed page
+may be refined to an independently checked disjunction of label product
+images under hard extent pressure. The fixed union has a fresh scan
+generation. Blind/unknown covers retain exact full history. See
+`research/astra-frontier-retirement/sparse-product-future-cosets.md`.

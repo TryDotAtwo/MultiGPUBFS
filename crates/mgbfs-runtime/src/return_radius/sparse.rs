@@ -9,15 +9,7 @@ use std::collections::hash_map::DefaultHasher;
 struct Delta<'a>{bias:u32,columns:&'a [u32],values:&'a [u32]}
 impl Delta<'_>{fn changed(&self)->bool{self.bias!=0||!self.values.is_empty()}}
 fn row(c:&PackedAffine,g:usize,i:usize)->Delta<'_>{
-    let (a,offset,col)=if c.sparse_rows{
-        let lo=c.transition_offsets[g] as usize;let hi=c.transition_offsets[g+1] as usize;
-        match c.transition_columns[lo..hi].binary_search(&(i as u32)){
-            Ok(at)=>(lo+at,c.route_generators() as usize+1,c.transition_bias.len()),
-            Err(_)=>return Delta{bias:0,columns:&[],values:&[]},
-        }
-    }else{(g*c.rank_digits+i,0,0)};
-    let lo=c.transition_offsets[offset+a] as usize;let hi=c.transition_offsets[offset+a+1] as usize;
-    Delta{bias:c.transition_bias[a],columns:&c.transition_columns[col+lo..col+hi],values:&c.transition_coefficients[lo..hi]}
+    let (bias,columns,values)=c.delta_row(g,i);Delta{bias,columns,values}
 }
 fn add(v:&mut u64,a:u64,b:u64,q:u64){*v=(*v+a*b)%q;}
 fn add_row(dst:&mut [u64],d:Delta<'_>,scale:u64,q:u64){

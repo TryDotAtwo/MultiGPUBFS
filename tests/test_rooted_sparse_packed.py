@@ -66,3 +66,33 @@ def test_sparse_return_receipt_exact_label_coverage():
     assert execution_evidence(report,p) is None
     c['per_distinct_label_bounds']=[1]*4;c['packed_program_digest']='a'*64
     assert execution_evidence(report,p) is None
+
+
+def test_product_coset_retirement_receipt_requires_compact_single_cover():
+    from test_affine_packed import _report, _proof
+    from multigpubfs.affine_packed import execution_evidence
+    p=compile_rooted_sparse_certificate(translation_box(4))
+    def report_for(p):
+        report=_report(p)
+        for rank in report['segment_memory_by_rank']:
+            rank['banks']=1
+            rank['future_history']=dict(retired_rows=7,all_time_distinct_rows=20,retired_rows_all_methods=7,
+                route_labels=None,cost=dict(model='packed-product-coset-v1',packed_program_digest=p['program_digest'],
+                image_retired_rows=7,image_retired_pages=2,completed_pages=3,cover_generation=2,
+                cover_earliest_depth=1,cover_shape=[p['rank_digits']+1,1,p['prime']],cover_informative=True,cover_branches=1))
+        return report
+    report=report_for(p)
+    assert execution_evidence(report,p) is not None
+    report['segment_memory_by_rank'][0]['future_history']['cost']['cover_branches']=2
+    assert execution_evidence(report,p) is None
+    report=report_for(p);report['segment_memory_by_rank'][0]['future_history']['cost']['packed_program_digest']='x'*64
+    assert execution_evidence(report,p) is None
+    _,old=_proof()
+    assert execution_evidence(report_for(old),old) is None
+    union=report_for(p)
+    for rank in union['segment_memory_by_rank']:
+        rank['future_history']['cost'].update(model='packed-product-coset-union-v1',union_steps=1,
+             cover_branches=4,union_payload_bytes=1234)
+    assert execution_evidence(union,p) is not None
+    union['segment_memory_by_rank'][0]['future_history']['cost']['cover_branches']=5
+    assert execution_evidence(union,p) is None

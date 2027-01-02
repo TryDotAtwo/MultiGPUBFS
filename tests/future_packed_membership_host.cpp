@@ -54,5 +54,22 @@ int main(){
    }
    assert(mgbfs_future_packed_member(cover,input.data(),stride,stride)==MgbfsFutureMembership::Invalid);
  }
+ // Actual product-coset wire with a proper divisor of the modulus,
+ // including a disjunction of independently certified branches.
+ for(uint32_t q:{4u,6u,12u,514u,1024u}){
+   const uint32_t rank=2,bits=mgbfs_affine_packed_digit_bits(q),bytes=mgbfs_affine_packed_key_bytes(rank,bits);
+   for(uint32_t d:{2u,q}){
+     const uint32_t choices[5]={0,1,d-1,d%q,q-1},stride=25;
+     std::vector<uint8_t> input(bytes*stride,0);
+     MgbfsFutureBranch branches[2]={{q,0,1},{q,1,1}};
+     MgbfsFutureConstraint constraints[2]={{d,0,2},{d,2,1}};
+     MgbfsFutureTerm terms[3]={{0,0,1},{rank,0,d-1},{1,0,1}};
+     MgbfsFutureCoverV3 cover{q,rank+1,1,2,2,3,branches,constraints,terms};
+     auto set=[&](uint32_t row,uint32_t digit,uint32_t v){for(uint32_t i=0;i<bits;++i){uint64_t at=uint64_t(digit)*bits+i;input[(at/8)*stride+row]|=uint8_t(((v>>i)&1u)<<(at%8));}};
+     for(uint32_t a=0;a<5;++a)for(uint32_t b=0;b<5;++b){uint32_t row=a*5+b;set(row,0,choices[a]);set(row,1,choices[b]);
+       bool inside=choices[a]%d==1||choices[b]%d==0;
+       assert(mgbfs_future_packed_member(cover,input.data(),stride,row)==(inside?MgbfsFutureMembership::Member:MgbfsFutureMembership::Excluded));}
+   }
+ }
  std::cout<<"packed homogeneous membership exact on all test rings\n";
 }
