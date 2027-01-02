@@ -1182,8 +1182,11 @@ def test_packed_future_image_is_independent_of_declined_return_radius():
                 image_retired_pages=2,completed_pages=3,cover_generation=2,cover_earliest_depth=1,
                 cover_shape=[proof["rank_digits"]+1,1,proof["prime"]],cover_informative=True))
     assert packed.execution_evidence(report,proof)
+    for rank in report["segment_memory_by_rank"]:
+        rank["future_history"]["cost"].update(model="packed-homogeneous-image-union-v1",union_steps=2,cover_branches=3,union_payload_bytes=123)
+    assert packed.execution_evidence(report,proof)
     original=deepcopy(report)
-    for field,value in (("packed_program_digest","x"*64),("cover_shape",[1,1,2]),("cover_generation",0),
+    for field,value in (("union_steps",0),("cover_branches",0),("union_payload_bytes",0),("packed_program_digest","x"*64),("cover_shape",[1,1,2]),("cover_generation",0),
                         ("image_retired_pages",4),("image_retired_rows",6),("cover_informative",False)):
         report=deepcopy(original)
         report["segment_memory_by_rank"][0]["future_history"]["cost"][field]=value

@@ -404,11 +404,16 @@ def execution_evidence(report, expected, *, archive=False, reduced=None):
                 return None
             cost=image.get("cost")
             retired,total=image.get("retired_rows"),image.get("all_time_distinct_rows")
-            if (not isinstance(cost,dict) or cost.get("model")!="packed-homogeneous-span-v1"
+            if (not isinstance(cost,dict) or cost.get("model") not in ("packed-homogeneous-span-v1","packed-homogeneous-image-union-v1")
                     or cost.get("packed_program_digest")!=expected["program_digest"]
                     or type(retired) is not int or type(total) is not int or not 0<=retired<=total<1<<64
                     or type(cost.get("image_retired_rows")) is not int or cost.get("image_retired_rows")!=retired):
                 return None
+            if cost["model"]=="packed-homogeneous-image-union-v1":
+                if (type(cost.get("union_steps")) is not int or cost["union_steps"]<=0
+                        or type(cost.get("cover_branches")) is not int or cost["cover_branches"]<=0
+                        or type(cost.get("union_payload_bytes")) is not int or cost["union_payload_bytes"]<=0):
+                    return None
             if retired:
                 # A checked nonempty future-image witness must have been
                 # exercised on sealed pages. Age accounting is independent.

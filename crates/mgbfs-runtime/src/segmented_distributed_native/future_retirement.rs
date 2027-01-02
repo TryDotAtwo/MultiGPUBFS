@@ -115,6 +115,12 @@ impl ProofBuilder {
             Self::Lift(_)|Self::PackedPending=>RootRebaseOutcome::Declined,
         }
     }
+    fn union_due(&self,depth:u64)->bool{
+        matches!(self,Self::Common(v) if v.next_union_earliest_depth().is_some_and(|d|d<=depth))
+    }
+    fn advance_union(&mut self,budget:usize,proceed:&impl Fn()->bool)->Option<(CheckedCover,usize)>{
+        match self{Self::Common(v)=>v.advance_union_with(budget,proceed),_=>None}
+    }
     fn advance(
         &mut self,
         budget: usize,
@@ -144,6 +150,11 @@ impl ProofBuilder {
 pub(super) struct FutureHistory {
     proof: ProofBuilder,
     packed_program_digest:Option<String>,
+    union_active:bool,
+    union_payload:usize,
+    union_steps:u64,
+    union_declines:u64,
+    union_last_declined_budget:Option<usize>,
     image_retired_rows:u64,
     image_retired_extent_bytes:u64,
     image_retired_pages:u64,
@@ -227,7 +238,8 @@ impl FutureHistory {
         let root_bytes=if root_seed.is_some(){root_bytes}else{0};
         let initial_ns = elapsed_ns(started);
         Some(Self {
-            proof,packed_program_digest:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
+            proof,packed_program_digest:None,union_active:false,union_payload:0,union_steps:0,union_declines:0,
+            union_last_declined_budget:None,image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),
             cover: None,
             scan,
             host_payload: payload.checked_add(root_bytes)?,
@@ -262,6 +274,7 @@ impl FutureHistory {
             return None;
         }
         Some(Self{proof:ProofBuilder::PackedPending,packed_program_digest:Some(codec.digest.clone()),
+            union_active:false,union_payload:0,union_steps:0,union_declines:0,union_last_declined_budget:None,
             image_retired_rows:0,image_retired_extent_bytes:0,image_retired_pages:0,batch:Default::default(),cover:None,
             scan:scan_symbol(true)?,host_payload:0,root_seed:None,root_bytes:0,root_attempts:0,
             root_rebases:0,root_evidence_reuses:0,no_image_gain_surjective:false,root_retry:false,
@@ -279,7 +292,9 @@ impl FutureHistory {
             "borrowed_peak_bytes":self.borrowed_peak,"owned_peak_bytes":self.owned_peak,
             "last_scratch_source":self.scratch_source,"receipt_disabled":self.disabled,
             "packed_program_digest":self.packed_program_digest,"image_retired_rows":self.image_retired_rows,
-            "model":if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
+            "model":if self.union_active{"packed-homogeneous-image-union-v1"}else if self.packed_program_digest.is_some(){"packed-homogeneous-span-v1"}else{"physical-cover-v3"},
+            "union_steps":self.union_steps,"union_declines":self.union_declines,"union_payload_bytes":self.union_payload,
+            "cover_branches":self.cover.as_ref().and_then(|c|c.at_depth(c.earliest_depth())).map(|v|v.len()),
             "cover_generation":self.generation,"cover_earliest_depth":self.cover.as_ref().map(CheckedCover::earliest_depth),
             "cover_shape":self.cover.as_ref().map(CheckedCover::shape),
             "cover_informative":self.cover.as_ref().map(CheckedCover::informative),
@@ -808,7 +823,7 @@ impl SegmentedDistributedBfs {
         }
         let Some((available,hard_pressure))=self.private_history_pressure()? else{return Ok(0);};
         if history.cover.as_ref().is_some_and(|c|c.fixed_span()&&!c.informative())
-            && (!hard_pressure||history.root_seed.is_none()){return Ok(0);}
+            && (!hard_pressure||(history.root_seed.is_none()&&(history.packed_program_digest.is_none()||history.union_active))){return Ok(0);}
         let host = host_headroom()
             .and_then(|v| v.checked_div(u64::from(self.plan.world)))
             .and_then(|v| usize::try_from(v).ok())
@@ -903,7 +918,7 @@ impl SegmentedDistributedBfs {
         let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);
         // One new structural step per pressured committed boundary;
         // a fixed module is reused, not repeatedly recomputed.
-        if !history.cover.as_ref().is_some_and(CheckedCover::fixed_span)
+        if !history.union_active && !history.cover.as_ref().is_some_and(CheckedCover::fixed_span)
             && history.proof.next_due(self.depth)
         {
             let start = std::time::Instant::now();
@@ -922,10 +937,45 @@ impl SegmentedDistributedBfs {
                         .ok_or("FUTURE_COVER_GENERATION")?;
                 }
                 history.cover = Some(c);
+                history.union_last_declined_budget=None;
             } else {
                 history.proof_declines = history.proof_declines.saturating_add(1);
             }
         }
+        // When the exact common span is no longer useful, try the
+        // strictly more expressive label-separated union. Its additional
+        // antichain/receipt storage is separately bounded; the existing
+        // base payload already reserves one candidate factorization.
+        // Never replace a successful union by a weaker common span.
+        let start_union=hard_pressure&&history.packed_program_digest.is_some()&&!history.union_active
+            &&history.cover.as_ref().is_some_and(|c|c.fixed_span()&&(!c.informative()
+                || scans.iter().all(|s|self.segments[s.shard][s.segment].future_scan_generation==history.generation)));
+        let advance_union=hard_pressure&&history.union_active
+            &&!history.cover.as_ref().is_some_and(CheckedCover::fixed_span);
+        if (start_union||advance_union)&&history.proof.union_due(self.depth)
+            &&history.union_last_declined_budget.map_or(true,|prior|host_remaining>prior)
+            &&boundary_stop()==0{
+            let began=std::time::Instant::now();
+            history.proof_attempts=history.proof_attempts.saturating_add(1);
+            let proposal=history.proof.advance_union(host_remaining,&||boundary_stop()==0);
+            history.proof_ns=history.proof_ns.saturating_add(elapsed_ns(began));
+            if let Some((cover,charge))=proposal{
+                history.union_active=true;
+                history.union_steps=history.union_steps.saturating_add(1);
+                history.host_payload=history.host_payload.checked_sub(history.union_payload)
+                    .and_then(|v|v.checked_add(charge)).ok_or("FUTURE_UNION_HOST_PAYLOAD")?;
+                history.union_payload=charge;
+                history.union_last_declined_budget=None;
+                if !cover.fixed_span(){
+                    history.generation=history.generation.checked_add(1).ok_or("FUTURE_COVER_GENERATION")?;
+                }
+                history.cover=Some(cover);
+            }else if boundary_stop()==0{
+                history.union_last_declined_budget=Some(host_remaining);
+                history.union_declines=history.union_declines.saturating_add(1);
+            }
+        }
+        let host_remaining=host.saturating_sub(history.host_payload).saturating_sub(lease_bytes).saturating_sub(scan_bytes);
         // If the ambient fixed image is blind (or every sealed page
         // has already been checked against it), its next step has zero
         // value. At hard pressure the root-reachable span is a new
@@ -1239,7 +1289,8 @@ impl SegmentedDistributedBfs {
             history.image_retired_pages=history.image_retired_pages.checked_add(pages).ok_or("FUTURE_RETIRE_EXTENT_COUNT")?;
         }
         history.root_retry=hard_pressure&&no_reclaim&&processed!=0
-            &&cover.fixed_span()&&history.root_seed.is_some();
+            &&cover.fixed_span()&&(history.root_seed.is_some()
+                || (history.packed_program_digest.is_some()&&!history.union_active));
         history.catchup = hard_pressure;
         Ok(0)
     }

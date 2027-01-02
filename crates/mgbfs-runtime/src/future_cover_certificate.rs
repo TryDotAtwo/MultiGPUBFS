@@ -108,6 +108,8 @@ pub(crate) struct CoverVerifier {
     offset: u64,
     level: u64,
     exact_span_chain: bool,
+    exact_union_chain: bool,
+    exact_span_fixed: bool,
     // Operators and source bases are fixed by the checked induction,
     // not supplied again by a later proposal.
     moves: Vec<Vec<u64>>,
@@ -184,7 +186,7 @@ impl CoverVerifier {
             range_exclusion,
             offset,
             level: 0,
-            exact_span_chain: true,
+            exact_span_chain: true,exact_union_chain:false,exact_span_fixed:false,
             moves: operators
                 .iter()
                 .map(|(_, a)| a.iter().map(|&v| residue(v, q)).collect())
@@ -233,7 +235,7 @@ impl CoverVerifier {
         }
         let columns=(0..n).map(|i|(0..n).map(|j|u64::from(i==j)).collect()).collect();
         Some(Self{rows:n,cols:1,q:u64::from(modulus),physical_bound:u64::from(modulus),
-            range_exclusion:false,offset:0,level:0,exact_span_chain:true,moves,
+            range_exclusion:false,offset:0,level:0,exact_span_chain:true,exact_union_chain:false,exact_span_fixed:false,moves,
             bases:vec![Image{columns,constraints:vec![]}]})
     }
 
@@ -298,8 +300,11 @@ impl CoverVerifier {
         Some(())
     }
     fn commit(&mut self, target: Vec<Image>, fixed_span: bool) -> Option<CheckedCover> {
-        let earliest_depth = self.level.checked_add(self.offset)?.max(1);
-        let level = self.level.checked_add(1)?;
+        self.commit_at(target,fixed_span,self.level)
+    }
+    fn commit_at(&mut self,target:Vec<Image>,fixed_span:bool,source_level:u64)->Option<CheckedCover>{
+        let earliest_depth = source_level.checked_add(self.offset)?.max(1);
+        let level = source_level.checked_add(1)?;
         // Only columns are needed in the next verification. Preserve
         // congruences in the independently checked immutable receipt.
         self.bases = target
@@ -330,6 +335,7 @@ impl CoverVerifier {
         target: Vec<Image>,
         inclusions: &[Vec<Inclusion>],
     ) -> Option<CheckedCover> {
+        if self.exact_union_chain{return None;}
         self.check_images(&target)?;
         if inclusions.len() != self.bases.len() {
             return None;
@@ -689,6 +695,7 @@ impl CoverVerifier{
         if self.offset!=0||self.q==1||start.len()!=self.rows.saturating_mul(self.cols){
             return Declined;
         }
+        if self.exact_union_chain{return RootRebaseOutcome::Declined;}
         let n=self.rows;let q=self.q;
         let build=||->Option<Option<Image>>{
             let owned;
@@ -737,6 +744,7 @@ impl CoverVerifier{
                 // and remain permanently safe, regardless of envelope.
                 self.level=0;
                 self.exact_span_chain=true;
+                self.exact_span_fixed=false;
                 match self.commit(vec![image],false){
                     Some(c)=>Ready(c),None=>Deferred,
                 }
@@ -758,6 +766,7 @@ impl CoverVerifier {
         &mut self,
         proceed: &impl Fn() -> bool,
     ) -> Option<CheckedCover> {
+        if self.exact_union_chain{return None;}
         let n = self.rows;
         let q = self.q;
         let dst = image_span(&self.bases,&self.moves,n,q,proceed)?;
@@ -796,7 +805,88 @@ impl CoverVerifier {
         if !proceed() {
             return None;
         }
-        self.commit(vec![dst.image], fixed)
+        let checked=self.commit(vec![dst.image],fixed)?;
+        self.exact_span_fixed=fixed;
+        Some(checked)
+    }
+
+    fn union_source_level(&self)->Option<u64>{
+        // The last fixed-span proof certified equality with its source;
+        // that earlier level is already a valid seed for the union.
+        if self.exact_span_chain&&self.exact_span_fixed{self.level.checked_sub(1)}else{Some(self.level)}
+    }
+    pub(crate) fn next_union_earliest_depth(&self)->Option<u64>{
+        Some(self.union_source_level()?.checked_add(self.offset)?.max(1))
+    }
+
+    /// Exact label-separated image union. Every source/label image is
+    /// formed in the same ring, then removed only by witnessed module
+    /// containment in another image. A fixed common span or any exact
+    /// nested span-chain level is a valid seed; the next exact image
+    /// union is a subset of that span. Later unions remain nested.
+    /// The caller has already reserved the one-candidate linear-algebra
+    /// workspace; budget covers additional live antichain and receipt.
+    /// Failure/cancellation leaves the preceding proof unchanged.
+    pub(crate) fn advance_union_with(&mut self,budget:usize,proceed:&impl Fn()->bool)
+        ->Option<(CheckedCover,usize)>{
+        if !self.exact_span_chain&&!self.exact_union_chain{return None;}
+        if budget<std::mem::size_of::<LiftBranch>()*2{return None;}
+        let n=self.rows;let q=self.q;
+        let mut target:Vec<LiftBranch>=Vec::new();let mut retained=0usize;
+        for source in &self.bases{
+            for a in &self.moves{
+                if !proceed(){return None;}
+                let mut generated=Vec::new();
+                generated.try_reserve_exact(source.columns.len()).ok()?;
+                for x in &source.columns{
+                    if !proceed(){return None;}
+                    generated.push(applied(a,x,n,q));
+                }
+                let form=BasisForm::compile_checked(&generated,n,q,proceed)?;
+                if !verified_lift_image(&form.image,n,q,proceed)
+                    || !generated.iter().all(|x|proceed()&&exact_reconstruct(&form,x,q)){
+                    return None;
+                }
+                let candidate=LiftBranch{bound:self.physical_bound,form};
+                if lift_covered(&candidate,&target,q,proceed)?{continue;}
+                let mut i=0;
+                while i<target.len(){
+                    if lift_contains(&candidate,&target[i],q,proceed)?{
+                        retained=retained.checked_sub(lift_branch_charge(&target[i])?)?;
+                        target.remove(i);
+                    }else{i+=1;}
+                }
+                let next=retained.checked_add(lift_branch_charge(&candidate)?)?;
+                let slots=target.capacity().max(target.len().checked_add(1)?)
+                    .checked_mul(std::mem::size_of::<LiftBranch>()*2)?;
+                if next.checked_add(slots)?>budget{return None;}
+                target.try_reserve_exact(1).ok()?;
+                let slots=target.capacity().checked_mul(std::mem::size_of::<LiftBranch>()*2)?;
+                if next.checked_add(slots)?>budget{return None;}
+                retained=next;target.push(candidate);
+            }
+        }
+        if target.is_empty()||!proceed(){return None;}
+        // Because the union chain is nested, covering every previous
+        // source module by one retained image is sufficient for equality.
+        // It is not necessary for equality of general unions.
+        let mut fixed=true;
+        for source in &self.bases{
+            let mut covered=false;
+            for dst in &target{
+                if !proceed(){return None;}
+                if source.columns.iter().all(|x|proceed()&&exact_reconstruct(&dst.form,x,q)){
+                    covered=true;break;
+                }
+            }
+            if !covered{fixed=false;break;}
+        }
+        if !proceed(){return None;}
+        let charge=retained.checked_add(target.capacity().checked_mul(std::mem::size_of::<LiftBranch>()*2)?)?;
+        let images=target.into_iter().map(|b|b.form.image).collect::<Vec<_>>();
+        let checked=self.commit_at(images,fixed,self.union_source_level()?)?;
+        self.exact_span_chain=false;self.exact_span_fixed=false;self.exact_union_chain=true;
+        Some((checked,charge))
     }
 }
 
@@ -1232,6 +1322,31 @@ mod projection_tests {
             })
         })
     }
+    #[test]
+    fn packed_exact_image_union_matches_independent_ambient_word_oracle(){
+        // Shift a two-register word, insert one of two residues. For q=2
+        // the full union can equal the ambient space without any single
+        // branch doing so; pairwise fixed-point detection is sufficient
+        // only and may keep refining. Composite rings are exact too.
+        use std::collections::BTreeSet;
+        let maps=vec![vec![vec![0,0],vec![1,0]],vec![vec![0,0],vec![1,0]]];
+        let deltas=vec![vec![0,0],vec![1,0]];
+        for q in [2u32,3,4,6,7]{
+            let mut v=CoverVerifier::packed_homogeneous(2,q,&maps,&deltas,None,&||true).unwrap();
+            let blind=v.advance_span_with(&||true).unwrap();assert!(blind.fixed_span()&&!blind.informative());
+            let mut exact=(0..q).flat_map(|x|(0..q).map(move |y|[x,y])).collect::<BTreeSet<_>>();
+            for step in 1..=4{
+                exact=exact.iter().flat_map(|z|[[0,z[0]],[1,z[0]]]).collect();
+                let (cover,charge)=v.advance_union_with(usize::MAX,&||true).unwrap();
+                assert!(charge>0);
+                let depth=step.max(1);
+                for x in 0..q{for y in 0..q{
+                    assert_eq!(member(&cover,&[i64::from(x),i64::from(y),1],depth),exact.contains(&[x,y]));
+                }}
+            }
+        }
+    }
+
     #[test]
     fn packed_homogeneous_ring_receipt_uses_actual_labels_and_affine_constant(){
         // T(x,y)=(x+1,1) over the resident ring; full labelled action
@@ -1728,7 +1843,7 @@ impl LiftVerifier {
             range_exclusion: self.range_exclusion,
             offset,
             level: 0,
-            exact_span_chain: true,
+            exact_span_chain: true,exact_union_chain:false,exact_span_fixed:false,
             moves: self
                 .moves
                 .iter()

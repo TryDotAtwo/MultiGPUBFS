@@ -263,6 +263,114 @@ mod native_cover_contract {
             eprintln!("packed-image owners={ranks} page={width} total={total} peak={peak} retired={retired}");
         }}
     }
+    #[test]
+    fn packed_exact_image_union_retires_when_common_span_is_blind(){
+        use mgbfs_core::graph_definition::{GraphAction,GraphDefinitionV2,MatrixGeneratorV2};
+        use crate::future_cover_certificate::CoverVerifier;
+        // Commuting nilpotent shifts, each preserving the other full
+        // coordinate block. The common image span is full at every step.
+        // Every word's image nevertheless loses coordinates in one/both
+        // blocks. Independent invertible payload updates multiply the
+        // orbit without inflating the ambient image antichain.
+        let tag=8usize;let payload=5usize;let n=2*tag+payload+1;
+        let mut root=vec![0i64;n];root[0]=1;root[tag]=1;root[n-1]=1;
+        let mut maps=Vec::new();
+        for block in 0..2{for bit in 0..2{
+            let mut a=vec![0i64;n*n];
+            for j in 0..2{
+                for i in 0..tag{
+                    if j!=block{a[(j*tag+i)*n+j*tag+i]=1;}
+                    else if i>0{a[(j*tag+i)*n+j*tag+i-1]=1;}
+                }
+            }
+            for i in 0..payload{a[(2*tag+i)*n+2*tag+(i+payload-1)%payload]=1;}
+            a[2*tag*n+n-1]=bit;a[n*n-1]=1;maps.push(a);
+        }}
+        let ops=maps.iter().map(|a|(2,a.as_slice())).collect::<Vec<_>>();
+        let graph=GraphDefinitionV2{schema:2,name:"packed commuting singular image union".into(),start:root.clone(),
+            generator_names:(0..maps.len()).map(|i|i.to_string()).collect(),expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:n as u32,cols:1,generators:maps.iter().map(|a|
+                MatrixGeneratorV2{matrix:a.clone(),modulo:2}).collect()}};
+        let codec=crate::permutation_bitmap::PackedAffine::compile(&graph,"matrix").unwrap();
+        let c=&codec.coordinates;
+        let original=baseline(&root,n,1,&ops);
+        let oracle=original.iter().map(|layer|layer.iter().map(|x|codec.pack(&c.encode_digits(x).unwrap()).unwrap())
+            .collect::<BTreeSet<_>>()).collect::<Vec<_>>();
+        let total=oracle.iter().map(BTreeSet::len).sum::<usize>();
+        let mut v=CoverVerifier::packed_homogeneous(c.basis.len(),c.prime,&c.move_linear,&c.move_deltas,None,&||true).unwrap();
+        let blind=v.advance_span_with(&||true).unwrap();assert!(blind.fixed_span()&&!blind.informative());
+        // Budget rejection and cancellation do not mutate the certified
+        // source level or force fallback to a weaker space.
+        let due=v.next_union_earliest_depth();
+        assert!(v.advance_union_with(0,&||true).is_none());
+        assert!(v.advance_union_with(usize::MAX,&||false).is_none());
+        assert_eq!(v.next_union_earliest_depth(),due);
+        let mut covers=Vec::new();let mut fixed=false;let mut max_branches=0usize;let mut max_charge=0usize;
+        for depth in 0..oracle.len(){
+            if depth==0{covers.push(None);continue;}
+            let mut next=None;
+            while !fixed&&v.next_union_earliest_depth().is_some_and(|d|d<=depth as u64){
+                let (checked,charge)=v.advance_union_with(usize::MAX,&||true).unwrap();
+                fixed=checked.fixed_span();
+                max_branches=max_branches.max(checked.at_depth(depth as u64).unwrap().len());
+                max_charge=max_charge.max(charge);
+                next=Some(checked.wire_v3(depth as u64,usize::MAX).unwrap());
+            }
+            covers.push(next);
+        }
+        assert!(max_branches>1&&fixed);
+        assert!(v.advance_span_with(&||true).is_none());
+        let seed=codec.seed();
+        let children=|key:&Vec<u8>|{
+            let z=codec.unpack(key).unwrap();let q=u64::from(c.prime);
+            c.move_linear.iter().zip(&c.move_deltas).map(|(a,b)|{
+                let target=a.iter().zip(b).map(|(row,&bias)|row.iter().zip(&z)
+                    .fold(u64::from(bias),|s,(&x,&y)|(s+u64::from(x)*u64::from(y))%q) as u32).collect::<Vec<_>>();
+                codec.pack(&target).unwrap()
+            }).collect::<Vec<_>>()
+        };
+        for width in [7usize,31,128]{for ranks in [1usize,2,3,5]{
+            let mut pages:Vec<Vec<(usize,Vec<Vec<u8>>)>>=vec![Vec::new();ranks];
+            pages[0].push((0,vec![seed.clone()]));
+            let mut resident=BTreeSet::from([seed.clone()]);let mut frontier=resident.clone();
+            let mut peak=1usize;let mut retired=0usize;let mut active=None;
+            for (depth,want) in oracle.iter().enumerate(){
+                assert_eq!(&frontier,want);
+                if covers[depth].is_some(){active=covers[depth].as_ref();}
+                if let Some(wire)=active{
+                    let member_key=|key:&Vec<u8>|{
+                        let mut x=codec.unpack(key).unwrap().into_iter().map(i64::from).collect::<Vec<_>>();
+                        x.push(1);member(wire,&x)
+                    };
+                    let mut leases=Vec::new();let mut scans=Vec::new();
+                    for (s,bucket) in pages.iter().enumerate(){for (j,(birth,rows)) in bucket.iter().enumerate(){
+                        if *birth>=depth.saturating_sub(1){leases.push(PageId(s,j));}
+                        if rows.len()==width{scans.push(PageScan{shard:s,segment:j,initialized:width as u64,
+                            cursor:rows.iter().position(member_key).unwrap_or(width) as u64,
+                            bytes:(width*codec.key_bytes as usize) as u64});}
+                    }}
+                    let plan=plan(&scans,&leases,depth as u64,depth as u64,true).unwrap();
+                    for PageId(s,j) in plan.remove.into_iter().rev(){
+                        let (_,rows)=pages[s].remove(j);retired+=rows.len();
+                        for key in rows{assert!(resident.remove(&key));}
+                    }
+                }
+                let mut next=BTreeSet::new();
+                for key in &frontier{for child in children(key){
+                    if resident.insert(child.clone()){
+                        let owner=child.iter().fold(0usize,|h,&a|h.wrapping_mul(31).wrapping_add(a as usize))%ranks;
+                        let bucket=&mut pages[owner];
+                        if bucket.last().map_or(true,|(_,rows)|rows.len()==width){bucket.push((depth+1,vec![]));}
+                        let (birth,rows)=bucket.last_mut().unwrap();*birth=depth+1;rows.push(child.clone());next.insert(child);
+                    }
+                }}
+                peak=peak.max(resident.len());frontier=next;
+            }
+            assert!(frontier.is_empty()&&retired>0&&peak<total);
+            assert_eq!(resident.len()+retired,total);
+            eprintln!("packed-exact-union owners={ranks} page={width} total={total} peak={peak} retired={retired} branches={max_branches} max_receipt_payload={max_charge}");
+        }}
+    }
     fn successors(x: &[i64], n: usize, m: usize, ops: &[(u32, &[i64])]) -> Vec<Vec<i64>> {
         ops.iter()
             .map(|&(q, a)| {
