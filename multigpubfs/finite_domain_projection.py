@@ -16,7 +16,7 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
     # All charts exactly encode the same reachable graph. The tightest
     # certified upper bound and largest certified lower bound may originate
     # in different representations; their boxes need not be identical.
-    upper=min(chart.hull_size for _,chart in charts)
+    upper=min(getattr(chart,"reachable_upper_bound",chart.hull_size) for _,chart in charts)
     binding=charts[0][1].source_digest
     if any(chart.source_digest!=binding or graph.digest()!=chart.graph.digest()
            for graph,chart in charts):raise ValueError("FINITE_DOMAIN_PORTFOLIO_BINDING")

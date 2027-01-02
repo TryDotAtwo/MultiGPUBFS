@@ -298,6 +298,11 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             if orbit_bounds is not None:
                 orbit_bounds["graph_digest"] = fallback[0].digest()
             return fallback
+    if orbit_bounds is not None and isinstance(proof,_ModuleProof) and proof.get("reachable_states") is not None:
+        count=proof["reachable_states"]
+        if orbit_bounds.get("certified_reachable_states",count)!=count:
+            raise RuntimeError("INCONSISTENT_MODULE_ORBIT_CERTIFICATE")
+        orbit_bounds["certified_reachable_states"]=count
     if orbit_bounds is not None and "certified_reachable_states" in orbit_bounds:
         orbit_bounds["graph_digest"] = native.digest()
     return native, proof

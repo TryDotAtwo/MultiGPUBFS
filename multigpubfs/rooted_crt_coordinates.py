@@ -13,6 +13,7 @@ from time import monotonic
 from .affine_coordinates import AffineBudgetExceeded
 from .graph_definition import GraphDefinition,I64_MAX
 from .structural_storage import ProofStorage,ProofUnavailable,optional_proof
+from .rooted_translation_bound import rooted_translation_bound,TranslationBound
 from .rooted_sparse_packed import compile_rooted_sparse_certificate
 
 
@@ -215,6 +216,7 @@ class RootedCRTGraph:
     graph:GraphDefinition
     chart:RootedCRT
     representatives:tuple
+    translation_bound:TranslationBound|None=None
 
     mode="primary-crt"
 
@@ -222,10 +224,15 @@ class RootedCRTGraph:
     def hull_size(self):return self.chart.box_size
 
     @property
-    def lower_bound(self):return 1
+    def lower_bound(self):return self.translation_bound.count if self.translation_bound is not None else 1
 
     @property
     def bits(self):return self.chart.rank*(self.chart.modulus-1).bit_length()
+
+    @property
+    def reachable_upper_bound(self):
+        b=self.translation_bound
+        return b.count if b is not None and b.exact_orbit else self.hull_size
 
     def decode(self,state):
         if len(state)!=self.chart.rank+1 or type(state[-1]) is not int or state[-1]!=1:
@@ -246,15 +253,20 @@ class RootedCRTGraph:
 
     def proof(self):
         c=self.chart;bound=self.hull_size
-        return dict(schema=1,kind="matrix-rooted-crt-v1",original_graph_sha256=self.source_digest,
+        proof=dict(schema=1,kind="matrix-rooted-crt-v1",original_graph_sha256=self.source_digest,
             native_graph_sha256=self.graph.digest(),original_state_elements=len(c.origin),
             native_state_elements=self.graph.state_elements,hull_states=bound if bound<1<<64 else None,
             factors=list(c.factors),ranks=list(c.ranks),
             decoder=[[[j,a] for j,a in row] for row in c.decoder],
             transitions=[[[i,b,[[j,a] for j,a in terms]] for i,b,terms in rows] for rows in c.transitions])
+        if self.translation_bound is not None:
+            proof["translation_bound"]=self.translation_bound.proof()
+            proof["reachable_lower_bound"]=self.lower_bound
+            if self.translation_bound.exact_orbit:proof["reachable_states"]=self.lower_bound
+        return proof
 
 
-def _certify(graph,chart,check):
+def _certify(graph,chart,check,*,translation_mode=None,verify_translation_closure=None,legacy=False):
     """Check an explicit rooted CRT product, not the discovery algorithm.
 
     Each active slot has a physical representative modulo its primary
@@ -333,11 +345,19 @@ def _certify(graph,chart,check):
         dense=[v for i,row in enumerate(mat) for v in (*(center(row.get(j,0)) for j in range(r)),center(bias[i]))]+[0]*r+[1]
         if any(sum(map(abs,dense[i*width:(i+1)*width]))*(q-1)>I64_MAX for i in range(width)):return None
         native.append((dense,q))
-    expected=graph._data["expected_max_unique_states"];bound=chart.box_size
+    lower=None
+    if not legacy:
+        # Separate reachable certificate, not an assumption about density.
+        try:lower=rooted_translation_bound(q,ideals,chart.transitions,check,mode=translation_mode,
+            verify_closure=verify_translation_closure)
+        except (ProofUnavailable,MemoryError):
+            if translation_mode is not None:raise
+    expected=graph._data["expected_max_unique_states"]
+    bound=lower.count if lower is not None and lower.exact_orbit else chart.box_size
     if expected is not None:bound=min(bound,expected)
     low=GraphDefinition.matrix(width,1,native,[0]*r+[1],generator_names=graph.generator_names,
                                expected_max_unique_states=bound if bound<1<<64 else None)
-    return RootedCRTGraph(graph.digest(),low,chart,tuple(reps))
+    return RootedCRTGraph(graph.digest(),low,chart,tuple(reps),lower)
 
 
 @optional_proof
@@ -379,6 +399,13 @@ def restore_rooted_crt_graph(graph,supplied):
         trans=tuple(tuple((i,b,tuple(tuple(v) for v in terms)) for i,b,terms in rows)
                     for rows in supplied["transitions"])
         c=RootedCRT(q,ranks,factors,tuple(graph.start),dec,trans)
-        p=_certify(graph,c,lambda:None)
+        supplied_bound=supplied.get("translation_bound")
+        if supplied_bound is not None and (not isinstance(supplied_bound,dict)
+                or supplied_bound.get("mode") not in ("axis","subgroup")
+                or type(supplied_bound.get("exact_orbit")) is not bool):return None
+        p=_certify(graph,c,lambda:None,
+            translation_mode=supplied_bound["mode"] if supplied_bound is not None else None,
+            verify_translation_closure=supplied_bound["exact_orbit"] if supplied_bound is not None else None,
+            legacy=supplied_bound is None)
         return p if p is not None and p.proof()==supplied else None
     except (KeyError,TypeError,ValueError,OverflowError):return None

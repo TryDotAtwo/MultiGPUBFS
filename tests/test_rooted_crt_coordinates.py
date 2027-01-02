@@ -107,7 +107,7 @@ def test_crt_ordinary_archive_and_restore_without_discovery(tmp_path,monkeypatch
     graph=disjoint_primary_graph(6,(2,1))
     native,proof=compile_traversal_coordinates(graph,preset="maxmemory",env={},save_all_states=True)
     assert proof["kind"]=="matrix-rooted-crt-v1" and native.state_elements==3
-    assert proof["hull_states"]==12 and "reachable_states" not in proof
+    assert proof["hull_states"]==12 and proof["reachable_states"]==12
     plan=proof.plan
     for depth,layer in enumerate(graph.exact_layers(100)):
         for x in layer:
@@ -129,6 +129,13 @@ def test_crt_ordinary_archive_and_restore_without_discovery(tmp_path,monkeypatch
     monkeypatch.setattr("multigpubfs.rooted_crt_coordinates.compile_rooted_crt_graph",
                         lambda *_a,**_kw:pytest.fail("archive repeated discovery"))
     assert restore_rooted_crt_graph(graph,archive["coordinates"]).proof()==proof
+    # Old schema-1 archive without a lower-bound acquisition remains valid.
+    from copy import deepcopy
+    legacy=deepcopy(archive["coordinates"])
+    for key in ("translation_bound","reachable_lower_bound","reachable_states"):legacy.pop(key,None)
+    assert restore_rooted_crt_graph(graph,legacy).proof()==legacy
+    forged=deepcopy(archive["coordinates"]);forged["translation_bound"]["lower_bound"]+=1
+    assert restore_rooted_crt_graph(graph,forged) is None
     for depth,layer in enumerate(graph.exact_layers(100)):
         assert sorted(iter_archived_states(tmp_path,archive,depth))==sorted(map(tuple,layer))
     archive["coordinates"]["transitions"][0][0][1]=(archive["coordinates"]["transitions"][0][0][1]+1)%6
@@ -160,6 +167,9 @@ def test_crt_and_other_charts_combine_distinct_certified_bounds():
     result=compare_finite_domain_portfolio(graph,((graph,a),(graph,b)),[],{}, {},None,None,
                                           lambda *_:pytest.fail("unsupported native query"))
     assert result["bounded_box_states"]==12 and result["reachable_lower_bound"]==6
+    b.reachable_upper_bound=8
+    result=compare_finite_domain_portfolio(graph,((graph,a),(graph,b)),[],{}, {},None,None,None)
+    assert result["bounded_box_states"]==8
     a.lower_bound=13
     with pytest.raises(ValueError,match="FINITE_DOMAIN_PORTFOLIO_BOUNDS"):
         compare_finite_domain_portfolio(graph,((graph,a),(graph,b)),[],{}, {},None,None,None)
@@ -173,3 +183,20 @@ def test_crt_graph_rejects_mixed_modulus_and_wrap():
                   GraphDefinition.matrix(2,1,[(identity,6)],[6,1])):
         assert compile_rooted_crt_graph(graph) is None
     assert compile_rooted_crt_graph(disjoint_primary_graph(6,(2,1)),deadline=0) is None
+
+
+def test_crt_translation_subgroup_proves_proper_orbit():
+    from multigpubfs.rooted_crt_coordinates import compile_rooted_crt_graph,restore_rooted_crt_graph
+    q=6;n=4
+    # Two mod-3 coordinates are correlated by a nonunit-free slope;
+    # equality refinement cannot identify them. Mod-2 contributes one
+    # independent coordinate, so the CRT box has 18 points but the orbit 6.
+    a=[int(i==j) for i in range(n) for j in range(n)]
+    b=a.copy();a[0*n+3]=2;a[1*n+3]=4;b[2*n+3]=3
+    graph=GraphDefinition.matrix(n,1,[(a,q),(b,q)],[0,0,0,1])
+    chart=compile_rooted_crt_graph(graph)
+    assert chart and chart.hull_size==18 and chart.lower_bound==6
+    assert chart.reachable_upper_bound==6 and chart.proof()["reachable_states"]==6
+    assert chart.graph._data["expected_max_unique_states"]==6
+    assert sum(map(len,graph.exact_layers(100)))==6
+    assert restore_rooted_crt_graph(graph,chart.proof()).proof()==chart.proof()

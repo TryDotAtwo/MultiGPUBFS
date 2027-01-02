@@ -4271,7 +4271,7 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
         _check_graph_bounds(known, cpu_full, work_proof)
         evidence["graph_bounds"] = dict(work_proof)
         evidence["reachability_source"] = ("ORBIT_ISOMORPHISM" if "graph_digest" in inherited_bounds else "SCREENING")
-    affine_proof_pending = bool(recipes) and "certified_reachable_states" not in work_proof
+    affine_proof_pending = bool(recipes or hash_recipes) and "certified_reachable_states" not in work_proof
     stamps = {}
     runnable = set()
     baseline_refusal = None
@@ -5027,29 +5027,36 @@ def _compare_execution(graph, candidates, preset, deadline, launch, *, first_pro
                 affine_proof_pending = False
                 from .physical_coordinates import triangular_orbit_size
                 from .affine_coordinates import AffineBudgetExceeded
-                checked = set()
-                for key, recipe in recipes.items():
+                from .rooted_translation_bound import packed_translation_bound
+                checked = set();source_digest=graph.digest() if hash_recipes else None
+                for key, recipe in (*hash_recipes.items(),*recipes.items()):
                     cert = recipe.get("coordinate_certificate") or {}
-                    if cert.get("domain_kind") != "invariant-affine-hull":
-                        continue
-                    token = recipe.get("coordinate_request_digest") or id(cert)
+                    token = cert.get("program_digest") or recipe.get("coordinate_request_digest") or id(cert)
                     if token in checked:
                         continue
                     checked.add(token)
-                    try:
-                        exact = triangular_orbit_size(cert, deadline=deadline)
-                    except AffineBudgetExceeded:
-                        break
-                    if exact is None:
-                        continue
-                    if exact < sum(sizes):
-                        raise RuntimeError("AFFINE_REACHABILITY_MISMATCH")
-                    evidence["affine_reachability"] = dict(candidate=key, states=exact,
-                                                           proof="TRIANGULAR_STABILIZER_TRANSLATIONS")
-                    work_proof["certified_reachable_states"] = exact
-                    for measured in (reports, resident_rows):
-                        for prior in measured.values():
-                            prior.update(work_proof)
+                    exact=None;method=None
+                    if key in hash_recipes:
+                        # The already acquired sparse/dense affine certificate
+                        # is bound to this graph. A translation subgroup and
+                        # all-label closure can certify a proper orbit without
+                        # a triangularity assumption or another traversal.
+                        if cert.get("source_graph_digest")!=source_digest:continue
+                        bound=packed_translation_bound(cert,deadline)
+                        if bound is not None:
+                            evidence.setdefault("translation_reachability",[]).append(
+                                dict(candidate=key,**bound.proof()))
+                            if bound.exact_orbit:exact=bound.count;method="TRANSLATION_SUBGROUP_CLOSURE"
+                    elif cert.get("domain_kind")=="invariant-affine-hull":
+                        try:exact=triangular_orbit_size(cert,deadline=deadline)
+                        except AffineBudgetExceeded:break
+                        method="TRIANGULAR_STABILIZER_TRANSLATIONS"
+                    if exact is None:continue
+                    if exact<sum(sizes):raise RuntimeError("AFFINE_REACHABILITY_MISMATCH")
+                    evidence["affine_reachability"]=dict(candidate=key,states=exact,proof=method)
+                    work_proof["certified_reachable_states"]=exact
+                    for measured in (reports,resident_rows):
+                        for prior in measured.values():prior.update(work_proof)
                     break
             if work_proof:
                 if previous_count != work_proof.get("certified_reachable_states"):
