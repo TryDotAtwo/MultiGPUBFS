@@ -214,3 +214,88 @@ def test_public_collision_fibers_many_groups(tmp_path):
     assert r.report["quotient_fiber_peak_partial_states"]==3
     assert _target(g,list(r.iter_paths())[0]["generator_ids"])==target
     print("public collided signatures",3*6**n,"vertices",perf_counter()-started)
+
+
+def test_collision_window_exact_common_phase_and_public(tmp_path):
+    from math import comb
+    from collections import defaultdict
+    n=18;rows,moves=_overlap_actions(n);width=len(rows[0])
+    g=GraphDefinition.permutation([[f*width+v for f,m in enumerate(move) for v in m]
+                                   for move in moves],list(range(n*width)))
+    target=_target(g,range(2*n))
+    # Independent common-phase word coefficients for one S3 x C3
+    # factor, then weighted convolution on the group product.
+    local_goal=moves[1][0][moves[0][0][0]]//3
+    local=[];counts={0:1}
+    for k in range(5):
+        local.append([counts.get(3*local_goal+c,0) for c in range(3)])
+        nxt=defaultdict(int)
+        for x,v in counts.items():
+            for a in moves[:2]:nxt[a[0][x]]+=v
+        counts=nxt
+    total={(0,0):1}
+    for i in range(n):
+        nxt=defaultdict(int)
+        for (a,c),v in total.items():
+            for b in range(2,5):
+                if a+b>2*(i+1)+2:continue
+                for q,m in enumerate(local[b]):
+                    if m:nxt[(a+b,(c+q)%3)]+=v*m*comb(a+b,b)
+        total=nxt
+    hist={k:v for (k,c),v in total.items() if c==0 and v}
+    assert min(hist)==2*n
+    start=perf_counter()
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.solve(g,targets=[target],goal_mode="window",extra_steps=2,max_paths=5)
+    f=r.report
+    assert f["backend"]=="analytic_component_quotient_window"
+    assert f["commuting_path_method"]=="local_quotient_target_fibers"
+    assert f["d_min"]==2*n and f["exact_window_word_count"]==sum(hist.values())
+    assert f["commuting_window_lengths"]==[{"length":d,"count":c} for d,c in sorted(hist.items())]
+    words=list(r.iter_paths())
+    assert len(words)==5 and len({tuple(w["generator_ids"]) for w in words})==5
+    for w in words:assert _target(g,w["generator_ids"])==target
+    print("collision window public",3*6**n,"vertices",sum(hist.values()),perf_counter()-start,
+          f["quotient_fiber_window_peak_state_lengths"],f["commuting_window_local_depth_caps"],
+          f["commuting_window_transitions"],f["commuting_window_local_length_entries"])
+
+
+def test_collision_windows_actual_all_labels_and_multiple_targets():
+    n=3;rows,moves=_overlap_actions(n);width=len(rows[0])
+    base=[[f*width+v for f,m in enumerate(move) for v in m] for move in moves]
+    g=GraphDefinition.permutation([base[0],base[0],list(range(n*width))]+base[1:],
+                                 list(range(n*width)))
+    bad=list(g.start)
+    bad[:width]=_target(g,[0])[:width]
+    targets=[tuple(bad),_target(g,[0]),_target(g,[3,4]),tuple(g.start)]
+    p=compile_commuting_window(g,list(enumerate(targets)),3)
+    assert p is not None and p.backend=="analytic_component_quotient_window"
+    assert p.proof.witness[0]==0 and p.proof.facts["commuting_path_method"]=="local_quotient_target_fibers"
+    expected=_permutation_brute(g,targets,3)
+    assert p.exact_count==sum(map(len,expected.values()))
+    for length in range(4):
+        got=list(p.candidates(length,lambda:None))
+        assert len(got)==len(set(got)) and set(got)==expected.get(length,set())
+
+
+def test_collision_windows_noninvertible_and_same_root_signature():
+    n=5;rows=[tuple(product(range(2),repeat=2))]*n
+    ids={s:i for i,s in enumerate(rows[0])}
+    moves=tuple(tuple(tuple(ids[(x^(f==g),1)] for x,_ in rows[f])
+                      for f in range(n)) for g in range(n))
+    identity=tuple(tuple(range(4)) for _ in rows)
+    aliases=((0,1),(2,),(3,),(4,),(5,))
+    labels=tuple(a[0] for a in aliases)
+    root=(0,)*n
+    targets=[(1,)*n,tuple(m[0] for m in moves[0]),root]
+    eligible=[(i,t,t) for i,t in enumerate(targets)]
+    s=ProofStorage(None)
+    p=recover_targets(rows,moves,labels,tuple((i,) for i in range(n)),(False,)*n,eligible,s,
+                      allow_collisions=True,retain_fibers=True)
+    assert p is not None and p.fiber_plans is not None
+    w=compile_quotient_window(p,aliases,(6,),4,{},s)
+    expected=_word_sets(moves+(identity,),aliases+((6,),),eligible,4)
+    assert w.exact_count==sum(map(len,expected.values()))
+    for length in range(5):
+        got=list(w.candidates(length,lambda:None))
+        assert len(got)==len(set(got)) and set(got)==expected.get(length,set())

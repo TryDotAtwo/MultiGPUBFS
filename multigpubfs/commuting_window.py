@@ -203,9 +203,9 @@ def _window_trie(components,eligible,minimum,maximum,storage):
     return tuple(sorted(plans,key=lambda p:p[0])),histogram,transitions,nodes,expansions
 
 
-def _decompositions(links,length,check):
+def _decompositions(links,length,check,*,root=(),terminal=()):
     """Emit one (root-local state, length) choice for every component."""
-    end=((),length)
+    end=(terminal,length)
     if not links or end not in links[-1]:
         return
     stack=[iter(links[-1][end])]
@@ -220,7 +220,7 @@ def _decompositions(links,length,check):
             continue
         prev,rep,b=item
         if stage==0:
-            if prev!=((),0):
+            if prev!=(root,0):
                 raise RuntimeError("COMMUTING_WINDOW_ROOT")
             yield tuple(reversed(chosen+[(rep,b)]))
         else:
@@ -351,7 +351,7 @@ def compile_commuting_window(graph,targets,extra,check=None):
         if len(groups)>2 or (len(groups)==2 and not all(rev)):
             from .multi_quotient_path import recover_targets,compile_quotient_window
             from .structural_storage import ProofUnavailable
-            recovered=recover_targets(rows,moves,labels,groups,rev,eligible,storage,attempt=facts)
+            recovered=recover_targets(rows,moves,labels,groups,rev,eligible,storage,attempt=facts,allow_collisions=True,retain_fibers=True)
             if recovered is not None:
                 try:
                     return compile_quotient_window(recovered,aliases,identity_labels,extra,dict(facts),storage)

@@ -12,9 +12,10 @@ class RecoveredTargets:
     decoded: tuple
     witness: object
     facts: dict
+    fiber_plans: tuple | None = None
 
 
-def recover_targets(rows,moves,labels,groups,reversible,eligible,storage,*,attempt=None,allow_collisions=False):
+def recover_targets(rows,moves,labels,groups,reversible,eligible,storage,*,attempt=None,allow_collisions=False,retain_fibers=False):
     """No layer histogram or ambient Cartesian orbit is required.
 
     The cold proposal uses a local-catalogue geometry lease, plus
@@ -48,7 +49,7 @@ def recover_targets(rows,moves,labels,groups,reversible,eligible,storage,*,attem
         if allow_collisions:
             probed=_probe_orbits(rows,moves,groups,storage,work)
             if len(probed[1])!=len(groups):
-                r=_collision_nearest(probed,labels,eligible,storage,work)
+                r=_collision_nearest(probed,labels,eligible,storage,work,retain_fibers=retain_fibers)
                 if r is not None:status="certified"
                 return r
         recovered=_recover(rows,moves,groups,storage,work,rev,keep_signatures=True,probed=probed)
@@ -124,7 +125,7 @@ def recover_targets(rows,moves,labels,groups,reversible,eligible,storage,*,attem
 
 
 
-def _collision_nearest(probed,labels,eligible,storage,work):
+def _collision_nearest(probed,labels,eligible,storage,work,*,retain_fibers=False):
     """Exact target-conditioned min-plus DP for many-to-one signatures.
 
     A representative's action on a state reached by other components
@@ -138,7 +139,7 @@ def _collision_nearest(probed,labels,eligible,storage,work):
     targets=[(idx,t,codes) for idx,t,codes in eligible]
     if not targets:
         facts.update(commuting_path_method="local_quotient_target_fibers",quotient_target_decoded=0)
-        return RecoveredTargets(tuple(trials),(),None,facts)
+        return RecoveredTargets(tuple(trials),(),None,facts,() if retain_fibers else None)
     # Only retain buckets for the actually requested signatures.
     target_buckets=[]
     for o in trials:
@@ -157,17 +158,18 @@ def _collision_nearest(probed,labels,eligible,storage,work):
         target_buckets.append(desired)
         o.signature_index.clear()
     best=None;decoded=[];peak=0;transitions=0;replays=0;max_bucket=0;deferred=0
+    plans=[]
     for idx,target,codes in targets:
         check()
         buckets=[b[o.signature(codes)] for b,o in zip(target_buckets,trials)]
         if not all(buckets):continue
         max_bucket=max(max_bucket,max(map(len,buckets)))
         lower=sum(min(o.distance[j] for j in b) for o,b in zip(trials,buckets))
-        if best is not None and (lower,idx)>=best[:2]:
+        if not retain_fibers and best is not None and (lower,idx)>=best[:2]:
             deferred+=1;continue
         # Smaller actual endpoint sets first. This affects cost only.
         order=sorted(range(len(trials)),key=lambda i:(len(buckets[i]),i))
-        costs={trials[0].states[0]:0};links=[]
+        costs={trials[0].states[0]:0};links=[];stages=[]
         for i in order:
             check();o=trials[i];b=buckets[i]
             needed=set()
@@ -175,7 +177,7 @@ def _collision_nearest(probed,labels,eligible,storage,work):
                 while j and j not in needed:
                     check();work.add();storage.retain(3*storage.pointer);needed.add(j);j=o.parents[j][0]
             needed=sorted(needed)
-            nxt={};back={}
+            nxt={};back={};stage={} if retain_fibers else None
             for state,d in costs.items():
                 check()
                 images={0:state}
@@ -183,17 +185,50 @@ def _collision_nearest(probed,labels,eligible,storage,work):
                 for j in needed:
                     check();parent,g=o.parents[j];work.add(o.width)
                     images[j]=_apply(o.moves[g],images[parent]);replays+=1
+                edges=[] if retain_fibers else None
                 for j in b:
                     check();work.add();transitions+=1
                     child=images[j];c=d+o.distance[j]
+                    if retain_fibers:
+                        storage.retain(storage.tuple_bytes(2)+getsizeof(child)+storage.pointer)
+                        edges.append((j,child))
                     if child not in nxt or c<nxt[child]:
                         if child not in nxt:
                             storage.retain(getsizeof(child)+storage.tuple_bytes(2)+getsizeof(c)+6*storage.pointer)
                         nxt[child]=c;back[child]=(state,j)
+                if retain_fibers:
+                    storage.retain(getsizeof(edges)+storage.tuple_bytes(2)+3*storage.pointer)
+                    stage[state]=(d,edges)
+            if retain_fibers:stages.append(stage)
             costs=nxt;links.append(back);peak=max(peak,len(costs))
             storage.refresh()
         d=costs.get(codes)
         if d is None:continue
+        if retain_fibers:
+            # Reverse trim on actual physical stage edges. The exact
+            # suffix distance bounds every viable local length later.
+            tail={codes:0}
+            for k in range(len(order)-1,-1,-1):
+                check();o=trials[order[k]];prior={};trim={}
+                for source,(prefix,edges) in stages[k].items():
+                    check();viable=[];best_tail=None
+                    for j,child in edges:
+                        check();work.add()
+                        b=tail.get(child)
+                        if b is None:continue
+                        value=o.distance[j]+b
+                        best_tail=value if best_tail is None else min(best_tail,value)
+                        storage.retain(storage.tuple_bytes(3)+storage.pointer)
+                        viable.append((j,child,b))
+                    if viable:
+                        storage.retain(getsizeof(viable)+getsizeof(best_tail)
+                                       +storage.tuple_bytes(2)+6*storage.pointer)
+                        prior[source]=best_tail;trim[source]=(prefix,viable)
+                stages[k]=trim;tail=prior
+                storage.refresh()
+            if tail.get(trials[0].states[0])!=d:
+                raise RuntimeError("QUOTIENT_FIBER_SUFFIX_DISTANCE")
+            plans.append((idx,codes,d,tuple(order),tuple(stages)))
         ids=[None]*len(trials);state=codes
         for i,back in zip(reversed(order),reversed(links)):
             check();state,j=back[state];ids[i]=j
@@ -214,7 +249,29 @@ def _collision_nearest(probed,labels,eligible,storage,work):
                  quotient_fiber_evaluated_reachable_targets=len(decoded),
                  quotient_fiber_deferred_by_nearest_bound=deferred)
     for o in trials:o.tables=None
-    return RecoveredTargets(tuple(trials),tuple(decoded),best,facts)
+    return RecoveredTargets(tuple(trials),tuple(decoded),best,facts,tuple(plans) if retain_fibers else None)
+
+
+def _word_components(orbits,aliases,identity_labels,storage):
+    from .commuting_window import _Component,_component
+    check=storage.check
+    components=[]
+    for o in orbits:
+        edges=[];incoming=[[] for _ in o.states]
+        storage.retain(len(o.states)*(getsizeof([])+2*storage.pointer))
+        for i,state in enumerate(o.states):
+            check();out=[]
+            for g in o.labels:
+                check();j=o.index[_apply(o.moves[g],state)]
+                edge=(j,aliases[g]);back=(i,aliases[g])
+                storage.retain(getsizeof(edge)+getsizeof(back)+2*storage.pointer)
+                out.append(edge);incoming[j].append(back)
+            edges.append(tuple(out))
+        # _local_words needs only labelled edges and local count tables.
+        components.append(_Component((),tuple(edges),tuple(tuple(x) for x in incoming)))
+    if identity_labels:
+        components.append(_component((0,),(),(),(),(),((),),(identity_labels,),storage))
+    return components
 
 
 def compile_quotient_window(recovered,aliases,identity_labels,extra,facts,storage):
@@ -229,6 +286,8 @@ def compile_quotient_window(recovered,aliases,identity_labels,extra,facts,storag
     from .commuting_window import (_Component,_component,_local_counts,
                                    CommutingWindow)
     from .graph_definition import I64_MAX
+    if recovered.fiber_plans is not None:
+        return _compile_fiber_window(recovered,aliases,identity_labels,extra,facts,storage)
     check=storage.check
     facts.update(recovered.facts)
     proof=QuotientNearest(recovered.witness,facts)
@@ -247,22 +306,7 @@ def compile_quotient_window(recovered,aliases,identity_labels,extra,facts,storag
             for k,o in enumerate(recovered.orbits)]
     if identity_labels:bounds.append(maximum-min(d for _,_,d in eligible))
     storage.fits(sum(b+1 for b in bounds)*(getsizeof({0:1})+storage.pointer))
-    components=[]
-    for o in recovered.orbits:
-        edges=[];incoming=[[] for _ in o.states]
-        storage.retain(len(o.states)*(getsizeof([])+2*storage.pointer))
-        for i,state in enumerate(o.states):
-            check();out=[]
-            for g in o.labels:
-                check();j=o.index[_apply(o.moves[g],state)]
-                edge=(j,aliases[g]);back=(i,aliases[g])
-                storage.retain(getsizeof(edge)+getsizeof(back)+2*storage.pointer)
-                out.append(edge);incoming[j].append(back)
-            edges.append(tuple(out))
-        # _local_words needs only labelled edges and local count tables.
-        components.append(_Component((),tuple(edges),tuple(tuple(x) for x in incoming)))
-    if identity_labels:
-        components.append(_component((0,),(),(),(),(),((),),(identity_labels,),storage))
+    components=_word_components(recovered.orbits,aliases,identity_labels,storage)
     for c,b in zip(components,bounds):_local_counts(c,b,storage)
     plans=[];histogram=defaultdict(int);transitions=0
     for idx,ids,d in eligible:
@@ -304,3 +348,106 @@ def compile_quotient_window(recovered,aliases,identity_labels,extra,facts,storag
                   commuting_window_identity_labels=len(identity_labels),
                   commuting_window_lengths=[{"length":d,"count":n} for d,n in sorted(histogram.items())])
     return QuotientWindow(proof,tuple(components),tuple(sorted(plans,key=lambda p:p[0])),total,evidence)
+
+
+@dataclass
+class FiberWindow:
+    proof: object
+    components: tuple
+    targets: tuple
+    exact_count: int | None
+    facts: dict
+    backend="analytic_component_quotient_window"
+
+    @property
+    def count(self):return self.exact_count
+
+    def evidence(self):return dict(self.facts)
+
+    def candidates(self,length,check):
+        from .commuting_window import _decompositions,_word_product,_shuffles
+        for idx,codes,order,hist,links,root in self.targets:
+            check()
+            if not hist.get(length):continue
+            components=tuple(self.components[i] for i in order)
+            for choices in _decompositions(links,length,check,root=root,terminal=codes):
+                for words in _word_product(components,choices,check):
+                    for word in _shuffles(words,check):
+                        yield word,idx
+
+
+def _compile_fiber_window(recovered,aliases,identity_labels,extra,facts,storage):
+    """Exact word counts through the retained many-to-one physical DAG."""
+    from collections import defaultdict
+    from math import comb
+    from .commuting_nearest import QuotientNearest
+    from .commuting_window import _local_counts
+    from .graph_definition import I64_MAX
+    check=storage.check
+    facts.update(recovered.facts)
+    proof=QuotientNearest(recovered.witness,facts)
+    if recovered.witness is None:return FiberWindow(proof,(),(),0,{})
+    minimum=recovered.witness[0];maximum=minimum+extra
+    if maximum>I64_MAX:return FiberWindow(proof,(),(),None,{"commuting_window_length_range":False})
+    plans=tuple(p for p in recovered.fiber_plans if p[2]<=maximum)
+    root=recovered.orbits[0].states[0]
+    # For each actual viable physical transition, the shortest prefix
+    # and suffix give an exact necessary cap on its local word length.
+    # Use only edges capable of completing inside the requested window.
+    bounds=[0]*len(recovered.orbits)
+    for _,_,_,order,stages in plans:
+        for i,stage in zip(order,stages):
+            check();o=recovered.orbits[i]
+            for prefix,edges in stage.values():
+                for j,_,tail in edges:
+                    check();b=maximum-prefix-tail
+                    if b>=o.distance[j]:bounds[i]=max(bounds[i],b)
+    if identity_labels:bounds.append(maximum-min(p[2] for p in plans))
+    storage.fits(sum(b+1 for b in bounds)*(getsizeof({0:1})+storage.pointer))
+    components=_word_components(recovered.orbits,aliases,identity_labels,storage)
+    for c,b in zip(components,bounds):_local_counts(c,b,storage)
+    out=[];histogram=defaultdict(int);transitions=0;peak=1
+    for idx,codes,d,order,stages in plans:
+        check()
+        if identity_labels:
+            order=order+(len(components)-1,)
+            stages=stages+({codes:(d,((0,codes,0),))},)
+        counts={(root,0):1};links=[]
+        for i,stage in zip(order,stages):
+            check();component=components[i]
+            following=defaultdict(int);back=defaultdict(list)
+            for (source,a),n in counts.items():
+                check()
+                row=stage.get(source)
+                if row is None:continue
+                _,edges=row
+                for j,child,tail in edges:
+                    check();limit=maximum-tail-a
+                    for b,m in component.by_rep[j]:
+                        check()
+                        if b>limit:break
+                        length=a+b;key=(child,length)
+                        edge=((source,a),j,b)
+                        if key not in following:
+                            storage.retain(getsizeof(key)+getsizeof(length)+4*storage.pointer)
+                        following[key]+=n*m*comb(length,b)
+                        storage.retain(getsizeof(edge)+getsizeof(edge[0])+getsizeof(following[key])+storage.pointer)
+                        back[key].append(edge);transitions+=1
+            links.append(back);counts=following;peak=max(peak,len(counts))
+            storage.refresh()
+        hist={length:n for (child,length),n in counts.items() if child==codes and length>=minimum}
+        if hist:
+            storage.retain(getsizeof(hist)+getsizeof(links)+sum(map(getsizeof,hist.values())))
+            out.append((idx,codes,order,hist,tuple(links),root))
+            for length,n in hist.items():histogram[length]+=n
+    total=sum(histogram.values())
+    if not total or min(histogram)!=minimum:raise RuntimeError("QUOTIENT_FIBER_WINDOW_DISTANCE")
+    evidence=dict(commuting_window_components=len(components),
+                  commuting_window_root_states=sum(len(c.edges) for c in components),
+                  commuting_window_local_length_entries=sum(len(t) for c in components for t in c.by_length),
+                  commuting_window_local_depth_caps=bounds,
+                  commuting_window_transitions=transitions,
+                  quotient_fiber_window_peak_state_lengths=peak,
+                  commuting_window_identity_labels=len(identity_labels),
+                  commuting_window_lengths=[{"length":d,"count":n} for d,n in sorted(histogram.items())])
+    return FiberWindow(proof,tuple(components),tuple(sorted(out,key=lambda p:p[0])),total,evidence)
