@@ -1048,6 +1048,7 @@ def test_prime_phase_word_bound_retains_labels_and_equal_multiset_phase_certific
 
 
 def test_affine_catalog_binds_full_physical_matrix_hull_and_keeps_materialized(monkeypatch):
+    from time import monotonic
     from multigpubfs import affine_coordinates, memory_admission as policy
 
     graph = GraphDefinition.matrix(1, 1, [([2], 3)], [1])
@@ -1059,6 +1060,9 @@ def test_affine_catalog_binds_full_physical_matrix_hull_and_keeps_materialized(m
     ), True)
     codec = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
     diagnostics = {}
+    # Other acquisition modules use the real monotonic clock. Keep this
+    # fixture future on every host, not at a fixed uptime.
+    deadline = monotonic() + 60.0
     original = affine_coordinates.compile_matrix_coordinates
     compiler_options = []
 
@@ -1073,7 +1077,7 @@ def test_affine_catalog_binds_full_physical_matrix_hull_and_keeps_materialized(m
         return policy.automatic_affine_coordinates(
             graph, "balanced", features, env or {}, {}, lambda: [dict(free_bytes=1 << 20)] * world,
             adapter="matrix", compact_allowed=True, save_all_states=archive, diagnostics=diagnostics,
-            deadline=12345.0,
+            deadline=deadline,
         )
 
     # Supply a future monotonic deadline without running any separate pilot.
@@ -1087,7 +1091,7 @@ def test_affine_catalog_binds_full_physical_matrix_hull_and_keeps_materialized(m
                                domain_kind="invariant-affine-hull", full_reachable_orbit_certified=False)
     assert sum(map(len, graph.exact_layers(3))) == 2  # Hull3 does not certify three reachable vertices.
     assert diagnostics["reachability"] == "INVARIANT_HULL_NOT_FULL_ORBIT_CERTIFICATE"
-    assert compiler_options[-1]["precompress"] is False and compiler_options[-1]["deadline"] == 12345.0
+    assert compiler_options[-1]["precompress"] is False and compiler_options[-1]["deadline"] == deadline
     for plan in plans.values():
         _, env = plan.memory.compile_launch({})
         assert env[policy.DENSE_AFFINE_ENV] == "matrix"
@@ -1108,7 +1112,7 @@ def test_affine_catalog_binds_full_physical_matrix_hull_and_keeps_materialized(m
     assert catalog().memory.workers.direct_rank == "0"
     assert catalog(world=1) is None
     assert catalog(env={"MGBFS_DENSE_PRODUCT_RANK": "1"}) is None
-    monkeypatch.setattr(affine_coordinates, "monotonic", lambda: 20000.0)
+    monkeypatch.setattr(affine_coordinates, "monotonic", lambda: deadline + 1)
     assert catalog() is None
     assert diagnostics["status"] == "ANALYSIS_UNVERIFIED"
     assert diagnostics["reason"] == "AFFINE_COMPILE_DEADLINE"
@@ -1119,6 +1123,7 @@ def test_affine_layout_catalog_binds_exact_request_control_and_live_memory(monke
     from hashlib import sha256
     import json
 
+    from time import monotonic
     from multigpubfs import affine_coordinates, memory_admission as policy
     from multigpubfs.physical_coordinates import certify_affine_basis
 
@@ -1149,12 +1154,15 @@ def test_affine_layout_catalog_binds_exact_request_control_and_live_memory(monke
     monkeypatch.setattr(affine_coordinates.AffineCoordinates, "compile_layout", proposal)
     monkeypatch.setattr(affine_coordinates, "monotonic", lambda: 100.0)
     diagnostics = {}
+    # Other acquisition modules use the real monotonic clock. Keep this
+    # fixture future on every host, not at a fixed uptime.
+    deadline = monotonic() + 60.0
 
     def catalog(*, capabilities=features, world=2, env=None, free=1 << 20):
         diagnostics.clear()
         return policy.automatic_affine_coordinates(
             graph, "balanced", capabilities, env or {}, {}, lambda: [dict(free_bytes=free)] * world,
-            adapter="matrix", compact_allowed=True, diagnostics=diagnostics, deadline=12345.0,
+            adapter="matrix", compact_allowed=True, diagnostics=diagnostics, deadline=deadline,
             topology=(True, (0,) * world),
         )
 
@@ -1162,7 +1170,7 @@ def test_affine_layout_catalog_binds_exact_request_control_and_live_memory(monke
     plans = {plan.recipe.candidate: plan for plan in (arm, *arm.alternatives)}
     canonical = next(codec for codec in policy.AFFINE_COORDINATES if codec.worker_value == "matrix")
     codec = next(codec for codec in policy.AFFINE_LAYOUT_COORDINATES if codec.worker_value == "matrix")
-    assert len(plans) == 8 and checked[-1] == ((0,), 12345.0)
+    assert len(plans) == 8 and checked[-1] == ((0,), deadline)
     for key, plan in plans.items():
         if plan.recipe.coordinates != codec:
             continue
