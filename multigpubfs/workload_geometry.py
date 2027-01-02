@@ -3977,7 +3977,7 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
 
     @classmethod
     @optional_proof
-    def compile(cls, graph, *, check=None, traversal=False, coupled_probe=None):
+    def compile(cls, graph, *, check=None, traversal=False, coupled_probe=None, fitting_probe=None):
         width = graph.state_elements
         action = graph._data["action"]
         if action["kind"] != "matrix":
@@ -4042,6 +4042,32 @@ class MatrixBlockProductLayers(_IndependentProductLayers):
                                        formulas_only=True)
             if plan is not None:
                 return plan
+            if traversal and fitting_probe is not None:
+                # Labels visibly shared across independent physical
+                # dependency blocks can become private in an invariant
+                # basis. Discover those coordinates before buying a
+                # potentially much larger synchronized physical closure.
+                dependencies = (
+                    (row, *(source for source, _ in terms if source not in fixed))
+                    for label in updates for row, terms in label
+                )
+                dependency_groups = [(block, ids) for block, ids in
+                    _move_support_groups(rows, dependencies, check) if ids]
+                if len(dependency_groups)>1:
+                    group_for={row:i for i,(block,_) in enumerate(dependency_groups) for row in block}
+                    witnessed=[]
+                    for label,matrix in enumerate(matrices):
+                        check();changed=set()
+                        for row,terms in enumerate(matrix):
+                            if row in group_for and any(
+                                wrap_i64(sum(w*start[j*cols+c] for j,w in terms))%modulus!=start[row*cols+c]
+                                for c in range(cols)):
+                                changed.add(group_for[row])
+                                if len(changed)>1:
+                                    witnessed.append(label);break
+                    if witnessed:
+                        plan=fitting_probe(tuple(witnessed))
+                        if plan is not None:return plan
             if traversal and coupled_probe is not None:
                 # An incomplete synchronization catalogue can hide a
                 # huge joined orbit even before the affine product's

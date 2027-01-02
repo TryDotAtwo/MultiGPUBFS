@@ -593,6 +593,19 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
                     session._coupled_subroute_history=observed
         return phase_memo["coupled_matrix"], None
 
+    def fitting_product(witnessed=None):
+        if "fitting_coupled_product" in phase_memo:
+            return phase_memo["fitting_coupled_product"],None
+        from .fitting_coupled_product import compile_fitting_coupled_product
+        result=compile_fitting_coupled_product(graph,check,evidence=evidence,
+                                                early_witnesses=witnessed)
+        # The early probe requires an actual private-label gain. If the
+        # physical proof subsequently fails, the unrestricted later offer
+        # remains admissible. A successful proof is never acquired twice.
+        if result is not None or witnessed is None:
+            phase_memo["fitting_coupled_product"]=result
+        return result,None
+
     def candidates():
         # Third item: independent candidate can move before a prefix. Stages
         # sharing phase memo, persistent radix state or swap bounds are not
@@ -625,8 +638,10 @@ def _analytic_plan(session, graph, check, selection_deadline, deadline, archive,
         if graph.action_kind == "matrix":
             yield "matrix_radix", radix, False
             yield "matrix_block_product", lambda: (MatrixBlockProductLayers.compile(
-                graph, check=check, traversal=True,coupled_probe=lambda:coupled_matrix()[0]), None), False
+                graph, check=check, traversal=True,coupled_probe=lambda:coupled_matrix()[0],
+                fitting_probe=lambda witnessed:fitting_product(witnessed)[0]), None), False
             yield "coupled_matrix", coupled_matrix, False
+            yield "fitting_coupled_product", fitting_product, False
             yield "matrix_radix_hidden_clock", radix_hidden_clock, False
         yield "affine_phase_product", deferred(".affine_product", "compile_affine_phase_product",
             method=None, kwargs=dict(check=check, traversal=True)), True
@@ -882,7 +897,15 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_permutation_separator_profile_entries=orbit.separator_profile_entries)
             if getattr(orbit,"cross_orbit",None) is not None:
                 report["coupled_permutation_cross_orbit"]=dict(orbit.cross_orbit)
-        if backend == "analytic_coupled_matrix":
+        if backend in ("analytic_coupled_matrix","analytic_fitting_coupled_product"):
+            if backend == "analytic_fitting_coupled_product":
+                report["fitting_coupled_product"]=dict(
+                    proof="invariant-module-bias-and-fitting-direct-sum-v1",
+                    hull_orders=list(orbit.hull_orders),splits=list(orbit.splits),
+                    certified_reachable_states=orbit.domain)
+                column_reduction=getattr(orbit,"column_reduction",None)
+                if column_reduction is not None:
+                    report["fitting_coupled_product"]["column_reduction"]=column_reduction
             report.update(coupled_matrix_profiles=orbit.profile_count,
                           coupled_matrix_distance_upper_bound=orbit.profile_distance_upper_bound,
                           coupled_matrix_factor_states=list(orbit.factor_state_counts),
@@ -931,6 +954,7 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
             "analytic_independent_permutation": "CERTIFIED_INDEPENDENT_PERMUTATION_FACTORS",
             "analytic_coupled_permutation": "CERTIFIED_SHARED_GENERATOR_DISTANCES",
             "analytic_coupled_matrix": "CERTIFIED_DETERMINISTIC_SHARED_FACTOR_DISTANCES",
+            "analytic_fitting_coupled_product": "CERTIFIED_INVARIANT_SHARED_FACTOR_DISTANCES",
             "analytic_prime_translation": "CERTIFIED_PRIME_TRANSLATION_FACTORS",
             "analytic_cyclic_translation": "CERTIFIED_CYCLIC_TRANSLATION_FACTORS",
             "analytic_matrix_translation": "CERTIFIED_MODULAR_MATRIX_TRANSLATIONS",

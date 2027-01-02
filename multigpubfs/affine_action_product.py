@@ -96,6 +96,21 @@ def _basis(q,n,columns,check):
     return tuple(tuple(row[i]*div%q for row in w) for i,div in active),prod(q//div for _,div in active)
 
 
+
+def _rooted_hull(q,n,labels,ideals,storage,check):
+    blocks,moves=_components(q,ideals,labels,check)
+    hull=[]
+    for block,rows in zip(blocks,moves):
+        check()
+        _,decoder,ds=_block_chart(q,block,ideals,rows,storage,check)
+        for k,d in enumerate(ds):
+            v=[0]*n
+            for i,row in zip(block,decoder):
+                v[i]=sum(a*d for j,a in row if j==k)%q
+            storage.retain(storage.tuple_bytes(n)+n*getsizeof(q))
+            hull.append(tuple(v))
+    return tuple(hull),prod(q//gcd(q,*v) for v in hull)
+
 @dataclass(frozen=True)
 class AffineActionProductLayers(AdditiveTranslationProductLayers):
     backend="analytic_affine_action_product"
@@ -123,19 +138,8 @@ class AffineActionProductLayers(AdditiveTranslationProductLayers):
         ideals=least_ideal_key(q,n,labels,check).divisors
         # Translation-only actions already have lower-cost specialised solvers.
         if not any(a*ideals[j]%q for rows in labels for _,_,t in rows for j,a in t):return None
-        blocks,moves=_components(q,ideals,labels,check)
-        hull=[]
-        for block,rows in zip(blocks,moves):
-            check()
-            _,decoder,ds=_block_chart(q,block,ideals,rows,storage,check)
-            for k,d in enumerate(ds):
-                v=[0]*n
-                for i,row in zip(block,decoder):
-                    v[i]=sum(a*d for j,a in row if j==k)%q
-                storage.retain(storage.tuple_bytes(n)+n*getsizeof(q))
-                hull.append(tuple(v))
+        hull,hcount=_rooted_hull(q,n,labels,ideals,storage,check)
         if not hull:return None
-        hcount=prod(q//gcd(q,*v) for v in hull)
         zero=(0,)*n
         operators=[];biases=[];bases=[];orders=[];active_labels=[]
         # Each displacement module is compressed before cross-action tests.

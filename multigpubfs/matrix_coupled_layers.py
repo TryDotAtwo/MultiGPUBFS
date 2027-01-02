@@ -264,11 +264,18 @@ def compile_coupled_matrix_layers(graph, check=None, *, evidence=None,preferred_
             positions.append(pos)
             states.append(rows)
             maps.append(transitions)
+    return compile_projected_factor_maps(seed,positions,states,maps,storage,
+                                         evidence=evidence,preferred_routes=preferred_routes)
+
+
+def compile_projected_factor_maps(seed,positions,states,maps,storage,*,evidence=None,preferred_routes=None):
+    """Exact synchronized product from independently certified local maps."""
     if len(states) < 2:
         return None
+    check=storage.check
     identities = tuple(tuple(range(len(rows))) for rows in states)
     by_label = []
-    for label in range(len(matrices)):
+    for label in range(len(maps[0])):
         check()
         active = tuple(i for i,m in enumerate(maps) if m[label] != identities[i])
         by_label.append(active)
