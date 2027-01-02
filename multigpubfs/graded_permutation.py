@@ -16,14 +16,20 @@ class GradedPermutation:
     coordinates: tuple
     moves: tuple
     domain: int
+    full_domain: bool
 
     @classmethod
     def compile(cls, graph):
         if graph.action["kind"] != "permutation":
             return None
-        rows = tuple(map(tuple, graph.action["generators"]))
-        active = tuple(i for i in range(graph.state_elements)
-                       if any(row[i] != i for row in rows))
+        rows = graph.action["generators"]
+        active = []
+        for i in range(graph.state_elements):
+            if any(row[i] != i for row in rows):
+                active.append(i)
+                if len(active)>_MAX_DEGREE:
+                    return None
+        active = tuple(active)
         n = len(active)
         if not 2 <= n <= _MAX_DEGREE or len({graph.start[i] for i in active}) != n:
             return None
@@ -40,7 +46,26 @@ class GradedPermutation:
                 inverse[j] = i
             if tuple(inverse) not in support:
                 return None
-        return cls(active, moves, factorial(n))
+        # Conjugates of actual transposition labels by products of actual
+        # generators remain in the generated subgroup. Their connected
+        # support components generate the corresponding symmetric groups.
+        # This is sufficient, not necessary, for the full physical domain.
+        pairs=set()
+        for row in moves:
+            changed=tuple(i for i,j in enumerate(row) if i!=j)
+            if len(changed)==2:pairs.add(changed)
+        pending=list(pairs)
+        while pending:
+            a,b=pending.pop()
+            for row in moves:
+                pair=tuple(sorted((row[a],row[b])))
+                if pair not in pairs:pairs.add(pair);pending.append(pair)
+        connected={0}
+        while True:
+            enlarged=connected|{y for a,b in pairs for x,y in ((a,b),(b,a)) if x in connected}
+            if enlarged==connected:break
+            connected=enlarged
+        return cls(active, moves, factorial(n), len(connected)==n)
 
     @property
     def words(self):
@@ -61,6 +86,10 @@ class GradedPermutation:
         if len(peer_access) != world or any(len(row) != world for row in peer_access):
             return None
         fixed = len(self.coordinates) * len(self.moves) + 8 + 8 * terminal_capacity
+        if any(type(row.get("free_bytes")) is not int or row["free_bytes"]<0
+               or type(row.get("additional_reserve_bytes",0)) is not int
+               or row.get("additional_reserve_bytes",0)<0 for row in inventory):
+            return None
         budgets = tuple(max(0, row["free_bytes"] - row.get("additional_reserve_bytes", 0))
                         for row in inventory)
         capacities = tuple(max(0, min(self.words, (budget-fixed-context_guard)//(2*_WORD_BYTES)))

@@ -67,9 +67,35 @@ is a deferred alternative, not excluded by failure of this check.
   calculations, not allocations on real GPUs.
 * CUDA is compiled and linked; actual execution, remote load traffic,
   occupancy and throughput are not measured. The native ABI and host
-  capacity proof are a candidate, not yet an automatically selected
-  production backend. Each layer scans half the ambient domain and may
+  capacity proof are an additional, narrowly admitted capacity fallback;
+  see the local selector conditions below. Each layer scans half the ambient domain and may
   perform many more rank evaluations than a push traversal; repeated
   small-layer terminal extraction has a cost as well. The one-bit
   representation is an additional capacity option, not evidence of
   a faster BFS. Keep existing measured alternatives and exact fallback.
+
+## Local automatic capacity fallback
+
+The ordinary local session can now discover the grade without an orbit
+name, obtain an independent full-domain certificate, and propose the
+one-bit allocation only when the summed usable memory is strictly below
+the necessary two-bit full-domain floor and no other exact arm survived
+ordinary native admission. Full symmetric orbit is independently
+certified when conjugates of actual transposition labels under the
+actual generator rows connect all active positions. Connected
+transpositions generate the full symmetric group; failure of this
+sufficient test is not an exclusion. An independent existing exact
+reachability proof is also accepted. An explicit arena override,
+archive contract, missing native marker, unproved peer topology, or
+unavailable capacity retains the old paths. Peer discovery is skipped
+when one rank can hold the exact arena, and the C++ backend rechecks
+actual access before allocation.
+
+One-bit output uses ordinary lexicographic physical ranks, not dihedral
+ring ranks; the host checks the precise allocation and word boundaries
+before returning its distinct receipt. It does not claim a layer clock
+or a measurement of direct peer loads. The ordinary selector fallback
+has speed status UNVERIFIED. This is not a general automatic post-run
+recovery yet; an admitted alternative whose eventual capacity is
+insufficient is a separate potential opportunity. External distributed
+worker topology is not admitted by this local direct-peer backend.

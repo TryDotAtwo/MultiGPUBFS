@@ -2313,6 +2313,26 @@ class BfsSession:
                     candidate, geometry = preliminary.dense, preliminary.dense_geometry
                     orbit = (dihedral_request(graph, max_seconds) if self._tune == "auto"
                              and not explicit_frontier_environment(env) else None)
+                    # Preserve an independently proved reachable count even
+                    # if the ordinary dihedral arena is later refused.
+                    graded_reachable = (orbit.get("orbit_reachable_states") if orbit else None)
+                    graded_structural = False
+                    if (orbit is None and request.automatic and self._tune=="auto" and not save_all_states
+                            and capabilities.get("graded_permutation_pull_v1") is True
+                            and "MGBFS_ORBIT_BITS" not in env and "MGBFS_DIHEDRAL_BITS" not in env
+                            and not explicit_frontier_environment(env)):
+                        from .graded_permutation import GradedPermutation
+                        grading = GradedPermutation.compile(graph)
+                        if grading is not None and grading.full_domain:
+                            grade_inventory=load_inventory() or ()
+                            if grade_inventory and all(type(row.get("free_bytes")) is int
+                                    and type(row.get("additional_reserve_bytes",0)) is int
+                                    for row in grade_inventory):
+                                available=sum(max(0,row["free_bytes"]-row.get("additional_reserve_bytes",0))
+                                              for row in grade_inventory)
+                                graded_structural = 8*grading.words <= available < (2*grading.domain+7)//8
+                                if graded_structural:
+                                    graded_reachable=grading.domain
                     rotations = (rotation_execution_candidates(graph, max_seconds, preset, env)
                                  if self._tune == "auto" and not save_all_states else {})
                     excluded = preliminary.excluded
@@ -2386,7 +2406,7 @@ class BfsSession:
                             geometry_arms = execution_geometry_arms(
                                 graph, native, base, base_env, probe_inventory, phase_limit,
                             )
-                    if (prepare_registry_recovery or candidate is not None or orbit is not None or rotations
+                    if (prepare_registry_recovery or candidate is not None or orbit is not None or rotations or graded_structural
                             or automatic and (preset == "maxmemory" or len(configurations) > 1 or geometry_arms)
                             or "hash_index_mapped" in configurations):
                         if probe_inventory is None:
@@ -2515,6 +2535,19 @@ class BfsSession:
                             if grouped is not None:
                                 orbit_requests["dihedral_dense_conjugate"] = grouped
                         orbit_requests.update(rotations)
+                        # Capacity-only recovery: only when ordinary admission
+                        # has refused the default and no alternate exact arm
+                        # is admitted. A full-domain pull is not a cheap speed
+                        # probe merely because its bitmap is small.
+                        if (automatic and self._tune == "auto" and not save_all_states
+                                and admitted.get(default) is False and not candidates and not orbit_requests
+                                and not selection_budget_expired(phase_limit)):
+                            from ._topspin import graded_permutation_capacity_request
+                            graded = graded_permutation_capacity_request(
+                                graph, max_seconds, capabilities, env, devices, load_inventory(),
+                                reachable=graded_reachable, deadline=phase_limit)
+                            if graded is not None:
+                                orbit_requests["graded_permutation_dense"] = graded
                         # Dihedral frontiers passed their own live ABI/memory admission;
                         # rotation descriptors still require execution comparison.
                         admitted.update({key: True for key in orbit_requests if key not in rotations})
