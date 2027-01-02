@@ -200,6 +200,63 @@ class _ProjectedCentralPermutation:
             yield tuple(state)
 
 
+class _ProfileDominance:
+    """A prior feasible word wins pointwise, and wins after any common suffix.
+
+    A query examines the parent and at most the remaining shared-label
+    fanout of recent same-support words. Each comparison reads one local
+    cost vector bank, so the comparison count is bounded by the bank reads
+    of one ordinary expansion. This is a work ceiling, not a claim that
+    every probe saves time. Losing the optional support index never changes
+    the exact answer.
+    """
+    def __init__(self, shared_count, storage):
+        self.storage = storage
+        self.width = max(0, shared_count-1)
+        self.index = {} if self.width else None
+        self.checked = self.pruned = 0
+
+    def signature(self, profile):
+        if self.index is None:
+            return None
+        self.storage.fits(self.storage.tuple_bytes(len(profile)) + sum(
+            getsizeof(b"") + len(row) for row in profile))
+        return tuple(bytes(v != inf for v in row) for row in profile)
+
+    def dominates(self, current, child, depth, profiles):
+        check = self.storage.check
+        self.checked += 1
+        if _dominates(current, child, 1, check):
+            self.pruned += 1
+            return True
+        try:
+            key = self.signature(child)
+            if key is None:
+                return False
+            bucket = self.index.get(key, ())
+            for previous in reversed(bucket):
+                if previous == current:
+                    continue
+                self.checked += 1
+                if _dominates(previous, child, depth-profiles[previous], check):
+                    self.pruned += 1
+                    return True
+            if key not in self.index:
+                bucket = deque(maxlen=self.width)
+                self.storage.retain(getsizeof(key)+sum(map(getsizeof,key))+
+                                    getsizeof(bucket)+self.storage.pointer)
+                self.index[key] = bucket
+            before = getsizeof(bucket)
+            bucket.append(child)
+            self.storage.retain(max(0,getsizeof(bucket)-before))
+        except ProofStorageExceeded:
+            # Only an optional search index is dropped. Do not discard the
+            # feasible profile, and never catch a deadline exception here.
+            self.index = None
+            self.storage.refresh()
+        return False
+
+
 def _profile_product(start, blocks, states, edges, actions, root, storage, shared_count, *,
                      invertible=False):
     """Exact distances for deterministic finite factors with private/shared labels.
@@ -223,6 +280,7 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
     max_distance = min(max_distance, covering_bound(root, 0))
     profiles = {root: 0}
     queue = deque([root])
+    dominance = _ProfileDominance(shared_count,storage)
     storage.refresh()
     size = getsizeof(root) + sum(map(getsizeof, root))
     progress = ProofProgress(check)
@@ -245,7 +303,8 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
                 if any(min(row) == inf for row in child):
                     continue
             max_distance = min(max_distance, covering_bound(child, depth))
-            if child not in profiles and not _dominates(root, child, depth, check):
+            if (child not in profiles and not _dominates(root, child, depth, check)
+                    and not dominance.dominates(current, child, depth, profiles)):
                 storage.retain(size + sum(getsizeof(v) for row in child for v in row if v != inf))
                 previous_size = getsizeof(profiles)
                 profiles[child] = depth
@@ -261,6 +320,7 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
     counts = {initial: Counter({base: 1})}
     parents = []
     del edges, actions, queue
+    dominance.index = None
     storage.refresh()
     for j, rows in enumerate(states):
         check()
@@ -306,6 +366,8 @@ def _profile_product(start, blocks, states, edges, actions, root, storage, share
     storage.fits(storage.tuple_bytes(max(histogram) + 1))
     plan = _CoupledLayers(start, blocks, parents, tuple(histogram[d] for d in range(max(histogram) + 1)))
     plan.profile_count = len(profiles)
+    plan.profile_dominance_checked = dominance.checked
+    plan.profile_dominance_pruned = dominance.pruned
     plan.profile_distance_upper_bound = max_distance
     plan.factor_state_counts = tuple(map(len, states))
     return plan
