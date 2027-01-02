@@ -74,6 +74,10 @@ static std::vector<uint8_t> pack(const MgbfsAffinePackedProgramV1& p,const std::
   for(uint32_t b=0;b<p.digit_bits;++b)if((z[d]>>b)&1u){const uint64_t at=uint64_t(d)*p.digit_bits+b;bytes[at/8]|=uint8_t(1u<<(at%8));}}
  return bytes;
 }
+static uint64_t reference_mix(uint64_t v){
+ v^=v>>30;v*=UINT64_C(0xbf58476d1ce4e5b9);v^=v>>27;
+ v*=UINT64_C(0x94d049bb133111eb);return v^(v>>31);
+}
 static std::vector<uint8_t> step(const MgbfsAffinePackedProgramV1& p,const std::vector<uint8_t>& input,uint32_t g){
  // Nontrivial stride and row test the real resident byte-SoA addressing.
  constexpr uint64_t stride=3,row=1;std::vector<uint8_t> soa(uint64_t(p.packed_bytes)*stride,0x93);
@@ -96,6 +100,26 @@ static std::vector<uint8_t> step(const MgbfsAffinePackedProgramV1& p,const std::
   if(mgbfs_affine_packed_sparse(&p))check(cursor.changed==cursor.end_changed,"every sparse changed row consumed");
  }else for(uint32_t i=cursor.next_digit;i<p.rank;++i)check(mgbfs_affine_packed_digit_width(&p,i)==0,"only unstored zero digits skipped");
  if(sparse)check(overlay.changed==overlay.end_changed&&!overlay.word&&!overlay.mask,"all nonzero sparse intervals consumed");
+ if(sparse){
+  const uint32_t first=mgbfs_affine_packed_prefix_bytes(&p,g);
+  check(first<=p.packed_bytes,"prefix extent");
+  uint64_t parent_hash=UINT64_C(0xf3e04982b5f6104e),full_hash=parent_hash;
+  for(uint32_t b=0;b<p.packed_bytes;++b){
+   full_hash=reference_mix(full_hash^output[b]^uint64_t(b));
+   if(b<first){
+    check(input[b]==output[b],"certified prefix contains only unchanged bytes");
+    parent_hash=reference_mix(parent_hash^input[b]^uint64_t(b));
+   }
+  }
+  auto suffix=mgbfs_affine_packed_sparse_cursor(&p,soa.data(),stride,row,g);
+  suffix.next_byte=first;
+  for(uint32_t b=first;b<p.packed_bytes;++b){
+   uint8_t byte=mgbfs_affine_packed_sparse_cursor_next(&suffix);
+   check(byte==output[b],"suffix starts at exact byte");
+   parent_hash=reference_mix(parent_hash^byte^uint64_t(b));
+  }
+  check(reference_mix(parent_hash)==reference_mix(full_hash),"ordered hash prefix continuation");
+ }
  check(cursor.word==0,"canonical stream tail drained");
  check(mgbfs_affine_packed_program_key_is_canonical(&p,output.data(),1,0),"destination canonical");
  return output;

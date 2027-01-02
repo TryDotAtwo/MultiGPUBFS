@@ -116,6 +116,12 @@ int mgbfs_segmented_padded_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 a
  * of input_stride bytes; output has output_elements planes of output_stride
  * i64 values. Output starts at row zero. Every input key is checked first.
  * A nonzero error invalidates the output tile; no partial archive commit. */
+/* Optional exact shared parent-prefix route. Same route/workspace
+ * contract plus checked maximum prefix extent, no reserved-field reuse. */
+int mgbfs_segmented_compact_affine_packed_prefix_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+ void* scratch, size_t scratch_bytes, uint32_t max_output_rows, uint32_t prefix_bytes, void* stream);
+int mgbfs_segmented_padded_affine_packed_prefix_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+ void* scratch, size_t scratch_bytes, uint32_t max_output_rows, uint32_t prefix_bytes, void* stream);
 int mgbfs_segmented_affine_packed_decode_v1(MgbfsAffinePackedDecodeArgsV1 args,
  uint32_t max_output_rows, void* stream);
 #ifdef __cplusplus
@@ -364,6 +370,17 @@ static MGBFS_AFFINE_PACKED_HD inline uint8_t mgbfs_affine_packed_sparse_cursor_n
  if(mask!=valid)out|=uint32_t(c->input[uint64_t(byte)*c->stride+c->parent])&~mask;
  c->word>>=8;c->mask>>=8;
  return uint8_t(out);
+}
+/* Bytes strictly before the first changed interval equal the parent.
+ * The empty directory (or a trailing zero-width interval only) has the
+ * full parent as prefix. Call only on a validated sparse program. */
+static MGBFS_AFFINE_PACKED_HD inline uint32_t mgbfs_affine_packed_prefix_bytes(
+ const MgbfsAffinePackedProgramV1* p,uint32_t generator){
+ const auto* directory=mgbfs_affine_packed_offsets(p);
+ if(directory[generator]==directory[generator+1])return p->packed_bytes;
+ const uint64_t bit=mgbfs_affine_packed_bit_offset(p,p->transition_columns[directory[generator]]);
+ const uint64_t byte=bit/8;
+ return uint32_t(byte<p->packed_bytes?byte:p->packed_bytes);
 }
 /* Select an independent kernel for the entire complete-label producer.
  * The old cursor visits at least ceil(stored_bits / max_digit_width)

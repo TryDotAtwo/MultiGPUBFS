@@ -233,6 +233,15 @@ pub(crate) struct PackedAffine {
     pub(crate) digest: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackedPrefixReuse {
+    pub(crate) key_bytes:u64,
+    pub(crate) prefix_bytes:u32,
+    pub(crate) reused_hash_bytes:u64,
+    pub(crate) nonzero_prefix_labels:u64,
+    pub(crate) shared_scratch_bytes:u64,
+    pub(crate) eligible:bool,
+}
 pub(crate) struct IdealDeviceArrays {
     pub(crate) offsets:Vec<u64>,
     pub(crate) coefficients:Vec<u32>,
@@ -451,6 +460,48 @@ impl PackedAffine {
     }
     pub(crate) fn route_generators(&self)->u32 {
         self.route_labels.as_ref().map_or(self.original_generator_count,Vec::len) as u32
+    }
+    /// Exact complete-label prefix work from the immutable sparse program.
+    /// The existing validate->prepare->sort scratch can hold M prefixes
+    /// per parent iff maximum first-change byte M<=G. Require fewer logical
+    /// parent+scratch bytes, compared with the existing overlay arm.
+    pub(crate) fn prefix_reuse(&self)->Option<PackedPrefixReuse>{
+        let g=self.route_generators() as usize;
+        let e=u64::from(self.key_bytes);
+        let width=u64::from(self.digit_bits);
+        let rank=self.rank_digits as u64;
+        let rows=self.transition_bias.len() as u64;
+        if !self.sparse_rows||g==0||width==0||rank==0||e==0
+           ||self.transition_offsets.len()<g+1{return None;}
+        let used=self.key_layout.as_ref().map_or(rank*width,|v|v.last().copied().unwrap_or(0)>>32);
+        if used==0{return None;}
+        // Mirror the existing CUDA overlay's conservative work gate.
+        let ideal=self.key_layout.is_some();
+        let low=width&width.wrapping_neg();
+        let offset=if ideal{7}else{8-low.min(8)};
+        let max_cover=(width+offset+7)/8;
+        let min_digits=if ideal{((e-1)*8+width)/width}else{rank};
+        if rows!=0&&rows*max_cover>=min_digits*g as u64{return None;}
+        let mut sum=0u64;let mut nonzero=0u64;let mut maximum=0u64;
+        for label in 0..g{
+            let a=*self.transition_offsets.get(label)? as usize;
+            let b=*self.transition_offsets.get(label+1)? as usize;
+            if a>b||b>rows as usize{return None;}
+            let f=if a==b{e}else{
+                let digit=*self.transition_columns.get(a)? as usize;
+                if digit>=self.rank_digits{return None;}
+                let bit=match &self.key_layout{Some(v)=>*v.get(digit)?>>32,None=>digit as u64*width};
+                (bit/8).min(e)
+            };
+            sum+=f;nonzero+=u64::from(f!=0);maximum=maximum.max(f);
+        }
+        // Each prefix word is written once and read once per nonzero
+        // label. Existing overlay reads every unaffected stored byte.
+        // Canonical zero-only keys excluded above.
+        let scratch=8*(maximum+nonzero);
+        Some(PackedPrefixReuse{key_bytes:e,prefix_bytes:maximum as u32,reused_hash_bytes:sum,
+             nonzero_prefix_labels:nonzero,shared_scratch_bytes:scratch,
+             eligible:maximum<=g as u64&&sum>maximum+scratch})
     }
     pub(crate) fn program_bytes(&self) -> Result<u64, &'static str> {
         let mut bytes = 152usize + 8 + self.key_layout.as_ref().map_or(0,|v|v.len()*8);
@@ -742,6 +793,9 @@ mod tests {
         let codec=PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,true,||None).unwrap();
         assert!(codec.coordinates.is_none());assert_eq!(codec.receipt["schema"],2);
         assert_eq!(codec.rank_digits,r);assert_eq!(codec.key_bytes,16);
+        let prefix=codec.prefix_reuse().unwrap();
+        assert_eq!(prefix.reused_hash_bytes,960);
+        assert!(!prefix.eligible); // hash reduction alone does not pay scratch
         for seed in 0..3 {
             let digits=(0..r).map(|i|((i+seed)%2) as u32).collect::<Vec<_>>();
             let key=codec.pack(&digits).unwrap();let physical=program_decode(&codec,&key);
@@ -774,6 +828,9 @@ mod tests {
         let ample=PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,true,||Some(u64::MAX)).unwrap();
         assert_eq!(actual.receipt,ample.receipt);assert_eq!(actual.key_bytes,64);
         assert_eq!(actual.program_bytes(),ample.program_bytes());
+        let prefix=actual.prefix_reuse().unwrap();
+        assert_eq!(prefix,PackedPrefixReuse{key_bytes:64,prefix_bytes:63,reused_hash_bytes:4032,
+            nonzero_prefix_labels:126,shared_scratch_bytes:1512,eligible:true});
         assert!(PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,true,||Some(0)).is_err());
         let ideal=PackedAffine::compile_layout(&graph,"matrix-rooted-ideal",false,true,||Some(u64::MAX)).unwrap();
         assert_eq!(ideal.key_bytes,56);
@@ -784,6 +841,28 @@ mod tests {
                 assert_eq!(program_decode(&actual,&program_step(&actual,label,&key)),graph.successor(&physical,label).unwrap());
             }
         }
+    }
+
+    #[test]
+    fn prefix_extent_not_full_key_controls_existing_scratch(){
+        let n=129usize;let q=12u32;
+        let identity=||(0..n*n).map(|i|i64::from(i/n==i%n)).collect::<Vec<_>>();
+        let mut all=identity();
+        for i in 0..n-1{all[i*n+n-1]=1;}
+        let mut generators=vec![MatrixGeneratorV2{matrix:all,modulo:q}];
+        for i in 0..31{
+            let mut matrix=identity();
+            matrix[(62+i%2)*n+n-1]=(i%11+1)as i64;
+            generators.push(MatrixGeneratorV2{matrix,modulo:q});
+        }
+        let graph=GraphDefinitionV2{schema:2,name:"prefix extent control".into(),
+            start:(0..n).map(|i|i64::from(i==n-1)).collect(),
+            generator_names:(0..generators.len()).map(|i|i.to_string()).collect(),expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:n as u32,cols:1,generators}};
+        let p=PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,true,||None).unwrap();
+        assert_eq!(p.key_bytes,64);assert_eq!(p.route_generators(),32);
+        assert_eq!(p.prefix_reuse().unwrap(),PackedPrefixReuse{key_bytes:64,prefix_bytes:31,
+            reused_hash_bytes:961,nonzero_prefix_labels:31,shared_scratch_bytes:496,eligible:true});
     }
 
     #[test]

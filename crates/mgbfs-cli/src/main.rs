@@ -434,6 +434,7 @@ fn key_info() -> serde_json::Value {
         ("segmented_affine_packed_archive_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_archive_abi_ready())),
         ("segmented_affine_packed_sparse_rows_v2",Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_sparse_rows_abi_ready())),
         ("segmented_affine_packed_wide_payload_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_wide_payload_abi_ready())),
+        ("segmented_affine_packed_shared_hash_prefix_v1", Value::from(segmented_abi_ready() && mgbfs_runtime::segmented_strategy::affine_packed_prefix_abi_ready())),
         ("segmented_affine_packed_max_key_bytes", Value::from(mgbfs_runtime::segmented_strategy::affine_packed_key_limit())),
         ("segmented_affine_packed_max_rank_digits", Value::from(256)),
         ("segmented_affine_packed_dynamic_program_v1", Value::from(dynamic_packed_program)),

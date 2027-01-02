@@ -73,6 +73,39 @@ struct AffinePackedActionT {
 };
 using AffinePackedAction=AffinePackedActionT<false>;
 using AffinePackedOverlayAction=AffinePackedActionT<true>;
+/* Prefixes are written by the existing parent validation phase, then
+ * consumed only by prepare before CUB overwrites the two output arrays.
+ * Scatter deliberately inherits the full exact overlay, not hash state. */
+struct AffinePackedPrefixAction : AffinePackedOverlayAction {
+ const uint32_t* prefix_lo;
+ const uint32_t* prefix_hi;
+ uint32_t prefix_limit;
+ __device__ uint64_t hash(uint32_t child,uint64_t seed,uint32_t bits)const {
+  if(*error)return 0;
+  const uint32_t parent=child/generators;
+  auto next=overlay(child);
+  // The existing overlay cursor already loaded the sparse directory and
+  // first offset. Reuse it rather than reading the same program twice.
+  const uint32_t byte=next.bit/8;
+  const uint32_t first=byte<elements?byte:elements;
+  if(first>prefix_limit){
+   atomicOr(const_cast<uint32_t*>(error),uint32_t(MGBFS_AFFINE_PACKED_BAD_PROGRAM));
+   return 0;
+  }
+  uint64_t h=seed;
+  if(first){
+   const uint64_t at=uint64_t(first-1)*count+parent;
+   h=uint64_t(prefix_lo[at])|(uint64_t(prefix_hi[at])<<32);
+  }
+  if(first<elements){
+   next.next_byte=first;
+   for(uint32_t e=first;e<elements;++e)
+    h=mix64(h^uint64_t(mgbfs_affine_packed_sparse_cursor_next(&next))^uint64_t(e));
+  }
+  return finish_hash(h,bits);
+ }
+};
 template<class Action>
 constexpr bool is_affine_packed_action=std::is_same_v<Action,AffinePackedAction>||
- std::is_same_v<Action,AffinePackedOverlayAction>;
+ std::is_same_v<Action,AffinePackedOverlayAction>||
+ std::is_same_v<Action,AffinePackedPrefixAction>;

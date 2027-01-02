@@ -2843,6 +2843,30 @@ __global__ void affine_packed_validate_keys(MgbfsAffinePackedProgramV1 program,
   if(!mgbfs_affine_packed_program_key_is_canonical(&program,input,stride,begin+row))
    atomicOr(error,uint32_t(MGBFS_AFFINE_PACKED_BAD_KEY));
 }
+/* Fused existing canonical-key validation and exact parent-prefix
+ * production. One thread owns one parent; every written prefix belongs
+ * to that parent's pre-sort scratch column, and no final hash is stored
+ * there. Prefix bytes are SoA across parents for coalesced stores. The ordinary same-stream prepare/read/sort lifetime is enough. */
+__global__ void affine_packed_validate_prefix(MgbfsAffinePackedProgramV1 program,
+ const uint32_t* program_status,const uint8_t* input,uint64_t stride,uint32_t count,
+ uint32_t prefix_bytes,uint64_t seed,uint32_t* lo,uint32_t* hi,uint32_t* error){
+ if(program_status[0]||program_status[1]!=MGBFS_AFFINE_PACKED_READY_V1){
+  if(!blockIdx.x&&!threadIdx.x)atomicOr(error,uint32_t(MGBFS_AFFINE_PACKED_NOT_READY));
+  return;
+ }
+ if(*error)return;
+ for(uint64_t row=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;row<count;row+=uint64_t(blockDim.x)*gridDim.x){
+  if(!mgbfs_affine_packed_program_key_is_canonical(&program,input,stride,row)){
+   atomicOr(error,uint32_t(MGBFS_AFFINE_PACKED_BAD_KEY));continue;
+  }
+  uint64_t h=seed;
+  for(uint32_t e=0;e<prefix_bytes;++e){
+   h=mix64(h^uint64_t(input[uint64_t(e)*stride+row])^uint64_t(e));
+   const uint64_t at=uint64_t(e)*count+row;
+   lo[at]=uint32_t(h);hi[at]=uint32_t(h>>32);
+  }
+ }
+}
 __global__ void affine_packed_decode(MgbfsAffinePackedDecodeArgsV1 args){
  if(*args.error)return;
  const uint64_t total=uint64_t(args.count)*args.program.output_elements;
@@ -2894,9 +2918,9 @@ extern "C" int mgbfs_segmented_affine_packed_validate_residue_v1(MgbfsAffinePack
  return int(cudaGetLastError());
 }
 
-template<bool Compact>
+template<bool Compact,bool Prefix=false>
 static int affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
- void* scratch,size_t scratch_bytes,uint32_t max_output_rows,void* opaque_stream){
+ void* scratch,size_t scratch_bytes,uint32_t max_output_rows,void* opaque_stream,uint32_t prefix_bytes=0){
  const auto& p=args.program;
  const uint64_t children=uint64_t(args.count)*p.generators;
  const uint64_t output_rows=Compact?children:uint64_t(args.world)*args.shards*args.queue_capacity;
@@ -2914,9 +2938,23 @@ static int affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
  if(rc!=cudaSuccess)return int(rc);
  if(children&&(!scratch||uintptr_t(scratch)%kAlignment||scratch_bytes<workspace.total))return int(cudaErrorInvalidValue);
  const auto stream=static_cast<cudaStream_t>(opaque_stream);
+ uint32_t* lo=nullptr;uint32_t* hi=nullptr;
+ if constexpr(Prefix){
+  if(!prefix_bytes||prefix_bytes>p.packed_bytes||prefix_bytes>p.generators||
+     !mgbfs_affine_packed_overlay_preferred(&p))return int(cudaErrorInvalidValue);
+  if(children){
+   auto* base=static_cast<char*>(scratch);
+   lo=reinterpret_cast<uint32_t*>(base+workspace.keys_out);
+   hi=reinterpret_cast<uint32_t*>(base+workspace.origins_out);
+  }
+ }
  if(args.count){
-  affine_packed_validate_keys<<<affine_packed_blocks(args.count),256,0,stream>>>(p,args.program_status,
-   args.parents,args.parent_stride,0,args.count,args.error);
+  if constexpr(Prefix)
+   affine_packed_validate_prefix<<<affine_packed_blocks(args.count),256,0,stream>>>(
+    p,args.program_status,args.parents,args.parent_stride,args.count,prefix_bytes,args.seed,lo,hi,args.error);
+  else
+   affine_packed_validate_keys<<<affine_packed_blocks(args.count),256,0,stream>>>(p,args.program_status,
+    args.parents,args.parent_stride,0,args.count,args.error);
   if((rc=cudaGetLastError())!=cudaSuccess)return int(rc);
  }
  // The dense/uncertain path retains its original kernel and register
@@ -2930,9 +2968,13 @@ static int affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
    args.world,args.source,args.shards,args.queue_capacity,args.parent_begin,args.owner_to_rank,args.owner_cuts,
    args.records,args.counts,args.error,args.payload,scratch,workspace,stream,0,0);
  };
- if(mgbfs_affine_packed_overlay_preferred(&p))
-  return route(AffinePackedOverlayAction{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error});
- return route(AffinePackedAction{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error});
+ if constexpr(Prefix)
+  return route(AffinePackedPrefixAction{{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error},lo,hi,prefix_bytes});
+ else{
+  if(mgbfs_affine_packed_overlay_preferred(&p))
+   return route(AffinePackedOverlayAction{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error});
+  return route(AffinePackedAction{p.packed_bytes,p.generators,args.count,args.parent_stride,args.parents,p,args.error});
+ }
 }
 
 extern "C" int mgbfs_segmented_compact_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
@@ -2944,6 +2986,15 @@ extern "C" int mgbfs_segmented_compact_affine_packed_route_v1(MgbfsAffinePackedR
 extern "C" int mgbfs_segmented_padded_affine_packed_route_v1(MgbfsAffinePackedRouteArgsV1 args,
  void* scratch,size_t scratch_bytes,uint32_t max_output_rows,void* opaque_stream){
  return affine_packed_route_v1<false>(args,scratch,scratch_bytes,max_output_rows,opaque_stream);
+}
+
+extern "C" int mgbfs_segmented_compact_affine_packed_prefix_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+ void* scratch,size_t scratch_bytes,uint32_t max_output_rows,uint32_t prefix_bytes,void* opaque_stream){
+ return affine_packed_route_v1<true,true>(args,scratch,scratch_bytes,max_output_rows,opaque_stream,prefix_bytes);
+}
+extern "C" int mgbfs_segmented_padded_affine_packed_prefix_route_v1(MgbfsAffinePackedRouteArgsV1 args,
+ void* scratch,size_t scratch_bytes,uint32_t max_output_rows,uint32_t prefix_bytes,void* opaque_stream){
+ return affine_packed_route_v1<false,true>(args,scratch,scratch_bytes,max_output_rows,opaque_stream,prefix_bytes);
 }
 
 extern "C" int mgbfs_segmented_affine_packed_decode_v1(MgbfsAffinePackedDecodeArgsV1 args,

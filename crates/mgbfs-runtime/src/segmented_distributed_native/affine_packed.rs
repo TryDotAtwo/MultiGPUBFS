@@ -75,6 +75,7 @@ const _: [(); 8] = [(); std::mem::align_of::<DecodeArgs>()];
 type Validate = unsafe extern "C" fn(Program, *mut u32, *mut c_void) -> i32;
 pub(super) type Route =
     unsafe extern "C" fn(RouteArgs, *mut c_void, usize, u32, *mut c_void) -> i32;
+type PrefixRoute = unsafe extern "C" fn(RouteArgs, *mut c_void, usize, u32, u32, *mut c_void) -> i32;
 type Decode = unsafe extern "C" fn(DecodeArgs, u32, *mut c_void) -> i32;
 #[derive(Clone, Copy)]
 struct Functions {
@@ -82,6 +83,8 @@ struct Functions {
     residue: Option<Validate>,
     route: Route,
     padded: Option<Route>,
+    prefix: Option<PrefixRoute>,
+    prefix_padded: Option<PrefixRoute>,
     decode: Decode,
 }
 impl Functions {
@@ -106,6 +109,8 @@ impl Functions {
                 validate: symbol(b"mgbfs_segmented_affine_packed_validate_v1\0")?,
                 route: symbol(b"mgbfs_segmented_compact_affine_packed_route_v1\0")?,
                 padded: symbol(b"mgbfs_segmented_padded_affine_packed_route_v1\0"),
+                prefix: symbol(b"mgbfs_segmented_compact_affine_packed_prefix_route_v1\0"),
+                prefix_padded: symbol(b"mgbfs_segmented_padded_affine_packed_prefix_route_v1\0"),
                 decode: symbol(b"mgbfs_segmented_affine_packed_decode_v1\0")?,
             })
         }
@@ -125,6 +130,8 @@ pub(super) struct Device {
     pub(super) status: Buffer,
     route: Route,
     route_launches: Cell<u64>,
+    prefix_launches: Cell<u64>,
+    prefix_bytes: u32,
     archive_output: bool,
     rolling_history_proof: Option<&'static str>,
     functions: Functions,
@@ -159,6 +166,9 @@ impl Device {
             arrays.push(buffer);
             Ok(ptr)
         }
+        let prefix_bytes=if functions.prefix.is_some()&&functions.prefix_padded.is_some(){
+            host.prefix_reuse().filter(|p|p.eligible).map_or(0,|p|p.prefix_bytes)
+        }else{0};
         let mut arrays = Vec::new();
         let ideal=host.key_layout.is_some();
         if ideal&&!crate::segmented_strategy::affine_packed_ideal_abi_ready(){return Err("AFFINE_PACKED_IDEAL_ABI_UNAVAILABLE".into());}
@@ -220,6 +230,8 @@ impl Device {
             status,
             route: functions.route,
             route_launches: Cell::new(0),
+            prefix_launches: Cell::new(0),
+            prefix_bytes,
             archive_output,
             rolling_history_proof,
             functions,
@@ -240,12 +252,23 @@ impl Device {
         stream: *mut c_void,
         padded:bool,
     ) -> Result<()> {
-        let route=if padded{self.functions.padded.ok_or("AFFINE_PACKED_WIDE_PAYLOAD_ABI_MISSING")?}else{self.route};
-        crate::generic_native::checked!(mgbfs_segmented_compact_affine_packed_route_v1, unsafe {
-            route(args, scratch, bytes, max_rows, stream)
-        })?;
+        if self.prefix_bytes!=0 {
+            let route=(if padded{self.functions.prefix_padded}else{self.functions.prefix})
+                .ok_or("AFFINE_PACKED_PREFIX_ABI_MISSING")?;
+            crate::generic_native::checked!(mgbfs_segmented_compact_affine_packed_prefix_route_v1, unsafe {
+                route(args,scratch,bytes,max_rows,self.prefix_bytes,stream)
+            })?;
+        }else{
+            let route=if padded{self.functions.padded.ok_or("AFFINE_PACKED_WIDE_PAYLOAD_ABI_MISSING")?}else{self.route};
+            crate::generic_native::checked!(mgbfs_segmented_compact_affine_packed_route_v1, unsafe {
+                route(args, scratch, bytes, max_rows, stream)
+            })?;
+        }
         self.route_launches
             .set(self.route_launches.get().saturating_add(1));
+        if self.prefix_bytes!=0{
+            self.prefix_launches.set(self.prefix_launches.get().saturating_add(1));
+        }
         Ok(())
     }
     pub(super) fn decode(
@@ -350,7 +373,18 @@ impl Device {
             "variable_ideal_key":self.program.abi_version>=3,
             "packed_future_membership_supported":if self.program.abi_version>=3{crate::segmented_strategy::packed_ideal_future_history_abi_ready()}else{crate::segmented_strategy::packed_future_history_abi_ready()},
             "original_generators":self.host.original_generator_count,
-            "route_launches":self.route_launches.get()});
+            "route_launches":self.route_launches.get(),
+            "shared_hash_prefix_abi":self.functions.prefix.is_some()&&self.functions.prefix_padded.is_some(),
+            "shared_hash_prefix_selected":self.prefix_bytes!=0,
+            "shared_hash_prefix_launches":self.prefix_launches.get()});
+        if let Some(p)=self.host.prefix_reuse(){
+            result["shared_hash_prefix_geometry"]=serde_json::json!({
+                "scope":"STRUCTURAL_WORK_ONLY","key_bytes":p.key_bytes,"prefix_bytes":p.prefix_bytes,
+                "reused_hash_bytes_per_parent":p.reused_hash_bytes,
+                "nonzero_prefix_labels":p.nonzero_prefix_labels,
+                "scratch_read_write_bytes_per_parent":p.shared_scratch_bytes,
+                "structural_eligible":p.eligible});
+        }
         if self.host.sparse_rows {
             result["transition_layout"]="sparse-changed-delta-rows-v2".into();
             result["transition_rows"]=self.host.transition_bias.len().into();

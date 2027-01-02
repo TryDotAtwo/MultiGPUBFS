@@ -1361,6 +1361,15 @@ pub fn affine_packed_wide_payload_abi_ready()->bool{
     #[cfg(not(all(feature="cuda",target_os="linux")))]
     false
 }
+/// Optional prefix hash preparation in pre-sort scratch, same exact byte hash.
+pub fn affine_packed_prefix_abi_ready()->bool{
+    #[cfg(all(feature="cuda",target_os="linux"))]
+    {affine_packed_output_abi_ready()
+      &&!unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_segmented_compact_affine_packed_prefix_route_v1\0".as_ptr().cast())}.is_null()
+      &&!unsafe{libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_segmented_padded_affine_packed_prefix_route_v1\0".as_ptr().cast())}.is_null()}
+    #[cfg(not(all(feature="cuda",target_os="linux")))]
+    false
+}
 pub fn affine_packed_sparse_rows_abi_ready()->bool{
     #[cfg(all(feature="cuda",target_os="linux"))]
     {
