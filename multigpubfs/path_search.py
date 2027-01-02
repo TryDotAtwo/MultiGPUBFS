@@ -1153,7 +1153,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                 if binary_chart is not None and raw_path_geometry_dominates(binary_chart,graph):
                     binary_attempted=True
                     projected=compile_binary_hull_path(binary_chart,indexed,mode,max_seconds,started,
-                        extra_steps=extra_steps,direction=direction,output_bounded=output_bounded)
+                        extra_steps=extra_steps,direction=direction,output_bounded=output_bounded,source_graph=graph,check=checked)
                     if projected:return deadline,projected,None
             if graph.action_kind=="matrix":
                 # Hidden invariant factors with private closures can
@@ -1178,7 +1178,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                 options={"_analytic_product":witness}
             elif binary_chart is not None and not binary_attempted:
                 projected=compile_binary_hull_path(binary_chart,indexed,mode,max_seconds,started,
-                    extra_steps=extra_steps,direction=direction,output_bounded=output_bounded)
+                    extra_steps=extra_steps,direction=direction,output_bounded=output_bounded,source_graph=graph,check=checked)
                 if projected:return deadline,projected,None
         except _Stopped:
             return deadline, {"_selection_timed_out":True}, None
@@ -1478,7 +1478,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
             writer.flush()
             report["completed_through_length"] = length
         return
-    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_fitting_shared_path", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path", "analytic_reversible_tuple_stabilizer_path"):
+    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_fitting_shared_path", "analytic_binary_affine_normal_nearest", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path", "analytic_reversible_tuple_stabilizer_path"):
         report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])
