@@ -163,8 +163,8 @@ impl Device {
         let program = Program {
             abi_version: if host.sparse_rows{2}else{1},
             struct_bytes: 152,
-            prime: host.coordinates.prime,
-            rank: host.coordinates.basis.len() as u32,
+            prime: host.prime,
+            rank: host.rank_digits as u32,
             digit_bits: host.digit_bits,
             packed_bytes: host.key_bytes,
             generators: host.route_generators(),
@@ -186,7 +186,7 @@ impl Device {
             decode_tables: upload(&host.tables, device, &mut arrays)?,
         };
         let status = Buffer::new(8, device)?;
-        if host.receipt["adapter"] == "matrix-residue" {
+        if host.receipt["adapter"] == "matrix-residue" || host.receipt["adapter"]=="matrix-rooted-sparse" {
             let validate = functions
                 .residue
                 .ok_or("AFFINE_PACKED_RESIDUE_ABI_REQUIRED")?;
@@ -344,7 +344,7 @@ impl Device {
             "original_output":"gpu-original-i64-v1","program_digest":self.host.digest,
             "archive_output":self.archive_output.then_some("gpu-original-i64-v1"),
             "rolling_history_proof":self.rolling_history_proof,
-            "original_generators":self.host.coordinates.move_linear.len(),
+            "original_generators":self.host.original_generator_count,
             "route_launches":self.route_launches.get()});
         if self.host.sparse_rows {
             result["transition_layout"]="sparse-changed-delta-rows-v2".into();

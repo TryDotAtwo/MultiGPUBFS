@@ -1,0 +1,157 @@
+//! Compact exact rooted modular program. No dense affine model is materialized.
+use super::*;
+use mgbfs_core::graph_definition::GraphAction;
+use std::collections::{BTreeSet,VecDeque};
+use sha2::{Digest,Sha256};
+use std::io::{self,Write};
+
+struct HashWriter(Sha256);
+impl Write for HashWriter {
+    fn write(&mut self,b:&[u8])->io::Result<usize>{self.0.update(b);Ok(b.len())}
+    fn flush(&mut self)->io::Result<()>{Ok(())}
+}
+fn streaming_digest(value:&serde_json::Value)->String {
+    fn write(v:&serde_json::Value,w:&mut HashWriter)->io::Result<()>{
+        match v {
+            serde_json::Value::Object(o)=>{
+                w.write_all(b"{")?;let mut keys=o.keys().collect::<Vec<_>>();keys.sort();
+                for (i,k) in keys.into_iter().enumerate(){if i>0{w.write_all(b",")?;}
+                    serde_json::to_writer(&mut *w,k)?;w.write_all(b":")?;write(&o[k],w)?;}
+                w.write_all(b"}")
+            },
+            serde_json::Value::Array(a)=>{w.write_all(b"[")?;for(i,x)in a.iter().enumerate(){if i>0{w.write_all(b",")?;}write(x,w)?;}w.write_all(b"]")},
+            _=>{serde_json::to_writer(w,v)?;Ok(())}
+        }
+    }
+    let mut writer=HashWriter(Sha256::new());write(value,&mut writer).expect("hash writer");
+    format!("{:x}",writer.0.finalize())
+}
+
+pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool,
+    headroom:impl FnOnce()->Option<u64>)->Result<PackedAffine,&'static str>{
+    let GraphAction::Matrix{rows,cols,generators}=&graph.action else{return Err("ROOTED_SPARSE_ACTION");};
+    let (n,c)=(*rows as usize,*cols as usize);let width=graph.start.len();
+    if !(1..=MAX_WIDTH).contains(&width)||n.checked_mul(c)!=Some(width)||generators.is_empty()
+        ||generators.len()!=graph.generator_names.len(){return Err("ROOTED_SPARSE_DIMENSION");}
+    let q=generators[0].modulo;
+    if !(2..1<<31).contains(&q)||graph.start.iter().any(|&v|v<0||v>=i64::from(q)){return Err("ROOTED_SPARSE_CANONICAL");}
+    let available=headroom();let limit=available.unwrap_or(LEGACY_PROGRAM_BYTES);
+    let words=(n+63)/64;
+    let minimum_scratch=n as u128*words as u128*8+width as u128*16+
+        generators.len() as u128*8*std::mem::size_of::<usize>() as u128;
+    let minimum_wire=(width as u128+generators.len() as u128)*4;
+    if minimum_scratch+minimum_wire>u128::from(limit){return Err(HOST_STORAGE_REFUSAL);}
+    let origin=graph.start.iter().map(|&v|v as u32).collect::<Vec<_>>();
+    let mut deps=vec![vec![0u64;words];n];let mut variable=vec![false;width];
+    let displacement=|m:&[i64],i:usize|{
+        let (row,col)=(i/c,i%c);
+        let mut v=0;
+        for k in 0..n {v=addmul(v,m[row*n+k].rem_euclid(i64::from(q)) as u32,origin[k*c+col],q);}
+        (v+q-origin[i])%q
+    };
+    for g in generators{
+        if g.modulo!=q||g.matrix.len()!=n*n{return Err("ROOTED_SPARSE_CANONICAL");}
+        for(i,row) in g.matrix.chunks_exact(n).enumerate(){
+            if !q.is_power_of_two()&&super::super::row_may_wrap(row,q){return Err("ROOTED_SPARSE_WRAP");}
+            for(j,&v)in row.iter().enumerate(){if v.rem_euclid(i64::from(q))!=0{deps[j][i/64]|=1u64<<(i%64);}}
+        }
+        for i in 0..width{if displacement(&g.matrix,i)!=0{variable[i]=true;}}
+    }
+    let mut todo:VecDeque<_>=(0..width).filter(|&i|variable[i]).collect();
+    while let Some(i)=todo.pop_front(){let(col,src)=(i%c,i/c);
+        for (w,&mask) in deps[src].iter().enumerate(){let mut mask=mask;while mask!=0{
+            let j=w*64+mask.trailing_zeros() as usize;mask&=mask-1;let dst=j*c+col;
+            if !variable[dst]{variable[dst]=true;todo.push_back(dst);}
+        }}
+    }
+    let pivots=(0..width).filter(|&i|variable[i]).collect::<Vec<_>>();let r=pivots.len();
+    let bits=32-(q-1).leading_zeros();let key_bytes=((r*bits as usize+7)/8).max(1);
+    let coefficient=|m:&[i64],i:usize,j:usize|{
+        let (dst,src)=(pivots[i],pivots[j]);
+        let v=if dst%c==src%c{m[dst/c*n+src/c].rem_euclid(i64::from(q)) as u32}else{0};
+        delta_coefficient(v,q,i==j)
+    };
+    let mut lengths=reserved::<(usize,usize)>(generators.len())?;let mut wire_words=width+r;
+    for g in generators {let mut changed=0;let mut nnz=0;
+        for i in 0..r{let k=(0..r).filter(|&j|coefficient(&g.matrix,i,j)!=0).count();
+            if k!=0||displacement(&g.matrix,pivots[i])!=0{changed+=1;nnz+=k;}}
+        lengths.push((changed,nnz));
+        wire_words=wire_words.checked_add(1+3*changed+2*nnz).ok_or("ROOTED_SPARSE_LIMIT")?;
+    }
+    let wire_bytes=wire_words.checked_mul(4).ok_or("ROOTED_SPARSE_LIMIT")?;
+    let scratch=usize::try_from(minimum_scratch).map_err(|_|HOST_STORAGE_REFUSAL)?;
+    if (wire_bytes+scratch) as u64>limit{return Err(HOST_STORAGE_REFUSAL);}
+    let mut wire=reserved::<u32>(wire_words)?;wire.extend_from_slice(&origin);wire.extend(pivots.iter().map(|&i|i as u32));
+    let mut ranges=reserved::<(usize,usize)>(generators.len())?;
+    for(g,&(changed,_))in generators.iter().zip(&lengths){
+        let begin=wire.len();wire.push(changed as u32);
+        for i in 0..r{let bias=displacement(&g.matrix,pivots[i]);
+            let count=(0..r).filter(|&j|coefficient(&g.matrix,i,j)!=0).count();
+            if bias==0&&count==0{continue;}
+            wire.extend([i as u32,bias,count as u32]);
+            for j in 0..r{let v=coefficient(&g.matrix,i,j);if v!=0{wire.extend([j as u32,v]);}}
+        }
+        ranges.push((begin,wire.len()));
+    }
+    if wire.len()!=wire_words{return Err("ROOTED_SPARSE_SHAPE");}
+    let mut labels=reserved::<usize>(generators.len())?;let mut seen=BTreeSet::new();
+    for(i,&(a,b))in ranges.iter().enumerate(){if !reduce||(lengths[i].0!=0&&seen.insert(&wire[a..b])){labels.push(i);}}
+    if labels.is_empty(){labels.push(0);}
+    let nnz=labels.iter().map(|&i|lengths[i].1).sum();
+    let changed=labels.iter().map(|&i|lengths[i].0).sum();
+    let full=ProgramShape{transition_rows:labels.len()*r,transition_nnz:nnz,changed_rows:changed,
+        generators:labels.len(),sparse_rows:false,outputs:width,decode_nnz:r,table_entries:0};
+    let shape=if sparse_requested{let sparse=ProgramShape{sparse_rows:true,..full};
+        if sparse.bytes()?>=full.bytes()?{return Err("AFFINE_PACKED_SPARSE_ROWS_NOT_SMALLER");}sparse}else{full};
+    let program_bytes=shape.bytes()?;
+    // Wire + hex receipt, report clone/serialization, compact Value and
+    // label text, live sparse program and bounded dependency/range scratch.
+    // The eight-wire bound covers these simultaneous string phases without
+    // a dense JSON tree or full tagged program. Unknown host headroom uses
+    // the historical allocation allowance, never an assumed large budget.
+    let label_bytes=graph.generator_names.iter().map(|s|s.len() as u128).sum::<u128>();
+    let required=u128::from(program_bytes)+8*wire_bytes as u128+scratch as u128+
+        label_bytes*8+(graph.generator_names.len() as u128+24)*2*std::mem::size_of::<serde_json::Value>() as u128;
+    if required>u128::from(limit){return Err(if available.is_none(){HOST_STORAGE_UNVERIFIED}else{HOST_STORAGE_REFUSAL});}
+    let lens=shape.arrays()?;
+    let mut out=PackedAffine{coordinates:None,prime:q,rank_digits:r,original_generator_count:generators.len(),
+        route_labels:None,digit_bits:bits,key_bytes:key_bytes as u32,output_elements:width as u32,sparse_rows:shape.sparse_rows,
+        transition_offsets:reserved(lens[0].0)?,transition_columns:reserved(lens[1].0)?,
+        transition_coefficients:reserved(lens[2].0)?,transition_bias:reserved(lens[3].0)?,
+        decode_offsets:reserved(lens[4].0)?,decode_columns:reserved(lens[5].0)?,
+        decode_coefficients:reserved(lens[6].0)?,decode_bias:reserved(lens[7].0)?,
+        table_offsets:reserved(lens[8].0)?,table_lengths:reserved(lens[9].0)?,tables:reserved(lens[10].0)?,
+        receipt:serde_json::Value::Null,digest:String::new()};
+    if shape.sparse_rows{out.transition_offsets.resize(labels.len()+1,0);out.transition_columns.resize(changed,0);}
+    out.transition_offsets.push(0);
+    for(g,&label)in labels.iter().enumerate(){let(a,b)=ranges[label];let mut at=a+1;
+        for i in 0..r{
+            if at<b&&wire[at] as usize==i{
+                let bias=wire[at+1];let count=wire[at+2] as usize;at+=3;
+                if shape.sparse_rows{out.transition_columns[out.transition_bias.len()]=i as u32;}
+                for _ in 0..count{out.transition_columns.push(wire[at]);out.transition_coefficients.push(wire[at+1]);at+=2;}
+                out.transition_bias.push(bias);out.transition_offsets.push(out.transition_coefficients.len() as u64);
+            }else if !shape.sparse_rows{out.transition_bias.push(0);out.transition_offsets.push(out.transition_coefficients.len() as u64);}
+        }
+        if at!=b{return Err("ROOTED_SPARSE_SHAPE");}
+        if shape.sparse_rows{out.transition_offsets[g+1]=out.transition_bias.len() as u64;}
+    }
+    out.decode_offsets.push(0);let mut at=0;
+    for i in 0..width{out.decode_bias.push(origin[i]);
+        if pivots.get(at)==Some(&i){out.decode_columns.push(at as u32);out.decode_coefficients.push(1);at+=1;}
+        out.decode_offsets.push(out.decode_columns.len() as u64);out.table_offsets.push(0);out.table_lengths.push(0);
+    }
+    if out.program_bytes()?!=program_bytes{return Err("AFFINE_PACKED_PROGRAM_GEOMETRY");}
+    let graph_digest=graph.semantic_digest().map_err(|_|"AFFINE_PACKED_GRAPH_DIGEST")?.iter().map(|b|format!("{b:02x}")).collect::<String>();
+    let mut hex=String::new();hex.try_reserve_exact(2*wire_bytes).map_err(|_|HOST_STORAGE_REFUSAL)?;
+    use std::fmt::Write as _;
+    for v in wire{for b in v.to_le_bytes(){write!(&mut hex,"{b:02x}").map_err(|_|"ROOTED_SPARSE_SHAPE")?;}}
+    out.receipt=serde_json::json!({"schema":2,"prime":q,"rank_digits":r,"digit_bits":bits,
+        "key_bytes":key_bytes,"original_elements":width,"adapter":"matrix-rooted-sparse",
+        "original_generators":graph.generator_names,"packing":"le-bitstring-bytes-v1",
+        "full_reachable_orbit_certified":false,"domain_kind":"closed-modular-box",
+        "source_graph_digest":graph_digest,"rooted_program":hex});
+    out.digest=streaming_digest(&out.receipt);out.receipt["program_digest"]=out.digest.clone().into();
+    if labels.len()!=generators.len(){out.route_labels=Some(labels);}
+    Ok(out)
+}

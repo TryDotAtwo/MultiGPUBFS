@@ -187,11 +187,11 @@ mod native_cover_contract {
         return_proof.prepare_packed(&codec,usize::MAX,&||true);
         assert!(return_proof.bound().is_none()&&!return_proof.may_refine());
         let original=baseline(&root,n,1,&ops);
-        let oracle=original.iter().map(|layer|layer.iter().map(|x|codec.pack(&codec.coordinates.encode_digits(x).unwrap()).unwrap())
+        let oracle=original.iter().map(|layer|layer.iter().map(|x|codec.pack(&codec.coordinates.as_ref().unwrap().encode_digits(x).unwrap()).unwrap())
             .collect::<BTreeSet<_>>()).collect::<Vec<_>>();
         let total=oracle.iter().map(BTreeSet::len).sum::<usize>();
         assert_eq!(total,(1<<payload)-1+(tag-payload+1)*(1<<payload));
-        let c=&codec.coordinates;
+        let c=codec.coordinates.as_ref().unwrap();
         let children=|key:&Vec<u8>|{
             let z=codec.unpack(key).unwrap();let q=u64::from(c.prime);
             c.move_linear.iter().zip(&c.move_deltas).map(|(a,b)|{
@@ -292,7 +292,7 @@ mod native_cover_contract {
             action:GraphAction::Matrix{rows:n as u32,cols:1,generators:maps.iter().map(|a|
                 MatrixGeneratorV2{matrix:a.clone(),modulo:2}).collect()}};
         let codec=crate::permutation_bitmap::PackedAffine::compile(&graph,"matrix").unwrap();
-        let c=&codec.coordinates;
+        let c=codec.coordinates.as_ref().unwrap();
         let original=baseline(&root,n,1,&ops);
         let oracle=original.iter().map(|layer|layer.iter().map(|x|codec.pack(&c.encode_digits(x).unwrap()).unwrap())
             .collect::<BTreeSet<_>>()).collect::<Vec<_>>();
@@ -715,7 +715,7 @@ mod return_age_tests{
         let mut seen=BTreeSet::from([root.clone()]);let mut frontier=BTreeSet::from([root]);
         let mut exact=Vec::new();
         while !frontier.is_empty(){
-            exact.push(frontier.iter().map(|row|codec.pack(&codec.coordinates.encode_digits(row).unwrap()).unwrap()).collect::<BTreeSet<_>>());
+            exact.push(frontier.iter().map(|row|codec.pack(&codec.coordinates.as_ref().unwrap().encode_digits(row).unwrap()).unwrap()).collect::<BTreeSet<_>>());
             let mut next=BTreeSet::new();
             for row in &frontier{for g in &moves{
                 let child=g.iter().map(|&j|row[j as usize]).collect::<Vec<_>>();
@@ -725,8 +725,8 @@ mod return_age_tests{
         }
         assert_eq!(seen.len(),6561);
         let children=|key:&Vec<u8>|{
-            let z=codec.unpack(key).unwrap();let q=u64::from(codec.coordinates.prime);
-            codec.coordinates.move_linear.iter().zip(&codec.coordinates.move_deltas).map(|(a,b)|{
+            let z=codec.unpack(key).unwrap();let q=u64::from(codec.prime);
+            codec.coordinates.as_ref().unwrap().move_linear.iter().zip(&codec.coordinates.as_ref().unwrap().move_deltas).map(|(a,b)|{
                 let y=a.iter().zip(b).map(|(row,&bias)|row.iter().zip(&z).fold(u64::from(bias),
                     |s,(&x,&y)|(s+u64::from(x)*u64::from(y))%q) as u32).collect::<Vec<_>>();
                 codec.pack(&y).unwrap()

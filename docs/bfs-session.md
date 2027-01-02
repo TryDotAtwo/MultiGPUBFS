@@ -1865,3 +1865,14 @@ charts, the capacity comparison retains actual per-rank geometry for
 each acquired chart and the shared baseline. It does not equate a lower
 key bit count with a measured speed improvement. Unacquired proofs and
 the broader native catalog remain explicitly deferred.
+
+Workers advertising `segmented_affine_packed_rooted_sparse_v2` offer a
+compact rooted box certificate with the exact origin, pivots and
+label-ordered changed delta rows encoded as a little-endian binary
+program. The host compiler and worker independently derive the same
+program and digest. The packed device arrays and archive decoder
+remain unchanged. This path does not retain a dense affine span for
+optional inverse/retirement proofs: the exact full-history fallback
+remains available. Unknown host headroom admits only a compact payload
+within the historical bounded allowance; larger proof allocations
+still need known live resources.

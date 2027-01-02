@@ -1,6 +1,8 @@
 //! Exact byte coordinates for segmented hash. No scalar hull rank is required.
 use super::{addmul, layout, AffineCoordinates, Physical, MAX_PROGRAM, MAX_WIDTH};
 use mgbfs_core::graph_definition::GraphDefinitionV2;
+#[path="rooted_sparse_packed.rs"]
+mod rooted_sparse;
 
 // A packed record stores at most 24 bytes inline. The exact key
 // itself is a finite-ring digit word; the separately allocated payload
@@ -206,7 +208,10 @@ fn extended_host_payload(shape: ProgramShape, c: &AffineCoordinates, graph: &Gra
 
 #[derive(Clone, Debug)]
 pub(crate) struct PackedAffine {
-    pub(crate) coordinates: AffineCoordinates,
+    pub(crate) coordinates: Option<AffineCoordinates>,
+    pub(crate) prime:u32,
+    pub(crate) rank_digits:usize,
+    pub(crate) original_generator_count:usize,
     pub(crate) route_labels: Option<Vec<usize>>,
     pub(crate) digit_bits: u32,
     pub(crate) key_bytes: u32,
@@ -235,7 +240,7 @@ impl PackedAffine {
             Ok(value)
                 if matches!(
                     value.as_str(),
-                    "matrix" | "cyclic" | "permutation" | "matrix-structural" | "matrix-residue"
+                    "matrix" | "cyclic" | "permutation" | "matrix-structural" | "matrix-residue" | "matrix-rooted-sparse"
                 ) =>
             {
                 Ok(Some(value))
@@ -282,6 +287,9 @@ impl PackedAffine {
     }
     fn compile_layout(graph:&GraphDefinitionV2, adapter:&str, reduce:bool,sparse_requested:bool,
         headroom:impl FnOnce()->Option<u64>) -> Result<Self,&'static str> {
+        if adapter=="matrix-rooted-sparse" {
+            return rooted_sparse::compile(graph,reduce,sparse_requested,headroom);
+        }
         let coordinates = if adapter == "matrix-residue" {
             AffineCoordinates::residue_coordinates(graph, false, true)?
         } else {
@@ -331,7 +339,8 @@ impl PackedAffine {
         }
         let lens=shape.arrays()?;
         let mut out=Self {
-            coordinates,route_labels:None,digit_bits,key_bytes:key_bytes as u32,output_elements:shape.outputs as u32,sparse_rows:shape.sparse_rows,
+            original_generator_count:coordinates.move_linear.len(),prime:p,rank_digits:r,
+            coordinates:Some(coordinates),route_labels:None,digit_bits,key_bytes:key_bytes as u32,output_elements:shape.outputs as u32,sparse_rows:shape.sparse_rows,
             transition_offsets:reserved(lens[0].0)?,transition_columns:reserved(lens[1].0)?,
             transition_coefficients:reserved(lens[2].0)?,transition_bias:reserved(lens[3].0)?,
             decode_offsets:reserved(lens[4].0)?,decode_columns:reserved(lens[5].0)?,
@@ -339,14 +348,15 @@ impl PackedAffine {
             table_offsets:reserved(lens[8].0)?,table_lengths:reserved(lens[9].0)?,tables:reserved(lens[10].0)?,
             receipt:serde_json::Value::Null,digest:String::new(),
         };
+        let coordinates=out.coordinates.as_ref().unwrap();
         if shape.sparse_rows {
             out.transition_offsets.resize(labels.len()+1,0);
             out.transition_columns.resize(shape.changed_rows,0);
         }
         out.transition_offsets.push(0);
         for (g,&label) in labels.iter().enumerate() {
-            let map=&out.coordinates.move_linear[label];
-            let delta=&out.coordinates.move_deltas[label];
+            let map=&coordinates.move_linear[label];
+            let delta=&coordinates.move_deltas[label];
             for (i,row) in map.iter().enumerate() {
                 let before=out.transition_coefficients.len();
                 for (j,&coefficient) in row.iter().enumerate() {
@@ -364,7 +374,7 @@ impl PackedAffine {
         }
         // The device table ABI already permits shared/overlapping ranges.
         // Materialize each underlying sequence once, not every output row.
-        match &out.coordinates.physical {
+        match &coordinates.physical {
             Physical::Alphabet(symbols) => out.tables.extend_from_slice(symbols),
             Physical::Phases { components, .. } => {
                 for (_,phase) in components {
@@ -377,9 +387,9 @@ impl PackedAffine {
         }
         out.decode_offsets.push(0);
         for position in 0..shape.outputs {
-            let (form,table)=physical_output(&out.coordinates,position)?;
-            out.decode_bias.push(form.bias(&out.coordinates));
-            for (digit,vector) in out.coordinates.basis.iter().enumerate() {
+            let (form,table)=physical_output(coordinates,position)?;
+            out.decode_bias.push(form.bias(coordinates));
+            for (digit,vector) in coordinates.basis.iter().enumerate() {
                 let coefficient=form.coefficient(vector,p);
                 if coefficient!=0 {out.decode_columns.push(digit as u32);out.decode_coefficients.push(coefficient);}
             }
@@ -397,20 +407,20 @@ impl PackedAffine {
             .collect::<String>();
         out.receipt = serde_json::json!({"schema":1,"prime":p,"rank_digits":r,
             "digit_bits":digit_bits,"key_bytes":key_bytes,"original_elements":graph.start.len(),
-            "adapter":out.coordinates.adapter(),"origin":out.coordinates.origin,
-            "pivot_columns":out.coordinates.pivot_columns,"basis":out.coordinates.basis,
-            "move_linear":out.coordinates.move_linear,"move_deltas":out.coordinates.move_deltas,
+            "adapter":coordinates.adapter(),"origin":coordinates.origin,
+            "pivot_columns":coordinates.pivot_columns,"basis":coordinates.basis,
+            "move_linear":coordinates.move_linear,"move_deltas":coordinates.move_deltas,
             "original_generators":graph.generator_names,"packing":"le-bitstring-bytes-v1",
-            "full_reachable_orbit_certified":out.coordinates.full_orbit(),
+            "full_reachable_orbit_certified":coordinates.full_orbit(),
             "domain_kind":if adapter == "matrix-residue" { "closed-modular-box" } else { "invariant-affine-hull" },"source_graph_digest":graph_digest,
             "source_metadata":source_metadata,"source_symbols":source_symbols});
         out.digest = layout::canonical_digest(&out.receipt);
         out.receipt["program_digest"] = out.digest.clone().into();
-        if labels.len()!=out.coordinates.move_linear.len() {out.route_labels=Some(labels);}
+        if labels.len()!=coordinates.move_linear.len() {out.route_labels=Some(labels);}
         Ok(out)
     }
     pub(crate) fn route_generators(&self)->u32 {
-        self.route_labels.as_ref().map_or(self.coordinates.move_linear.len(),Vec::len) as u32
+        self.route_labels.as_ref().map_or(self.original_generator_count,Vec::len) as u32
     }
     pub(crate) fn program_bytes(&self) -> Result<u64, &'static str> {
         let mut bytes = 152usize + 8;
@@ -453,8 +463,9 @@ impl PackedAffine {
         // establishes closure on the whole physical state space.
         let permutation=matches!(&graph.action,GraphAction::Permutation{..});
         if permutation && graph.inverse_closed()? {return Ok(Some("physical-inverse-closed"));}
-        match super::inverse_history::inverse_closed(&self.coordinates.move_linear,
-            &self.coordinates.move_deltas,self.coordinates.basis.len(),self.coordinates.prime) {
+        let Some(c)=self.coordinates.as_ref() else {return Ok(None);};
+        match super::inverse_history::inverse_closed(&c.move_linear,
+            &c.move_deltas,c.basis.len(),c.prime) {
             Some(true)=>Ok(Some("packed-affine-hull-inverse-closed-v1")),
             Some(false)=>Ok(None),
             // Resource/shape uncertainty is not a negative proof. Retain
@@ -488,8 +499,8 @@ impl PackedAffine {
         vec![0; self.key_bytes as usize]
     }
     pub(crate) fn pack(&self, digits: &[u32]) -> Result<Vec<u8>, &'static str> {
-        if digits.len() != self.coordinates.basis.len()
-            || digits.iter().any(|&v| v >= self.coordinates.prime)
+        if digits.len() != self.rank_digits
+            || digits.iter().any(|&v| v >= self.prime)
         {
             return Err("AFFINE_PACKED_KEY_CANONICAL");
         }
@@ -506,7 +517,7 @@ impl PackedAffine {
         if key.len() != self.key_bytes as usize {
             return Err("AFFINE_PACKED_KEY_CANONICAL");
         }
-        let mut digits = vec![0u32; self.coordinates.basis.len()];
+        let mut digits = vec![0u32; self.rank_digits];
         for (i, digit) in digits.iter_mut().enumerate() {
             for bit in 0..self.digit_bits as usize {
                 let at = i * self.digit_bits as usize + bit;
@@ -538,13 +549,13 @@ mod tests {
                     (index,codec.route_generators() as usize+1,codec.transition_bias.len())
                 }else{(label*rank+row,0,0)};
                 (codec.transition_offsets[offset_base+at]..codec.transition_offsets[offset_base+at + 1]).fold(
-                    ((digits[row] as u64 + codec.transition_bias[at] as u64) % codec.coordinates.prime as u64) as u32,
+                    ((digits[row] as u64 + codec.transition_bias[at] as u64) % codec.prime as u64) as u32,
                     |sum, index| {
                         super::super::addmul(
                             sum,
                             codec.transition_coefficients[index as usize],
                             digits[codec.transition_columns[column_base+index as usize] as usize],
-                            codec.coordinates.prime,
+                            codec.prime,
                         )
                     },
                 )
@@ -563,7 +574,7 @@ mod tests {
                             sum,
                             codec.decode_coefficients[index as usize],
                             digits[codec.decode_columns[index as usize] as usize],
-                            codec.coordinates.prime,
+                            codec.prime,
                         )
                     },
                 );
@@ -617,7 +628,7 @@ mod tests {
             generator_names:(0..r).map(|i|i.to_string()).collect(),expected_max_unique_states:Some(1<<r),
             action:GraphAction::Matrix{rows:r as u32,cols:1,generators:matrices}};
         let codec=PackedAffine::compile(&g,"matrix").unwrap();
-        assert_eq!((codec.coordinates.basis.len(),codec.key_bytes),(r,28));
+        assert_eq!((codec.coordinates.as_ref().unwrap().basis.len(),codec.key_bytes),(r,28));
         let mut original=BTreeSet::from([g.start.clone()]);
         let mut physical_seen=original.clone();
         let mut frontier=BTreeSet::from([codec.seed()]);
@@ -627,7 +638,7 @@ mod tests {
             let mut next=BTreeSet::new();let mut physical_next=BTreeSet::new();
             for key in &frontier{
                 let physical=program_decode(&codec,key);
-                assert_eq!(codec.pack(&codec.coordinates.encode_digits(&physical).unwrap()).unwrap(),*key);
+                assert_eq!(codec.pack(&codec.coordinates.as_ref().unwrap().encode_digits(&physical).unwrap()).unwrap(),*key);
                 for label in 0..r{
                     let target=program_step(&codec,label,key);
                     let want=g.successor(&physical,label).unwrap();
@@ -647,6 +658,33 @@ mod tests {
         assert!(codec.unpack(&bad).is_err());
     }
     #[test]
+    fn compact_rooted_program_preserves_wide_exact_actions_with_unknown_headroom(){
+        let n=129usize;let r=n-1;let q=2u32;
+        let generators=(0..r).map(|axis|{
+            let mut matrix=(0..n*n).map(|i|i64::from(i/n==i%n)).collect::<Vec<_>>();
+            matrix[axis*n+n-1]=1;
+            MatrixGeneratorV2{matrix,modulo:q}
+        }).collect();
+        let graph=GraphDefinitionV2{schema:2,name:"compact rooted witness".into(),
+            start:(0..n).map(|i|i64::from(i==n-1)).collect(),
+            generator_names:(0..r).map(|i|i.to_string()).collect(),expected_max_unique_states:None,
+            action:GraphAction::Matrix{rows:n as u32,cols:1,generators}};
+        let codec=PackedAffine::compile_layout(&graph,"matrix-rooted-sparse",false,true,||None).unwrap();
+        assert!(codec.coordinates.is_none());assert_eq!(codec.receipt["schema"],2);
+        assert_eq!(codec.rank_digits,r);assert_eq!(codec.key_bytes,16);
+        for seed in 0..3 {
+            let digits=(0..r).map(|i|((i+seed)%2) as u32).collect::<Vec<_>>();
+            let key=codec.pack(&digits).unwrap();let physical=program_decode(&codec,&key);
+            for label in 0..r{
+                let child=program_step(&codec,label,&key);
+                assert_eq!(program_decode(&codec,&child),graph.successor(&physical,label).unwrap());
+            }
+        }
+        assert_eq!(PackedAffine::compile_layout(&graph,"matrix-residue",false,true,||None).err(),
+            Some(HOST_STORAGE_UNVERIFIED));
+    }
+
+    #[test]
     fn rooted_packed_box_accepts_wide_prime_and_word_divisor_without_span() {
         let n=71usize;
         for q in [2u32,3,4,5] {
@@ -663,7 +701,7 @@ mod tests {
                     generators:vec![MatrixGeneratorV2{matrix,modulo:q}]}};
             assert!(AffineCoordinates::residue_coordinates(&graph,false,false).is_err());
             let codec=PackedAffine::compile(&graph,"matrix-residue").unwrap();
-            assert_eq!((codec.coordinates.basis.len(),codec.coordinates.prime),(n-1,q));
+            assert_eq!((codec.coordinates.as_ref().unwrap().basis.len(),codec.prime),(n-1,q));
             assert_eq!(codec.receipt["full_reachable_orbit_certified"],false);
             for k in 0..q {
                 let digits=(0..n-1).map(|i|(i as u32+k)%q).collect::<Vec<_>>();
@@ -694,7 +732,7 @@ mod tests {
             let mut next = BTreeSet::new();
             for key in &frontier {
                 let state = program_decode(&codec, key);
-                let canonical = codec.pack(&codec.coordinates.encode_digits(&state).unwrap()).unwrap();
+                let canonical = codec.pack(&codec.coordinates.as_ref().unwrap().encode_digits(&state).unwrap()).unwrap();
                 assert_eq!(&canonical, key);
                 for label in 0..graph.generator_names.len() {
                     let child = program_step(&codec, label, key);
@@ -730,11 +768,11 @@ mod tests {
         assert!(codec.table_offsets.iter().all(|&offset|offset==0));
         let mut state = graph.start.clone();
         for _ in 0..67 {
-            let digits = codec.coordinates.encode_digits(&state).unwrap();
+            let digits = codec.coordinates.as_ref().unwrap().encode_digits(&state).unwrap();
             let key = codec.pack(&digits).unwrap();
             assert_eq!(
                 codec
-                    .coordinates
+                    .coordinates.as_ref().unwrap()
                     .decode_digits(&codec.unpack(&key).unwrap())
                     .unwrap(),
                 state
@@ -789,9 +827,9 @@ mod tests {
             };
             let codec = PackedAffine::compile(&graph, "matrix").unwrap();
             let r = (n - 1) * (n - 1);
-            assert_eq!(codec.coordinates.basis.len(), r);
+            assert_eq!(codec.coordinates.as_ref().unwrap().basis.len(), r);
             assert_eq!(codec.key_bytes as usize, (r + 7) / 8);
-            assert!(!codec.coordinates.full_orbit());
+            assert!(!codec.coordinates.as_ref().unwrap().full_orbit());
             assert_eq!(
                 super::super::AffineRank::compile(&graph, "matrix").err(),
                 Some("BITMAP_AFFINE_DOMAIN_OVERFLOW")
@@ -802,8 +840,8 @@ mod tests {
             let expected_pivots = (0..n - 1)
                 .flat_map(|row| (0..n - 1).map(move |column| row * n + column))
                 .collect::<Vec<_>>();
-            assert_eq!(codec.coordinates.pivot_columns, expected_pivots);
-            for (basis, &pivot) in codec.coordinates.basis.iter().zip(&expected_pivots) {
+            assert_eq!(codec.coordinates.as_ref().unwrap().pivot_columns, expected_pivots);
+            for (basis, &pivot) in codec.coordinates.as_ref().unwrap().basis.iter().zip(&expected_pivots) {
                 let (row, column) = (pivot / n, pivot % n);
                 let mut expected = vec![0; n * n];
                 for at in [pivot, row * n + n - 1, (n - 1) * n + column, n * n - 1] {
@@ -814,7 +852,7 @@ mod tests {
             let mut state = graph.start.clone();
             for label in [0, 1, 0, 0, 1, 0] {
                 let key = codec
-                    .pack(&codec.coordinates.encode_digits(&state).unwrap())
+                    .pack(&codec.coordinates.as_ref().unwrap().encode_digits(&state).unwrap())
                     .unwrap();
                 assert_eq!(program_decode(&codec, &key), state);
                 for action in 0..2 {
@@ -863,13 +901,13 @@ mod tests {
         let codec = PackedAffine::compile(&graph, "cyclic").unwrap();
         assert_eq!(codec.tables.len(),3*(2*5-1)+1);
         assert_eq!((codec.digit_bits, codec.key_bytes), (3, 2));
-        assert_eq!(codec.coordinates.move_linear.len(), 5);
+        assert_eq!(codec.coordinates.as_ref().unwrap().move_linear.len(), 5);
         for a in 0..5 {
             for b in 0..5 {
                 for c in 0..5 {
                     let key = codec.pack(&[a, b, c]).unwrap();
                     let source = program_decode(&codec, &key);
-                    assert_eq!(source, codec.coordinates.decode_digits(&[a, b, c]).unwrap());
+                    assert_eq!(source, codec.coordinates.as_ref().unwrap().decode_digits(&[a, b, c]).unwrap());
                     for label in 0..5 {
                         let child = program_step(&codec, label, &key);
                         assert_eq!(
@@ -984,8 +1022,8 @@ mod tests {
         let control = PackedAffine::compile(&graph, "matrix").unwrap();
         assert_eq!(
             (
-                codec.coordinates.origin.len(),
-                control.coordinates.origin.len()
+                codec.coordinates.as_ref().unwrap().origin.len(),
+                control.coordinates.as_ref().unwrap().origin.len()
             ),
             (1, 12)
         );
@@ -1000,10 +1038,10 @@ mod tests {
         for value in 0..3 {
             let key = codec.pack(&[value]).unwrap();
             let source = program_decode(&codec, &key);
-            assert_eq!(source, codec.coordinates.decode_digits(&[value]).unwrap());
+            assert_eq!(source, codec.coordinates.as_ref().unwrap().decode_digits(&[value]).unwrap());
             assert_eq!(&source[6..], row.as_slice());
             let control_key = control
-                .pack(&control.coordinates.encode_digits(&source).unwrap())
+                .pack(&control.coordinates.as_ref().unwrap().encode_digits(&source).unwrap())
                 .unwrap();
             assert_eq!(program_decode(&control, &control_key), source);
             for label in 0..3 {
@@ -1045,9 +1083,9 @@ mod tests {
         for p in [2, 3] {
             let graph = wide_structural_graph(p, 200);
             let codec = PackedAffine::compile(&graph, "matrix-structural").unwrap();
-            assert_eq!(codec.coordinates.origin.len(), 1);
+            assert_eq!(codec.coordinates.as_ref().unwrap().origin.len(), 1);
             assert_eq!((codec.key_bytes, codec.output_elements), (1, 400));
-            assert!(codec.coordinates.full_orbit());
+            assert!(codec.coordinates.as_ref().unwrap().full_orbit());
             assert_eq!(
                 PackedAffine::compile(&graph, "matrix").err(),
                 Some("BITMAP_AFFINE_DIMENSION_LIMIT")
@@ -1065,7 +1103,7 @@ mod tests {
                     .map(|at| if at < 200 { i64::from(phase) } else { 1 })
                     .collect();
                 let key = codec
-                    .pack(&codec.coordinates.encode_digits(&source).unwrap())
+                    .pack(&codec.coordinates.as_ref().unwrap().encode_digits(&source).unwrap())
                     .unwrap();
                 assert_eq!(program_decode(&codec, &key), source);
                 for label in 0..3 {

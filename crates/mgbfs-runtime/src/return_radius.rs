@@ -213,8 +213,9 @@ impl MatrixReturnRadius{
 enum PackedPreparation{Ready(MatrixReturnRadius),Translation(ReturnRadius,u32),Declined,Deferred}
 
 fn packed_translation_only(codec:&crate::permutation_bitmap::PackedAffine)->bool{
-    let r=codec.coordinates.basis.len();
-    codec.coordinates.move_linear.iter().all(|m|m.len()==r&&m.iter().enumerate().all(|(i,row)|
+    let Some(c)=codec.coordinates.as_ref() else{return false;};
+    let r=c.basis.len();
+    c.move_linear.iter().all(|m|m.len()==r&&m.iter().enumerate().all(|(i,row)|
         row.len()==r&&row.iter().enumerate().all(|(j,&v)|v==u32::from(i==j))))
 }
 
@@ -240,8 +241,9 @@ fn packed_translation_prepare(deltas:&[Vec<u32>],q:u32,r:usize,proceed:&impl Fn(
 }
 
 fn packed_preparation_bytes(codec:&crate::permutation_bitmap::PackedAffine)->Option<usize>{
-    let r=codec.coordinates.basis.len();
-    let g=codec.coordinates.move_linear.len();
+    let c=codec.coordinates.as_ref()?;
+    let r=c.basis.len();
+    let g=c.move_linear.len();
     if packed_translation_only(codec){
         return g.checked_mul(r.checked_mul(2*size_of::<u32>())?.checked_add(
             2*size_of::<Vec<u32>>()+size_of::<Option<u64>>()+size_of::<usize>())?);
@@ -261,7 +263,7 @@ fn packed_return_prepare(codec:&crate::permutation_bitmap::PackedAffine,budget:u
     use PackedPreparation::*;
     let Some(required)=packed_preparation_bytes(codec) else{return Declined;};
     if required>budget||!proceed(){return Deferred;}
-    let c=&codec.coordinates;let r=c.basis.len();let n=r+1;let q=u64::from(c.prime);
+    let Some(c)=codec.coordinates.as_ref() else{return Declined;};let r=c.basis.len();let n=r+1;let q=u64::from(c.prime);
     let maps=&c.move_linear;let deltas=&c.move_deltas;
     if q<2||maps.is_empty()||maps.len()!=deltas.len()
         ||maps.iter().any(|m|m.len()!=r||m.iter().any(|row|row.len()!=r||row.iter().any(|&v|u64::from(v)>=q)))
@@ -591,7 +593,7 @@ mod tests{
             retired+=before-history.len();
             let mut next=Vec::new();
             for state in &frontier{for j in 0..graph.generator_count(){
-                let y=graph.successor(state,j).unwrap();let key=codec.pack(&codec.coordinates.encode_digits(&y).unwrap()).unwrap();
+                let y=graph.successor(state,j).unwrap();let key=codec.pack(&codec.coordinates.as_ref().unwrap().encode_digits(&y).unwrap()).unwrap();
                 if let std::collections::btree_map::Entry::Vacant(entry)=history.entry(key){
                     entry.insert(d+1);next.push(y);
                 }

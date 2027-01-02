@@ -902,7 +902,7 @@ impl SegmentedDistributedBfs {
             if history.packed_program_digest.as_deref()!=Some(codec.host.digest.as_str()){
                 return Err("FUTURE_PACKED_PROGRAM_IDENTITY".into());
             }
-            let c=&codec.host.coordinates;
+            let Some(c)=codec.host.coordinates.as_ref() else{return Ok(0);};
             let rank=c.basis.len();
             let Some(payload)=rank.checked_add(1).and_then(|n|proof_payload_bound(n,codec.host.route_generators() as usize)) else{return Ok(0);};
             if payload>host_remaining{return Ok(0);}

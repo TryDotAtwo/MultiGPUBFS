@@ -96,7 +96,7 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
     # A smaller layout is an offer. Require one actual candidate to beat
     # every admitted comparable baseline on worst-rank capacity, no claims
     # about uniform ownership, graph orbit equality to the box or speed.
-    from .affine_packed import PACKED_ROOTED_BOX_ABI
+    from .affine_packed import PACKED_ROOTED_BOX_ABI,PACKED_ROOTED_SPARSE_ABI
     winner=None;winner_score=None
     for native,chart in charts:
         if deadline is not None and monotonic()>=deadline:
@@ -126,13 +126,15 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
                 winner_score=score;winner=(native,chart,evidence,min(caps))
             return True
         direct_gain=False
-        if capabilities.get(PACKED_ROOTED_BOX_ABI) is True:
+        for flag,adapter in ((PACKED_ROOTED_SPARSE_ABI,"matrix-rooted-sparse"),(PACKED_ROOTED_BOX_ABI,"matrix-residue")):
+            if capabilities.get(flag) is not True:continue
             direct=automatic_packed_affine_hash(native,"maxmemory",capabilities,env,{},lambda:inventory,
-                adapter="matrix-residue",deadline=deadline,diagnostics=diagnostics,
+                adapter=adapter,deadline=deadline,diagnostics=diagnostics,
                 compact_allowed=world>1,save_all_states=False)
             if direct is not None:
                 for arm in (direct,*direct.alternatives):
                     direct_gain=offer(arm) or direct_gain
+            if direct_gain:break
         if direct_gain:
             # This is a live capacity offer, not an exclusion of
             # smaller affine hulls. The chosen worker graph still enters
