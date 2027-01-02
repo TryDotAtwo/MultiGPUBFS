@@ -2,6 +2,7 @@
 #include "graded_affine_pull.h"
 #include "graded_affine_index.hpp"
 #include "low_bit_deadline.hpp"
+#include "graded_plane_push.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
@@ -69,6 +70,23 @@ __global__ void collect(Chart chart,unsigned color,uint64_t begin,uint64_t word_
         }
     }
 }
+template<bool Distributed>
+__global__ void push_plane(Chart chart,unsigned color,uint64_t begin,uint64_t words,
+    const uint32_t* current,const uint32_t* rows,unsigned labels,mgbfs::graded_plane_push::View target){
+    uint64_t w=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
+    for(;w<words;w+=stride){
+        uint32_t bits=current[w];
+        while(bits){
+            unsigned lane=__ffs(bits)-1;bits&=bits-1;
+            const uint64_t id=(begin+w)*warp+lane;if(id>=chart.class_size)continue;
+            uint32_t z[max_digits];decode(chart,color,id,z);
+            for(unsigned j=0;j<labels;++j)
+                mgbfs::graded_plane_push::discover<Distributed>(
+                    target,predecessor_rank(chart,z,rows+size_t(j)*chart.n*(chart.n+1)));
+        }
+    }
+}
 struct Rank {
     int device=-1;
     uint64_t begin=0,words=0;
@@ -78,6 +96,10 @@ struct Rank {
     Counter* count=nullptr;
     uint64_t* sample=nullptr;
     unsigned blocks=0,threads=0,collect_blocks=0,collect_threads=0;
+    uint32_t* push_previous=nullptr;
+    uint32_t* push_forward=nullptr;
+    mgbfs::graded_plane_push::Meta* push_meta=nullptr;
+    int push_blocks=0,push_threads=0;
     std::vector<int> enabled;
     mgbfs::low_bit_deadline::Meter meter,sample_meter;
     ~Rank(){
@@ -87,6 +109,7 @@ struct Rank {
         if(rows)cudaFree(rows);
         if(count)cudaFree(count);
         if(sample)cudaFree(sample);
+        if(push_previous)cudaFree(push_previous);if(push_forward)cudaFree(push_forward);if(push_meta)cudaFree(push_meta);
         for(auto other:enabled)cudaDeviceDisablePeerAccess(other);
     }
 };
@@ -105,13 +128,19 @@ static int traverse_graded(
     uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
     uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
     void* context,char* error,size_t error_capacity,uint64_t* allocated,
-    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop){
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,
+    const uint64_t* requested_core=nullptr,const uint64_t* requested_snapshot=nullptr,const uint64_t* headroom=nullptr,
+    uint64_t* actual_core=nullptr,uint64_t* actual_snapshot=nullptr,uint32_t* push_flags=nullptr,uint64_t* push_stats=nullptr){
     mgbfs::low_bit_deadline::Budget budget(budget_ns);if(scan_stop)*scan_stop=0;
+    if(push_flags)*push_flags=0;if(push_stats)std::fill_n(push_stats,8,uint64_t{0});
+
     if(error&&error_capacity)error[0]=0;
     try{
         if(!result||!devices||!owner_ends||!layers||!layer_capacity||!allocated||
            !device_count||device_count>max_ranks||(cap&&(!penultimate_ids||!terminal_ids)))
             throw std::invalid_argument("invalid graded pull buffers");
+        if(actual_core)std::fill_n(actual_core,device_count,uint64_t{0});
+        if(actual_snapshot)std::fill_n(actual_snapshot,device_count,uint64_t{0});
         *result={};result->terminal_count=result->penultimate_count=UINT32_MAX;
         Chart chart{};std::vector<uint32_t> rows;
         if(!initialize(chart,q,period,n,divisors,coefficients)||!verify_returns(chart,moves,move_count,witnesses,rows))
@@ -168,6 +197,79 @@ static int traverse_graded(
             if(r.begin==0){uint32_t root=1;CHECK(cudaMemcpy(r.plane(0),&root,sizeof(root),cudaMemcpyHostToDevice));}
         }
         for(unsigned i=0;i<device_count;++i)if(ranks[i].words){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());}
+        unsigned active=0;for(unsigned i=0;i<device_count;++i)active+=ranks[i].words!=0;
+        const uint64_t meta_bytes=active>1?uint64_t(device_count)*sizeof(mgbfs::graded_plane_push::Meta):0;
+        const uint64_t forward_bytes=uint64_t(rows.size())*sizeof(uint32_t);
+        bool core_ready=requested_core&&requested_snapshot&&headroom&&actual_core&&actual_snapshot&&push_flags&&push_stats
+                        &&!budget.finite()&&!rows.empty();
+        auto optional=[&](cudaError_t status){
+            if(status==cudaErrorMemoryAllocation){cudaGetLastError();return false;}
+            CHECK(status);return true;
+        };
+        if(core_ready){
+            // A direct-readable plane is enough for pull, but every
+            // ordered active pair must additionally support native system
+            // atomics for this concurrent push.
+            for(unsigned i=0;i<device_count&&core_ready;++i){
+                auto& r=ranks[i];if(!r.words)continue;
+                for(unsigned j=0;j<device_count;++j)if(i!=j&&ranks[j].words){
+                    int atomic=0;auto status=cudaDeviceGetP2PAttribute(&atomic,cudaDevP2PAttrNativeAtomicSupported,
+                        r.device,ranks[j].device);
+                    if(status!=cudaSuccess||!atomic){cudaGetLastError();core_ready=false;break;}
+                }
+            }
+            for(unsigned i=0;i<device_count&&core_ready;++i){
+                auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
+                size_t free=0,total=0;CHECK(cudaMemGetInfo(&free,&total));
+                const uint64_t usable=free>headroom[i]?free-headroom[i]:0;
+                if(requested_core[i]!=meta_bytes+forward_bytes||requested_core[i]>usable){core_ready=false;break;}
+                if(meta_bytes)core_ready=optional(cudaMalloc(&r.push_meta,meta_bytes));
+                if(core_ready&&forward_bytes){
+                    core_ready=optional(cudaMalloc(&r.push_forward,forward_bytes));
+                    if(core_ready)CHECK(cudaMemcpy(r.push_forward,moves,forward_bytes,cudaMemcpyHostToDevice));
+                }
+                if(core_ready){
+                    auto status=active>1?cudaOccupancyMaxPotentialBlockSize(&r.push_blocks,&r.push_threads,push_plane<true>,0,0):
+                        cudaOccupancyMaxPotentialBlockSize(&r.push_blocks,&r.push_threads,push_plane<false>,0,0);
+                    core_ready=status==cudaSuccess&&r.push_blocks>0&&r.push_threads>0;
+                    if(status!=cudaSuccess)cudaGetLastError();
+                }
+            }
+        }
+        if(!core_ready){
+            for(auto& r:ranks)if(r.words&&(r.push_meta||r.push_forward)){
+                CHECK(cudaSetDevice(r.device));
+                if(r.push_meta){CHECK(cudaFree(r.push_meta));r.push_meta=nullptr;}
+                if(r.push_forward){CHECK(cudaFree(r.push_forward));r.push_forward=nullptr;}
+            }
+        }else{
+            *push_flags=1;
+            for(unsigned i=0;i<device_count;++i)if(ranks[i].words){
+                actual_core[i]=meta_bytes+forward_bytes;allocated[i]+=actual_core[i];result->frontier_peak_bytes+=actual_core[i];
+                if(i<2)result->allocated_bytes[i]=result->sampled_used_bytes[i]=allocated[i];
+            }
+        }
+        bool snapshot_ready=core_ready;
+        if(snapshot_ready){
+            for(unsigned i=0;i<device_count&&snapshot_ready;++i){
+                auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
+                const uint64_t bytes=r.words*sizeof(uint32_t);size_t free=0,total=0;CHECK(cudaMemGetInfo(&free,&total));
+                const uint64_t usable=free>headroom[i]?free-headroom[i]:0;
+                if(requested_snapshot[i]!=bytes||bytes>usable){snapshot_ready=false;break;}
+                snapshot_ready=optional(cudaMalloc(&r.push_previous,bytes));
+            }
+        }
+        if(!snapshot_ready){
+            for(auto& r:ranks)if(r.words&&r.push_previous){CHECK(cudaSetDevice(r.device));CHECK(cudaFree(r.push_previous));r.push_previous=nullptr;}
+        }else{
+            *push_flags|=2;
+            for(unsigned i=0;i<device_count;++i)if(ranks[i].words){
+                actual_snapshot[i]=ranks[i].words*sizeof(uint32_t);allocated[i]+=actual_snapshot[i];
+                result->frontier_peak_bytes+=actual_snapshot[i];
+                if(i<2)result->allocated_bytes[i]=result->sampled_used_bytes[i]=allocated[i];
+            }
+        }
+        auto add_stat=[](uint64_t& out,uint64_t v){out=v>UINT64_MAX-out?UINT64_MAX:out+v;};
         auto snapshot=[&](unsigned color,uint64_t* out,uint64_t expected)->bool{
             if(expected>cap)throw std::logic_error("graded pull snapshot capacity");
             if(result->layer_count==1&&expected==1){out[0]=0;return true;}
@@ -201,14 +303,14 @@ static int traverse_graded(
             if(pos)std::sort(out,out+pos);
             return true;
         };
-        unsigned color=0;uint64_t current=1;
+        unsigned color=0;uint64_t current=1;uint32_t last_mode=0;
         std::vector<uint64_t> previous_sample;
         uint32_t previous_count=UINT32_MAX;
         const auto start=Clock::now();
         while(true){
             if(!current||current>domain-result->states)throw std::runtime_error("graded pull count exceeds domain");
             if(commits)commits[result->layer_count]=ns(start);
-            if(modes)modes[result->layer_count]=result->layer_count?1:0;
+            if(modes)modes[result->layer_count]=last_mode;
             layers[result->layer_count++]=current;result->states+=current;
             if(result->states==domain||rows.empty()){
                 if(current<=cap&&snapshot(color,terminal_ids,current))result->terminal_count=uint32_t(current);
@@ -227,6 +329,38 @@ static int traverse_graded(
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 CHECK(cudaMemset(r.count,0,sizeof(Counter)));
             }
+            const uint64_t old_count=result->layer_count>=period?layers[result->layer_count-period]:0;
+            if(old_count>chart.class_size)throw std::runtime_error("graded old target count exceeds class");
+            const uint64_t neutral=chart.class_size-old_count,labels=move_count;
+            const bool use_push=core_ready&&(!old_count||snapshot_ready)&&labels&&neutral&&current<=(neutral-1)/labels;
+            if(use_push){
+                std::array<mgbfs::graded_plane_push::Meta,max_ranks> metadata{};
+                for(unsigned i=0;i<device_count;++i){
+                    auto& r=ranks[i];if(!r.words){metadata[i].end=owner_ends[i];continue;}
+                    CHECK(cudaSetDevice(r.device));
+                    if(old_count){
+                        // Preserve the entire old target grade independently
+                        // before zeroing it; the current plane is immutable.
+                        CHECK(cudaMemcpy(r.push_previous,r.plane(target),r.words*sizeof(uint32_t),cudaMemcpyDeviceToDevice));
+                        CHECK(cudaMemset(r.plane(target),0,r.words*sizeof(uint32_t)));
+                    }
+                    metadata[i]={r.plane(target),old_count?r.push_previous:nullptr,r.count,owner_ends[i]};
+                }
+                for(unsigned i=0;i<device_count;++i)if(ranks[i].words){
+                    auto& r=ranks[i];CHECK(cudaSetDevice(r.device));
+                    if(r.push_meta)CHECK(cudaMemcpy(r.push_meta,metadata.data(),meta_bytes,cudaMemcpyHostToDevice));
+                    CHECK(cudaDeviceSynchronize());
+                }
+                for(unsigned i=0;i<device_count;++i)if(ranks[i].words){
+                    auto& r=ranks[i];CHECK(cudaSetDevice(r.device));
+                    mgbfs::graded_plane_push::View view{r.plane(target),old_count?r.push_previous:nullptr,
+                        r.count,r.begin,r.push_meta,device_count};
+                    if(active>1)push_plane<true><<<r.push_blocks,r.push_threads>>>(chart,color,r.begin,r.words,r.plane(color),r.push_forward,move_count,view);
+                    else push_plane<false><<<r.push_blocks,r.push_threads>>>(chart,color,r.begin,r.words,r.plane(color),r.push_forward,move_count,view);
+                    CHECK(cudaGetLastError());
+                }
+                for(unsigned i=0;i<device_count;++i)if(ranks[i].words){CHECK(cudaSetDevice(ranks[i].device));CHECK(cudaDeviceSynchronize());}
+            }else{
             auto launch=[&](unsigned i,uint64_t offset,uint64_t length){
                 auto& r=ranks[i];CHECK(cudaSetDevice(r.device));
                 step<<<r.blocks,r.threads>>>(chart,target,r.begin+offset,length,r.rows,
@@ -249,10 +383,19 @@ static int traverse_graded(
                 for(unsigned i=0;i<device_count;++i)if(ranks[i].words)launch(i,0,ranks[i].words);
                 for(unsigned i=0;i<device_count;++i)if(ranks[i].words)sync(i);
             }
+            }
             uint64_t following=0;
             for(unsigned i=0;i<device_count;++i){
                 auto& r=ranks[i];if(!r.words)continue;CHECK(cudaSetDevice(r.device));
                 Counter got=0;CHECK(cudaMemcpy(&got,r.count,sizeof(got),cudaMemcpyDeviceToHost));following+=got;
+            }
+            if(push_stats){
+                if(use_push){
+                    add_stat(push_stats[old_count?1:0],1);add_stat(push_stats[3],current*labels);
+                    if(old_count)add_stat(push_stats[5],words);
+                    add_stat(push_stats[6],words);
+                }else{add_stat(push_stats[2],1);add_stat(push_stats[4],neutral);}
+                if(!following)push_stats[7]=use_push?2:1;
             }
             if(!following){
                 if(sampled)result->terminal_count=uint32_t(current);
@@ -261,7 +404,7 @@ static int traverse_graded(
             }
             previous_count=UINT32_MAX;previous_sample.clear();
             if(sampled){previous_sample.assign(terminal_ids,terminal_ids+current);previous_count=uint32_t(current);}
-            current=following;color=target;
+            last_mode=use_push?2:1;current=following;color=target;
         }
         result->wall_ns=ns(start);
         return 0;
@@ -287,4 +430,18 @@ extern "C" int mgbfs_graded_affine_traverse_clock_v1(
     void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop){
     if(!commits||!modes||!scan_stop)return 1;
     return traverse_graded(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_word_ends,layers,layer_capacity,penultimate_ids,terminal_ids,terminal_capacity,result,cancel,context,error,error_capacity,allocated_by_rank,commits,modes,budget_ns,scan_stop);
+}
+
+extern "C" uint32_t mgbfs_graded_affine_push_v1(void){return sizeof(mgbfs::graded_plane_push::Meta);}
+extern "C" int mgbfs_graded_affine_traverse_push_v1(
+    uint32_t q,uint32_t period,uint32_t n,const uint32_t* divisors,const uint32_t* coefficients,
+    const uint32_t* moves,uint32_t move_count,const uint32_t* witnesses,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_word_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,
+    const uint64_t* requested_core,const uint64_t* requested_snapshot,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_snapshot,uint32_t* push_flags,uint64_t* push_stats){
+    if(!commits||!modes||!scan_stop||!requested_core||!requested_snapshot||!headroom||!actual_core||!actual_snapshot||!push_flags||!push_stats)return 1;
+    return traverse_graded(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_word_ends,layers,layer_capacity,penultimate_ids,terminal_ids,terminal_capacity,result,cancel,context,error,error_capacity,allocated_by_rank,commits,modes,budget_ns,scan_stop,requested_core,requested_snapshot,headroom,actual_core,actual_snapshot,push_flags,push_stats);
 }

@@ -27,6 +27,15 @@ MGBFS_GRADED_EXPORT int mgbfs_graded_permutation_traverse_clock_v1(
     uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
     uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
     void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop);
+MGBFS_GRADED_EXPORT uint32_t mgbfs_graded_permutation_push_v1(void);
+MGBFS_GRADED_EXPORT int mgbfs_graded_permutation_traverse_push_v1(
+    uint32_t n,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_word_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,
+    const uint64_t* requested_core,const uint64_t* requested_snapshot,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_snapshot,uint32_t* push_flags,uint64_t* push_stats);
 #ifdef __cplusplus
 }
 #endif

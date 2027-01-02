@@ -169,6 +169,19 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 except (MemoryError,OverflowError):costs=None
                 if costs is not None:
                     function=cost_function;clock_types.append(ct.POINTER(u64))
+    graded_request=not ternary and "graded_push_core" in request
+    graded_native=False;graded_types=[];graded_args=[]
+    graded_core=(u64*world)();graded_snapshot=(u64*world)();graded_flags=ct.c_uint32(0);graded_stats=(u64*8)()
+    if timed and graded_request:
+        push_marker=getattr(library,prefix+"_push_v1",None)
+        push_function=getattr(library,prefix+"_traverse_push_v1",None)
+        if push_marker is not None and push_function is not None and push_marker()==request["graded_push_metadata_bytes"]:
+            graded_native=True;function=push_function
+            graded_types=[ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),
+                          ct.POINTER(u64),ct.POINTER(u32),ct.POINTER(u64)]
+            graded_args=[(u64*world)(*request["graded_push_core"]),(u64*world)(*request["graded_push_snapshot"]),
+                         (u64*world)(*request["graded_push_headroom"]),graded_core,graded_snapshot,
+                         ct.byref(graded_flags),graded_stats]
     if affine:
         initial_types=[u32,u32,u32,ct.POINTER(u32),ct.POINTER(u32),ct.POINTER(u32),u32,ct.POINTER(u32)]
         initial_args=[request["affine_modulus"],request["affine_period"],n,
@@ -178,7 +191,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         initial_types=[u32,*token_types,ct.POINTER(u32),u32];initial_args=[n,*token_args,moves,len(rows)]
     function.argtypes=[*initial_types,ct.POINTER(u32),u32,ct.POINTER(u64),
                        ct.POINTER(u64),u32,ct.POINTER(u64),ct.POINTER(u64),u32,
-                       ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64),*hybrid_types,*clock_types]
+                       ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64),*hybrid_types,*clock_types,*graded_types]
     function.restype=ct.c_int
     mark("READY",0)
     # Native steady duration is sampled immediately before entry, with
@@ -189,7 +202,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         clock_args=[commits,modes,budget,ct.byref(scan_stop)]
         if costs is not None:clock_args.append(costs)
     code=function(*initial_args,devices,world,ends,layers,len(layers),
-                  previous,terminal,terminal_capacity,ct.byref(result),cancel,None,error,len(error),allocated,*hybrid_args,*clock_args)
+                  previous,terminal,terminal_capacity,ct.byref(result),cancel,None,error,len(error),allocated,*hybrid_args,*clock_args,*graded_args)
     mark("RETURNED",result.layer_count)
     if code:
         message=error.value.decode(errors="replace")
@@ -227,7 +240,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             raise RuntimeError("LOW_BIT_NATIVE_COMMIT_CLOCK_RECEIPT")
         if (commit_modes and commit_modes[0]!=0 or any(
                 m<1 or m>63 or not m&3 or (m&60 and not m&2) or (m&8 and not m&4)
-                or ((bounded or not ternary) and m!=1) for m in commit_modes[1:])):
+                or ((bounded or not ternary and not graded_native) and m!=1) for m in commit_modes[1:])):
             raise RuntimeError("LOW_BIT_NATIVE_COMMIT_MODE_RECEIPT")
         if bounded and sparse is not None and (any(sparse.get("actual_entries_by_rank",[]))
                 or sparse.get("actual_entries",0) or sparse["statistics"][0]):
@@ -247,6 +260,15 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                                         and result.terminal_count==2**32-1),
             previous_sample_omitted=bool(bounded and len(values)>1 and layers[result.layer_count-2]<=terminal_capacity
                                         and result.penultimate_count==2**32-1))
+    graded_receipt=None
+    if graded_request:
+        if __package__:
+            from .graded_plane_push import validate_receipt
+        else:
+            from graded_plane_push import validate_receipt
+        graded_receipt=validate_receipt(request,list(graded_core),list(graded_snapshot),graded_flags.value,
+            list(graded_stats) if graded_native else None,layers[:result.layer_count],commit_modes,
+            result.status,result.states,bounded)
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
                 ternary_dihedral_local_generators=actual_local.value if dihedral else None,
@@ -257,5 +279,5 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 # Direct peer loads are not counted as explicit sends.
                 peer_bytes=None,layer_committed_seconds=commit_seconds,
                 layer_commit_clock="NATIVE_STEADY_INCLUDING_PRIOR_ID_EXTRACTION" if timed else None,
-                layer_commit_modes=commit_modes,ternary_layer_phase_costs=phase_rows,
+                layer_commit_modes=commit_modes,ternary_layer_phase_costs=phase_rows,graded_plane_push=graded_receipt,
                 low_bit_scan_budget=clock_receipt)

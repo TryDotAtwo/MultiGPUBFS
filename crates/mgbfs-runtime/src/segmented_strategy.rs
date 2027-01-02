@@ -1651,6 +1651,32 @@ pub fn graded_permutation_pull_abi_ready() -> bool {
     false
 }
 
+pub fn graded_permutation_push_metadata_bytes() -> u32 {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_permutation_push_v1\0".as_ptr().cast()) };
+        let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_permutation_traverse_push_v1\0".as_ptr().cast()) };
+        if marker.is_null()||traverse.is_null(){return 0;}
+        let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
+        unsafe{size()}
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    0
+}
+
+pub fn graded_affine_push_metadata_bytes() -> u32 {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_affine_push_v1\0".as_ptr().cast()) };
+        let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_affine_traverse_push_v1\0".as_ptr().cast()) };
+        if marker.is_null()||traverse.is_null(){return 0;}
+        let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
+        unsafe{size()}
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    0
+}
+
 pub fn graded_affine_pull_abi_ready() -> bool {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {

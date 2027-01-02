@@ -579,6 +579,9 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
                                context_guard=_DENSE_CONTEXT_GUARD)
     if plan is None:
         return None
+    from .graded_plane_push import lease
+    push=lease(plan,inventory,capabilities.get("graded_permutation_push_metadata_bytes",0),0,
+               _DENSE_CONTEXT_GUARD) if normalize(max_seconds) is None else {}
     return dict(graded_permutation=True, low_bit_bounded_finite=max_seconds is not None,n=len(proof.coordinates), mode="dense",
                 rank_layout="graded_lex", rank_domain=proof.domain,
                 allocated_rank_domain=proof.domain, rotation_moves=proof.moves,
@@ -586,7 +589,7 @@ def graded_permutation_capacity_request(graph, max_seconds, capabilities, env, d
                 orbit_reachable_states=reachable, orbit_kind="graded_permutation",
                 coordinates=proof.coordinates, ring_capacity=0,
                 max_seconds=normalize(max_seconds), owner_word_ends=plan["owner_word_ends"],
-                graded_plan=plan)
+                graded_plan=plan,**push)
 
 
 def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,inventory,
@@ -632,11 +635,14 @@ def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,in
         plan=estimate([[i==j or edges.get((devices[i],devices[j]))==1 for j in range(len(devices))]
                        for i in range(len(devices))])
     if plan is None:return None
+    from .graded_plane_push import lease
+    push=lease(plan,inventory,capabilities.get("graded_affine_push_metadata_bytes",0),row_bytes,
+               _DENSE_CONTEXT_GUARD) if normalize(max_seconds) is None else {}
     return dict(graded_affine=True,low_bit_bounded_finite=max_seconds is not None,mode="dense",rank_layout="graded_affine_ideal",
                 rank_domain=domain,allocated_rank_domain=domain,rotation_shifts=0,
                 rotation_full_domain=False,orbit_reachable_states=None,orbit_kind="graded_affine",
                 coordinates=tuple(range(graph.state_elements)),ring_capacity=0,
-                max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],graded_plan=plan,**extra)
+                max_seconds=normalize(max_seconds),owner_word_ends=plan["owner_word_ends"],graded_plan=plan,**extra,**push)
 
 
 def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, devices, inventory,
@@ -1652,6 +1658,17 @@ def _observed_allocation(request, native_result, world):
             chunks=sparse["chunk_snapshot_layers"];snapshots=sparse.get("snapshot_layers")
             if type(chunks) is not int or chunks<0 or snapshots is None or chunks>snapshots:
                 raise RuntimeError("TERNARY_CHUNK_SNAPSHOT_RECEIPT")
+        graded=native_result.get("graded_plane_push")
+        if graded is not None:
+            if ternary or "graded_push_core" not in request:
+                raise RuntimeError("GRADED_PUSH_RECEIPT")
+            if (graded["requested_core_bytes_by_rank"]!=request["graded_push_core"]
+                    or graded["requested_snapshot_bytes_by_rank"]!=request["graded_push_snapshot"]):
+                raise RuntimeError("GRADED_PUSH_RECEIPT")
+            for rank,(a,b) in enumerate(zip(graded["actual_core_bytes_by_rank"],graded["actual_snapshot_bytes_by_rank"])):
+                scratch[rank]=a+b;expected[rank]+=scratch[rank]
+        elif "graded_push_core" in request:
+            raise RuntimeError("GRADED_PUSH_MISSING_RECEIPT")
         if (native_result.get(flag) is not True or len(allocation or ())!=world
                 or tuple(allocation)!=tuple(expected)
                 or tuple(request["owner_word_ends"])!=tuple(plan["owner_word_ends"])):
@@ -1826,6 +1843,13 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         report["layer_commit_modes"]=modes
         report["layer_commit_mode_bits"]={"pull":1,"push":2,"compressed_previous":4,
             "one_pass_chunks":8,"ring_rebuild":16,"scan_current_source":32}
+    if native_result.get("graded_plane_push") is not None:
+        graded=native_result["graded_plane_push"]
+        stats=graded.get("statistics")
+        report["graded_plane_push"]={k:v for k,v in graded.items() if k!="statistics"}
+        if stats is not None:
+            report["graded_plane_push"].update(dict(zip(("zero_old_push_layers","snapshot_push_layers","pull_layers",
+                "push_edges","pull_neutral","copied_old_words","source_scan_words","empty_terminal_mode"),stats)))
     if native_result.get("ternary_layer_phase_costs") is not None:
         phase_costs=native_result["ternary_layer_phase_costs"]
         if committed is None or not request.get("ternary_permutation") or len(phase_costs)!=len(sizes)-1:
