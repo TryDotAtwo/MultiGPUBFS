@@ -6,7 +6,7 @@ resource-limited proposal is not a claim of nonexistence.
 from math import gcd
 from sys import getsizeof
 from .incoming_credit import _modular_reduce
-from .structural_storage import ProofStorage,ProofUnavailable,ProofProgress,optional_proof
+from .structural_storage import ProofStorage,optional_proof
 
 
 def inverse_on_box(q,ds,a,check=lambda:None):
@@ -50,40 +50,6 @@ def inverse_on_box(q,ds,a,check=lambda:None):
     return out
 
 
-def _meet(q,ds,matrices,inverses,target,limit,check,storage):
-    """Shortest positive word, using complete bidirectional map layers."""
-    from .rooted_cyclic_grade import _compose,_effective_map
-    n=len(ds);w=n+1;identity=tuple(int(i==j) for i in range(w) for j in range(w))
-    ik=_effective_map(q,ds,identity);tk=_effective_map(q,ds,target)
-    if ik==tk:return ()
-    seen=[{ik:(identity,())},{tk:(target,())}]
-    storage.retain(sum(getsizeof(t) for t in seen)+sum(getsizeof(k)+getsizeof(a) for k,a in ((ik,identity),(tk,target))))
-    front=[(ik,),(tk,)];depth=[0,0]
-    while sum(depth)<limit and all(front):
-        check()
-        # Each expansion has the same label count. Choose fewer actual
-        # pending maps; tie by forward progress. No guessed growth rate.
-        side=int(len(front[1])<len(front[0]));rows=inverses if side else matrices
-        next_front=[];progress=ProofProgress(check)
-        for pos,key in enumerate(front[side]):
-            a,path=seen[side][key]
-            for j,b in enumerate(rows):
-                check()
-                m=_compose(q,n,b,a,check);k=_effective_map(q,ds,m)
-                if k in seen[side]:continue
-                new=(j,)+path if side else path+(j,)
-                old=seen[1-side].get(k)
-                if old is not None:return old[1]+new if side else new+old[1]
-                before=getsizeof(seen[side])
-                storage.fits(getsizeof(k)+getsizeof(m)+getsizeof(new)+sum(map(getsizeof,k))+sum(map(getsizeof,m)))
-                seen[side][k]=(m,new);next_front.append(k)
-                storage.retain(getsizeof(k)+getsizeof(m)+getsizeof(new)+sum(map(getsizeof,k))+sum(map(getsizeof,m))
-                               +getsizeof(seen[side])-before+storage.pointer)
-            progress.advance(len(rows),(len(front[side])-pos-1)*len(rows))
-        depth[side]+=1;front[side]=tuple(next_front)
-    return None
-
-
 @optional_proof
 def compile_positive_returns(grade,labels,history_limit,check=lambda:None,*,receipt=None):
     """Find a capacity-admitting positive reverse word for every label.
@@ -92,7 +58,7 @@ def compile_positive_returns(grade,labels,history_limit,check=lambda:None,*,rece
     resulting witnesses are then composed again on the original ideal
     box; the search table is not itself trusted as a certificate.
     """
-    from .rooted_cyclic_grade import _matrix,_compose,_identity_on_box,GradeReturns
+    from .rooted_cyclic_grade import _matrix,_compose,GradeReturns
     if type(history_limit) is not int or history_limit<1:return None
     q,ds=grade.ring,grade.divisors;n=len(ds);w=n+1
     m=grade.period;limit=history_limit*m-1
@@ -101,37 +67,16 @@ def compile_positive_returns(grade,labels,history_limit,check=lambda:None,*,rece
     matrices=tuple(_matrix(q,n,labels[i]) for i in grade.labels)
     inverses=tuple(inverse_on_box(q,ds,a,check) for a in matrices)
     if any(a is None for a in inverses):return None
-    words={};attempts=0
-    for i,target in enumerate(inverses):
-        check()
-        if i in words:continue
-        # Large maps and search tables are charged to the caller's live
-        # proof lease. Release the previous target's scratch first.
-        storage.refresh();attempts+=1
-        word=_meet(q,ds,matrices,inverses,target,limit,check,storage)
-        if word is None:return None
-        cycle=(i,*word)
-        if len(cycle)%m:raise RuntimeError("CYCLIC_RETURN_GRADE")
-        # A cycle can repeat a label; any rotation omitting that
-        # occurrence suffices. At most one new path per distinct label.
-        storage.refresh()
-        for p,k in enumerate(cycle):
-            check()
-            if k in words and len(words[k])<=len(cycle)-1:continue
-            storage.fits(2*storage.tuple_bytes(len(cycle)-1))
-            candidate=cycle[p+1:]+cycle[:p]
-            before=getsizeof(words);words[k]=candidate
-            storage.retain(getsizeof(candidate)+getsizeof(words)-before+storage.pointer)
+    from .positive_map_words import positive_inverse_words
+    from .rooted_cyclic_grade import _effective_map
     identity=tuple(int(i==j) for i in range(w) for j in range(w))
+    words=positive_inverse_words(identity,matrices,inverses,m,limit,
+        lambda a,b:_compose(q,n,a,b,check),lambda a:_effective_map(q,ds,a),check,receipt=receipt)
+    if words is None:return None
     result=[];witnesses=[]
-    for i,a in enumerate(matrices):
-        word=words[i];v=identity
-        if not 0<len(word)<=limit or (len(word)+1)%m:raise RuntimeError("CYCLIC_RETURN_LENGTH")
+    for word in words:
+        v=identity
         for k in word:v=_compose(q,n,matrices[k],v,check)
-        if not (_identity_on_box(q,ds,_compose(q,n,a,v,check)) and
-                _identity_on_box(q,ds,_compose(q,n,v,a,check))):
-            raise RuntimeError("CYCLIC_RETURN_WORD_COMPOSITION")
         result.append(v);witnesses.append(("word",tuple(grade.labels[k] for k in word)))
     cert=GradeReturns(grade,tuple(result),tuple(witnesses),matrices)
-    if receipt is not None:receipt.update(target_searches=attempts,labels=len(matrices),history=cert.history)
     return cert

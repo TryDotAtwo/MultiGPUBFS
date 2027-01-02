@@ -322,11 +322,11 @@ def compile_rolling_returns(grade,labels,history_limit,check=lambda:None):
     return cert if cert.history>1 and cert.history<=history_limit else None
 
 
-def rolling_history_limit(grade,aggregate_word_capacity,*,allow_one=False):
+def rolling_history_limit(grade,aggregate_word_capacity,*,allow_one=False,min_slots=1):
     """Maximum representable J from actual total word capacity, before
     topology/owner cuts. No search if even a radix-3 arena cannot fit."""
     if aggregate_word_capacity<=0:return 0
-    width=(grade.class_size+aggregate_word_capacity-1)//aggregate_word_capacity
+    width=max(min_slots,(grade.class_size+aggregate_word_capacity-1)//aggregate_word_capacity)
     if width>(32 if allow_one else 20):return 0
     lo,hi=(2 if allow_one else 3),2**32-1
     while lo<hi:

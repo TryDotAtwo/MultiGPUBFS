@@ -1,5 +1,5 @@
 """Exact directed parity-grade rolling history, independent of graph family."""
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 from math import factorial,lcm
 from .graded_permutation import full_symmetric_from_transpositions,estimate_word_arena
 
@@ -31,6 +31,7 @@ class RollingGradedPermutation:
     domain:int
     full_domain:bool
     period:int=2
+    positive_words:tuple=()
 
     @property
     def radius(self):return max(self.bounds)
@@ -41,6 +42,8 @@ class RollingGradedPermutation:
     @property
     def slots(self):return radix_geometry(self.colors)
     @property
+    def class_size(self):return self.domain//self.period
+    @property
     def words(self):return (self.domain//self.period+self.slots-1)//self.slots
     @property
     def arena_bytes(self):return 4*self.period*self.words
@@ -48,6 +51,22 @@ class RollingGradedPermutation:
     def estimate(self,inventory,peers,*,terminal_capacity,context_guard):
         return estimate_word_arena(self.words,8,len(self.coordinates)*len(self.moves),
             self.domain,32/self.slots,inventory,peers,terminal_capacity,context_guard)
+
+    def shorten_to_capacity(self,history_limit,check,*,receipt=None):
+        """Optional exact positive relations, never a graph-name rule."""
+        from .positive_map_words import positive_inverse_words
+        from .structural_storage import ProofUnavailable
+        if type(history_limit) is not int or not 2<=history_limit<self.history:return None
+        # Composition is apply b then a for rows acting on source indices.
+        def compose(a,b):
+            check();return tuple(b[i] for i in a)
+        try:
+            words=positive_inverse_words(tuple(range(len(self.coordinates))),self.moves,self.inverses,
+                self.period,history_limit*self.period-1,compose,lambda a:a,check,receipt=receipt)
+        except (ProofUnavailable,MemoryError):return None
+        if words is None:return None
+        result=replace(self,bounds=tuple(map(len,words)),positive_words=words)
+        return result if result.history<=history_limit and result.slots>self.slots else None
 
     @classmethod
     def compile(cls,graph):

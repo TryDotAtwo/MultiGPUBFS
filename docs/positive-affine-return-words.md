@@ -81,3 +81,48 @@ refuses this inventory. CPU host plan about 0.26 s here.
 
 These are exact source-derived capacity comparisons with artificial
 inventories, not physical allocation or GPU performance measurements.
+
+## Direct permutation actions use the same group search
+
+The bounded bidirectional map search and cyclic rotation verifier are
+now representation-independent primitives. For the distinct-token
+permutation chart, maps are exact permutation rows, their inverses
+are algebraically obtained by inverting the rows, and composition
+follows the original source-index action. The direct parity backend
+uses the same positive word search as the affine backend, without
+converting permutations to matrices or enumerating physical vertices.
+
+A period-two graph requires an odd positive inverse length.
+J=1 is equivalent to a directly available inverse label, which the
+original one-bit arm already tests. Thus the new capacity-rescue arm
+searches only if the old rolling allocation cannot fit and J can
+be lowered enough to increase actual packed slots per word. The
+bound uses aggregate live memory less the exact immutable rows,
+counters, terminal output and context guard, followed by actual
+owner cuts and peer admission. An old fitting arm is not replaced
+without evidence of benefit. The versioned native verifier checks
+all positive labels, both compositions on every active coordinate,
+odd lengths and complete stream consumption; finite pure and
+unbounded optional sparse paths retain their original semantics.
+
+An illustrative full symmetric graph on 15 distinct elements has
+the 14 adjacent transpositions together with an odd six-cycle A and
+D=(C B A)^-1, where B,C are two of the transpositions. The positive
+identity relation of length 4 supplies short inverses for A and D,
+while their orders alone require length 5. All 15! =
+1,307,674,368,000 physical vertices are reachable by the original
+adjacent transpositions independently of the added relations.
+The selector automatically reduces J=3 to J=2 and packing from 2
+to 1.6 bits per vertex. Under a synthetic 280 GiB rank, the older
+rolling arm refuses and the new plan requires 261,534,906,616
+base bytes (261,602,015,480 guarded), 240 extra bytes for the
+optional forward rows, and admits up to 39,045,695,000 bytes of
+snapshot auxiliary storage. Host selection about 0.055 s here.
+This is a capacity result, not a traversal or GPU speed measurement.
+
+Additional independent controls: 120 small odd permutation map
+groups against explicit bounded group-map BFS; complete physical
+layers of a 720-vertex source graph with the shorter return bound;
+1,020 random positive permutation relations and 73,440 individual
+position checks of the native verifier, including malformed
+and truncated word streams.

@@ -4,6 +4,7 @@
 #include "rolling_grade_radix.hpp"
 #include "low_bit_deadline.hpp"
 #include "rolling_grade_advance.hpp"
+#include "rolling_permutation_returns.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
@@ -128,7 +129,9 @@ struct Quiesce {
     ~Quiesce(){for(auto& r:ranks)if(r.device>=0&&r.words){cudaSetDevice(r.device);cudaDeviceSynchronize();}}
 };
 struct Restore {int device=-1;~Restore(){if(device>=0)cudaSetDevice(device);}};
-std::vector<uint8_t> verify_rows(unsigned n,const uint32_t* rows,unsigned count,unsigned& history){
+std::vector<uint8_t> verify_rows(unsigned n,const uint32_t* rows,unsigned count,unsigned& history,
+    const uint64_t* words=nullptr,uint64_t word_count=0,unsigned expected=0,
+    bool (*stop)(void*)=nullptr,void* context=nullptr){
     if(n<2||n>max_degree||!rows||!count)throw std::invalid_argument("invalid graded permutation dimensions");
     std::vector<std::vector<uint8_t>> labels;
     for(unsigned j=0;j<count;++j){
@@ -159,7 +162,13 @@ std::vector<uint8_t> verify_rows(unsigned n,const uint32_t* rows,unsigned count,
         const unsigned bound=std::find(labels.begin(),labels.end(),inverse)!=labels.end()?1:order-1;
         radius=std::max(radius,bound);result.insert(result.end(),inverse.begin(),inverse.end());
     }
-    history=(radius+1)/2;
+    if(words){
+        if(!mgbfs::rolling_permutation_returns::verify(labels,n,words,word_count,expected,stop,context)){
+            if(stop&&stop(context))throw std::runtime_error("rolling permutation return proof deferred");
+            throw std::invalid_argument("invalid rolling permutation positive return witness");
+        }
+        history=expected;
+    }else history=(radius+1)/2;
     if(history<=1)throw std::invalid_argument("rolling history not required");
     return result;
 }
@@ -174,7 +183,8 @@ static int traverse_rolling(
     void* context,char* error,size_t error_capacity,uint64_t* allocated,
     uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
     const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
-    uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
+    uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs,
+    const uint64_t* positive_words=nullptr,uint64_t word_count=0){
     mgbfs::low_bit_deadline::Budget budget(budget_ns);if(scan_stop)*scan_stop=0;
 
     if(error&&error_capacity)error[0]=0;
@@ -191,7 +201,10 @@ static int traverse_rolling(
             std::fill_n(costs,mgbfs::graded_layer_cost::WIDTH,uint64_t{0});
         }
         *result={};result->terminal_count=result->penultimate_count=UINT32_MAX;
-        unsigned history=0;const auto rows=verify_rows(n,moves,move_count,history);
+        struct ProofStop{const mgbfs::low_bit_deadline::Budget* budget;int (*cancel)(void*);void* context;};
+        ProofStop proof_stop{&budget,cancel,context};
+        auto stop_fn=[](void* p){auto& s=*static_cast<ProofStop*>(p);return s.budget->stop(s.cancel,s.context);};
+        unsigned history=0;const auto rows=verify_rows(n,moves,move_count,history,positive_words,word_count,history_expected,stop_fn,&proof_stop);
         const unsigned period=2;
         if(history!=history_expected)throw std::invalid_argument("rolling history receipt mismatch");
         const auto radix=geometry(history+1);
@@ -398,4 +411,30 @@ extern "C" int mgbfs_rolling_graded_permutation_traverse_rolling_push_v1(
     uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
     if(!owner_rows)return 1;
     return traverse_rolling(n,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs);
+}
+
+extern "C" uint32_t mgbfs_rolling_graded_permutation_word_v1(void){return 1;}
+extern "C" int mgbfs_rolling_graded_permutation_traverse_word_v1(
+    uint32_t n,const uint32_t* moves,uint32_t move_count,const uint64_t* positive_words,uint64_t word_count,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected){
+    if(!positive_words)return 1;
+    return traverse_rolling(n,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,positive_words,word_count);
+}
+
+extern "C" uint32_t mgbfs_rolling_graded_permutation_word_push_v1(void){return sizeof(mgbfs::graded_plane_push::Meta);}
+extern "C" int mgbfs_rolling_graded_permutation_traverse_word_push_v1(
+    uint32_t n,const uint32_t* moves,uint32_t move_count,const uint64_t* positive_words,uint64_t word_count,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
+    const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
+    if(!owner_rows||!positive_words)return 1;
+    return traverse_rolling(n,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,positive_words,word_count);
 }

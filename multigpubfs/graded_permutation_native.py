@@ -9,7 +9,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     affine=bool(request.get("graded_affine"))
     lifted=bool(request.get("lifted_tuple_grade"))
     rolling=bool(request.get("rolling_graded"))
-    word_stream=bool(affine and rolling and request.get("affine_word_witnesses"))
+    word_stream=bool(rolling and (request.get("affine_word_witnesses") if affine else request.get("permutation_word_witnesses")))
     prefix="mgbfs_lifted_tuple_grade" if lifted else "mgbfs_rolling_graded_affine" if rolling and affine else "mgbfs_rolling_graded_permutation" if rolling else "mgbfs_graded_affine" if affine else "mgbfs_ternary_permutation" if ternary else "mgbfs_graded_permutation"
     mark_fn=getattr(library,prefix+"_pull_v1",None)
     function=getattr(library,prefix+"_traverse_v1",None)
@@ -274,6 +274,9 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             initial_types.append(u64);initial_args.append(len(request["affine_witnesses"]))
     else:
         initial_types=[u32,*token_types,ct.POINTER(u32),u32];initial_args=[n,*token_args,moves,len(rows)]
+        if word_stream:
+            words=request["permutation_word_witnesses"]
+            initial_types.extend([ct.POINTER(u64),u64]);initial_args.extend([(u64*len(words))(*words),len(words)])
     function.argtypes=[*initial_types,ct.POINTER(u32),u32,ct.POINTER(u64),
                        ct.POINTER(u64),u32,ct.POINTER(u64),ct.POINTER(u64),u32,
                        ct.POINTER(result_type),cancel_type,ct.c_void_p,ct.c_char_p,ct.c_size_t,ct.POINTER(u64),*hybrid_types,*clock_types,*graded_types]
@@ -292,7 +295,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     if code:
         message=error.value.decode(errors="replace")
         if ("out of memory" in message.lower() or "peer access" in message.lower() or "peer atomics" in message.lower() or
-                message.startswith(("lifted return proof deferred","rolling affine return proof deferred","cudaDeviceEnablePeerAccess","graded pull warp geometry","ternary pull warp geometry"))):
+                message.startswith(("lifted return proof deferred","rolling affine return proof deferred","rolling permutation return proof deferred","cudaDeviceEnablePeerAccess","graded pull warp geometry","ternary pull warp geometry"))):
             return {"unavailable":message}
         raise RuntimeError(f"GRADED_PERMUTATION_NATIVE_FAILURE {code}: {message}")
     if result.layer_count>len(layers):raise RuntimeError("GRADED_PERMUTATION_INVALID_LAYER_COUNT")

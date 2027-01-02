@@ -619,25 +619,42 @@ def rolling_graded_permutation_capacity_request(graph, max_seconds, capabilities
     # owner cuts. This is not an exclusion of other exact representations.
     if not witnessed_capacity_stop and sum(budgets) >= (2*proof.domain+7)//8:
         return None
-    if sum(budgets) < 8*proof.words:
-        return None
-    # No extra peer probe is needed for a single fitting rank.
-    unknown = [[i == j for j in range(len(devices))] for i in range(len(devices))]
-    plan = proof.estimate(inventory, unknown, terminal_capacity=_TERMINAL_CAPACITY,
-                          context_guard=_DENSE_CONTEXT_GUARD)
-    if plan is None and len(devices)>1:
-        from .gpu_memory import discover_arena_peers
-        edges = discover_arena_peers(devices, env, deadline)
-        if edges is None:
-            return None
-        peer = [[i==j or edges.get((devices[i],devices[j]))==1 for j in range(len(devices))]
-                for i in range(len(devices))]
-        plan = proof.estimate(inventory,peer,terminal_capacity=_TERMINAL_CAPACITY,
-                               context_guard=_DENSE_CONTEXT_GUARD)
-    if plan is None:
-        return None
+    # Reuse actual topology if a larger plan needed it. A smaller plan
+    # may need no peer probe at all.
+    unknown=[[i==j for j in range(len(devices))] for i in range(len(devices))]
+    peer=None
+    def estimate(p):
+        nonlocal peer
+        if sum(budgets)<8*p.words:return None
+        plan=p.estimate(inventory,unknown,terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
+        if plan is None and len(devices)>1:
+            if peer is None:
+                from .gpu_memory import discover_arena_peers
+                edges=discover_arena_peers(devices,env,deadline)
+                if edges is None:return None
+                peer=[[i==j or edges.get((devices[i],devices[j]))==1 for j in range(len(devices))]
+                        for i in range(len(devices))]
+            plan=p.estimate(inventory,peer,terminal_capacity=_TERMINAL_CAPACITY,context_guard=_DENSE_CONTEXT_GUARD)
+        return plan
+    plan=estimate(proof)
+    if plan is None and deadline is not None and capabilities.get("rolling_graded_permutation_word_v1") is True:
+        from .rooted_cyclic_grade import rolling_history_limit
+        from .structural_storage import ProofUnavailable
+        fixed=len(proof.coordinates)*len(proof.moves)+8+8*_TERMINAL_CAPACITY+_DENSE_CONTEXT_GUARD
+        words=sum(max(0,(b-fixed)//8) for b in budgets)
+        limit=min(proof.history-1,rolling_history_limit(proof,words,min_slots=proof.slots+1))
+        def check():
+            if time.monotonic()>=deadline:raise ProofUnavailable("PERMUTATION_RETURN_DEADLINE")
+        check.remaining_seconds=lambda:deadline-time.monotonic()
+        shortened=proof.shorten_to_capacity(limit,check)
+        if shortened is not None:
+            proof=shortened;plan=estimate(proof)
+    if plan is None:return None
+    word_fields={}
+    if proof.positive_words:
+        word_fields=dict(permutation_word_witnesses=tuple(v for word in proof.positive_words for v in (len(word),*word)))
     from .graded_plane_push import lease
-    marker=capabilities.get("rolling_graded_permutation_push_metadata_bytes",0)
+    marker=capabilities.get("rolling_graded_permutation_word_push_metadata_bytes" if word_fields else "rolling_graded_permutation_push_metadata_bytes",0)
     push=lease(plan,inventory,marker,len(proof.coordinates)*len(proof.moves),_DENSE_CONTEXT_GUARD,marker) if normalize(max_seconds) is None and len(proof.moves)<proof.domain//2 else {}
     return dict(graded_permutation=True,rolling_graded=True,rolling_history=proof.history,rolling_slots=proof.slots, low_bit_bounded_finite=max_seconds is not None,n=len(proof.coordinates), mode="dense",
                 rank_layout="graded_lex", rank_domain=proof.domain,
@@ -646,7 +663,7 @@ def rolling_graded_permutation_capacity_request(graph, max_seconds, capabilities
                 orbit_reachable_states=reachable, orbit_kind="rolling_graded_permutation",
                 coordinates=proof.coordinates, ring_capacity=0,
                 max_seconds=normalize(max_seconds), owner_word_ends=plan["owner_word_ends"],
-                graded_plan=plan,**push)
+                graded_plan=plan,**push,**word_fields)
 
 
 def graded_affine_capacity_request(graph,max_seconds,capabilities,env,devices,inventory,
