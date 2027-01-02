@@ -422,7 +422,7 @@ def refine_feature_blocks(blocks,storage,*,lease,coarsen=False,portfolio_receipt
 
 
 
-def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work=0,receipt=None,protect_fallback=False):
+def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work=0,receipt=None,protect_fallback=False,reuse_incidence=False):
     """Offer invariant subset-orbit coordinates on every local block.
 
     Preserve the previous certified chart, including all acquired
@@ -454,7 +454,16 @@ def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work
         r=f.radices if f is not None else c.radices if c is not None else (len(base.rows[i]),)
         old_radices.append(r);ranges.append((offset,offset+len(r)));offset+=len(r)
         old_widths.append(f.width if f is not None else sum(r))
-    changed=set();diagnostics={}
+    changed=set();diagnostics={};cache={}
+    # Exact raw action-set equality implies the same rooted local
+    # incidence certificate; only original label ordering differs.
+    # Cache only when another local domain could use it and even
+    # the actual full-map comparison is cheaper than the witnessed
+    # certificate acquisition. No guessed reuse probability.
+    domain_counts={}
+    if reuse_incidence:
+        from collections import Counter
+        domain_counts=Counter(map(len,base.rows))
     def assembly(i):
         if i in changed:return 2*len(base.rows[i])
         return 0 if featured else labels*sum(old_radices[i])
@@ -474,6 +483,21 @@ def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work
         if available<=0:continue
         r={};maps=tuple(m[i] for m in base.moves)
         try:
+            key=None;key_work=labels*n
+            if reuse_incidence and n in cache and available>=key_work*3+labels:
+                # Each exact tuple hash reads the actual map entries.
+                charge(2*key_work);available-=2*key_work
+                key=frozenset(maps)
+                cached=cache[n].get(key)
+                if cached is not None:
+                    owner,previous,by=cached;old=previous.factors[0]
+                    if old.width<width:
+                        from .intrinsic_features import Feature
+                        charge(key_work+labels);storage.retain(storage.tuple_bytes(labels)+3*storage.pointer)
+                        f=Feature(old.partition,old.rows,tuple(by[m] for m in maps))
+                        charts[i]=LocalFeatures((f,),previous.lookup,3*key_work+labels)
+                        changed.add(i);diagnostics[i]=dict(work=3*key_work+labels,reuse_from=owner)
+                        continue
             f=compile_incidence(maps,storage,lease=available,limit=width,receipt=r)
             charge(r.get("work",0));diagnostics[i]=r
             if f is None:continue
@@ -481,17 +505,32 @@ def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work
             lookup={(j,):j for j in range(n)}
             charts[i]=LocalFeatures((f,),lookup,r.get("work",0)+n)
             changed.add(i)
+            if reuse_incidence and domain_counts.get(n,0)>1:
+                # Worst full read bound: key (if absent), label map
+                # indexing and one later exact lookup. A cache which
+                # cannot pay even on a hit is not worth acquiring.
+                store_work=key_work+(key_work if key is None else 0)+labels
+                future_work=3*key_work+labels
+                committed=sum(assembly(j) for j in range(len(charts)))
+                if r.get("work",0)>store_work+future_work and store_work<=remaining-committed:
+                    charge(store_work);storage.retain(labels*4*storage.pointer)
+                    if key is None:key=frozenset(maps)
+                    cache.setdefault(n,{})[key]=(i,charts[i],dict(zip(maps,f.gathers)))
         except (ProofUnavailable,MemoryError):break
     if receipt is not None:receipt.update(work=work,incidence_diagnostics=diagnostics)
     if not changed:return original
-    rows=[];catalogues=[];indices=[];local=[]
+    rows=[];catalogues=[];indices=[];local=[];materialized={}
     try:
         for i,(lo,hi) in enumerate(ranges):
             if i in changed:
                 f=charts[i].factors[0];q=f.radix
-                charge(2*q);storage.retain(q*(storage.tuple_bytes(1)+4*storage.pointer))
-                rows.append(tuple((j,) for j in range(q)));catalogues.append(f.rows)
-                indices.append({row:j for j,row in enumerate(f.rows)});local.append(f.gathers)
+                old=materialized.get(id(f.rows)) if reuse_incidence else None
+                if old is None:
+                    charge(2*q);storage.retain(q*(storage.tuple_bytes(1)+4*storage.pointer))
+                    old=(tuple((j,) for j in range(q)),{row:j for j,row in enumerate(f.rows)})
+                    if reuse_incidence:materialized[id(f.rows)]=old
+                else:storage.retain(3*storage.pointer)
+                rows.append(old[0]);catalogues.append(f.rows);indices.append(old[1]);local.append(f.gathers)
             elif featured:
                 rows.extend(blocks.rows[lo:hi]);catalogues.extend(blocks.native_catalogues[lo:hi])
                 indices.extend(blocks.native_indices[lo:hi])
@@ -621,7 +660,7 @@ def merge_direct_charts(base,a,b,storage,*,lease,receipt=None):
         if receipt is not None:receipt["work"]=work
 
 
-def refine_localized_product_blocks(base,storage,*,input_lease,prior_work=0):
+def refine_localized_product_blocks(base,storage,*,input_lease,prior_work=0,reuse_incidence=False):
     """Reallocate eliminated group and carry probes to coordinate arms."""
     from .multiset_width_bound import narrower_multiset_product
     # The previous path has source lease L for group acquisition,
@@ -630,7 +669,8 @@ def refine_localized_product_blocks(base,storage,*,input_lease,prior_work=0):
     # the full original refinement lease if a smaller chart is possible.
     available=max(0,2*input_lease-prior_work-base.work)
     ir={};bound={}
-    best=refine_incidence_blocks(base,storage,lease=available,receipt=ir,protect_fallback=True)
+    best=refine_incidence_blocks(base,storage,lease=available,receipt=ir,protect_fallback=True,
+                                 reuse_incidence=reuse_incidence)
     ic=ir.get("work",0)
     def width(blocks):
         return sum(blocks.widths) if isinstance(blocks,FeatureDigitBlocks) else sum(map(len,blocks.rows))
@@ -709,15 +749,19 @@ class SchreierProductGraph:
         from hashlib import sha256
         import json
         from .root_function_coordinates import RootFunctionCodec
-        from .independent_product_coordinates import IndependentProductCodec
+        from .independent_product_coordinates import IndependentProductCodec,TriangularProductCodec
         direct=isinstance(self.blocks.codec,RootFunctionCodec)
         localized=isinstance(self.blocks.codec,IndependentProductCodec)
+        triangular=isinstance(self.blocks.codec,TriangularProductCodec)
         if direct:
             decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
                      self.blocks.codec.representative,self.blocks.codec.table)
         elif localized:
             decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
                      self.blocks.codec.radix,self.blocks.codec.local_words)
+        elif triangular:
+            decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
+                     self.blocks.codec.radix,self.blocks.codec.stages)
         else:
             certificate=self.blocks.codec.certificate
             decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
@@ -727,14 +771,14 @@ class SchreierProductGraph:
         if refined:decoder=decoder+(self.blocks.intrinsic_partitions,)
         if featured:decoder=decoder+(tuple(tuple(f.partition for f in c.factors) if c is not None else None
                                             for c in self.blocks.charts),self.blocks.native_catalogues)
-        return dict(schema=1,kind="root-function-product-v1" if direct else "localized-product-v1" if localized else ("schreier-product-v5" if self.blocks.facts.get("incidence_blocks") else "schreier-product-v4" if self.blocks.facts["coarsening"] else "schreier-product-v3") if featured else "schreier-product-v2" if refined else "schreier-product-v1",
+        return dict(schema=1,kind="root-function-product-v1" if direct else "localized-product-v1" if localized else "triangular-product-v1" if triangular else ("schreier-product-v5" if self.blocks.facts.get("incidence_blocks") else "schreier-product-v4" if self.blocks.facts["coarsening"] else "schreier-product-v3") if featured else "schreier-product-v2" if refined else "schreier-product-v1",
                     original_graph_sha256=self.source_digest,
                     native_graph_sha256=self.graph.digest(),original_state_elements=len(self.start),
                     native_state_elements=self.graph.state_elements,reachable_states=self.hull_size,
                     decoder_sha256=sha256(json.dumps(decoder,separators=(",",":"),sort_keys=True).encode()).hexdigest())
 
 
-def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True,coarsen=True,incidence=True,direct=True,localized=True):
+def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True,coarsen=True,incidence=True,direct=True,localized=True,triangular=True):
     """Produce an ordinary native permutation graph only on a strict
     certified width reduction. Preserve source labels and physical rows.
     This is a structural candidate, not a measured GPU selection.
@@ -756,11 +800,20 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
         if direct_enabled:
             from .root_function_coordinates import compile_root_function
             root_blocks=compile_root_function(rows,moves,storage,lease=input_lease,receipt=direct_receipt)
-        localized_receipt={};localized_blocks=None
+        localized_receipt={};localized_blocks=None;triangular_attempt=None
         if direct_enabled and localized and root_blocks is None and len(factors)>1:
             from .independent_product_coordinates import compile_independent_product
+            lease=max(0,input_lease-direct_receipt.get("work",0))
             localized_blocks=compile_independent_product(rows,moves,storage,
-                    lease=max(0,input_lease-direct_receipt.get("work",0)),receipt=localized_receipt)
+                    lease=lease,receipt=localized_receipt,triangular=triangular)
+            # A complete projected failure dominates the old proof
+            # language (old localized powers are powers of the new,
+            # smaller projected LCM powers; old commutators project).
+            # A resource refusal does not: preserve the old candidate.
+            if triangular and localized_blocks is None and localized_receipt.get("status")=="DEFERRED":
+                triangular_attempt=localized_receipt;localized_receipt={}
+                localized_blocks=compile_independent_product(rows,moves,storage,
+                            lease=lease,receipt=localized_receipt)
         if root_blocks is not None:
             codec=root_blocks.codec
             bound=1
@@ -778,11 +831,16 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
                 bound*=i
                 if bound>=codec.domain:break
             if bound<codec.domain:return None
+            from .independent_product_coordinates import TriangularProductCodec
             blocks,portfolio=refine_localized_product_blocks(localized_blocks,storage,input_lease=input_lease,
-                                                   prior_work=direct_receipt.get("work",0))
+                     prior_work=direct_receipt.get("work",0),
+                     reuse_incidence=isinstance(codec,TriangularProductCodec))
             info=dict(status="CERTIFIED",input_lease=input_lease,witness_floor=codec.domain,
                       direct_root_attempt=direct_receipt,localized_product=localized_receipt,
                       localized_product_portfolio=portfolio)
+            if triangular_attempt is not None:
+                info["triangular_attempt"]=triangular_attempt
+                info["localized_product_total_acquisition_work"]=portfolio["acquisition_work"]+triangular_attempt.get("work",0)
         else:
             if len(factors)<2:return None
             info={}
@@ -821,6 +879,7 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
                                                intrinsic_work=intrinsic_work,feature_work=feature_work)
             if direct_receipt:info["direct_root_attempt"]=direct_receipt
             if localized_receipt:info["localized_product_attempt"]=localized_receipt
+            if triangular_attempt is not None:info["triangular_attempt"]=triangular_attempt
         featured=isinstance(blocks,FeatureDigitBlocks)
         width=sum(blocks.widths) if featured else sum(map(len,blocks.rows))
         if not width or width>=limit:return None
@@ -858,7 +917,7 @@ def restore_schreier_product_graph(original,supplied):
     trust externally supplied graph dimensions or decoder hashes.
     """
     from .structural_storage import ProofStorage
-    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1")
+    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1")
             or supplied.get("schema")!=1 or supplied.get("original_graph_sha256")!=original.digest()
             or type(supplied.get("native_state_elements")) is not int
             or not 0<supplied["native_state_elements"]<original.state_elements):
@@ -866,10 +925,11 @@ def restore_schreier_product_graph(original,supplied):
     plan=compile_schreier_product_graph(original,ProofStorage(None),
                                          maximum_elements=supplied["native_state_elements"],
                                          intrinsic=supplied["kind"]!="schreier-product-v1",
-                                         features=supplied["kind"] in ("schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1"),
-                                         coarsen=supplied["kind"] in ("schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1"),
-                                         incidence=supplied["kind"] in ("schreier-product-v5","root-function-product-v1","localized-product-v1"),
-                                         direct=supplied["kind"] in ("root-function-product-v1","localized-product-v1"),
-                                         localized=supplied["kind"]=="localized-product-v1")
+                                         features=supplied["kind"] in ("schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1"),
+                                         coarsen=supplied["kind"] in ("schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1"),
+                                         incidence=supplied["kind"] in ("schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1"),
+                                         direct=supplied["kind"] in ("root-function-product-v1","localized-product-v1","triangular-product-v1"),
+                                         localized=supplied["kind"] in ("localized-product-v1","triangular-product-v1"),
+                                         triangular=supplied["kind"]=="triangular-product-v1")
     if plan is None or plan.proof()!=dict(supplied):return None
     return plan
