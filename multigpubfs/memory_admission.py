@@ -2269,14 +2269,15 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
 
 
 def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inventory, *,
-                                  adapter,compact_allowed,save_all_states,diagnostics,deadline):
+                                  adapter,compact_allowed,save_all_states,diagnostics,deadline,semantic_cache=None):
     from .affine_packed import (PACKED_SHARED_OUTPUT_ABI,PACKED_SPARSE_ROWS_ABI,
         PACKED_GENERATOR_REDUCTION_ABI,PACKED_SPARSE_ROWS_LAYOUT,packed_native_limits,
         native_program_geometry,canonical)
-    from .rooted_sparse_packed import compile_rooted_sparse_certificate,compact_shape
+    from .rooted_sparse_packed import (compile_rooted_sparse_certificate,compact_shape,
+        synchronize_rooted_sparse_certificate)
     from .affine_coordinates import AffineBudgetExceeded
     from .structural_storage import ProofUnavailable
-    from .affine_semantic_cache import active_scope
+    from .affine_semantic_cache import active_scope,_graph_identity
     def refuse(reason,status="EXCLUDED"):
         if diagnostics is not None:diagnostics.update(status=status,reason=reason)
         return None
@@ -2289,11 +2290,27 @@ def _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inv
     if not all(capabilities.get(k) is True for k in need):return refuse("AFFINE_PACKED_NATIVE_ABI_UNAVAILABLE")
     if not bounded_hash_available(capabilities,env):return refuse("AFFINE_PACKED_REQUIRES_BATCH")
     try:
-        scope=active_scope();key=scope.key(graph,adapter+"-compact",capabilities) if scope else None
-        if key is not None and key in scope.values:proof=scope.values[key][0]
+        scope=active_scope()
+        cache=scope.values if scope else semantic_cache
+        def cache_key(name):
+            if scope:return scope.key(graph,name+"-compact",capabilities)
+            return (_graph_identity(graph),name+"-compact") if cache is not None else None
+        key=cache_key(adapter)
+        if key is not None and key in cache:proof=cache[key][0]
         else:
-            proof=compile_rooted_sparse_certificate(graph,deadline,synchronize=adapter=="matrix-rooted-synchrony")
-            if proof is not None and key is not None:scope.values[key]=(proof,None)
+            base_key=cache_key("matrix-rooted-sparse") if adapter=="matrix-rooted-synchrony" else None
+            reused=base_key is not None and base_key in cache
+            if reused:
+                try:
+                    proof=synchronize_rooted_sparse_certificate(cache[base_key][0],deadline)
+                except (ProofUnavailable,MemoryError):
+                    # The sparse shared route may need more scratch than
+                    # direct streaming. A failed acquisition is not a
+                    # structural exclusion.
+                    reused=False
+            if not reused:
+                proof=compile_rooted_sparse_certificate(graph,deadline,synchronize=adapter=="matrix-rooted-synchrony")
+            if proof is not None and key is not None:cache[key]=(proof,None)
         if proof is None:return refuse("NO_ROOTED_SPARSE_CERTIFICATE")
         key_limit,rank_limit,program_limit=packed_native_limits(capabilities)
         if proof["key_bytes"]>key_limit or proof["rank_digits"]>rank_limit:return refuse("AFFINE_PACKED_KEY_OR_RANK_LIMIT")
@@ -2340,7 +2357,7 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
                                  diagnostics=None, deadline=None, semantic_cache=None):
     if adapter in ("matrix-rooted-sparse","matrix-rooted-synchrony"):
         return _automatic_rooted_sparse_hash(graph,preset,capabilities,env,options,load_inventory,
-            adapter=adapter,compact_allowed=compact_allowed,save_all_states=save_all_states,diagnostics=diagnostics,deadline=deadline)
+            adapter=adapter,compact_allowed=compact_allowed,save_all_states=save_all_states,diagnostics=diagnostics,deadline=deadline,semantic_cache=semantic_cache)
     def reject(reason, *, status="EXCLUDED", **details):
         if diagnostics is not None:
             diagnostics.update(status=status, reason=reason, **details)

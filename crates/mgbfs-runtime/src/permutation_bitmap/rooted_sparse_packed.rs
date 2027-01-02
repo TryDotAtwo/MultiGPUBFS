@@ -51,6 +51,7 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
     if minimum_scratch+minimum_wire>u128::from(limit){return Err(HOST_STORAGE_REFUSAL);}
     let origin=graph.start.iter().map(|&v|v as u32).collect::<Vec<_>>();
     let mut deps=vec![vec![0u64;words];n];let mut variable=vec![false;width];
+    let mut bias_map=if synchronize{vec![0usize;width]}else{Vec::new()};let mut bias_count=0usize;
     let displacement=|m:&[i64],i:usize|{
         let (row,col)=(i/c,i%c);
         let mut v=0;
@@ -63,7 +64,22 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
             if !q.is_power_of_two()&&super::super::row_may_wrap(row,q){return Err("ROOTED_SPARSE_WRAP");}
             for(j,&v)in row.iter().enumerate(){if v.rem_euclid(i64::from(q))!=0{deps[j][i/64]|=1u64<<(i%64);}}
         }
-        for i in 0..width{if displacement(&g.matrix,i)!=0{variable[i]=true;}}
+        // The already-required root displacement scan supplies a
+        // necessary exact initial partition by label biases alone.
+        let mut signatures=if synchronize{reserved::<(usize,u32,usize)>(width)?}else{Vec::new()};
+        for i in 0..width{let d=displacement(&g.matrix,i);if d!=0{variable[i]=true;}
+            if synchronize{let old=bias_map[i];if old!=0||d!=0{signatures.push((old,d,i));}}}
+        if synchronize{
+            // Sort exact pairs, then name blocks in physical-index order.
+            // At most width tuple rows plus two width index arrays coexist.
+            signatures.sort_unstable();
+            let mut reps=vec![width;width];let mut previous=None;let mut rep=width;
+            for (old,d,i) in signatures{if previous!=Some((old,d)){previous=Some((old,d));rep=i;}
+                reps[i]=rep;}
+            let mut ids=vec![0usize;width];bias_count=0;
+            for (i,rep) in reps.into_iter().enumerate(){bias_map[i]=if rep==width{0}else{
+                if ids[rep]==0{bias_count+=1;ids[rep]=bias_count;}ids[rep]};}
+        }
     }
     let mut todo:VecDeque<_>=(0..width).filter(|&i|variable[i]).collect();
     while let Some(i)=todo.pop_front(){let(col,src)=(i%c,i/c);
@@ -75,11 +91,11 @@ pub(super) fn compile(graph:&GraphDefinitionV2,reduce:bool,sparse_requested:bool
     let mut pivots=(0..width).filter(|&i|variable[i]).collect::<Vec<_>>();
     let mut classes=None;
     if synchronize{
-        if pivots.is_empty(){return Err("ROOTED_SYNCHRONY_NO_REDUCTION");}
+        if pivots.is_empty()||bias_count>=pivots.len(){return Err("ROOTED_SYNCHRONY_NO_REDUCTION");}
         // Coarsest stable root-relative equality partition, with the
         // distinguished zero coordinate. Monotone refinement by every
         // actual label; hashes group only, equality always checked.
-        let mut map=vec![0usize;width];let mut count=0usize;
+        let mut map=bias_map;let mut count=bias_count;
         loop{let before=count;
             for g in generators{
                 let sig=|i:usize|{let (row,col)=(i/c,i%c);let mut sums=vec![0u32;count+1];

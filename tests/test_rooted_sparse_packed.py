@@ -1,6 +1,6 @@
 from struct import unpack_from
 from multigpubfs import GraphDefinition
-from multigpubfs.rooted_sparse_packed import compile_rooted_sparse_certificate,compact_shape
+from multigpubfs.rooted_sparse_packed import compile_rooted_sparse_certificate,compact_shape,synchronize_rooted_sparse_certificate
 from multigpubfs.affine_packed import validate_certificate,native_program_geometry,program_digest
 from copy import deepcopy
 
@@ -180,6 +180,7 @@ def test_root_relative_synchrony_exact_label_actions_and_geometry():
             g=synchrony_graph(3,3,q,columns)
             plain=compile_rooted_sparse_certificate(g)
             p=compile_rooted_sparse_certificate(g,synchronize=True)
+            assert synchronize_rooted_sparse_certificate(plain)==p
             assert p['schema']==3 and p['rank_digits']==3 and p['rank_digits']<plain['rank_digits']
             assert validate_certificate(p)
             decode,step,mapping=_decode_synchrony(p)
@@ -190,7 +191,9 @@ def test_root_relative_synchrony_exact_label_actions_and_geometry():
             shape=native_program_geometry(p,shared_output=True,allow_sparse_rows=True)
             assert shape['decode_nnz']==9*columns
             assert shape['native_program_bytes']<native_program_geometry(plain,shared_output=True,allow_sparse_rows=True)['native_program_bytes']
-    assert compile_rooted_sparse_certificate(translation_box(8),synchronize=True) is None
+    independent=translation_box(8)
+    assert compile_rooted_sparse_certificate(independent,synchronize=True) is None
+    assert synchronize_rooted_sparse_certificate(compile_rooted_sparse_certificate(independent)) is None
 
 
 def test_synchrony_wire_rejects_noncanonical_class_mapping():
@@ -205,6 +208,7 @@ def test_synchrony_zero_class_cancellation():
     g=GraphDefinition.matrix(4,1,[([1,0,0,1,0,1,0,1,0,0,1,0,0,0,0,1],5),
         ([1,0,0,0,0,1,0,0,1,-1,1,1,0,0,0,1],5)],[0,1,2,1])
     plain=compile_rooted_sparse_certificate(g);p=compile_rooted_sparse_certificate(g,synchronize=True)
+    assert synchronize_rooted_sparse_certificate(plain)==p
     assert plain['rank_digits']==3 and p['rank_digits']==1
     decode,step,mapping=_decode_synchrony(p);assert mapping==[0,0,1,1]
     for z in range(5):

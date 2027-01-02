@@ -1,5 +1,5 @@
 """Native host graph-plan comparison for a root-relative quotient, no GPU execution."""
-import os,json,subprocess,time
+import os,json,subprocess,time,sys
 from test_rooted_sparse_packed import synchrony_graph
 from multigpubfs.memory_admission import automatic_packed_affine_hash,automatic_coordinate_arms
 from multigpubfs.packed_projection_admission import native_packed_projection_query,_plan_geometry
@@ -10,7 +10,7 @@ exe=os.environ['MGBFS_EXECUTABLE'];env=dict(os.environ)
 caps=json.loads(subprocess.check_output([exe,'key-info'],env=env))
 assert caps['segmented_affine_packed_rooted_synchrony_v3'] is True
 print('flags',caps['segmented_affine_packed_rooted_synchrony_v3'],caps['segmented_affine_packed_dynamic_program_v1'],flush=True)
-g=synchrony_graph(8,10,3,1)
+g=synchrony_graph(*(map(int,sys.argv[1:]) if len(sys.argv)>1 else (8,10,3,1)))
 for sync in (False,True):
  p=compile_rooted_sparse_certificate(g,synchronize=sync)
  print('proof',p['adapter'],p['rank_digits'],p['key_bytes'],compact_shape(p,decode_nnz=True),native_program_geometry(p,shared_output=True,allow_sparse_rows=True),flush=True)
@@ -29,7 +29,12 @@ with affine_semantic_scope():
   assert 'matrix-rooted-synchrony' in selected
   if world==1:
     small=synchrony_graph(3,3,3,1)
-    catalog=automatic_coordinate_arms(small,'maxmemory',caps,env,{},lambda:inv,diagnostics={},deadline=deadline,packed_only=True)
+    from unittest.mock import patch
+    def direct_only(graph,deadline=None,*,synchronize=False):
+        assert not synchronize,'catalog rescanned physical matrices despite existing support proof'
+        return compile_rooted_sparse_certificate(graph,deadline,synchronize=synchronize)
+    with patch('multigpubfs.rooted_sparse_packed.compile_rooted_sparse_certificate',direct_only):
+        catalog=automatic_coordinate_arms(small,'maxmemory',caps,env,{},lambda:inv,diagnostics={},deadline=deadline,packed_only=True)
     assert any(a.recipe and a.recipe.adapter=='matrix-rooted-synchrony' for a in catalog)
   for adapter in ('matrix-rooted-sparse','matrix-rooted-synchrony'):
     arm=selected.get(adapter)

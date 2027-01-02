@@ -19,6 +19,9 @@ def compile_rooted_sparse_certificate(graph,deadline=None,*,synchronize=False):
     if not 2<=q<1<<31 or any(not 0<=x<q for x in root):return None
     storage.fits(n*n*storage.pointer+width*storage.pointer*4)
     dependents=[set() for _ in range(n)];variable=set()
+    if synchronize:
+        storage.fits(width*(getsizeof((0,0))+getsizeof(0)*8+storage.pointer*12))
+    bias_classes=[0]*width if synchronize else None;bias_count=0
     def delta(matrix,i):
         row,col=divmod(i,c)
         return (sum(matrix[row*n+k]*root[k*c+col] for k in range(n))-root[i])%q
@@ -31,8 +34,18 @@ def compile_rooted_sparse_certificate(graph,deadline=None,*,synchronize=False):
             if q&(q-1) and sum(map(abs,row))*(q-1)>I64_MAX:return None
             for j,v in enumerate(row):
                 if v%q:dependents[j].add(i)
+        # Root displacement is already required by support closure.
+        # Its exact partition is a necessary refinement of every
+        # stable synchrony chart; reuse it instead of rereading biases
+        # from the all-zero partition in a separate sweep.
+        ids={};new=[]
         for i in range(width):
-            if delta(m,i):variable.add(i)
+            d=delta(m,i)
+            if d:variable.add(i)
+            if synchronize:
+                old=bias_classes[i]
+                new.append(0 if old==0 and d==0 else ids.setdefault((old,d),len(ids)+1))
+        if synchronize:bias_classes=new;bias_count=len(ids)
     queue=deque(variable)
     while queue:
         check();src,col=divmod(queue.popleft(),c)
@@ -42,13 +55,12 @@ def compile_rooted_sparse_certificate(graph,deadline=None,*,synchronize=False):
     pivots=tuple(sorted(variable));rank=len(pivots)
     classes=None
     if synchronize:
-        if rank==0:return None
-        classes=[0]*width;count=0
+        if rank==0 or bias_count>=rank:return None
+        classes=bias_classes;count=bias_count
         # Root-relative equality partition with a distinguished zero
-        # coordinate. Starting from all zero, each exact label signature
+        # coordinate. Starting from the bias partition, each exact label signature
         # can only split a prior class. Store hashes/indexes rather than
         # all dense row signatures; equality is always rechecked.
-        storage.fits(width*(getsizeof((0,0))+getsizeof(0)*8+storage.pointer*12))
         while True:
             check();before=count
             for g in moves:
@@ -183,3 +195,95 @@ def compact_shape(proof,reduced=False,*,label_rows=False,decode_nnz=False):
         if label_rows:row_counts=[0]
     shape=(labels,nnz,changed,len(raw))
     return (*shape,*([row_counts] if label_rows else []),*([decoder] if decode_nnz else []))
+
+
+def synchronize_rooted_sparse_certificate(proof,deadline=None):
+    """Refine the exact support chart without rescanning physical matrices.
+
+    The caller supplies the freshly compiled, graph-bound schema-2
+    certificate from the same request. Its omitted rows are identities.
+    Fixed physical coordinates are already proved zero in rooted digits.
+    Returns the same canonical schema-3 certificate as direct compilation.
+    """
+    from .affine_packed import program_digest
+    def check():
+        if deadline is not None and monotonic()>=deadline:
+            raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
+    storage=ProofStorage(check)
+    if proof.get("schema")!=2 or proof.get("adapter")!="matrix-rooted-sparse":
+        raise ValueError("ROOTED_SPARSE_SHAPE")
+    q,r,w=proof["prime"],proof["rank_digits"],proof["original_elements"]
+    if not r:return None
+    storage.retain(getsizeof(b"")+len(proof["rooted_program"])//2)
+    raw=bytes.fromhex(proof["rooted_program"])
+    # One label's sparse delta rows and exact partition signatures at a
+    # time. Each term can contribute at most one class coefficient.
+    storage.fits(len(raw)//4*(getsizeof((0,0))+3*getsizeof(0)+8*storage.pointer)
+                 +r*(getsizeof((0,0,()))+getsizeof({})+16*storage.pointer))
+    origin=unpack_from("<"+"I"*w,raw);pivots=unpack_from("<"+"I"*r,raw,4*w)
+    def labels():
+        at=4*(w+r)
+        for _ in proof["original_generators"]:
+            check()
+            changed=unpack_from("<I",raw,at)[0];at+=4
+            rows={}
+            for _ in range(changed):
+                i,b,k=unpack_from("<III",raw,at);at+=12
+                terms=tuple(unpack_from("<II",raw,at+8*j) for j in range(k));at+=8*k
+                rows[i]=(b,terms)
+            yield rows
+        if at!=len(raw):raise ValueError("ROOTED_SPARSE_SHAPE")
+    classes=[0]*r;count=0
+    # Reuse the bias-only refinement to rule out independent coordinates
+    # before processing any coefficient sums.
+    for rows in labels():
+        ids={};new=[]
+        for i,z in enumerate(classes):
+            b=rows.get(i,(0,()))[0]
+            new.append(0 if z==0 and b==0 else ids.setdefault((z,b),len(ids)+1))
+        classes=new;count=len(ids)
+        if count>=r:return None
+    def coefficient_signature(i,rows):
+        b,terms=rows.get(i,(0,()))
+        sums={}
+        if classes[i]:sums[classes[i]]=1
+        for j,a in terms:
+            z=classes[j]
+            if z:sums[z]=(sums.get(z,0)+a)%q
+        return b,tuple(sorted((z,a) for z,a in sums.items() if a))
+    while True:
+        before=count
+        for rows in labels():
+            ids={};new=[]
+            for i,z in enumerate(classes):
+                check();b,terms=coefficient_signature(i,rows)
+                new.append(0 if z==0 and b==0 and not terms else ids.setdefault((z,b,terms),len(ids)+1))
+            classes=new;count=len(ids)
+            if count>=r:return None
+        if count==before:break
+    reps={}
+    for i,z in enumerate(classes):
+        if z:reps.setdefault(z,i)
+    mapping=[count]*w
+    for i,z in zip(pivots,classes):
+        if z:mapping[i]=z-1
+    wire=bytearray()
+    def write(*values):
+        storage.retain(4*len(values));wire.extend(pack("<"+"I"*len(values),*values))
+    write(*origin);write(*mapping)
+    for rows in labels():
+        at=len(wire);write(0);changed=0
+        for z,i in reps.items():
+            check();b,terms=coefficient_signature(i,rows)
+            sums=dict(terms);sums[z]=(sums.get(z,0)-1)%q
+            terms=sorted((j-1,a) for j,a in sums.items() if a)
+            if b or terms:
+                changed+=1;write(z-1,b,len(terms))
+                for j,a in terms:write(j,a)
+        wire[at:at+4]=pack("<I",changed)
+    storage.fits(3*len(wire))
+    out=dict(proof,schema=3,adapter="matrix-rooted-synchrony",rank_digits=count,
+             key_bytes=max(1,(count*proof["digit_bits"]+7)//8),rooted_program=wire.hex())
+    out.pop("program_digest")
+    out["program_digest"]=program_digest(out)
+    return out
