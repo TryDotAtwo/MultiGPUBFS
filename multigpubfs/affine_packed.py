@@ -485,7 +485,10 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
             retired,total=age.get("retired_rows"),age.get("all_time_distinct_rows")
             if (not isinstance(certificate,dict) or
                     certificate.get("model") not in ("positive-return-packed-affine-ring-v1",
-                                                      "positive-return-packed-translation-ring-v1") or
+                                                      "positive-return-packed-translation-ring-v1",
+                                                      "positive-return-packed-sparse-ring-v1") or
+                    (certificate.get("model")=="positive-return-packed-sparse-ring-v1"
+                     and expected.get("schema")!=2) or
                     certificate.get("packed_program_digest")!=expected["program_digest"] or
                     type(retired) is not int or type(total) is not int or not 0<=retired<=total<1<<64):
                 return None
@@ -494,6 +497,9 @@ def execution_evidence(report, expected, *, archive=False, reduced=None, sparse_
                 bounds=certificate.get("per_distinct_label_bounds")
                 if (type(radius) is not int or not 0<=radius<1<<64 or not isinstance(bounds,list) or not bounds
                         or len(bounds)>len(expected["original_generators"])
+                        or (certificate["model"]=="positive-return-packed-sparse-ring-v1"
+                            and len(bounds)!=(len(expected_labels) if expected_labels is not None
+                                              else len(expected["original_generators"])))
                         or any(type(x) is not int or not 0<=x<=radius for x in bounds) or max(bounds)!=radius):
                     return None
         image=rank.get("future_history")

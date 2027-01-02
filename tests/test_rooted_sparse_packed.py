@@ -48,3 +48,21 @@ def test_compact_wire_matches_all_original_labels():
     invalid=deepcopy(proof);invalid["rooted_program"]=invalid["rooted_program"][:-2]
     invalid["program_digest"]=program_digest(invalid)
     assert not validate_certificate(invalid)
+
+
+def test_sparse_return_receipt_exact_label_coverage():
+    from test_affine_packed import _report
+    from multigpubfs.affine_packed import execution_evidence
+    p=compile_rooted_sparse_certificate(translation_box(4))
+    report=_report(p)
+    for rank in report['segment_memory_by_rank']:
+        rank['banks']=1
+        rank['return_radius_history']=dict(retired_rows=7,all_time_distinct_rows=20,certificate=dict(
+          model='positive-return-packed-sparse-ring-v1', packed_program_digest=p['program_digest'],
+          radius=1,per_distinct_label_bounds=[1]*4))
+    assert execution_evidence(report,p) is not None
+    c=report['segment_memory_by_rank'][0]['return_radius_history']['certificate']
+    c['per_distinct_label_bounds']=[1]*3
+    assert execution_evidence(report,p) is None
+    c['per_distinct_label_bounds']=[1]*4;c['packed_program_digest']='a'*64
+    assert execution_evidence(report,p) is None

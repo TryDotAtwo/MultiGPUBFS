@@ -1876,3 +1876,11 @@ optional inverse/retirement proofs: the exact full-history fallback
 remains available. Unknown host headroom admits only a compact payload
 within the historical bounded allowance; larger proof allocations
 still need known live resources.
+
+The compact rooted sparse worker can derive positive-return history
+certificates without reconstructing dense affine coordinates. At actual
+hard extent pressure it tests sparse homogeneous operator powers,
+acyclic nilpotence over the exact residue ring and explicit inverse
+pairs. Only a finite bound for every active route allows the existing
+age-based exact reclamation path. Unknown/declined bounds preserve full
+history. See `research/astra-frontier-retirement/sparse-return-operator-certificates.md`.

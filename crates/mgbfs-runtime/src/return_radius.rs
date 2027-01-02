@@ -210,7 +210,8 @@ impl MatrixReturnRadius{
 // Positive return words on the already-certified packed affine hull.
 // No submitted physical generator clone or signed-word arithmetic: the
 // proof operators are homogeneous coordinate matrices over the exact ring.
-enum PackedPreparation{Ready(MatrixReturnRadius),Translation(ReturnRadius,u32),Declined,Deferred}
+mod sparse;
+enum PackedPreparation{Ready(MatrixReturnRadius),Translation(ReturnRadius,u32),Sparse(Vec<Option<u64>>),Declined,Deferred}
 
 fn packed_translation_only(codec:&crate::permutation_bitmap::PackedAffine)->bool{
     let Some(c)=codec.coordinates.as_ref() else{return false;};
@@ -241,7 +242,7 @@ fn packed_translation_prepare(deltas:&[Vec<u32>],q:u32,r:usize,proceed:&impl Fn(
 }
 
 fn packed_preparation_bytes(codec:&crate::permutation_bitmap::PackedAffine)->Option<usize>{
-    let c=codec.coordinates.as_ref()?;
+    let Some(c)=codec.coordinates.as_ref() else{return sparse::bytes(codec);};
     let r=c.basis.len();
     let g=c.move_linear.len();
     if packed_translation_only(codec){
@@ -263,7 +264,7 @@ fn packed_return_prepare(codec:&crate::permutation_bitmap::PackedAffine,budget:u
     use PackedPreparation::*;
     let Some(required)=packed_preparation_bytes(codec) else{return Declined;};
     if required>budget||!proceed(){return Deferred;}
-    let Some(c)=codec.coordinates.as_ref() else{return Declined;};let r=c.basis.len();let n=r+1;let q=u64::from(c.prime);
+    let Some(c)=codec.coordinates.as_ref() else{return match sparse::prepare(codec,budget,proceed){Some(bounds)=>Sparse(bounds),None=>Deferred};};let r=c.basis.len();let n=r+1;let q=u64::from(c.prime);
     let maps=&c.move_linear;let deltas=&c.move_deltas;
     if q<2||maps.is_empty()||maps.len()!=deltas.len()
         ||maps.iter().any(|m|m.len()!=r||m.iter().any(|row|row.len()!=r||row.iter().any(|&v|u64::from(v)>=q)))
@@ -430,6 +431,7 @@ pub(crate) enum ReturnVerifier{
     PackedPending,
     Packed(MatrixReturnRadius),
     PackedTranslation(ReturnRadius,u32),
+    PackedSparse(Vec<Option<u64>>),
     PackedDeclined,
 }
 impl ReturnVerifier{
@@ -455,19 +457,20 @@ impl ReturnVerifier{
         match packed_return_prepare(codec,budget,proceed){
             PackedPreparation::Ready(proof)=>{*self=Self::Packed(proof);required}
             PackedPreparation::Translation(proof,q)=>{*self=Self::PackedTranslation(proof,q);required}
+            PackedPreparation::Sparse(bounds)=>{*self=Self::PackedSparse(bounds);required}
             PackedPreparation::Declined=>{*self=Self::PackedDeclined;0}
             PackedPreparation::Deferred=>0,
         }
     }
     pub(crate) fn is_packed_pending(&self)->bool{matches!(self,Self::PackedPending)}
     pub(crate) fn model(&self)->&'static str{
-        match self{Self::Permutation(_)=>"positive-return-word-v1",Self::MatrixModule(_)=>"positive-return-matrix-module-v1",Self::PackedPending|Self::Packed(_)|Self::PackedDeclined=>"positive-return-packed-affine-ring-v1",Self::PackedTranslation(..)=>"positive-return-packed-translation-ring-v1",_=>"positive-return-matrix-ring-v1"}
+        match self{Self::Permutation(_)=>"positive-return-word-v1",Self::MatrixModule(_)=>"positive-return-matrix-module-v1",Self::PackedPending|Self::Packed(_)|Self::PackedDeclined=>"positive-return-packed-affine-ring-v1",Self::PackedTranslation(..)=>"positive-return-packed-translation-ring-v1",Self::PackedSparse(_)=>"positive-return-packed-sparse-ring-v1",_=>"positive-return-matrix-ring-v1"}
     }
     pub(crate) fn bound(&self)->Option<u64>{
-        match self{Self::Permutation(r)|Self::PackedTranslation(r,_)=>r.bound(),Self::Matrix(r)|Self::Packed(r)=>r.bound(),Self::MatrixModule(r)=>radius(&r.bounds),_=>None}
+        match self{Self::Permutation(r)|Self::PackedTranslation(r,_)=>r.bound(),Self::Matrix(r)|Self::Packed(r)=>r.bound(),Self::MatrixModule(r)=>radius(&r.bounds),Self::PackedSparse(bounds)=>radius(bounds),_=>None}
     }
     pub(crate) fn certificate_bounds(&self)->&[Option<u64>]{
-        match self{Self::Permutation(r)|Self::PackedTranslation(r,_)=>r.certificate_bounds(),Self::Matrix(r)|Self::Packed(r)=>&r.bounds,Self::MatrixModule(r)=>&r.bounds,_=>&[]}
+        match self{Self::Permutation(r)|Self::PackedTranslation(r,_)=>r.certificate_bounds(),Self::Matrix(r)|Self::Packed(r)=>&r.bounds,Self::MatrixModule(r)=>&r.bounds,Self::PackedSparse(bounds)=>bounds,_=>&[]}
     }
     pub(crate) fn compositions(&self)->u64{
         match self{Self::Permutation(r)|Self::PackedTranslation(r,_)=>r.compositions(),Self::Matrix(r)|Self::Packed(r)=>r.compositions,Self::MatrixModule(r)=>r.compositions,_=>0}
@@ -479,10 +482,10 @@ impl ReturnVerifier{
         if matches!(self,Self::MatrixDeclinedWithRoot(_)){*self=Self::MatrixDeclined;}
     }
     pub(crate) fn matrix_surjective(&self)->bool{
-        matches!(self,Self::Matrix(_)|Self::MatrixModule(_)|Self::Packed(_)|Self::PackedTranslation(..))
+        matches!(self,Self::Matrix(_)|Self::MatrixModule(_)|Self::Packed(_)|Self::PackedTranslation(..)) || matches!(self,Self::PackedSparse(b) if radius(b).is_some())
     }
     pub(crate) fn may_refine(&self)->bool{
-        !matches!(self,Self::MatrixDeclined|Self::MatrixDeclinedWithRoot(_)|Self::PackedDeclined)
+        !matches!(self,Self::MatrixDeclined|Self::MatrixDeclinedWithRoot(_)|Self::PackedDeclined|Self::PackedSparse(_))
     }
     #[cfg(test)]
     pub(crate) fn refine(&mut self,target:u64,budget:usize,proceed:impl Fn()->bool){
@@ -624,6 +627,88 @@ mod tests{
         let mut proof=ReturnVerifier::PackedPending;
         assert_eq!(proof.prepare_packed(&codec,usize::MAX,&||true),0);
         assert!(!proof.may_refine());assert_eq!(proof.bound(),None);
+    }
+    #[test]
+    fn sparse_packed_return_proves_operators_and_actual_layers(){
+        // q=4, a nilpotent affine chain of length three: the general
+        // binomial order certificate is 8, not the characteristic 4.
+        let chain=matrix_graph(4,3,vec![vec![1,1,0,0,1,1,0,0,1]],vec![0,0,1]);
+        // q=6 transvections, inverse labels, reflection, and translation;
+        // multiple interacting changed coordinates, not just translations.
+        let mixed=matrix_graph(6,3,vec![vec![1,1,1,0,1,0,0,0,1],vec![1,-1,-1,0,1,0,0,0,1],
+            vec![0,1,0,1,0,0,0,0,1],vec![1,0,0,0,1,1,0,0,1],vec![1,0,0,0,1,-1,0,0,1]],vec![0,0,1]);
+        let singular=matrix_graph(7,2,vec![vec![0,0,0,1]],vec![1,1]);
+        for (graph,want) in [(chain,Some(7)),(mixed,Some(1)),(singular,None)]{
+            for sparse_rows in [false,true]{
+                let Ok(codec)=crate::permutation_bitmap::PackedAffine::compile_layout_for_test(&graph,"matrix-rooted-sparse",false,sparse_rows) else{assert!(sparse_rows);continue};
+                assert!(codec.coordinates.is_none());
+                let required=packed_preparation_bytes(&codec).unwrap();
+                let mut proof=ReturnVerifier::PackedPending;
+                assert_eq!(proof.prepare_packed(&codec,required-1,&||true),0);
+                assert!(proof.is_packed_pending());
+                assert_eq!(proof.prepare_packed(&codec,required,&||false),0);
+                assert!(proof.is_packed_pending());
+                assert_eq!(proof.prepare_packed(&codec,required,&||true),required);
+                assert_eq!(proof.bound(),want);
+                assert_eq!(proof.matrix_surjective(),want.is_some());
+                if let Some(r)=want{assert_edges(&graph,r);}
+            }
+        }
+        // Large sparse label set, for which unknown host
+        // headroom admits no dense legacy affine receipt.
+        let n=81;let mut matrices=Vec::new();
+        for i in 0..n-1{
+            let mut a=vec![0i64;n*n];for j in 0..n{a[j*n+j]=1;}
+            a[i*n+n-1]=1;matrices.push(a);
+        }
+        let mut root=vec![0;n];root[n-1]=1;
+        let graph=matrix_graph(2,n as u32,matrices,root);
+        let codec=crate::permutation_bitmap::PackedAffine::compile_layout_for_test(&graph,"matrix-rooted-sparse",false,true).unwrap();
+        let required=packed_preparation_bytes(&codec).unwrap();let mut proof=ReturnVerifier::PackedPending;
+        assert_eq!(proof.prepare_packed(&codec,required,&||true),required);
+        assert_eq!(proof.bound(),Some(1));assert!(required<8192);
+    }
+    #[test]
+    fn sparse_return_arbitrary_small_ring_controls(){
+        let mut seed=41u64;
+        let mut rand=|q:u32|{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);((seed>>32)%u64::from(q)) as i64};
+        let mut completed=0;let mut declined=0;let mut retired=0;
+        for q in 2..=7{
+            for case in 0..32{
+                let n=3;let size=n*n;
+                let mut matrices=Vec::new();
+                if case%2==0{
+                    // Vary arbitrary strictly upper triangular deltas, not
+                    // just independent or single-coordinate updates.
+                    for _ in 0..3{
+                        matrices.push((0..size).map(|i|if i/n<i%n{rand(q)}else{i64::from(i/n==i%n)}).collect());
+                    }
+                }else{for _ in 0..3{matrices.push((0..size).map(|_|rand(q)).collect());}}
+                let root=(0..n).map(|_|rand(q)).collect();
+                let g=matrix_graph(q,n as u32,matrices,root);
+                let codec=crate::permutation_bitmap::PackedAffine::compile_layout_for_test(&g,"matrix-rooted-sparse",case%3==0,false).unwrap();
+                let mut proof=ReturnVerifier::PackedPending;
+                let required=packed_preparation_bytes(&codec).unwrap();
+                assert_eq!(proof.prepare_packed(&codec,required,&||true),required);
+                let Some(radius)=proof.bound() else{declined+=1;continue;};
+                completed+=1;assert_edges(&g,radius);
+                let exact=g.exact_layers(10000).unwrap();
+                let mut frontier=vec![g.start.clone()];let mut history=std::collections::HashMap::from([(g.start.clone(),0u64)]);
+                for (depth,layer) in exact.into_iter().enumerate(){
+                    let d=depth as u64;
+                    assert_eq!(frontier.iter().cloned().collect::<HashSet<_>>(),layer.into_iter().collect::<HashSet<_>>());
+                    let before=history.len();history.retain(|_,birth|*birth>=d.saturating_sub(radius));retired+=before-history.len();
+                    let mut next=Vec::new();
+                    for x in &frontier{for i in 0..g.generator_count(){let y=g.successor(x,i).unwrap();
+                        if let std::collections::hash_map::Entry::Vacant(e)=history.entry(y.clone()){e.insert(d+1);next.push(y);}
+                    }}
+                    frontier=next;
+                }
+                assert!(frontier.is_empty());
+            }
+        }
+        eprintln!("sparse exact age control: completed={completed}, unresolved={declined}, removed={retired}");
+        assert!(completed>0&&declined>0&&retired>0);
     }
     fn assert_edges(g:&GraphDefinitionV2,radius:u64){
         let layers=g.exact_layers(10000).unwrap();
