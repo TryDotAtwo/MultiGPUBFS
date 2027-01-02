@@ -354,6 +354,35 @@ def compile_commuting_profiles(rows,moves,check,independence=None,*,exact_local_
         if not exact_local_orbits:raise
         plan=None
     if plan is not None or not exact_local_orbits:return plan
+    # First remove certified redundant factors; the remaining
+    # product coordinates are a bijection on the actual rooted orbit.
+    # This is independent of commutation and local numerical encoding.
+    storage=ProofStorage(check)
+    from .factor_dependencies import compress_factors,DecodedFactorLayers,_OneFactorLayers
+    compression=compress_factors(rows,moves,storage)
+    if compression is not None:
+        try:
+            if len(compression.rows)==1:
+                reduced=_OneFactorLayers(compression.rows,compression.moves,storage)
+            else:
+                reduced=_compile_commuting_profiles(compression.rows,compression.moves,check,
+                                                    exact_local_orbits=True)
+                if reduced is None:
+                    from .cross_orbit_layers import compile_cross_orbit_layers
+                    reduced=compile_cross_orbit_layers(compression.rows,compression.moves,storage,
+                                                       exact_local_orbits=True)
+                if reduced is None:
+                    from .symbolic_joined_layers import compile_symbolic_joined_layers
+                    ids=tuple(tuple(range(len(r))) for r in compression.rows)
+                    effective=tuple(dict.fromkeys(m for m in compression.moves if m!=ids))
+                    reduced=compile_symbolic_joined_layers(compression.rows,effective,storage)
+            if reduced is not None:
+                result=DecodedFactorLayers(compression,reduced)
+                result.cross_orbit["factor_dependency_prior_and_selection_seconds"]=perf_counter()-started
+                return result
+        except (ProofUnavailable,MemoryError):
+            pass
+        storage.refresh()
     # Global identity and equal unit-cost maps cannot alter a distance.
     # The symbolic method is independent of any commutation evidence.
     storage=ProofStorage(check)

@@ -404,6 +404,33 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_near
     facts.update(class_facts)
     if schedule is None:
         schedule=(alternative,groups,reversible)
+        if symbolic_nearest:
+            # Algebraic separators already proved on the original
+            # factors remain first. The difficult shared-interface
+            # routes can remove exact rooted functional dependencies
+            # before acquiring joint or symbolic states.
+            from .factor_dependencies import compress_factors
+            compressed=compress_factors(rows,moves,storage)
+            if compressed is not None:
+                compatible=[]
+                for i,target,codes in eligible:
+                    check();reduced=compressed.project_target(codes)
+                    if reduced is not None:compatible.append((i,target,reduced))
+                facts.update(compressed.facts,
+                             factor_dependency_inconsistent_targets=len(eligible)-len(compatible))
+                eligible=compatible
+                rows=tuple(compressed.original_rows[i] for i in compressed.representatives)
+                moves=compressed.moves
+                facts.update(commuting_path_factors=len(rows),
+                             commuting_path_local_states=sum(map(len,rows)),
+                             commuting_path_projected_targets=len(eligible),
+                             commuting_path_peak_domain=prod(map(len,rows)))
+                if len(rows)==1:
+                    # The actual root-local orbit is the complete
+                    # physical graph. A single separator stage is the
+                    # exact direct path/window contract, including aliases.
+                    schedule=((tuple(range(len(moves))),(0,),(),(),(0,)),)
+                    facts.update(commuting_path_method="rooted_factor_homomorphism_single_orbit")
     return rows,moves,labels,aliases,tuple(identity_labels),schedule,eligible,facts
 
 
