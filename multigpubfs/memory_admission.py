@@ -2149,13 +2149,16 @@ def uniform_matrix_rank_domain_possible(graph, domain):
 
 def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_inventory, *,
                               compact_allowed=False, save_all_states=False, diagnostics=None, deadline=None,
-                              topology=None,dense_only=False):
+                              topology=None,dense_only=False,packed_only=False,stop_after_first=False):
     """Use the same bounded exact-coordinate catalog in local and external sessions."""
+    if dense_only and packed_only:
+        raise ValueError("COORDINATE_CATALOG_MODE")
     arms, semantic_cache = [], {}
-    for codec, compile_coordinates in (
+    matrix_key_limit = None
+    for codec, compile_coordinates in (() if packed_only else (
         (CYCLIC_PHASE_COORDINATES, automatic_cyclic_phase),
         (PRIME_PHASE_COORDINATES, automatic_prime_phase),
-    ):
+    )):
         status = {}
         arm = compile_coordinates(
             graph, preset, capabilities, env, options, load_inventory,
@@ -2167,28 +2170,42 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[codec.candidate] = status
         if arm is not None:
             arms.append(arm)
+            if stop_after_first:
+                return tuple(arms)
     for codec in AFFINE_NATIVE_COORDINATES:
-        status = {}
-        # A quadratic projection needs q rows. An already available
-        # one-digit matrix box/span has no more rows and a cheaper decoder.
-        if (codec is MATRIX_QUADRATIC and graph.action_kind == "matrix"
-                and env.get(DENSE_AFFINE_ENV) is None
-                and any(a.rank_domain == graph._data["action"]["generators"][0]["modulo"]
-                        and a.memory.workers.affine_coordinates in ("matrix-residue", "matrix-residue-span")
-                        for a in arms)):
+        if not packed_only:
+            status = {}
+            # A quadratic projection needs q rows. An already available
+            # one-digit matrix box/span has no more rows and a cheaper decoder.
+            if (codec is MATRIX_QUADRATIC and graph.action_kind == "matrix"
+                    and env.get(DENSE_AFFINE_ENV) is None
+                    and any(a.rank_domain == graph._data["action"]["generators"][0]["modulo"]
+                            and a.memory.workers.affine_coordinates in ("matrix-residue", "matrix-residue-span")
+                            for a in arms)):
+                if diagnostics is not None:
+                    diagnostics[codec.candidate] = dict(status="EXCLUDED", reason="NO_SMALLER_RESIDUE_DOMAIN")
+                continue
+            arm = automatic_affine_coordinates(
+                graph, preset, capabilities, env, options, load_inventory, adapter=codec.worker_value,
+                compact_allowed=compact_allowed, save_all_states=save_all_states, diagnostics=status,
+                deadline=deadline, topology=topology, semantic_cache=semantic_cache,
+            )
             if diagnostics is not None:
-                diagnostics[codec.candidate] = dict(status="EXCLUDED", reason="NO_SMALLER_RESIDUE_DOMAIN")
-            continue
-        arm = automatic_affine_coordinates(
-            graph, preset, capabilities, env, options, load_inventory, adapter=codec.worker_value,
-            compact_allowed=compact_allowed, save_all_states=save_all_states, diagnostics=status,
-            deadline=deadline, topology=topology, semantic_cache=semantic_cache,
-        )
-        if diagnostics is not None:
-            diagnostics[codec.candidate] = status
-        if arm is not None:
-            arms.append(arm)
+                diagnostics[codec.candidate] = status
+            if arm is not None:
+                arms.append(arm)
+                if stop_after_first:
+                    return tuple(arms)
         if dense_only or codec in RESIDUE_COORDINATES and codec is not MATRIX_RESIDUE_COORDINATES:
+            continue
+        # The structural matrix bridge with a certified canonical control
+        # must preserve the same prime and affine-hull cardinality. A
+        # different basis cannot rescue an over-width exact packed key.
+        if codec is MATRIX_STRUCTURAL_COORDINATES and matrix_key_limit is not None:
+            if diagnostics is not None:
+                diagnostics[f"hash_affine_packed_{codec.worker_value}"] = dict(
+                    status="EXCLUDED",reason="SAME_CERTIFIED_MATRIX_HULL_KEY_BYTES_LIMIT",
+                    key_bytes=matrix_key_limit,supported=24)
             continue
         status = {}
         packed = automatic_packed_affine_hash(
@@ -2199,6 +2216,10 @@ def automatic_coordinate_arms(graph, preset, capabilities, env, options, load_in
             diagnostics[f"hash_affine_packed_{codec.worker_value}"] = status
         if packed is not None:
             arms.append(packed)
+            if stop_after_first:
+                return tuple(arms)
+        elif codec.worker_value=="matrix" and status.get("reason")=="AFFINE_PACKED_KEY_BYTES_LIMIT":
+            matrix_key_limit=status["key_bytes"]
     return tuple(arms)
 
 
@@ -2215,7 +2236,7 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
                                           PACKED_AFFINE_ENV, PACKED_AFFINE_EXPECTED_ENV))
             or env.get("MGBFS_DENSE_PRODUCT_RANK") == "1"):
         return reject("EXPLICIT_CONFIGURATION")
-    if graph.action["kind"] != ("matrix" if adapter in ("matrix", "matrix-structural", "matrix-residue") else "permutation"):
+    if graph.action_kind != ("matrix" if adapter in ("matrix", "matrix-structural", "matrix-residue") else "permutation"):
         return reject("AFFINE_PHYSICAL_ACTION_UNSUPPORTED")
     needed = [PACKED_AFFINE_ABI, PACKED_AFFINE_OUTPUT_ABI]
     if adapter == "matrix-structural":
@@ -2229,7 +2250,7 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
     if not bounded_hash_available(capabilities, env):
         return reject("AFFINE_PACKED_REQUIRES_BATCH")
     from .affine_coordinates import AffineBudgetExceeded
-    from .affine_packed import certificate, canonical
+    from .affine_packed import certificate, canonical, key_byte_width
     try:
         if adapter == "matrix-residue":
             # Packed keys need no scalar rank. Ignore cached dense u64 refusals.
@@ -2241,14 +2262,15 @@ def automatic_packed_affine_hash(graph, preset, capabilities, env, options, load
             coordinates, bridge = _compile_affine_semantics(graph, adapter, capabilities, env, deadline, semantic_cache)
         if coordinates is None:
             return reject("NO_NATIVE_AFFINE_HULL_CERTIFICATE")
+        width = key_byte_width(coordinates)
+        if width > 24:
+            return reject("AFFINE_PACKED_KEY_BYTES_LIMIT", key_bytes=width, supported=24)
         proof = certificate(graph, coordinates, bridge=bridge)
     except AffineBudgetExceeded as error:
         return reject(str(error), status="ANALYSIS_UNVERIFIED",
                       **_affine_resource_refusal(error, adapter, capabilities))
     except ValueError as error:
         return reject("AFFINE_PACKED_CERTIFICATE_REFUSED", detail=str(error))
-    if proof["key_bytes"] > 24:
-        return reject("AFFINE_PACKED_KEY_BYTES_LIMIT", key_bytes=proof["key_bytes"], supported=24)
     ranks = load_inventory()
     if not ranks or not 1 <= len(ranks) <= 128:
         return reject("AFFINE_RANK_COUNT_UNSUPPORTED")

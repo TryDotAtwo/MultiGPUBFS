@@ -231,6 +231,82 @@ def _recovers_width(proof):
     return proof["native_state_elements"] <= AFFINE_DENSE_PHYSICAL_ELEMENTS < baseline
 
 
+def _schreier_sparse_capacity(native, proof, baseline, inventory, capabilities, env,
+                              deadline, save_all_states, topology, preset, dense_detail, outcome):
+    """Offer inline exact HASH when the current catalog has no comparable arm.
+
+    Native Batch uses a variable-width resident byte arena, but the inline
+    route record reserves 24 payload bytes. This screen proves a change in
+    route geometry, not a physical capacity, throughput or completion claim.
+    """
+    from .memory_admission import (automatic_dense, automatic_coordinate_arms,
+        distributed_rotation_arm, permutation_state_bytes, bounded_hash_available)
+    from .affine_packed import PackedAffineHashRecipe
+
+    common = dict(compact_allowed=len(inventory)>1, save_all_states=save_all_states)
+    if (not bounded_hash_available(capabilities, env)
+            or explicit_frontier_environment(env)
+            or len(inventory)>1 and capabilities.get("segmented_packet_transport_v1") is not True):
+        return outcome("RETAINED_BASELINE", "SCHREIER_PACKED_HASH_ABI_UNAVAILABLE", candidate=dense_detail)
+    if deadline is not None and monotonic() >= deadline:
+        return outcome("RETAINED_BASELINE", "SCHREIER_PROJECTION_DEADLINE", candidate=dense_detail)
+    # The native baseline may already use inline route records without a codec.
+    if (baseline.action_kind == "permutation" and baseline.state_elements <= 24
+            and permutation_state_bytes(baseline) == 1):
+        return outcome("RETAINED_BASELINE", "BASELINE_ALREADY_HAS_INLINE_HASH", candidate=dense_detail)
+    # Every existing ranked codec uses a scalar u64. An exact projection with
+    # N >= 2**64 excludes those *catalogued* codecs, not all possible storage.
+    scalar_rank_excluded = proof["reachable_states"] >= 1 << 64
+    prior, old_coordinates, new_coordinates = {}, {}, {}
+    if not scalar_rank_excluded:
+        old_memory, old_rank = automatic_dense(baseline, capabilities, env, {}, lambda:inventory,
+            diagnostics=prior, rank_nodes=topology[1] if topology else None, **common)
+        if old_memory is not None and old_rank is not None:
+            return outcome("RETAINED_BASELINE", "BASELINE_ALREADY_ADMITS_RANK", candidate=dense_detail, baseline=prior)
+        rotation = distributed_rotation_arm(baseline,preset,capabilities,env,world=len(inventory),**common)
+        if rotation is not None:
+            return outcome("RETAINED_BASELINE", "BASELINE_ALREADY_HAS_ROTATION_COORDINATES", candidate=dense_detail)
+    # Acquire the new packed arm first. Only pay for baseline extraction if
+    # the new representation is actually supported for this output contract.
+    new = automatic_coordinate_arms(native,preset,capabilities,env,{},lambda:inventory,
+        diagnostics=new_coordinates,deadline=deadline,topology=topology,packed_only=True,stop_after_first=True,**common)
+    new_packed = [a for a in new if isinstance(a.recipe,PackedAffineHashRecipe)]
+    if not new_packed:
+        return outcome("RETAINED_BASELINE", "SCHREIER_NO_PACKED_HASH_CANDIDATE", candidate=dense_detail,
+                       candidate_coordinates=new_coordinates)
+    old = automatic_coordinate_arms(baseline,preset,capabilities,env,{},lambda:inventory,
+        diagnostics=old_coordinates,deadline=deadline,topology=topology,packed_only=scalar_rank_excluded,stop_after_first=True,**common)
+    def summarize(catalog):
+        # Diagnostics bind the actual recipe but do not duplicate entire
+        # transition programmes/decoders into the public selection receipt.
+        result={}
+        for name,status in catalog.items():
+            row={k:status[k] for k in ("status","reason","key_bytes","supported","rank_domain",
+                    "resident_elements","resident_state_bytes","source_state_elements") if k in status}
+            certificate=status.get("coordinate_certificate")
+            if isinstance(certificate,dict) and "key_bytes" in certificate:
+                row.update(key_bytes=certificate["key_bytes"], program_digest=certificate["program_digest"])
+            result[name]=row
+        return result
+    fields=dict(candidate=dense_detail,baseline=prior,candidate_coordinates=summarize(new_coordinates),
+                baseline_coordinates=summarize(old_coordinates),scalar_rank_excluded=scalar_rank_excluded)
+    if deadline is not None and monotonic() >= deadline:
+        return outcome("RETAINED_BASELINE", "SCHREIER_PROJECTION_DEADLINE", **fields)
+    if any(a.memory.backend=="permutation_bitmap" for a in old):
+        return outcome("RETAINED_BASELINE", "BASELINE_ALREADY_ADMITS_COORDINATES", **fields)
+    if any(isinstance(a.recipe,PackedAffineHashRecipe) for a in old):
+        # The route records are the same size. A smaller resident key could
+        # still win, but deciding that requires comparing full native plans.
+        return outcome("RETAINED_BASELINE", "BASELINE_ALREADY_HAS_PACKED_HASH", **fields)
+    if any(v.get("status")=="ANALYSIS_UNVERIFIED" for v in old_coordinates.values()):
+        return outcome("RETAINED_BASELINE", "BASELINE_PACKED_HASH_ANALYSIS_UNVERIFIED", **fields)
+    witness=new_packed[0].recipe
+    return outcome("CANDIDATE", "SCHREIER_PACKED_HASH_CAPACITY_SCREEN", **fields,
+                   packed_candidate=witness.candidate, key_bytes=witness.certificate["key_bytes"],
+                   baseline_raw_row_bytes=baseline.state_elements*(permutation_state_bytes(baseline)
+                       if baseline.action_kind=="permutation" else 8), native_admission_required=True)
+
+
 def capacity_projection(candidate, inventory, capabilities, env, deadline, save_all_states, *,
                         topology=None, baseline=None, preset="balanced", diagnostics=None):
     """Recover a certified packed option or a previously excluded dense option.
@@ -263,7 +339,8 @@ def capacity_projection(candidate, inventory, capabilities, env, deadline, save_
         memory, rank = automatic_dense(native,capabilities,env,{},lambda:inventory,
                                       diagnostics=detail,rank_nodes=topology[1] if topology else None,**common)
         if memory is None or rank is None or rank[0] != proof["reachable_states"]:
-            return outcome("RETAINED_BASELINE","SCHREIER_NO_EXACT_RANK_CAPACITY",candidate=detail)
+            return _schreier_sparse_capacity(native,proof,baseline,inventory,capabilities,env,
+                deadline,save_all_states,topology,preset,detail,outcome)
         if deadline is not None and monotonic() >= deadline:
             return outcome("RETAINED_BASELINE","SCHREIER_PROJECTION_DEADLINE")
         prior={}

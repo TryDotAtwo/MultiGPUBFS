@@ -34,6 +34,12 @@ def program_digest(value):
     return sha256(canonical({key: item for key, item in value.items() if key != "program_digest"}).encode()).hexdigest()
 
 
+def key_byte_width(coordinates):
+    """Native fixed-digit bitstring width, independent of scalar rank."""
+    prime = coordinates.modulus if coordinates.adapter_kind == "matrix-residue" else coordinates.prime
+    return max(1, (len(coordinates.basis) * (prime - 1).bit_length() + 7) // 8)
+
+
 def certificate(graph, coordinates, *, bridge=None):
     """The native no-layout physical metadata from one already proved closure."""
     width, digits = len(coordinates.origin), len(coordinates.basis)
@@ -71,7 +77,7 @@ def certificate(graph, coordinates, *, bridge=None):
             symbols.extend(seed)
     bits = (prime - 1).bit_length()
     value = dict(schema=1, prime=prime, rank_digits=digits, digit_bits=bits,
-        key_bytes=max(1, (digits * bits + 7) // 8), original_elements=graph.state_elements,
+        key_bytes=key_byte_width(coordinates), original_elements=graph.state_elements,
         adapter=adapter, origin=list(coordinates.origin), pivot_columns=list(coordinates.pivot_columns),
         basis=[list(row) for row in coordinates.basis],
         move_linear=[[list(row) for row in matrix] for matrix in coordinates.move_linear],
