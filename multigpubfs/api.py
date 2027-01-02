@@ -2291,7 +2291,7 @@ class BfsSession:
                             execution_selection["launch_segment_strategy"] = memory.strategy
                 if request is not None and execution_selection is None and not selection_budget_expired(selection_deadline):
                     from ._topspin import (FrontierUnavailable, admit_frontier, rotation_execution_candidates,
-                                           dihedral_request, dihedral_storage_candidates, prioritize_dihedral_capacity, dihedral_rank_edit_requests,
+                                           dihedral_request, dihedral_storage_candidates, prioritize_dihedral_capacity, dihedral_rank_edit_requests, dihedral_conjugate_candidate,
                                            traverse as orbit_traverse)
                     from .distributed_launch import (_cold_profile_inventory, _execution_geometry_matches,
                                                      compact_hash_group_geometry, execution_geometry_arms,
@@ -2511,6 +2511,9 @@ class BfsSession:
                                     orbit_requests[f'dihedral_dense_{variant["dihedral_bits"]}bit'] = variant
                             if decoded_rank_edit is not None:
                                 orbit_requests["dihedral_dense_decoded"] = decoded_rank_edit
+                            grouped=dihedral_conjugate_candidate(orbit,capabilities,env,load_inventory())
+                            if grouped is not None:
+                                orbit_requests["dihedral_dense_conjugate"] = grouped
                         orbit_requests.update(rotations)
                         # Dihedral frontiers passed their own live ABI/memory admission;
                         # rotation descriptors still require execution comparison.

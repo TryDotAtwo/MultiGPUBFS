@@ -479,6 +479,63 @@ def arena_count_proposals(spec, devices, inventory, *, expired=None, peer_snapsh
         yield tuple(group), plan
 
 
+# Fixed immutable device descriptor ABI, checked by native static_assert.
+_DIHEDRAL_CONJUGATE_BYTES=1096
+_DIHEDRAL_CONJUGATE_ENV="MGBFS_ORBIT_CONJUGATE_BATCH"
+
+
+def dihedral_conjugate_geometry(request,*,require_coactive=False):
+    """Exact full equality of normalized off-orbit source-map rows."""
+    if request.get("rank_layout") not in ("dihedral_permutations","dihedral_multiset"):
+        return None
+    n=request.get("n",0)
+    if not 1<=n<=17:return None
+    rows=request.get("rotation_moves",())
+    off=[]
+    for row in rows:
+        if len(row)!=n or set(row)!=set(range(n)):return None
+        if all(x==(i+row[0])%n for i,x in enumerate(row)):continue
+        if all(x==(n+row[0]-i)%n for i,x in enumerate(row)):continue
+        off.append(row)
+    if not 0<len(off)<=16:return None
+    def parity(row):return sum(x>y for i,x in enumerate(row) for y in row[i+1:])%2
+    # For a distinct-symbol orbit with every nonidentity label odd,
+    # BFS depth has fixed permutation parity. Equal normalized maps
+    # whose source frames have opposite parity can never co-occur.
+    # This only declines an optional probe, not any exact graph path.
+    graded=(request["rank_layout"]=="dihedral_permutations" and
+            all(parity(row)==1 for row in rows if any(x!=i for i,x in enumerate(row))))
+    groups=set();graded_groups=set()
+    for phase in range(2*n):
+        anchor=phase%n;sign=-1 if phase>=n else 1
+        frame=parity(tuple((anchor+sign*s)%n for s in range(n))) if graded else 0
+        for row in off:
+            normalized=tuple(sign*(row[(anchor+sign*s)%n]-anchor)%n for s in range(n))
+            groups.add(normalized)
+            if graded:graded_groups.add((normalized,frame))
+    pairs=2*n*len(off)
+    if len(groups)>=pairs or require_coactive and graded and len(graded_groups)==pairs:return None
+    return dict(pair_count=pairs,unique_groups=len(groups),device_bytes=_DIHEDRAL_CONJUGATE_BYTES)
+
+
+def dihedral_conjugate_candidate(request,capabilities,env,inventory):
+    # One matched proposal on the admitted arena and same owner cuts.
+    # The base stays available. A large latent group does not predict
+    # active-phase overlap or physical throughput.
+    if (_DIHEDRAL_CONJUGATE_ENV in env or
+            capabilities.get("dihedral_conjugate_batch_v1") is not True):
+        return None
+    geometry=dihedral_conjugate_geometry(request,require_coactive=True)
+    if geometry is None:return None
+    old=request.get("guarded_minimum_bytes_by_rank",())
+    if not old or len(old)!=len(inventory):return None
+    need=tuple(x+geometry["device_bytes"] for x in old)
+    if any(x>r["free_bytes"]-r.get("additional_reserve_bytes",0) for x,r in zip(need,inventory)):
+        return None
+    return dict(request,dihedral_conjugate_batch=True,
+                dihedral_conjugate_geometry=geometry,guarded_minimum_bytes_by_rank=need)
+
+
 def _dihedral_owner_plan(request, inventory, *, weighted):
     phases = 2 * request["n"]
     rings = request["allocated_rank_domain"] // phases
@@ -486,7 +543,9 @@ def _dihedral_owner_plan(request, inventory, *, weighted):
     edges = max(1, len(request["rotation_moves"]) - request["orbit_local_generators"])
     payload_bytes = 8 if math.factorial(request["n"]) > _ABSENT else 4
     budgets = tuple(max(0, item["free_bytes"] - item.get("additional_reserve_bytes", 0)) for item in inventory)
-    guarded_bytes = _arena_requirement(phases, rings, edges, payload_bytes, world, request.get("dihedral_bits", 3))
+    base_guard = _arena_requirement(phases, rings, edges, payload_bytes, world, request.get("dihedral_bits", 3))
+    group_bytes=(request.get("dihedral_conjugate_geometry") or {}).get("device_bytes",0) if request.get("dihedral_conjugate_batch") else 0
+    def guarded_bytes(count):return base_guard(count)+group_bytes
     boundaries = tuple(index * rings // world for index in range(world + 1))
     counts = tuple(end - begin for begin, end in zip(boundaries, boundaries[1:]))
     if any(guarded_bytes(count) > budget for count, budget in zip(counts, budgets)):
@@ -565,6 +624,10 @@ def admit_frontier(graph, native, env, devices, request, inventory, *, deadline=
                            allocated_rank_domain=domain, rotation_full_domain=True)
     # Preserve the modes from the exact library used for admission.
     # A shape-specific ABI probe supersedes the general capability summary.
+    if env.get(_DIHEDRAL_CONJUGATE_ENV,"")[:1]=="1":
+        geometry=dihedral_conjugate_geometry(request)
+        if geometry is not None:
+            request=dict(request,dihedral_conjugate_batch=True,dihedral_conjugate_geometry=geometry)
     return _admit_widths(dict(request, dihedral_modes=dihedral_modes), inventory, widths, abi, dihedral_modes)
 
 
@@ -826,6 +889,12 @@ def _native_call(request):
             if request.get("dihedral_rank_edit_supported") and (
                     not rank_edit or request.get("dihedral_rank_edit_capability",rank_capability)!=rank_capability):
                 raise FrontierUnavailable("DIHEDRAL_ADJACENT_RANK_ABI_CHANGED")
+            if request.get("dihedral_conjugate_batch"):
+                marker=getattr(library,"mgbfs_dihedral_conjugate_batch_v1",None)
+                if marker is None or not hasattr(library,"mgbfs_dihedral_conjugate_groups_stats_v1"):
+                    raise FrontierUnavailable("DIHEDRAL_CONJUGATE_BATCH_ABI_CHANGED")
+                marker.argtypes=[];marker.restype=u32
+                if marker()!=1:raise FrontierUnavailable("DIHEDRAL_CONJUGATE_BATCH_ABI_CHANGED")
             if request.get("probe_abi"):
                 return {"dihedral_abi": abi, "dihedral_modes": _arena_flags(library) if abi >= 2 else 0,
                         "block_codec": hasattr(library, "mgbfs_dihedral_blocks_v1")}
@@ -1084,7 +1153,22 @@ def _native_call(request):
         width_choice = dict(zip(("sampled_tiles", "completed_comparisons", "promoted_layers",
                                  "deployed_wide_tiles"), counters))
 
-    return {"dihedral_rank_edit_enabled": bool(rank_edit and _dihedral_rank_edit_capability(request)
+    conjugate_stats=None
+    conjugate_read=getattr(library,"mgbfs_dihedral_conjugate_groups_stats_v1",None)
+    if conjugate_read is not None and request.get("orbit_kind")=="dihedral":
+        counts=(ct.c_uint32*2)()
+        conjugate_read.argtypes=[ct.POINTER(ct.c_uint32)]
+        conjugate_read.restype=None
+        conjugate_read(counts)
+        conjugate_stats=dict(pair_count=counts[0],unique_groups=counts[1])
+    if request.get("dihedral_conjugate_batch"):
+        expected=request["dihedral_conjugate_geometry"]
+        if conjugate_stats!={k:expected[k] for k in ("pair_count","unique_groups")}:
+            raise RuntimeError("DIHEDRAL_CONJUGATE_BATCH_RECEIPT")
+    elif conjugate_stats is not None and not os.environ.get(_DIHEDRAL_CONJUGATE_ENV,"")[:1]=="1":
+        if conjugate_stats!={"pair_count":0,"unique_groups":0}:
+            raise RuntimeError("DIHEDRAL_CONJUGATE_BATCH_UNEXPECTED")
+    return {"dihedral_conjugate_groups":conjugate_stats,"dihedral_rank_edit_enabled": bool(rank_edit and _dihedral_rank_edit_capability(request)
             and request.get("rotation_adjacent_moves")
             and os.environ.get("MGBFS_ORBIT_DIRECT_STEPS","1")[:1]!="0"),
             "last_peer_bytes": last_peer_bytes, "peer_bytes": peer_bytes, "width_choice": width_choice, "layers": layers[:result.layer_count], "status": result.status, "states": result.states,
@@ -1314,8 +1398,14 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     arguments = dict(request, devices=devices, library=library)
     if "rotation_direct_steps" in request:
         env = dict(env, MGBFS_ORBIT_DIRECT_STEPS="1" if request["rotation_direct_steps"] else "0")
+    if "dihedral_conjugate_batch" in request:
+        env=dict(env,**{_DIHEDRAL_CONJUGATE_ENV:"1" if request["dihedral_conjugate_batch"] else "0"})
     native_result = (_invoke(arguments, env) if pilot_deadline is None
                      else _invoke(arguments, env, pilot_deadline))
+    if request.get("dihedral_conjugate_batch"):
+        geometry=request["dihedral_conjugate_geometry"]
+        if native_result.get("dihedral_conjugate_groups")!={k:geometry[k] for k in ("pair_count","unique_groups")}:
+            raise RuntimeError("DIHEDRAL_CONJUGATE_BATCH_RECEIPT")
     if request.get("dihedral_rank_edit_supported") and native_result.get("dihedral_rank_edit_enabled") is not request.get("rotation_direct_steps"):
         raise RuntimeError("DIHEDRAL_ADJACENT_RANK_RECEIPT")
     sizes = native_result["layers"]
@@ -1423,6 +1513,8 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         report["orbit_storage_bits_per_state"] = request.get("dihedral_bits", 3)
         report["orbit_local_generators"] = request["orbit_local_generators"]
         report["orbit_crossing_generators"] = len(request["rotation_moves"]) - request["orbit_local_generators"]
+        if native_result.get("dihedral_conjugate_groups") is not None:
+            report["dihedral_conjugate_groups"]=native_result["dihedral_conjugate_groups"]
         if "dihedral_rank_edit_enabled" in native_result:
             report["dihedral_rank_edit_enabled"]=native_result["dihedral_rank_edit_enabled"]
         if request.get("dihedral_rank_edit_supported"):

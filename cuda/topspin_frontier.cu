@@ -31,6 +31,7 @@ thread_local WidthStats width_stats;
 // submitted payload once, including host-staged transfers.
 thread_local uint64_t peer_bytes[max_devices][max_devices]{};
 thread_local Word peer_world = 0;
+thread_local Word conjugate_pairs=0,conjugate_unique=0;
 constexpr Word seal_block_limit = 2048;
 constexpr uint64_t pinned_payload_limit = 512ull << 20;
 constexpr Word active_tile_limit = 1u << 18;
@@ -67,6 +68,7 @@ struct Request {
     uint64_t* sampled_by_rank = nullptr;
     Word slot_capacity = transport_capacity;
     const RotationMoves* rotation = nullptr;
+    const phase_groups::Groups* conjugate_groups = nullptr;
     DihedralMultiset multiset;
     DihedralBlocks blocks;
     const Word* block_start = nullptr;
@@ -147,6 +149,7 @@ struct Rank {
     Word* active_counts = nullptr;
     Word* host_active_counts = nullptr;
     uint64_t* extract_ids = nullptr;
+    phase_groups::Groups* conjugate_groups = nullptr;
 
     Rank() = default;
     Rank(const Rank&) = delete;
@@ -165,6 +168,7 @@ struct Rank {
         if (packed) cudaFree(packed);
         if (receive) cudaFree(receive);
         if (routes) cudaFree(routes);
+        if (conjugate_groups) cudaFree(conjugate_groups);
         if (active_counts) cudaFree(active_counts);
         if (extract_ids) cudaFree(extract_ids);
         if (staging) cudaFreeHost(staging);
@@ -206,6 +210,13 @@ struct Rank {
         allocate(visited, bitmap_words);
         const auto visited_bytes = allocated - before_visited;
         allocate(counters, 1);
+        if constexpr (layout == Layout::dihedral) {
+            if(request.conjugate_groups) {
+                allocate(conjugate_groups,1);
+                TOPSPIN_CUDA(cudaMemcpyAsync(conjugate_groups,request.conjugate_groups,
+                    sizeof(*conjugate_groups),cudaMemcpyHostToDevice,stream));
+            }
+        }
         TOPSPIN_CUDA(cudaMallocHost(&host, sizeof(*host)));
         const auto before_frontier = allocated;
         if constexpr (Sparse) {
@@ -343,17 +354,17 @@ struct Rank {
                 if (request.blocks.stride) {
                     const auto shape = expansion_shape(expand_dihedral<N, false, TwoBit, true>, amount);
                     expand_dihedral<N, false, TwoBit, true><<<shape.blocks, shape.threads, 0, stream>>>(
-                        owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, request.blocks);
+                        owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, request.blocks, conjugate_groups);
                 } else if (request.multiset.suffix_count) {
                     if constexpr (N >= 5) {
                         const auto shape = expansion_shape(expand_dihedral<N, true, TwoBit>, amount);
                         expand_dihedral<N, true, TwoBit><<<shape.blocks, shape.threads, 0, stream>>>(
-                            owner(), bitmaps[current_bank], offset, amount, *request.rotation, request.multiset, {});
+                            owner(), bitmaps[current_bank], offset, amount, *request.rotation, request.multiset, {}, conjugate_groups);
                     }
                 } else {
                     const auto shape = expansion_shape(expand_dihedral<N, false, TwoBit>, amount);
                     expand_dihedral<N, false, TwoBit><<<shape.blocks, shape.threads, 0, stream>>>(
-                        owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, {});
+                        owner(), bitmaps[current_bank], offset, amount, *request.rotation, {}, {}, conjugate_groups);
                 }
             } else if (request.rotation) {
                 if constexpr (!Sparse && N >= 3 && N <= rotation_degree_limit
@@ -951,7 +962,8 @@ void run(Request request, uint64_t* layers, Word layer_capacity, MgbfsTopspinRes
                 const uint64_t words = tiles_for(local, word_bits / field_bits);
                 const uint64_t fixed = (TwoBit ? 1 : 3) * words * sizeof(Word) + sizeof(Counters)
                     + std::min<uint64_t>(request.terminal_capacity, local) * sizeof(uint64_t)
-                    + ((local && request.device_count > 2) ? sizeof(RouteDirectory) : 0);
+                    + ((local && request.device_count > 2) ? sizeof(RouteDirectory) : 0)
+                    + (request.conjugate_groups ? sizeof(phase_groups::Groups) : 0);
                 const auto need = [&](Word slot) {
                     const uint64_t send = request.device_count > 1 ? std::min<uint64_t>(local * edges, slot) : 0;
                     const uint64_t recv = request.device_count > 1 && local ? std::min<uint64_t>(remote * edges, slot) : 0;
@@ -1392,6 +1404,11 @@ extern "C" uint32_t mgbfs_topspin_max_devices_v3(void) {
 extern "C" uint32_t mgbfs_dihedral_antipodal_v1(void) { return 1; }
 extern "C" uint32_t mgbfs_dihedral_adjacent_rank_v1(void) { return 1; }
 extern "C" uint32_t mgbfs_dihedral_multiset_adjacent_rank_v1(void) { return 1; }
+extern "C" uint32_t mgbfs_dihedral_conjugate_batch_v1(void) { return 1; }
+extern "C" void mgbfs_dihedral_conjugate_groups_stats_v1(uint32_t out[2]) {
+    out[0]=mgbfs::topspin::conjugate_pairs;
+    out[1]=mgbfs::topspin::conjugate_unique;
+}
 
 extern "C" uint32_t mgbfs_dihedral_max_degree_v1(void) {
     return mgbfs::topspin::dihedral_degree_limit;
@@ -1408,6 +1425,7 @@ static int traverse_native(
     uint64_t* committed_ns = nullptr, uint32_t block_stride = 0,
     MgbfsOrbitRankV1* rank_storage = nullptr, bool stop_at_commit = false) {
     using namespace mgbfs::topspin;
+    conjugate_pairs=conjugate_unique=0;
     if (error && error_capacity) error[0] = '\0';
     try {
         if (result) *result = {};
@@ -1450,6 +1468,16 @@ static int traverse_native(
             RotationMoves rotation;
             const bool even = parse_rotations(n, permutations, move_count, rotation, dihedral);
             request.rotation = &rotation;
+            phase_groups::Groups groups;
+            const char* grouped=std::getenv("MGBFS_ORBIT_CONJUGATE_BATCH");
+            if(dihedral && !block_stride && grouped && grouped[0]=='1' && rotation.count) {
+                groups=phase_groups::build(n,rotation.count,rotation.move);
+                if(groups.unique<groups.pair_count) {
+                    request.conjugate_groups=&groups;
+                    conjugate_pairs=groups.pair_count;
+                    conjugate_unique=groups.unique;
+                }
+            }
             if (block_stride) {
                 request.blocks.stride = block_stride;
                 request.block_start = multiset_start;

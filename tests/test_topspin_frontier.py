@@ -695,3 +695,64 @@ def test_multiset_rank_edit_rejects_distinct_only_native_worker(monkeypatch):
     monkeypatch.setattr(_topspin,"_dihedral_function",lambda *_:(None,2))
     with pytest.raises(_topspin.FrontierUnavailable,match="DIHEDRAL_ADJACENT_RANK_ABI_CHANGED"):
         _topspin._native_call(dict(request,library="fixture"))
+
+
+def test_dihedral_conjugate_same_owner_candidate_binds_actual_group_geometry_and_memory():
+    n=7
+    cycle=[(i+1)%n for i in range(n)]
+    reflection=[(-i)%n for i in range(n)]
+    swap=list(range(n));swap[0],swap[-1]=swap[-1],swap[0]
+    graph=GraphDefinition.permutation([cycle,reflection,swap],list(range(n)))
+    request=_topspin.dihedral_request(graph,None)
+    request=dict(request,dihedral_bits=2,dihedral_abi=2)
+    inv=[dict(device=i,free_bytes=1<<30,total_bytes=1<<30,additional_reserve_bytes=0) for i in range(3)]
+    ends,need=_topspin._dihedral_owner_plan(request,inv,weighted=True)
+    request.update(owner_ends=ends,guarded_minimum_bytes_by_rank=need)
+    caps={"dihedral_conjugate_batch_v1":True}
+    group=_topspin.dihedral_conjugate_candidate(request,caps,{},inv)
+    assert group["dihedral_conjugate_geometry"]==dict(pair_count=14,unique_groups=7,device_bytes=1096)
+    assert group["owner_ends"]==ends
+    assert group["guarded_minimum_bytes_by_rank"]==tuple(x+1096 for x in need)
+    assert _topspin._dihedral_owner_plan(group,inv,weighted=True)==(ends,group["guarded_minimum_bytes_by_rank"])
+    tight=[dict(r,free_bytes=x+1095) for r,x in zip(inv,need)]
+    assert _topspin.dihedral_conjugate_candidate(request,caps,{},tight) is None
+    assert _topspin.dihedral_conjugate_candidate(request,{}, {},inv) is None
+    for v in ("0","1"):
+        assert _topspin.dihedral_conjugate_candidate(request,caps,{"MGBFS_ORBIT_CONJUGATE_BATCH":v},inv) is None
+    assert _topspin.dihedral_conjugate_geometry(dict(request,rank_layout="dihedral_blocks")) is None
+    # Repeated label or arbitrary physical alphabet doesn't introduce a
+    # new assumption: the chart action rows themselves define conjugacy.
+    repeated=dict(request,rank_layout="dihedral_multiset")
+    assert _topspin.dihedral_conjugate_geometry(repeated)==group["dihedral_conjugate_geometry"]
+    assert _topspin.dihedral_conjugate_geometry(dict(request,rotation_moves=(tuple(cycle),tuple(reflection)))) is None
+
+
+def test_dihedral_conjugate_refuses_stale_worker_and_wrong_actual_receipt(tmp_path,monkeypatch):
+    request=dict(n=7,mode="dense",rank_layout="dihedral_permutations",rotation_moves=(),
+                 orbit_kind="dihedral",dihedral_conjugate_batch=True,
+                 dihedral_conjugate_geometry=dict(pair_count=14,unique_groups=7,device_bytes=1096))
+    monkeypatch.setattr(_topspin.ct,"CDLL",lambda _:SimpleNamespace())
+    monkeypatch.setattr(_topspin,"_dihedral_function",lambda *_:(None,2))
+    with pytest.raises(_topspin.FrontierUnavailable,match="DIHEDRAL_CONJUGATE_BATCH_ABI_CHANGED"):
+        _topspin._native_call(dict(request,library="fixture"))
+    monkeypatch.setattr(_topspin,"_frontier_dependency",lambda *_:(None,"fixture"))
+    monkeypatch.setattr(_topspin,"_invoke",lambda *a,**k:{"dihedral_conjugate_groups":{"pair_count":14,"unique_groups":8}})
+    with pytest.raises(RuntimeError,match="DIHEDRAL_CONJUGATE_BATCH_RECEIPT"):
+        _topspin.traverse(None,tmp_path/"result",None,{},(0,),request)
+
+
+def test_odd_label_grading_rules_out_latent_noncoactive_conjugate_aliases():
+    # Actual involution rows, all odd at these odd degrees. Root
+    # permutation parity is an exact BFS layer grading, not a prior.
+    for n in (7,15):
+        rows=[]
+        for swaps in ((0,),range(0,n-1,2),range(1,n-1,2)):
+            row=list(range(n))
+            for j in swaps:row[j],row[j+1]=row[j+1],row[j]
+            rows.append(row)
+        g=GraphDefinition.permutation(rows,list(range(n)))
+        request=_topspin.dihedral_request(g,None)
+        assert _topspin.dihedral_conjugate_geometry(request)["unique_groups"]==n
+        assert _topspin.dihedral_conjugate_geometry(request,require_coactive=True) is None
+        # Repeated symbols need a separate stabilizer/character proof.
+        assert _topspin.dihedral_conjugate_geometry(dict(request,rank_layout="dihedral_multiset"),require_coactive=True) is not None

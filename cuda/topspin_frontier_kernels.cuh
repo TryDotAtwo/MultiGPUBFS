@@ -2,6 +2,7 @@
 
 #include <cuda/atomic>
 #include "topspin_factoradic_edits.hpp"
+#include "topspin_conjugate_groups.hpp"
 
 namespace mgbfs::topspin {
 
@@ -20,6 +21,7 @@ enum class Layout { permutations, even, alternating, alternating_even, orientati
 constexpr Word rotation_degree_limit = 13;
 constexpr Word dihedral_degree_limit = 17;
 constexpr Word rotation_off_ring_limit = 16;
+static_assert(dihedral_degree_limit==phase_groups::max_degree && rotation_off_ring_limit==phase_groups::max_moves);
 
 struct RotationMoves {
     Word shifts = 0;
@@ -919,7 +921,8 @@ __device__ inline DihedralTokens<N> decode_block_ring(uint64_t ring, const Dihed
 template<int N, bool Multiset = false, bool Colored = false, bool Blocked = false>
 __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* current_bits,
                                 Ring<N, Layout::dihedral> offset, Word count, RotationMoves moves,
-                                DihedralMultiset multiset, DihedralBlocks blocks) {
+                                DihedralMultiset multiset, DihedralBlocks blocks,
+                                const phase_groups::Groups* groups) {
     constexpr auto layout = Layout::dihedral;
     using Mask = PhaseMask<2 * N>;
     const uint64_t lane_index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -961,9 +964,12 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
                                      : decode_dihedral_multiset_ring<N>(ring,multiset,distance);
                     decoded = true;
                 }
+                const Mask active_phases = phases;
                 while (phases) {
                     const Word phase = first_phase(phases);
                     for (Word move = 0; move < moves.count; ++move) {
+                        const Word pair = phase * moves.count + move;
+                        if (groups && !phase_groups::leader(*groups,moves.count,active_phases,pair)) continue;
                         Identity<N, layout> id = 0;
                         bool direct = false;
                         if constexpr (!Multiset && !Blocked) {
@@ -993,13 +999,30 @@ __global__ void expand_dihedral(Owner<N, Layout::dihedral> owner, const Word* cu
                                 : dihedral_destination<N>(packed, phase, moves.move[move], moves.inverse[move]);
                         }
                         const auto target = id / (2 * N);
+                        Mask destinations = Mask{1} << (id % (2 * N));
+                        if (groups) destinations = Mask(phase_groups::target_phases(*groups,N,moves.count,
+                                                        active_phases,pair,id%(2*N)));
                         if (target >= owner.begin && target < owner.end) {
                             discovered += admit<N, false, layout, Colored>(
-                                owner, Ring<N, layout>(target), Mask{1} << (id % (2 * N)));
+                                owner, Ring<N, layout>(target), destinations);
                         } else {
-                            const Word slot = warp_reserve(&owner.counts->outgoing);
-                            if (slot < owner.outgoing_capacity) owner.outgoing[slot] = id;
-                            else atomicOr(&owner.counts->overflow, 2);
+                            if (!groups) {
+                                const Word slot = warp_reserve(&owner.counts->outgoing);
+                                if (slot < owner.outgoing_capacity) owner.outgoing[slot] = id;
+                                else atomicOr(&owner.counts->overflow, 2);
+                                continue;
+                            }
+                            // The existing remote ABI carries individual
+                            // vertex IDs. Keep it unchanged, including exact
+                            // capacity bound; only local set union is batched.
+                            while(destinations) {
+                                const Word p=first_phase(destinations);
+                                const Word slot = warp_reserve(&owner.counts->outgoing);
+                                if (slot < owner.outgoing_capacity)
+                                    owner.outgoing[slot] = Identity<N,layout>(target)*(2*N)+p;
+                                else atomicOr(&owner.counts->overflow, 2);
+                                destinations &= destinations-1;
+                            }
                         }
                     }
                     phases &= phases - 1;

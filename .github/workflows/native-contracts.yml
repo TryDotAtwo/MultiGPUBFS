@@ -80,6 +80,8 @@ jobs:
         run: g++ -O2 -std=c++17 -Wall -Wextra -Werror tests/dihedral_factoradic_edit.cpp -o /tmp/dihedral-factoradic-edit && /tmp/dihedral-factoradic-edit
       - name: Verify exact multiset adjacent rank edits without CUDA
         run: g++ -O2 -std=c++17 -Wall -Wextra -Werror tests/dihedral_multiset_rank_edit.cpp -o /tmp/dihedral-multiset-rank-edit && /tmp/dihedral-multiset-rank-edit
+      - name: Verify exact dihedral conjugate phase classes without CUDA
+        run: g++ -O2 -std=c++17 -Wall -Wextra -Werror tests/dihedral_conjugate_groups.cpp -o /tmp/dihedral-conjugate-groups && /tmp/dihedral-conjugate-groups
       - name: Verify exact packed affine transition and output primitives without CUDA
         run: g++ -std=c++17 -Wall -Wextra -Werror -Icuda cuda/tests/affine_packed_primitives.cpp -o /tmp/affine-packed-primitives && /tmp/affine-packed-primitives
 
