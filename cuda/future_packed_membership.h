@@ -29,6 +29,28 @@ struct MgbfsFuturePackedGetter{
     }
 };
 
+// All packed digits and the final homogeneous 1 have already passed
+// canonical validation against q. Re-reading the complete key for every
+// branch with a physical bound >=q cannot change membership. Branches
+// with a genuinely smaller range retain the original exact check.
+template<class Getter>
+static MGBFS_PACKED_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_packed_canonical_membership(
+    const MgbfsFutureCoverV3& cover,const Getter& get){
+    for(uint32_t i=0;i<cover.image_count;++i){
+        const auto branch=cover.images[i];
+        if(branch.physical_bound>UINT32_MAX)return MgbfsFutureMembership::Invalid;
+        if(branch.physical_bound && branch.physical_bound<cover.modulus){
+            bool inside=true;
+            for(uint32_t e=0;e<cover.rows;++e){const int64_t x=get(e);
+                if(x<0||uint64_t(x)>=branch.physical_bound){inside=false;break;}}
+            if(!inside)continue;
+        }
+        auto result=mgbfs_future_check_image(cover,branch.begin,branch.count,get);
+        if(result!=MgbfsFutureMembership::Excluded)return result;
+    }
+    return MgbfsFutureMembership::Excluded;
+}
+
 static MGBFS_PACKED_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_packed_member(
     const MgbfsFutureCoverV3& cover,const uint8_t* input,uint64_t stride,uint64_t row){
     if(!mgbfs_future_packed_shape(cover)||!input||row>=stride)return MgbfsFutureMembership::Invalid;
@@ -38,7 +60,7 @@ static MGBFS_PACKED_FUTURE_QUERY inline MgbfsFutureMembership mgbfs_future_packe
     if(stride>SIZE_MAX/bytes||
         !mgbfs_affine_packed_key_is_canonical(input,stride,row,q,rank,bits,uint32_t(bytes)))
         return MgbfsFutureMembership::Invalid;
-    return mgbfs_future_membership_v3(cover,MgbfsFuturePackedGetter{input,stride,row,bits,rank});
+    return mgbfs_future_packed_canonical_membership(cover,MgbfsFuturePackedGetter{input,stride,row,bits,rank});
 }
 
 #undef MGBFS_PACKED_FUTURE_HD

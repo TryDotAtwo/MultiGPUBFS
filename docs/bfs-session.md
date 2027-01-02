@@ -1892,3 +1892,9 @@ may be refined to an independently checked disjunction of label product
 images under hard extent pressure. The fixed union has a fresh scan
 generation. Blind/unknown covers retain exact full history. See
 `research/astra-frontier-retirement/sparse-product-future-cosets.md`.
+
+The packed future detector validates each complete key once. A cover
+branch whose physical bound is at least the proven residue modulus
+requires no repeated range scan; genuine narrower bounds still use the
+same exact range test. This reduces unnecessary reads for sparse union
+covers without changing their membership or admission contracts.
