@@ -216,6 +216,90 @@ def compile_digit_blocks(codec,moves,storage,*,lease):
 
 
 @dataclass
+class IntrinsicDigitBlocks:
+    base: DigitBlocks
+    charts: tuple
+    rows: tuple
+    moves: tuple
+    facts: dict
+
+    @property
+    def codec(self):return self.base.codec
+
+    @property
+    def boundaries(self):return self.base.boundaries
+
+    @property
+    def intrinsic_partitions(self):
+        return tuple(c.partitions if c is not None else None for c in self.charts)
+
+    def encode(self,codes,check=lambda:None):
+        original=self.base.encode(codes,check)
+        if original is None:return None
+        return tuple(v for x,c in zip(original,self.charts)
+                     for v in (c.encode(x) if c is not None else (x,)))
+
+    def decode(self,codes,check=lambda:None):
+        original=[];pos=0
+        for c in self.charts:
+            check()
+            if c is None:
+                if pos>=len(codes):raise ValueError("INTRINSIC_BLOCK_WIDTH")
+                original.append(codes[pos]);pos+=1
+            else:
+                size=len(c.radices);x=c.decode(codes[pos:pos+size])
+                if x is None:raise ValueError("INTRINSIC_BLOCK_DOMAIN")
+                original.append(x);pos+=size
+        if pos!=len(codes):raise ValueError("INTRINSIC_BLOCK_WIDTH")
+        return self.base.decode(original,check)
+
+
+def refine_intrinsic_blocks(blocks,storage,*,lease):
+    """One actual input-derived lease across all local quotient probes."""
+    from .intrinsic_quotients import decompose_local_maps,_prime_sum
+    check=storage.check;remaining=lease;charts=[None]*len(blocks.rows);work=0
+    # The maximum possible width saving follows exactly from factoring
+    # the current local domain. It is only a proposal priority.
+    order=[]
+    def charge(n):
+        nonlocal remaining,work
+        if n>remaining:raise ProofUnavailable("INTRINSIC_PORTFOLIO_LEASE")
+        remaining-=n;work+=n
+    try:
+        for i,r in enumerate(blocks.rows):
+            check();lower=_prime_sum(len(r),charge)
+            if lower<len(r):order.append((lower-len(r),i))
+        for _,i in sorted(order):
+            check()
+            if remaining<=0:break
+            receipt={}
+            local=tuple(m[i] for m in blocks.moves)
+            chart=decompose_local_maps(local,storage,lease=remaining,receipt=receipt)
+            charge(receipt.get("work",0))
+            if chart is not None:charts[i]=chart
+            storage.refresh()
+    except (ProofUnavailable,MemoryError):pass
+    if not any(c is not None for c in charts):return blocks
+    width=sum(sum(c.radices) if c is not None else len(row)
+              for row,c in zip(blocks.rows,charts))
+    factors=sum(len(c.radices) if c is not None else 1 for c in charts)
+    try:
+        storage.retain(width*(storage.tuple_bytes(1)+storage.pointer)
+                       +len(blocks.moves)*storage.tuple_bytes(factors))
+    except (ProofUnavailable,MemoryError):return blocks
+    rows=tuple(r for row,c in zip(blocks.rows,charts)
+               for r in (tuple(tuple((i,) for i in range(q)) for q in c.radices) if c is not None else (row,)))
+    moves=tuple(tuple(m for i,c in enumerate(charts)
+                      for m in (c.moves[g] if c is not None else (move[i],)))
+                for g,move in enumerate(blocks.moves))
+    if prod(map(len,rows))!=prod(map(len,blocks.rows)):raise RuntimeError("INTRINSIC_BLOCK_CARDINALITY")
+    return IntrinsicDigitBlocks(blocks,tuple(charts),rows,moves,
+        dict(work=work,lease=lease,original_width=sum(map(len,blocks.rows)),width=sum(map(len,rows)),
+             charts=tuple(c.facts if c is not None else None for c in charts)))
+
+
+
+@dataclass
 class SchreierProductGraph:
     source_digest: str
     graph: object
@@ -261,13 +345,16 @@ class SchreierProductGraph:
         certificate=self.blocks.codec.certificate
         decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
                  self.blocks.codec.values,certificate.forwards,certificate.inverses,certificate.maps)
-        return dict(schema=1,kind="schreier-product-v1",original_graph_sha256=self.source_digest,
+        refined=isinstance(self.blocks,IntrinsicDigitBlocks)
+        if refined:decoder=decoder+(self.blocks.intrinsic_partitions,)
+        return dict(schema=1,kind="schreier-product-v2" if refined else "schreier-product-v1",
+                    original_graph_sha256=self.source_digest,
                     native_graph_sha256=self.graph.digest(),original_state_elements=len(self.start),
                     native_state_elements=self.graph.state_elements,reachable_states=self.hull_size,
                     decoder_sha256=sha256(json.dumps(decoder,separators=(",",":"),sort_keys=True).encode()).hexdigest())
 
 
-def compile_schreier_product_graph(graph,storage,*,maximum_elements=None):
+def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True):
     """Produce an ordinary native permutation graph only on a strict
     certified width reduction. Preserve source labels and physical rows.
     This is a structural candidate, not a measured GPU selection.
@@ -292,9 +379,15 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None):
         # Even perfectly independent nontrivial digits cannot use
         # fewer one-hot elements than their sum. This excludes this
         # particular representation, not other compact encodings.
-        if sum(x for x in codec.radix if x>1)>=limit:return None
+        if intrinsic:
+            from .intrinsic_quotients import _prime_sum
+            # Any full Cartesian factorization of the digit product
+            # needs at least the sum of its prime factors.
+            if sum(_prime_sum(x,lambda n:check()) for x in codec.radix if x>1)>=limit:return None
+        elif sum(x for x in codec.radix if x>1)>=limit:return None
         blocks=compile_digit_blocks(codec,moves,storage,lease=2*input_lease)
         if blocks is None:return None
+        if intrinsic:blocks=refine_intrinsic_blocks(blocks,storage,lease=input_lease)
         width=sum(map(len,blocks.rows))
         if not width or width>=limit:return None
         start=[int(j==0) for r in blocks.rows for j in range(len(r))]
@@ -311,7 +404,9 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None):
                      expected_max_unique_states=codec.domain if codec.domain<1<<64 else None)
         lookup=tuple({state:i for i,state in enumerate(r)} for r in rows)
         plan=SchreierProductGraph(graph.digest(),native,tuple(graph.start),positions,rows,lookup,blocks,
-                  dict(info,block_work=blocks.work,block_boundaries=blocks.boundaries))
+                  dict(info,block_work=blocks.base.work if isinstance(blocks,IntrinsicDigitBlocks) else blocks.work,
+                       block_boundaries=blocks.boundaries,
+                       intrinsic_quotients=blocks.facts if isinstance(blocks,IntrinsicDigitBlocks) else None))
         if plan.decode(native.start)!=graph.start or plan.encode(graph.start)!=native.start:
             raise RuntimeError("SCHREIER_GRAPH_ROOT")
         return plan
@@ -324,12 +419,13 @@ def restore_schreier_product_graph(original,supplied):
     trust externally supplied graph dimensions or decoder hashes.
     """
     from .structural_storage import ProofStorage
-    if (not isinstance(supplied,dict) or supplied.get("kind")!="schreier-product-v1"
+    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2")
             or supplied.get("schema")!=1 or supplied.get("original_graph_sha256")!=original.digest()
             or type(supplied.get("native_state_elements")) is not int
             or not 0<supplied["native_state_elements"]<original.state_elements):
         return None
     plan=compile_schreier_product_graph(original,ProofStorage(None),
-                                         maximum_elements=supplied["native_state_elements"])
+                                         maximum_elements=supplied["native_state_elements"],
+                                         intrinsic=supplied["kind"]=="schreier-product-v2")
     if plan is None or plan.proof()!=dict(supplied):return None
     return plan

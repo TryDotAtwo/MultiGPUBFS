@@ -189,14 +189,20 @@ def test_native_onehot_schreier_graph_preserves_physical_layers_and_labels():
         matrices.append((M,2))
     g=GraphDefinition.matrix(dim,1,matrices,([1]+[0]*35)*3)
     p=compile_schreier_product_graph(g,ProofStorage(None))
-    assert p is not None and p.graph.state_elements==42
+    assert p is not None and p.graph.state_elements==15
+    assert p.proof()["kind"]=="schreier-product-v2"
     assert p.hull_size==216 and p.graph.generator_count==g.generator_count
     assert p.graph.action["generators"][0]==p.graph.action["generators"][6]
-    assert p.graph.action["generators"][7]==list(range(42))
+    assert p.graph.action["generators"][7]==list(range(15))
     assert p.encode(g.start)==p.graph.start and p.decode(p.graph.start)==g.start
     original=g.exact_layers(216);reduced=p.graph.exact_layers(216)
     assert [len(s) for s in original]==[len(s) for s in reduced]
     for a,b in zip(original,reduced):
         assert set(map(tuple,a))==set(tuple(p.decode(x)) for x in b)
         for x in b:assert p.encode(p.decode(x))==list(x)
-    assert compile_schreier_product_graph(g,ProofStorage(None),maximum_elements=41) is None
+    assert compile_schreier_product_graph(g,ProofStorage(None),maximum_elements=14) is None
+    # Old durable v1 proof remains separately reconstructible.
+    from multigpubfs.schreier_digits import restore_schreier_product_graph
+    old=compile_schreier_product_graph(g,ProofStorage(None),intrinsic=False)
+    assert old.graph.state_elements==42 and old.proof()["kind"]=="schreier-product-v1"
+    assert restore_schreier_product_graph(g,old.proof()).proof()==old.proof()
