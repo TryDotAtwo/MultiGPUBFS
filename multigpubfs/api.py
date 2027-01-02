@@ -1550,6 +1550,7 @@ class BfsSession:
             # the same graph through the normal launch and identity exchange.
             from .traversal_coordinates import (
                 compile_traversal_coordinates, projection_publisher, restore_traversal_result,
+                certified_orbit_environment,
             )
             public_graph, public_output = graph, output
             select_output = pilot_scope.enter_context(projection_publisher(
@@ -1703,6 +1704,7 @@ class BfsSession:
             if handoff:
                 startup_control(self._pool.release_traversal_memory)
             native, env = self._native_runtime()
+            env = certified_orbit_environment(graph, env, orbit_bounds)
             if _PATH_SEGMENTED_NEAREST in env or _PATH_SEGMENTED_WINDOW in env:
                 env = dict(env)
                 env.pop(_PATH_SEGMENTED_NEAREST, None)
@@ -1731,8 +1733,9 @@ class BfsSession:
                 capabilities = _require_memory_backend(native, env, "segmented24")
                 from .packed_projection_admission import native_packed_projection_query
                 planner=native_packed_projection_query(native,capabilities,inventory,env,selection_deadline,
-                    packet_address=self._local_packet_address)
+                    packet_address=self._local_packet_address,orbit_bounds=orbit_bounds)
                 choose_projection(inventory, capabilities, env, selection_deadline,native_plan_query=planner)
+                env = certified_orbit_environment(graph, env, orbit_bounds)
                 deferred_projection.clear()
             recipe = None
             if registry is not None:

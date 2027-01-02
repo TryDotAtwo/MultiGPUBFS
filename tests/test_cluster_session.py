@@ -1352,10 +1352,20 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     original_readmit = distributed_launch.readmit_external_execution
     physical_free = 9 << 30
     observed = {"derive": [], "preflight": [], "pilot": [], "live": [], "production": {}}
+    # The two elementary unipotent moves generate SL(2,F_4093)
+    # and preserve the fixed third coordinate in the original chart.
+    bound_key = "MGBFS_CERTIFIED_ORBIT_BOUND"
+    reachable = 4093**2-1
+    def check_bound(settings):
+        if live_accepts is True:
+            assert settings[bound_key] == f"{graph.digest()}:{reachable}"
+        else:
+            assert bound_key not in settings
 
     def derive(definition, _native, arm, env, inventory, deadline, *, scratch):
         assert current_thread() is coordinator and definition.digest() == graph.digest()
         assert arm.memory == baseline and env["MGBFS_SEGMENT_EXACT_EXCHANGE"] == "1"
+        check_bound(env)
         assert [row["free_bytes"] for row in inventory] == [physical_free] * 2
         assert scratch == tmp_path
         observed["derive"].append(deadline)
@@ -1369,6 +1379,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     def preflight(_graph, _native, prepare, _inventory, deadline, *, scratch, geometry_by_arm):
         assert current_thread() is coordinator
         assert geometry_by_arm == variants and prepare[winner]()["MGBFS_SEGMENT_OWNER_LANES"] == "4"
+        check_bound(prepare[winner]())
         observed["preflight"].append(deadline)
         return dict.fromkeys(prepare, True), {}
 
@@ -1378,6 +1389,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
         assert fallback == "balanced_default" and candidates[-4:] == list(variants)
         assert not any(row.get("pool_reusable_bytes") for row in _inventory)
         assert geometry_by_arm == variants and envs[winner]["MGBFS_SEGMENT_OWNER_LANES"] == "4"
+        check_bound(envs[winner])
         observed["pilot"].append((cluster.placement.rank, deadline))
         evidence = {"status": "MEASURED", "scope": "FULL_BFS", "selected": winner,
                     "selected_rank_geometry": [rank_plan] * 2, "matched_layer_sizes": [1, 2, 3]}
@@ -1396,12 +1408,14 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
     def readmit(_graph, _native, env, inventory, cluster, requested_geometry):
         assert cluster.placement.rank == 0 and env["MGBFS_SEGMENT_OWNER_LANES"] == "4"
         assert requested_geometry == geometry
+        check_bound(env)
         observed["live"].append([row["physical_free_bytes"] for row in inventory])
         if hash_replay:
             return original_readmit(_graph, _native, env, inventory, cluster, requested_geometry)
         return admitted_plan if live_accepts else None
 
     def run_graph(_graph, output, *, device, _native_env, **options):
+        check_bound(_native_env)
         if output is None:
             env = _native_env.copy()
             if hash_replay:
@@ -1518,9 +1532,10 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
                 assert callable(native_plan_query)
                 assert current_thread() is coordinator and len(rows) == 2
                 assert features["segmented_network_agreement_v1"]
+                assert env[bound_key]==f"{source.digest()}:{reachable}"
                 return graph, tmp_path / "walk"
 
-            options = dict(_choose_projection=choose, _orbit_bounds={"graph_digest": source.digest()})
+            options = dict(_choose_projection=choose, _orbit_bounds={"graph_digest": source.digest(), "certified_reachable_states":reachable})
         report = peers[0].traverse(session, source, tmp_path / "walk", "balanced", None,
                                    save_all_states=archive, **options)
         assert sorted(releases) == ([0, 1] if archive else [])
@@ -1568,8 +1583,9 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
             # allocation and current plan still fit on both ranks.
             physical_free = 6 << 30
             observed["production"].clear()
+            bound_options = {"_orbit_bounds": {"graph_digest": graph.digest(), "certified_reachable_states": reachable}} if live_accepts is True else {}
             repeated = peers[0].traverse(session, graph, tmp_path / "repeated", "balanced", None,
-                                         save_all_states=archive)
+                                         save_all_states=archive, **bound_options)
             assert repeated["execution_selection"]["reused"] is True
             assert repeated["execution_selection"]["production_prefix_confirmed"] is True
             assert repeated["execution_selection"]["production_performance_status"] == "UNVERIFIED_PRESSURE"
@@ -1597,7 +1613,7 @@ def test_cluster_carries_geometry_challenger_from_preflight_to_production(tmp_pa
                 assert changed["execution_selection"]["cache_store"]["reason"] == "ARCHIVE_PILOT_FAILED"
                 assert not peers[0]._execution_profiles
             else:
-                changed = peers[0].traverse(session, graph, tmp_path / "changed-limit", "balanced", 90)
+                changed = peers[0].traverse(session, graph, tmp_path / "changed-limit", "balanced", 90, **bound_options)
             assert "reused" not in changed["execution_selection"]
             assert len(observed["pilot"]) == 4
         peers[0].stop()

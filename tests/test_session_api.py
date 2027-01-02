@@ -618,8 +618,19 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
     capabilities = {"segmented_strategies_v1": {"batch": True}, "segmented_hash_series_v1": True}
     inventory = [{"device": 0, "free_bytes": 8 << 30, "physical_free_bytes": 8 << 30}]
     launched = []
+    # Here only the native path is mocked. The graph has all 3! permutations,
+    # so use a known exact coordinator receipt to check ordinary local lowering.
+    from multigpubfs import traversal_coordinates
+    def coordinates(actual, *, orbit_bounds, **options):
+        orbit_bounds.update(graph_digest=actual.digest(), certified_reachable_states=6)
+        return actual,None
+    monkeypatch.setattr(traversal_coordinates,"compile_traversal_coordinates",coordinates)
+    before=graph.to_dict()
+    bound=graph.digest()+":6"
 
     def run_graph(actual, output, *, _native_env, **options):
+        assert _native_env["MGBFS_CERTIFIED_ORBIT_BOUND"]==bound
+        assert actual.to_dict()==before
         if options.get("_prepare_execution_env"):
             return _native_env
         launched.append(_native_env["MGBFS_SEGMENT_HASH_HOST_BYTES"])
@@ -654,6 +665,7 @@ def test_maxmemory_considers_mapped_hash_without_other_alternatives(tmp_path, mo
         result = session.bfs(graph, preset="maxmemory")
 
     assert launched == [str(512 << 20)]
+    assert graph.to_dict()==before
     assert result.bfs_completed
     selection = result.report["execution_selection"]
     assert selection["selected"] == "hash_index_mapped"

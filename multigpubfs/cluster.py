@@ -506,6 +506,8 @@ class Cluster:
                                    packed_limit_record, intersect_packed_limit_records)
 
         native, env = native_runtime(job["executable"], devices=(self._local_device(),))
+        from .traversal_coordinates import certified_orbit_environment, CERTIFIED_ORBIT_BOUND_ENV
+        env = certified_orbit_environment(graph, env, job.get("orbit_bounds"))
         if _PATH_SEGMENTED_NEAREST in env or _PATH_SEGMENTED_WINDOW in env:
             env = dict(env)
             env.pop(_PATH_SEGMENTED_NEAREST, None)
@@ -619,7 +621,11 @@ class Cluster:
             if isinstance(strategies, dict) else [],
             "env": policy_env,
             "artifacts": artifacts,
-            "execution_environment": _configuration_digest(env) if automatic_execution and world > 1 else None,
+            # This fingerprint covers rank-local environment controls, not
+            # the coordinator's rooted proof before a possible projection.
+            # The final prepared arm configuration hashes the bound itself.
+            "execution_environment": _configuration_digest({k:v for k,v in env.items()
+                if k != CERTIFIED_ORBIT_BOUND_ENV}) if automatic_execution and world > 1 else None,
             "archive_volume": (_archive_volume(output.parent, env)
                                if save_all_states and automatic_execution and world > 1 else None),
             "orbit_identity": orbit_identity,
@@ -853,7 +859,8 @@ class Cluster:
                 from .packed_projection_admission import native_packed_projection_query
                 planner=native_packed_projection_query(native,capabilities,inventory,env,selection_deadline,
                     packet_address=self._packet_address if self.placement.packet_port is not None else None,
-                    external_device=self._local_device() if world>1 else None,scratch=self.scratch)
+                    external_device=self._local_device() if world>1 else None,scratch=self.scratch,
+                    orbit_bounds=job.get("orbit_bounds"))
                 choice = job["choose_projection"](
                     inventory, capabilities, env, selection_deadline,
                     topology=(preflight.get("interval_generation_same_host", False), rank_nodes),native_plan_query=planner,
@@ -870,6 +877,10 @@ class Cluster:
                     raise RuntimeError("CLUSTER_PROJECTION_DIGEST_MISMATCH")
                 job = dict(job, graph=decision["graph"],
                            orbit_bounds=dict(job.get("orbit_bounds", {}), graph_digest=graph.digest()))
+                env = certified_orbit_environment(graph, env, job.get("orbit_bounds"))
+                policy_env.pop(CERTIFIED_ORBIT_BOUND_ENV, None)
+                if CERTIFIED_ORBIT_BOUND_ENV in env:
+                    policy_env[CERTIFIED_ORBIT_BOUND_ENV] = env[CERTIFIED_ORBIT_BOUND_ENV]
 
         if explicit_orbit is not None:
             from ._topspin import admit_frontier

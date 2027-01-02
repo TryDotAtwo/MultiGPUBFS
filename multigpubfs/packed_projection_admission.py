@@ -9,11 +9,12 @@ from time import monotonic
 
 
 def native_packed_projection_query(native, capabilities, inventory, env, deadline, *,
-                                   packet_address=None, external_device=None, scratch=None):
+                                   packet_address=None, external_device=None, scratch=None, orbit_bounds=None):
     """Prepare the exact ordinary launch environment, then ask graph-plan."""
     from .api import _traversal_exchange_env
     from .distributed_launch import _execution_graph_plan
     from .launch import run_graph
+    from .traversal_coordinates import certified_orbit_environment
     from .process_control import NativeGraphAdmissionError, ProfileBudgetExpired, profile_budget
 
     world=len(inventory)
@@ -30,7 +31,7 @@ def native_packed_projection_query(native, capabilities, inventory, env, deadlin
             with profile_budget(deadline),TemporaryDirectory(prefix="packed-projection-admit-",dir=scratch) as temporary:
                 directory=Path(temporary);definition=directory/"graph.json"
                 definition.write_text(graph.to_json(),encoding="utf-8")
-                options,prepared=arm.memory.compile_launch(env)
+                options,prepared=arm.memory.compile_launch(certified_orbit_environment(graph,env,orbit_bounds))
                 prepared=_traversal_exchange_env(prepared,capabilities,world,options.pop("transport",None),
                     arm.preset,False,packet_address,packet_slots=options.pop("packet_slots",None),external=external_device is not None)
                 if external_device is None:

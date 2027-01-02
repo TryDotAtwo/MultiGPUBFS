@@ -287,7 +287,29 @@ fn paired_permutation_orbit_size(generators: &[Vec<u32>], start: &[i64]) -> Opti
 
 /// Mathematical state-space bound, saturated only at u64::MAX.
 /// Used for admission, not as evidence that the graph has been enumerated.
+/// Coordinator-supplied planning bound, tied to the exact rooted graph.
+/// This is only a memory ceiling, never an exhaustion or correctness receipt.
+fn matched_orbit_bound(
+    graph: &mgbfs_core::graph_definition::GraphDefinitionV2,
+    binding: &str,
+) -> Option<u64> {
+    let (digest, count) = binding.split_once(':')?;
+    let count = count.parse::<u64>().ok().filter(|&n| n > 0)?;
+    let actual: String = graph.semantic_digest().ok()?.iter().map(|v| format!("{v:02x}")).collect();
+    (actual == digest).then_some(count)
+}
+
 pub fn state_space_bound(graph: &mgbfs_core::graph_definition::GraphDefinitionV2) -> Option<u64> {
+    let intrinsic = intrinsic_state_space_bound(graph);
+    let coordinator = std::env::var("MGBFS_CERTIFIED_ORBIT_BOUND").ok()
+        .and_then(|binding| matched_orbit_bound(graph, &binding));
+    match (intrinsic, coordinator) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn intrinsic_state_space_bound(graph: &mgbfs_core::graph_definition::GraphDefinitionV2) -> Option<u64> {
     use mgbfs_core::graph_definition::GraphAction;
     let limit = u64::MAX;
     let proven = match &graph.action {
@@ -403,6 +425,30 @@ pub fn preferred_state_bytes(graph: &mgbfs_core::graph_definition::GraphDefiniti
 
 #[cfg(test)]
 mod capacity_budget_tests {
+
+    #[test]
+    fn certified_orbit_ceiling_matches_rooted_graph_identity_only() {
+        use mgbfs_core::graph_definition::GraphDefinitionV2;
+        let graph: GraphDefinitionV2 = serde_json::from_value(serde_json::json!({
+            "schema":2,"name":"original","generator_names":["flip"],
+            "action":{"kind":"permutation","degree":2,"generators":[[1,0]]},
+            "start":[0,1],"expected_max_unique_states":null
+        })).unwrap();
+        let digest: String = graph.semantic_digest().unwrap().iter().map(|v| format!("{v:02x}")).collect();
+        let binding = format!("{digest}:2");
+        assert_eq!(super::matched_orbit_bound(&graph, &binding), Some(2));
+        for invalid in ["wrong:2", "", "2", &format!("{digest}:0"), &format!("{digest}:18446744073709551616")] {
+            assert_eq!(super::matched_orbit_bound(&graph, invalid), None);
+        }
+        let mut other = graph.clone();
+        other.start = vec![1,0];
+        assert_eq!(super::matched_orbit_bound(&other, &binding), None);
+        // Names and the explicit memory hint are not graph semantics.
+        other=graph.clone();
+        other.expected_max_unique_states=Some(1);
+        assert_eq!(super::matched_orbit_bound(&other, &binding), Some(2));
+        assert_eq!(super::intrinsic_state_space_bound(&other), Some(1));
+    }
     #[test]
     fn paired_orbit_accounts_for_coupled_flips_and_equal_labels() {
         let start = [-7, 3, 5, -2, 8, 9, 4, 4];

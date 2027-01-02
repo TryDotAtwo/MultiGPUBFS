@@ -18,6 +18,30 @@ from .path_coordinates import compile_path_coordinates, restore_path_state
 from .synchronized_coordinates import compile_synchronized, restore_synchronized, verified_synchronized_graph
 
 
+CERTIFIED_ORBIT_BOUND_ENV = "MGBFS_CERTIFIED_ORBIT_BOUND"
+
+
+def certified_orbit_environment(graph, env, bounds):
+    """Lower a coordinator proof to a native memory-only ceiling.
+
+    Do not rewrite the public graph or its caller-supplied sizing hint.
+    A rank may own the whole orbit; no uniformity is assumed. Unknown,
+    stale, non-integer or non-representable certificates give no bound.
+    """
+    result = dict(env)
+    result.pop(CERTIFIED_ORBIT_BOUND_ENV, None)
+    if not isinstance(bounds, dict):
+        return result
+    count = bounds.get("certified_reachable_states")
+    if type(count) is not int or not 0 < count < 1 << 64:
+        return result
+    hint = graph._data["expected_max_unique_states"]
+    binding = bounds.get("graph_digest")
+    if (hint is None or count < hint) and binding == graph.digest():
+        result[CERTIFIED_ORBIT_BOUND_ENV] = f"{binding}:{count}"
+    return result
+
+
 class _EncodedProof(dict):
     """A certified decoder with a source and native graph binding."""
 
@@ -220,6 +244,8 @@ def compile_traversal_coordinates(graph, *, preset, save_all_states=False, tune=
             if orbit_bounds is not None:
                 orbit_bounds["graph_digest"] = fallback[0].digest()
             return fallback
+    if orbit_bounds is not None and "certified_reachable_states" in orbit_bounds:
+        orbit_bounds["graph_digest"] = native.digest()
     return native, proof
 
 
