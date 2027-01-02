@@ -170,3 +170,113 @@ def test_single_retained_physical_matrix_all_contracts(tmp_path):
     expected=_word_sets(moves,((0,),(1,),(2,)),[(0,(5,2,1),(5,2,1))],5)
     assert w.exact_count==sum(map(len,expected.values()))
     for d in range(3,6):assert set(w.candidates(d,lambda:None))==expected.get(d,set())
+
+
+def test_joint_dependency_counterexample_guided_not_pairwise():
+    # All three binary factors have different rooted label action
+    # tables and no single pair determines another. The actual joint
+    # orbit satisfies x xor y xor z=0.
+    rows=[((1,0,0,0),(0,1,0,0))]*3
+    moves=(((1,0),(0,1),(1,0)),((0,1),(1,0),(1,0)))
+    c=compress_factors(rows,moves,ProofStorage(None))
+    assert c is not None and len(c.representatives)==2
+    assert c.facts["factor_dependency_joint_removed"]==1
+    assert c.facts["factor_dependency_joint_conflicts"]>=1
+    assert c.facts["factor_dependency_strict_removed"]==0
+    for v in product(range(2),repeat=3):
+        reduced=c.project_target(v)
+        if sum(v)%2:assert reduced is None
+        else:
+            assert reduced is not None
+            assert c.decode(reduced)==tuple(x for rr,i in zip(rows,v) for x in rr[i])
+
+
+def test_joint_dependency_shared_noncommuting_projection_family():
+    n=10;rows,moves=_nonabelian(n)
+    pairs=[(i,i+1) for i in range(0,n,2)]
+    rows=[tuple(tuple(int(i==j) for j in range(len(r))) for i in range(len(r))) for r in rows]
+    rows += [((1,0),(0,1)) for _ in pairs]
+    moves=tuple(tuple(m)+tuple((1,0) if g in pair else (0,1) for pair in pairs)
+                for g,m in enumerate(moves))
+    c=compress_factors(rows,moves,ProofStorage(None))
+    assert c is not None and c.facts["factor_dependency_joint_removed"]>0
+    ref=_oracle(moves,tuple(map(len,rows)))
+    for layer in ref:
+        for v in layer:
+            reduced=c.project_target(v)
+            assert reduced is not None
+            assert c.decode(reduced)==tuple(x for rr,i in zip(rows,v) for x in rr[i])
+    print("joint family",c.facts)
+
+
+def test_joint_higher_arity_without_pair_certificate():
+    # Four independent bits and one parity of all four. No subset of
+    # fewer than four of the other coordinates determines any factor.
+    # Actual physical values here include repeated observables of each
+    # local binary state (the catalogue is wider than its two states).
+    n=4;rows=[((0,)*(2**n),(1,)*(2**n)) for _ in range(n+1)]
+    moves=tuple(tuple((1,0) if f in (g,n) else (0,1) for f in range(n+1))
+                for g in range(n))
+    c=compress_factors(rows,moves,ProofStorage(None))
+    assert c is not None and c.facts["factor_dependency_joint_removed"]==1
+    assert len(c.representatives)==n
+    from multigpubfs.factor_dependencies import JointDecoder
+    assert any(isinstance(d,JointDecoder) and len(d.positions)==n for d in c.decoders)
+    for v in product(range(2),repeat=n+1):
+        projected=c.project_target(v)
+        if sum(v)%2:assert projected is None
+        else:assert c.decode(projected)==tuple(x for rr,i in zip(rows,v) for x in rr[i])
+
+
+def _joint_public_graph(n,identity=False):
+    rows,moves=_nonabelian(n)
+    pairs=[(i,i+1) for i in range(0,n,2)]
+    rows=rows+[((0,),(1,)) for _ in pairs]
+    moves=tuple(tuple(m)+tuple((1,0) if g in pair else (0,1) for pair in pairs)
+                for g,m in enumerate(moves))
+    offsets=[];width=0
+    for r in rows:offsets.append(width);width+=len(r)
+    generators=[[off+v for off,m in zip(offsets,move) for v in m] for move in moves]
+    if identity:generators += [list(range(width))]*2
+    return GraphDefinition.permutation(generators,list(range(width))),rows,offsets
+
+
+def test_joint_public_full_archive_and_nearest(tmp_path):
+    n=10;g,rows,offsets=_joint_public_graph(n)
+    ref=g.exact_layers(3*2**n)
+    started=perf_counter()
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.bfs(g,save_all_states=True)
+        facts=r.report["coupled_permutation_cross_orbit"]
+        assert facts["factor_dependency_joint_removed"]==n//2
+        for d,layer in enumerate(ref):assert set(r.iter_states(d))==set(map(tuple,layer))
+        t=g.start
+        for label in range(n-1):t=g.successor(t,label)
+        bad=list(t);f=n+n//2-1
+        bad[offsets[f]:offsets[f]+2]=g.start[offsets[f]:offsets[f]+2]
+        assert bad!=t
+        p=s.solve(g,targets=[bad,t])
+        assert p.report["d_min"]==n-1 and p.report["factor_dependency_inconsistent_targets"]==1
+        word=list(p.iter_paths())[0];assert word["target_index"]==1
+        q=g.start
+        for label in word["generator_ids"]:q=g.successor(q,label)
+        assert q==t
+    print("public joint archive+nearest",3*2**n,perf_counter()-started,facts)
+
+
+def test_joint_public_weighted_word_window(tmp_path):
+    from test_symbolic_word_window import _aggregated_counts
+    n=14;g,_,_=_joint_public_graph(n,identity=True)
+    t=g.start
+    for i in range(n):t=g.successor(t,i)
+    hist=_aggregated_counts(n,n+2,2)
+    started=perf_counter()
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.solve(g,targets=[t],goal_mode="window",extra_steps=2,max_paths=3)
+    assert r.report["factor_dependency_joint_removed"]==n//2
+    assert r.report["exact_window_word_count"]==sum(hist.values())
+    for word in r.iter_paths():
+        q=g.start
+        for label in word["generator_ids"]:q=g.successor(q,label)
+        assert q==t
+    print("joint public window",sum(hist.values()),perf_counter()-started)

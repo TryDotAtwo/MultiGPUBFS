@@ -6,7 +6,18 @@ No commutation, reversibility or physical coordinate identity needed.
 """
 from dataclasses import dataclass
 from sys import getsizeof
+from math import prod
+from heapq import heappush,heappop
 from .structural_storage import ProofUnavailable
+
+
+@dataclass
+class JointDecoder:
+    positions: tuple
+    table: dict
+
+    def value(self,codes):
+        return self.table.get(tuple(codes[i] for i in self.positions))
 
 
 @dataclass
@@ -18,13 +29,18 @@ class FactorCompression:
     moves: tuple
     facts: dict
 
+    @staticmethod
+    def _value(decoder,codes):
+        if isinstance(decoder,JointDecoder):return decoder.value(codes)
+        f,h=decoder;return h[codes[f]]
+
     def decode(self,codes):
-        return tuple(v for rr,(f,h) in zip(self.original_rows,self.decoders)
-                     for v in rr[h[codes[f]]])
+        return tuple(v for rr,d in zip(self.original_rows,self.decoders)
+                     for v in rr[self._value(d,codes)])
 
     def project_target(self,codes):
         reduced=tuple(codes[f] for f in self.representatives)
-        if any(h[reduced[f]]!=v for (f,h),v in zip(self.decoders,codes)):
+        if any(self._value(d,reduced)!=v for d,v in zip(self.decoders,codes)):
             return None
         return reduced
 
@@ -84,6 +100,157 @@ def _homomorphisms(source,targets,representatives,check,add):
         if len(set(h))!=len(T):raise RuntimeError("FACTOR_DEPENDENCY_SURJECTIVITY")
         result[i]=tuple(h)
     return result
+
+
+
+def _joint_trial(canonical,sources,target,representative_labels,storage,add):
+    """Exact projection-root orbit and a forced target function.
+
+    A collision returns two actual words witnessing the failure.
+    """
+    check=storage.check;root=(0,)*len(sources)
+    states=[root];values=[0];index={root:0};parents=[None]
+    def word(i):
+        labels=[]
+        while i:
+            i,g=parents[i];labels.append(g)
+        return tuple(reversed(labels))
+    for i,x in enumerate(states):
+        check()
+        for g in representative_labels:
+            check();add(len(sources)+1)
+            y=tuple(canonical[f][v][g] for f,v in zip(sources,x))
+            z=canonical[target][values[i]][g]
+            prior=index.get(y)
+            if prior is None:
+                index[y]=len(states);states.append(y);values.append(z);parents.append((i,g))
+                storage.retain(getsizeof(y)+getsizeof(z)+storage.tuple_bytes(2)+5*storage.pointer)
+            elif values[prior]!=z:
+                return None,(word(prior),word(i)+(g,))
+        storage.refresh()
+    if len(set(values))!=len(canonical[target]):raise RuntimeError("JOINT_DEPENDENCY_SURJECTIVITY")
+    storage.retain(len(states)*3*storage.pointer)
+    return dict(zip(states,values)),None
+
+
+def _minimum_source_cover(constraints,canonical,storage,add):
+    """Minimum Cartesian source capacity satisfying witnessed constraints.
+
+    Positive domain sizes make capacity monotone. Branch on an
+    unsatisfied constraint; every extension satisfying it must include
+    one of its members. Best-first search yields the minimum product.
+    """
+    check=storage.check
+    queue=[(1,0)];seen={0}
+    while queue:
+        check();capacity,chosen=heappop(queue);add(1)
+        missing=None
+        for mask in constraints:
+            check();add(1)
+            if not mask&chosen and (missing is None or mask.bit_count()<missing.bit_count()):
+                missing=mask
+        if missing is None:
+            return tuple(i for i in canonical if chosen&(1<<i)),capacity
+        while missing:
+            check();add(1)
+            bit=missing&-missing;missing^=bit
+            nxt=chosen|bit
+            if nxt in seen:continue
+            seen.add(nxt);i=bit.bit_length()-1
+            size=capacity*len(canonical[i])
+            storage.retain(getsizeof(nxt)+getsizeof(size)+storage.tuple_bytes(2)+3*storage.pointer)
+            heappush(queue,(size,nxt))
+    raise RuntimeError("JOINT_DEPENDENCY_EMPTY_COVER")
+
+
+def _joint_dependencies(canonical,classes,reps,storage,lease):
+    """Counterexample-guided exact subset proposals, finite input lease."""
+    check=storage.check;g=len(next(iter(canonical.values()))[0])
+    work=0;trials=0;conflicts=0;deferred=False;irreducible=0
+    label_conflicts=0;cover_count=0;capacity_max=0
+    protected=set();assign={}
+    def add(n):
+        nonlocal work
+        if work+n>lease:raise ProofUnavailable("JOINT_DEPENDENCY_WORK_LEASE")
+        work+=n
+    try:
+        for target in sorted(reps,key=lambda f:(len(canonical[f]),f)):
+            check()
+            if target in protected or target in assign:continue
+            available=[f for f in reps if f!=target and f not in assign]
+            if not available:continue
+            all_labels=(1<<g)-1
+            _,target_masks=classes[target]
+            constraints=[]
+            while True:
+                check();cover_count+=1
+                sources,capacity=_minimum_source_cover(constraints,canonical,storage,add)
+                capacity_max=max(capacity_max,capacity)
+                storage.refresh()
+                masks=set();counterexample=None
+                for l in range(g):
+                    check();add(max(1,len(sources)))
+                    mask=all_labels
+                    for f in sources:mask&=classes[f][1][l]
+                    missing=mask&~target_masks[l]
+                    if missing:
+                        other=(missing&-missing).bit_length()-1
+                        counterexample=l,other;break
+                    masks.add(mask)
+                if counterexample is not None:
+                    # Same chosen source maps, distinct target maps.
+                    # A surjective homomorphism is impossible unless
+                    # at least one source distinguishes this label pair.
+                    label_conflicts+=1;l,h=counterexample
+                    constraint=0
+                    for f in available:
+                        check();add(1)
+                        if classes[f][1][l]!=classes[f][1][h]:constraint|=1<<f
+                else:
+                    reps_g=tuple(sorted((m&-m).bit_length()-1 for m in masks))
+                    # Complete proof capacity is a conservative upper
+                    # bound; decline rather than assume a tiny orbit.
+                    upper=capacity*len(reps_g)*(len(sources)+1)
+                    if upper>lease-work:
+                        deferred=True;break
+                    trials+=1
+                    table,witness=_joint_trial(canonical,sources,target,reps_g,storage,add)
+                    if table is not None:
+                        if sources:
+                            assign[target]=(sources,table)
+                            protected.update(sources)
+                        break
+                    conflicts+=1;a,b=witness
+                    constraint=0
+                    for f in available:
+                        if f in sources:continue
+                        x=y=0
+                        for label in a:check();add(1);x=canonical[f][x][label]
+                        for label in b:check();add(1);y=canonical[f][y][label]
+                        if x!=y:constraint|=1<<f
+                if not constraint:
+                    # No remaining coordinate separates the actual
+                    # counterexample; even all remaining sources fail.
+                    irreducible+=1;break
+                if any(constraint==old for old in constraints):
+                    raise RuntimeError("JOINT_DEPENDENCY_REPEATED_CONSTRAINT")
+                storage.retain(getsizeof(constraint)+storage.pointer)
+                constraints.append(constraint)
+                # Re-optimize the subset, possibly dropping sources
+                # from the failed proposal, not monotone enlargement.
+                storage.refresh()
+    except ProofUnavailable:
+        deferred=True
+    return assign,dict(factor_dependency_joint_removed=len(assign),
+                       factor_dependency_joint_trials=trials,
+                       factor_dependency_joint_conflicts=conflicts,
+                       factor_dependency_joint_label_conflicts=label_conflicts,
+                       factor_dependency_joint_cover_searches=cover_count,
+                       factor_dependency_joint_max_proposed_capacity=capacity_max,
+                       factor_dependency_joint_irreducible=irreducible,
+                       factor_dependency_joint_work=work,
+                       factor_dependency_joint_lease=lease,
+                       factor_dependency_joint_deferred=deferred)
 
 
 def compress_factors(rows,moves,storage):
@@ -153,6 +320,8 @@ def compress_factors(rows,moves,storage):
                 storage.retain(getsizeof(h)+sum(map(getsizeof,h))+3*storage.pointer)
                 assignment[target]=(source,h);certified+=1
         reps=tuple(i for i in sorted(canonical) if i not in assignment)
+        joint,joint_facts=_joint_dependencies(canonical,classes,reps,storage,pair_lease)
+        reps=tuple(i for i in reps if i not in joint)
         if len(reps)==f:return None
         position={i:k for k,i in enumerate(reps)}
         decoders=[]
@@ -167,7 +336,15 @@ def compress_factors(rows,moves,storage):
             if i==source and images!=tuple(range(len(rows[i]))):
                 raise RuntimeError("FACTOR_DEPENDENCY_IDENTITY")
             storage.retain(getsizeof(images)+sum(map(getsizeof,images))+storage.tuple_bytes(2))
-            decoders.append((position[source],images))
+            if source in joint:
+                sources,table=joint[source];decoded={}
+                for key,j in table.items():
+                    check()
+                    old=tuple(from_canonical[f][v] for f,v in zip(sources,key))
+                    decoded[old]=images[from_canonical[source][j]]
+                    storage.retain(getsizeof(old)+3*storage.pointer)
+                decoders.append(JointDecoder(tuple(position[f] for f in sources),decoded))
+            else:decoders.append((position[source],images))
         # Independent replay verifies the actual physical local map
         # homomorphism on ALL source values and original unique maps.
         # Equal canonical tables/strict maps prove this already; no
@@ -188,6 +365,7 @@ def compress_factors(rows,moves,storage):
                    factor_dependency_original_local_states=sum(map(len,rows)),
                    factor_dependency_reduced_local_states=sum(len(rows[i]) for i in reps),
                    factor_dependency_representatives=list(reps))
+        facts.update(joint_facts)
         return FactorCompression(rows,reps,tuple(decoders),code_rows,reduced,facts)
     except (ProofUnavailable,MemoryError):return None
 
@@ -230,6 +408,8 @@ class DecodedFactorLayers:
         self.cross_orbit=dict(getattr(plan,"cross_orbit",{}) or {})
         self.cross_orbit.update(compression.facts)
         self.cross_orbit["factor_dependency_full_archive_decode_reads"]=plan.domain*len(compression.original_rows)
+        self.cross_orbit["factor_dependency_full_archive_source_code_reads"]=plan.domain*sum(
+            len(d.positions) if isinstance(d,JointDecoder) else 1 for d in compression.decoders)
     def __getattr__(self,name):
         # A packed archive from the reduced code space would bypass
         # the original physical decoder. Only its iterator is valid.
