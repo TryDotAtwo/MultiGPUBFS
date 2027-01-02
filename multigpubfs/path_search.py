@@ -1127,10 +1127,23 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}, None
     deferred_clock = []
-    fitting_probe=None;normal_probe=None;matrix_hull=None;matrix_probed=False;normal_attempted=False
+    fitting_probe=None;normal_probe=None;matrix_hull=None;matrix_probed=False;normal_attempted=False;modular_chart=None;modular_attempted=False
     if graph.action_kind=="matrix" and mode in ("nearest","window") and targets:
         def normal_probe(check):
-            nonlocal matrix_hull,matrix_probed,normal_attempted
+            nonlocal matrix_hull,matrix_probed,normal_attempted,modular_chart,modular_attempted
+            matrix_probed=True
+            q=graph._data["action"]["generators"][0]["modulo"]
+            if q>2 and mode=="nearest":
+                from .modular_affine_chart import compile_modular_affine_chart
+                from .modular_affine_normal_nearest import compile_modular_normal_nearest,modular_shared_group_bound
+                modular_chart=compile_modular_affine_chart(graph,check)
+                if modular_chart is None:return None
+                bound=modular_shared_group_bound(modular_chart,check)
+                if bound is None:return None
+                modular_attempted=True
+                witness=compile_modular_normal_nearest(modular_chart,_active_path_targets(graph,targets,direction),check)
+                if witness is not None:witness.facts["modular_normal_shared_group"]=bound
+                return witness
             from .binary_matrix_hull import compile_binary_matrix_hull
             from .binary_affine_order import single_matrix_shared_bound,shared_affine_group_bound
             from .binary_affine_normal_nearest import compile_binary_normal_nearest
@@ -1212,6 +1225,9 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                     witness=compile_binary_normal_window(matrix_hull,indexed,operator.index(extra_steps),checked,
                                                          output_bounded=output_bounded)
                 if witness is not None:witness.facts["binary_matrix_hull"]=matrix_hull.evidence()
+            if witness is None and modular_chart is not None and not modular_attempted:
+                from .modular_affine_normal_nearest import compile_modular_normal_nearest
+                witness=compile_modular_normal_nearest(modular_chart,indexed,checked)
             if witness is not None:
                 options={"_analytic_product":witness}
             elif binary_chart is not None and not binary_attempted:
@@ -1520,7 +1536,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
             writer.flush()
             report["completed_through_length"] = length
         return
-    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_fitting_shared_path", "analytic_binary_affine_normal_nearest", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path", "analytic_reversible_tuple_stabilizer_path"):
+    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_fitting_shared_path", "analytic_binary_affine_normal_nearest", "analytic_modular_affine_normal_nearest", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path", "analytic_reversible_tuple_stabilizer_path"):
         report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])
