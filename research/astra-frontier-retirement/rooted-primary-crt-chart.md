@@ -134,3 +134,22 @@ CLI SHA-256 4b71362764a73bf949053d4d4b0df671e716bbadafff97a18a02bbf68842da73
 is unchanged; no Rust/CUDA source altered. Reproduce host planner with
 tests/rooted_crt_native_plan.py; physical GPU and distributed execution
 remain unverified.
+
+### Avoiding a duplicate host plan
+
+Acquire residue evidence before the compact support alias when both
+are offered. A separately admitted residue variant with one history
+bank establishes precisely the same capacity inputs for its byte-for-byte
+support alias. Reuse only this capacity evidence; the unqueried
+compact variant is recorded as NOT_ACQUIRED. When equality or the
+history contract cannot be established, query the variant normally.
+The residue variant may independently prove rolling history, so the
+reverse implication is not valid. Cache the canonical wire for the
+same request and certificate instead of serializing it per layout.
+
+Matched real host-plan ABBA at one synthetic rank: 17 -> 13 native
+queries, seconds 14.1156/9.9414 -> 10.9533/8.8609, identical selected
+capacity 30350635. Both 1/2/3/5 inventory runs selected the same CRT
+capacity as above; no actual baseline receipt was fabricated. 170
+Python tests again passed. These measurements cover preparation and
+host comparison only.

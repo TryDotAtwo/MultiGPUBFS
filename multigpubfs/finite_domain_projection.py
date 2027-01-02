@@ -22,11 +22,11 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
            for graph,chart in charts):raise ValueError("FINITE_DOMAIN_PORTFOLIO_BINDING")
     lower=max(chart.lower_bound for _,chart in charts)
     if not 0<lower<=upper:raise ValueError("FINITE_DOMAIN_PORTFOLIO_BOUNDS")
-    attempts=[];unavailable=[]
+    attempts=[];unavailable=[];equivalent=[]
     def done(status,reason,**extra):
         return dict(status=status,reason=reason,baseline=prior,candidate=new,portfolio=attempts,
                     bounded_box_states=upper if upper<1<<64 else None,reachable_lower_bound=lower,
-                    unavailable_baseline=unavailable,
+                    unavailable_baseline=unavailable,equivalent_baseline=equivalent,
                     seconds=monotonic()-start,**extra)
     if not bounded_hash_available(capabilities,env) or (world>1 and capabilities.get("segmented_packet_transport_v1") is not True):
         return done("RETAINED_BASELINE","FINITE_DOMAIN_HASH_ABI_UNAVAILABLE")
@@ -97,52 +97,57 @@ def compare_finite_domain_portfolio(baseline,charts,inventory,capabilities,env,d
     baseline_arms,baseline_diag=arms(baseline)
     if any(v.get("status")=="ANALYSIS_UNVERIFIED" for v in baseline_diag.values()):
         return done("UNVERIFIED","FINITE_DOMAIN_BASELINE_PACKED_UNVERIFIED")
-    admitted=[];missing=[]
-    for arm in baseline_arms[1:]:
+    from .rooted_sparse_packed import residue_support_wire
+    from .affine_packed import native_program_geometry,PACKED_SHARED_OUTPUT_ABI
+    shared=capabilities.get(PACKED_SHARED_OUTPUT_ABI) is True
+    aliases=[];cached_wires={}
+    def alias(arm):
+        if arm.recipe.adapter!="matrix-rooted-sparse" or not aliases:return None
+        proof=arm.recipe.certificate;wire=bytes.fromhex(proof["rooted_program"])
+        geometry=native_program_geometry(proof,shared_output=shared,
+            reduced=arm.recipe.reduced,allow_sparse_rows=arm.recipe.sparse_rows)
+        for other,evidence,op,ow in aliases:
+            if (arm.recipe.reduced==other.recipe.reduced and arm.recipe.sparse_rows==other.recipe.sparse_rows
+                    and arm.memory.backend==other.memory.backend and arm.memory.strategy==other.memory.strategy
+                    and arm.memory.launch_options==other.memory.launch_options and arm.preset==other.preset
+                    and all(proof[k]==op[k] for k in ("prime","key_bytes","rank_digits","original_elements",
+                        "original_generators","source_graph_digest")) and wire==ow
+                    and all(v["generator_bytes"]==geometry["native_generator_bytes"]
+                            for v in evidence["geometry"]["ranks"])):
+                return other.recipe.candidate
+        return None
+    # A residue receipt may establish one-bank geometry for its exact
+    # compact support alias, but not vice versa: residue can independently
+    # justify rolling history. Acquire that richer evidence first when
+    # both representations are offered. No duplicate native query is
+    # needed once full program, planner inputs and history agree.
+    candidates=baseline_arms[1:]
+    has_compact=any(a.recipe.adapter=="matrix-rooted-sparse" for a in candidates)
+    if has_compact:
+        candidates=sorted(candidates,key=lambda a:a.recipe.adapter!="matrix-residue")
+    for arm in candidates:
+        match=alias(arm)
+        if deadline is not None and monotonic()>=deadline:
+            return done("UNVERIFIED","FINITE_DOMAIN_BASELINE_NATIVE_UNVERIFIED",admission_diagnostic="CALLER_DEADLINE")
+        if match is not None:
+            equivalent.append(dict(candidate=arm.recipe.candidate,
+                reason="EXACT_ONE_BANK_DEVICE_PROGRAM_EQUIVALENCE",
+                equivalent_admitted_device_program=match,admission="NOT_ACQUIRED"))
+            continue
         evidence=examine(baseline,arm,prior)
         if evidence is None:
-            # Legacy unknown host headroom can refuse to construct a
-            # compact receipt despite a separately admitted, identical
-            # device program. Keep the failure explicit; resolve only
-            # against an exact alias, never infer the failed receipt.
-            if (last_error=="AFFINE_PACKED_PROGRAM_HOST_MEMORY_UNVERIFIED"
-                    and arm.recipe.adapter=="matrix-rooted-sparse"):
-                missing.append(arm)
-                continue
+            unavailable.append(dict(candidate=arm.recipe.candidate,reason=last_error))
             return done("UNVERIFIED","FINITE_DOMAIN_BASELINE_NATIVE_UNVERIFIED",
                         admission_diagnostic=last_error)
-        admitted.append((arm,evidence))
         if all(v["capacity"]>=upper for v in evidence["geometry"]["ranks"]):
             return done("RETAINED_BASELINE","FINITE_DOMAIN_BASELINE_ADMITS_ENTIRE_PROVED_BOX")
-    if missing:
-        from .rooted_sparse_packed import residue_support_wire
-        from .affine_packed import native_program_geometry,PACKED_SHARED_OUTPUT_ABI
-        aliases=[]
-        for arm,evidence in admitted:
-            if (arm.recipe.adapter!="matrix-residue"
-                    or any(v["history_layers"]!=1 for v in evidence["geometry"]["ranks"])):continue
-            proof=arm.recipe.certificate
-            wire=residue_support_wire(proof,deadline)
+        if (has_compact and arm.recipe.adapter=="matrix-residue"
+                and all(v["history_layers"]==1 for v in evidence["geometry"]["ranks"])):
+            key=arm.recipe.certificate_json
+            if key not in cached_wires:
+                proof=arm.recipe.certificate;cached_wires[key]=(proof,residue_support_wire(proof,deadline))
+            proof,wire=cached_wires[key]
             if wire is not None:aliases.append((arm,evidence,proof,wire))
-        shared=capabilities.get(PACKED_SHARED_OUTPUT_ABI) is True
-        for arm in missing:
-            proof=arm.recipe.certificate;wire=bytes.fromhex(proof["rooted_program"])
-            geometry=native_program_geometry(proof,shared_output=shared,
-                reduced=arm.recipe.reduced,allow_sparse_rows=arm.recipe.sparse_rows)
-            match=None
-            for other,evidence,op,ow in aliases:
-                if (arm.recipe.reduced==other.recipe.reduced and arm.recipe.sparse_rows==other.recipe.sparse_rows
-                        and arm.memory.backend==other.memory.backend and arm.memory.strategy==other.memory.strategy
-                        and arm.memory.launch_options==other.memory.launch_options and arm.preset==other.preset
-                        and all(proof[k]==op[k] for k in ("prime","key_bytes","rank_digits","original_elements",
-                            "original_generators","source_graph_digest")) and wire==ow
-                        and all(v["generator_bytes"]==geometry["native_generator_bytes"]
-                                for v in evidence["geometry"]["ranks"])):
-                    match=other.recipe.candidate;break
-            unavailable.append(dict(candidate=arm.recipe.candidate,reason="AFFINE_PACKED_PROGRAM_HOST_MEMORY_UNVERIFIED",
-                equivalent_admitted_device_program=match))
-            if match is None:return done("UNVERIFIED","FINITE_DOMAIN_BASELINE_NATIVE_UNVERIFIED",
-                        admission_diagnostic="NO_VERIFIED_EQUIVALENT_DEVICE_PROGRAM")
     # A smaller layout is an offer. Require one actual candidate to beat
     # every admitted comparable baseline on worst-rank capacity, no claims
     # about uniform ownership, graph orbit equality to the box or speed.

@@ -27,4 +27,6 @@ with affine_semantic_scope():
         def summarize(entries):
             return [(x["candidate"],[(v["elements"],v["capacity"],v["device_bytes"],v["generator_bytes"]) for v in x["geometry"]["ranks"]]) for x in entries]
         print(world,result["status"],result["reason"],result.get("selected_chart_mode"),result.get("selected"),result["seconds"],"old",summarize(result["baseline"]),"new",summarize(result["candidate"]),flush=True)
-        print("aliases",result["unavailable_baseline"],"portfolio",[(x["mode"],x["status"]) for x in result["portfolio"]],flush=True)
+        print("aliases",result["equivalent_baseline"],"portfolio",[(x["mode"],x["status"]) for x in result["portfolio"]],flush=True)
+        assert result["status"]=="CANDIDATE" and result["selected_chart_mode"]=="primary-crt"
+        assert len(result["equivalent_baseline"])==4 and not result["unavailable_baseline"]
