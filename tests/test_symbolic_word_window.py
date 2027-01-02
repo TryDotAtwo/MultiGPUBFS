@@ -124,3 +124,23 @@ def test_irreversible_weighted_window_actual_exact_counts():
     longer=(b*(3+(b-1))*factorial(n+1)//6 + (n-b)*b*factorial(n+1)//6)
     assert p.facts["commuting_window_lengths"]==[{"length":n,"count":shortest},{"length":n+2,"count":longer}]
     print("irreversible symbolic window",p.exact_count,p.facts)
+
+
+def test_backward_support_fixed_point_and_nearest_fallback(monkeypatch):
+    from multigpubfs.symbolic_word_window import _backward_single
+    rows,moves=_nonabelian(14);labels=tuple(range(len(moves)));aliases=tuple((g,) for g in labels)
+    root=(0,)*len(rows);t=root
+    for m in moves:t=tuple(a[x] for a,x in zip(m,t))
+    # Simulate an optional forward lease refusal without claiming that
+    # the actual graph would necessarily refuse that proposal.
+    monkeypatch.setattr("multigpubfs.symbolic_joined_layers.symbolic_nearest",lambda *a:None)
+    p=compile_symbolic_word_window(rows,moves,labels,aliases,(),[(0,t,t)],{},2,ProofStorage(None))
+    assert p is not None and p.proof.witness[0]==len(rows)
+    assert p.proof.facts["commuting_path_method"]=="symbolic_backward_weighted_nearest"
+    assert p.exact_count==sum(_aggregated_counts(len(rows),len(rows)+2).values())
+    # Actual finite support fixed point with no target at root.
+    rows=[((0,),(1,))]*2;moves=(((1,0),(1,0)),)
+    w=_Weights(rows,moves,ProofStorage(None),1,retain_support=True)
+    w.setup=w.limit=float("inf")
+    roots=[w.indicator([(0,1)])]
+    assert _backward_single(w,roots,moves,((0,),),(0,1),ProofStorage(None)) is None

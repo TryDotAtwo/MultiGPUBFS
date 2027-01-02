@@ -14,11 +14,13 @@ ZERO=(0,0);ONE=(1,1)
 
 
 class _Weights:
-    def __init__(self,rows,moves,storage,target_count):
+    def __init__(self,rows,moves,storage,target_count,*,retain_support=False):
         self.rows=rows;self.moves=moves;self.storage=storage
         self.check=storage.check;self.width=len(rows)
         if 2*self.width>=getrecursionlimit():raise ProofUnavailable("SYMBOLIC_WEIGHT_DIMENSION")
         self.nodes=[None,None];self.support=[0,1];self.intern={}
+        self.snodes=[None,None];self.scounts=[0,1];self.sindex={}
+        self.sids=[0,1];self.sunions={}
         self.sum_cache={};self.pull_cache={};self.volume_cache={}
         self.actions=[None];self.bijective=[True];self.action_index={};self.label_actions=[]
         self.work=0;self.direct=0
@@ -43,10 +45,40 @@ class _Weights:
                     self.bijective.append(self.bijective[suffix] and all(len(x)==1 for x in fibers))
                 suffix=j
             self.label_actions.append(suffix)
+        self.use_support=retain_support or not all(self.bijective[a] for a in self.label_actions)
 
     def add(self,n=1):
         self.work+=n
         if self.work>self.limit:raise ProofUnavailable("SYMBOLIC_WEIGHT_WORK_LEASE")
+
+    def snode(self,level,edges):
+        edges=tuple((v,u) for v,u in edges if u)
+        if not edges:return 0
+        key=level,edges
+        j=self.sindex.get(key)
+        if j is None:
+            self.add(len(edges));j=len(self.snodes)
+            count=sum(self.scounts[u] for _,u in edges)
+            self.storage.retain(getsizeof(key)+getsizeof(edges)+sum(map(getsizeof,edges))
+                                +getsizeof(count)+5*self.storage.pointer)
+            self.snodes.append(key);self.scounts.append(count);self.sindex[key]=j
+        return j
+
+    def sunion(self,a,b):
+        if not a or a==b:return b
+        if not b:return a
+        key=(a,b) if a<b else (b,a)
+        old=self.sunions.get(key)
+        if old is not None:return old
+        self.check();self.add()
+        level,A=self.snodes[a];other,B=self.snodes[b]
+        if level!=other:raise RuntimeError("SYMBOLIC_SUPPORT_LEVEL")
+        by=dict(A)
+        for v,u in B:
+            self.check();self.add();by[v]=self.sunion(by.get(v,0),u)
+        j=self.snode(level,sorted(by.items()))
+        self.storage.retain(getsizeof(key)+3*self.storage.pointer);self.sunions[key]=j
+        return j
 
     def node(self,level,edges):
         check=self.check;check()
@@ -60,6 +92,10 @@ class _Weights:
             j=len(self.nodes);count=sum(self.support[u] for _,_,u in key[1])
             self.storage.retain(getsizeof(key)+getsizeof(key[1])+sum(
                 getsizeof(e)+getsizeof(e[1]) for e in key[1])+getsizeof(count)+5*self.storage.pointer)
+            if self.use_support:
+                sid=self.snode(level,((v,self.sids[u]) for v,_,u in key[1]))
+                if self.scounts[sid]!=count:raise RuntimeError("SYMBOLIC_SUPPORT_COUNT")
+                self.sids.append(sid)
             self.intern[key]=j;self.nodes.append(key);self.support.append(count)
         return scale,j
 
@@ -109,18 +145,22 @@ class _Weights:
         return scale*ref[0],ref[1]
 
     def volume(self,u,action):
-        """Exact support size of this pullback; weights do not matter."""
-        if u<2:return u
+        """Exact support size; reuse all equal supports across weights."""
         if self.bijective[action]:return self.support[u]
+        return self._volume(self.sids[u],action)
+
+    def _volume(self,u,action):
+        if u<2:return u
+        if self.bijective[action]:return self.scounts[u]
         key=u,action
         old=self.volume_cache.get(key)
         if old is not None:return old
         self.check();self.add();self.volume_calls+=1
-        level,edges=self.nodes[u];fibers,suffix=self.actions[action]
+        level,edges=self.snodes[u];fibers,suffix=self.actions[action]
         n=0
-        for v,_,w in edges:
+        for v,w in edges:
             self.check();self.add()
-            if fibers[v]:n+=len(fibers[v])*self.volume(w,suffix)
+            if fibers[v]:n+=len(fibers[v])*self._volume(w,suffix)
         self.storage.retain(getsizeof(key)+getsizeof(n)+3*self.storage.pointer)
         self.volume_cache[key]=n
         return n
@@ -263,41 +303,93 @@ class SymbolicWordWindow:
                 word.append(label);stack.append(choices(child,left))
 
 
+def _backward_single(w,roots,moves,aliases,target,storage):
+    """Prove single-target minimum or exact absence without forward BFS.
+
+    Support union is the cumulative reverse reachability set. A
+    fixed point before the root appears excludes all later lengths.
+    """
+    check=storage.check
+    root=(0,)*len(w.rows);seen=0
+    while True:
+        check();depth=len(roots)-1;ref=roots[-1]
+        if w.evaluate(ref,root,account=True):
+            return depth
+        joined=w.sunion(seen,w.sids[ref[1]])
+        if joined==seen:return None
+        seen=joined
+        ref=w.step(ref,aliases)
+        storage.retain(storage.pointer+getsizeof(ref)+getsizeof(ref[0]))
+        roots.append(ref);storage.refresh()
+
 def compile_symbolic_word_window(rows,moves,labels,aliases,identity_labels,eligible,facts,extra,storage):
     from .symbolic_joined_layers import symbolic_nearest
     from .commuting_nearest import SymbolicNearest
     from .graph_definition import I64_MAX
     check=storage.check
     try:
-        nearest=symbolic_nearest(rows,moves,labels,eligible,storage)
-        if nearest is None:return None
-        best,info=nearest
-        facts=dict(facts);facts.update(info)
+        targets={}
+        for idx,target,codes in sorted(eligible):
+            check();targets.setdefault(codes,(idx,target))
+        base_moves=tuple(moves);base_aliases=tuple(aliases)
+        if identity_labels:
+            moves=base_moves+(tuple(tuple(range(len(r))) for r in rows),)
+            aliases=base_aliases+(tuple(identity_labels),)
+        facts=dict(facts);roots=None;w=None;info={}
+        # The ordinary forward proof remains preferred: on a paired
+        # reversible control, materializing reverse support unions
+        # made a combined backward-first proposal slower despite
+        # slightly fewer counted operations. Try it only after an
+        # actual forward proof refusal, without guessing a rate.
+        from time import perf_counter
+        started=perf_counter()
+        nearest=symbolic_nearest(rows,base_moves,labels,eligible,storage)
+        if nearest is not None:
+            best,info=nearest;facts.update(info)
+        elif len(targets)==1:
+            facts["symbolic_forward_declined_seconds"]=perf_counter()-started
+            storage.refresh();started=perf_counter()
+            w=_Weights(rows,moves,storage,1,retain_support=True)
+            w.limit+=len(rows)+sum(len(m) for a in moves for m in a);w.setup=w.limit
+            roots=[w.indicator(targets)]
+            codes,(idx,target)=next(iter(targets.items()))
+            minimum=_backward_single(w,roots,moves,aliases,codes,storage)
+            if minimum is None:
+                if w.work>=w.direct:return None
+                proof=SymbolicNearest(None,dict(facts,commuting_path_method="symbolic_backward_support_fixed_point"))
+                return SymbolicWordWindow(proof,None,(),{},(),(),0,{})
+            state=(0,)*len(rows);word=[]
+            for left in range(minimum,0,-1):
+                check()
+                for m,a in zip(moves,aliases):
+                    child=tuple(t[v] for t,v in zip(m,state))
+                    w.add(len(rows))
+                    if w.evaluate(roots[left-1],child,account=True):
+                        state=child;word.append(a[0]);break
+                else:raise RuntimeError("SYMBOLIC_BACKWARD_WITNESS")
+            if state!=codes:raise RuntimeError("SYMBOLIC_BACKWARD_TARGET")
+            best=(minimum,idx,target,tuple(word))
+            facts.update(commuting_path_method="symbolic_backward_weighted_nearest",
+                         symbolic_backward_nearest_seconds=perf_counter()-started)
+        else:return None
         proof=SymbolicNearest(best,facts)
         if best is None:return SymbolicWordWindow(proof,None,(),{},(),(),0,{})
         minimum=best[0];maximum=minimum+extra
         if maximum>I64_MAX:
             return SymbolicWordWindow(proof,None,(),{},(),(),None,{"commuting_window_length_range":False})
-        targets={}
-        for idx,_,codes in sorted(eligible):
-            check();targets.setdefault(codes,idx)
-        if identity_labels:
-            moves=tuple(moves)+(tuple(tuple(range(len(r))) for r in rows),)
-            aliases=tuple(aliases)+(tuple(identity_labels),)
+        targets={codes:idx for codes,(idx,_) in targets.items()}
         storage.fits((maximum+1)*(storage.pointer+storage.tuple_bytes(2)))
-        w=_Weights(rows,moves,storage,len(targets))
-        # The compulsory first target support is a finite explicit
-        # row construction; it also funds one further local pass to
-        # acquire exact pullback volumes, which are accounted.
-        w.limit+=len(targets)*len(rows)+sum(len(m) for a in moves for m in a)
-        w.setup=w.limit
-        roots=[w.indicator(targets)];root=(0,)*len(rows)
+        if roots is None:
+            w=_Weights(rows,moves,storage,len(targets))
+            w.limit+=len(targets)*len(rows)+sum(len(m) for a in moves for m in a)
+            w.setup=w.limit;roots=[w.indicator(targets)]
+        root=(0,)*len(rows)
         hist={}
         progress=ProofProgress(check)
         for depth in range(maximum+1):
             check()
-            if depth:roots.append(w.step(roots[-1],aliases))
-            n=w.evaluate(roots[-1],root,account=True)
+            if depth>=len(roots):roots.append(w.step(roots[-1],aliases))
+            n=w.evaluate(roots[depth],root,account=True)
             if n:
                 if depth<minimum:raise RuntimeError("SYMBOLIC_WORD_NEAREST")
                 hist[depth]=n
@@ -313,10 +405,12 @@ def compile_symbolic_word_window(rows,moves,labels,aliases,identity_labels,eligi
                       symbolic_word_nodes=len(w.nodes)-2,
                       symbolic_word_pulls=w.pulls,symbolic_word_sums=w.sums,
                       symbolic_word_volume_calls=w.volume_calls,
+                      symbolic_word_support_nodes=len(w.snodes)-2,
                       symbolic_word_explicit_reverse_geometry=w.direct)
         # Immutable queries only need weighted nodes and root functions.
         w.intern.clear();w.sum_cache.clear();w.pull_cache.clear();w.volume_cache.clear()
         w.actions.clear();w.bijective.clear();w.action_index.clear();w.label_actions.clear();w.moves=()
+        w.snodes.clear();w.scounts.clear();w.sindex.clear();w.sids.clear();w.sunions.clear()
         storage.refresh()
         if w.work+len(w.nodes)-2<w.direct:
             w.limit=w.direct-1;w.add(len(w.nodes)-2)
