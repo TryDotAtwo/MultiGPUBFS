@@ -1722,11 +1722,37 @@ pub fn graded_permutation_compact_push_metadata_bytes() -> u32 {
     0
 }
 
+pub fn graded_permutation_compact_cost_width() -> u32 {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_permutation_compact_cost_v1\0".as_ptr().cast()) };
+        let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_permutation_traverse_compact_cost_v1\0".as_ptr().cast()) };
+        if marker.is_null()||traverse.is_null(){return 0;}
+        let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
+        unsafe{size()}
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    0
+}
+
 pub fn lifted_tuple_grade_compact_push_metadata_bytes() -> u32 {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
         let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_lifted_tuple_grade_compact_push_v1\0".as_ptr().cast()) };
         let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_lifted_tuple_grade_traverse_compact_push_v1\0".as_ptr().cast()) };
+        if marker.is_null()||traverse.is_null(){return 0;}
+        let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
+        unsafe{size()}
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    0
+}
+
+pub fn lifted_tuple_grade_compact_cost_width() -> u32 {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_lifted_tuple_grade_compact_cost_v1\0".as_ptr().cast()) };
+        let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_lifted_tuple_grade_traverse_compact_cost_v1\0".as_ptr().cast()) };
         if marker.is_null()||traverse.is_null(){return 0;}
         let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
         unsafe{size()}
@@ -1753,6 +1779,19 @@ pub fn graded_affine_compact_push_metadata_bytes() -> u32 {
     {
         let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_affine_compact_push_v1\0".as_ptr().cast()) };
         let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_affine_traverse_compact_push_v1\0".as_ptr().cast()) };
+        if marker.is_null()||traverse.is_null(){return 0;}
+        let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
+        unsafe{size()}
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    0
+}
+
+pub fn graded_affine_compact_cost_width() -> u32 {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let marker = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_affine_compact_cost_v1\0".as_ptr().cast()) };
+        let traverse = unsafe { libc::dlsym(libc::RTLD_DEFAULT,b"mgbfs_graded_affine_traverse_compact_cost_v1\0".as_ptr().cast()) };
         if marker.is_null()||traverse.is_null(){return 0;}
         let size:unsafe extern "C" fn()->u32=unsafe{std::mem::transmute(marker)};
         unsafe{size()}

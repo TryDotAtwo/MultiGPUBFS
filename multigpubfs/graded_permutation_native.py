@@ -217,6 +217,19 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         graded_types.extend([ct.POINTER(u32),u64,u32,u32,u64,u64])
         graded_args.extend([(u32*len(fwd))(*fwd),len(fwd),request["lifted_forward_states"],
                             request["lifted_forward_edges"],request["lifted_pair_work"],request["lifted_pair_nodes"]])
+    graded_costs=None
+    if compact_rows is not None and graded_native:
+        cost_marker=getattr(library,prefix+"_compact_cost_v1",None)
+        cost_function=getattr(library,prefix+"_traverse_compact_cost_v1",None)
+        if __package__:
+            from .graded_layer_cost import FIELDS as graded_cost_fields
+        else:
+            from graded_layer_cost import FIELDS as graded_cost_fields
+        if cost_marker is not None and cost_function is not None and cost_marker()==len(graded_cost_fields):
+            try:graded_costs=(u64*((len(layers)+1)*len(graded_cost_fields)))()
+            except (MemoryError,OverflowError):graded_costs=None
+            if graded_costs is not None:
+                function=cost_function;graded_types.append(ct.POINTER(u64));graded_args.append(graded_costs)
     if lifted:
         program=request["lifted_program"];suffix=request["lifted_suffix"];witnesses=request["lifted_witnesses"]
         initial_types=[u32,u32,u32,u32,u32,u32,u64,ct.POINTER(u32),u64,ct.POINTER(u64),u64,
@@ -322,6 +335,16 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             graded_receipt=validate_receipt(request,list(graded_core),list(graded_snapshot),graded_flags.value,
                 list(graded_stats) if graded_native else None,layers[:result.layer_count],commit_modes,
                 result.status,result.states,bounded)
+    graded_phase_rows=None
+    if graded_costs is not None:
+        if __package__:
+            from .graded_layer_cost import validate_phase_rows,FIELDS
+        else:
+            from graded_layer_cost import validate_phase_rows,FIELDS
+        terminal=bool(graded_stats[7])
+        graded_phase_rows=validate_phase_rows(
+            graded_costs[:(result.layer_count+terminal)*len(FIELDS)],layers[:result.layer_count],
+            commits[:result.layer_count],commit_modes,request,graded_receipt,result.wall_ns,terminal_capacity)
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
                 ternary_dihedral_local_generators=actual_local.value if dihedral else None,
@@ -332,5 +355,5 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 # Direct peer loads are not counted as explicit sends.
                 peer_bytes=None,layer_committed_seconds=commit_seconds,
                 layer_commit_clock="NATIVE_STEADY_INCLUDING_PRIOR_ID_EXTRACTION" if timed else None,
-                layer_commit_modes=commit_modes,ternary_layer_phase_costs=phase_rows,graded_plane_push=graded_receipt,
+                layer_commit_modes=commit_modes,ternary_layer_phase_costs=phase_rows,graded_plane_push=graded_receipt,graded_layer_phase_costs=graded_phase_rows,
                 low_bit_scan_budget=clock_receipt)

@@ -2057,6 +2057,12 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         if stats is not None:
             report["graded_plane_push"].update(dict(zip(("zero_old_push_layers","snapshot_push_layers","pull_layers",
                 "push_edges","pull_neutral","copied_old_words","source_scan_words","empty_terminal_mode"),stats)))
+    if native_result.get("graded_layer_phase_costs") is not None:
+        phase_rows=native_result["graded_layer_phase_costs"];graded=native_result.get("graded_plane_push")
+        if committed is None or graded is None or len(phase_rows)!=len(sizes)-1+bool(graded.get("empty_terminal_mode")):
+            raise RuntimeError("GRADED_PHASE_COST_SCOPE")
+        report["graded_layer_phase_costs"]=phase_rows
+        report["graded_phase_cost_scope"]="COMPLETE_EXPANSIONS_ACTUAL_HOST_STEADY_CLOCK"
     if native_result.get("ternary_layer_phase_costs") is not None:
         phase_costs=native_result["ternary_layer_phase_costs"]
         if committed is None or not request.get("ternary_permutation") or len(phase_costs)!=len(sizes)-1:

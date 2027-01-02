@@ -1,0 +1,98 @@
+import pytest
+from multigpubfs.graded_layer_cost import FIELDS,validate_phase_rows
+from multigpubfs.graded_plane_push import validate_compact_receipt
+
+
+def _row(**kw):
+    r=dict.fromkeys(FIELDS,0);r.update(kw);return r
+
+
+def _fixture():
+    # Synthetic timing evidence for the arithmetic verifier only.
+    # No GPU measurement is claimed.
+    req=dict(owner_word_ends=[32],rank_domain=2000,n=3,
+             rotation_moves=[[1,0,2],[0,2,1]],graded_push_core=[0],
+             graded_push_snapshot=[128],graded_push_auxiliary=[128])
+    sizes=[1,10,600,20,300];modes=[0,2,2,1,1];commits=[0,1000,12000,13000,14000]
+    owners=[[0,0,0,1],[2,0,1,10],[3,1,10,600],[1,10,600,20],[1,600,20,300]]
+    receipt=validate_compact_receipt(req,[0],[128],1,[x for row in owners for x in row],
+                                    sizes,modes,3,sum(sizes),False,0)
+    rows=[
+        _row(total_ns=500,push_ns=300,old=0,current=1,following=10,mode=2,kind=2,
+             source_scan_words=32,push_edges=2),
+        _row(total_ns=10000,push_ns=8000,prepare_ns=1000,old=1,current=10,following=600,mode=2,kind=3,
+             copied_old_words=32,source_scan_words=32,push_edges=20),
+        _row(total_ns=100,pull_ns=80,old=10,current=600,following=20,mode=1,pull_words=32,pull_neutral=990),
+        _row(total_ns=100,pull_ns=80,old=600,current=20,following=300,mode=1,pull_words=32,pull_neutral=400,
+             decision=1,push_lo=10000,push_hi=20000,pull_lo=20,pull_hi=100),
+    ]
+    flat=[0]*len(FIELDS)+[row[k] for row in rows for k in FIELDS]
+    return req,sizes,commits,modes,receipt,rows,flat
+
+
+def test_same_invocation_scaled_envelope_can_choose_pull():
+    req,layers,commits,modes,receipt,rows,flat=_fixture()
+    assert validate_phase_rows(flat,layers,commits,modes,req,receipt,15000,1)==rows
+
+
+@pytest.mark.parametrize("key,value",[("total_ns",1001),("pull_ns",200),("old",599),("following",301),
+    ("pull_neutral",399),("source_scan_words",1),("push_lo",9999),("decision",0),
+    ("prepare_mask_lo",1),("kind",2),("snapshot_payload_bytes",1),("prepare_failed",2)])
+def test_receipt_rejects_false_phase_work_or_prediction(key,value):
+    req,layers,commits,modes,receipt,rows,flat=_fixture()
+    flat[-len(FIELDS)+FIELDS.index(key)]=value
+    with pytest.raises(RuntimeError,match="GRADED_PHASE_COST_RECEIPT"):
+        validate_phase_rows(flat,layers,commits,modes,req,receipt,15000,1)
+
+
+def test_real_owner_geometry_includes_snapshots_and_mixed_phases():
+    req=dict(owner_word_ends=[32,64],rank_domain=4096,n=3,
+        rotation_moves=[[1,0,2],[0,2,1]],graded_push_core=[64,64],
+        graded_push_snapshot=[0,0],graded_push_auxiliary=[24,0])
+    layers=[1,10,20,10];modes=[0,2,6,3];commits=[0,1000,2000,3000]
+    # At layer2 the root old member lives on owner0: EF compression
+    # hits exactly one old state, owner1 has zero old. Layer3 old target
+    # memberships on both ranks; owner0 candidate refuses compression.
+    # Use separate valid fixture just for mixed zero-old/full owner work.
+    req["graded_push_auxiliary"]=[128,0]
+    rows=[[[0,0,0,1],[0,0,0,0]],
+          [[2,0,1,5],[2,0,0,5]],
+          [[3,1,5,10],[2,0,5,10]],
+          [[3,5,10,5],[1,5,10,5]]]
+    modes=[0,2,2,3]
+    receipt=validate_compact_receipt(req,[64,64],[128,0],1,
+        [x for layer in rows for rank in layer for x in rank],layers,modes,3,sum(layers),False,0)
+    phase=[
+        _row(total_ns=100,push_ns=40,old=0,current=1,following=10,mode=2,source_scan_words=32,push_edges=2),
+        _row(total_ns=100,push_ns=40,old=1,current=10,following=20,mode=2,source_scan_words=64,push_edges=20,copied_old_words=32),
+        _row(total_ns=100,push_ns=30,pull_ns=40,old=10,current=20,following=10,mode=3,source_scan_words=64,push_edges=40,
+             copied_old_words=32,pull_words=32,pull_neutral=1019)]
+    flat=[0]*len(FIELDS)+[row[k] for row in phase for k in FIELDS]
+    assert validate_phase_rows(flat,layers,commits,modes,req,receipt,4000,1)==phase
+
+
+def test_completed_but_discarded_snapshot_cost_is_not_erased():
+    from multigpubfs.graded_plane_push import compact_geometry_bytes
+    req=dict(owner_word_ends=[64,128],rank_domain=8192,n=3,
+        rotation_moves=[[1,0,2],[0,2,1]],graded_push_core=[64,64],
+        graded_push_snapshot=[0,0],graded_push_auxiliary=[64,64])
+    layers=[1,10,20,10];modes=[0,2,6,1];commits=[0,1000,2000,3000]
+    owners=[[[0,0,0,1],[0,0,0,0]],
+            [[2,0,1,5],[2,0,0,5]],
+            [[4,1,5,10],[2,0,5,10]],
+            [[1,5,10,5],[1,5,10,5]]]
+    receipt=validate_compact_receipt(req,[64,64],[64,64],1,
+      [x for layer in owners for rank in layer for x in rank],layers,modes,3,sum(layers),False,0)
+    rows=[
+      _row(total_ns=100,push_ns=40,old=0,current=1,following=10,mode=2,source_scan_words=64,push_edges=2),
+      _row(total_ns=200,prepare_ns=60,push_ns=40,clear_ns=40,old=1,current=10,following=20,mode=6,
+           source_scan_words=128,push_edges=20,prepare_mask_lo=1,prepare_words=128,
+           snapshot_payload_bytes=compact_geometry_bytes(2048,1),clear_old=1),
+      _row(total_ns=200,prepare_ns=90,pull_ns=80,old=10,current=20,following=10,mode=1,
+           pull_words=128,pull_neutral=4086,prepare_mask_lo=1,prepare_words=128,
+           snapshot_payload_bytes=compact_geometry_bytes(2048,5),prepare_failed=1)]
+    flat=[0]*len(FIELDS)+[row[k] for row in rows for k in FIELDS]
+    assert validate_phase_rows(flat,layers,commits,modes,req,receipt,4000,1)==rows
+    flat[-len(FIELDS)+FIELDS.index("prepare_failed")]=0
+    with pytest.raises(RuntimeError,match="GRADED_PHASE_COST_RECEIPT"):
+        validate_phase_rows(flat,layers,commits,modes,req,receipt,4000,1)

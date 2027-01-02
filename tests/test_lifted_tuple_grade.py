@@ -380,6 +380,20 @@ def test_lifted_forward_owner_receipt_and_older_abi_fallback():
     assert out["graded_plane_push"]["core_admitted"] and out["layer_commit_modes"][1]==2
     assert out["graded_plane_push"]["compact_statistics"]["push_edges"]==2
     assert _topspin._observed_allocation(req,out,1)["scratch_bytes_by_rank"]==[req["graded_push_core"][0]+4]
+    from multigpubfs.graded_layer_cost import FIELDS
+    def with_cost(*a):
+        hybrid(*a[:-1]);flat=a[-1]
+        for i in range(1,n):
+            p=sizes[i-3] if i>=3 else 0;f=sizes[i-1];m=2 if i==1 else 1
+            r=dict.fromkeys(FIELDS,0);r.update(old=p,current=f,following=sizes[i],mode=m,kind=2 if i==1 else 0)
+            if m==2:r.update(source_scan_words=1,push_edges=2*f)
+            else:r.update(pull_words=1,pull_neutral=4-p)
+            flat[i*len(FIELDS):(i+1)*len(FIELDS)]=[r[k] for k in FIELDS]
+        return 0
+    lib.mgbfs_lifted_tuple_grade_compact_cost_v1=lambda:len(FIELDS)
+    lib.mgbfs_lifted_tuple_grade_traverse_compact_cost_v1=with_cost
+    out=native_call(req,lib,_topspin._Result,_topspin._Cancel,8,16)
+    assert out["graded_layer_phase_costs"][0]["push_edges"]==2
     lib.mgbfs_lifted_tuple_grade_compact_push_v1=lambda:31
     out=native_call(req,lib,_topspin._Result,_topspin._Cancel,8,16)
     assert not out["graded_plane_push"]["core_admitted"] and out["layer_commit_modes"][1]==1

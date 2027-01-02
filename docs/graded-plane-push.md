@@ -151,3 +151,7 @@ actual native marker and CLI metadata size are checked, along with
 old ABI fallback, state restoration, ordinary recovery, poisoned
 owner/grade receipts and exact CPU semantics. No physical device
 performance test is asserted.
+
+The optional [observed graded expansion cost receipt](graded-layer-cost.md)
+records complete phase costs and admits a conditional same-run pull
+override when compatible actual observations justify it.
