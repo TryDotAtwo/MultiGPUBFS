@@ -1128,7 +1128,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
         return deadline, {"_selection_timed_out": True}, None
     deferred_clock = []
     fitting_probe=None;normal_probe=None;matrix_hull=None;matrix_probed=False;normal_attempted=False
-    if graph.action_kind=="matrix" and mode=="nearest" and targets:
+    if graph.action_kind=="matrix" and mode in ("nearest","window") and targets:
         def normal_probe(check):
             nonlocal matrix_hull,matrix_probed,normal_attempted
             from .binary_matrix_hull import compile_binary_matrix_hull
@@ -1140,7 +1140,13 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
             macro_bound=single_matrix_shared_bound(matrix_hull,check)
             if macro_bound is None:return None
             normal_attempted=True
-            witness=compile_binary_normal_nearest(matrix_hull,_active_path_targets(graph,targets,direction),check)
+            indexed=_active_path_targets(graph,targets,direction)
+            if mode=="nearest":
+                witness=compile_binary_normal_nearest(matrix_hull,indexed,check)
+            else:
+                from .binary_affine_normal_window import compile_binary_normal_window
+                witness=compile_binary_normal_window(matrix_hull,indexed,operator.index(extra_steps),check,
+                                                     output_bounded=output_bounded)
             if witness is not None:
                 witness.facts["normal_form_shared_macro_upper"]=macro_bound
                 witness.facts["binary_matrix_hull"]=matrix_hull.evidence()
@@ -1194,8 +1200,13 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                     extra=None if mode=="nearest" else operator.index(extra_steps),
                     require_hidden=False,output_bounded=output_bounded)
             if witness is None and matrix_hull is not None and not normal_attempted:
-                from .binary_affine_normal_nearest import compile_binary_normal_nearest
-                witness=compile_binary_normal_nearest(matrix_hull,indexed,checked)
+                if mode=="nearest":
+                    from .binary_affine_normal_nearest import compile_binary_normal_nearest
+                    witness=compile_binary_normal_nearest(matrix_hull,indexed,checked)
+                else:
+                    from .binary_affine_normal_window import compile_binary_normal_window
+                    witness=compile_binary_normal_window(matrix_hull,indexed,operator.index(extra_steps),checked,
+                                                         output_bounded=output_bounded)
                 if witness is not None:witness.facts["binary_matrix_hull"]=matrix_hull.evidence()
             if witness is not None:
                 options={"_analytic_product":witness}
@@ -1455,17 +1466,19 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
     counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
                      "analytic_rectangular_word_window","analytic_component_quotient_window","analytic_symbolic_product_window",
                      "analytic_reversible_tuple_stabilizer_window")
+    optional_counted_windows=("analytic_fitting_shared_window","analytic_binary_affine_normal_window")
     if product.backend in ("analytic_marker_window", "analytic_reversal_window",
-                           "analytic_fitting_shared_window",*counted_windows):
+                           *optional_counted_windows,*counted_windows):
         proof = product.proof
         witness=proof.nearest(targets, check)
         if witness is None:
+            if product.backend=="analytic_binary_affine_normal_window":report.update(product.evidence())
             report.update(proof.evidence(),status="UNREACHABLE",distance_backend=proof.backend)
-            if product.backend in counted_windows or product.backend=="analytic_fitting_shared_window":
+            if product.backend in (*counted_windows,*optional_counted_windows):
                 report["exact_window_word_count"]=0
             return
         distance, _, _, _ = witness
-        if product.backend in (*counted_windows,"analytic_fitting_shared_window"):
+        if product.backend in (*counted_windows,*optional_counted_windows):
             report.update(product.evidence())
         report.update(proof.evidence(), projected_word_count=product.count,
                       distance_backend=proof.backend)
@@ -1475,12 +1488,12 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
         ids = {target: index for index, target in targets}
         exact_lengths=({row["length"]:row["count"] for row in product.facts["commuting_window_lengths"]}
                        if (product.backend in counted_windows or
-                           product.backend=="analytic_fitting_shared_window" and product.exact_count is not None)
+                           product.backend in optional_counted_windows and product.exact_count is not None)
                        else None)
         for length in range(distance, report["max_length"] + 1):
             check()
             emitted=0
-            if (product.backend=="analytic_fitting_shared_window" and exact_lengths is not None
+            if (product.backend in optional_counted_windows and exact_lengths is not None
                     and not exact_lengths.get(length)):
                 report["completed_through_length"]=length
                 continue

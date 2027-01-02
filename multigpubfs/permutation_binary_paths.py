@@ -1,5 +1,6 @@
 """Replay exact compact path proofs on the original permutation labels."""
 from dataclasses import dataclass
+from operator import index
 
 
 def _receipt(chart,backend):
@@ -87,11 +88,14 @@ def compile_binary_hull_path(chart,targets,mode,max_seconds,started,*,extra_step
         return {"_domain_exclusion":dict(method="CERTIFIED_BINARY_PERMUTATION_HULL",
             binary_permutation_hull=_receipt(chart,"none"),excluded_target_indices=excluded)}
     priority=None
-    if mode=="nearest" and source_graph is not None and check is not None:
+    if mode in ("nearest","window") and source_graph is not None and check is not None:
         from .binary_affine_normal_nearest import compile_binary_normal_nearest,single_shared_word_bound
         priority=single_shared_word_bound(chart,source_graph,check)
         if priority is not None:
-            normal=compile_binary_normal_nearest(chart,targets,check)
+            if mode=="nearest":normal=compile_binary_normal_nearest(chart,targets,check)
+            else:
+                from .binary_affine_normal_window import compile_binary_normal_window
+                normal=compile_binary_normal_window(chart,targets,index(extra_steps),check,output_bounded=output_bounded)
             if normal is not None:
                 normal.facts["normal_form_shared_macro_upper"]=priority
                 normal.facts["binary_permutation_hull"]=_receipt(chart,normal.backend)
@@ -108,8 +112,11 @@ def compile_binary_hull_path(chart,targets,mode,max_seconds,started,*,extra_step
             compact_exclusion=options["_domain_exclusion"],binary_permutation_hull=_receipt(chart,"none"),
             excluded_target_indices=excluded)}
     if options.get("_selection_timed_out"):return options
-    if mode=="nearest" and source_graph is not None and check is not None and priority is None:
-        normal=compile_binary_normal_nearest(chart,targets,check)
+    if mode in ("nearest","window") and source_graph is not None and check is not None and priority is None:
+        if mode=="nearest":normal=compile_binary_normal_nearest(chart,targets,check)
+        else:
+            from .binary_affine_normal_window import compile_binary_normal_window
+            normal=compile_binary_normal_window(chart,targets,index(extra_steps),check,output_bounded=output_bounded)
         if normal is not None:
             normal.facts["binary_permutation_hull"]=_receipt(chart,normal.backend)
             return {"_analytic_product":normal}
