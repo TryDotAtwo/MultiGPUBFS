@@ -132,3 +132,85 @@ def test_public_irreversible_hidden_axes_and_longer_words(tmp_path):
     assert r.report["backend"]=="analytic_component_quotient_window"
     assert r.report["exact_window_word_count"]==a+b
     for w in r.iter_paths():assert _target(g,w["generator_ids"])==target
+
+
+def _overlap_actions(n):
+    from itertools import permutations
+    S=tuple(permutations(range(3)));x=(1,0,2);y=(0,2,1)
+    local=tuple(product(S,range(3)));ids={s:i for i,s in enumerate(local)}
+    def mul(a,b):return tuple(a[j] for j in b)
+    moves=[]
+    for owner in range(n):
+        for g,delta in ((x,1),(y,2)):
+            move=[]
+            for f in range(n):
+                move.append(tuple(ids[(mul(g,a) if f==owner else a,(b+delta)%3)]
+                                  for a,b in local))
+            moves.append(tuple(move))
+    return [tuple((i,) for i in range(len(local)))]*n,tuple(moves)
+
+
+def test_collision_fibers_many_groups_without_cartesian_expansion():
+    n=18;rows,moves=_overlap_actions(n);labels=tuple(range(2*n))
+    groups=tuple((2*i,2*i+1) for i in range(n))
+    root=(0,)*n;target=root
+    for m in moves:target=tuple(t[x] for t,x in zip(m,target))
+    p=recover_targets(rows,moves,labels,groups,(True,)*len(labels),
+                      [(0,target,target)],ProofStorage(None),allow_collisions=True)
+    assert p is not None and p.witness[0]==2*n
+    assert p.facts["commuting_path_method"]=="local_quotient_target_fibers"
+    assert p.facts["quotient_fiber_orbits"]==[18]*n
+    assert p.facts["quotient_fiber_injective_components"]==0
+    assert p.facts["quotient_fiber_peak_partial_states"]==3
+    t=root
+    for g in p.witness[3]:t=tuple(m[x] for m,x in zip(moves[g],t))
+    assert t==target
+    print("collision fibers",3*6**n,"vertices",p.facts)
+    # Independent complete small joint orbit comparison including
+    # physical inconsistency in the common coordinate.
+    rows,moves=_overlap_actions(3);sizes=tuple(map(len,rows));d=_joint(moves,sizes)
+    rng=Random(414);labels=tuple(range(6));groups=((0,1),(2,3),(4,5))
+    for _ in range(20):
+        codes=rng.sample(list(d),3)+[tuple(rng.randrange(k) for k in sizes)]
+        eligible=[(i,t,t) for i,t in enumerate(codes)]
+        p=recover_targets(rows,moves,labels,groups,(True,)*6,eligible,ProofStorage(None),allow_collisions=True)
+        assert p is not None
+        assert p.witness[:3]==min((d[t],i,t) for i,t in enumerate(codes) if t in d)
+
+
+def test_noninvertible_collision_without_cancellation():
+    n=5;rows=[tuple(product(range(2),repeat=2))]*n
+    ids={s:i for i,s in enumerate(rows[0])}
+    moves=tuple(tuple(tuple(ids[(x^(f==g),1)] for x,_ in rows[f])
+                      for f in range(n)) for g in range(n))
+    sizes=tuple(map(len,rows));d=_joint(moves,sizes);labels=tuple(range(n))
+    groups=tuple((i,) for i in labels)
+    # Root-private signature is identical after a positive even word,
+    # but the common reset destroys inverse cancellation.
+    target=(1,)*n
+    p=recover_targets(rows,moves,labels,groups,(False,)*n,
+                      [(0,target,target)],ProofStorage(None),allow_collisions=True)
+    assert p is not None and p.witness[0]==2
+    assert p.facts["quotient_fiber_injective_components"]==0
+    rng=Random(408)
+    for _ in range(10):
+        codes=rng.sample(list(d),3)+[tuple(rng.randrange(k) for k in sizes)]
+        eligible=[(i,t,t) for i,t in enumerate(codes)]
+        p=recover_targets(rows,moves,labels,groups,(False,)*n,eligible,ProofStorage(None),allow_collisions=True)
+        assert p is not None and p.witness[:3]==min((d[t],i,t) for i,t in enumerate(codes) if t in d)
+
+
+def test_public_collision_fibers_many_groups(tmp_path):
+    n=18;rows,moves=_overlap_actions(n);width=len(rows[0])
+    g=GraphDefinition.permutation([[f*width+v for f,m in enumerate(move) for v in m]
+                                   for move in moves],list(range(n*width)))
+    target=_target(g,range(2*n))
+    started=perf_counter()
+    with open_session(gpus=1,output_root=tmp_path) as s:
+        r=s.solve(g,targets=[target])
+    assert r.report["backend"]=="analytic_component_quotient_path"
+    assert r.report["commuting_path_method"]=="local_quotient_target_fibers"
+    assert r.report["d_min"]==2*n
+    assert r.report["quotient_fiber_peak_partial_states"]==3
+    assert _target(g,list(r.iter_paths())[0]["generator_ids"])==target
+    print("public collided signatures",3*6**n,"vertices",perf_counter()-started)

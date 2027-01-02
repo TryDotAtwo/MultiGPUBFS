@@ -245,12 +245,7 @@ class MultiQuotientLayers:
                 selected.append(j);stack.append(choices(len(stack),left))
 
 
-def _recover(rows,moves,groups,storage,work,reversible,*,keep_signatures=False):
-    """Certify complete component orbits and optionally a joint residual.
-
-    Keep signatures until any target decoding completes. Partial
-    extraction requires bijective selected alphabets on actual maps.
-    """
+def _probe_orbits(rows,moves,groups,storage,work):
     check=storage.check
     tables,facts=_quotient_tables(rows,moves,groups,storage,work)
     trials=[];accepted=[]
@@ -259,6 +254,18 @@ def _recover(rows,moves,groups,storage,work,reversible,*,keep_signatures=False):
         orbit=_RecoveredOrbit(rows,moves,group,quotient,storage,work)
         if orbit.run():accepted.append(i)
         trials.append(orbit)
+    return trials,accepted,tables,facts
+
+
+def _recover(rows,moves,groups,storage,work,reversible,*,keep_signatures=False,probed=None):
+    """Certify complete component orbits and optionally a joint residual.
+
+    Keep signatures until any target decoding completes. Partial
+    extraction requires bijective selected alphabets on actual maps.
+    """
+    check=storage.check
+    trials,accepted,tables,facts=(probed if probed is not None else
+                                  _probe_orbits(rows,moves,groups,storage,work))
     if not accepted:return None
     reversible_reads=0
     if len(accepted)!=len(groups):

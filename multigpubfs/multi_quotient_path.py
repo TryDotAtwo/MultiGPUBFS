@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from math import prod
 from sys import getsizeof
-from .multi_quotient_layers import _apply,_recover,_Work
+from .multi_quotient_layers import _apply,_recover,_probe_orbits,_Work
 from .structural_storage import ProofUnavailable
 
 
@@ -14,7 +14,7 @@ class RecoveredTargets:
     facts: dict
 
 
-def recover_targets(rows,moves,labels,groups,reversible,eligible,storage,*,attempt=None):
+def recover_targets(rows,moves,labels,groups,reversible,eligible,storage,*,attempt=None,allow_collisions=False):
     """No layer histogram or ambient Cartesian orbit is required.
 
     The cold proposal uses a local-catalogue geometry lease, plus
@@ -44,7 +44,14 @@ def recover_targets(rows,moves,labels,groups,reversible,eligible,storage,*,attem
         # Caller has already determined exact per-label bijectivity.
         return reversible,0
     try:
-        recovered=_recover(rows,moves,groups,storage,work,rev,keep_signatures=True)
+        probed=None
+        if allow_collisions:
+            probed=_probe_orbits(rows,moves,groups,storage,work)
+            if len(probed[1])!=len(groups):
+                r=_collision_nearest(probed,labels,eligible,storage,work)
+                if r is not None:status="certified"
+                return r
+        recovered=_recover(rows,moves,groups,storage,work,rev,keep_signatures=True,probed=probed)
         if recovered is None:return None
         orbits,selected,_,facts=recovered
         if sum(len(o.states)>1 for o in orbits)<2:return None
@@ -114,6 +121,100 @@ def recover_targets(rows,moves,labels,groups,reversible,eligible,storage,*,attem
             attempt.update(quotient_target_attempt_geometry=work.done,
                            quotient_target_attempt_lease=work.limit,
                            quotient_target_attempt_status=status)
+
+
+
+def _collision_nearest(probed,labels,eligible,storage,work):
+    """Exact target-conditioned min-plus DP for many-to-one signatures.
+
+    A representative's action on a state reached by other components
+    depends only on its root endpoint, by cross commutation. Dedup
+    actual equal partial physical states, not equal quotient codes.
+    """
+    trials,accepted,_,facts=probed
+    check=storage.check
+    if sum(len(o.states)>1 for o in trials)<2 and len(accepted)==len(trials):
+        return None
+    targets=[(idx,t,codes) for idx,t,codes in eligible]
+    if not targets:
+        facts.update(commuting_path_method="local_quotient_target_fibers",quotient_target_decoded=0)
+        return RecoveredTargets(tuple(trials),(),None,facts)
+    # Only retain buckets for the actually requested signatures.
+    target_buckets=[]
+    for o in trials:
+        check()
+        desired={}
+        for _,_,codes in targets:
+            key=o.signature(codes)
+            if key not in desired:
+                storage.retain(getsizeof(key)+getsizeof([])+3*storage.pointer)
+                desired[key]=[]
+        if not o.complete:o.run(signature=False)
+        for j,state in enumerate(o.states):
+            check();v=desired.get(o.signature(state))
+            if v is not None:
+                storage.retain(storage.pointer);v.append(j)
+        target_buckets.append(desired)
+        o.signature_index.clear()
+    best=None;decoded=[];peak=0;transitions=0;replays=0;max_bucket=0;deferred=0
+    for idx,target,codes in targets:
+        check()
+        buckets=[b[o.signature(codes)] for b,o in zip(target_buckets,trials)]
+        if not all(buckets):continue
+        max_bucket=max(max_bucket,max(map(len,buckets)))
+        lower=sum(min(o.distance[j] for j in b) for o,b in zip(trials,buckets))
+        if best is not None and (lower,idx)>=best[:2]:
+            deferred+=1;continue
+        # Smaller actual endpoint sets first. This affects cost only.
+        order=sorted(range(len(trials)),key=lambda i:(len(buckets[i]),i))
+        costs={trials[0].states[0]:0};links=[]
+        for i in order:
+            check();o=trials[i];b=buckets[i]
+            needed=set()
+            for j in b:
+                while j and j not in needed:
+                    check();work.add();storage.retain(3*storage.pointer);needed.add(j);j=o.parents[j][0]
+            needed=sorted(needed)
+            nxt={};back={}
+            for state,d in costs.items():
+                check()
+                images={0:state}
+                storage.fits(len(needed)*(storage.tuple_bytes(o.width)+3*storage.pointer))
+                for j in needed:
+                    check();parent,g=o.parents[j];work.add(o.width)
+                    images[j]=_apply(o.moves[g],images[parent]);replays+=1
+                for j in b:
+                    check();work.add();transitions+=1
+                    child=images[j];c=d+o.distance[j]
+                    if child not in nxt or c<nxt[child]:
+                        if child not in nxt:
+                            storage.retain(getsizeof(child)+storage.tuple_bytes(2)+getsizeof(c)+6*storage.pointer)
+                        nxt[child]=c;back[child]=(state,j)
+            costs=nxt;links.append(back);peak=max(peak,len(costs))
+            storage.refresh()
+        d=costs.get(codes)
+        if d is None:continue
+        ids=[None]*len(trials);state=codes
+        for i,back in zip(reversed(order),reversed(links)):
+            check();state,j=back[state];ids[i]=j
+        if state!=trials[0].states[0]:raise RuntimeError("QUOTIENT_FIBER_ROOT")
+        storage.fits(2*storage.tuple_bytes(d))
+        word=tuple(labels[g] for o,j in zip(trials,ids) for g in o.word(j))
+        if len(word)!=d:raise RuntimeError("QUOTIENT_FIBER_DISTANCE")
+        decoded.append((idx,target,tuple(ids),d))
+        if best is None or (d,idx)<best[:2]:best=(d,idx,target,word)
+    facts.update(commuting_path_method="local_quotient_target_fibers",
+                 quotient_fiber_orbits=[len(o.states) for o in trials],
+                 quotient_fiber_injective_components=len(accepted),
+                 quotient_fiber_peak_partial_states=peak,
+                 quotient_fiber_max_target_bucket=max_bucket,
+                 quotient_fiber_transitions=transitions,
+                 quotient_fiber_replays=replays,
+                 quotient_target_accounted_geometry=work.done,
+                 quotient_fiber_evaluated_reachable_targets=len(decoded),
+                 quotient_fiber_deferred_by_nearest_bound=deferred)
+    for o in trials:o.tables=None
+    return RecoveredTargets(tuple(trials),tuple(decoded),best,facts)
 
 
 def compile_quotient_window(recovered,aliases,identity_labels,extra,facts,storage):

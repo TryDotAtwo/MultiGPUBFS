@@ -427,7 +427,7 @@ def compile_commuting_nearest(graph,targets,check=None):
         groups=schedule[1];rev=schedule[2]
         if len(groups)>2 or (len(groups)==2 and not all(rev)):
             from .multi_quotient_path import recover_targets
-            recovered=recover_targets(rows,moves,labels,groups,rev,eligible,storage,attempt=facts)
+            recovered=recover_targets(rows,moves,labels,groups,rev,eligible,storage,attempt=facts,allow_collisions=True)
             if recovered is not None:
                 facts.update(recovered.facts)
                 return QuotientNearest(recovered.witness,facts)
