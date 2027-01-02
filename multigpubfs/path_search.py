@@ -1499,7 +1499,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
     counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
                      "analytic_rectangular_word_window","analytic_component_quotient_window","analytic_symbolic_product_window",
                      "analytic_reversible_tuple_stabilizer_window")
-    optional_counted_windows=("analytic_fitting_shared_window","analytic_binary_affine_normal_window","analytic_modular_affine_normal_window")
+    optional_counted_windows=("analytic_fitting_shared_window","analytic_binary_affine_normal_window","analytic_modular_affine_normal_window","analytic_regular_abelian_window")
     if product.backend in ("analytic_marker_window", "analytic_reversal_window",
                            *optional_counted_windows,*counted_windows):
         proof = product.proof
@@ -1549,7 +1549,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
             writer.flush()
             report["completed_through_length"] = length
         return
-    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_fitting_shared_path", "analytic_binary_affine_normal_nearest", "analytic_modular_affine_normal_nearest", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path", "analytic_reversible_tuple_stabilizer_path"):
+    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_fitting_shared_path", "analytic_binary_affine_normal_nearest", "analytic_modular_affine_normal_nearest", "analytic_regular_abelian_nearest", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path", "analytic_reversible_tuple_stabilizer_path"):
         report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])

@@ -348,6 +348,17 @@ def compile_commuting_profiles(rows,moves,check,independence=None,*,exact_local_
     from .structural_storage import ProofUnavailable
     started=perf_counter()
     moves=tuple(moves)
+    if exact_local_orbits and len(rows)>1:
+        # With no private single-factor label a direct product of
+        # physical supports may look fully coupled. Actual regular
+        # abelian factors can uncover independent translation *directions*
+        # in another basis, including noncyclic local alphabets.
+        identities=tuple(tuple(range(len(r))) for r in rows)
+        effective=tuple(dict.fromkeys(m for m in moves if m!=identities))
+        if len(effective)>1 and all(sum(a!=b for a,b in zip(m,identities))>1 for m in effective):
+            from .regular_abelian_translation_layers import compile_regular_abelian_translation_layers
+            candidate=compile_regular_abelian_translation_layers(rows,effective,ProofStorage(check))
+            if candidate is not None:return candidate
     try:plan=_compile_commuting_profiles(rows,moves,check,independence,
                                          exact_local_orbits=exact_local_orbits)
     except (ProofUnavailable,MemoryError):

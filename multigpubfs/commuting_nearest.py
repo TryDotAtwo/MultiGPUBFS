@@ -283,7 +283,7 @@ def _target_trie_path(catalogues,eligible,labels,storage):
     return best,transitions,peak,nodes,expansions
 
 
-def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_nearest=False, symbolic_nearest=False):
+def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_nearest=False, symbolic_nearest=False,regular_window_extra=None):
     check=storage.check
     start=tuple(graph.start)
     if graph.action_kind=="matrix":
@@ -313,6 +313,31 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_near
         return None
     active=tuple(tuple(g for g,m in enumerate(moves) if m[f]!=identities[f])
                  for f in range(len(rows)))
+    eligible_memo=None
+    def project_targets():
+        nonlocal eligible_memo
+        if eligible_memo is not None:return eligible_memo
+        index=[]
+        for rr in rows:
+            check();storage.retain(len(rr)*(3*storage.pointer+storage.tuple_bytes(2)))
+            index.append({r:i for i,r in enumerate(rr)})
+        active_positions={p for block in positions for p in block}
+        fixed=tuple(i for i in range(len(start)) if i not in active_positions)
+        eligible=[]
+        for i,target in targets:
+            check()
+            if any(target[p]!=start[p] for p in fixed):continue
+            codes=tuple(table.get(tuple(target[p] for p in block)) for table,block in zip(index,positions))
+            if all(c is not None for c in codes):eligible.append((i,target,codes))
+        eligible_memo=eligible
+        return eligible_memo
+    if symbolic_nearest and len(moves)>1 and all(sum(a!=b for a,b in zip(m,identities))>1 for m in moves):
+        from .regular_abelian_paths import compile_regular_abelian_factor_paths
+        eligible=project_targets()
+        candidate=compile_regular_abelian_factor_paths(rows,moves,labels,aliases,tuple(identity_labels),eligible,
+                                                         storage,extra=regular_window_extra)
+        if candidate is not None:
+            return rows,moves,labels,aliases,tuple(identity_labels),("regular_abelian",candidate),eligible,{}
     cert=alias_independence(moves,storage)
     def usable(cert):
         groups=_commuting_components(cert,check)
@@ -381,21 +406,7 @@ def _prepare_model(graph,targets,storage, *, split_nearest=False, rectangle_near
         elif rectangle_usable():alternative="rectangle"
         elif symbolic_nearest:alternative="symbolic"
         else:return None
-    index=[]
-    for rr in rows:
-        check()
-        storage.retain(len(rr)*(3*storage.pointer+storage.tuple_bytes(2)))
-        index.append({r:i for i,r in enumerate(rr)})
-    active_positions={p for block in positions for p in block}
-    fixed=tuple(i for i in range(len(start)) if i not in active_positions)
-    eligible=[]
-    for i,target in targets:
-        check()
-        if any(target[p]!=start[p] for p in fixed):
-            continue
-        codes=tuple(table.get(tuple(target[p] for p in block)) for table,block in zip(index,positions))
-        if all(c is not None for c in codes):
-            eligible.append((i,target,codes))
+    eligible=project_targets()
     facts=dict(commuting_path_method=("target_constrained_separator" if schedule is not None else
                                       "cross_commuting_split" if alternative=="split" else "symbolic_product_frontier" if alternative=="symbolic" else "rectangular_reverse"),
                commuting_path_factors=len(rows),
@@ -479,6 +490,7 @@ def compile_commuting_nearest(graph,targets,check=None):
     if model is None:
         return None
     rows,moves,labels,_,_,schedule,eligible,facts=model
+    if schedule[0]=="regular_abelian":return schedule[1]
     if schedule[0] in ("split","rectangle"):
         groups=schedule[1];rev=schedule[2]
         if len(groups)>2 or (len(groups)==2 and not all(rev)):

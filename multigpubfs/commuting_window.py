@@ -344,10 +344,12 @@ def compile_commuting_window(graph,targets,extra,check=None):
     if not targets:
         proof=CommutingNearest(None,{"commuting_path_method":"empty_active_targets"})
         return CommutingWindow(proof,(),(),0,{})
-    model=_prepare_model(graph,targets,storage,split_nearest=True,rectangle_nearest=True,symbolic_nearest=True)
+    model=_prepare_model(graph,targets,storage,split_nearest=True,rectangle_nearest=True,symbolic_nearest=True,
+                         regular_window_extra=extra)
     if model is None:
         return None
     rows,moves,labels,aliases,identity_labels,schedule,eligible,facts=model
+    if schedule[0]=="regular_abelian":return schedule[1]
     def symbolic():
         from .symbolic_word_window import compile_symbolic_word_window
         facts["symbolic_window_prior_proposal_seconds"]=perf_counter()-started
