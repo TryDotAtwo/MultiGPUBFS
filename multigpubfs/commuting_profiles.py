@@ -359,6 +359,14 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
     if n<2:
         return None
     identities=tuple(tuple(range(len(r))) for r in rows)
+    effective=tuple(m for m in moves if m!=identities)
+    if exact_local_orbits and len(effective)>=2 and all(
+            all(m[f]!=identity for m in effective) for f,identity in enumerate(identities)):
+        # No factor can be finalized early, irrespective of a
+        # commutation separator. Reversible cross-orbit products can
+        # still have a compact exact quotient and distance histogram.
+        from .cross_orbit_layers import compile_cross_orbit_layers
+        return compile_cross_orbit_layers(rows,effective,storage,exact_local_orbits=True)
     active=[tuple(g for g,m in enumerate(moves) if m[f]!=identity)
             for f,identity in enumerate(identities)]
     shared_candidates=tuple(f for f,a in enumerate(active) if len(a)>1)
@@ -367,6 +375,12 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
     if independence is None:
         independence=alias_independence(moves,storage)
     if len(independence)!=n:
+        return None
+    def cross_existing(relation):
+        if exact_local_orbits and len(_commuting_components(relation,check))>=2:
+            from .cross_orbit_layers import compile_cross_orbit_layers
+            return compile_cross_orbit_layers(rows,moves,storage,exact_local_orbits=True,
+                                              initial_certificate=relation)
         return None
     selected=_extract_components(independence,active,check)
     if not selected:
@@ -424,11 +438,12 @@ def compile_commuting_profiles(rows,moves,check,independence=None, *, exact_loca
         proof_reads=certificate.read_bound
         direct_reads=(private_floor-1)*len(rows)
         if proof_reads > direct_reads:
-            return None
+            return cross_existing(independence)
         independence=certificate.refine()
         selected=_extract_components(independence,active,check)
         if not selected:
-            return _separator_profiles(rows,moves,active,independence,storage)
+            return (_separator_profiles(rows,moves,active,independence,storage)
+                    or cross_existing(independence))
     # The previous fixed-interface method remains preferable unless an
     # actual interaction factor of multiple extracted groups can be
     # finalized early and the moving interface has a strictly smaller

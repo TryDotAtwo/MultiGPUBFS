@@ -218,7 +218,7 @@ def compile_coupled_matrix_layers(graph, check=None):
         return None
     storage = ProofStorage(check)
     check = storage.check
-    partition = _partition(graph, storage)
+    partition = _partition(graph, storage, allow_dense_shared=True)
     if partition is None:
         return None
     seed, cols, fixed, blocks, matrices = partition
@@ -388,6 +388,7 @@ class _IndependentCoupledLayers:
         self.group_separator_peak_factors = tuple(getattr(plan,"separator_peak_factors",0) for _,plan in components)
         self.group_separator_peak_domain = tuple(getattr(plan,"separator_peak_domain",0) for _,plan in components)
         self.group_separator_profile_entries = tuple(getattr(plan,"separator_profile_entries",0) for _,plan in components)
+        self.group_cross_orbit = tuple(getattr(plan,"cross_orbit",None) for _,plan in components)
         self.profile_count = sum(self.group_profile_counts)
         self.profile_distance_upper_bound = sum(plan.profile_distance_upper_bound for _,plan in components)
         self.domain = prod(self.group_state_counts)

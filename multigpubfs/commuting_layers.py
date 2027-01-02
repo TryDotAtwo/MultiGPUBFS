@@ -73,6 +73,7 @@ class ClassCommutation:
         self.initial=tuple(initial) if initial is not None else (0,)*self.n
         self.factors=[]
         self.candidates=[]
+        self.resolved=set()
         self.input_reads=0
         self.read_bound=0
         self.reads=0
@@ -220,8 +221,10 @@ class ClassCommutation:
         if max_reads is not None:
             from fractions import Fraction
             candidates=sorted(candidates,key=lambda x:-Fraction(x[2],x[1]))
-        for (p,q),cap,_,occurrences in candidates:
+        for key,cap,_,occurrences in candidates:
             check()
+            if id(key) in self.resolved:continue
+            p,q=key
             if max_reads is not None and cap>max_reads-self.reads:
                 continue
             agrees=True
@@ -231,6 +234,8 @@ class ClassCommutation:
                 if p[q[x]]!=q[p[x]]:
                     agrees=False
                     break
+            self.storage.retain(getsizeof(id(key))+2*self.storage.pointer)
+            self.resolved.add(id(key))
             self.checked+=1
             if not agrees:
                 continue
@@ -254,6 +259,9 @@ class ClassCommutation:
                 check()
                 self._recompute(g)
         return self.relation()
+
+    def remaining_read_bound(self):
+        return sum(cap for key,cap,_,_ in self.candidates if id(key) not in self.resolved)
 
     def evidence(self):
         return dict(commutation_class_pairs=len(self.candidates),

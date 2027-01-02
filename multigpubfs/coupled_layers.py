@@ -149,24 +149,8 @@ def _central_permutation(start, blocks, moves, storage):
 
     check=storage.check
     roots=tuple(tuple(start[i] for i in b) for b in blocks)
-    # Distinct complete root images certify distinct effective maps.
-    # Root witnesses for every nontrivial program on every factor
-    # rule out ownership by a proper commutation component.
-    images=set()
-    degree=[0]*len(blocks)
-    universal=True
-    for move in moves:
-        check()
-        image=tuple(_image(r,m) for r,m in zip(roots,move))
-        universal &= all(root!=other for root,other in zip(roots,image))
-        if image not in images:
-            storage.retain(getsizeof(image)+sum(map(getsizeof,image))+storage.pointer)
-            images.add(image)
-            for f,(root,other) in enumerate(zip(roots,image)):
-                degree[f]+=root!=other
-    if universal and all(d>=2 for d in degree):
-        return None
-    del images
+    # Full support no longer excludes an exact product of commuting
+    # orbit alphabets. Compile the actual closed local catalogues once.
     states=[]
     by_factor=[]
     for f,root in enumerate(roots):
@@ -203,6 +187,7 @@ class _ProjectedCentralPermutation:
         self.separator_peak_factors=getattr(plan,"separator_peak_factors",0)
         self.separator_peak_domain=getattr(plan,"separator_peak_domain",0)
         self.separator_profile_entries=getattr(plan,"separator_profile_entries",0)
+        self.cross_orbit=getattr(plan,"cross_orbit",None)
 
     def layer_sizes(self):
         return self.plan.layer_sizes()

@@ -805,6 +805,8 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_permutation_separator_peak_factors=orbit.separator_peak_factors,
                           coupled_permutation_separator_peak_domain=orbit.separator_peak_domain,
                           coupled_permutation_separator_profile_entries=orbit.separator_profile_entries)
+            if getattr(orbit,"cross_orbit",None) is not None:
+                report["coupled_permutation_cross_orbit"]=dict(orbit.cross_orbit)
         if backend == "analytic_coupled_matrix":
             report.update(coupled_matrix_profiles=orbit.profile_count,
                           coupled_matrix_distance_upper_bound=orbit.profile_distance_upper_bound,
@@ -822,6 +824,8 @@ def _analytic_traversal(graph, orbit, output, preset, started, deadline, *, save
                           coupled_matrix_group_separator_peak_factors=list(orbit.group_separator_peak_factors),
                           coupled_matrix_group_separator_peak_domain=list(orbit.group_separator_peak_domain),
                           coupled_matrix_group_separator_profile_entries=list(orbit.group_separator_profile_entries))
+            if any(x is not None for x in getattr(orbit,"group_cross_orbit",())):
+                report["coupled_matrix_group_cross_orbit"]=list(orbit.group_cross_orbit)
         if backend == "analytic_central_binary":
             report.update(quotient_dimension=orbit.plan.quotient_dimension,
                           center_dimension=orbit.plan.center_dimension,
