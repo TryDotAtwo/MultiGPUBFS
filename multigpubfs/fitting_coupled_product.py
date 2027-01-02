@@ -5,7 +5,7 @@ admitted only when both summands are invariant under every label. The
 existing shared-profile engine then solves distances on the projected
 local maps; a Cartesian hull is never asserted reachable.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 from math import gcd,prod
 from sys import getsizeof
 
@@ -237,17 +237,58 @@ class FittingCoupledLayers:
             yield tuple(out)
 
 
+@dataclass(frozen=True)
+class FittingMapModel:
+    start:tuple
+    modulus:int
+    positions:tuple
+    states:tuple
+    maps:tuple
+    charts:tuple
+    splits:tuple
+    hull_orders:tuple
+    solve:object=None
+    column_chart:object=None
+
+    @property
+    def physical_start(self):
+        return tuple(self.column_chart.expand(self.start)) if self.column_chart is not None else self.start
+
+    def target_codes(self,target,indices,check):
+        q=self.modulus;target=tuple(target)
+        if self.column_chart is not None:
+            try:target=tuple(self.column_chart.project(target))
+            except ValueError:return None
+        if len(target)!=len(self.start) or any(not 0<=x<q for x in target):return None
+        diag,left,right,divisors=self.solve
+        delta=tuple((a-b)%q for a,b in zip(target,self.start))
+        coeff=_solve(q,diag,left,right,delta,check)
+        if coeff is None:return None
+        local=[];at=0
+        for div in divisors:
+            check();local.append(tuple(a*b%q for a,b in zip(coeff[at:at+len(div)],div)));at+=len(div)
+        out=list(self.start)
+        for v,(_,decoder) in zip(local,self.charts):
+            check()
+            for j,row in enumerate(decoder):out[j]=(out[j]+sum(a*b for a,b in zip(row,v)))%q
+        if tuple(out)!=target:return None
+        codes=tuple(index.get(v) for index,v in zip(indices,local))
+        return None if None in codes else codes
+
+
 @optional_proof
-def compile_fitting_coupled_product(graph,check=None,*,evidence=None,early_witnesses=None,_acquire_columns=True):
+def compile_fitting_maps(graph,check=None,*,storage=None,paths=False,require_hidden=False,
+                         require_private=False,early_witnesses=None,_acquire_columns=True):
     if graph.action_kind!="matrix" or graph.generator_count<2:return None
-    storage=_MeasuredCoupledStorage(check);check=storage.check
+    storage=storage if storage is not None else _MeasuredCoupledStorage(check);check=storage.check
     if _acquire_columns and graph._data["action"]["cols"]>1:
-        from .residue_column_product import compile_residue_column_chart,ResidueColumnProduct
+        from .residue_column_product import compile_residue_column_chart
         chart=compile_residue_column_chart(graph,check)
         if chart is not None:
-            plan=compile_fitting_coupled_product(chart.graph,check,evidence=evidence,
-                                                  early_witnesses=early_witnesses,_acquire_columns=False)
-            return ResidueColumnProduct(plan,chart) if plan is not None else None
+            model=compile_fitting_maps(chart.graph,check,storage=storage,paths=paths,
+                require_hidden=require_hidden,require_private=require_private,
+                early_witnesses=early_witnesses,_acquire_columns=False)
+            return replace(model,column_chart=chart) if model is not None else None
     source=_source(graph,check,storage)
     if source is None:return None
     q,start,labels=source;n=len(start)
@@ -278,9 +319,19 @@ def compile_fitting_coupled_product(graph,check=None,*,evidence=None,early_witne
     # route. This compiler exists for genuinely synchronized actions.
     support=tuple(sum(g in active for _,_,active in groups) for g in range(len(labels)))
     if not any(x>1 for x in support):return None
+    if require_private and not any(x==1 for x in support):return None
     if early_witnesses is not None and not any(support[g]==1 for g in early_witnesses):
         return None
     if prod(m.image.cardinality for m,_,_ in groups)!=hcount:raise RuntimeError("FITTING_PARTITION")
+    if require_hidden:
+        # A shared physical coordinate proves that this direct sum is
+        # not already the disjoint physical-row decomposition.
+        seen=set();overlap=False
+        for group,_,_ in groups:
+            check()
+            support={i for i in range(n) if any(group.values[i*group.columns:(i+1)*group.columns])}
+            overlap|=bool(seen&support);seen.update(support)
+        if not overlap:return None
     # The split tree already acquired the unique projected biases.
     # Independently verify their sum, not another global matrix solve.
     for i,b in enumerate(biases):
@@ -288,6 +339,7 @@ def compile_fitting_coupled_product(graph,check=None,*,evidence=None,early_witne
         if tuple(sum(v[i][j] for _,v,_ in groups)%q for j in range(n))!=b:
             raise RuntimeError("FITTING_BIAS_SOLVE")
     positions=[];states=[];maps=[];charts=[];offset=0
+    target_basis=[];target_divisors=[]
     for group,part_bias,_ in groups:
         check();storage.refresh()
         _,d,u,w=_modular_reduce(group.values,n,q,check,columns=group.columns,transform=True,basis=True)
@@ -313,10 +365,35 @@ def compile_fitting_coupled_product(graph,check=None,*,evidence=None,early_witne
             moves.append(tuple((b[j],tuple((k,(cols[k][j]+int(j==k))%q) for k in range(width)
                                            if (cols[k][j]+int(j==k))%q)) for j in range(width)))
         local_states,local_maps=_local_maps(q,width,moves,storage)
-        if len(local_states)<2:continue
+        if len(local_states)<2:
+            # A nonzero invariant summand of the exact rooted hull cannot
+            # have only its root in the projected reachable orbit.
+            raise RuntimeError("FITTING_ROOT_HULL_FACTOR")
+        if paths:
+            target_basis.extend(generated);target_divisors.append(div)
         pos=tuple(range(offset,offset+width));offset+=width
         positions.append(pos);states.append(local_states);maps.append(local_maps);charts.append((pos,decode))
     if len(states)<2:return None
-    plan=compile_projected_factor_maps((0,)*offset,positions,states,maps,storage,evidence=evidence)
+    solve=None
+    if paths:
+        _,d,u,_,v=_modular_reduce(_columns(target_basis,n),n,q,check,columns=len(target_basis),
+                                    transform=True,column_transform=True)
+        if prod(q//gcd(q,x) for x in d)!=hcount:raise RuntimeError("FITTING_TARGET_SPAN")
+        solve=(d,u,v,tuple(target_divisors))
+    return FittingMapModel(start,q,tuple(positions),tuple(states),tuple(maps),tuple(charts),
+                           splits,tuple(g.image.cardinality for g,_,_ in groups),solve)
+
+
+@optional_proof
+def compile_fitting_coupled_product(graph,check=None,*,evidence=None,early_witnesses=None):
+    storage=_MeasuredCoupledStorage(check)
+    model=compile_fitting_maps(graph,storage.check,storage=storage,early_witnesses=early_witnesses)
+    if model is None:return None
+    width=sum(map(len,model.positions))
+    plan=compile_projected_factor_maps((0,)*width,model.positions,model.states,model.maps,storage,evidence=evidence)
     if plan is None:return None
-    return FittingCoupledLayers(plan,start,q,tuple(charts),splits,tuple(g.image.cardinality for g,_,_ in groups))
+    result=FittingCoupledLayers(plan,model.start,model.modulus,model.charts,model.splits,model.hull_orders)
+    if model.column_chart is not None:
+        from .residue_column_product import ResidueColumnProduct
+        result=ResidueColumnProduct(result,model.column_chart)
+    return result

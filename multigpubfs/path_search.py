@@ -1136,11 +1136,26 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
         try:
             indexed=_active_path_targets(graph,targets,direction)
             checked=timed_check(check,deadline,query_clock=perf_counter)
-            if mode=="nearest":
-                witness=compile_commuting_nearest(graph,indexed,checked)
-            else:
-                from .commuting_window import compile_commuting_window
-                witness=compile_commuting_window(graph,indexed,operator.index(extra_steps),checked)
+            witness=None
+            if graph.action_kind=="matrix":
+                # Hidden invariant factors with private closures can
+                # avoid a much larger physical synchronized catalogue.
+                from .fitting_shared_paths import compile_fitting_shared_paths
+                witness=compile_fitting_shared_paths(graph,indexed,checked,
+                    extra=None if mode=="nearest" else operator.index(extra_steps),
+                    require_hidden=True,require_private=True)
+            if witness is None:
+                if mode=="nearest":
+                    witness=compile_commuting_nearest(graph,indexed,checked)
+                else:
+                    from .commuting_window import compile_commuting_window
+                    witness=compile_commuting_window(graph,indexed,operator.index(extra_steps),checked)
+            if witness is None and graph.action_kind=="matrix":
+                # The early proof's structural priority was conditional,
+                # never an exclusion of other exact invariant coordinates.
+                witness=compile_fitting_shared_paths(graph,indexed,checked,
+                    extra=None if mode=="nearest" else operator.index(extra_steps),
+                    require_hidden=False)
             if witness is not None:
                 options={"_analytic_product":witness}
         except _Stopped:
@@ -1388,7 +1403,8 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
     counted_windows=("analytic_commuting_separator_window","analytic_commuting_split_window",
                      "analytic_rectangular_word_window","analytic_component_quotient_window","analytic_symbolic_product_window",
                      "analytic_reversible_tuple_stabilizer_window")
-    if product.backend in ("analytic_marker_window", "analytic_reversal_window",*counted_windows):
+    if product.backend in ("analytic_marker_window", "analytic_reversal_window",
+                           "analytic_fitting_shared_window",*counted_windows):
         proof = product.proof
         witness=proof.nearest(targets, check)
         if witness is None:
@@ -1397,7 +1413,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
                 report["exact_window_word_count"]=0
             return
         distance, _, _, _ = witness
-        if product.backend in counted_windows:
+        if product.backend in (*counted_windows,"analytic_fitting_shared_window"):
             report.update(product.evidence())
         report.update(proof.evidence(), projected_word_count=product.count,
                       distance_backend=proof.backend)
@@ -1429,7 +1445,7 @@ def _run_analytic_product(product, graph, targets, check, report, writer):
             writer.flush()
             report["completed_through_length"] = length
         return
-    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path", "analytic_reversible_tuple_stabilizer_path"):
+    if product.backend in ("analytic_marker_path", "analytic_reversal_path", "analytic_fitting_shared_path", "analytic_commuting_separator_path", "analytic_commuting_split_path", "analytic_rectangular_reverse_path", "analytic_component_quotient_path", "analytic_symbolic_product_path", "analytic_reversible_tuple_stabilizer_path"):
         report.update(product.evidence())
     if report["goal_mode"] == "window":
         projected = sorted(product.path_targets(targets, check), key=lambda item: item[:2])
