@@ -82,11 +82,24 @@ def test_public_controller_publishes_exact_layers_after_native_packed_comparison
     source,_,_=_matrix_source(3,2)
     monkeypatch.setattr(api,"_analytic_plan",lambda *_a,**_kw:None)
     caps=_features();ranks=[dict(device=i,free_bytes=1<<30,additional_reserve_bytes=0) for i in range(2)]
+    from multigpubfs.affine_semantic_cache import active_scope
+    from multigpubfs.memory_admission import TraversalRequest,TraversalOutput,preliminary_traversal_candidates
+    compared={}
     def query(graph,arm):
+        compared[(graph.digest(),arm.recipe.candidate)]=arm.recipe.evidence()
         return _receipt(graph,arm,ranks,[600,600] if graph.action_kind=="permutation" else [400,400])
     def remote(session,graph,output,preset,seconds,**opts):
+        scope=active_scope()
+        assert scope is not None and not scope.values
         n,path=opts["_choose_projection"](ranks,caps,{},None,topology=(True,("node","node")),native_plan_query=query)
         assert n.action_kind=="permutation"
+        assert scope.values and all(key[0]==scope.selected for key in scope.values)
+        request=TraversalRequest.build(n,preset,"auto",TraversalOutput.LAYER_COUNTS,caps,{}, {},
+                   world=2,compact_allowed=True,same_host=True,rank_nodes=("node","node"),inventory=ranks)
+        final=preliminary_traversal_candidates(request,lambda:pytest.fail("unchanged request inventory"))
+        assert scope.consumed and not scope.values
+        assert any(arm.recipe and compared.get((n.digest(),arm.recipe.candidate))==arm.recipe.evidence()
+                   for arm in final.coordinate_arms)
         # Independently compare all states in every layer in the source
         # through the ordinary public result decoder. This is CPU only.
         layers=n.exact_layers(1728);path.mkdir()
@@ -94,6 +107,7 @@ def test_public_controller_publishes_exact_layers_after_native_packed_comparison
     monkeypatch.setattr(cluster,"current_cluster",lambda:SimpleNamespace(traverse=remote,_validate_session=lambda _:None))
     with api.open_session(gpus=2) as session:
         result=session.bfs(source,preset="maxmemory",output=tmp_path/"result")
+    assert active_scope() is None
     expected=source.exact_layers(1728)
     assert result.bfs_completed and result.layer_sizes==list(map(len,expected))
     assert set(map(tuple,result.get_layer(result.completed_depth)))==set(map(tuple,expected[-1]))

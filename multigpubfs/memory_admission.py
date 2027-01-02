@@ -177,6 +177,10 @@ def preliminary_traversal_candidates(request, load_inventory):
         diagnostics=coordinate_status, deadline=request.deadline,
         topology=(request.same_host, request.rank_nodes),
     ) if request.automatic else ())
+    from .affine_semantic_cache import active_scope
+    scope=active_scope()
+    if scope is not None:
+        scope.release_for(graph)
     for key, status in coordinate_status.items():
         excluded.update(status.get("plans_excluded", {}))
         if status and status.get("status") != "CANDIDATE":
@@ -1539,8 +1543,22 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
             raise value
         return value
     from .affine_coordinates import (
-        compile_cyclic_phase_coordinates, compile_matrix_coordinates, compile_permutation_coordinates,
+        AffineBudgetExceeded, compile_cyclic_phase_coordinates, compile_matrix_coordinates,
+        compile_permutation_coordinates,
     )
+    from .affine_semantic_cache import active_scope
+    scope=active_scope()
+    key=scope.key(graph,adapter,capabilities) if scope is not None else None
+    if deadline is not None and monotonic()>=deadline:
+        raise AffineBudgetExceeded("AFFINE_COMPILE_DEADLINE")
+    if key is not None and key in scope.values:
+        result=scope.values[key]
+        if result[1] is not None:
+            # Binding/override must still hold in the current environment.
+            result[1].native_environment(env)
+        if cache is not None:
+            cache[adapter]=result
+        return result
     try:
         work = _legacy_compile_limit(adapter, capabilities)
         limits = dict(maximum_dimension=AFFINE_DENSE_PHYSICAL_ELEMENTS, maximum_work=work, deadline=deadline)
@@ -1582,6 +1600,13 @@ def _compile_affine_semantics(graph, adapter, capabilities, env, deadline, cache
         raise
     if cache is not None:
         cache[adapter] = result
+    # Only complete positive evidence survives the optional comparison.
+    # A structural proof whose canonical control was stopped on resources
+    # is valid locally but must not suppress a later complete control.
+    if (key is not None and coordinates is not None
+            and (bridge is None or bridge.canonical is not None)
+            and (deadline is None or monotonic()<deadline)):
+        scope.values[key]=result
     return result
 
 

@@ -1642,6 +1642,11 @@ class BfsSession:
                         self._warm_continuation = None
                 return replace(result, output=public_output) if coordinates is not None else result
 
+            proof_scope = None
+            if deferred_projection:
+                from .affine_semantic_cache import affine_semantic_scope
+                proof_scope = pilot_scope.enter_context(affine_semantic_scope())
+
             def choose_projection(inventory, capabilities, env, cutoff, *, topology=None,native_plan_query=None):
                 nonlocal graph, coordinates, output, release_publication_reserve
                 from .traversal_coordinates import capacity_projection
@@ -1657,7 +1662,11 @@ class BfsSession:
                     graph, coordinates = deferred_projection[0]
                     orbit_bounds["graph_digest"] = graph.digest()
                     output, release_publication_reserve = select_output(graph, coordinates)
+                    if proof_scope is not None:
+                        proof_scope.retain_graph(graph)
                     return graph, output
+                if proof_scope is not None:
+                    proof_scope.retain_graph(graph)
                 return None
 
             if cluster is not None:
