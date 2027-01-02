@@ -1127,7 +1127,24 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}, None
     deferred_clock = []
-    fitting_probe=None
+    fitting_probe=None;normal_probe=None;matrix_hull=None;matrix_probed=False;normal_attempted=False
+    if graph.action_kind=="matrix" and mode=="nearest" and targets:
+        def normal_probe(check):
+            nonlocal matrix_hull,matrix_probed,normal_attempted
+            from .binary_matrix_hull import compile_binary_matrix_hull
+            from .binary_affine_order import single_matrix_shared_bound
+            from .binary_affine_normal_nearest import compile_binary_normal_nearest
+            matrix_probed=True
+            matrix_hull=compile_binary_matrix_hull(graph,check)
+            if matrix_hull is None:return None
+            macro_bound=single_matrix_shared_bound(matrix_hull,check)
+            if macro_bound is None:return None
+            normal_attempted=True
+            witness=compile_binary_normal_nearest(matrix_hull,_active_path_targets(graph,targets,direction),check)
+            if witness is not None:
+                witness.facts["normal_form_shared_macro_upper"]=macro_bound
+                witness.facts["binary_matrix_hull"]=matrix_hull.evidence()
+            return witness
     if graph.action_kind=="matrix" and mode=="window" and targets:
         def fitting_probe(check):
             from .fitting_shared_paths import compile_fitting_shared_paths
@@ -1135,7 +1152,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                 extra=operator.index(extra_steps),require_hidden=True,require_private=True,
                 output_bounded=output_bounded,require_group_gain=True)
     options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count,
-                                    session=session, deferred_clock=deferred_clock,fitting_probe=fitting_probe)
+                                    session=session, deferred_clock=deferred_clock,fitting_probe=fitting_probe,normal_probe=normal_probe)
     if not options and targets and (deadline is None or perf_counter()<deadline):
         from .commuting_nearest import compile_commuting_nearest
         from .structural_storage import timed_check
@@ -1155,7 +1172,9 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                     projected=compile_binary_hull_path(binary_chart,indexed,mode,max_seconds,started,
                         extra_steps=extra_steps,direction=direction,output_bounded=output_bounded,source_graph=graph,check=checked)
                     if projected:return deadline,projected,None
-            if graph.action_kind=="matrix":
+            if normal_probe is not None and not matrix_probed:
+                witness=normal_probe(checked)
+            if graph.action_kind=="matrix" and witness is None:
                 # Hidden invariant factors with private closures can
                 # avoid a much larger physical synchronized catalogue.
                 from .fitting_shared_paths import compile_fitting_shared_paths
@@ -1174,6 +1193,10 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
                 witness=compile_fitting_shared_paths(graph,indexed,checked,
                     extra=None if mode=="nearest" else operator.index(extra_steps),
                     require_hidden=False,output_bounded=output_bounded)
+            if witness is None and matrix_hull is not None and not normal_attempted:
+                from .binary_affine_normal_nearest import compile_binary_normal_nearest
+                witness=compile_binary_normal_nearest(matrix_hull,indexed,checked)
+                if witness is not None:witness.facts["binary_matrix_hull"]=matrix_hull.evidence()
             if witness is not None:
                 options={"_analytic_product":witness}
             elif binary_chart is not None and not binary_attempted:
@@ -1234,7 +1257,7 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
 
 
 def analytic_path_options(graph, mode, *, deadline=None, target_count=None, session=None, deferred_clock=None,
-                          fitting_probe=None):
+                          fitting_probe=None,normal_probe=None):
     from .permutation_coordinates import StarTranspositionPaths, XorOrbit
     from .workload_geometry import (
         CyclicTranslationLayers, IndependentPermutationLayers, MatrixBlockProductLayers, MatrixTranslationProductLayers,
@@ -1289,6 +1312,8 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None, sess
             if product is None:
                 from .additive_translation_product import AdditiveTranslationProductLayers
                 product = AdditiveTranslationProductLayers.compile(graph,check=deadline_check,_phase_memo=phase_memo)
+            if product is None and normal_probe is not None:
+                product=normal_probe(check)
             if product is None:
                 from .radix_layers import session_radix_layers
 
