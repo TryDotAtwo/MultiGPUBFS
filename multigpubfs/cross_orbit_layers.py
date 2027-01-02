@@ -198,20 +198,47 @@ def _compile(rows,moves,storage,exact_local_orbits,initial_certificate):
                 cert=proof.refine(max_reads=lease,accept=lambda c:len(_commuting_components(c,check))>=2)
                 groups=_commuting_components(cert,check);proof_reads=proof.reads
     if len(groups)<2:return None
-    # Reversibility on the actual closed local domains, once per
-    # distinct map object. Singularity off those domains is irrelevant.
-    verified=set();reversibility_reads=0
-    for move in moves:
-        for local in move:
-            check()
-            if id(local) in verified:continue
-            storage.fits(len(local)+getsizeof(bytearray()))
-            seen=bytearray(len(local))
-            for x in local:
-                check();reversibility_reads+=1
-                if seen[x]:return None
-                seen[x]=1
-            verified.add(id(local))
+    # Recoverability under quotient signatures does not require
+    # reversible maps when every component is certified. Check the
+    # inverse condition only for partial cancellation or two-orbit
+    # overlap, and retain that evidence across the two candidates.
+    verified={};rev_cache=None
+    def reversible():
+        nonlocal rev_cache
+        if rev_cache is not None:return rev_cache
+        reads=0;flags=[]
+        for move in moves:
+            valid=True
+            for local in move:
+                check();key=id(local)
+                if key not in verified:
+                    storage.fits(len(local)+getsizeof(bytearray()))
+                    seen=bytearray(len(local));bijective=True
+                    for x in local:
+                        check();reads+=1
+                        if seen[x]:bijective=False;break
+                        seen[x]=1
+                    verified[key]=bijective
+                if not verified[key]:valid=False;break
+            flags.append(valid)
+        rev_cache=(tuple(flags),reads)
+        return rev_cache
+    multi_work=0
+    if len(groups)>2:
+        from .multi_quotient_layers import compile_multi_quotient
+        plan,multi_work=compile_multi_quotient(rows,moves,groups,storage,
+                                               proof_reads+projection_reads,reversible)
+        if plan is not None:return plan
+        storage.refresh()
+    rev,reversibility_reads=reversible()
+    if not all(rev):
+        if len(groups)==2:
+            from .multi_quotient_layers import compile_multi_quotient
+            plan,_=compile_multi_quotient(rows,moves,groups,storage,
+                                         proof_reads+projection_reads+reversibility_reads,
+                                         lambda:(rev,0))
+            return plan
+        return None
     A,B,_,_=_split(rows,moves,groups,(True,)*g,1,storage)
     U=_Orbit(moves,A,f,storage);V=_Orbit(moves,B,f,storage)
     storage.fits(storage.tuple_bytes(min(len(U.states),len(V.states))))
@@ -230,7 +257,7 @@ def _compile(rows,moves,storage,exact_local_orbits,initial_certificate):
     # support geometry/order used by the split itself.
     split_reads=sum(len(t) for move in moves for t in move)+sum(
         sum(map(len,moves[group[0]])) for group in groups if len(group)==1)
-    cost=proof_reads+projection_reads+reversibility_reads+split_reads+subwork+transport_work+n+m+(k*k if k>1 else 0)
+    cost=proof_reads+projection_reads+multi_work+reversibility_reads+split_reads+subwork+transport_work+n+m+(k*k if k>1 else 0)
     if cost>=direct:return None
     if k>1:
         tu=tuple(U.transport(x,storage) for x in K)
@@ -282,6 +309,7 @@ def _compile(rows,moves,storage,exact_local_orbits,initial_certificate):
                subgroup_label_applications=U.applications+V.applications,
                commutation_proof_reads=proof_reads,projection_map_reads=projection_reads,
                reversible_map_reads=reversibility_reads,split_geometry_reads=split_reads,
+               refused_multi_quotient_work=multi_work,
                projection_distinct_witnesses=projection_states,
                transport_map_reads=transport_work,minplus_comparisons=comparisons,
                explicit_map_read_geometry=direct,accounted_candidate_geometry=cost+comparisons,
