@@ -111,7 +111,8 @@ def compact_geometry_bytes(domain,count):
     return result
 
 
-def validate_compact_receipt(request,actual_core,actual_aux,flags,rows,layers,modes,status,states,bounded,terminal_mode):
+def validate_compact_receipt(request,actual_core,actual_aux,flags,rows,layers,modes,status,states,bounded,terminal_mode,
+                             *,empirical_push_layers=()):
     def fail():raise RuntimeError("GRADED_COMPACT_PUSH_RECEIPT")
     core=request["graded_push_core"];aux=request["graded_push_auxiliary"];world=len(core)
     if (type(flags) is not int or flags not in (0,1) or actual_core!=(core if flags else [0]*world) or len(actual_aux)!=world
@@ -174,9 +175,14 @@ def validate_compact_receipt(request,actual_core,actual_aux,flags,rows,layers,mo
             else:fail()
         f_total=layers[i-1]
         if mode_bits&2:
-            if not labels or labels*f_total>=push_neutral:fail()
+            if not labels:fail()
+            logical=labels*f_total<push_neutral
+            if not logical and (i not in empirical_push_layers or history<=1 or sum(bool(w) for w in words)!=1
+                                or mode_bits!=2 or not push_neutral):fail()
+            if logical and i in empirical_push_layers:fail()
             stats["push_layers"]+=1;stats["push_edges"]+=labels*f_total
             stats["source_scan_words"]+=sum(w for w,r in zip(words,record) if r[2])
+        if i in empirical_push_layers and mode_bits!=2:fail()
         if mode_bits&1:stats["pull_layers"]+=1
         if mode_bits&3==3:stats["mixed_layers"]+=1
         if mode_bits!=(modes[i] if i<len(layers) else terminal_mode):fail()

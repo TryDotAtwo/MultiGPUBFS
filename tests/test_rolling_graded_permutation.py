@@ -192,6 +192,15 @@ def test_rolling_native_sparse_normal_plan_receipt_and_fallback():
     lib.mgbfs_rolling_graded_permutation_traverse_rolling_push_v2=new
     out=native_call(plan,lib,_topspin._Result,_topspin._Cancel,8,32)
     assert called and out["graded_plane_push"]["core_admitted"]
+    def newest(*a):
+        called.append("v3");return hybrid(*a)
+    lib.mgbfs_rolling_graded_permutation_rolling_push_v3=lambda:32
+    lib.mgbfs_rolling_graded_permutation_traverse_rolling_push_v3=newest
+    out=native_call(plan,lib,_topspin._Result,_topspin._Cancel,8,32)
+    assert called[-1]=="v3" and out["graded_plane_push"]["core_admitted"] and out["graded_layer_cost_version"]==3
+    lib.mgbfs_rolling_graded_permutation_rolling_push_v3=lambda:31
+    out=native_call(plan,lib,_topspin._Result,_topspin._Cancel,8,32)
+    assert called[-1] is True and out["graded_layer_cost_version"]==2
     lib.mgbfs_rolling_graded_permutation_rolling_push_v2=lambda:31
     lib.mgbfs_rolling_graded_permutation_rolling_push_v1=lambda:0
     out=native_call(plan,lib,_topspin._Result,_topspin._Cancel,8,32)

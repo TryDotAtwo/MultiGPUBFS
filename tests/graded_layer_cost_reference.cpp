@@ -31,6 +31,22 @@ int main(){
     Row unknown(rolling.data()+6*WIDTH);
     assert(!prefer_rolling_pull(unknown,rolling.data(),layers,6,60,20,30,1000,2,2,2,1,3));
     assert(unknown.v[PULL_HI]==UINT64_MAX);
+    std::array<uint64_t,7*WIDTH> alternate{};
+    uint64_t alternative_layers[]={1,8,50,100,200,150,100};
+    auto* ap=alternate.data()+4*WIDTH;
+    ap[MODE]=2;ap[KIND]=3;ap[CURRENT]=100;ap[OLD]=51;ap[FOLLOWING]=200;
+    ap[TOTAL]=100;ap[PUSH]=20;ap[CLEAR]=2;
+    auto* aq=alternate.data()+5*WIDTH;
+    aq[MODE]=1;aq[CURRENT]=200;aq[OLD]=108;aq[FOLLOWING]=150;aq[PULL_NEUTRAL]=892;
+    aq[TOTAL]=100000;aq[PULL]=1000;
+    Row better(alternate.data()+6*WIDTH);
+    assert(prefer_rolling_pull(better,alternate.data(),alternative_layers,6,250,50,150,1000,8,2,2,1,3,true,false)==2);
+    assert(better.v[PUSH_HI]<better.v[PULL_LO]&&better.v[DECISION]==2);
+    Row old_abi(alternate.data()+6*WIDTH);
+    assert(prefer_rolling_pull(old_abi,alternate.data(),alternative_layers,6,250,50,150,1000,8,2,2,1,3,false,false)==0);
+    assert(old_abi.v[DECISION]==0);
+    Row no_support(alternate.data()+6*WIDTH);
+    assert(prefer_rolling_pull(no_support,alternate.data(),alternative_layers,6,250,50,150,1000,8,2,2,150,3,true,false)==0);
 #endif
     std::puts("graded cost arithmetic native controls passed");
 }

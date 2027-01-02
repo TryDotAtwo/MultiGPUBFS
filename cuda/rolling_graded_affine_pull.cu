@@ -141,7 +141,7 @@ static int traverse_rolling(
     uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
     const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
     uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs,
-    uint64_t witness_count=0,bool word_stream=false,bool cost_v2=false){
+    uint64_t witness_count=0,bool word_stream=false,unsigned cost_version=0){
     mgbfs::low_bit_deadline::Budget budget(budget_ns);if(scan_stop)*scan_stop=0;
 
     if(error&&error_capacity)error[0]=0;
@@ -311,7 +311,7 @@ static int traverse_rolling(
                 };
                 auto out=mgbfs::rolling_grade_advance::advance(ranks,device_count,owner_ends,chart.class_size,radix,
                     period,history,color,slot,target_color,target_slot,result->layer_count,current,labels,
-                    layers,owner_rows,actual_aux,core_ready,cost,cost_v2?costs:nullptr,cap,push,launch);
+                    layers,owner_rows,actual_aux,core_ready,cost,cost_version?costs:nullptr,cap,push,launch,cost_version>=3);
                 following=out.next;expansion_mode=out.mode;
                 if(!following)stats[7]=expansion_mode;
             }else{
@@ -416,7 +416,7 @@ extern "C" int mgbfs_rolling_graded_affine_traverse_rolling_push_v2(
     const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
     uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
     if(!owner_rows)return 1;
-    return traverse_rolling(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,0,false,true);
+    return traverse_rolling(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,0,false,2);
 }
 
 extern "C" uint32_t mgbfs_rolling_graded_affine_word_push_v2(void){return sizeof(mgbfs::graded_plane_push::Meta);}
@@ -431,5 +431,36 @@ extern "C" int mgbfs_rolling_graded_affine_traverse_word_push_v2(
     const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
     uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
     if(!owner_rows||history_expected<=1)return 1;
-    return traverse_rolling(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,witness_count,true,true);
+    return traverse_rolling(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,witness_count,true,2);
+}
+
+extern "C" uint32_t mgbfs_rolling_graded_affine_rolling_push_v3(void){return sizeof(mgbfs::graded_plane_push::Meta);}
+extern "C" int mgbfs_rolling_graded_affine_traverse_rolling_push_v3(
+    uint32_t q,uint32_t period,uint32_t n,const uint32_t* divisors,const uint32_t* coefficients,
+    const uint32_t* moves,uint32_t move_count,const uint64_t* witnesses,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
+    const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
+    if(!owner_rows)return 1;
+    return traverse_rolling(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,0,false,3);
+}
+
+
+extern "C" uint32_t mgbfs_rolling_graded_affine_word_push_v3(void){return sizeof(mgbfs::graded_plane_push::Meta);}
+extern "C" int mgbfs_rolling_graded_affine_traverse_word_push_v3(
+    uint32_t q,uint32_t period,uint32_t n,const uint32_t* divisors,const uint32_t* coefficients,
+    const uint32_t* moves,uint32_t move_count,const uint64_t* witnesses,uint64_t witness_count,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
+    const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
+    if(!owner_rows||history_expected<=1)return 1;
+    return traverse_rolling(q,period,n,divisors,coefficients,moves,move_count,witnesses,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,witness_count,true,3);
 }

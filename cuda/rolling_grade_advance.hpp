@@ -86,7 +86,7 @@ Outcome advance(std::array<Rank,Max>& ranks,unsigned world,const uint64_t* ends,
     uint64_t C,Radix radix,unsigned period,unsigned history,unsigned grade,unsigned slot,
     unsigned target_grade,unsigned target_slot,uint64_t index,uint64_t current,uint64_t labels,
     const uint64_t* layers,uint64_t* owner_rows,const uint64_t* aux,bool core_ready,
-    gc::Row& cost,const uint64_t* cost_rows,uint32_t sample_cap,Push push,Pull pull){
+    gc::Row& cost,const uint64_t* cost_rows,uint32_t sample_cap,Push push,Pull pull,bool bidirectional=false){
     auto receipt=[&](uint64_t i,unsigned r,unsigned f)->uint64_t&{return owner_rows[(i*world+r)*4+f];};
     const uint64_t ages=std::min<uint64_t>(history,index/period);
     uint64_t old=0;for(uint64_t j=1;j<=ages;++j)old+=layers[index-j*period];
@@ -96,7 +96,10 @@ Outcome advance(std::array<Rank,Max>& ranks,unsigned world,const uint64_t* ends,
     std::array<mgbfs::rolling_grade_push::Plan,Max> plans{};
     const mgbfs::rolling_grade_push::AgeCodec codec{radix,radix.slots};
     unsigned active=0;uint64_t old_check=0,src_check=0,relevant=0;
-    const bool useful=core_ready&&labels&&C>old&&current<=(C-old-1)/labels;
+    const bool eligible=core_ready&&labels&&C>old;
+    const bool useful=eligible&&current<=(C-old-1)/labels;
+    unsigned available_owners=0;for(const auto& r:ranks)available_owners+=r.words!=0;
+    const bool consider_empirical=eligible&&bidirectional&&available_owners==1&&cost_rows;
     auto owned=[&](const Rank& r){return std::min(C,(r.begin+r.words)*radix.slots)-r.begin*radix.slots;};
     for(unsigned i=0;i<world;++i){
         auto& r=ranks[i];if(!r.words)continue;++active;
@@ -105,19 +108,23 @@ Outcome advance(std::array<Rank,Max>& ranks,unsigned world,const uint64_t* ends,
         src[i]=receipt(index-1,i,3);const uint64_t size=owned(r);
         if(blocked[i]>size||src[i]>size)throw std::runtime_error("rolling owner count");
         old_check+=blocked[i];src_check+=src[i];neutral[i]=size-blocked[i];mode[i]=1;
-        if(!useful)continue;
+        if(!useful&&!consider_empirical)continue;
         if(!reused[i])mode[i]=2;
         else if(aux[i]==r.words*sizeof(uint32_t))mode[i]=3;
-        else if(aux[i]&&plans[i].admit(size,reused[i],r.words,aux[i],r.age_launch))mode[i]=4;
+        else if(useful&&aux[i]&&plans[i].admit(size,reused[i],r.words,aux[i],r.age_launch))mode[i]=4;
         if(mode[i]>1)relevant+=neutral[i];
     }
     if(old_check!=old||src_check!=current)throw std::runtime_error("rolling owner receipt mismatch");
     bool use_push=useful&&relevant&&current<=(relevant-1)/labels;
-    if(use_push&&active==1&&cost_rows){
+    bool empirical_push=false;
+    if((use_push||consider_empirical)&&active==1&&cost_rows){
         for(unsigned i=0;i<world;++i)if(ranks[i].words){
-            if(mode[i]==2||mode[i]==3)
-                use_push=!gc::prefer_rolling_pull(cost,cost_rows,layers,index,old,reused[i],current,C,labels,
-                    period,history,sample_cap,mode[i]);
+            if(mode[i]==2||mode[i]==3){
+                const auto decision=gc::prefer_rolling_pull(cost,cost_rows,layers,index,old,reused[i],current,C,labels,
+                    period,history,sample_cap,mode[i],bidirectional,use_push);
+                if(decision==1)use_push=false;
+                if(decision==2)use_push=empirical_push=true;
+            }
             break;
         }
     }
@@ -136,7 +143,7 @@ Outcome advance(std::array<Rank,Max>& ranks,unsigned world,const uint64_t* ends,
                 cost.inc(gc::PREP_FAILED,1);mode[i]=1;relevant-=neutral[i];
             }
         }
-        use_push=relevant&&current<=(relevant-1)/labels;
+        use_push=empirical_push||(relevant&&current<=(relevant-1)/labels);
     }
     if(!use_push)for(unsigned i=0;i<world;++i)if(ranks[i].words)mode[i]=1;
     bool use_pull=false;for(unsigned i=0;i<world;++i)use_pull|=mode[i]==1;

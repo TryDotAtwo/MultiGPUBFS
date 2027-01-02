@@ -65,7 +65,7 @@ def _rolling_bounds(priors,layers,i,old,reused,f,C,k,history,period,kind,cap):
     return (min(a for a,b in push),max(b for a,b in push),min(a for a,b in pull),max(b for a,b in pull))
 
 
-def validate_phase_rows(flat,layers,commits,modes,request,receipt,wall_ns,sample_capacity):
+def validate_phase_rows(flat,layers,commits,modes,request,receipt,wall_ns,sample_capacity,*,cost_version=1):
     def fail():raise RuntimeError("GRADED_PHASE_COST_RECEIPT")
     width=len(FIELDS);n=len(layers);records=receipt["owner_layer_rows"]
     if len(flat)!=len(records)*width or len(commits)!=n or len(modes)!=n or not n or any(flat[:width]):
@@ -112,13 +112,15 @@ def validate_phase_rows(flat,layers,commits,modes,request,receipt,wall_ns,sample
         if (not mode&2 and (r["push_ns"] or r["clear_ns"]) or not mode&1 and r["pull_ns"] or
                 (prep or r["prepare_failed"]) and not receipt["core_admitted"]):fail()
         kind=owners[active[0]][0] if len(active)==1 and mode&2 else 0
-        if r["kind"]!=kind or r["decision"] not in (0,1):fail()
+        if r["kind"]!=kind or r["decision"] not in ((0,1,2) if cost_version==3 and history>1 else (0,1)):fail()
         bounds=(r["push_lo"],r["push_hi"],r["pull_lo"],r["pull_hi"])
         if any(bounds):
             reused=layers[i-history*period] if i>=history*period else 0
             potential=3 if reused else 2
+            logical=labels*f<C-old
+            bidirectional=cost_version==3 and history>1
             if (len(active)!=1 or not receipt["core_admitted"] or f<=sample_capacity
-                    or not labels or labels*f>=C-old or labels*f>_U64 or labels*(C-old)>_U64
+                    or not labels or not C-old or not logical and not bidirectional or labels*f>_U64 or labels*(C-old)>_U64
                     or potential==3 and aux[active[0]]!=4*words[active[0]]):
                 fail()
             if history>1:
@@ -137,8 +139,9 @@ def validate_phase_rows(flat,layers,commits,modes,request,receipt,wall_ns,sample
                         if 0<N0 and labels*N0<=_U64:pull.append((prior["total_ns"],C-old,labels*N0,labels*(C-old),N0))
                 pb=_scale_envelope(push);qb=_scale_envelope(pull)
                 if pb is None or qb is None or bounds!=(*pb,*qb):fail()
-            override=qb[1]<pb[0]
-            if bool(r["decision"])!=override or override and mode!=1 or not override and mode!=2:fail()
+            decision=1 if logical and qb[1]<pb[0] else 2 if bidirectional and not logical and pb[1]<qb[0] else 0
+            expected_mode=1 if decision==1 else 2 if decision==2 or logical else 1
+            if r["decision"]!=decision or mode!=expected_mode:fail()
         elif r["decision"]:fail()
         out.append(r)
     return out

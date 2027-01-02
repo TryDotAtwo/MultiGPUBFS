@@ -184,7 +184,7 @@ static int traverse_rolling(
     uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
     const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
     uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs,
-    const uint64_t* positive_words=nullptr,uint64_t word_count=0,bool cost_v2=false){
+    const uint64_t* positive_words=nullptr,uint64_t word_count=0,unsigned cost_version=0){
     mgbfs::low_bit_deadline::Budget budget(budget_ns);if(scan_stop)*scan_stop=0;
 
     if(error&&error_capacity)error[0]=0;
@@ -349,7 +349,7 @@ static int traverse_rolling(
                 };
                 auto out=mgbfs::rolling_grade_advance::advance(ranks,device_count,owner_ends,half,radix,
                     period,history,color,slot,target_color,target_slot,result->layer_count,current,labels,
-                    layers,owner_rows,actual_aux,core_ready,cost,cost_v2?costs:nullptr,cap,push,launch);
+                    layers,owner_rows,actual_aux,core_ready,cost,cost_version?costs:nullptr,cap,push,launch,cost_version>=3);
                 following=out.next;expansion_mode=out.mode;
                 if(!following)stats[7]=expansion_mode;
             }else{
@@ -450,7 +450,7 @@ extern "C" int mgbfs_rolling_graded_permutation_traverse_rolling_push_v2(
     const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
     uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
     if(!owner_rows)return 1;
-    return traverse_rolling(n,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,nullptr,0,true);
+    return traverse_rolling(n,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,nullptr,0,2);
 }
 
 extern "C" uint32_t mgbfs_rolling_graded_permutation_word_push_v2(void){return sizeof(mgbfs::graded_plane_push::Meta);}
@@ -464,5 +464,34 @@ extern "C" int mgbfs_rolling_graded_permutation_traverse_word_push_v2(
     const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
     uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
     if(!owner_rows||!positive_words)return 1;
-    return traverse_rolling(n,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,positive_words,word_count,true);
+    return traverse_rolling(n,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,positive_words,word_count,2);
+}
+
+extern "C" uint32_t mgbfs_rolling_graded_permutation_rolling_push_v3(void){return sizeof(mgbfs::graded_plane_push::Meta);}
+extern "C" int mgbfs_rolling_graded_permutation_traverse_rolling_push_v3(
+    uint32_t n,const uint32_t* moves,uint32_t move_count,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
+    const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
+    if(!owner_rows)return 1;
+    return traverse_rolling(n,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,nullptr,0,3);
+}
+
+
+extern "C" uint32_t mgbfs_rolling_graded_permutation_word_push_v3(void){return sizeof(mgbfs::graded_plane_push::Meta);}
+extern "C" int mgbfs_rolling_graded_permutation_traverse_word_push_v3(
+    uint32_t n,const uint32_t* moves,uint32_t move_count,const uint64_t* positive_words,uint64_t word_count,const uint32_t* devices,
+    uint32_t device_count,const uint64_t* owner_ends,uint64_t* layers,
+    uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t cap,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated,
+    uint64_t* commits,uint32_t* modes,uint64_t budget_ns,uint32_t* scan_stop,uint32_t history_expected,
+    const uint64_t* requested_core,const uint64_t* requested_aux,const uint64_t* headroom,
+    uint64_t* actual_core,uint64_t* actual_aux,uint32_t* flags,uint64_t* stats,uint64_t* owner_rows,uint64_t* costs){
+    if(!owner_rows||!positive_words)return 1;
+    return traverse_rolling(n,moves,move_count,devices,device_count,owner_ends,layers,layer_capacity,penultimate_ids,terminal_ids,cap,result,cancel,context,error,error_capacity,allocated,commits,modes,budget_ns,scan_stop,history_expected,requested_core,requested_aux,headroom,actual_core,actual_aux,flags,stats,owner_rows,costs,positive_words,word_count,3);
 }

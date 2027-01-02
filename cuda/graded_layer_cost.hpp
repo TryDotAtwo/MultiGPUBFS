@@ -100,12 +100,12 @@ inline void pool(Envelope& out,uint64_t lo,uint64_t hi){
     out.lo=std::min(out.lo,lo);out.hi=std::max(out.hi,hi);
 }
 #endif
-inline bool prefer_rolling_pull(Row& current,const uint64_t* records,const uint64_t* layers,
+inline unsigned prefer_rolling_pull(Row& current,const uint64_t* records,const uint64_t* layers,
     uint64_t layer,uint64_t p,uint64_t R,uint64_t f,uint64_t C,uint64_t k,
-    unsigned period,unsigned history,uint32_t cap,unsigned kind){
+    unsigned period,unsigned history,uint32_t cap,unsigned kind,bool bidirectional=false,bool logical_push=true){
 #if !defined(__SIZEOF_INT128__)
     (void)current;(void)records;(void)layers;(void)layer;(void)p;(void)R;(void)f;(void)C;(void)k;
-    (void)period;(void)history;(void)cap;(void)kind;return false;
+    (void)period;(void)history;(void)cap;(void)kind;(void)bidirectional;(void)logical_push;return 0;
 #else
     if(!current.out||!records||!layers||history<=1||f<=cap||!k||f>UINT64_MAX/k||
         p>C||R>p||C-p>UINT64_MAX/k||(kind!=2&&kind!=3))return false;
@@ -144,8 +144,9 @@ inline bool prefer_rolling_pull(Row& current,const uint64_t* records,const uint6
     if(!push.valid()||!pull.valid())return false;
     current.v[PUSH_LO]=push.lo;current.v[PUSH_HI]=push.hi;
     current.v[PULL_LO]=pull.lo;current.v[PULL_HI]=pull.hi;
-    if(pull.hi<push.lo){current.v[DECISION]=1;return true;}
-    return false;
+    if(logical_push&&pull.hi<push.lo){current.v[DECISION]=1;return 1;}
+    if(bidirectional&&!logical_push&&push.hi<pull.lo){current.v[DECISION]=2;return 2;}
+    return 0;
 #endif
 }
 

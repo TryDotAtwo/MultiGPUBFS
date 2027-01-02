@@ -2122,7 +2122,11 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
         phase_rows=native_result["graded_layer_phase_costs"];graded=native_result.get("graded_plane_push")
         if committed is None or graded is None or len(phase_rows)!=len(sizes)-1+bool(graded.get("empty_terminal_mode")):
             raise RuntimeError("GRADED_PHASE_COST_SCOPE")
+        version=native_result.get("graded_layer_cost_version",1)
+        if type(version) is not int or version not in (1,2,3):
+            raise RuntimeError("GRADED_PHASE_COST_VERSION")
         report["graded_layer_phase_costs"]=phase_rows
+        report["graded_layer_cost_version"]=version
         report["graded_phase_cost_scope"]="COMPLETE_EXPANSIONS_ACTUAL_HOST_STEADY_CLOCK"
     if native_result.get("ternary_layer_phase_costs") is not None:
         phase_costs=native_result["ternary_layer_phase_costs"]

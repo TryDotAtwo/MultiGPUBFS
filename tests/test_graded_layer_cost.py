@@ -150,3 +150,41 @@ def test_multi_age_phase_cost_override_and_unknown_support():
     other=rows[:5]
     other[1]=dict(other[1],mode=1,kind=0,pull_ns=70,pull_neutral=999)
     assert _rolling_bounds(other,layers,6,60,20,30,1000,2,2,2,3,1)[-1]==2**64-1
+
+
+def test_multi_age_phase_cost_can_override_logical_pull_only_with_v3():
+    from multigpubfs.graded_layer_cost import _rolling_bounds
+    req=dict(owner_word_ends=[50],rank_domain=2000,rolling_history=2,rolling_slots=20,
+        lifted_tuple_grade=True,lifted_period=2,lifted_labels=8,
+        graded_push_core=[0],graded_push_snapshot=[200],graded_push_auxiliary=[200])
+    layers=[1,8,50,100,200,150,100];modes=[0,2,2,2,2,1,2]
+    commits=[0,1000,2000,3000,4000,105000,106000]
+    owners=[[0,0,0,1],[2,0,1,8],[2,1,8,50],[2,8,50,100],
+            [3,51,100,200],[1,108,200,150],[3,250,150,100]]
+    flat_owners=[v for row in owners for v in row]
+    with pytest.raises(RuntimeError,match="GRADED_COMPACT_PUSH_RECEIPT"):
+        validate_compact_receipt(req,[0],[200],1,flat_owners,layers,modes,3,sum(layers),False,0)
+    receipt=validate_compact_receipt(req,[0],[200],1,flat_owners,layers,modes,3,sum(layers),False,0,
+                                    empirical_push_layers=(6,))
+    rows=[
+        _row(total_ns=100,push_ns=30,old=0,current=1,following=8,mode=2,kind=2,source_scan_words=50,push_edges=8),
+        _row(total_ns=100,push_ns=30,old=1,current=8,following=50,mode=2,kind=2,source_scan_words=50,push_edges=64),
+        _row(total_ns=100,push_ns=30,old=8,current=50,following=100,mode=2,kind=2,source_scan_words=50,push_edges=400),
+        _row(total_ns=100,push_ns=20,clear_ns=2,old=51,current=100,following=200,mode=2,kind=3,
+             source_scan_words=50,push_edges=800,copied_old_words=50,clear_old=1),
+        _row(total_ns=100000,pull_ns=1000,old=108,current=200,following=150,mode=1,pull_words=50,pull_neutral=892),
+    ]
+    bounds=_rolling_bounds(rows,layers,6,250,50,150,1000,8,2,2,3,1)
+    assert bounds is not None and bounds[1]<bounds[2]
+    rows.append(_row(total_ns=200,push_ns=20,clear_ns=50,old=250,current=150,following=100,
+        mode=2,kind=3,source_scan_words=50,push_edges=1200,copied_old_words=50,clear_old=50,
+        decision=2,**dict(zip(("push_lo","push_hi","pull_lo","pull_hi"),bounds))))
+    flat=[0]*len(FIELDS)+[row[k] for row in rows for k in FIELDS]
+    assert validate_phase_rows(flat,layers,commits,modes,req,receipt,107000,1,cost_version=3)==rows
+    for version in (1,2):
+        with pytest.raises(RuntimeError,match="GRADED_PHASE_COST_RECEIPT"):
+            validate_phase_rows(flat,layers,commits,modes,req,receipt,107000,1,cost_version=version)
+    for key,value in (("decision",0),("push_hi",bounds[1]+1),("pull_lo",bounds[2]+1)):
+        bad=flat.copy();bad[-len(FIELDS)+FIELDS.index(key)]=value
+        with pytest.raises(RuntimeError,match="GRADED_PHASE_COST_RECEIPT"):
+            validate_phase_rows(bad,layers,commits,modes,req,receipt,107000,1,cost_version=3)

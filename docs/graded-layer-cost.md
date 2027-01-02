@@ -142,3 +142,20 @@ incomplete bounded prefix is not a completed traversal. Physical peak
 absence or incorrect layers fail acceptance. Small cases may intentionally
 fit one rank even with several visible GPUs: owner cuts and actual report,
 not requested GPU count, establish whether a distributed path executed.
+
+### Bidirectional conditional selection (rolling v3)
+
+For the same single-owner zero/full-snapshot multi-age geometry,
+the work-count comparison is now a default, not a universal
+restriction on the exact push kernel. Both directions are permitted
+only with admitted scratch, nonempty neutral target, and a strict
+separation of the conditional same-invocation intervals. If the
+ordinary work-count rule prefers pull, an observed phase envelope
+with push upper strictly below pull lower may choose push. No
+new observation is forced. Missing support, overlapping intervals,
+multiple owners, compressed preparation, and old native symbols
+retain the existing rules. The v3 native symbols are separate from
+v2; the worker independently checks any exceptional push against
+actual owner geometry and recomputes its phase bounds before
+accepting a receipt. This is a forecast under the stated model,
+not a physical timing guarantee.

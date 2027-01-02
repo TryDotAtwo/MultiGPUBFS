@@ -223,15 +223,15 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         graded_types.extend([ct.POINTER(u32),u64,u32,u32,u64,u64])
         graded_args.extend([(u32*len(fwd))(*fwd),len(fwd),request["lifted_forward_states"],
                             request["lifted_forward_edges"],request["lifted_pair_work"],request["lifted_pair_nodes"]])
-    graded_costs=None
+    graded_costs=None;graded_cost_version=1
     rolling_sparse=False
     if rolling and not lifted and graded_request and not bounded:
         stem="word_push" if word_stream else "rolling_push"
-        marker=getattr(library,prefix+"_"+stem+"_v2",None)
-        arm=getattr(library,prefix+"_traverse_"+stem+"_v2",None)
-        if marker is None or arm is None or marker()!=request["graded_push_compact_metadata_bytes"]:
-            marker=getattr(library,prefix+"_"+stem+"_v1",None)
-            arm=getattr(library,prefix+"_traverse_"+stem+"_v1",None)
+        for version in (3,2,1):
+            marker=getattr(library,prefix+"_"+stem+f"_v{version}",None)
+            arm=getattr(library,prefix+"_traverse_"+stem+f"_v{version}",None)
+            if marker is not None and arm is not None and marker()==request["graded_push_compact_metadata_bytes"]:
+                graded_cost_version=version;break
         if marker is not None and arm is not None and marker()==request["graded_push_compact_metadata_bytes"]:
             if __package__:
                 from .graded_layer_cost import FIELDS as graded_cost_fields
@@ -255,11 +255,11 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         else:
             from graded_layer_cost import FIELDS as graded_cost_fields
         stem="word_cost" if word_stream else "compact_cost"
-        cost_marker=getattr(library,prefix+"_"+stem+"_v2",None)
-        cost_function=getattr(library,prefix+"_traverse_"+stem+"_v2",None)
-        if cost_marker is None or cost_function is None or cost_marker()!=len(graded_cost_fields):
-            cost_marker=getattr(library,prefix+"_"+stem+"_v1",None)
-            cost_function=getattr(library,prefix+"_traverse_"+stem+"_v1",None)
+        for version in ((3,2,1) if request.get("rolling_history",1)>1 else (2,1)):
+            cost_marker=getattr(library,prefix+"_"+stem+f"_v{version}",None)
+            cost_function=getattr(library,prefix+"_traverse_"+stem+f"_v{version}",None)
+            if cost_marker is not None and cost_function is not None and cost_marker()==len(graded_cost_fields):
+                graded_cost_version=version;break
         if cost_marker is not None and cost_function is not None and cost_marker()==len(graded_cost_fields):
             try:graded_costs=(u64*((len(layers)+1)*len(graded_cost_fields)))()
             except (MemoryError,OverflowError):graded_costs=None
@@ -368,9 +368,19 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
             else:
                 from graded_plane_push import validate_compact_receipt
             terminal=bool(graded_stats[7])
+            # Only the new ABI may provisionally authorize a nonlogical push;
+            # the full independent phase verifier below must confirm it.
+            empirical_push=()
+            if graded_costs is not None and graded_cost_version==3:
+                if __package__:
+                    from .graded_layer_cost import FIELDS
+                else:
+                    from graded_layer_cost import FIELDS
+                empirical_push=tuple(i for i in range(1,result.layer_count+terminal)
+                    if graded_costs[i*len(FIELDS)+FIELDS.index("decision")]==2)
             graded_receipt=validate_compact_receipt(request,list(graded_core),list(graded_aux),graded_flags.value,
                 compact_rows[:(result.layer_count+terminal)*world*4],layers[:result.layer_count],commit_modes,
-                result.status,result.states,bounded,graded_stats[7])
+                result.status,result.states,bounded,graded_stats[7],empirical_push_layers=empirical_push)
         else:
             graded_receipt=validate_receipt(request,list(graded_core),list(graded_snapshot),graded_flags.value,
                 list(graded_stats) if graded_native else None,layers[:result.layer_count],commit_modes,
@@ -384,7 +394,7 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         terminal=bool(graded_stats[7])
         graded_phase_rows=validate_phase_rows(
             graded_costs[:(result.layer_count+terminal)*len(FIELDS)],layers[:result.layer_count],
-            commits[:result.layer_count],commit_modes,request,graded_receipt,result.wall_ns,terminal_capacity)
+            commits[:result.layer_count],commit_modes,request,graded_receipt,result.wall_ns,terminal_capacity,cost_version=graded_cost_version)
     return dict(layers=layers[:result.layer_count],status=result.status,states=result.states,ternary_sparse=sparse,
                 ternary_peer_mode=peer_mode.value if peer_mode.value else None,ternary_dihedral=dihedral,
                 ternary_dihedral_local_generators=actual_local.value if dihedral else None,
@@ -396,4 +406,5 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
                 peer_bytes=None,layer_committed_seconds=commit_seconds,
                 layer_commit_clock="NATIVE_STEADY_INCLUDING_PRIOR_ID_EXTRACTION" if timed else None,
                 layer_commit_modes=commit_modes,ternary_layer_phase_costs=phase_rows,graded_plane_push=graded_receipt,graded_layer_phase_costs=graded_phase_rows,
+                graded_layer_cost_version=graded_cost_version if graded_phase_rows is not None else None,
                 low_bit_scan_budget=clock_receipt)
