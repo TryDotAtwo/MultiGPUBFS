@@ -777,14 +777,14 @@ class SchreierProductGraph:
         if refined:decoder=decoder+(self.blocks.intrinsic_partitions,)
         if featured:decoder=decoder+(tuple(tuple(f.partition for f in c.factors) if c is not None else None
                                             for c in self.blocks.charts),self.blocks.native_catalogues)
-        return dict(schema=1,kind="root-function-product-v1" if direct else "localized-product-v1" if localized else "triangular-product-v1" if triangular else "separable-dependency-v1" if separable else ("schreier-product-v5" if self.blocks.facts.get("incidence_blocks") else "schreier-product-v4" if self.blocks.facts["coarsening"] else "schreier-product-v3") if featured else "schreier-product-v2" if refined else "schreier-product-v1",
+        return dict(schema=1,kind="root-function-product-v1" if direct else "localized-product-v1" if localized else "triangular-product-v1" if triangular else ("separable-dependency-v2" if self.facts.get("separable_early_policy") else "separable-dependency-v1") if separable else ("schreier-product-v5" if self.blocks.facts.get("incidence_blocks") else "schreier-product-v4" if self.blocks.facts["coarsening"] else "schreier-product-v3") if featured else "schreier-product-v2" if refined else "schreier-product-v1",
                     original_graph_sha256=self.source_digest,
                     native_graph_sha256=self.graph.digest(),original_state_elements=len(self.start),
                     native_state_elements=self.graph.state_elements,reachable_states=self.hull_size,
                     decoder_sha256=sha256(json.dumps(decoder,separators=(",",":"),sort_keys=True).encode()).hexdigest())
 
 
-def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True,coarsen=True,incidence=True,direct=True,localized=True,triangular=True,separable=True):
+def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True,coarsen=True,incidence=True,direct=True,localized=True,triangular=True,separable=True,early_separable=True):
     """Produce an ordinary native permutation graph only on a strict
     certified width reduction. Preserve source labels and physical rows.
     This is a structural candidate, not a measured GPU selection.
@@ -811,16 +811,49 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
         if direct_enabled and localized and root_blocks is None and len(factors)>1:
             from .independent_product_coordinates import compile_independent_product
             lease=max(0,input_lease-direct_receipt.get("work",0))
+            def early_probe(supports,local_orbits):
+                nonlocal separable_blocks,separable_receipt
+                if not separable or not early_separable or len(rows)<=2:return False
+                # Removing one target can create a new singleton
+                # label on incomplete source i only from support {i,t}.
+                # Intersect these necessary actual target sets.
+                neighbors=[0]*len(rows);selection=0
+                for mask in supports.values():
+                    storage.check();selection+=1
+                    if mask.bit_count()==2:
+                        low=mask&-mask;high=mask^low
+                        neighbors[low.bit_length()-1]|=high
+                        neighbors[high.bit_length()-1]|=low
+                possible=(1<<len(rows))-1
+                for i,(r,n) in enumerate(zip(rows,local_orbits)):
+                    if n<len(r):selection+=1;possible&=neighbors[i]|(1<<i)
+                targets=tuple(i for i in range(len(rows)) if possible>>i&1)
+                separable_receipt=dict(work=selection,selection_work=selection,early_targets=targets,attempts=())
+                if not targets or selection>=input_lease:return False
+                from .separable_dependency_coordinates import compile_separable_coordinates
+                r={};separable_blocks=compile_separable_coordinates(rows,moves,storage,
+                     lease=input_lease-selection,receipt=r,targets=targets,singleton_only=True)
+                separable_receipt.update(work=selection+r.get("work",0),attempts=r.get("attempts",()))
+                if separable_blocks is not None:separable_blocks.work+=selection
+                return separable_blocks is not None
             localized_blocks=compile_independent_product(rows,moves,storage,
-                    lease=lease,receipt=localized_receipt,triangular=triangular)
+                    lease=lease,receipt=localized_receipt,triangular=triangular,
+                    after_singletons=early_probe if separable and early_separable else None)
             # A failed full-product proof may mean that a small
             # joint observable depends on an independent product.
             # Buy a factorized equivariance certificate, not a
             # full table of that possibly exponential product.
-            if separable and localized_blocks is None and len(factors)>2:
+            if separable and localized_blocks is None and separable_blocks is None and len(factors)>2:
                 from .separable_dependency_coordinates import compile_separable_coordinates
+                prior_sep=separable_receipt.get("work",0);r={}
+                old_attempts=separable_receipt.get("attempts",())
+                excluded={a["target"] for a in old_attempts if a.get("status") in
+                          ("LABEL_COLLISION","EQUIVARIANCE_REFUTED","TARGET_NOT_SURJECTIVE")}
                 separable_blocks=compile_separable_coordinates(rows,moves,storage,
-                                      lease=input_lease,receipt=separable_receipt)
+                    lease=max(0,input_lease-prior_sep),receipt=r,
+                    targets=tuple(i for i in range(len(rows)) if i not in excluded))
+                separable_receipt.update(work=prior_sep+r.get("work",0),attempts=old_attempts+r.get("attempts",()))
+                if separable_blocks is not None:separable_blocks.work+=prior_sep
             # A complete projected failure dominates the old proof
             # language (old localized powers are powers of the new,
             # smaller projected LCM powers; old commutators project).
@@ -853,6 +886,7 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
             info=dict(status="CERTIFIED",input_lease=input_lease,witness_floor=codec.domain,
                       direct_root_attempt=direct_receipt,localized_product=localized_receipt,
                       localized_product_portfolio=portfolio)
+            if separable_receipt:info["separable_dependency_attempt"]=separable_receipt
             if triangular_attempt is not None:
                 info["triangular_attempt"]=triangular_attempt
                 info["localized_product_total_acquisition_work"]=portfolio["acquisition_work"]+triangular_attempt.get("work",0)
@@ -873,6 +907,7 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
             info=dict(status="CERTIFIED",input_lease=input_lease,witness_floor=codec.domain,
                       direct_root_attempt=direct_receipt,localized_product_attempt=localized_receipt,
                       separable_dependency=separable_receipt,grouped_local_refinement=refinement,
+                      separable_early_policy=early_separable,
                       separable_total_acquisition_work=prior+refinement.get("work",0))
         else:
             if len(factors)<2:return None
@@ -951,7 +986,7 @@ def restore_schreier_product_graph(original,supplied):
     trust externally supplied graph dimensions or decoder hashes.
     """
     from .structural_storage import ProofStorage
-    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1")
+    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1","separable-dependency-v2")
             or supplied.get("schema")!=1 or supplied.get("original_graph_sha256")!=original.digest()
             or type(supplied.get("native_state_elements")) is not int
             or not 0<supplied["native_state_elements"]<original.state_elements):
@@ -959,12 +994,12 @@ def restore_schreier_product_graph(original,supplied):
     plan=compile_schreier_product_graph(original,ProofStorage(None),
                                          maximum_elements=supplied["native_state_elements"],
                                          intrinsic=supplied["kind"]!="schreier-product-v1",
-                                         features=supplied["kind"] in ("schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1"),
-                                         coarsen=supplied["kind"] in ("schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1"),
-                                         incidence=supplied["kind"] in ("schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1"),
-                                         direct=supplied["kind"] in ("root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1"),
-                                         localized=supplied["kind"] in ("localized-product-v1","triangular-product-v1","separable-dependency-v1"),
-                                         triangular=supplied["kind"] in ("triangular-product-v1","separable-dependency-v1"),
-                                         separable=supplied["kind"]=="separable-dependency-v1")
+                                         features=supplied["kind"] in ("schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1","separable-dependency-v2"),
+                                         coarsen=supplied["kind"] in ("schreier-product-v4","schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1","separable-dependency-v2"),
+                                         incidence=supplied["kind"] in ("schreier-product-v5","root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1","separable-dependency-v2"),
+                                         direct=supplied["kind"] in ("root-function-product-v1","localized-product-v1","triangular-product-v1","separable-dependency-v1","separable-dependency-v2"),
+                                         localized=supplied["kind"] in ("localized-product-v1","triangular-product-v1","separable-dependency-v1","separable-dependency-v2"),
+                                         triangular=supplied["kind"] in ("triangular-product-v1","separable-dependency-v1","separable-dependency-v2"),
+                                         separable=supplied["kind"] in ("separable-dependency-v1","separable-dependency-v2"), early_separable=supplied["kind"]=="separable-dependency-v2")
     if plan is None or plan.proof()!=dict(supplied):return None
     return plan

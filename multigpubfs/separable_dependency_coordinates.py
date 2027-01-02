@@ -38,7 +38,7 @@ class SeparableTupleCodec:
         return tuple(out)
 
 
-def compile_separable_dependency(rows,moves,target,storage,*,lease,receipt=None):
+def compile_separable_dependency(rows,moves,target,storage,*,lease,receipt=None,singleton_only=False):
     """Certify a proposed dependent factor over a full localized source product."""
     rows=tuple(rows);moves=tuple(moves)
     if not 0<=target<len(rows) or not moves or any(not r for r in rows):return None
@@ -61,7 +61,7 @@ def compile_separable_dependency(rows,moves,target,storage,*,lease,receipt=None)
             seen_labels[a]=m[target];projected.append(a)
         projected=tuple(projected)
         p=compile_independent_product(tuple(rows[i] for i in sources),projected,storage,
-                                      lease=lease-work,receipt=proof_receipt)
+                                      lease=lease-work,receipt=proof_receipt,singleton_only=singleton_only)
         work+=proof_receipt.get("work",0)
         if p is None:status="SOURCE_PRODUCT_UNCERTIFIED";return None
         for m in {m[target] for m in moves}:
@@ -143,19 +143,19 @@ def compile_separable_dependency(rows,moves,target,storage,*,lease,receipt=None)
                                              pair_peak=peak,target=target,pair_groups=groups_checked)
 
 
-def compile_separable_coordinates(rows,moves,storage,*,lease,receipt=None):
+def compile_separable_coordinates(rows,moves,storage,*,lease,receipt=None,targets=None,singleton_only=False):
     """Select a witnessed single joint dependent factor, not a guessed one."""
     work=0;attempts=[]
     # The finite pair-state proof has target-domain-squared upper
     # state count. Try the cheaper actual target geometry first.
-    order=sorted(range(len(rows)),key=lambda i:(len(rows[i])**2*sum(len(r) for j,r in enumerate(rows) if j!=i),
+    order=sorted(range(len(rows)) if targets is None else targets,key=lambda i:(len(rows[i])**2*sum(len(r) for j,r in enumerate(rows) if j!=i),
                                               -len(rows[i]),i))
     try:
         for target in order:
             storage.check()
             if work>=lease:break
             r={};plan=compile_separable_dependency(rows,moves,target,storage,
-                                               lease=lease-work,receipt=r)
+                                               lease=lease-work,receipt=r,singleton_only=singleton_only)
             work+=r.get("work",0);attempts.append(r)
             if plan is not None:
                 # Include all actually purchased earlier proposals.

@@ -73,7 +73,7 @@ def test_separable_source_word_order_with_nonabelian_target():
 @pytest.mark.parametrize("k,expected",[(8,32),(12,48),(20,80)])
 def test_large_separable_matrix_and_grouped_colored_coordinates(k,expected):
     from multigpubfs.schreier_digits import compile_schreier_product_graph,restore_schreier_product_graph
-    source,moves=_matrix_source(k);p=compile_schreier_product_graph(source,ProofStorage(None))
+    source,moves=_matrix_source(k);p=compile_schreier_product_graph(source,ProofStorage(None),early_separable=False)
     assert p.proof()["kind"]=="separable-dependency-v1" and p.hull_size==12**k
     assert p.graph.state_elements==expected
     assert p.facts["separable_dependency"]["attempts"][-1]["pair_peak"]==3
@@ -106,7 +106,8 @@ def test_exhausted_separable_source_probe_accounts_work():
     assert r["work"]<=80 and r["work"]==sum(x["work"] for x in r["attempts"])
 
 
-def test_separable_complete_archive_and_original_layer_sets(tmp_path):
+@pytest.mark.parametrize("early",[False,True])
+def test_separable_complete_archive_and_original_layer_sets(tmp_path,early):
     from types import SimpleNamespace
     from hashlib import sha256
     import json
@@ -114,8 +115,9 @@ def test_separable_complete_archive_and_original_layer_sets(tmp_path):
     from multigpubfs.traversal_coordinates import _SchreierProof,restore_traversal_result
     from multigpubfs.traversal_receipt import write_analytic_state_archive,write_state_archive,iter_archived_states,completed_archive_rank_bytes
     from test_traversal_coordinates import _write_native
-    source,moves=_matrix_source(2);p=compile_schreier_product_graph(source,ProofStorage(None))
-    assert p.proof()["kind"]=="separable-dependency-v1" and p.hull_size==144
+    source,moves=_matrix_source(2);p=compile_schreier_product_graph(source,ProofStorage(None),early_separable=early)
+    kind="separable-dependency-v2" if early else "separable-dependency-v1"
+    assert p.proof()["kind"]==kind and p.hull_size==144
     native=p.graph;n=p.hull_size;proof=_SchreierProof(p);path=tmp_path/"pending";path.mkdir()
     layers=native.exact_layers(n);sizes=list(map(len,layers))
     # Independent source tuple oracle, every labelled transition.
@@ -133,7 +135,7 @@ def test_separable_complete_archive_and_original_layer_sets(tmp_path):
     report["state_archive"]=write_state_archive(path,report,[rank])
     restored=restore_traversal_result(source,native,path,report,proof,save_all_states=True)
     archive=json.loads(json.dumps(restored["state_archive"]));end=tmp_path/"final";path.rename(end)
-    assert archive["coordinates"]["kind"]=="separable-dependency-v1"
+    assert archive["coordinates"]["kind"]==kind
     assert sum(x["states"]["bytes"] for x in archive["storage"]["ranks"])==8*n*native.state_elements
     assert len(layers)==len(expected)
     for d,layer in enumerate(expected):assert set(iter_archived_states(end,archive,d))==layer
@@ -144,3 +146,43 @@ def test_separable_complete_archive_and_original_layer_sets(tmp_path):
     (end/"state-archive.json").write_bytes(raw);archive["manifest_sha256"]=sha256(raw).hexdigest()
     with pytest.raises(RuntimeError,match="STATE_ARCHIVE_COLUMN_CERTIFICATE"):
         list(iter_archived_states(end,archive,0))
+
+
+def test_early_omission_probe_uses_actual_support_and_preserves_v1_restore():
+    from multigpubfs.schreier_digits import compile_schreier_product_graph,restore_schreier_product_graph
+    for k in (4,8):
+        source,_=_matrix_source(k)
+        old=compile_schreier_product_graph(source,ProofStorage(None),early_separable=False)
+        new=compile_schreier_product_graph(source,ProofStorage(None))
+        assert new.proof()["kind"]=="separable-dependency-v2"
+        assert new.graph.state_elements==4*k
+        assert new.facts["separable_dependency"]["early_targets"]==(k,)
+        assert new.facts["localized_product_attempt"]["status"]=="SEPARABLE_ACCEPTED"
+        assert new.facts["separable_total_acquisition_work"]<old.facts["separable_total_acquisition_work"]
+        assert restore_schreier_product_graph(source,new.proof()).proof()==new.proof()
+        assert restore_schreier_product_graph(source,old.proof()).proof()==old.proof()
+
+
+def test_refuted_early_omission_continues_same_projected_full_product():
+    from test_incidence_features import _subset_action
+    from multigpubfs import GraphDefinition
+    from multigpubfs.schreier_digits import compile_schreier_product_graph,restore_schreier_product_graph
+    (a,b),states=_subset_action(8,2);n=len(states);I=tuple(range(n));j=(0,1);t=(1,0)
+    maps=((a,I,t),(b,I,t),(I,a,t),(I,b,t),(I,I,t),(I,I,j));sizes=(n,n,2);w=sum(sizes)
+    matrices=[]
+    for move in maps:
+        M=[0]*(w*w);off=0
+        for m in move:
+            for x,y in enumerate(m):M[(off+y)*w+off+x]=1
+            off+=len(m)
+        matrices.append((M,2))
+    g=GraphDefinition.matrix(w,1,matrices,[v for q in sizes for v in [1]+[0]*(q-1)])
+    old=compile_schreier_product_graph(g,ProofStorage(None),early_separable=False)
+    new=compile_schreier_product_graph(g,ProofStorage(None))
+    assert old.proof()==new.proof() and new.proof()["kind"]=="triangular-product-v1"
+    assert new.hull_size==n*n*2 and new.graph.state_elements==18
+    r=new.facts["separable_dependency_attempt"]
+    assert r["early_targets"]==(2,)
+    assert r["attempts"][0]["status"]=="LABEL_COLLISION"
+    assert new.facts["localized_product"]["work"]==old.facts["localized_product"]["work"]
+    assert restore_schreier_product_graph(g,new.proof()).proof()==new.proof()

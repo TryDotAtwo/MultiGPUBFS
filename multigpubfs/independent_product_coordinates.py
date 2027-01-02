@@ -43,7 +43,7 @@ class TriangularProductCodec:
         return out
 
 
-def compile_independent_product(rows,moves,storage,*,lease,receipt=None,triangular=False):
+def compile_independent_product(rows,moves,storage,*,lease,receipt=None,triangular=False,singleton_only=False,after_singletons=None):
     """Every local factor is reachable via words fixing all others.
 
     Witness direct labels, arithmetic powers and actual commutators.
@@ -99,6 +99,10 @@ def compile_independent_product(rows,moves,storage,*,lease,receipt=None,triangul
             supports[label]=support
             if support.bit_count()==1:
                 i=support.bit_length()-1;install(i,move[i],((label,1),))
+        if not all_done():
+            if singleton_only:status="DIRECT_LOCAL_ORBIT_INCOMPLETE";return None
+            if after_singletons is not None and after_singletons(supports,tuple(map(len,reached))):
+                status="SEPARABLE_ACCEPTED";return None
         def cycles(m):
             old=cycle_cache.get(m)
             if old is not None:return old
