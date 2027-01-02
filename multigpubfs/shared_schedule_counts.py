@@ -11,7 +11,7 @@ from sys import getsizeof
 from dataclasses import dataclass
 
 from .coupled_layers import _close
-from .fitting_shared_paths import _seed,_child,_cost
+from .fitting_shared_paths import _seed,_child,_cost,_GroupedSuffixProfiles
 from .structural_storage import ProofStorage,ProofUnavailable
 
 
@@ -217,11 +217,30 @@ def count_shared_window(alphabet,targets,minimum,maximum,check,*,work_allowance=
     geometry=sum(len(local) for move in alphabet.moves for local in move)
     extent=minimum if output_bounded else maximum
     allowance=geometry*(extent+1) if work_allowance is None else work_allowance
-    lease=_Lease(check,allowance);effective=Counter();schedules=0
+    lease=_Lease(check,allowance);effective=Counter();schedules=0;grouped=False
     try:
         for _,target,suffix in targets:
             lease.tick();storage.refresh()
-            hist,num=_schedule_histogram(alphabet,target,suffix,maximum,lease,storage)
+            if isinstance(suffix,_GroupedSuffixProfiles):
+                grouped=True
+                # Distinct connected alphabets interleave freely. Count
+                # only local shared schedules, then shuffle full local
+                # words via the ordinary binomial convolution.
+                remaining=sum(suffix.minima);hist={0:1};num=0
+                slack=maximum-remaining
+                if slack<0:continue
+                for (_,sub,t,table),m in zip(suffix.components,suffix.minima):
+                    lease.tick();remaining-=m
+                    local,n=_schedule_histogram(sub,t,table,m+slack,lease,storage)
+                    num+=n;following={}
+                    for a,x in hist.items():
+                        for b,y in local.items():
+                            lease.tick()
+                            if a+b+remaining<=maximum:
+                                _add(following,a+b,x*y*comb(a+b,b),storage)
+                    hist=following;storage.refresh()
+            else:
+                hist,num=_schedule_histogram(alphabet,target,suffix,maximum,lease,storage)
             schedules+=num
             for length,value in hist.items():
                 lease.tick();effective[length]+=value
@@ -239,6 +258,7 @@ def count_shared_window(alphabet,targets,minimum,maximum,check,*,work_allowance=
         return tuple(sorted(hist.items())),dict(shared_window_count_status="EXACT",
                     shared_count_work=lease.work,shared_count_allowance=allowance,
                     shared_count_effective_schedules=schedules,shared_count_identity_labels=identities,
+                    shared_count_schedule_scope="sum_independent_components" if grouped else "global",
                     shared_count_local_polynomials=lease.local_polynomials,
                     shared_count_polynomial_hits=lease.polynomial_hits)
     except (ProofUnavailable,MemoryError) as exc:

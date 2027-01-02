@@ -1125,8 +1125,15 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     if deadline is not None and perf_counter() >= deadline:
         return deadline, {"_selection_timed_out": True}, None
     deferred_clock = []
+    fitting_probe=None
+    if graph.action_kind=="matrix" and mode=="window" and targets:
+        def fitting_probe(check):
+            from .fitting_shared_paths import compile_fitting_shared_paths
+            return compile_fitting_shared_paths(graph,_active_path_targets(graph,targets,direction),check,
+                extra=operator.index(extra_steps),require_hidden=True,require_private=True,
+                output_bounded=output_bounded,require_group_gain=True)
     options = analytic_path_options(graph, mode, deadline=deadline, target_count=target_count,
-                                    session=session, deferred_clock=deferred_clock)
+                                    session=session, deferred_clock=deferred_clock,fitting_probe=fitting_probe)
     if not options and targets and (deadline is None or perf_counter()<deadline):
         from .commuting_nearest import compile_commuting_nearest
         from .structural_storage import timed_check
@@ -1211,7 +1218,8 @@ def _select_analytic_path(graph, mode, max_seconds, started, *, tune, native_req
     return deadline, options, None if options else distance_proof
 
 
-def analytic_path_options(graph, mode, *, deadline=None, target_count=None, session=None, deferred_clock=None):
+def analytic_path_options(graph, mode, *, deadline=None, target_count=None, session=None, deferred_clock=None,
+                          fitting_probe=None):
     from .permutation_coordinates import StarTranspositionPaths, XorOrbit
     from .workload_geometry import (
         CyclicTranslationLayers, IndependentPermutationLayers, MatrixBlockProductLayers, MatrixTranslationProductLayers,
@@ -1270,6 +1278,8 @@ def analytic_path_options(graph, mode, *, deadline=None, target_count=None, sess
                 from .radix_layers import session_radix_layers
 
                 product = session_radix_layers(graph, check, session, deferred_clock=deferred_clock)
+            if product is None and fitting_probe is not None:
+                product=fitting_probe(check)
             if product is None:
                 product = MatrixBlockProductLayers.compile(graph, check=deadline_check)
             if product is None:

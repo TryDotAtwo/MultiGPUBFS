@@ -98,13 +98,29 @@ def _retain_profile(storage,p):
                                      for row in p)+5*storage.pointer)
 
 
-def _nearest_profiles(alphabet,eligible,storage):
+@dataclass(frozen=True)
+class _ProfileSolutions:
+    alphabet:object
+    root:tuple
+    parents:dict
+    found:dict
+
+    def word(self,codes,storage):
+        distance,p=self.found[codes];shared=[]
+        while p!=self.root:
+            storage.check();p,g=self.parents[p];shared.append(g)
+        shared.reverse()
+        storage.fits(storage.tuple_bytes(distance)+distance*storage.pointer)
+        word=_witness(self.alphabet,tuple(shared),codes,storage)
+        if len(word)!=distance:raise RuntimeError("FITTING_SHARED_WITNESS_DISTANCE")
+        return word,len(shared)
+
+
+def _profile_search(alphabet,eligible,storage,*,all_targets=False):
     check=storage.check
-    # Every shortest global walk is simple; the product of actual
-    # local orbit sizes is a certified upper bound on its length+1.
     cap=prod(alphabet.sizes)-1
     root=_seed(alphabet,(0,)*len(alphabet.sizes),False,check)
-    queue=deque([root]);depths={root:0};parents={};best=None;best_profile=None
+    queue=deque([root]);depths={root:0};parents={};best=None;found={}
     _retain_profile(storage,root)
     dominance=_ProfileDominance(len(alphabet.shared),storage)
     progress=ProofProgress(check);work=0;footprint=getsizeof(depths)+getsizeof(parents)
@@ -113,8 +129,15 @@ def _nearest_profiles(alphabet,eligible,storage):
         if depth>cap:continue
         for idx,target,codes in eligible:
             check();d=_cost(p,codes,depth,cap)
-            if d!=inf and (best is None or (d,idx)<best[:2]):
-                best=d,idx,target,codes;best_profile=p;cap=d
+            if d==inf:continue
+            if all_targets:
+                prior=found.get(codes)
+                if prior is None or d<prior[0]:
+                    if prior is None:storage.retain(getsizeof(codes)+5*storage.pointer+getsizeof(d))
+                    found[codes]=(d,p)
+                    if len(found)==len(eligible):cap=max(x[0] for x in found.values())
+            elif best is None or (d,idx)<best[:2]:
+                best=d,idx,target,codes;found={codes:(d,p)};cap=d
         if depth>=cap:continue
         for g in alphabet.shared:
             check();child=_child(alphabet,p,g,False,cap-depth-1,check);work+=1
@@ -127,17 +150,74 @@ def _nearest_profiles(alphabet,eligible,storage):
     facts=dict(shared_forward_profiles=len(depths),shared_forward_advances=work,
                shared_forward_dominance_checks=dominance.checked,
                shared_forward_dominance_pruned=dominance.pruned)
+    return best,_ProfileSolutions(alphabet,root,parents,found),facts
+
+
+def _nearest_profiles(alphabet,eligible,storage):
+    best,solutions,facts=_profile_search(alphabet,eligible,storage)
     if best is None:return None,facts
-    shared=[]
-    while best_profile!=root:
-        check();best_profile,g=parents[best_profile];shared.append(g)
-    shared.reverse()
     distance,idx,target,codes=best
-    storage.fits(storage.tuple_bytes(distance)+distance*storage.pointer)
-    word=_witness(alphabet,tuple(shared),codes,storage)
-    if len(word)!=distance:raise RuntimeError("FITTING_SHARED_WITNESS_DISTANCE")
-    facts["shared_witness_events"]=len(shared)
+    word,shared=solutions.word(codes,storage)
+    facts["shared_witness_events"]=shared
     return (distance,idx,target,word),facts
+
+
+def _component_alphabets(alphabet,check):
+    """Connected actual label supports are independent word alphabets."""
+    n=len(alphabet.sizes);parents=list(range(n));supports=[]
+    def root(i):
+        while parents[i]!=i:parents[i]=parents[parents[i]];i=parents[i]
+        return i
+    ids=tuple(tuple(range(k)) for k in alphabet.sizes)
+    for move in alphabet.moves:
+        check();active=tuple(i for i,m in enumerate(move) if m!=ids[i]);supports.append(active)
+        for i in active[1:]:parents[root(i)]=root(active[0])
+    parts={}
+    for i in range(n):parts.setdefault(root(i),[]).append(i)
+    if len(parts)==1:return ((tuple(range(n)),alphabet),)
+    out=[]
+    for factors in parts.values():
+        check();factors=tuple(factors);fset=set(factors)
+        labels=tuple(g for g,s in enumerate(supports) if s and s[0] in fset)
+        if any(not set(supports[g])<=fset for g in labels):raise RuntimeError("SHARED_COMPONENT_SUPPORT")
+        remap={g:k for k,g in enumerate(labels)}
+        sub=_Alphabet(tuple(alphabet.sizes[i] for i in factors),
+            tuple(tuple(alphabet.moves[g][i] for i in factors) for g in labels),
+            tuple(alphabet.aliases[g] for g in labels),
+            tuple(tuple(remap[g] for g in alphabet.private[i]) for i in factors),
+            tuple(remap[g] for g in alphabet.shared if g in remap),
+            tuple(alphabet.edges[i] for i in factors),
+            tuple(alphabet.reverse[i] for i in factors) if alphabet.reverse else ())
+        out.append((factors,sub))
+    return tuple(out)
+
+
+def _group_nearest(components,eligible,storage):
+    check=storage.check;solutions=[];facts={};local_minima={}
+    for factors,sub in components:
+        check();storage.refresh()
+        codes=tuple(dict.fromkeys(tuple(t[i] for i in factors) for _,_,t in eligible))
+        projected=tuple((i,t,t) for i,t in enumerate(codes))
+        _,sol,info=_profile_search(sub,projected,storage,all_targets=True)
+        solutions.append(sol)
+        for key,value in info.items():facts[key]=facts.get(key,0)+value
+    best=None
+    for idx,target,codes in eligible:
+        check();local=tuple(tuple(codes[i] for i in f) for f,_ in components)
+        minima=tuple(sol.found.get(t,(inf,None))[0] for sol,t in zip(solutions,local))
+        if inf in minima:continue
+        storage.retain(getsizeof(codes)+getsizeof(minima)+sum(map(getsizeof,minima))+3*storage.pointer)
+        local_minima[codes]=minima;distance=sum(minima)
+        if best is None or (distance,idx)<best[:2]:best=distance,idx,target,codes
+    facts["shared_path_independent_components"]=len(components)
+    if best is None:return None,facts,local_minima
+    distance,idx,target,codes=best;words=[];shared=0
+    for (factors,_),sol in zip(components,solutions):
+        local=tuple(codes[i] for i in factors);word,n=sol.word(local,storage)
+        words.extend(word);shared+=n
+    if len(words)!=distance:raise RuntimeError("SHARED_COMPONENT_DISTANCE")
+    facts["shared_witness_events"]=shared
+    return (distance,idx,target,tuple(words)),facts,local_minima
 
 
 def _local_witness(alphabet,i,shared,target,storage):
@@ -192,12 +272,41 @@ def _witness(alphabet,shared,codes,storage):
 class _SuffixProfiles:
     rows:tuple
     advances:int
+    def distance(self,state,remaining,check):
+        best=inf
+        for depth,p in self.rows:
+            check()
+            if depth>min(remaining,best):break
+            best=min(best,_cost(p,state,depth,min(remaining,best)))
+        return best
+
     def feasible(self,state,remaining,check):
         for depth,p in self.rows:
             check()
             if depth>remaining:break
             if _cost(p,state,depth,remaining)!=inf:return True
         return False
+
+
+@dataclass(frozen=True)
+class _GroupedSuffixProfiles:
+    components:tuple
+    minima:tuple
+
+    @property
+    def advances(self):return sum(p.advances for _,_,_,p in self.components)
+
+    @property
+    def profile_count(self):return sum(len(p.rows) for _,_,_,p in self.components)
+
+    def feasible(self,state,remaining,check):
+        # Each original step belongs to at most one component. Exact
+        # component suffix minima add, not a Cartesian profile product.
+        for factors,_,_,p in self.components:
+            check();d=p.distance(tuple(state[i] for i in factors),remaining,check)
+            if d==inf:return False
+            remaining-=d
+        return True
 
 
 def _suffix_profiles(alphabet,target,maximum,storage):
@@ -277,7 +386,7 @@ class FittingSharedWindow:
 
 @optional_proof
 def compile_fitting_shared_paths(graph,targets,check=None,*,extra=None,require_hidden=True,
-                                 require_private=False,output_bounded=False):
+                                 require_private=False,output_bounded=False,require_group_gain=False):
     storage=ProofStorage(check);check=storage.check
     model=compile_fitting_maps(graph,check,storage=storage,paths=True,require_hidden=require_hidden,
                                require_private=require_private)
@@ -301,6 +410,22 @@ def compile_fitting_shared_paths(graph,targets,check=None,*,extra=None,require_h
                 if witnessed:break
             if witnessed:break
         if not witnessed:return None
+    components=_component_alphabets(alphabet,check)
+    if require_group_gain:
+        # A private-only closure gives an actual Cartesian reachable
+        # lower bound within each connected group. If that exceeds the
+        # total local catalogue rows, materializing that group would
+        # require more vertex records than the hidden-factor proof.
+        # This priority is for the exact window-count offer, not a
+        # universal timing dominance claim.
+        if len(components)<2:return None
+        gain=False
+        for _,sub in components:
+            check()
+            p=_seed(sub,(0,)*len(sub.sizes),False,check)
+            if prod(sum(x!=inf for x in row) for row in p)>sum(sub.sizes):
+                gain=True;break
+        if not gain:return None
     indices=[]
     for rows in model.states:
         check();storage.retain(len(rows)*(3*storage.pointer+storage.tuple_bytes(2)))
@@ -316,22 +441,42 @@ def compile_fitting_shared_paths(graph,targets,check=None,*,extra=None,require_h
                shared_path_private_labels=sum(map(len,alphabet.private)),
                shared_path_shared_map_classes=len(alphabet.shared),
                shared_path_hull_orders=list(model.hull_orders),shared_path_splits=list(model.splits))
+    local_minima=None
     if not eligible:best=None
-    else:
+    elif len(components)==1:
         best,info=_nearest_profiles(alphabet,eligible,storage);facts.update(info)
+    else:
+        best,info,local_minima=_group_nearest(components,eligible,storage);facts.update(info)
     proof=FittingSharedNearest(best,facts)
     if extra is None:return proof
     if best is None:return FittingSharedWindow(proof,None,(),{"shared_window_count_status":"EXACT"},0)
     maximum=best[0]+extra
     if maximum>I64_MAX:return FittingSharedWindow(proof,None,(),{"shared_window_length_range":False})
-    suffix=[];work=0;count=0
+    suffix=[];work=0;count=0;cache={};cache_hits=0
     for idx,_,codes in eligible:
-        check();storage.refresh();p=_suffix_profiles(alphabet,codes,maximum,storage)
+        check();storage.refresh()
+        if local_minima is None:
+            p=_suffix_profiles(alphabet,codes,maximum,storage)
+            work+=p.advances;count+=len(p.rows)
+        else:
+            minima=local_minima.get(codes)
+            if minima is None or sum(minima)>maximum:continue
+            parts=[]
+            for k,(factors,sub) in enumerate(components):
+                target=tuple(codes[i] for i in factors);key=(k,target)
+                table=cache.get(key)
+                if table is None:
+                    table=_suffix_profiles(sub,target,maximum,storage)
+                    storage.retain(getsizeof(key)+3*storage.pointer);cache[key]=table
+                    work+=table.advances;count+=len(table.rows)
+                else:cache_hits+=1
+                parts.append((factors,sub,target,table))
+            p=_GroupedSuffixProfiles(tuple(parts),minima)
         if not p.feasible((0,)*len(alphabet.sizes),maximum,check):continue
-        suffix.append((idx,codes,p));work+=p.advances;count+=len(p.rows)
+        suffix.append((idx,codes,p))
     if not suffix:raise RuntimeError("FITTING_SHARED_WINDOW_NEAREST")
     window_facts=dict(shared_window_reverse_profiles=count,shared_window_reverse_advances=work,
-                      shared_window_target_count=len(suffix))
+                      shared_window_target_count=len(suffix),shared_window_reverse_cache_hits=cache_hits)
     exact=None
     # Counting is optional evidence. Under a real output deadline do
     # not spend time needed by the already certified streaming route.
