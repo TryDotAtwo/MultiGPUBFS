@@ -88,7 +88,7 @@ def test_actual_redundant_native_action_accepts_coarsening():
         moves.append(gather)
     source=GraphDefinition.permutation(moves,([1]*k+[0]*(w-k))*2)
     old=compile_schreier_product_graph(source,ProofStorage(None),coarsen=False)
-    new=compile_schreier_product_graph(source,ProofStorage(None))
+    new=compile_schreier_product_graph(source,ProofStorage(None),direct=False)
     assert old.graph.state_elements==7 and new.graph.state_elements==4
     assert new.hull_size==12 and new.proof()["kind"]=="schreier-product-v4"
     assert restore_schreier_product_graph(source,new.proof()).proof()==new.proof()

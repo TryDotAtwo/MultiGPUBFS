@@ -72,7 +72,7 @@ def test_incidence_native_schreier_coordinates_and_restore(k,tag,domain):
     from multigpubfs.schreier_digits import compile_schreier_product_graph,restore_schreier_product_graph
     source=_tagged_source(8,k,tag)
     old=compile_schreier_product_graph(source,ProofStorage(None),incidence=False)
-    new=compile_schreier_product_graph(source,ProofStorage(None))
+    new=compile_schreier_product_graph(source,ProofStorage(None),direct=False)
     assert old.graph.state_elements==domain
     assert new.graph.state_elements==8 and new.hull_size==domain
     assert new.proof()["kind"]=="schreier-product-v5"
@@ -96,7 +96,11 @@ def test_incidence_archive_and_comparable_rank_baseline_retention(tmp_path):
     from test_schreier_traversal_coordinates import _caps
     source=_tagged_source(8,2,32);pending=[]
     baseline,old=compile_traversal_coordinates(source,preset="maxmemory",env={},deferred_projection=pending)
-    native,proof=pending[0]
+    from multigpubfs.schreier_digits import compile_schreier_product_graph
+    from multigpubfs.traversal_coordinates import _SchreierProof
+    v5=compile_schreier_product_graph(source,ProofStorage(None),direct=False)
+    native,proof=v5.graph,_SchreierProof(v5)
+    pending=[(native,proof)]
     assert baseline.state_elements==28 and native.state_elements==8
     assert proof["kind"]=="schreier-product-v5"
     # The existing baseline already admits exactly the same ranked

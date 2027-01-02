@@ -422,7 +422,7 @@ def refine_feature_blocks(blocks,storage,*,lease,coarsen=False,portfolio_receipt
 
 
 
-def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work=0):
+def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work=0,receipt=None):
     """Offer invariant subset-orbit coordinates on every local block.
 
     Preserve the previous certified chart, including all acquired
@@ -481,6 +481,7 @@ def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work
             charts[i]=LocalFeatures((f,),lookup,r.get("work",0)+n)
             changed.add(i)
         except (ProofUnavailable,MemoryError):break
+    if receipt is not None:receipt.update(work=work,incidence_diagnostics=diagnostics)
     if not changed:return original
     rows=[];catalogues=[];indices=[];local=[]
     try:
@@ -512,6 +513,38 @@ def refine_incidence_blocks(blocks,storage,*,lease,intrinsic_work=0,feature_work
                      widths=tuple(len(r[0]) if r is not None else len(a) for r,a in zip(catalogues,rows)),
                      charts=tuple(dict(work=f.work,radices=f.radices,width=f.width) if f is not None else None for f in charts)))
     except (ProofUnavailable,MemoryError):return original
+    finally:
+        if receipt is not None:receipt.update(work=work,incidence_diagnostics=diagnostics)
+
+
+
+def refine_root_function_blocks(base,storage,*,input_lease):
+    """Reinvest replaced group-acquisition work, preserve old refinement."""
+    from .multiset_width_bound import narrower_multiset_product
+    # The original path had separate group and coordinate leases.
+    # Reallocate only the former's unused source work to incidence
+    # and arithmetic exclusion, keeping the full old refinement lease.
+    available=max(0,input_lease-base.work);incidence_receipt={};bound={}
+    best=refine_incidence_blocks(base,storage,lease=available,receipt=incidence_receipt)
+    inc_work=incidence_receipt.get("work",0)
+    def width(blocks):
+        return sum(blocks.widths) if isinstance(blocks,FeatureDigitBlocks) else sum(map(len,blocks.rows))
+    if best is not base:
+        possible=narrower_multiset_product(base.codec.domain,width(best),storage,
+                                           lease=available-inc_work,receipt=bound)
+        if possible is False:
+            return best,dict(incidence=incidence_receipt,arithmetic=bound,legacy_refinement_work=0,
+                             acquisition_work=base.work+inc_work+bound.get("work",0))
+    intrinsic_receipt={};feature_receipt={}
+    alternative=refine_intrinsic_blocks(base,storage,lease=input_lease,receipt=intrinsic_receipt)
+    old_work=intrinsic_receipt.get("work",0)
+    if isinstance(alternative,IntrinsicDigitBlocks):
+        alternative=refine_feature_blocks(alternative,storage,lease=input_lease-old_work,
+                                             coarsen=True,portfolio_receipt=feature_receipt)
+    old_work+=feature_receipt.get("work",0)
+    if width(alternative)<=width(best):best=alternative
+    return best,dict(incidence=incidence_receipt,arithmetic=bound,legacy_refinement_work=old_work,
+                     acquisition_work=base.work+inc_work+bound.get("work",0)+old_work)
 
 
 
@@ -568,22 +601,28 @@ class SchreierProductGraph:
     def proof(self):
         from hashlib import sha256
         import json
-        certificate=self.blocks.codec.certificate
-        decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
-                 self.blocks.codec.values,certificate.forwards,certificate.inverses,certificate.maps)
+        from .root_function_coordinates import RootFunctionCodec
+        direct=isinstance(self.blocks.codec,RootFunctionCodec)
+        if direct:
+            decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
+                     self.blocks.codec.representative,self.blocks.codec.table)
+        else:
+            certificate=self.blocks.codec.certificate
+            decoder=(self.start,self.positions,self.physical_rows,self.blocks.boundaries,
+                     self.blocks.codec.values,certificate.forwards,certificate.inverses,certificate.maps)
         featured=isinstance(self.blocks,FeatureDigitBlocks)
         refined=featured or isinstance(self.blocks,IntrinsicDigitBlocks)
         if refined:decoder=decoder+(self.blocks.intrinsic_partitions,)
         if featured:decoder=decoder+(tuple(tuple(f.partition for f in c.factors) if c is not None else None
                                             for c in self.blocks.charts),self.blocks.native_catalogues)
-        return dict(schema=1,kind=("schreier-product-v5" if self.blocks.facts.get("incidence_blocks") else "schreier-product-v4" if self.blocks.facts["coarsening"] else "schreier-product-v3") if featured else "schreier-product-v2" if refined else "schreier-product-v1",
+        return dict(schema=1,kind="root-function-product-v1" if direct else ("schreier-product-v5" if self.blocks.facts.get("incidence_blocks") else "schreier-product-v4" if self.blocks.facts["coarsening"] else "schreier-product-v3") if featured else "schreier-product-v2" if refined else "schreier-product-v1",
                     original_graph_sha256=self.source_digest,
                     native_graph_sha256=self.graph.digest(),original_state_elements=len(self.start),
                     native_state_elements=self.graph.state_elements,reachable_states=self.hull_size,
                     decoder_sha256=sha256(json.dumps(decoder,separators=(",",":"),sort_keys=True).encode()).hexdigest())
 
 
-def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True,coarsen=True,incidence=True):
+def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrinsic=True,features=True,coarsen=True,incidence=True,direct=True):
     """Produce an ordinary native permutation graph only on a strict
     certified width reduction. Preserve source labels and physical rows.
     This is a structural candidate, not a measured GPU selection.
@@ -595,45 +634,63 @@ def compile_schreier_product_graph(graph,storage,*,maximum_elements=None,intrins
     try:
         extract=_matrix_factors if graph.action_kind=="matrix" else _permutation_factors
         factors=extract(graph,storage,allow_dense_shared=True)
-        if factors is None or len(factors)<2:return None
+        direct_enabled=direct and intrinsic and features and coarsen and incidence
+        if not factors or len(factors)<2 and not direct_enabled:return None
         positions,rows,maps=zip(*factors);moves=tuple(zip(*maps));f=len(rows);g=len(moves)
         limit=graph.state_elements if maximum_elements is None else min(graph.state_elements,maximum_elements+1)
         input_lease=max(sum(len(r)*g for r in rows),
                         sum(len(r)*len(r[0])*len({m[i] for m in moves}) for i,r in enumerate(rows)))
-        info={}
-        c=compile_tuple_orbit(rows,moves,storage,lease=input_lease,geometry_unit=f*g,
-                              receipt=info,optimize_splits=True)
-        if c is None:return None
-        codec=SchreierDigits.from_certificate(c)
-        # Even perfectly independent nontrivial digits cannot use
-        # fewer one-hot elements than their sum. This excludes this
-        # particular representation, not other compact encodings.
-        if intrinsic and features:
-            # A product of local permutation orbits of total width W
-            # is bounded by W!, even for colored (not onehot) rows.
+        direct_receipt={};root_blocks=None
+        if direct_enabled:
+            from .root_function_coordinates import compile_root_function
+            root_blocks=compile_root_function(rows,moves,storage,lease=input_lease,receipt=direct_receipt)
+        if root_blocks is not None:
+            codec=root_blocks.codec
             bound=1
             for i in range(2,limit):
                 bound*=i
                 if bound>=codec.domain:break
             if bound<codec.domain:return None
-        elif intrinsic:
-            from .intrinsic_quotients import _prime_sum
-            # Any full Cartesian factorization of the digit product
-            # needs at least the sum of its prime factors.
-            if sum(_prime_sum(x,lambda n:check()) for x in codec.radix if x>1)>=limit:return None
-        elif sum(x for x in codec.radix if x>1)>=limit:return None
-        blocks=compile_digit_blocks(codec,moves,storage,lease=2*input_lease)
-        if blocks is None:return None
-        intrinsic_receipt={};feature_receipt={}
-        if intrinsic:blocks=refine_intrinsic_blocks(blocks,storage,lease=input_lease,receipt=intrinsic_receipt)
-        intrinsic_work=intrinsic_receipt.get("work",0)
-        if intrinsic and features and isinstance(blocks,IntrinsicDigitBlocks):
-            blocks=refine_feature_blocks(blocks,storage,lease=input_lease-intrinsic_work,
-                                          coarsen=coarsen,portfolio_receipt=feature_receipt)
-        feature_work=feature_receipt.get("work",0)
-        if intrinsic and features and coarsen and incidence and intrinsic_work+feature_work<input_lease:
-            blocks=refine_incidence_blocks(blocks,storage,lease=input_lease-intrinsic_work-feature_work,
-                                           intrinsic_work=intrinsic_work,feature_work=feature_work)
+            blocks,portfolio=refine_root_function_blocks(root_blocks,storage,input_lease=input_lease)
+            info=dict(status="CERTIFIED",input_lease=input_lease,witness_floor=codec.domain,
+                      root_function=direct_receipt,root_function_portfolio=portfolio)
+        else:
+            if len(factors)<2:return None
+            info={}
+            c=compile_tuple_orbit(rows,moves,storage,lease=input_lease,geometry_unit=f*g,
+                                  receipt=info,optimize_splits=True)
+            if c is None:return None
+            codec=SchreierDigits.from_certificate(c)
+            # Even perfectly independent nontrivial digits cannot use
+            # fewer one-hot elements than their sum. This excludes this
+            # particular representation, not other compact encodings.
+            if intrinsic and features:
+                # A product of local permutation orbits of total width W
+                # is bounded by W!, even for colored (not onehot) rows.
+                bound=1
+                for i in range(2,limit):
+                    bound*=i
+                    if bound>=codec.domain:break
+                if bound<codec.domain:return None
+            elif intrinsic:
+                from .intrinsic_quotients import _prime_sum
+                # Any full Cartesian factorization of the digit product
+                # needs at least the sum of its prime factors.
+                if sum(_prime_sum(x,lambda n:check()) for x in codec.radix if x>1)>=limit:return None
+            elif sum(x for x in codec.radix if x>1)>=limit:return None
+            blocks=compile_digit_blocks(codec,moves,storage,lease=2*input_lease)
+            if blocks is None:return None
+            intrinsic_receipt={};feature_receipt={}
+            if intrinsic:blocks=refine_intrinsic_blocks(blocks,storage,lease=input_lease,receipt=intrinsic_receipt)
+            intrinsic_work=intrinsic_receipt.get("work",0)
+            if intrinsic and features and isinstance(blocks,IntrinsicDigitBlocks):
+                blocks=refine_feature_blocks(blocks,storage,lease=input_lease-intrinsic_work,
+                                              coarsen=coarsen,portfolio_receipt=feature_receipt)
+            feature_work=feature_receipt.get("work",0)
+            if intrinsic and features and coarsen and incidence and intrinsic_work+feature_work<input_lease:
+                blocks=refine_incidence_blocks(blocks,storage,lease=input_lease-intrinsic_work-feature_work,
+                                               intrinsic_work=intrinsic_work,feature_work=feature_work)
+            if direct_receipt:info["direct_root_attempt"]=direct_receipt
         featured=isinstance(blocks,FeatureDigitBlocks)
         width=sum(blocks.widths) if featured else sum(map(len,blocks.rows))
         if not width or width>=limit:return None
@@ -671,7 +728,7 @@ def restore_schreier_product_graph(original,supplied):
     trust externally supplied graph dimensions or decoder hashes.
     """
     from .structural_storage import ProofStorage
-    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4","schreier-product-v5")
+    if (not isinstance(supplied,dict) or supplied.get("kind") not in ("schreier-product-v1","schreier-product-v2","schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1")
             or supplied.get("schema")!=1 or supplied.get("original_graph_sha256")!=original.digest()
             or type(supplied.get("native_state_elements")) is not int
             or not 0<supplied["native_state_elements"]<original.state_elements):
@@ -679,8 +736,9 @@ def restore_schreier_product_graph(original,supplied):
     plan=compile_schreier_product_graph(original,ProofStorage(None),
                                          maximum_elements=supplied["native_state_elements"],
                                          intrinsic=supplied["kind"]!="schreier-product-v1",
-                                         features=supplied["kind"] in ("schreier-product-v3","schreier-product-v4","schreier-product-v5"),
-                                         coarsen=supplied["kind"] in ("schreier-product-v4","schreier-product-v5"),
-                                         incidence=supplied["kind"]=="schreier-product-v5")
+                                         features=supplied["kind"] in ("schreier-product-v3","schreier-product-v4","schreier-product-v5","root-function-product-v1"),
+                                         coarsen=supplied["kind"] in ("schreier-product-v4","schreier-product-v5","root-function-product-v1"),
+                                         incidence=supplied["kind"] in ("schreier-product-v5","root-function-product-v1"),
+                                         direct=supplied["kind"]=="root-function-product-v1")
     if plan is None or plan.proof()!=dict(supplied):return None
     return plan
