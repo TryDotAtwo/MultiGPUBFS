@@ -62,3 +62,39 @@ def test_archive_replay_and_actual_memory_lease():
     stats,base=replay_full_domain_counts(plan["rank_domain"],module.REFERENCE,3,plan["ternary_sparse_entries"])
     assert (stats.push_layers,stats.pull_layers,stats.overflow_layers,stats.rebuilt_lists)==(64,45,4,4)
     assert (stats.push_edges,stats.pull_neutral,base)==(2535041436,2344626207889,5830048230906)
+
+def test_owner_distributed_lists_preserve_exact_layers_and_do_not_concentrate():
+    from multigpubfs.ternary_sparse_reference import sparse_ternary_owned_layers
+    rng=Random(7173);overflow=rebuild=push=pull=0
+    for n in range(2,81):
+        for _ in range(5):
+            adj=[set() for v in range(n)]
+            for u in range(n):
+                for v in range(u,n):
+                    if rng.randrange(n+1)==0:adj[u].add(v);adj[v].add(u)
+            root=rng.randrange(n);exact=reference(adj,root);degree=max(1,max(map(len,adj)))
+            world=rng.randrange(1,8);owner=[rng.randrange(world) for _ in range(n)]
+            for scenario in range(3):
+                capacities=[rng.randrange(0,1+n//2) for _ in range(world)] if scenario else [n]*world
+                layers,s=sparse_ternary_owned_layers(adj,root,owner,capacities,degree=degree)
+                assert layers==exact
+                overflow+=s.overflow_layers;rebuild+=s.rebuilt_lists
+                push+=s.push_layers;pull+=s.pull_layers
+    assert all(v>0 for v in (overflow,rebuild,push,pull))
+
+def test_actual_m2_owner_distributed_partition_work():
+    from multigpubfs.ternary_sparse_reference import sparse_ternary_owned_layers
+    path=Path(__file__).parents[1]/"benchmarks/preset-capacity/rapaport_auto.py"
+    spec=importlib.util.spec_from_file_location("rapaport_auto",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    g=module.graph(8,2);vertices=sorted(set(permutations(g.start)));idx={v:i for i,v in enumerate(vertices)}
+    adj=[tuple({idx[tuple(v[i] for i in m)] for m in g.action["generators"]}) for v in vertices]
+    root=idx[tuple(g.start)];exact=reference(adj,root)
+    words=(len(vertices)+19)//20
+    for world in (2,3,5):
+        ends=[words*(r+1)//world for r in range(world)]
+        owner=[next(r for r,end in enumerate(ends) if v//20<end) for v in range(len(vertices))]
+        capacities=[2048//world+r for r in range(world)]
+        actual,s=sparse_ternary_owned_layers(adj,root,owner,capacities,degree=3)
+        assert actual==exact
+        print(world,capacities,s)

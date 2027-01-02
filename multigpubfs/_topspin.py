@@ -633,6 +633,26 @@ def ternary_permutation_capacity_request(graph, max_seconds, capabilities, env, 
             if entries:
                 sparse=dict(ternary_sparse_entries=entries,ternary_sparse_rank=i,
                             ternary_sparse_id_bytes=id_bytes,ternary_sparse_headroom=reserve+_DENSE_CONTEXT_GUARD)
+    # Multiple arena owners use independently bounded, owner-local
+    # lists. The native ABI reports its per-peer metadata size.
+    metadata=capabilities.get("ternary_permutation_owned_hybrid_metadata_bytes",0)
+    active=[i for i,size in enumerate(plan["allocation_bytes"]) if size]
+    if len(active)>1 and type(metadata) is int and metadata>0:
+        id_bytes=8 if proof.domain>2**32 else 4
+        entries=[0]*len(devices);headroom=[0]*len(devices)
+        fixed=16+metadata*len(devices)
+        previous=0
+        for i,end in enumerate(plan["owner_word_ends"]):
+            owned=max(0,min(proof.domain,20*end)-20*previous)
+            previous=end
+            if i not in active:continue
+            reserve=inventory[i].get("additional_reserve_bytes",0)
+            slack=max(0,inventory[i]["free_bytes"]-reserve-plan["guarded_bytes"][i])
+            entries[i]=max(0,min(owned,(slack-fixed)//id_bytes))
+            headroom[i]=reserve+_DENSE_CONTEXT_GUARD
+        if any(entries):
+            sparse=dict(ternary_sparse_entries_by_rank=entries,ternary_sparse_headroom_by_rank=headroom,
+                        ternary_sparse_id_bytes=id_bytes,ternary_sparse_metadata_bytes=metadata)
     return dict(ternary_permutation=True,n=len(proof.coordinates),mode="dense",
                 rank_layout="ternary_lex",rank_domain=proof.domain,allocated_rank_domain=proof.domain,
                 rotation_moves=proof.moves,rotation_shifts=0,rotation_full_domain=True,
@@ -1472,7 +1492,33 @@ def _observed_allocation(request, native_result, world):
         expected=list(plan["allocation_bytes"])
         scratch=[0]*world
         sparse=native_result.get("ternary_sparse")
-        if sparse is not None:
+        if sparse is not None and "requested_entries_by_rank" in sparse:
+            requested=request.get("ternary_sparse_entries_by_rank")
+            actual=sparse.get("actual_entries_by_rank")
+            stats=sparse.get("statistics")
+            metadata=request.get("ternary_sparse_metadata_bytes")
+            id_bytes=request.get("ternary_sparse_id_bytes")
+            if (not ternary or not isinstance(requested,list) or len(requested)!=world
+                    or sparse["requested_entries_by_rank"]!=requested
+                    or not isinstance(actual,list) or len(actual)!=world
+                    or any(type(a) is not int or not 0<=a<=b for a,b in zip(actual,requested))
+                    or type(metadata) is not int or metadata<=0
+                    or id_bytes!=(8 if request["rank_domain"]>2**32 else 4)
+                    or stats is None and any(actual)
+                    or stats is not None and (not isinstance(stats,list) or len(stats)!=6
+                        or any(type(v) is not int or not 0<=v<2**64 for v in stats)
+                        or stats[3]>stats[0] or stats[2]>stats[0]
+                        or not any(actual) and (stats[0] or stats[2] or stats[3]))):
+                raise RuntimeError("TERNARY_OWNED_SPARSE_RECEIPT")
+            sizes=native_result.get("layers")
+            if stats is not None and sizes and sum(stats[:2])!=len(sizes)-1:
+                raise RuntimeError("TERNARY_SPARSE_LAYER_RECEIPT")
+            for rank,entries in enumerate(actual):
+                if entries:
+                    if not expected[rank]:raise RuntimeError("TERNARY_SPARSE_RANK_RECEIPT")
+                    scratch[rank]=entries*id_bytes+16+metadata*world
+                    expected[rank]+=scratch[rank]
+        elif sparse is not None:
             entries=sparse.get("actual_entries")
             stats=sparse.get("statistics")
             required=request.get("ternary_sparse_entries",0)
@@ -1494,7 +1540,7 @@ def _observed_allocation(request, native_result, world):
                     raise RuntimeError("TERNARY_SPARSE_RANK_RECEIPT")
                 scratch[rank]=entries*request["ternary_sparse_id_bytes"]+16
                 expected[rank]+=scratch[rank]
-        elif request.get("ternary_sparse_entries"):
+        elif request.get("ternary_sparse_entries") or request.get("ternary_sparse_entries_by_rank"):
             raise RuntimeError("TERNARY_SPARSE_MISSING_RECEIPT")
         if (native_result.get(flag) is not True or len(allocation or ())!=world
                 or tuple(allocation)!=tuple(expected)
@@ -1675,12 +1721,19 @@ def traverse(graph, output, native, env, devices, request, *, pilot_deadline=Non
     if request.get("graded_permutation") or request.get("ternary_permutation"):
         report["ternary_permutation_full_domain_scan" if request.get("ternary_permutation") else "graded_permutation_full_domain_scan"]=True
         report["peer_load_traffic"]="UNMEASURED"
+        if request.get("ternary_sparse_entries_by_rank"):
+            report["peer_atomic_and_append_traffic"]="UNMEASURED"
         if native_result.get("ternary_sparse") is not None:
             sparse=native_result["ternary_sparse"]
             stats=sparse["statistics"] or [None]*6
-            report["ternary_sparse"]=dict(requested_entries=sparse["requested_entries"],
-                actual_entries=sparse["actual_entries"],push_layers=stats[0],pull_layers=stats[1],
+            report["ternary_sparse"]=dict(push_layers=stats[0],pull_layers=stats[1],
                 rebuilt_lists=stats[2],overflow_layers=stats[3],push_edges=stats[4],pull_neutral=stats[5])
+            if "requested_entries_by_rank" in sparse:
+                report["ternary_sparse"].update(requested_entries_by_rank=sparse["requested_entries_by_rank"],
+                    actual_entries_by_rank=sparse["actual_entries_by_rank"])
+            else:
+                report["ternary_sparse"].update(requested_entries=sparse["requested_entries"],
+                    actual_entries=sparse["actual_entries"])
             report["ternary_permutation_full_domain_scan"]=stats[1] is None or stats[1]>0 or stats[2]>0
     if report.get("layer_limit_at_commit") and native_result.get("last_peer_bytes") is not None:
         report["last_peer_bytes"] = native_result["last_peer_bytes"]

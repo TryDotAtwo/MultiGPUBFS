@@ -35,6 +35,17 @@ MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_traverse_hybrid_v1(
     uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
     void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,
     uint64_t requested_entries,uint64_t scratch_headroom,uint64_t* actual_entries,uint64_t* statistics);
+// Owner-distributed hybrid; metadata size in bytes is negotiated by
+// the capability. All entry/headroom/actual arrays are in device order.
+MGBFS_TERNARY_EXPORT uint32_t mgbfs_ternary_permutation_owned_hybrid_v1(void);
+MGBFS_TERNARY_EXPORT int mgbfs_ternary_permutation_traverse_owned_hybrid_v1(
+    uint32_t n,const uint32_t* tokens,const uint32_t* moves,uint32_t move_count,
+    const uint32_t* devices,uint32_t device_count,const uint64_t* owner_word_ends,
+    uint64_t* layers,uint32_t layer_capacity,uint64_t* penultimate_ids,uint64_t* terminal_ids,
+    uint32_t terminal_capacity,MgbfsTopspinResultV1* result,int (*cancel)(void*),
+    void* context,char* error,size_t error_capacity,uint64_t* allocated_by_rank,
+    const uint64_t* requested_entries,const uint64_t* scratch_headroom,
+    uint64_t* actual_entries,uint64_t* statistics);
 #ifdef __cplusplus
 }
 #endif

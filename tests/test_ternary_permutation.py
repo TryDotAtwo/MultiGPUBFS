@@ -164,3 +164,54 @@ def test_optional_sparse_receipt_accounts_every_byte_and_preserves_base():
     assert _topspin._observed_allocation(req,pure,1)["scratch_bytes_by_rank"]==[0]
     no_abi=dict(pure,ternary_sparse=dict(requested_entries=3,actual_entries=0,statistics=None))
     assert _topspin._observed_allocation(req,no_abi,1)["scratch_bytes_by_rank"]==[0]
+
+def test_owned_sparse_lease_per_rank_uses_negotiated_metadata(monkeypatch):
+    from multigpubfs import _topspin
+    from multigpubfs.ternary_permutation import TernaryPermutation
+    path=Path(__file__).parents[1]/"benchmarks/preset-capacity/rapaport_auto.py"
+    spec=importlib.util.spec_from_file_location("rapaport_auto",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    graph=module.graph(15,4)
+    monkeypatch.setattr(_topspin,"_frontier_dependency",lambda *a:({},"library"))
+    monkeypatch.setattr(_topspin,"_invoke",lambda *a:dict(atomic_peer_access=[[True,True],[True,True]]))
+    capabilities={"ternary_permutation_pull_v1":True,"ternary_permutation_hybrid_v1":True,
+                  "ternary_permutation_owned_hybrid_metadata_bytes":56}
+    inv=[dict(free_bytes=6<<30,additional_reserve_bytes=100<<20),
+         dict(free_bytes=6<<30,additional_reserve_bytes=200<<20)]
+    request=_topspin.ternary_permutation_capacity_request(graph,None,capabilities,{},[0,1],inv,
+            reachable=None,deadline=None,native="native")
+    assert request and "ternary_sparse_entries_by_rank" in request
+    entries=request["ternary_sparse_entries_by_rank"];base=request["graded_plan"]["guarded_bytes"]
+    for i,n in enumerate(entries):
+        assert n>0
+        assert base[i]+n*8+16+56*2+inv[i]["additional_reserve_bytes"]<=inv[i]["free_bytes"]
+        assert base[i]+(n+1)*8+16+56*2+inv[i]["additional_reserve_bytes"]>inv[i]["free_bytes"]
+    assert request["ternary_sparse_headroom_by_rank"]==[164<<20,264<<20]
+    capabilities.pop("ternary_permutation_owned_hybrid_metadata_bytes")
+    old=_topspin.ternary_permutation_capacity_request(graph,None,capabilities,{},[0,1],inv,
+            reachable=None,deadline=None,native="native")
+    assert old and "ternary_sparse_entries_by_rank" not in old
+
+def test_owned_sparse_receipt_charges_real_metadata_on_each_admitted_rank():
+    from multigpubfs import GraphDefinition,_topspin
+    from multigpubfs.ternary_permutation import TernaryPermutation
+    import pytest
+    g=GraphDefinition.permutation([[1,0,2,3,4],[0,2,1,3,4],[0,1,3,2,4],[0,1,2,4,3]],list(range(5)))
+    proof=TernaryPermutation.compile(g)
+    plan=proof.estimate([dict(free_bytes=1<<30)]*2,[[True,True],[True,True]],terminal_capacity=4096,context_guard=64<<20)
+    req=dict(ternary_permutation=True,graded_plan=plan,owner_word_ends=plan["owner_word_ends"],
+             rank_domain=proof.domain,ternary_sparse_entries_by_rank=[4,5],
+             ternary_sparse_id_bytes=4,ternary_sparse_metadata_bytes=56)
+    base=list(plan["allocation_bytes"]);scratch=3*4+16+56*2
+    result=dict(ternary_permutation=True,frontier_peak_bytes=4*proof.words+scratch,layers=[1,2],
+                allocated_bytes=[base[0]+scratch,base[1]],
+                ternary_sparse=dict(requested_entries_by_rank=[4,5],actual_entries_by_rank=[3,0],
+                                    statistics=[1,0,0,1,4,0]))
+    receipt=_topspin._observed_allocation(req,result,2)
+    assert receipt["scratch_bytes_by_rank"]==[scratch,0]
+    with pytest.raises(RuntimeError,match="GRADED_PERMUTATION_ALLOCATION_RECEIPT"):
+        _topspin._observed_allocation(req,dict(result,allocated_bytes=[base[0]+scratch-1,base[1]]),2)
+    invalid=dict(result,ternary_sparse=dict(requested_entries_by_rank=[4,5],
+                    actual_entries_by_rank=[5,0],statistics=[1,0,0,1,4,0]))
+    with pytest.raises(RuntimeError,match="TERNARY_OWNED_SPARSE_RECEIPT"):
+        _topspin._observed_allocation(req,invalid,2)

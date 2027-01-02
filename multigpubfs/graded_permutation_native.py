@@ -54,7 +54,18 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
     hybrid_args=[];hybrid_types=[]
     requested=request.get("ternary_sparse_entries",0)
     actual=ct.c_uint64(0);statistics=(u64*6)()
-    if ternary and requested:
+    requested_owned=request.get("ternary_sparse_entries_by_rank")
+    actual_owned=(u64*world)()
+    if ternary and requested_owned:
+        owner_marker=getattr(library,"mgbfs_ternary_permutation_owned_hybrid_v1",None)
+        owner_function=getattr(library,"mgbfs_ternary_permutation_traverse_owned_hybrid_v1",None)
+        if (owner_marker is not None and owner_function is not None
+                and owner_marker()==request["ternary_sparse_metadata_bytes"]):
+            function=owner_function
+            hybrid_types=[ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64),ct.POINTER(u64)]
+            hybrid_args=[(u64*world)(*requested_owned),
+                         (u64*world)(*request["ternary_sparse_headroom_by_rank"]),actual_owned,statistics]
+    elif ternary and requested:
         hy_marker=getattr(library,"mgbfs_ternary_permutation_hybrid_v1",None)
         hy_function=getattr(library,"mgbfs_ternary_permutation_traverse_hybrid_v1",None)
         if hy_marker is not None and hy_function is not None and hy_marker()==1:
@@ -81,7 +92,10 @@ def native_call(request, library, result_type, cancel_type, terminal_capacity, l
         if count>len(array):raise RuntimeError("GRADED_PERMUTATION_INVALID_EVIDENCE_COUNT")
         return array[:count]
     sparse=None
-    if ternary and requested:
+    if ternary and requested_owned:
+        sparse=dict(requested_entries_by_rank=list(requested_owned),actual_entries_by_rank=list(actual_owned),
+                    statistics=list(statistics) if hybrid_args else None)
+    elif ternary and requested:
         # The old exact ABI remains usable if the library changed after
         # discovery. Do not invent counters that it did not return.
         sparse=dict(requested_entries=requested,actual_entries=actual.value,

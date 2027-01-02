@@ -104,3 +104,69 @@ def replay_full_domain_counts(domain,counts,degree,capacity):
             stats.pull_layers+=1;stats.pull_neutral+=neutral;valid=False
         prev=cur
     return stats,baseline
+
+def sparse_ternary_owned_layers(neighbors,root,owner,capacities,*,degree):
+    """Independent owner-distributed model; owner mapping is arbitrary."""
+    n=len(neighbors);world=len(capacities)
+    if (len(owner)!=n or not 0<=root<n or not world or any(c<0 for c in capacities)
+            or any(not 0<=r<world for r in owner) or degree<=0
+            or any(u not in neighbors[v] for u,adj in enumerate(neighbors) for v in adj)):
+        raise ValueError("invalid owned domain")
+    ring=[[None]*cap for cap in capacities];heads=[0]*world
+    previous_count=[0]*world;current_count=[0]*world;current_count[owner[root]]=1
+    valid=capacities[owner[root]]>0
+    if valid:ring[owner[root]][0]=root
+    colors=[0]*n;colors[root]=1;color=1;layers=[{root}];seen={root};stats=SparseStats()
+    while True:
+        old_previous=3-color;following=[0]*world
+        neutral=n-sum(previous_count)-sum(current_count)
+        useful=degree*sum(current_count)<neutral
+        if not valid and useful and all(p+c<=cap for p,c,cap in zip(previous_count,current_count,capacities)):
+            for r in range(world):
+                ids=[v for v,x in enumerate(colors) if owner[v]==r and x==old_previous]
+                current=[v for v,x in enumerate(colors) if owner[v]==r and x==color]
+                assert len(ids)==previous_count[r] and len(current)==current_count[r]
+                ring[r][:len(ids)+len(current)]=ids+current
+                heads[r]=0
+            valid=True;stats.rebuilt_lists+=1
+        if valid and useful:
+            # Source ownership and target ownership need not agree.
+            # The target's next insertion must never overwrite its old lists.
+            for r in range(world):
+                for i in range(current_count[r]):
+                    v=ring[r][(heads[r]+previous_count[r]+i)%capacities[r]]
+                    assert owner[v]==r and colors[v]==color
+                    for u in neighbors[v]:
+                        stats.push_edges+=1
+                        if colors[u]:continue
+                        colors[u]=old_previous
+                        dst=owner[u];used=previous_count[dst]+current_count[dst]
+                        if following[dst]<capacities[dst]-used:
+                            ring[dst][(heads[dst]+used+following[dst])%capacities[dst]]=u
+                        following[dst]+=1
+            for r in range(world):
+                for i in range(previous_count[r]):
+                    v=ring[r][(heads[r]+i)%capacities[r]]
+                    assert owner[v]==r and colors[v]==old_previous
+                    colors[v]=0
+                if capacities[r]:heads[r]=(heads[r]+previous_count[r])%capacities[r]
+            valid=all(p+c+f<=cap for p,c,f,cap in zip(previous_count,current_count,following,capacities))
+            stats.push_layers+=1
+            if not valid:stats.overflow_layers+=1
+        else:
+            for v in range(n):
+                if colors[v]==color:continue
+                if colors[v]==old_previous:colors[v]=0
+                else:
+                    stats.pull_neutral+=1
+                    if any(colors[u]==color for u in neighbors[v]):
+                        colors[v]=old_previous;following[owner[v]]+=1
+            valid=False;stats.pull_layers+=1
+        next_set={v for v,x in enumerate(colors) if x==old_previous}
+        actual=[0]*world
+        for v in next_set:actual[owner[v]]+=1
+        assert actual==following
+        if not next_set:return layers,stats
+        assert not next_set&seen
+        seen|=next_set;layers.append(next_set)
+        previous_count,current_count=current_count,following;color=old_previous

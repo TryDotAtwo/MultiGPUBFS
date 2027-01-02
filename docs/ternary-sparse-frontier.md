@@ -25,11 +25,10 @@ read directly rather than scanning the entire resident domain.
 
 ## Adaptive capacity and work
 
-The optional native CUDA path currently admits a single active arena
-rank. The existing exact multi-GPU ternary pull remains unchanged,
-including its atomic-link restrictions. Ordinary local selection
-proposes the list only when the one-rank ternary capacity fallback has
-already qualified. Choose 32-bit IDs if the largest physical rank fits,
+The initial optional CUDA implementation admitted a single active
+rank; the owner-distributed extension below admits multiple local GPUs.
+Ordinary local selection proposes the list only after the exact ternary
+capacity fallback has already qualified. Choose 32-bit IDs if the largest physical rank fits,
 and 64-bit otherwise. Derive list capacity from actual unused usable
 memory after the base arena, existing context guard and reservations,
 plus two uint64 counters. Native live free memory can reduce this
@@ -78,3 +77,47 @@ choose execution.
   kernel throughput, peer communication, extraction cost and runtime
   occupancy measurements. Do not use the modeled count ratio as a
   speed ratio.
+
+## Multiple local GPU owners
+
+The owner-distributed native variant retains the original one-rank
+ABI. The physical rank's packed word already chooses its owner.
+Keep every previous/current/next list on that same owner, even when
+a source on another GPU first discovers the target. A device-scoped
+single-owner CAS remains sufficient on one GPU; multiple GPUs use
+system-scoped CAS, counter reservation and next-ID stores only after
+the existing reciprocal native atomic-link checks. The target's
+counter is zeroed and all ranks synchronized before any remote
+append. Source list and target tail occupy disjoint ring intervals;
+each atomically reserved tail slot has one writer. Then synchronize
+all generation, clear the exact old previous lists on their own
+owners, and switch colour meanings. Current and next cardinalities
+are collected from the physical owner, so after a pull the known
+per-owner previous/current sizes suffice to rebuild both lists.
+
+The optional remote metadata uses a versioned native byte-size
+capability (56 bytes per device entry in this build). Each rank
+with a list allocates its own local metadata array, two counters
+and a ring according to its actual spare memory and local domain;
+the receipt separately charges all actual bytes. A rank may have
+zero scratch capacity. A target's successful CAS still counts and
+commits the vertex in its arena, even if there is no room for a list
+entry. Any overflow invalidates the complete family of lists only,
+and the ordinary exact pull remains valid. Optional resource
+refusal shrinks the cache; there is no fabricated perfect balance
+or transfer rate. Direct remote loads, atomics and append traffic
+are unmeasured.
+
+Independent reference controls: 1,185 heterogeneous random
+owner partitions/capacity combinations, including zero-capacity
+and empty owners. All exact layers agree with visited BFS, with
+overflow and later rebuild. For full actual M2(8,2) and contiguous
+20-state word boundaries, illustrative local scratch capacities
+[1024,1025], [682,683,684], and [409,410,411,412,413] on 2, 3 and
+5 owners yield respectively 20, 19, 19 push expansions out of 29.
+The pure-pull neutral rank-decode count 544,342 becomes respectively
+149,944, 168,288, 168,288, plus the separately counted push edges.
+These are CPU work-count controls, not GPU execution and not an
+assumption of uniform owner occupancy in a larger M2. The ordinary
+local selector automatically offers only the borrowed scratch from
+actual capacities, with the base ternary proof and topology intact.
